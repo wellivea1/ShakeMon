@@ -1,0 +1,52 @@
+[graph]
+all-features = true
+targets = [
+  { triple = "aarch64-apple-darwin" },
+  { triple = "x86_64-apple-darwin" },
+  { triple = "x86_64-pc-windows-msvc" },
+  { triple = "x86_64-unknown-linux-gnu" },
+]
+
+[advisories]
+version = 2
+ignore = []
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "Unicode-3.0",
+]
+exceptions = []
+
+[licenses.private]
+# Workspace crates are unpublished and intentionally have no invented license
+# while Iteration 0's licensing-strategy ADR remains an explicit distribution
+# blocker. Third-party dependency licenses are still checked above.
+ignore = true
+registries = []
+
+[bans]
+# Duplicate transitive versions remain visible but are not a release blocker until
+# a measured size/security conflict exists. Direct dependencies are centralized.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+  # Native TLS stacks are banned from this provider-free milestone to avoid an
+  # accidental platform-specific network boundary.
+  { name = "native-tls" },
+  { name = "openssl" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

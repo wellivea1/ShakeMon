@@ -1,0 +1,19 @@
+//! Versioned byte-exact transport capture and integrity verification.
+//!
+//! Format 1 is deliberately a single-record groundwork format. It does not parse
+//! waveform samples and is not a decision ledger or external protocol.
+
+mod envelope;
+mod error;
+mod manifest;
+mod storage;
+
+pub use envelope::{
+    CAPTURE_FORMAT_VERSION, MAX_CAPTURE_PAYLOAD_BYTES, decode_envelope, encode_envelope,
+};
+pub use error::{CaptureError, CaptureErrorCategory};
+pub use manifest::{
+    CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION, VerifiedCapture,
+    verify_capture_directory, verify_manifest_file,
+};
+pub use storage::{CaptureStorage, FilesystemCaptureStorage};

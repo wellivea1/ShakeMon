@@ -1,0 +1,417 @@
+use std::sync::{Arc, Mutex};
+
+use eew_capture::{CaptureError, CaptureReceipt, CaptureStorage, CaptureWriter};
+use eew_domain::RawTransportRecord;
+use thiserror::Error;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+
+use crate::{GroundworkHealth, HealthStatus};
+
+/// Stable error classes for bounded pipeline diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PipelineErrorCategory {
+    /// The configured queue had no remaining capacity.
+    Backpressure,
+    /// The receiver or response path closed explicitly.
+    ChannelClosed,
+    /// The record exceeded its configured maximum.
+    Validation,
+    /// Capture encoding, integrity, duplicate, or storage failure.
+    Capture,
+    /// A blocking worker failed outside normal typed capture handling.
+    Worker,
+    /// Health state could not be accessed.
+    Internal,
+}
+
+impl PipelineErrorCategory {
+    /// Returns the machine-readable representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backpressure => "backpressure",
+            Self::ChannelClosed => "channel_closed",
+            Self::Validation => "validation",
+            Self::Capture => "capture",
+            Self::Worker => "worker",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// Failures from submission, capture, health, and graceful shutdown.
+#[derive(Debug, Error)]
+pub enum PipelineError {
+    /// A caller bypassed configuration validation with an unusable queue capacity.
+    #[error("bounded capture queue capacity must be greater than zero, not {capacity}")]
+    InvalidCapacity {
+        /// Rejected queue capacity.
+        capacity: usize,
+    },
+    /// A caller bypassed configuration validation with an unusable payload limit.
+    #[error("configured maximum payload length must be greater than zero")]
+    InvalidPayloadLimit,
+    /// `try_send` found the bounded queue full; the record was not accepted.
+    #[error("bounded capture queue is full at configured capacity {capacity}")]
+    Backpressure {
+        /// Configured fixed capacity.
+        capacity: usize,
+    },
+    /// The worker receiver is closed; the record was not accepted.
+    #[error("bounded capture channel is closed")]
+    ChannelClosed,
+    /// The record exceeded the configured payload boundary.
+    #[error("payload length {actual} exceeds configured maximum {maximum}")]
+    PayloadTooLarge {
+        /// Observed byte length.
+        actual: usize,
+        /// Configured maximum.
+        maximum: usize,
+    },
+    /// The capture component returned a typed failure.
+    #[error(transparent)]
+    Capture(#[from] CaptureError),
+    /// The blocking task was cancelled or panicked.
+    #[error("blocking capture worker failed: {message}")]
+    WorkerJoin {
+        /// Non-payload diagnostic.
+        message: String,
+    },
+    /// The worker dropped a per-record response unexpectedly.
+    #[error("capture worker closed the record response channel")]
+    ResponseClosed,
+    /// The explicit health handle was poisoned.
+    #[error("pipeline health state lock is poisoned")]
+    HealthPoisoned,
+    /// Graceful shutdown acknowledgement was lost.
+    #[error("pipeline shutdown acknowledgement channel closed")]
+    ShutdownAcknowledgementClosed,
+}
+
+impl PipelineError {
+    /// Returns a stable category.
+    #[must_use]
+    pub const fn category(&self) -> PipelineErrorCategory {
+        match self {
+            Self::InvalidCapacity { .. } | Self::InvalidPayloadLimit => {
+                PipelineErrorCategory::Validation
+            }
+            Self::Backpressure { .. } => PipelineErrorCategory::Backpressure,
+            Self::ChannelClosed | Self::ResponseClosed | Self::ShutdownAcknowledgementClosed => {
+                PipelineErrorCategory::ChannelClosed
+            }
+            Self::PayloadTooLarge { .. } => PipelineErrorCategory::Validation,
+            Self::Capture(_) => PipelineErrorCategory::Capture,
+            Self::WorkerJoin { .. } => PipelineErrorCategory::Worker,
+            Self::HealthPoisoned => PipelineErrorCategory::Internal,
+        }
+    }
+}
+
+enum PipelineMessage {
+    Capture {
+        record: RawTransportRecord,
+        response: oneshot::Sender<Result<CaptureReceipt, PipelineError>>,
+    },
+    Shutdown {
+        acknowledgement: oneshot::Sender<()>,
+    },
+}
+
+#[derive(Debug)]
+struct HealthState {
+    status: HealthStatus,
+    accepted: u64,
+    captured: u64,
+    failed: u64,
+    last_error_category: Option<String>,
+}
+
+/// Cloneable explicit handle for non-blocking bounded submission.
+#[derive(Clone)]
+pub struct PipelineClient {
+    sender: mpsc::Sender<PipelineMessage>,
+    capacity: usize,
+    max_payload_bytes: usize,
+    health: Arc<Mutex<HealthState>>,
+}
+
+impl PipelineClient {
+    /// Attempts to enqueue without waiting for persistence or free queue space.
+    pub async fn submit(
+        &self,
+        record: RawTransportRecord,
+    ) -> Result<CaptureReceipt, PipelineError> {
+        if record.payload().len() > self.max_payload_bytes {
+            return Err(PipelineError::PayloadTooLarge {
+                actual: record.payload().len(),
+                maximum: self.max_payload_bytes,
+            });
+        }
+        let (response, receiver) = oneshot::channel();
+        let message = PipelineMessage::Capture { record, response };
+        match self.sender.try_send(message) {
+            Ok(()) => {
+                let mut health = self
+                    .health
+                    .lock()
+                    .map_err(|_| PipelineError::HealthPoisoned)?;
+                health.accepted = health.accepted.saturating_add(1);
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(PipelineError::Backpressure {
+                    capacity: self.capacity,
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(PipelineError::ChannelClosed);
+            }
+        }
+        receiver.await.map_err(|_| PipelineError::ResponseClosed)?
+    }
+
+    /// Returns a local health snapshot without exposing mutable state.
+    pub fn health(&self) -> Result<GroundworkHealth, PipelineError> {
+        let state = self
+            .health
+            .lock()
+            .map_err(|_| PipelineError::HealthPoisoned)?;
+        Ok(GroundworkHealth {
+            schema_version: "eew.groundwork.health/1",
+            status: state.status,
+            queue_capacity: self.capacity,
+            accepted_records: state.accepted,
+            captured_records: state.captured,
+            failed_records: state.failed,
+            last_error_category: state.last_error_category.clone(),
+            warning_capability: false,
+            qualification: "local software groundwork only; not scientific or operational qualification",
+        })
+    }
+}
+
+/// Owner of the worker lifetime and graceful-shutdown protocol.
+pub struct GroundworkPipeline {
+    client: PipelineClient,
+    worker: JoinHandle<Result<(), PipelineError>>,
+}
+
+impl GroundworkPipeline {
+    /// Starts one bounded worker. Blocking filesystem and hashing work is moved to
+    /// Tokio's blocking pool rather than run on the async executor.
+    pub fn start(
+        storage: Arc<dyn CaptureStorage>,
+        capacity: usize,
+        max_payload_bytes: usize,
+    ) -> Result<Self, PipelineError> {
+        if capacity == 0 {
+            return Err(PipelineError::InvalidCapacity { capacity });
+        }
+        if max_payload_bytes == 0 {
+            return Err(PipelineError::InvalidPayloadLimit);
+        }
+        let (sender, receiver) = mpsc::channel(capacity);
+        let health = Arc::new(Mutex::new(HealthState {
+            status: HealthStatus::Healthy,
+            accepted: 0,
+            captured: 0,
+            failed: 0,
+            last_error_category: None,
+        }));
+        let client = PipelineClient {
+            sender,
+            capacity,
+            max_payload_bytes,
+            health: health.clone(),
+        };
+        let worker = tokio::spawn(run_worker(receiver, CaptureWriter::new(storage), health));
+        Ok(Self { client, worker })
+    }
+
+    /// Returns a cloneable submission and health handle.
+    #[must_use]
+    pub fn client(&self) -> PipelineClient {
+        self.client.clone()
+    }
+
+    /// Enqueues shutdown after already accepted work, waits for drain, and joins.
+    pub async fn shutdown(self) -> Result<GroundworkHealth, PipelineError> {
+        let (acknowledgement, receiver) = oneshot::channel();
+        self.client
+            .sender
+            .send(PipelineMessage::Shutdown { acknowledgement })
+            .await
+            .map_err(|_| PipelineError::ChannelClosed)?;
+        receiver
+            .await
+            .map_err(|_| PipelineError::ShutdownAcknowledgementClosed)?;
+        self.worker
+            .await
+            .map_err(|error| PipelineError::WorkerJoin {
+                message: error.to_string(),
+            })??;
+        self.client.health()
+    }
+}
+
+async fn run_worker(
+    mut receiver: mpsc::Receiver<PipelineMessage>,
+    writer: CaptureWriter,
+    health: Arc<Mutex<HealthState>>,
+) -> Result<(), PipelineError> {
+    while let Some(message) = receiver.recv().await {
+        match message {
+            PipelineMessage::Capture { record, response } => {
+                let identity = record.metadata().identity().clone();
+                let writer = writer.clone();
+                let result = tokio::task::spawn_blocking(move || writer.capture(&record))
+                    .await
+                    .map_err(|error| PipelineError::WorkerJoin {
+                        message: error.to_string(),
+                    })?
+                    .map_err(PipelineError::from);
+                {
+                    let mut state = health.lock().map_err(|_| PipelineError::HealthPoisoned)?;
+                    match &result {
+                        Ok(_) => state.captured = state.captured.saturating_add(1),
+                        Err(error) => {
+                            state.failed = state.failed.saturating_add(1);
+                            state.status = HealthStatus::Degraded;
+                            state.last_error_category = Some(error.category().as_str().to_owned());
+                            tracing::error!(
+                                component = "groundwork_pipeline",
+                                provider = identity.provider().as_str(),
+                                endpoint = identity.endpoint().as_str(),
+                                session = identity.session().as_str(),
+                                source_identifier = identity.source().original(),
+                                sequence = identity.sequence().get(),
+                                error_category = error.category().as_str(),
+                                error = %error,
+                                "capture work failed"
+                            );
+                        }
+                    }
+                }
+                if response.send(result).is_err() {
+                    tracing::warn!(
+                        component = "groundwork_pipeline",
+                        provider = identity.provider().as_str(),
+                        endpoint = identity.endpoint().as_str(),
+                        session = identity.session().as_str(),
+                        source_identifier = identity.source().original(),
+                        sequence = identity.sequence().get(),
+                        error_category = "response_channel_closed",
+                        "capture result receiver closed"
+                    );
+                }
+            }
+            PipelineMessage::Shutdown { acknowledgement } => {
+                {
+                    let mut state = health.lock().map_err(|_| PipelineError::HealthPoisoned)?;
+                    state.status = if state.failed == 0 {
+                        HealthStatus::Healthy
+                    } else {
+                        HealthStatus::Degraded
+                    };
+                }
+                if acknowledgement.send(()).is_err() {
+                    tracing::warn!(
+                        component = "groundwork_pipeline",
+                        error_category = "shutdown_acknowledgement_closed",
+                        "shutdown caller closed before acknowledgement"
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
+    let mut state = health.lock().map_err(|_| PipelineError::HealthPoisoned)?;
+    state.status = HealthStatus::Unhealthy;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use eew_capture::FilesystemCaptureStorage;
+    use eew_domain::{
+        EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, RawRecordMetadata,
+        RawTransportRecord, RecordIdentity, RecordSequence, ServerReceiptTimestamp, SourceIdentity,
+        TransportSessionId, UtcTimestamp,
+    };
+
+    use super::{GroundworkPipeline, PipelineError};
+
+    fn record(sequence: u64) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
+        let identity = RecordIdentity::new(
+            ProviderId::new("fixture-provider")?,
+            EndpointId::new("fixture://local")?,
+            TransportSessionId::new("fixture-session")?,
+            SourceIdentity::new("FDSN:XX_TEST_00_BHZ", "FDSN:XX_TEST_00_BHZ")?,
+            RecordSequence::new(sequence)?,
+        );
+        Ok(RawTransportRecord::new(
+            RawRecordMetadata::new(
+                identity,
+                ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                    1_800_000_000_000_000_000,
+                )?),
+                MonotonicTimestamp::from_nanos(sequence),
+                EvidenceClass::SyntheticFaultInjection,
+            ),
+            vec![1, 2, 3],
+        )?)
+    }
+
+    #[tokio::test]
+    async fn accepted_work_finishes_before_clean_shutdown() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let pipeline = GroundworkPipeline::start(storage, 2, 1024)?;
+        let client = pipeline.client();
+        let receipt = client.submit(record(1)?).await?;
+        let health = pipeline.shutdown().await?;
+        assert_eq!(health.accepted_records, 1);
+        assert_eq!(health.captured_records, 1);
+        assert!(!receipt.chunk_id.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn submission_after_shutdown_detects_channel_closure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let pipeline = GroundworkPipeline::start(storage, 1, 1024)?;
+        let client = pipeline.client();
+        pipeline.shutdown().await?;
+        let error = client
+            .submit(record(1)?)
+            .await
+            .expect_err("closed channel must fail explicitly");
+        assert!(matches!(error, PipelineError::ChannelClosed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_capacity_returns_a_typed_error() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let error = GroundworkPipeline::start(storage, 0, 1024)
+            .err()
+            .ok_or("zero-capacity pipeline unexpectedly started")?;
+        assert!(matches!(
+            error,
+            PipelineError::InvalidCapacity { capacity: 0 }
+        ));
+        Ok(())
+    }
+}

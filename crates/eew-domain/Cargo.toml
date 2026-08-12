@@ -1,0 +1,18 @@
+[package]
+name = "eew-domain"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Validated non-scientific domain types for experimental EEW groundwork"
+
+[dependencies]
+hex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

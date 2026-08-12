@@ -1,0 +1,4 @@
+# Tests may use assertion-oriented unwrap/expect conveniences. The corresponding
+# production-path lints remain denied workspace-wide.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Cross-platform repository automation for the EEW groundwork workspace"
+
+[lints]
+workspace = true

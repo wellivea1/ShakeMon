@@ -1,0 +1,10 @@
+include = ["**/*.toml"]
+exclude = ["Cargo.lock", "target/**"]
+
+[formatting]
+align_comments = false
+align_entries = false
+array_auto_collapse = false
+array_auto_expand = true
+column_width = 100
+reorder_keys = false

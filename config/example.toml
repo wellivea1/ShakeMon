@@ -1,0 +1,20 @@
+# Strict configuration for the synthetic groundwork milestone.
+# No credentials or real-provider endpoints belong in this file.
+schema_version = 1
+
+[runtime]
+# `try_send` rejects with explicit backpressure when all 64 slots are occupied.
+channel_capacity = 64
+
+[capture]
+# Format 1 has a hard 16 MiB ceiling; this conservative default is 1 MiB.
+max_payload_bytes = 1048576
+
+[capture.data_directory]
+# Resolves through LOCALAPPDATA, macOS Application Support, or XDG/HOME data.
+kind = "platform_data"
+relative = "experimental-eew/groundwork-capture"
+
+[provider]
+# Enabling this is rejected: this milestone has no authorized provider adapter.
+enabled = false

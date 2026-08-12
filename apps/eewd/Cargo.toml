@@ -1,0 +1,19 @@
+[package]
+name = "eewd"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Experimental non-warning groundwork daemon"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+eew-capture.workspace = true
+eew-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

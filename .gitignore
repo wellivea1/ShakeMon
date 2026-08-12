@@ -1,0 +1,34 @@
+# Rust build and generated coverage output
+/target/
+/coverage/
+
+# Capture objects must never be committed
+/capture-data/
+/local-data/
+*.eewc
+.eew-capture-*.tmp
+
+# Runtime diagnostics and local configuration
+/logs/
+*.log
+.env
+.env.*
+!.env.example
+config/local.toml
+
+# Python tooling environments and caches
+/.venv/
+**/__pycache__/
+/.mypy_cache/
+/.pytest_cache/
+/.ruff_cache/
+*.py[cod]
+
+# Editors and operating systems
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*~

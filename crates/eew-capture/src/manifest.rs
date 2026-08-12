@@ -1,0 +1,489 @@
+use std::{collections::BTreeSet, sync::Arc};
+
+use serde::{Deserialize, Serialize};
+
+use eew_domain::{ContentHash, RawTransportRecord};
+
+use crate::{
+    CAPTURE_FORMAT_VERSION, CaptureError, CaptureStorage, decode_envelope, encode_envelope,
+    envelope::sha256,
+};
+
+/// The only manifest schema version currently supported.
+pub const MANIFEST_FORMAT_VERSION: u16 = 1;
+
+const CHUNK_SUFFIX: &str = ".eewc";
+const MANIFEST_SUFFIX: &str = ".manifest.json";
+const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestV1 {
+    manifest_format_version: u16,
+    capture_format_version: u16,
+    record_id: String,
+    chunk_id: String,
+    chunk_file: String,
+    chunk_size_bytes: u64,
+    payload_sha256: String,
+    payload_size_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct ManifestVersionProbe {
+    manifest_format_version: u16,
+}
+
+/// Deterministic result of committing one record and its manifest.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CaptureReceipt {
+    /// Version of this machine-readable result schema.
+    pub result_schema_version: &'static str,
+    /// Synthetic fixture or other evidence classification.
+    pub evidence_class: &'static str,
+    /// Record identity SHA-256.
+    pub record_id: String,
+    /// Complete chunk SHA-256.
+    pub chunk_id: String,
+    /// Exact payload SHA-256.
+    pub payload_sha256: String,
+    /// Canonical manifest SHA-256.
+    pub manifest_sha256: String,
+    /// Immutable chunk file name, never an absolute machine path.
+    pub chunk_file: String,
+    /// Immutable manifest file name, never an absolute machine path.
+    pub manifest_file: String,
+    /// Exact payload byte count.
+    pub payload_size_bytes: u64,
+}
+
+/// A fully verified manifest, envelope, and exact payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedCapture {
+    receipt: CaptureReceipt,
+    record: RawTransportRecord,
+}
+
+impl VerifiedCapture {
+    /// Returns the stable verification summary.
+    #[must_use]
+    pub const fn receipt(&self) -> &CaptureReceipt {
+        &self.receipt
+    }
+
+    /// Returns the exact reconstructed record.
+    #[must_use]
+    pub const fn record(&self) -> &RawTransportRecord {
+        &self.record
+    }
+}
+
+/// Single-record immutable capture writer using a narrow storage seam.
+#[derive(Clone)]
+pub struct CaptureWriter {
+    storage: Arc<dyn CaptureStorage>,
+}
+
+impl CaptureWriter {
+    /// Constructs a writer with explicit storage ownership.
+    #[must_use]
+    pub fn new(storage: Arc<dyn CaptureStorage>) -> Self {
+        Self { storage }
+    }
+
+    /// Encodes, atomically finalizes, and verifies enough metadata for one record.
+    pub fn capture(&self, record: &RawTransportRecord) -> Result<CaptureReceipt, CaptureError> {
+        let encoded = encode_envelope(record)?;
+        let record_id = encoded.record_id().to_hex();
+        let payload_hash = encoded.payload_hash().to_hex();
+        let chunk_id = encoded.chunk_id().to_hex();
+        let manifest_file = format!("{record_id}{MANIFEST_SUFFIX}");
+
+        if let Some(existing) = self.storage.read_optional(&manifest_file)? {
+            return classify_existing_manifest(&existing, &record_id, &payload_hash);
+        }
+
+        let chunk_file = format!("{chunk_id}{CHUNK_SUFFIX}");
+        let chunk_size_bytes =
+            u64::try_from(encoded.bytes().len()).map_err(|_| CaptureError::MalformedLength {
+                reason: "chunk length does not fit an unsigned 64-bit manifest field",
+            })?;
+        let payload_size_bytes =
+            u64::try_from(record.payload().len()).map_err(|_| CaptureError::MalformedLength {
+                reason: "payload length does not fit an unsigned 64-bit manifest field",
+            })?;
+        let manifest = ManifestV1 {
+            manifest_format_version: MANIFEST_FORMAT_VERSION,
+            capture_format_version: CAPTURE_FORMAT_VERSION,
+            record_id: record_id.clone(),
+            chunk_id: chunk_id.clone(),
+            chunk_file: chunk_file.clone(),
+            chunk_size_bytes,
+            payload_sha256: payload_hash.clone(),
+            payload_size_bytes,
+        };
+        let manifest_bytes =
+            serde_json::to_vec(&manifest).map_err(|source| CaptureError::JsonEncode {
+                kind: "capture manifest",
+                source,
+            })?;
+        self.storage.write_immutable(&chunk_file, encoded.bytes())?;
+        match self
+            .storage
+            .write_immutable(&manifest_file, &manifest_bytes)
+        {
+            Ok(()) => {}
+            Err(CaptureError::ImmutableObjectExists { .. }) => {
+                if let Some(existing) = self.storage.read_optional(&manifest_file)? {
+                    return classify_existing_manifest(&existing, &record_id, &payload_hash);
+                }
+                return Err(CaptureError::StorageFailure {
+                    operation: "finalize_manifest",
+                    message: "manifest collision could not be read back".to_owned(),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+
+        tracing::info!(
+            component = "capture",
+            provider = record.metadata().identity().provider().as_str(),
+            endpoint = record.metadata().identity().endpoint().as_str(),
+            session = record.metadata().identity().session().as_str(),
+            source_identifier = record.metadata().identity().source().original(),
+            sequence = record.metadata().identity().sequence().get(),
+            format_version = CAPTURE_FORMAT_VERSION,
+            chunk_identifier = chunk_id,
+            "immutable synthetic transport record captured"
+        );
+
+        Ok(CaptureReceipt {
+            result_schema_version: "eew.capture.receipt/1",
+            evidence_class: evidence_class_name(record.metadata().evidence_class()),
+            record_id,
+            chunk_id,
+            payload_sha256: payload_hash,
+            manifest_sha256: sha256(&manifest_bytes).to_hex(),
+            chunk_file,
+            manifest_file,
+            payload_size_bytes,
+        })
+    }
+}
+
+/// Verifies every manifest and rejects temporary or orphaned capture objects.
+pub fn verify_capture_directory(
+    storage: &dyn CaptureStorage,
+) -> Result<Vec<VerifiedCapture>, CaptureError> {
+    let names = storage.list_file_names()?;
+    for name in &names {
+        if name.starts_with(".eew-capture-") && name.ends_with(".tmp") {
+            return Err(CaptureError::IncompleteTemporaryWrite {
+                file_name: name.clone(),
+            });
+        }
+    }
+
+    let manifests: Vec<String> = names
+        .iter()
+        .filter(|name| name.ends_with(MANIFEST_SUFFIX))
+        .cloned()
+        .collect();
+    let chunks: BTreeSet<String> = names
+        .iter()
+        .filter(|name| name.ends_with(CHUNK_SUFFIX))
+        .cloned()
+        .collect();
+    let mut referenced = BTreeSet::new();
+    let mut verified = Vec::with_capacity(manifests.len());
+    for manifest in manifests {
+        let capture = verify_manifest_file(storage, &manifest)?;
+        referenced.insert(capture.receipt().chunk_file.clone());
+        verified.push(capture);
+    }
+    for chunk in chunks {
+        if !referenced.contains(&chunk) {
+            return Err(CaptureError::OrphanChunk { file_name: chunk });
+        }
+    }
+    verified.sort_by(|left, right| left.receipt().record_id.cmp(&right.receipt().record_id));
+    Ok(verified)
+}
+
+/// Verifies one versioned manifest and its referenced chunk.
+pub fn verify_manifest_file(
+    storage: &dyn CaptureStorage,
+    manifest_file: &str,
+) -> Result<VerifiedCapture, CaptureError> {
+    if !manifest_file.ends_with(MANIFEST_SUFFIX) {
+        return Err(CaptureError::InvalidFileName {
+            name: manifest_file.to_owned(),
+        });
+    }
+    let manifest_bytes = storage.read(manifest_file)?;
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(CaptureError::MalformedLength {
+            reason: "manifest exceeds the 64 KiB limit",
+        });
+    }
+    let probe: ManifestVersionProbe =
+        serde_json::from_slice(&manifest_bytes).map_err(|source| CaptureError::JsonParse {
+            kind: "capture manifest version",
+            source,
+        })?;
+    if probe.manifest_format_version != MANIFEST_FORMAT_VERSION {
+        return Err(CaptureError::UnsupportedVersion {
+            kind: "capture manifest",
+            found: probe.manifest_format_version,
+            supported: MANIFEST_FORMAT_VERSION,
+        });
+    }
+    let manifest: ManifestV1 =
+        serde_json::from_slice(&manifest_bytes).map_err(|source| CaptureError::JsonParse {
+            kind: "capture manifest",
+            source,
+        })?;
+    if manifest.capture_format_version != CAPTURE_FORMAT_VERSION {
+        return Err(CaptureError::UnsupportedVersion {
+            kind: "capture envelope",
+            found: manifest.capture_format_version,
+            supported: CAPTURE_FORMAT_VERSION,
+        });
+    }
+    let expected_manifest_file = format!("{}{MANIFEST_SUFFIX}", manifest.record_id);
+    compare_field("manifest_file", &expected_manifest_file, manifest_file)?;
+    let chunk_bytes = storage
+        .read_optional(&manifest.chunk_file)?
+        .ok_or_else(|| CaptureError::MissingChunk {
+            file_name: manifest.chunk_file.clone(),
+        })?;
+    let chunk_size =
+        u64::try_from(chunk_bytes.len()).map_err(|_| CaptureError::MalformedLength {
+            reason: "chunk length does not fit an unsigned 64-bit manifest field",
+        })?;
+    compare_field(
+        "chunk_size_bytes",
+        &manifest.chunk_size_bytes.to_string(),
+        &chunk_size.to_string(),
+    )?;
+    let chunk_hash = sha256(&chunk_bytes);
+    let expected_chunk_hash = ContentHash::from_hex(&manifest.chunk_id)?;
+    if chunk_hash != expected_chunk_hash {
+        return Err(CaptureError::HashMismatch {
+            object: "chunk",
+            expected: expected_chunk_hash.to_hex(),
+            observed: chunk_hash.to_hex(),
+        });
+    }
+    let expected_chunk_file = format!("{}{CHUNK_SUFFIX}", manifest.chunk_id);
+    compare_field("chunk_file", &expected_chunk_file, &manifest.chunk_file)?;
+
+    let decoded = decode_envelope(&chunk_bytes)?;
+    compare_field(
+        "record_id",
+        &manifest.record_id,
+        &decoded.record_id().to_hex(),
+    )?;
+    compare_field(
+        "payload_sha256",
+        &manifest.payload_sha256,
+        &decoded.payload_hash().to_hex(),
+    )?;
+    let payload_size = u64::try_from(decoded.record().payload().len()).map_err(|_| {
+        CaptureError::MalformedLength {
+            reason: "payload length does not fit an unsigned 64-bit manifest field",
+        }
+    })?;
+    compare_field(
+        "payload_size_bytes",
+        &manifest.payload_size_bytes.to_string(),
+        &payload_size.to_string(),
+    )?;
+    let receipt = CaptureReceipt {
+        result_schema_version: "eew.capture.receipt/1",
+        evidence_class: evidence_class_name(decoded.record().metadata().evidence_class()),
+        record_id: manifest.record_id,
+        chunk_id: manifest.chunk_id,
+        payload_sha256: manifest.payload_sha256,
+        manifest_sha256: sha256(&manifest_bytes).to_hex(),
+        chunk_file: manifest.chunk_file,
+        manifest_file: manifest_file.to_owned(),
+        payload_size_bytes: manifest.payload_size_bytes,
+    };
+    Ok(VerifiedCapture {
+        receipt,
+        record: decoded.into_record(),
+    })
+}
+
+fn classify_existing_manifest(
+    bytes: &[u8],
+    record_id: &str,
+    new_payload_hash: &str,
+) -> Result<CaptureReceipt, CaptureError> {
+    let manifest: ManifestV1 =
+        serde_json::from_slice(bytes).map_err(|source| CaptureError::JsonParse {
+            kind: "existing capture manifest",
+            source,
+        })?;
+    if manifest.record_id != record_id {
+        return Err(CaptureError::FieldMismatch {
+            field: "record_id",
+            expected: record_id.to_owned(),
+            observed: manifest.record_id,
+        });
+    }
+    if manifest.payload_sha256 == new_payload_hash {
+        Err(CaptureError::DuplicateRecord {
+            record_id: record_id.to_owned(),
+        })
+    } else {
+        Err(CaptureError::IdentityConflict {
+            record_id: record_id.to_owned(),
+            existing_payload_hash: manifest.payload_sha256,
+            new_payload_hash: new_payload_hash.to_owned(),
+        })
+    }
+}
+
+fn compare_field(field: &'static str, expected: &str, observed: &str) -> Result<(), CaptureError> {
+    if expected == observed {
+        Ok(())
+    } else {
+        Err(CaptureError::FieldMismatch {
+            field,
+            expected: expected.to_owned(),
+            observed: observed.to_owned(),
+        })
+    }
+}
+
+const fn evidence_class_name(value: eew_domain::EvidenceClass) -> &'static str {
+    match value {
+        eew_domain::EvidenceClass::Prospective => "prospective",
+        eew_domain::EvidenceClass::CapturedLatencyReplay => "captured_latency_replay",
+        eew_domain::EvidenceClass::ModeledLatencyReplay => "modeled_latency_replay",
+        eew_domain::EvidenceClass::HistoricalScientificReplay => "historical_scientific_replay",
+        eew_domain::EvidenceClass::SyntheticFaultInjection => "synthetic_fault_injection",
+        eew_domain::EvidenceClass::ComponentOnly => "component_only",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tempfile::TempDir;
+
+    use eew_domain::{
+        EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, RawRecordMetadata,
+        RawTransportRecord, RecordIdentity, RecordSequence, ServerReceiptTimestamp, SourceIdentity,
+        TransportSessionId, UtcTimestamp,
+    };
+
+    use crate::{
+        CaptureError, CaptureStorage, CaptureWriter, FilesystemCaptureStorage,
+        verify_capture_directory,
+    };
+
+    fn record(payload: &[u8]) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
+        let identity = RecordIdentity::new(
+            ProviderId::new("fixture-provider")?,
+            EndpointId::new("fixture://local")?,
+            TransportSessionId::new("fixture-session-1")?,
+            SourceIdentity::new("FDSN:XX_TEST_00_BHZ", "FDSN:XX_TEST_00_BHZ")?,
+            RecordSequence::new(1)?,
+        );
+        let metadata = RawRecordMetadata::new(
+            identity,
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?),
+            MonotonicTimestamp::from_nanos(42),
+            EvidenceClass::SyntheticFaultInjection,
+        );
+        Ok(RawTransportRecord::new(metadata, payload.to_vec())?)
+    }
+
+    #[test]
+    fn round_trip_and_duplicate_policy_are_explicit() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let writer = CaptureWriter::new(storage.clone());
+        let original = record(&[0, 1, 0, 2, 255])?;
+        let receipt = writer.capture(&original)?;
+        let verified = verify_capture_directory(storage.as_ref())?;
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].record().payload(), original.payload());
+        assert_eq!(verified[0].receipt(), &receipt);
+
+        let duplicate = writer.capture(&original).expect_err("duplicate must fail");
+        assert!(matches!(duplicate, CaptureError::DuplicateRecord { .. }));
+        let conflict = writer
+            .capture(&record(&[9, 9, 9])?)
+            .expect_err("same identity with different bytes must fail");
+        assert!(matches!(conflict, CaptureError::IdentityConflict { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_temporary_write_is_detected() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        std::fs::write(
+            directory.path().join(".eew-capture-interrupted.tmp"),
+            b"partial",
+        )?;
+        let storage = FilesystemCaptureStorage::new(directory.path())?;
+        let error = verify_capture_directory(&storage).expect_err("temporary file must fail");
+        assert!(matches!(
+            error,
+            CaptureError::IncompleteTemporaryWrite { .. }
+        ));
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct FailingStorage {
+        writes: Mutex<usize>,
+    }
+
+    impl CaptureStorage for FailingStorage {
+        fn write_immutable(&self, _file_name: &str, _bytes: &[u8]) -> Result<(), CaptureError> {
+            let mut writes = self
+                .writes
+                .lock()
+                .map_err(|_| CaptureError::StorageFailure {
+                    operation: "test_lock",
+                    message: "poisoned test lock".to_owned(),
+                })?;
+            *writes += 1;
+            Err(CaptureError::StorageFailure {
+                operation: "simulated_write",
+                message: "registered storage fault".to_owned(),
+            })
+        }
+
+        fn read(&self, _file_name: &str) -> Result<Vec<u8>, CaptureError> {
+            Err(CaptureError::StorageFailure {
+                operation: "simulated_read",
+                message: "registered storage fault".to_owned(),
+            })
+        }
+
+        fn read_optional(&self, _file_name: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+            Ok(None)
+        }
+
+        fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn simulated_storage_error_is_propagated() -> Result<(), Box<dyn std::error::Error>> {
+        let writer = CaptureWriter::new(Arc::new(FailingStorage::default()));
+        let error = writer
+            .capture(&record(&[1, 2, 3])?)
+            .expect_err("storage fault must not look successful");
+        assert_eq!(error.category().as_str(), "storage");
+        Ok(())
+    }
+}

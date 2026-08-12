@@ -1,0 +1,4 @@
+EEW-SYNTHETIC-TRANSPORT-FIXTURE-V1
+Opaque bytes only; this is not waveform data and has no seismological meaning.
+Sequence: 00-01-02-00-FF (literal fixture description, not decoded samples)
+

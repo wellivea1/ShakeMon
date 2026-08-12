@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust-lint-linux:
+    name: rust-lint-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal --component clippy,rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check all targets and features
+        run: cargo check --workspace --all-targets --all-features
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Build Rust documentation with warnings denied
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --all-features --no-deps
+      - name: Validate repository documents
+        run: python tools/check_docs.py
+
+  repository-lint-linux:
+    name: repository-lint-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Install locked Python environment manager
+        run: python -m pip install uv==0.11.7
+      - name: Synchronize locked Python tools
+        run: uv sync --locked
+      - name: Check Python formatting
+        run: uv run ruff format --check .
+      - name: Lint Python
+        run: uv run ruff check .
+      - name: Type-check Python strictly
+        run: uv run mypy --strict tools
+      - name: Test repository tools
+        run: uv run pytest
+      - name: Install spelling and TOML linters
+        run: |
+          cargo install typos-cli --version 1.49.0 --locked
+          cargo install taplo-cli --version 0.10.0 --locked
+      - name: Check spelling
+        run: typos --format brief
+      - name: Lint Markdown
+        run: npm exec --yes --package=markdownlint-cli2@0.23.2 -- markdownlint-cli2 "**/*.md" "#target/**" "#FULL_PLAN.md"
+      - name: Install GitHub Actions linter
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Lint GitHub Actions
+        run: actionlint
+      - name: Check TOML formatting and validity
+        run: taplo format --check --diff
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Install pinned nextest
+        run: cargo install cargo-nextest --version 0.9.143 --locked
+      - name: Run deterministic workspace tests
+        run: cargo nextest run --workspace --all-features --profile ci
+      - name: Run documentation tests
+        run: cargo test --workspace --doc
+      - name: Upload JUnit diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextest-junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  dependency-policy-linux:
+    name: dependency-policy-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Install pinned cargo-deny
+        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: Check advisories, licenses, bans, and sources
+        run: cargo deny check
+
+  coverage-linux:
+    name: coverage-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain with coverage support
+        run: rustup toolchain install 1.97.0 --profile minimal --component llvm-tools-preview
+      - name: Install pinned coverage and test tools
+        run: |
+          cargo install cargo-nextest --version 0.9.143 --locked
+          cargo install cargo-llvm-cov --version 0.8.7 --locked
+      - name: Create coverage artifact directory
+        run: mkdir -p target/coverage
+      - name: Generate engineering coverage
+        run: cargo llvm-cov nextest --workspace --all-features --profile ci --lcov --output-path target/coverage/lcov.info
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rust-lcov
+          path: target/coverage/lcov.info
+          if-no-files-found: error
+          retention-days: 14

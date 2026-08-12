@@ -1,0 +1,20 @@
+[files]
+extend-exclude = [
+  "Cargo.lock",
+  "FULL_PLAN.md",
+  "docs/Sources/",
+  "target/",
+]
+
+[default.extend-words]
+datas = "datas"
+FinDer = "FinDer"
+libmseed = "libmseed"
+libslink = "libslink"
+miniSEED = "miniSEED"
+NonLinLoc = "NonLinLoc"
+QuakeML = "QuakeML"
+SeisBench = "SeisBench"
+SeisComP = "SeisComP"
+SeedLink = "SeedLink"
+StationXML = "StationXML"

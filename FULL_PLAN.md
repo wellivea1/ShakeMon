@@ -46,23 +46,23 @@ The archived GlobalQuake 0.11.0 codebase is used as a behavioral baseline, produ
 
 ## Canonical documents
 
-The split documents are canonical. [`FULL_PLAN.md`](FULL_PLAN.md) is generated for convenient reading and must not be edited directly.
+The split documents are canonical. [`FULL_PLAN.md`](../FULL_PLAN.md) is generated for convenient reading and must not be edited directly.
 
-- [`AGENTS.md`](AGENTS.md) — standing instructions and evidence rules for coding agents
-- [`GOAL_PROMPT.md`](GOAL_PROMPT.md) — repository-level prompt for beginning or resuming a bounded milestone
-- [`docs/01-direction-and-architecture.md`](docs/01-direction-and-architecture.md) — direction, GlobalQuake findings, dataflow, deployment shape, and product contracts
-- [`docs/02-evaluation-goals.md`](docs/02-evaluation-goals.md) — gate classes, latency clocks, scientific metrics, corpus, reference policy, and statistics
-- [`docs/03-iterative-build-plan.md`](docs/03-iterative-build-plan.md) — iteration sequence, exit gates, vertical slices, and agent-ready goal prompts
-- [`docs/04-technical-references.md`](docs/04-technical-references.md) — standards, operational evidence, repositories, papers, and cautions
-- [`docs/05-licensing-and-governance.md`](docs/05-licensing-and-governance.md) — licensing strategies, provenance, release stages, privacy, security, and claim control
-- [`docs/06-risks-and-open-questions.md`](docs/06-risks-and-open-questions.md) — risk register and decisions requiring measurements or ADRs
-- [`docs/07-experimental-ideas.md`](docs/07-experimental-ideas.md) — bounded challenger experiments with promote/continue/kill rules
+- [`AGENTS.md`](../AGENTS.md) — standing instructions and evidence rules for coding agents
+- [`GOAL_PROMPT.md`](../GOAL_PROMPT.md) — repository-level prompt for beginning or resuming a bounded milestone
+- [`docs/01-direction-and-architecture.md`](01-direction-and-architecture.md) — direction, GlobalQuake findings, dataflow, deployment shape, and product contracts
+- [`docs/02-evaluation-goals.md`](02-evaluation-goals.md) — gate classes, latency clocks, scientific metrics, corpus, reference policy, and statistics
+- [`docs/03-iterative-build-plan.md`](03-iterative-build-plan.md) — iteration sequence, exit gates, vertical slices, and agent-ready goal prompts
+- [`docs/04-technical-references.md`](04-technical-references.md) — standards, operational evidence, repositories, papers, and cautions
+- [`docs/05-licensing-and-governance.md`](05-licensing-and-governance.md) — licensing strategies, provenance, release stages, privacy, security, and claim control
+- [`docs/06-risks-and-open-questions.md`](06-risks-and-open-questions.md) — risk register and decisions requiring measurements or ADRs
+- [`docs/07-experimental-ideas.md`](07-experimental-ideas.md) — bounded challenger experiments with promote/continue/kill rules
 - [`REVIEW_NOTES.md`](REVIEW_NOTES.md) — findings and changes from the latest technical review
 
 ## Current project state and working records
 
 - [`STATUS.md`](STATUS.md) — current iteration, gate evidence, blockers, and next bounded action
-- [`adrs/`](adrs/README.md) — architecture decision records
+- [`adrs/`](../adrs/README.md) — architecture decision records
 - [`experiments/`](experiments/README.md) — preregistered challenger experiments
 - [`reports/`](reports/README.md) — benchmark, prospective, regression, and incident reports
 
@@ -101,7 +101,7 @@ A visually impressive application without this structure is not evidence of earl
 
 ## Current status
 
-No implementation performance is asserted by these documents. The first coding milestone is Iteration 0 in [`docs/03-iterative-build-plan.md`](docs/03-iterative-build-plan.md): charter, rights/provenance strategy, threat/privacy model, measured regional data audit, and architecture decisions.
+No implementation performance is asserted by these documents. The first coding milestone is Iteration 0 in [`docs/03-iterative-build-plan.md`](03-iterative-build-plan.md): charter, rights/provenance strategy, threat/privacy model, measured regional data audit, and architecture decisions.
 
 <!-- END README.md -->
 
@@ -134,7 +134,7 @@ Before changing code, read:
 
 - `README.md`;
 - this file;
-- `STATUS.md`, if present;
+- `docs/STATUS.md`, if present;
 - `docs/01-direction-and-architecture.md`;
 - `docs/02-evaluation-goals.md`;
 - `docs/03-iterative-build-plan.md`;
@@ -145,7 +145,7 @@ Before changing code, read:
 - accepted ADRs;
 - the latest benchmark, regression, incident, and prospective-scorecard reports.
 
-`FULL_PLAN.md` is generated and non-canonical. Never edit it directly. Regenerate it after canonical planning documents change.
+`docs/FULL_PLAN.md` is generated and non-canonical. Never edit it directly. Regenerate it after canonical planning documents change.
 
 ## Evidence hierarchy
 
@@ -269,16 +269,16 @@ Until the applicable C gates and reviews pass:
 
 ## Agent continuity
 
-If `STATUS.md` is absent, create it from `templates/STATUS_TEMPLATE.md`.
+If `STATUS.md` is absent, create it from `docs/templates/STATUS_TEMPLATE.md`.
 
 Use:
 
-- `templates/ADR_TEMPLATE.md` for decisions;
-- `templates/EXPERIMENT_RECORD_TEMPLATE.md` for challengers;
-- `templates/BENCHMARK_REPORT_TEMPLATE.md` for gates;
-- `templates/INCIDENT_REPORT_TEMPLATE.md` for live/shadow failures.
+- `docs/templates/ADR_TEMPLATE.md` for decisions;
+- `docs/templates/EXPERIMENT_RECORD_TEMPLATE.md` for challengers;
+- `docs/templates/BENCHMARK_REPORT_TEMPLATE.md` for gates;
+- `docs/templates/INCIDENT_REPORT_TEMPLATE.md` for live/shadow failures.
 
-Before ending work, update `STATUS.md` with:
+Before ending work, update `docs/STATUS.md` with:
 
 - current iteration and bounded milestone;
 - exact gate verdicts and evidence paths;
@@ -298,8 +298,8 @@ An iteration or milestone is not complete because code compiles or a demo works.
 - failure, overload, degradation, recovery, and rollback are tested;
 - no new license, provider, provenance, patent/FTO, privacy, or security ambiguity is left unrecorded;
 - benchmark/regression or decision reports are committed;
-- `STATUS.md` identifies the next bounded action;
-- canonical documentation changes are followed by `FULL_PLAN.md` regeneration and document validation.
+- `docs/STATUS.md` identifies the next bounded action;
+- canonical documentation changes are followed by `docs/FULL_PLAN.md` regeneration and document validation.
 
 <!-- END AGENTS.md -->
 
@@ -4568,3 +4568,5 @@ State whether prospective exposure before/during/after the incident remains usab
 ## Public communication and claim corrections
 
 <!-- END templates/INCIDENT_REPORT_TEMPLATE.md -->
+
+---

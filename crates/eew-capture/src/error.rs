@@ -1,0 +1,222 @@
+use std::{io, path::PathBuf};
+
+use thiserror::Error;
+
+use eew_domain::DomainError;
+
+/// Stable high-level error categories for diagnostics and health output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureErrorCategory {
+    /// Invalid domain identity, timestamp, or record data.
+    Validation,
+    /// Unsupported envelope or manifest version.
+    UnsupportedVersion,
+    /// Corrupt, truncated, inconsistent, or hash-mismatched data.
+    Integrity,
+    /// A repeated record identity under the documented duplicate policy.
+    Duplicate,
+    /// An incomplete temporary or orphaned finalized object.
+    IncompleteWrite,
+    /// A filesystem or injected storage failure.
+    Storage,
+}
+
+impl CaptureErrorCategory {
+    /// Returns a stable machine-readable category name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::Integrity => "integrity",
+            Self::Duplicate => "duplicate",
+            Self::IncompleteWrite => "incomplete_write",
+            Self::Storage => "storage",
+        }
+    }
+}
+
+/// Typed failures produced by envelope, manifest, and immutable storage handling.
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    /// A dependency-light domain invariant failed.
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+
+    /// A filesystem operation failed.
+    #[error("storage operation `{operation}` failed for `{path}`: {source}")]
+    Io {
+        /// Stable operation name.
+        operation: &'static str,
+        /// Affected path.
+        path: PathBuf,
+        /// Original I/O error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// A deterministic storage failure injected by a test seam.
+    #[error("storage operation `{operation}` failed: {message}")]
+    StorageFailure {
+        /// Stable operation name.
+        operation: &'static str,
+        /// Non-sensitive failure description.
+        message: String,
+    },
+
+    /// Immutable finalization found an existing object.
+    #[error("immutable capture object already exists: {path}")]
+    ImmutableObjectExists {
+        /// Existing object path or name.
+        path: PathBuf,
+    },
+
+    /// The capture magic prefix was invalid.
+    #[error("invalid capture-envelope magic")]
+    InvalidMagic,
+
+    /// The input was too short or a length field was inconsistent.
+    #[error("malformed capture envelope length: {reason}")]
+    MalformedLength {
+        /// Stable validation reason.
+        reason: &'static str,
+    },
+
+    /// JSON encoding failed at a trusted writer boundary.
+    #[error("could not encode {kind}: {source}")]
+    JsonEncode {
+        /// Encoded object kind.
+        kind: &'static str,
+        /// Original serializer error.
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// JSON parsing failed at an untrusted reader boundary.
+    #[error("could not parse {kind}: {source}")]
+    JsonParse {
+        /// Parsed object kind.
+        kind: &'static str,
+        /// Original parser error.
+        #[source]
+        source: serde_json::Error,
+    },
+
+    /// The reader does not implement this format version.
+    #[error("unsupported {kind} version {found}; supported version is {supported}")]
+    UnsupportedVersion {
+        /// Envelope or manifest.
+        kind: &'static str,
+        /// Version found in the input.
+        found: u16,
+        /// Version implemented by this reader.
+        supported: u16,
+    },
+
+    /// A content hash did not match bytes read back from storage.
+    #[error("{object} hash mismatch: expected {expected}, observed {observed}")]
+    HashMismatch {
+        /// Payload, chunk, manifest field, or record identity.
+        object: &'static str,
+        /// Expected lower-case SHA-256 value.
+        expected: String,
+        /// Observed lower-case SHA-256 value.
+        observed: String,
+    },
+
+    /// An envelope or manifest field disagreed with another authenticated field.
+    #[error("capture integrity field `{field}` mismatch: expected {expected}, observed {observed}")]
+    FieldMismatch {
+        /// Stable field name.
+        field: &'static str,
+        /// Expected representation.
+        expected: String,
+        /// Observed representation.
+        observed: String,
+    },
+
+    /// A file name contained a path separator, parent component, or unexpected name.
+    #[error("invalid capture object file name `{name}`")]
+    InvalidFileName {
+        /// Rejected name.
+        name: String,
+    },
+
+    /// A manifest references a chunk that is absent.
+    #[error("capture manifest references missing chunk `{file_name}`")]
+    MissingChunk {
+        /// Referenced chunk file.
+        file_name: String,
+    },
+
+    /// A record with exactly the same identity was already captured.
+    #[error("duplicate transport record identity `{record_id}`")]
+    DuplicateRecord {
+        /// SHA-256 identity key.
+        record_id: String,
+    },
+
+    /// The same record identity was observed with different payload bytes.
+    #[error(
+        "transport record identity `{record_id}` already exists with payload {existing_payload_hash}, not {new_payload_hash}"
+    )]
+    IdentityConflict {
+        /// SHA-256 identity key.
+        record_id: String,
+        /// Previously committed payload hash.
+        existing_payload_hash: String,
+        /// New payload hash.
+        new_payload_hash: String,
+    },
+
+    /// A temporary file indicates interrupted finalization.
+    #[error("incomplete capture temporary file `{file_name}`")]
+    IncompleteTemporaryWrite {
+        /// Temporary file name.
+        file_name: String,
+    },
+
+    /// A finalized chunk has no referencing manifest.
+    #[error("orphan capture chunk `{file_name}` has no manifest")]
+    OrphanChunk {
+        /// Orphan chunk file name.
+        file_name: String,
+    },
+}
+
+impl CaptureError {
+    /// Builds an I/O error without discarding its source.
+    #[must_use]
+    pub fn io(operation: &'static str, path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            operation,
+            path: path.into(),
+            source,
+        }
+    }
+
+    /// Returns a stable diagnostic category.
+    #[must_use]
+    pub const fn category(&self) -> CaptureErrorCategory {
+        match self {
+            Self::Domain(_) | Self::InvalidFileName { .. } => CaptureErrorCategory::Validation,
+            Self::UnsupportedVersion { .. } => CaptureErrorCategory::UnsupportedVersion,
+            Self::DuplicateRecord { .. } | Self::IdentityConflict { .. } => {
+                CaptureErrorCategory::Duplicate
+            }
+            Self::IncompleteTemporaryWrite { .. } | Self::OrphanChunk { .. } => {
+                CaptureErrorCategory::IncompleteWrite
+            }
+            Self::Io { .. } | Self::StorageFailure { .. } | Self::ImmutableObjectExists { .. } => {
+                CaptureErrorCategory::Storage
+            }
+            Self::InvalidMagic
+            | Self::MalformedLength { .. }
+            | Self::JsonEncode { .. }
+            | Self::JsonParse { .. }
+            | Self::HashMismatch { .. }
+            | Self::FieldMismatch { .. }
+            | Self::MissingChunk { .. } => CaptureErrorCategory::Integrity,
+        }
+    }
+}

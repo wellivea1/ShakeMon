@@ -18,23 +18,23 @@ The archived GlobalQuake 0.11.0 codebase is used as a behavioral baseline, produ
 
 ## Canonical documents
 
-The split documents are canonical. [`FULL_PLAN.md`](FULL_PLAN.md) is generated for convenient reading and must not be edited directly.
+The split documents are canonical. [`FULL_PLAN.md`](../FULL_PLAN.md) is generated for convenient reading and must not be edited directly.
 
-- [`AGENTS.md`](AGENTS.md) — standing instructions and evidence rules for coding agents
-- [`GOAL_PROMPT.md`](GOAL_PROMPT.md) — repository-level prompt for beginning or resuming a bounded milestone
-- [`docs/01-direction-and-architecture.md`](docs/01-direction-and-architecture.md) — direction, GlobalQuake findings, dataflow, deployment shape, and product contracts
-- [`docs/02-evaluation-goals.md`](docs/02-evaluation-goals.md) — gate classes, latency clocks, scientific metrics, corpus, reference policy, and statistics
-- [`docs/03-iterative-build-plan.md`](docs/03-iterative-build-plan.md) — iteration sequence, exit gates, vertical slices, and agent-ready goal prompts
-- [`docs/04-technical-references.md`](docs/04-technical-references.md) — standards, operational evidence, repositories, papers, and cautions
-- [`docs/05-licensing-and-governance.md`](docs/05-licensing-and-governance.md) — licensing strategies, provenance, release stages, privacy, security, and claim control
-- [`docs/06-risks-and-open-questions.md`](docs/06-risks-and-open-questions.md) — risk register and decisions requiring measurements or ADRs
-- [`docs/07-experimental-ideas.md`](docs/07-experimental-ideas.md) — bounded challenger experiments with promote/continue/kill rules
+- [`AGENTS.md`](../AGENTS.md) — standing instructions and evidence rules for coding agents
+- [`GOAL_PROMPT.md`](../GOAL_PROMPT.md) — repository-level prompt for beginning or resuming a bounded milestone
+- [`docs/01-direction-and-architecture.md`](01-direction-and-architecture.md) — direction, GlobalQuake findings, dataflow, deployment shape, and product contracts
+- [`docs/02-evaluation-goals.md`](02-evaluation-goals.md) — gate classes, latency clocks, scientific metrics, corpus, reference policy, and statistics
+- [`docs/03-iterative-build-plan.md`](03-iterative-build-plan.md) — iteration sequence, exit gates, vertical slices, and agent-ready goal prompts
+- [`docs/04-technical-references.md`](04-technical-references.md) — standards, operational evidence, repositories, papers, and cautions
+- [`docs/05-licensing-and-governance.md`](05-licensing-and-governance.md) — licensing strategies, provenance, release stages, privacy, security, and claim control
+- [`docs/06-risks-and-open-questions.md`](06-risks-and-open-questions.md) — risk register and decisions requiring measurements or ADRs
+- [`docs/07-experimental-ideas.md`](07-experimental-ideas.md) — bounded challenger experiments with promote/continue/kill rules
 - [`REVIEW_NOTES.md`](REVIEW_NOTES.md) — findings and changes from the latest technical review
 
 ## Current project state and working records
 
 - [`STATUS.md`](STATUS.md) — current iteration, gate evidence, blockers, and next bounded action
-- [`adrs/`](adrs/README.md) — architecture decision records
+- [`adrs/`](../adrs/README.md) — architecture decision records
 - [`experiments/`](experiments/README.md) — preregistered challenger experiments
 - [`reports/`](reports/README.md) — benchmark, prospective, regression, and incident reports
 
@@ -73,4 +73,4 @@ A visually impressive application without this structure is not evidence of earl
 
 ## Current status
 
-No implementation performance is asserted by these documents. The first coding milestone is Iteration 0 in [`docs/03-iterative-build-plan.md`](docs/03-iterative-build-plan.md): charter, rights/provenance strategy, threat/privacy model, measured regional data audit, and architecture decisions.
+No implementation performance is asserted by these documents. The first coding milestone is Iteration 0 in [`docs/03-iterative-build-plan.md`](03-iterative-build-plan.md): charter, rights/provenance strategy, threat/privacy model, measured regional data audit, and architecture decisions.
