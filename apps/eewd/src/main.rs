@@ -11,7 +11,7 @@ use clap::Parser;
 use eew_capture::FilesystemCaptureStorage;
 use eew_core::{
     ConfigValidationContext, GroundworkPipeline, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
-    ValidatedConfig, find_repository_root,
+    ValidatedConfig, build_groundwork_runtime, find_repository_root,
 };
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -31,8 +31,7 @@ struct Cli {
     dry_run: bool,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     if let Err(error) = initialize_tracing() {
         let _write_outcome = writeln!(
             io::stderr(),
@@ -41,7 +40,20 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse();
-    match run(cli).await {
+    let runtime = match build_groundwork_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(
+                component = "eewd",
+                release_stage = RELEASE_STAGE_ID,
+                error_category = "runtime_initialization",
+                error = %error,
+                "could not build R0 async runtime"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(

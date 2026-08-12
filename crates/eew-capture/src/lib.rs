@@ -9,11 +9,12 @@ mod manifest;
 mod storage;
 
 pub use envelope::{
-    CAPTURE_FORMAT_VERSION, MAX_CAPTURE_PAYLOAD_BYTES, decode_envelope, encode_envelope,
+    CAPTURE_ENVELOPE_PREFIX_BYTES, CAPTURE_FORMAT_VERSION, MAX_CAPTURE_HEADER_BYTES,
+    MAX_CAPTURE_PAYLOAD_BYTES, decode_envelope, encode_envelope,
 };
 pub use error::{CaptureError, CaptureErrorCategory};
 pub use manifest::{
-    CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION, VerifiedCapture,
-    verify_capture_directory, verify_manifest_file,
+    CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION, MAX_CAPTURE_MANIFEST_BYTES,
+    VerifiedCapture, verify_capture_directory, verify_manifest_file,
 };
 pub use storage::{CaptureStorage, FilesystemCaptureStorage};

@@ -12,9 +12,11 @@ use crate::{
 /// The only manifest schema version currently supported.
 pub const MANIFEST_FORMAT_VERSION: u16 = 1;
 
+/// Maximum serialized manifest length accepted by format 1 (64 KiB).
+pub const MAX_CAPTURE_MANIFEST_BYTES: usize = 64 * 1024;
+
 const CHUNK_SUFFIX: &str = ".eewc";
 const MANIFEST_SUFFIX: &str = ".manifest.json";
-const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -221,7 +223,7 @@ pub fn verify_manifest_file(
         });
     }
     let manifest_bytes = storage.read(manifest_file)?;
-    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+    if manifest_bytes.len() > MAX_CAPTURE_MANIFEST_BYTES {
         return Err(CaptureError::MalformedLength {
             reason: "manifest exceeds the 64 KiB limit",
         });

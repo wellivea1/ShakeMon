@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use eew_capture::{CaptureError, CaptureReceipt, CaptureStorage, CaptureWriter};
+use eew_capture::{
+    CaptureError, CaptureReceipt, CaptureStorage, CaptureWriter, MAX_CAPTURE_PAYLOAD_BYTES,
+};
 use eew_domain::RawTransportRecord;
 use thiserror::Error;
 use tokio::{
@@ -8,7 +10,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::{GroundworkHealth, HealthStatus};
+use crate::{
+    GroundworkHealth, HealthStatus,
+    config::{MAX_CHANNEL_CAPACITY, MAX_QUEUED_PAYLOAD_BYTES},
+};
 
 /// Stable error classes for bounded pipeline diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,9 +56,49 @@ pub enum PipelineError {
         /// Rejected queue capacity.
         capacity: usize,
     },
+    /// A caller bypassed configuration validation with too many queue slots.
+    #[error("bounded capture queue capacity {capacity} exceeds implementation limit {maximum}")]
+    CapacityExceedsLimit {
+        /// Rejected queue capacity.
+        capacity: usize,
+        /// Maximum supported queue capacity.
+        maximum: usize,
+    },
     /// A caller bypassed configuration validation with an unusable payload limit.
     #[error("configured maximum payload length must be greater than zero")]
     InvalidPayloadLimit,
+    /// A caller bypassed configuration validation with a payload limit above format 1.
+    #[error("configured maximum payload length {configured} exceeds format limit {maximum}")]
+    PayloadLimitExceedsFormat {
+        /// Rejected payload limit.
+        configured: usize,
+        /// Maximum payload length accepted by the capture format.
+        maximum: usize,
+    },
+    /// The queue/payload product cannot be represented on this platform.
+    #[error(
+        "queue payload capacity overflow for {capacity} slots and {max_payload_bytes} bytes per payload"
+    )]
+    QueuePayloadCapacityOverflow {
+        /// Configured queue slots.
+        capacity: usize,
+        /// Configured maximum payload length.
+        max_payload_bytes: usize,
+    },
+    /// A caller bypassed the maximum queued-payload admission policy.
+    #[error(
+        "queue payload capacity {queued_payload_bytes} bytes exceeds limit {maximum} bytes ({capacity} slots at {max_payload_bytes} bytes)"
+    )]
+    QueuePayloadBudgetExceeded {
+        /// Configured queue slots.
+        capacity: usize,
+        /// Configured maximum payload length.
+        max_payload_bytes: usize,
+        /// Product of the two configured values.
+        queued_payload_bytes: usize,
+        /// Maximum admitted product.
+        maximum: usize,
+    },
     /// `try_send` found the bounded queue full; the record was not accepted.
     #[error("bounded capture queue is full at configured capacity {capacity}")]
     Backpressure {
@@ -96,9 +141,12 @@ impl PipelineError {
     #[must_use]
     pub const fn category(&self) -> PipelineErrorCategory {
         match self {
-            Self::InvalidCapacity { .. } | Self::InvalidPayloadLimit => {
-                PipelineErrorCategory::Validation
-            }
+            Self::InvalidCapacity { .. }
+            | Self::CapacityExceedsLimit { .. }
+            | Self::InvalidPayloadLimit
+            | Self::PayloadLimitExceedsFormat { .. }
+            | Self::QueuePayloadCapacityOverflow { .. }
+            | Self::QueuePayloadBudgetExceeded { .. } => PipelineErrorCategory::Validation,
             Self::Backpressure { .. } => PipelineErrorCategory::Backpressure,
             Self::ChannelClosed | Self::ResponseClosed | Self::ShutdownAcknowledgementClosed => {
                 PipelineErrorCategory::ChannelClosed
@@ -211,8 +259,34 @@ impl GroundworkPipeline {
         if capacity == 0 {
             return Err(PipelineError::InvalidCapacity { capacity });
         }
+        if capacity > MAX_CHANNEL_CAPACITY {
+            return Err(PipelineError::CapacityExceedsLimit {
+                capacity,
+                maximum: MAX_CHANNEL_CAPACITY,
+            });
+        }
         if max_payload_bytes == 0 {
             return Err(PipelineError::InvalidPayloadLimit);
+        }
+        if max_payload_bytes > MAX_CAPTURE_PAYLOAD_BYTES {
+            return Err(PipelineError::PayloadLimitExceedsFormat {
+                configured: max_payload_bytes,
+                maximum: MAX_CAPTURE_PAYLOAD_BYTES,
+            });
+        }
+        let queued_payload_bytes = capacity.checked_mul(max_payload_bytes).ok_or(
+            PipelineError::QueuePayloadCapacityOverflow {
+                capacity,
+                max_payload_bytes,
+            },
+        )?;
+        if queued_payload_bytes > MAX_QUEUED_PAYLOAD_BYTES {
+            return Err(PipelineError::QueuePayloadBudgetExceeded {
+                capacity,
+                max_payload_bytes,
+                queued_payload_bytes,
+                maximum: MAX_QUEUED_PAYLOAD_BYTES,
+            });
         }
         let (sender, receiver) = mpsc::channel(capacity);
         let health = Arc::new(Mutex::new(HealthState {
@@ -415,6 +489,28 @@ mod tests {
         assert!(matches!(
             error,
             PipelineError::InvalidCapacity { capacity: 0 }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_start_enforces_queue_payload_admission_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let pipeline = GroundworkPipeline::start(storage.clone(), 16, 16 * 1024 * 1024)?;
+        pipeline.shutdown().await?;
+
+        let error = GroundworkPipeline::start(storage, 17, 16 * 1024 * 1024)
+            .err()
+            .ok_or("over-budget pipeline unexpectedly started")?;
+        assert!(matches!(
+            error,
+            PipelineError::QueuePayloadBudgetExceeded {
+                queued_payload_bytes: 285_212_672,
+                maximum: 268_435_456,
+                ..
+            }
         ));
         Ok(())
     }

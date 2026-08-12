@@ -9,7 +9,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use eew_core::{
     ConfigValidationContext, ManualClock, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ValidatedConfig,
-    find_repository_root, run_doctor, run_fixture_capture, run_fixture_verify,
+    build_groundwork_runtime, find_repository_root, run_doctor, run_fixture_capture,
+    run_fixture_verify,
 };
 use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use serde::Serialize;
@@ -103,39 +104,48 @@ enum CommandStatus {
     Failure,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(&cli).await {
+    let runtime = match build_groundwork_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return write_command_failure(&cli, &format!("build R0 async runtime: {error}"));
+        }
+    };
+    match runtime.block_on(run(&cli)) {
         Ok(CommandStatus::Success) => ExitCode::SUCCESS,
         Ok(CommandStatus::Failure) => ExitCode::FAILURE,
         Err(error) => {
             let message = format!("{error:#}");
-            let write_result = if cli.json {
-                write_json_to(
-                    io::stderr().lock(),
-                    &ErrorOutput {
-                        schema_version: "eewctl.error/1",
-                        release_stage: RELEASE_STAGE_ID,
-                        status: "error",
-                        error_category: "command_failed",
-                        message: &message,
-                        warning_capability: false,
-                    },
-                )
-            } else {
-                writeln!(
-                    io::stderr().lock(),
-                    "error [{RELEASE_STAGE_LABEL}]: {message}"
-                )
-                .map_err(anyhow::Error::from)
-            };
-            if write_result.is_err() {
-                return ExitCode::FAILURE;
-            }
-            ExitCode::FAILURE
+            write_command_failure(&cli, &message)
         }
     }
+}
+
+fn write_command_failure(cli: &Cli, message: &str) -> ExitCode {
+    let write_result = if cli.json {
+        write_json_to(
+            io::stderr().lock(),
+            &ErrorOutput {
+                schema_version: "eewctl.error/1",
+                release_stage: RELEASE_STAGE_ID,
+                status: "error",
+                error_category: "command_failed",
+                message,
+                warning_capability: false,
+            },
+        )
+    } else {
+        writeln!(
+            io::stderr().lock(),
+            "error [{RELEASE_STAGE_LABEL}]: {message}"
+        )
+        .map_err(anyhow::Error::from)
+    };
+    if write_result.is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::FAILURE
 }
 
 async fn run(cli: &Cli) -> Result<CommandStatus> {

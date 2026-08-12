@@ -41,9 +41,12 @@ availability, or operational qualification.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
 
-The initial deployment shape is a modular monolith. There is no broker,
-database cluster, microservice topology, plugin framework, or production
-provider adapter.
+The initial deployment shape is a single-host modular monolith. Its current
+capture queue has explicit backpressure, a 256 MiB payload-slot admission
+ceiling, two async executor threads, and one serial persistence consumer. These
+are software safety bounds, not throughput, latency, or operational capacity
+claims. There is no broker, database cluster, microservice topology, plugin
+framework, or production provider adapter.
 
 ## Quick start
 

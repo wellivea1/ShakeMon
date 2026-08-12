@@ -9,6 +9,7 @@ use std::{
 
 mod provenance;
 mod provider_audit;
+mod workload;
 
 fn main() {
     let code = match run() {
@@ -39,6 +40,7 @@ fn run() -> Result<(), TaskError> {
         }
         "provider-audit" => provider_audit::run(&root, arguments),
         "provenance" => provenance::run(&root, arguments),
+        "workload" => workload::run(&root, arguments),
         _ => Err(TaskError::Usage),
     }
 }
@@ -192,6 +194,7 @@ enum TaskError {
     },
     Audit(String),
     Provenance(String),
+    Workload(String),
 }
 
 impl TaskError {
@@ -199,7 +202,7 @@ impl TaskError {
         match self {
             Self::CommandFailed { status, .. } => status.code().unwrap_or(1),
             Self::Usage | Self::WorkspaceRoot | Self::Io(_, _) | Self::Spawn { .. } => 2,
-            Self::Audit(_) | Self::Provenance(_) => 1,
+            Self::Audit(_) | Self::Provenance(_) | Self::Workload(_) => 1,
         }
     }
 }
@@ -208,7 +211,7 @@ impl fmt::Display for TaskError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => {
-                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provenance --output <internal/evidence/reports/file.json>")
+                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json>")
             }
             Self::WorkspaceRoot => formatter.write_str("could not resolve workspace root"),
             Self::Io(operation, source) => write!(formatter, "{operation}: {source}"),
@@ -224,6 +227,7 @@ impl fmt::Display for TaskError {
             }
             Self::Audit(message) => formatter.write_str(message),
             Self::Provenance(message) => formatter.write_str(message),
+            Self::Workload(message) => formatter.write_str(message),
         }
     }
 }

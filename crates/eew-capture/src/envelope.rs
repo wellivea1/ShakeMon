@@ -10,8 +10,12 @@ use eew_domain::{
 use crate::CaptureError;
 
 const MAGIC: [u8; 8] = *b"EEWCAP01";
-const PREFIX_LENGTH: usize = 8 + 2 + 4 + 8;
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Fixed byte length of the format-1 magic and integer prefix.
+pub const CAPTURE_ENVELOPE_PREFIX_BYTES: usize = 8 + 2 + 4 + 8;
+
+/// Maximum serialized metadata-header length accepted by format 1 (64 KiB).
+pub const MAX_CAPTURE_HEADER_BYTES: usize = 64 * 1024;
 
 /// The only capture-envelope version this reader and writer currently support.
 pub const CAPTURE_FORMAT_VERSION: u16 = 1;
@@ -139,7 +143,7 @@ pub fn encode_envelope(record: &RawTransportRecord) -> Result<EncodedEnvelope, C
         kind: "capture envelope header",
         source,
     })?;
-    if header_bytes.len() > MAX_HEADER_BYTES {
+    if header_bytes.len() > MAX_CAPTURE_HEADER_BYTES {
         return Err(CaptureError::MalformedLength {
             reason: "metadata header exceeds the 64 KiB limit",
         });
@@ -148,7 +152,7 @@ pub fn encode_envelope(record: &RawTransportRecord) -> Result<EncodedEnvelope, C
         u32::try_from(header_bytes.len()).map_err(|_| CaptureError::MalformedLength {
             reason: "metadata header length does not fit an unsigned 32-bit field",
         })?;
-    let capacity = PREFIX_LENGTH
+    let capacity = CAPTURE_ENVELOPE_PREFIX_BYTES
         .checked_add(header_bytes.len())
         .and_then(|value| value.checked_add(record.payload().len()))
         .ok_or(CaptureError::MalformedLength {
@@ -172,7 +176,7 @@ pub fn encode_envelope(record: &RawTransportRecord) -> Result<EncodedEnvelope, C
 
 /// Decodes and validates one format-1 envelope from an untrusted byte slice.
 pub fn decode_envelope(bytes: &[u8]) -> Result<DecodedEnvelope, CaptureError> {
-    if bytes.len() < PREFIX_LENGTH {
+    if bytes.len() < CAPTURE_ENVELOPE_PREFIX_BYTES {
         return Err(CaptureError::MalformedLength {
             reason: "input is shorter than the fixed prefix",
         });
@@ -195,7 +199,7 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<DecodedEnvelope, CaptureError> {
         usize::try_from(read_u32(bytes, 10)?).map_err(|_| CaptureError::MalformedLength {
             reason: "header length cannot be represented on this platform",
         })?;
-    if header_length > MAX_HEADER_BYTES {
+    if header_length > MAX_CAPTURE_HEADER_BYTES {
         return Err(CaptureError::MalformedLength {
             reason: "metadata header exceeds the 64 KiB limit",
         });
@@ -209,12 +213,11 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<DecodedEnvelope, CaptureError> {
             reason: "payload exceeds the format-1 16 MiB limit",
         });
     }
-    let header_end =
-        PREFIX_LENGTH
-            .checked_add(header_length)
-            .ok_or(CaptureError::MalformedLength {
-                reason: "header end overflowed platform limits",
-            })?;
+    let header_end = CAPTURE_ENVELOPE_PREFIX_BYTES
+        .checked_add(header_length)
+        .ok_or(CaptureError::MalformedLength {
+            reason: "header end overflowed platform limits",
+        })?;
     let payload_end =
         header_end
             .checked_add(payload_length)
@@ -226,12 +229,11 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<DecodedEnvelope, CaptureError> {
             reason: "declared lengths do not equal the complete input length",
         });
     }
-    let header_bytes =
-        bytes
-            .get(PREFIX_LENGTH..header_end)
-            .ok_or(CaptureError::MalformedLength {
-                reason: "metadata header is truncated",
-            })?;
+    let header_bytes = bytes.get(CAPTURE_ENVELOPE_PREFIX_BYTES..header_end).ok_or(
+        CaptureError::MalformedLength {
+            reason: "metadata header is truncated",
+        },
+    )?;
     let payload = bytes
         .get(header_end..payload_end)
         .ok_or(CaptureError::MalformedLength {

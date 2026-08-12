@@ -9,7 +9,12 @@ use thiserror::Error;
 use eew_capture::MAX_CAPTURE_PAYLOAD_BYTES;
 
 const CONFIG_SCHEMA_VERSION: u16 = 1;
-const MAX_CHANNEL_CAPACITY: usize = 4_096;
+
+/// Largest channel slot count accepted by configuration and direct construction.
+pub const MAX_CHANNEL_CAPACITY: usize = 4_096;
+
+/// Maximum payload bytes representable by every slot in the capture queue (256 MiB).
+pub const MAX_QUEUED_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Strict application configuration before validation and path resolution.
 #[derive(Clone, Debug, Deserialize)]
@@ -78,6 +83,7 @@ impl ConfigValidationContext {
 pub struct ValidatedConfig {
     channel_capacity: usize,
     max_payload_bytes: usize,
+    queued_payload_capacity_bytes: usize,
     capture_directory: PathBuf,
 }
 
@@ -121,6 +127,24 @@ impl ValidatedConfig {
                 format!("must be between 1 and {MAX_CAPTURE_PAYLOAD_BYTES}"),
             ));
         }
+        let queued_payload_capacity_bytes = raw
+            .runtime
+            .channel_capacity
+            .checked_mul(raw.capture.max_payload_bytes)
+            .ok_or_else(|| {
+                ConfigError::field(
+                    "runtime.channel_capacity * capture.max_payload_bytes",
+                    "product cannot be represented on this platform",
+                )
+            })?;
+        if queued_payload_capacity_bytes > MAX_QUEUED_PAYLOAD_BYTES {
+            return Err(ConfigError::field(
+                "runtime.channel_capacity * capture.max_payload_bytes",
+                format!(
+                    "product is {queued_payload_capacity_bytes} bytes; must not exceed {MAX_QUEUED_PAYLOAD_BYTES} bytes"
+                ),
+            ));
+        }
         if raw.provider.enabled {
             return Err(ConfigError::field(
                 "provider.enabled",
@@ -158,6 +182,7 @@ impl ValidatedConfig {
         Ok(Self {
             channel_capacity: raw.runtime.channel_capacity,
             max_payload_bytes: raw.capture.max_payload_bytes,
+            queued_payload_capacity_bytes,
             capture_directory,
         })
     }
@@ -172,6 +197,12 @@ impl ValidatedConfig {
     #[must_use]
     pub const fn max_payload_bytes(&self) -> usize {
         self.max_payload_bytes
+    }
+
+    /// Returns the maximum payload bytes represented by all configured queue slots.
+    #[must_use]
+    pub const fn queued_payload_capacity_bytes(&self) -> usize {
+        self.queued_payload_capacity_bytes
     }
 
     /// Returns the resolved capture directory.
@@ -366,7 +397,7 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{AppConfig, ConfigValidationContext, ValidatedConfig};
+    use super::{AppConfig, ConfigValidationContext, MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig};
 
     fn context() -> ConfigValidationContext {
         ConfigValidationContext::new(
@@ -394,6 +425,53 @@ mod tests {
         let validated = ValidatedConfig::validate(raw, &context())?;
         assert_eq!(validated.channel_capacity(), 8);
         assert_eq!(validated.max_payload_bytes(), 1024);
+        assert_eq!(validated.queued_payload_capacity_bytes(), 8 * 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_payload_admission_boundary_is_enforced() -> Result<(), Box<dyn std::error::Error>> {
+        let boundary: AppConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                [runtime]
+                channel_capacity = 16
+                [capture]
+                max_payload_bytes = 16777216
+                [capture.data_directory]
+                kind = "platform_data"
+                relative = "experimental-eew/capture"
+                [provider]
+                enabled = false
+            "#,
+        )?;
+        let validated = ValidatedConfig::validate(boundary, &context())?;
+        assert_eq!(
+            validated.queued_payload_capacity_bytes(),
+            MAX_QUEUED_PAYLOAD_BYTES
+        );
+
+        let over_budget: AppConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                [runtime]
+                channel_capacity = 17
+                [capture]
+                max_payload_bytes = 16777216
+                [capture.data_directory]
+                kind = "platform_data"
+                relative = "experimental-eew/capture"
+                [provider]
+                enabled = false
+            "#,
+        )?;
+        let error = ValidatedConfig::validate(over_budget, &context())
+            .expect_err("queue payload product above 256 MiB must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("runtime.channel_capacity * capture.max_payload_bytes")
+        );
         Ok(())
     }
 

@@ -7,10 +7,13 @@ publish.workspace = true
 description = "Cross-platform repository automation for the EEW groundwork workspace"
 
 [dependencies]
+eew-capture.workspace = true
+eew-core.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 time.workspace = true
 toml.workspace = true
 
