@@ -6,6 +6,8 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     str,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -68,7 +70,7 @@ fn run_earthscope_preflight(output: &Path) -> Result<(), TaskError> {
     ensure_new_output(output)?;
     let clock = SystemAuditClock::start();
     let started_at_utc = now_utc(&clock)?;
-    let (mut stream, address) = connect_earthscope()?;
+    let (mut stream, address) = connect_earthscope(&clock)?;
     configure_stream(&stream)?;
     let hello = negotiate_seedlink_v4(&mut stream, &clock)?;
     let info = query_registered_stream_info(&mut stream, &clock)?;
@@ -172,7 +174,7 @@ fn run_earthscope_inventory(output: &Path) -> Result<(), TaskError> {
     ensure_new_output(output)?;
     let clock = SystemAuditClock::start();
     let started_at_utc = now_utc(&clock)?;
-    let (mut stream, address) = connect_earthscope()?;
+    let (mut stream, address) = connect_earthscope(&clock)?;
     configure_stream(&stream)?;
     let hello = negotiate_seedlink_v4(&mut stream, &clock)?;
     let inventory = query_inventory_only(&mut stream, &clock)?;
@@ -252,12 +254,49 @@ fn write_json_evidence(output: &Path, value: &impl Serialize) -> Result<(), Task
         .map_err(|source| TaskError::Io("write audit evidence", source))
 }
 
-fn connect_earthscope() -> Result<(TcpStream, SocketAddr), TaskError> {
-    let addresses = (EARTHSCOPE_HOST, EARTHSCOPE_PORT)
-        .to_socket_addrs()
-        .map_err(|source| TaskError::Audit(format!("resolve provider endpoint: {source}")))?
-        .collect::<Vec<_>>();
-    connect_provider(&addresses)
+fn connect_earthscope(clock: &impl AuditClock) -> Result<(TcpStream, SocketAddr), TaskError> {
+    let remaining = ensure_before_deadline(clock)?;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let resolver = thread::Builder::new()
+        .name("provider-audit-dns".to_owned())
+        .spawn(move || {
+            let result = (EARTHSCOPE_HOST, EARTHSCOPE_PORT)
+                .to_socket_addrs()
+                .map(|addresses| addresses.collect::<Vec<_>>())
+                .map_err(|source| source.to_string());
+            drop(sender.send(result));
+        })
+        .map_err(|source| TaskError::Io("start deadline-bounded DNS resolver", source))?;
+    let addresses = match receiver.recv_timeout(remaining) {
+        Ok(result) => {
+            if resolver.join().is_err() {
+                return Err(TaskError::Audit(
+                    "provider DNS resolver thread panicked".to_owned(),
+                ));
+            }
+            result.map_err(|detail| {
+                TaskError::Audit(format!("resolve provider endpoint: {detail}"))
+            })?
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            drop(resolver);
+            return Err(TaskError::Audit(
+                "provider DNS resolution exceeded the registered deadline".to_owned(),
+            ));
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let panicked = resolver.join().is_err();
+            let detail = if panicked {
+                "resolver thread panicked"
+            } else {
+                "resolver channel closed without a result"
+            };
+            return Err(TaskError::Audit(format!(
+                "resolve provider endpoint: {detail}"
+            )));
+        }
+    };
+    connect_provider(&addresses, clock)
 }
 
 fn configure_stream(stream: &TcpStream) -> Result<(), TaskError> {
@@ -522,11 +561,15 @@ fn read_station_id(
         })
 }
 
-fn connect_provider(addresses: &[SocketAddr]) -> Result<(TcpStream, SocketAddr), TaskError> {
+fn connect_provider(
+    addresses: &[SocketAddr],
+    clock: &impl AuditClock,
+) -> Result<(TcpStream, SocketAddr), TaskError> {
     let address = *addresses
         .first()
         .ok_or_else(|| TaskError::Audit("provider endpoint resolved to no address".to_owned()))?;
-    let stream = TcpStream::connect_timeout(&address, IO_TIMEOUT)
+    let timeout = ensure_before_deadline(clock)?.min(IO_TIMEOUT);
+    let stream = TcpStream::connect_timeout(&address, timeout)
         .map_err(|source| TaskError::Audit(format!("connect to provider: {source}")))?;
     Ok((stream, address))
 }
@@ -1035,9 +1078,10 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::{
-        AUDIT_MAX_PAYLOAD_BYTES, AuditClock, INVENTORY_INFO_COMMAND, IO_TIMEOUT,
-        PREFLIGHT_INFO_COMMAND, TaskError, configure_stream, negotiate_seedlink_v4,
-        parse_seedlink_header, query_inventory_only, query_registered_stream_info,
+        AUDIT_MAX_PAYLOAD_BYTES, AUDIT_TIMEOUT, AuditClock, INVENTORY_INFO_COMMAND, IO_TIMEOUT,
+        PREFLIGHT_INFO_COMMAND, TaskError, configure_stream, ensure_before_deadline,
+        negotiate_seedlink_v4, parse_seedlink_header, query_inventory_only,
+        query_registered_stream_info,
     };
 
     const MATCHED_INFO: &[u8] = br#"{
@@ -1062,6 +1106,8 @@ mod tests {
 
     struct ManualAuditClock;
 
+    struct ExpiredAuditClock;
+
     impl AuditClock for ManualAuditClock {
         fn utc_now(&self) -> Result<OffsetDateTime, TaskError> {
             OffsetDateTime::from_unix_timestamp(1_700_000_000)
@@ -1070,6 +1116,17 @@ mod tests {
 
         fn elapsed(&self) -> Duration {
             Duration::from_millis(25)
+        }
+    }
+
+    impl AuditClock for ExpiredAuditClock {
+        fn utc_now(&self) -> Result<OffsetDateTime, TaskError> {
+            OffsetDateTime::from_unix_timestamp(1_700_000_000)
+                .map_err(|source| TaskError::Audit(format!("fixed UTC test clock: {source}")))
+        }
+
+        fn elapsed(&self) -> Duration {
+            AUDIT_TIMEOUT
         }
     }
 
@@ -1190,6 +1247,16 @@ mod tests {
         let parsed = parse_seedlink_header(header(512, 0), AUDIT_MAX_PAYLOAD_BYTES, false)?;
         assert_eq!(parsed.station_length, 0);
         Ok(())
+    }
+
+    #[test]
+    fn expired_observation_deadline_fails_before_network_work() {
+        let error = ensure_before_deadline(&ExpiredAuditClock)
+            .expect_err("expired audit deadline must fail");
+        assert_eq!(
+            error.to_string(),
+            "registered audit observation deadline expired"
+        );
     }
 
     #[test]
