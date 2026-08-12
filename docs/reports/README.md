@@ -1,0 +1,8 @@
+# Benchmark, Regression, Prospective, and Incident Reports
+
+Use:
+
+- [`../templates/BENCHMARK_REPORT_TEMPLATE.md`](../templates/BENCHMARK_REPORT_TEMPLATE.md)
+- [`../templates/INCIDENT_REPORT_TEMPLATE.md`](../templates/INCIDENT_REPORT_TEMPLATE.md)
+
+Machine-readable gate results should live beside or be linked from the human-readable report. Never replace a prior report in place.
