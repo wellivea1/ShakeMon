@@ -21,3 +21,9 @@ pub use fixture::{
 };
 pub use health::{GroundworkHealth, HealthStatus};
 pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
+
+/// Stable machine-readable identifier for the currently authorized release stage.
+pub const RELEASE_STAGE_ID: &str = "r0_offline_research";
+
+/// Human-readable label for the currently authorized release stage.
+pub const RELEASE_STAGE_LABEL: &str = "R0 - offline research";

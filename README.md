@@ -7,6 +7,8 @@ earthquake early warning research program.
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
 Nothing here provides earthquake warnings or is qualified for safety decisions.
+The authorized release stage is **R0 - offline research** for project researchers
+and research operators.
 Use official native alerts as the primary source where available.
 
 The implemented path is deliberately non-scientific:

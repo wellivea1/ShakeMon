@@ -8,8 +8,8 @@ use std::{
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use eew_core::{
-    ConfigValidationContext, ManualClock, ValidatedConfig, find_repository_root, run_doctor,
-    run_fixture_capture, run_fixture_verify,
+    ConfigValidationContext, ManualClock, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ValidatedConfig,
+    find_repository_root, run_doctor, run_fixture_capture, run_fixture_verify,
 };
 use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use serde::Serialize;
@@ -22,7 +22,7 @@ const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
 #[command(
     name = "eewctl",
     version,
-    about = "Local diagnostics for synthetic experimental EEW groundwork; no warning capability"
+    about = "R0 offline-research diagnostics for synthetic EEW groundwork; no warning capability"
 )]
 struct Cli {
     /// Emit a versioned JSON object instead of human-readable text.
@@ -78,6 +78,7 @@ enum FixtureCommand {
 #[derive(Serialize)]
 struct ConfigValidationOutput {
     schema_version: &'static str,
+    release_stage: &'static str,
     status: &'static str,
     channel_capacity: usize,
     max_payload_bytes: usize,
@@ -90,6 +91,7 @@ struct ConfigValidationOutput {
 #[derive(Serialize)]
 struct ErrorOutput<'a> {
     schema_version: &'static str,
+    release_stage: &'static str,
     status: &'static str,
     error_category: &'static str,
     message: &'a str,
@@ -114,6 +116,7 @@ async fn main() -> ExitCode {
                     io::stderr().lock(),
                     &ErrorOutput {
                         schema_version: "eewctl.error/1",
+                        release_stage: RELEASE_STAGE_ID,
                         status: "error",
                         error_category: "command_failed",
                         message: &message,
@@ -121,7 +124,11 @@ async fn main() -> ExitCode {
                     },
                 )
             } else {
-                writeln!(io::stderr().lock(), "error: {message}").map_err(anyhow::Error::from)
+                writeln!(
+                    io::stderr().lock(),
+                    "error [{RELEASE_STAGE_LABEL}]: {message}"
+                )
+                .map_err(anyhow::Error::from)
             };
             if write_result.is_err() {
                 return ExitCode::FAILURE;
@@ -142,6 +149,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let config = ValidatedConfig::load(&cli.config, &context)?;
             let output = ConfigValidationOutput {
                 schema_version: "eewctl.config.validate/1",
+                release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 channel_capacity: config.channel_capacity(),
                 max_payload_bytes: config.max_payload_bytes(),
@@ -152,7 +160,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             };
             write_output(cli.json, &output, || {
                 format!(
-                    "configuration valid; capture directory: {}; provider connections: disabled; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; provider connections: disabled; warning capability: none",
                     config.capture_directory().display()
                 )
             })?;
@@ -184,7 +192,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let result = run_fixture_capture(&config, &clock, FIXTURE_BYTES).await?;
             write_output(cli.json, &result, || {
                 format!(
-                    "synthetic fixture captured and byte-verified: chunk {}; no warning capability",
+                    "{RELEASE_STAGE_LABEL}; synthetic fixture captured and byte-verified: chunk {}; no warning capability",
                     result.capture.chunk_id
                 )
             })?;
@@ -198,7 +206,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let result = run_fixture_verify(config.capture_directory(), FIXTURE_BYTES)?;
             write_output(cli.json, &result, || {
                 format!(
-                    "verified {} capture(s); {} contain the exact synthetic fixture; no warning capability",
+                    "{RELEASE_STAGE_LABEL}; verified {} capture(s); {} contain the exact synthetic fixture; no warning capability",
                     result.verified_capture_count, result.fixture_payload_match_count
                 )
             })?;
@@ -220,7 +228,7 @@ fn apply_override(
 
 fn human_doctor(report: &eew_core::DoctorReport) -> String {
     let mut output = format!(
-        "doctor: {} (local software groundwork only; no warning capability)",
+        "{RELEASE_STAGE_LABEL}; doctor: {} (local software groundwork only; no warning capability)",
         report.status
     );
     for check in &report.checks {

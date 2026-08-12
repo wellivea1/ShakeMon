@@ -181,6 +181,7 @@ impl PipelineClient {
             .map_err(|_| PipelineError::HealthPoisoned)?;
         Ok(GroundworkHealth {
             schema_version: "eew.groundwork.health/1",
+            release_stage: crate::RELEASE_STAGE_ID,
             status: state.status,
             queue_capacity: self.capacity,
             accepted_records: state.accepted,
@@ -346,6 +347,8 @@ mod tests {
         TransportSessionId, UtcTimestamp,
     };
 
+    use crate::RELEASE_STAGE_ID;
+
     use super::{GroundworkPipeline, PipelineError};
 
     fn record(sequence: u64) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
@@ -378,6 +381,7 @@ mod tests {
         let client = pipeline.client();
         let receipt = client.submit(record(1)?).await?;
         let health = pipeline.shutdown().await?;
+        assert_eq!(health.release_stage, RELEASE_STAGE_ID);
         assert_eq!(health.accepted_records, 1);
         assert_eq!(health.captured_records, 1);
         assert!(!receipt.chunk_id.is_empty());

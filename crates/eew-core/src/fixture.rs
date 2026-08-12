@@ -7,13 +7,17 @@ use eew_domain::{
 };
 use serde::Serialize;
 
-use crate::{Clock, ClockError, GroundworkPipeline, PipelineError, ValidatedConfig};
+use crate::{
+    Clock, ClockError, GroundworkPipeline, PipelineError, RELEASE_STAGE_ID, ValidatedConfig,
+};
 
 /// Stable machine-readable output from the complete synthetic capture path.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct FixtureCaptureResult {
     /// Output schema identifier.
     pub schema_version: &'static str,
+    /// Currently authorized release stage.
+    pub release_stage: &'static str,
     /// Success state.
     pub status: &'static str,
     /// Explicit evidence boundary.
@@ -31,6 +35,8 @@ pub struct FixtureCaptureResult {
 pub struct FixtureVerificationResult {
     /// Output schema identifier.
     pub schema_version: &'static str,
+    /// Currently authorized release stage.
+    pub release_stage: &'static str,
     /// Success state.
     pub status: &'static str,
     /// Explicit evidence boundary.
@@ -91,6 +97,7 @@ pub async fn run_fixture_capture(
     }
     Ok(FixtureCaptureResult {
         schema_version: "eewctl.fixture.capture/1",
+        release_stage: RELEASE_STAGE_ID,
         status: "ok",
         synthetic: true,
         warning_capability: false,
@@ -122,6 +129,7 @@ pub fn run_fixture_verify(
     }
     Ok(FixtureVerificationResult {
         schema_version: "eewctl.fixture.verify/1",
+        release_stage: RELEASE_STAGE_ID,
         status: "ok",
         synthetic: true,
         warning_capability: false,
@@ -166,8 +174,8 @@ mod tests {
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 
     use crate::{
-        AppConfig, ConfigValidationContext, ManualClock, ValidatedConfig, run_fixture_capture,
-        run_fixture_verify,
+        AppConfig, ConfigValidationContext, ManualClock, RELEASE_STAGE_ID, ValidatedConfig,
+        run_fixture_capture, run_fixture_verify,
     };
 
     fn config(directory: &TempDir) -> Result<ValidatedConfig, Box<dyn std::error::Error>> {
@@ -208,10 +216,12 @@ mod tests {
         let first = run_fixture_capture(&config(&first_directory)?, &clock()?, payload).await?;
         let second = run_fixture_capture(&config(&second_directory)?, &clock()?, payload).await?;
         assert_eq!(first, second);
+        assert_eq!(first.release_stage, RELEASE_STAGE_ID);
         assert!(first.payload_bytes_equal);
 
         let verified = run_fixture_verify(first_directory.path(), payload)?;
         assert_eq!(verified.verified_capture_count, 1);
+        assert_eq!(verified.release_stage, RELEASE_STAGE_ID);
         assert_eq!(verified.fixture_payload_match_count, 1);
         Ok(())
     }

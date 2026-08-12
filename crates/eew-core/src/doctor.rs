@@ -7,7 +7,7 @@ use eew_capture::{
     verify_capture_directory,
 };
 
-use crate::{Clock, SystemClock, ValidatedConfig};
+use crate::{Clock, RELEASE_STAGE_ID, SystemClock, ValidatedConfig};
 
 /// Pass/fail state for one local prerequisite.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -52,6 +52,8 @@ pub struct BuildInfo {
 pub struct DoctorReport {
     /// Output schema identifier.
     pub schema_version: &'static str,
+    /// Currently authorized release stage.
+    pub release_stage: &'static str,
     /// Aggregate pass/fail string.
     pub status: &'static str,
     /// This is an experimental research implementation.
@@ -146,6 +148,7 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
     };
     DoctorReport {
         schema_version: "eewctl.doctor/1",
+        release_stage: RELEASE_STAGE_ID,
         status,
         experimental: true,
         warning_capability: false,
@@ -223,5 +226,19 @@ fn fail(name: &'static str, detail: impl Into<String>) -> DoctorCheck {
         name,
         status: CheckStatus::Fail,
         detail: detail.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::RELEASE_STAGE_ID;
+
+    use super::run_doctor;
+
+    #[test]
+    fn report_exposes_authorized_release_stage_even_when_a_check_fails() {
+        let report = run_doctor(Err("deliberately invalid test configuration".to_owned()));
+        assert_eq!(report.release_stage, RELEASE_STAGE_ID);
+        assert!(!report.passed());
     }
 }

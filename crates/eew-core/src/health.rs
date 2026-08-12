@@ -17,6 +17,8 @@ pub enum HealthStatus {
 pub struct GroundworkHealth {
     /// Machine-readable report schema.
     pub schema_version: &'static str,
+    /// Currently authorized release stage.
+    pub release_stage: &'static str,
     /// Aggregate local status.
     pub status: HealthStatus,
     /// Fixed queue capacity.

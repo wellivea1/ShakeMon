@@ -10,7 +10,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use eew_capture::FilesystemCaptureStorage;
 use eew_core::{
-    ConfigValidationContext, GroundworkPipeline, ValidatedConfig, find_repository_root,
+    ConfigValidationContext, GroundworkPipeline, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
+    ValidatedConfig, find_repository_root,
 };
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -18,7 +19,7 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 #[command(
     name = "eewd",
     version,
-    about = "Experimental synthetic groundwork daemon; not an earthquake warning service"
+    about = "R0 offline-research groundwork daemon; not an earthquake warning service"
 )]
 struct Cli {
     /// Strict TOML configuration file.
@@ -35,7 +36,7 @@ async fn main() -> ExitCode {
     if let Err(error) = initialize_tracing() {
         let _write_outcome = writeln!(
             io::stderr(),
-            "eewd startup failure: unable to initialize structured tracing: {error:#}"
+            "eewd startup failure [{RELEASE_STAGE_LABEL}]: unable to initialize structured tracing: {error:#}"
         );
         return ExitCode::FAILURE;
     }
@@ -45,6 +46,7 @@ async fn main() -> ExitCode {
         Err(error) => {
             tracing::error!(
                 component = "eewd",
+                release_stage = RELEASE_STAGE_ID,
                 error_category = "process_failure",
                 error = %format_args!("{error:#}"),
                 "experimental groundwork daemon failed"
@@ -82,6 +84,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     tracing::info!(
         component = "eewd",
+        release_stage = RELEASE_STAGE_ID,
         mode = if cli.dry_run { "dry_run" } else { "idle" },
         experimental = true,
         provider_connections_enabled = false,
@@ -99,6 +102,7 @@ async fn run(cli: Cli) -> Result<()> {
     let health = pipeline.shutdown().await?;
     tracing::info!(
         component = "eewd",
+        release_stage = RELEASE_STAGE_ID,
         status = ?health.status,
         accepted_records = health.accepted_records,
         captured_records = health.captured_records,
