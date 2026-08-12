@@ -1,7 +1,6 @@
 [files]
 extend-exclude = [
   "Cargo.lock",
-  "docs/Sources/",
   "internal/",
   "target/",
 ]

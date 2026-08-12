@@ -11,4 +11,6 @@
 # project contracts and operator evidence remain in this working repository.
 /AGENTS.md export-ignore
 /internal export-ignore
+/internal/** export-ignore
 /docs export-ignore
+/docs/** export-ignore
