@@ -11,3 +11,8 @@ Current groundwork evidence:
 
 - [`2026-08-12-groundwork-capture-evidence.md`](2026-08-12-groundwork-capture-evidence.md)
 - [`2026-08-12-groundwork-capture-evidence.json`](2026-08-12-groundwork-capture-evidence.json)
+
+Current Iteration 0 provider-audit evidence:
+
+- [`2026-08-12-earthscope-provider-audit-attempt.md`](2026-08-12-earthscope-provider-audit-attempt.md)
+- [`2026-08-12-earthscope-provider-audit-attempt.json`](2026-08-12-earthscope-provider-audit-attempt.json)

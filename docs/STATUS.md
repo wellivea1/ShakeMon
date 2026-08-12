@@ -3,8 +3,8 @@
 ## Current iteration
 
 - Iteration: 0 — charter, legal boundaries, data reality, and architecture decisions
-- Bounded milestone: cross-platform implementation foundation and synthetic,
-  auditable capture vertical slice — complete
+- Bounded milestone: versioned provider-audit protocol and first bounded
+  EarthScope preflight — complete with a negative inventory result
 - Owner: unassigned
 - Started: 2026-08-12
 - Last updated: 2026-08-12
@@ -14,7 +14,8 @@
 - Release stage: R0 — offline planning/research
 - Active region package: none selected
 - Active candidate lineage: none
-- Implemented capability: local synthetic opaque-byte capture and verification only
+- Implemented capability: local synthetic opaque-byte capture/verification and
+  an opt-in, no-retention Iteration 0 provider-audit probe
 - Unsupported tracks: all provider ingestion, waveform processing, scientific,
   alerting, distribution, and user-interface tracks
 - Qualification: no earthquake detector exists and no warning capability is claimed
@@ -34,29 +35,33 @@ component-only evidence. They do not upgrade the canonical verdicts above.
 
 ## Evidence produced in the latest session
 
-- Accepted architecture: [`../adrs/0001-groundwork-repository-architecture.md`](../adrs/0001-groundwork-repository-architecture.md)
-- Implementation commit: `cb3f7201ff06`
-- Human evidence report:
-  [`reports/2026-08-12-groundwork-capture-evidence.md`](reports/2026-08-12-groundwork-capture-evidence.md)
-- Machine-readable evidence:
-  [`reports/2026-08-12-groundwork-capture-evidence.json`](reports/2026-08-12-groundwork-capture-evidence.json)
-- Local clean-clone gate: `cargo xtask ci` passed on Windows x86-64 with Rust
-  1.97.0; 32 Rust tests passed, the clock-domain compile-fail doctest passed, and
-  four repository-tool tests passed
-- Synthetic fixture: 191 bytes survived capture/read-back exactly; duplicate,
-  corrupt, incomplete, unsupported-version, storage-failure, backpressure,
-  channel-closure, and graceful-shutdown cases are covered
-- Coverage: LCOV artifact generated locally; no coverage percentage is a
-  scientific correctness claim
-- Remote GitHub Actions matrix: configured and statically validated, but not run
-  during this session
+- Frozen protocol/probe commit: `a09d042fa708e09956b768f903fd01be49531d70`
+- Audit-boundary decision:
+  [`../adrs/0002-iteration-0-provider-audit-boundary.md`](../adrs/0002-iteration-0-provider-audit-boundary.md)
+- Registered protocol:
+  [`audits/provider-data-audit-v1.md`](audits/provider-data-audit-v1.md)
+- Human attempt report:
+  [`reports/2026-08-12-earthscope-provider-audit-attempt.md`](reports/2026-08-12-earthscope-provider-audit-attempt.md)
+- Machine-readable attempt record:
+  [`reports/2026-08-12-earthscope-provider-audit-attempt.json`](reports/2026-08-12-earthscope-provider-audit-attempt.json)
+- One connection negotiated SeedLink 4 and received the bounded `INFO STREAMS`
+  response, then failed because the exact registered station/stream/format was
+  not returned; no data request, retry, raw persistence, or credentials followed
+- Focused evidence before contact: five Rust parser tests, six Python repository
+  tool tests, warning-deny Clippy, documentation validation, `cargo deny`,
+  spelling, Markdown, and TOML checks passed
+- Full repository gate: `cargo xtask ci` passed on Windows x86-64 with Rust
+  1.97.0; 37 Rust tests, one compile-fail doctest, and six Python repository-tool
+  tests passed; clean-clone confirmation remains pending this session
+- Remote GitHub Actions matrix: still not observed
 
 ## Open blockers
 
 | Blocker | Type | Owner | Next evidence/decision |
 |---|---|---|---|
-| First region not selected | data/operations | unassigned | Measure public provider, station, channel, latency, continuity, metadata, truth-data, and terms for at least two candidates. |
-| Provider capture/retention/redistribution rights unknown | legal/data | unassigned | Complete provider terms and permission audit before live capture. |
+| First region not selected | data/operations | unassigned | The global IU preflight is not a regional audit; measure at least two region candidates only after inventory compatibility is proven. |
+| Exact EarthScope live inventory not reproduced | data/engineering | unassigned | Test matched and empty SeedLink 4 INFO responses locally, then register an inventory-only query before another contact. |
+| Provider retention/redistribution rights unknown | legal/data | unassigned | Access terms support the bounded preflight, but obtain provider/network-specific retention and redistribution evidence before raw capture. |
 | Project licensing strategy not selected | license/governance | unassigned | Build component/model/data/FTO inventory and decide through ADR; distribution remains blocked. |
 | Intended initial user and operator not selected | governance/operations | unassigned | Charter ADR defining research, closed pilot, and public scope. |
 | Hardware/storage budget not selected | operations | unassigned | Capture-rate and workload estimate after provider sampling. |
@@ -66,25 +71,28 @@ component-only evidence. They do not upgrade the canonical verdicts above.
 ## Standing lanes
 
 - Capture health: synthetic format-1 capture and integrity checks pass locally;
-  legally permitted live capture has not started
+  no provider payload entered or was retained by the capture path
 - Replay/CI health: deterministic fixture and clean-clone local gate pass; no
   decision ledger/replay engine exists and remote matrix results are pending
 - Security/dependency state: unsafe Rust forbidden; `cargo deny` passes with
   visible duplicate-version warnings for `syn` and `winnow`; threat model,
   licensing strategy, and parser fuzzing remain open
-- Provider changes: no provider inventory or monitoring exists yet
+- Provider changes: the current EarthScope DNS endpoint negotiated SeedLink 4;
+  the registered exact stream query failed before data transfer, so a usable
+  inventory and provider monitor still do not exist
 
 ## Risks changed
 
-The milestone reduces repository-bootstrap, time-domain-mixing, silent overwrite,
-and unbounded-queue risks for the synthetic path. Residual risks now explicitly
-include platform/filesystem crash durability, single-record chunk inefficiency,
-untrusted-parser fuzzing, unobserved remote CI, and unresolved licensing/provider
-rights. No scientific or latency risk has been reduced by this evidence.
+R7 access ambiguity narrowed enough to permit one respectful, no-retention
+EarthScope/GSN preflight; retention and redistribution remain unresolved. R16 now
+has a concrete negative compatibility/inventory observation: the endpoint and
+SeedLink 4 negotiation worked, but the exact registered INFO query did not.
+R1 remains insufficient evidence, and R2, R6, and R15 were not run because zero
+data packets were requested. No scientific or latency risk was reduced.
 
 ## Next bounded action
 
-Create the Iteration 0 data-audit protocol and collect a small, legally permitted
-real-time sample from the first candidate provider, recording packet arrival,
-stream identity, data age, channel class, continuity, and terms without
-implementing an earthquake detector.
+Add a deterministic local SeedLink 4 mock-server integration test for matched and
+empty `INFO STREAMS` responses, then pre-register a separate inventory-only query
+before any second provider contact. Do not add production ingestion, retain
+provider bytes, or begin scientific EEW work.

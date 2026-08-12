@@ -12,9 +12,12 @@ from pathlib import Path
 from typing import cast
 
 SCHEMA_VERSION = "eew.provider-audit-observation/1"
+ATTEMPT_SCHEMA_VERSION = "eew.provider-audit-attempt/1"
 PROTOCOL_VERSION = "eew.provider-audit-protocol/1"
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+GIT_COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 AUDIT_FILE_PATTERN = "*-provider-audit-observation.json"
+ATTEMPT_FILE_PATTERN = "*-provider-audit-attempt.json"
 
 
 def _object(
@@ -444,16 +447,186 @@ def validate_observation(value: object) -> list[str]:
     return failures
 
 
+def validate_attempt(value: object) -> list[str]:
+    """Return stable diagnostics for a failed provider-audit attempt record."""
+    failures: list[str] = []
+    if not isinstance(value, dict):
+        return ["$: expected object"]
+    root = cast(dict[str, object], value)
+    _exact_keys(
+        root,
+        {
+            "schema_version",
+            "recorded_at_utc",
+            "protocol_version",
+            "protocol_commit",
+            "audit_id",
+            "evidence_class",
+            "observation_mode",
+            "command",
+            "provider",
+            "registered_source",
+            "outcome",
+            "failure",
+            "execution",
+            "retention",
+            "risk_verdicts",
+            "qualification",
+            "next_bounded_action",
+        },
+        "$",
+        failures,
+    )
+    expected_scalars = {
+        "schema_version": ATTEMPT_SCHEMA_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+        "evidence_class": "component_only",
+        "observation_mode": "live_provider_preflight",
+        "outcome": "fail",
+    }
+    for key, expected in expected_scalars.items():
+        _expect(root.get(key), expected, f"$.{key}", failures)
+    _timestamp(_string(root, "recorded_at_utc", "$", failures), "$.recorded_at_utc", failures)
+    commit = _string(root, "protocol_commit", "$", failures)
+    if commit is not None and GIT_COMMIT_PATTERN.fullmatch(commit) is None:
+        failures.append("$.protocol_commit: expected full Git commit hash")
+    _string(root, "audit_id", "$", failures)
+    _string(root, "command", "$", failures)
+    _string(root, "next_bounded_action", "$", failures)
+
+    provider = _object(root, "provider", "$", failures)
+    if provider is not None:
+        expected_provider: dict[str, object] = {
+            "name": "EarthScope SeedLink Export Service",
+            "host": "rtserve.earthscope.org",
+            "port": 18000,
+            "seedlink_protocol": "4.0",
+        }
+        _exact_keys(provider, set(expected_provider), "$.provider", failures)
+        for key, expected_value in expected_provider.items():
+            _expect(provider.get(key), expected_value, f"$.provider.{key}", failures)
+
+    source = _object(root, "registered_source", "$", failures)
+    if source is not None:
+        expected_source: dict[str, object] = {
+            "station_id": "IU_ANMO",
+            "stream_id": "00_B_H_Z",
+            "format": "2",
+            "subformat": "D",
+            "maximum_data_packets": 4,
+        }
+        _exact_keys(source, set(expected_source), "$.registered_source", failures)
+        for key, expected_value in expected_source.items():
+            _expect(source.get(key), expected_value, f"$.registered_source.{key}", failures)
+
+    failure = _object(root, "failure", "$", failures)
+    if failure is not None:
+        _exact_keys(
+            failure,
+            {"stage", "category", "diagnostic", "interpretation"},
+            "$.failure",
+            failures,
+        )
+        _expect(
+            failure.get("stage"),
+            "info_stream_validation",
+            "$.failure.stage",
+            failures,
+        )
+        _expect(
+            failure.get("category"),
+            "registered_stream_not_observed",
+            "$.failure.category",
+            failures,
+        )
+        _expect(
+            failure.get("diagnostic"),
+            "INFO response omitted registered station",
+            "$.failure.diagnostic",
+            failures,
+        )
+        _string(failure, "interpretation", "$.failure", failures)
+
+    execution = _object(root, "execution", "$", failures)
+    if execution is not None:
+        expected_execution: dict[str, object] = {
+            "single_connection_attempted": True,
+            "seedlink_v4_negotiated": True,
+            "info_streams_response_received": True,
+            "data_request_sent": False,
+            "data_packets_observed": 0,
+            "retry_count": 0,
+            "observation_file_created": False,
+            "orchestrator_elapsed_seconds": 3,
+        }
+        _exact_keys(execution, set(expected_execution), "$.execution", failures)
+        for key, expected_value in expected_execution.items():
+            _expect(execution.get(key), expected_value, f"$.execution.{key}", failures)
+
+    retention = _object(root, "retention", "$", failures)
+    if retention is not None:
+        expected_retention: dict[str, object] = {
+            "raw_provider_payloads_persisted": False,
+            "raw_provider_payloads_committed": False,
+            "provider_info_payload_persisted": False,
+            "credentials_used": False,
+        }
+        _exact_keys(retention, set(expected_retention), "$.retention", failures)
+        for key, expected_value in expected_retention.items():
+            _expect(retention.get(key), expected_value, f"$.retention.{key}", failures)
+
+    risks = _object(root, "risk_verdicts", "$", failures)
+    if risks is not None:
+        expected_risks = {
+            "R1": "insufficient_evidence",
+            "R2": "not_run",
+            "R6": "not_run",
+            "R7": "partial_access_terms_only",
+            "R15": "not_run",
+            "R16": "negative_preflight",
+        }
+        _exact_keys(risks, set(expected_risks), "$.risk_verdicts", failures)
+        for key, expected in expected_risks.items():
+            _expect(risks.get(key), expected, f"$.risk_verdicts.{key}", failures)
+
+    qualification = _object(root, "qualification", "$", failures)
+    if qualification is not None:
+        qualification_keys = {
+            "earthquake_detector_exists",
+            "warning_capability",
+            "latency_claim",
+            "availability_claim",
+            "scientifically_qualified",
+            "operationally_qualified",
+        }
+        _exact_keys(qualification, qualification_keys, "$.qualification", failures)
+        for key in qualification_keys:
+            _expect(qualification.get(key), False, f"$.qualification.{key}", failures)
+    return failures
+
+
+def validate_provider_record(value: object) -> list[str]:
+    """Dispatch a provider evidence record to its versioned validator."""
+    if isinstance(value, dict) and value.get("schema_version") == ATTEMPT_SCHEMA_VERSION:
+        return validate_attempt(value)
+    return validate_observation(value)
+
+
 def validate_provider_audits(root: Path) -> list[str]:
     """Validate every committed provider-audit observation."""
     failures: list[str] = []
-    for path in sorted((root / "docs" / "reports").glob(AUDIT_FILE_PATTERN)):
+    report_root = root / "docs" / "reports"
+    paths = {
+        *report_root.glob(AUDIT_FILE_PATTERN),
+        *report_root.glob(ATTEMPT_FILE_PATTERN),
+    }
+    for path in sorted(paths):
         try:
             value: object = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
             failures.append(f"{path.relative_to(root)}: cannot read JSON: {error}")
             continue
-        for failure in validate_observation(value):
+        for failure in validate_provider_record(value):
             failures.append(f"{path.relative_to(root)}: {failure}")
     return failures
 
@@ -473,7 +646,7 @@ def main(arguments: list[str] | None = None) -> int:
         except (OSError, json.JSONDecodeError) as error:
             failures.append(f"{path}: cannot read JSON: {error}")
             continue
-        failures.extend(f"{path}: {failure}" for failure in validate_observation(value))
+        failures.extend(f"{path}: {failure}" for failure in validate_provider_record(value))
     if failures:
         for failure in failures:
             print(failure, file=sys.stderr)

@@ -5,6 +5,10 @@
 - Decision owners: initial maintainers
 - Related iteration/gates/risks: Iteration 0 standing capture, evidence, security, and documentation lanes; DP-1, DP-5, DP-14 groundwork; R5, R6, R7, R8, R12, R15
 - Supersedes: none
+- Partially superseded by:
+  [`ADR-0002`](0002-iteration-0-provider-audit-boundary.md), which permits only a
+  bounded, opt-in Iteration 0 audit instrument while retaining the production
+  provider-ingestion deferral
 
 ## Context
 
