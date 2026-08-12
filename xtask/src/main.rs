@@ -7,6 +7,7 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+mod capture_fuzz;
 mod fuzz_smoke;
 mod gates;
 mod provenance;

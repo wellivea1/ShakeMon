@@ -15,6 +15,6 @@ pub use envelope::{
 pub use error::{CaptureError, CaptureErrorCategory};
 pub use manifest::{
     CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION, MAX_CAPTURE_MANIFEST_BYTES,
-    VerifiedCapture, verify_capture_directory, verify_manifest_file,
+    VerifiedCapture, verify_capture_directory, verify_manifest_bytes, verify_manifest_file,
 };
 pub use storage::{CaptureStorage, FilesystemCaptureStorage};

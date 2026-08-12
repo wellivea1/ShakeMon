@@ -217,19 +217,44 @@ pub fn verify_manifest_file(
     storage: &dyn CaptureStorage,
     manifest_file: &str,
 ) -> Result<VerifiedCapture, CaptureError> {
-    if !manifest_file.ends_with(MANIFEST_SUFFIX) {
-        return Err(CaptureError::InvalidFileName {
-            name: manifest_file.to_owned(),
-        });
-    }
+    validate_manifest_file_name(manifest_file)?;
     let manifest_bytes = storage.read(manifest_file)?;
+    let manifest = parse_manifest_bytes(manifest_file, &manifest_bytes)?;
+    let chunk_file = manifest.chunk_file.clone();
+    let chunk_bytes = storage
+        .read_optional(&chunk_file)?
+        .ok_or(CaptureError::MissingChunk {
+            file_name: chunk_file,
+        })?;
+    verify_parsed_manifest(manifest_file, &manifest_bytes, manifest, &chunk_bytes)
+}
+
+/// Verifies untrusted format-1 manifest and referenced chunk bytes.
+///
+/// This is the storage-independent reader boundary. Callers that need missing-
+/// object classification should use [`verify_manifest_file`], which resolves the
+/// chunk named by the validated manifest before delegating to the same checks.
+pub fn verify_manifest_bytes(
+    manifest_file: &str,
+    manifest_bytes: &[u8],
+    chunk_bytes: &[u8],
+) -> Result<VerifiedCapture, CaptureError> {
+    let manifest = parse_manifest_bytes(manifest_file, manifest_bytes)?;
+    verify_parsed_manifest(manifest_file, manifest_bytes, manifest, chunk_bytes)
+}
+
+fn parse_manifest_bytes(
+    manifest_file: &str,
+    manifest_bytes: &[u8],
+) -> Result<ManifestV1, CaptureError> {
+    validate_manifest_file_name(manifest_file)?;
     if manifest_bytes.len() > MAX_CAPTURE_MANIFEST_BYTES {
         return Err(CaptureError::MalformedLength {
             reason: "manifest exceeds the 64 KiB limit",
         });
     }
     let probe: ManifestVersionProbe =
-        serde_json::from_slice(&manifest_bytes).map_err(|source| CaptureError::JsonParse {
+        serde_json::from_slice(manifest_bytes).map_err(|source| CaptureError::JsonParse {
             kind: "capture manifest version",
             source,
         })?;
@@ -241,7 +266,7 @@ pub fn verify_manifest_file(
         });
     }
     let manifest: ManifestV1 =
-        serde_json::from_slice(&manifest_bytes).map_err(|source| CaptureError::JsonParse {
+        serde_json::from_slice(manifest_bytes).map_err(|source| CaptureError::JsonParse {
             kind: "capture manifest",
             source,
         })?;
@@ -252,13 +277,31 @@ pub fn verify_manifest_file(
             supported: CAPTURE_FORMAT_VERSION,
         });
     }
-    let expected_manifest_file = format!("{}{MANIFEST_SUFFIX}", manifest.record_id);
+    let record_id = ContentHash::from_hex(&manifest.record_id)?;
+    let expected_manifest_file = format!("{}{MANIFEST_SUFFIX}", record_id.to_hex());
     compare_field("manifest_file", &expected_manifest_file, manifest_file)?;
-    let chunk_bytes = storage
-        .read_optional(&manifest.chunk_file)?
-        .ok_or_else(|| CaptureError::MissingChunk {
-            file_name: manifest.chunk_file.clone(),
-        })?;
+    let chunk_id = ContentHash::from_hex(&manifest.chunk_id)?;
+    let expected_chunk_file = format!("{}{CHUNK_SUFFIX}", chunk_id.to_hex());
+    compare_field("chunk_file", &expected_chunk_file, &manifest.chunk_file)?;
+    let _payload_hash = ContentHash::from_hex(&manifest.payload_sha256)?;
+    Ok(manifest)
+}
+
+fn validate_manifest_file_name(manifest_file: &str) -> Result<(), CaptureError> {
+    if !manifest_file.ends_with(MANIFEST_SUFFIX) {
+        return Err(CaptureError::InvalidFileName {
+            name: manifest_file.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_parsed_manifest(
+    manifest_file: &str,
+    manifest_bytes: &[u8],
+    manifest: ManifestV1,
+    chunk_bytes: &[u8],
+) -> Result<VerifiedCapture, CaptureError> {
     let chunk_size =
         u64::try_from(chunk_bytes.len()).map_err(|_| CaptureError::MalformedLength {
             reason: "chunk length does not fit an unsigned 64-bit manifest field",
@@ -268,7 +311,7 @@ pub fn verify_manifest_file(
         &manifest.chunk_size_bytes.to_string(),
         &chunk_size.to_string(),
     )?;
-    let chunk_hash = sha256(&chunk_bytes);
+    let chunk_hash = sha256(chunk_bytes);
     let expected_chunk_hash = ContentHash::from_hex(&manifest.chunk_id)?;
     if chunk_hash != expected_chunk_hash {
         return Err(CaptureError::HashMismatch {
@@ -277,10 +320,8 @@ pub fn verify_manifest_file(
             observed: chunk_hash.to_hex(),
         });
     }
-    let expected_chunk_file = format!("{}{CHUNK_SUFFIX}", manifest.chunk_id);
-    compare_field("chunk_file", &expected_chunk_file, &manifest.chunk_file)?;
 
-    let decoded = decode_envelope(&chunk_bytes)?;
+    let decoded = decode_envelope(chunk_bytes)?;
     compare_field(
         "record_id",
         &manifest.record_id,
@@ -307,7 +348,7 @@ pub fn verify_manifest_file(
         record_id: manifest.record_id,
         chunk_id: manifest.chunk_id,
         payload_sha256: manifest.payload_sha256,
-        manifest_sha256: sha256(&manifest_bytes).to_hex(),
+        manifest_sha256: sha256(manifest_bytes).to_hex(),
         chunk_file: manifest.chunk_file,
         manifest_file: manifest_file.to_owned(),
         payload_size_bytes: manifest.payload_size_bytes,
@@ -385,7 +426,8 @@ mod tests {
 
     use crate::{
         CaptureError, CaptureStorage, CaptureWriter, FilesystemCaptureStorage,
-        verify_capture_directory,
+        MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory, verify_manifest_bytes,
+        verify_manifest_file,
     };
 
     fn record(payload: &[u8]) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
@@ -424,6 +466,29 @@ mod tests {
             .expect_err("same identity with different bytes must fail");
         assert!(matches!(conflict, CaptureError::IdentityConflict { .. }));
         Ok(())
+    }
+
+    #[test]
+    fn byte_slice_verifier_matches_storage_verifier() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let receipt = CaptureWriter::new(storage.clone()).capture(&record(&[0, 1, 2, 255])?)?;
+        let manifest_bytes = storage.read(&receipt.manifest_file)?;
+        let chunk_bytes = storage.read(&receipt.chunk_file)?;
+
+        let verified =
+            verify_manifest_bytes(&receipt.manifest_file, &manifest_bytes, &chunk_bytes)?;
+        assert_eq!(verified.receipt(), &receipt);
+        assert_eq!(verified.record().payload(), [0, 1, 2, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn byte_slice_verifier_rejects_manifest_above_limit() {
+        let oversized = vec![b' '; MAX_CAPTURE_MANIFEST_BYTES + 1];
+        let error = verify_manifest_bytes("invalid.manifest.json", &oversized, &[])
+            .expect_err("oversized manifest must fail before JSON parsing");
+        assert!(matches!(error, CaptureError::MalformedLength { .. }));
     }
 
     #[test]
@@ -487,5 +552,13 @@ mod tests {
             .expect_err("storage fault must not look successful");
         assert_eq!(error.category().as_str(), "storage");
         Ok(())
+    }
+
+    #[test]
+    fn invalid_manifest_name_fails_before_storage_read() {
+        let storage = FailingStorage::default();
+        let error = verify_manifest_file(&storage, "not-a-manifest")
+            .expect_err("invalid name must fail before the injected read error");
+        assert!(matches!(error, CaptureError::InvalidFileName { .. }));
     }
 }

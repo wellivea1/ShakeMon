@@ -115,9 +115,19 @@ jobs:
         run: cargo deny --manifest-path fuzz/Cargo.toml check
 
   fuzz-sanitizer-linux:
-    name: fuzz-sanitizer-linux
+    name: fuzz-sanitizer-linux (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: provider_audit
+            max_len: 524292
+          - target: capture_envelope
+            max_len: 262144
+          - target: capture_manifest
+            max_len: 262144
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -126,15 +136,15 @@ jobs:
       - name: Install pinned cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Build AddressSanitizer fuzz target
-        run: cargo +nightly-2026-08-11 fuzz build provider_audit
+        run: cargo +nightly-2026-08-11 fuzz build ${{ matrix.target }}
       - name: Run bounded AddressSanitizer campaign
-        run: cargo +nightly-2026-08-11 fuzz run provider_audit -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
+        run: cargo +nightly-2026-08-11 fuzz run ${{ matrix.target }} -- -runs=100000 -max_len=${{ matrix.max_len }} -timeout=5 -rss_limit_mb=1024
       - name: Upload fuzz failure artifacts
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: provider-audit-fuzz-artifacts
-          path: fuzz/artifacts/provider_audit
+          name: ${{ matrix.target }}-fuzz-artifacts
+          path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: warn
           retention-days: 30
 
