@@ -7,6 +7,7 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+mod fuzz_smoke;
 mod gates;
 mod provenance;
 mod provider_audit;
@@ -40,6 +41,7 @@ fn run() -> Result<(), TaskError> {
             run_repository_lints(&root)
         }
         "provider-audit" => provider_audit::run(&root, arguments),
+        "fuzz" => fuzz_smoke::run(&root, arguments),
         "provenance" => provenance::run(&root, arguments),
         "workload" => workload::run(&root, arguments),
         "gates" => gates::run(&root, arguments),
@@ -48,7 +50,13 @@ fn run() -> Result<(), TaskError> {
 }
 
 fn run_fmt(root: &Path) -> Result<(), TaskError> {
-    run_command(root, cargo(), ["fmt", "--all", "--", "--check"], &[])
+    run_command(root, cargo(), ["fmt", "--all", "--", "--check"], &[])?;
+    run_command(
+        root,
+        cargo(),
+        ["fmt", "--manifest-path", "fuzz/Cargo.toml", "--", "--check"],
+        &[],
+    )
 }
 
 fn run_lint(root: &Path) -> Result<(), TaskError> {
@@ -66,6 +74,33 @@ fn run_lint(root: &Path) -> Result<(), TaskError> {
             "--workspace",
             "--all-targets",
             "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
+    )?;
+    run_command(
+        root,
+        cargo(),
+        [
+            "check",
+            "--manifest-path",
+            "fuzz/Cargo.toml",
+            "--all-targets",
+            "--locked",
+        ],
+        &[],
+    )?;
+    run_command(
+        root,
+        cargo(),
+        [
+            "clippy",
+            "--manifest-path",
+            "fuzz/Cargo.toml",
+            "--all-targets",
+            "--locked",
             "--",
             "-D",
             "warnings",
@@ -104,7 +139,13 @@ fn run_docs(root: &Path) -> Result<(), TaskError> {
 }
 
 fn run_deny(root: &Path) -> Result<(), TaskError> {
-    run_command(root, cargo(), ["deny", "check"], &[])
+    run_command(root, cargo(), ["deny", "check"], &[])?;
+    run_command(
+        root,
+        cargo(),
+        ["deny", "--manifest-path", "fuzz/Cargo.toml", "check"],
+        &[],
+    )
 }
 
 fn run_check(root: &Path) -> Result<(), TaskError> {
@@ -112,7 +153,12 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
     run_lint(root)?;
     run_test(root)?;
     run_docs(root)?;
-    run_deny(root)
+    run_deny(root)?;
+    run_fuzz_smoke(root)
+}
+
+fn run_fuzz_smoke(root: &Path) -> Result<(), TaskError> {
+    fuzz_smoke::run(root, [OsString::from("smoke")].into_iter())
 }
 
 fn run_repository_lints(root: &Path) -> Result<(), TaskError> {
@@ -198,6 +244,7 @@ enum TaskError {
     Provenance(String),
     Workload(String),
     Gates(String),
+    Fuzz(String),
 }
 
 impl TaskError {
@@ -205,7 +252,11 @@ impl TaskError {
         match self {
             Self::CommandFailed { status, .. } => status.code().unwrap_or(1),
             Self::Usage | Self::WorkspaceRoot | Self::Io(_, _) | Self::Spawn { .. } => 2,
-            Self::Audit(_) | Self::Provenance(_) | Self::Workload(_) | Self::Gates(_) => 1,
+            Self::Audit(_)
+            | Self::Provenance(_)
+            | Self::Workload(_)
+            | Self::Gates(_)
+            | Self::Fuzz(_) => 1,
         }
     }
 }
@@ -214,7 +265,7 @@ impl fmt::Display for TaskError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => {
-                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
+                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask fuzz smoke | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
             }
             Self::WorkspaceRoot => formatter.write_str("could not resolve workspace root"),
             Self::Io(operation, source) => write!(formatter, "{operation}: {source}"),
@@ -232,6 +283,7 @@ impl fmt::Display for TaskError {
             Self::Provenance(message) => formatter.write_str(message),
             Self::Workload(message) => formatter.write_str(message),
             Self::Gates(message) => formatter.write_str(message),
+            Self::Fuzz(message) => formatter.write_str(message),
         }
     }
 }

@@ -40,6 +40,8 @@ availability, or operational qualification.
   verification.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
+- `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
+  corpus; ordinary CI also runs its deterministic stable smoke harness.
 
 The initial deployment shape is a single-host modular monolith. Its current
 capture queue has explicit backpressure, a 256 MiB payload-slot admission
@@ -67,7 +69,7 @@ capture in one directory fails explicitly as a duplicate and does not overwrite
 the immutable first record.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
-`actionlint`, run the complete local gate with:
+`actionlint`, run the complete stable local gate with:
 
 ```text
 cargo xtask ci
@@ -79,14 +81,28 @@ The underlying Rust checks are:
 cargo fmt --all -- --check
 cargo check --workspace --all-targets --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 cargo nextest run --workspace --all-features --profile ci
 cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 cargo deny check
+cargo deny --manifest-path fuzz/Cargo.toml check
+cargo xtask fuzz smoke
 ```
 
 Default tests are deterministic, use no external network service, and do not
 contain provider-derived waveform data or credentials.
+
+The optional sanitizer target requires cargo-fuzz 0.13.2, the pinned
+`nightly-2026-08-11` toolchain, and an AddressSanitizer-capable host:
+
+```text
+cargo +nightly-2026-08-11 fuzz run provider_audit -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
+```
+
+This exercises only the bounded audit framing/INFO parser. It does not connect
+to a provider, parse waveform samples, or authorize production ingestion.
 
 ## Licensing and publication state
 

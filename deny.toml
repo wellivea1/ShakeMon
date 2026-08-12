@@ -21,7 +21,11 @@ allow = [
   "MIT",
   "Unicode-3.0",
 ]
-exceptions = []
+exceptions = [
+  # libfuzzer-sys vendors LLVM libFuzzer under NCSA and is linked only into the
+  # non-publishable sanitizer target. Keep this narrower than a global allowance.
+  { allow = ["NCSA"], crate = "libfuzzer-sys@0.4.13" },
+]
 
 [licenses.private]
 # Workspace crates are unpublished and intentionally have no invented license

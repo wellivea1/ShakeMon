@@ -5,17 +5,30 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    str,
     sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+use self::parser::{
+    DATA_MAX_PAYLOAD_BYTES as AUDIT_MAX_PAYLOAD_BYTES,
+    INFO_MAX_PAYLOAD_BYTES as AUDIT_MAX_INFO_BYTES, MAX_RESPONSE_LINE_BYTES, SeedLinkInfoStation,
+    SeedLinkInfoStream, parse_info_payload, parse_response_line, parse_seedlink_header,
+    parse_station_identifier,
+};
 use crate::TaskError;
+
+pub(crate) mod parser;
+
+impl From<parser::ParseError> for TaskError {
+    fn from(source: parser::ParseError) -> Self {
+        Self::Audit(source.to_string())
+    }
+}
 
 const AUDIT_SCHEMA_VERSION: &str = "eew.provider-audit-observation/1";
 const AUDIT_PROTOCOL_VERSION: &str = "eew.provider-audit-protocol/1";
@@ -29,8 +42,6 @@ const PREFLIGHT_INFO_COMMAND: &str = "INFO STREAMS IU_ANMO 00_B_H_Z.2D";
 const INVENTORY_INFO_COMMAND: &str = "INFO STREAMS IU_ANMO *";
 const USER_AGENT_COMMAND: &str = "USERAGENT eew-iteration0-audit/0.1";
 const AUDIT_MAX_PACKETS: usize = 4;
-const AUDIT_MAX_PAYLOAD_BYTES: usize = 65_536;
-const AUDIT_MAX_INFO_BYTES: usize = 262_144;
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(45);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -87,9 +98,15 @@ fn run_earthscope_preflight(output: &Path) -> Result<(), TaskError> {
         stream
             .read_exact(&mut header)
             .map_err(|source| TaskError::Audit(format!("read SeedLink header: {source}")))?;
-        let parsed_header = parse_seedlink_header(header, AUDIT_MAX_PAYLOAD_BYTES, true)?;
+        let parsed_header = parse_seedlink_header(&header, AUDIT_MAX_PAYLOAD_BYTES, true)
+            .map_err(|source| TaskError::Audit(source.to_string()))?;
         set_operation_timeout(&stream, &clock)?;
-        let station = read_station_id(&mut stream, parsed_header.station_length, "data packet")?;
+        let station = read_station_id(
+            &mut stream,
+            parsed_header.station_length,
+            true,
+            "data packet",
+        )?;
         if station != EARTHSCOPE_STATION {
             return Err(TaskError::Audit(format!(
                 "provider returned unregistered station `{station}`"
@@ -454,7 +471,8 @@ fn query_info(
     stream
         .read_exact(&mut header)
         .map_err(|source| TaskError::Audit(format!("read INFO packet header: {source}")))?;
-    let header = parse_seedlink_header(header, AUDIT_MAX_INFO_BYTES, false)?;
+    let header = parse_seedlink_header(&header, AUDIT_MAX_INFO_BYTES, false)
+        .map_err(|source| TaskError::Audit(source.to_string()))?;
     if header.format != 'J' || !matches!(header.subformat, 'I' | 'E') {
         return Err(TaskError::Audit(format!(
             "expected SeedLink INFO JI or JE packet, received {}{}",
@@ -462,7 +480,7 @@ fn query_info(
         )));
     }
     set_operation_timeout(stream, clock)?;
-    let station_id = read_station_id(stream, header.station_length, "INFO packet")?;
+    let station_id = read_station_id(stream, header.station_length, false, "INFO packet")?;
     if !station_id.is_empty() && station_id != EARTHSCOPE_STATION {
         return Err(TaskError::Audit(format!(
             "INFO response carried unexpected station `{station_id}`"
@@ -474,31 +492,8 @@ fn query_info(
         .read_exact(&mut payload)
         .map_err(|source| TaskError::Audit(format!("read INFO payload: {source}")))?;
     let received_at = clock.utc_now()?;
-    let parsed: SeedLinkInfo = serde_json::from_slice(&payload)
-        .map_err(|source| TaskError::Audit(format!("parse bounded INFO JSON: {source}")))?;
-    match (header.subformat, parsed.error.as_ref()) {
-        ('E', Some(error)) => {
-            return Err(TaskError::Audit(format!(
-                "provider INFO error {}: {}",
-                error.code, error.message
-            )));
-        }
-        ('E', None) => {
-            return Err(TaskError::Audit(
-                "provider INFO error packet omitted error details".to_owned(),
-            ));
-        }
-        ('I', Some(error)) => {
-            return Err(TaskError::Audit(format!(
-                "successful INFO packet carried error {}: {}",
-                error.code, error.message
-            )));
-        }
-        ('I', None) => {}
-        _ => {
-            return Err(TaskError::Audit("unsupported INFO packet state".to_owned()));
-        }
-    }
+    let parsed = parse_info_payload(&payload, AUDIT_MAX_INFO_BYTES, header.subformat)
+        .map_err(|source| TaskError::Audit(source.to_string()))?;
     Ok(InfoPacket {
         parsed,
         received_at,
@@ -546,19 +541,16 @@ fn parse_info_time(value: &str, field: &str) -> Result<OffsetDateTime, TaskError
 fn read_station_id(
     stream: &mut TcpStream,
     station_length: usize,
+    required: bool,
     context: &str,
 ) -> Result<String, TaskError> {
     let mut station_bytes = vec![0_u8; station_length];
     stream.read_exact(&mut station_bytes).map_err(|source| {
         TaskError::Audit(format!("read {context} station identifier: {source}"))
     })?;
-    str::from_utf8(&station_bytes)
+    parse_station_identifier(&station_bytes, station_length, required)
         .map(str::to_owned)
-        .map_err(|source| {
-            TaskError::Audit(format!(
-                "{context} station identifier is not UTF-8: {source}"
-            ))
-        })
+        .map_err(|source| TaskError::Audit(format!("{context} {source}")))
 }
 
 fn connect_provider(
@@ -631,46 +623,6 @@ fn send_expect_ok_before_deadline(
     }
 }
 
-fn parse_seedlink_header(
-    header: [u8; 17],
-    maximum_payload_bytes: usize,
-    station_required: bool,
-) -> Result<ParsedSeedLinkHeader, TaskError> {
-    if &header[0..2] != b"SE" {
-        return Err(TaskError::Audit("invalid SeedLink v4 signature".to_owned()));
-    }
-    let format = ascii_code(header[2], "format")?;
-    let subformat = ascii_code(header[3], "subformat")?;
-    let payload_length =
-        usize::try_from(u32::from_le_bytes(header[4..8].try_into().map_err(
-            |_| TaskError::Audit("invalid payload length field".to_owned()),
-        )?))
-        .map_err(|_| TaskError::Audit("payload length does not fit this platform".to_owned()))?;
-    if payload_length == 0 || payload_length > maximum_payload_bytes {
-        return Err(TaskError::Audit(format!(
-            "payload length {payload_length} is outside the registered bound"
-        )));
-    }
-    let sequence = u64::from_le_bytes(
-        header[8..16]
-            .try_into()
-            .map_err(|_| TaskError::Audit("invalid sequence field".to_owned()))?,
-    );
-    let station_length = usize::from(header[16]);
-    if (station_required && station_length == 0) || station_length > 64 {
-        return Err(TaskError::Audit(format!(
-            "station identifier length {station_length} is outside the registered bound"
-        )));
-    }
-    Ok(ParsedSeedLinkHeader {
-        format,
-        subformat,
-        payload_length,
-        sequence,
-        station_length,
-    })
-}
-
 fn send_command(stream: &mut TcpStream, command: &str) -> Result<(), TaskError> {
     stream
         .write_all(format!("{command}\r\n").as_bytes())
@@ -680,7 +632,7 @@ fn send_command(stream: &mut TcpStream, command: &str) -> Result<(), TaskError> 
 fn read_line(stream: &mut TcpStream) -> Result<String, TaskError> {
     let mut bytes = Vec::new();
     loop {
-        if bytes.len() >= 1024 {
+        if bytes.len() >= MAX_RESPONSE_LINE_BYTES {
             return Err(TaskError::Audit(
                 "provider response line exceeded 1024 bytes".to_owned(),
             ));
@@ -691,20 +643,12 @@ fn read_line(stream: &mut TcpStream) -> Result<String, TaskError> {
             .map_err(|source| TaskError::Audit(format!("read provider response: {source}")))?;
         bytes.push(byte[0]);
         if bytes.ends_with(b"\r\n") {
-            bytes.truncate(bytes.len() - 2);
             break;
         }
     }
-    String::from_utf8(bytes)
-        .map_err(|source| TaskError::Audit(format!("provider response is not UTF-8: {source}")))
-}
-
-fn ascii_code(value: u8, field: &str) -> Result<char, TaskError> {
-    if value.is_ascii_digit() || value.is_ascii_uppercase() {
-        Ok(char::from(value))
-    } else {
-        Err(TaskError::Audit(format!("invalid SeedLink {field} code")))
-    }
+    parse_response_line(&bytes)
+        .map(str::to_owned)
+        .map_err(|source| TaskError::Audit(source.to_string()))
 }
 
 trait AuditClock {
@@ -816,16 +760,8 @@ fn audit_qualification() -> AuditQualification {
     }
 }
 
-struct ParsedSeedLinkHeader {
-    format: char,
-    subformat: char,
-    payload_length: usize,
-    sequence: u64,
-    station_length: usize,
-}
-
 struct InfoPacket {
-    parsed: SeedLinkInfo,
+    parsed: parser::SeedLinkInfo,
     received_at: OffsetDateTime,
     arrival_monotonic_ns: u64,
     payload_length: usize,
@@ -835,38 +771,6 @@ struct InfoPacket {
 struct InfoObservation {
     data_age: AuditDataAge<'static>,
     stream_inventory: AuditStreamInventory,
-}
-
-#[derive(Deserialize)]
-struct SeedLinkInfo {
-    software: String,
-    organization: String,
-    #[serde(default)]
-    error: Option<SeedLinkInfoError>,
-    #[serde(default)]
-    station: Vec<SeedLinkInfoStation>,
-}
-
-#[derive(Deserialize)]
-struct SeedLinkInfoError {
-    code: String,
-    message: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct SeedLinkInfoStation {
-    id: String,
-    #[serde(default)]
-    stream: Vec<SeedLinkInfoStream>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct SeedLinkInfoStream {
-    id: String,
-    format: String,
-    subformat: String,
-    start_time: String,
-    end_time: String,
 }
 
 #[derive(Serialize)]
@@ -1213,7 +1117,7 @@ mod tests {
 
     #[test]
     fn parses_registered_seedlink_header() -> Result<(), TaskError> {
-        let parsed = parse_seedlink_header(header(512, 7), AUDIT_MAX_PAYLOAD_BYTES, true)?;
+        let parsed = parse_seedlink_header(&header(512, 7), AUDIT_MAX_PAYLOAD_BYTES, true)?;
         assert_eq!(parsed.format, '2');
         assert_eq!(parsed.subformat, 'D');
         assert_eq!(parsed.payload_length, 512);
@@ -1226,25 +1130,25 @@ mod tests {
     fn rejects_invalid_signature() {
         let mut candidate = header(512, 7);
         candidate[0] = b'X';
-        assert!(parse_seedlink_header(candidate, AUDIT_MAX_PAYLOAD_BYTES, true).is_err());
+        assert!(parse_seedlink_header(&candidate, AUDIT_MAX_PAYLOAD_BYTES, true).is_err());
     }
 
     #[test]
     fn rejects_oversized_payload_before_allocation() {
         let oversized = u32::try_from(AUDIT_MAX_PAYLOAD_BYTES + 1).unwrap_or(u32::MAX);
         assert!(
-            parse_seedlink_header(header(oversized, 7), AUDIT_MAX_PAYLOAD_BYTES, true).is_err()
+            parse_seedlink_header(&header(oversized, 7), AUDIT_MAX_PAYLOAD_BYTES, true).is_err()
         );
     }
 
     #[test]
     fn rejects_empty_station_identity() {
-        assert!(parse_seedlink_header(header(512, 0), AUDIT_MAX_PAYLOAD_BYTES, true).is_err());
+        assert!(parse_seedlink_header(&header(512, 0), AUDIT_MAX_PAYLOAD_BYTES, true).is_err());
     }
 
     #[test]
     fn permits_empty_station_identity_only_for_info_packet() -> Result<(), TaskError> {
-        let parsed = parse_seedlink_header(header(512, 0), AUDIT_MAX_PAYLOAD_BYTES, false)?;
+        let parsed = parse_seedlink_header(&header(512, 0), AUDIT_MAX_PAYLOAD_BYTES, false)?;
         assert_eq!(parsed.station_length, 0);
         Ok(())
     }

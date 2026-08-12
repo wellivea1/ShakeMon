@@ -1,6 +1,9 @@
 # Rust build and generated coverage output
 /target/
 /coverage/
+/fuzz/target/
+/fuzz/artifacts/
+/fuzz/coverage/
 
 # Capture objects must never be committed
 /capture-data/
