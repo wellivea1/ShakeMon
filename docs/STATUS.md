@@ -51,7 +51,7 @@ component-only evidence. They do not upgrade the canonical verdicts above.
   tool tests, warning-deny Clippy, documentation validation, `cargo deny`,
   spelling, Markdown, and TOML checks passed
 - Full repository gate: `cargo xtask ci` passed in the implementation tree and a
-  clean clone of evidence commit `4d3c7b33fa2c` on Windows x86-64 with Rust
+  clean clone of milestone commit `7ac6646705cd` on Windows x86-64 with Rust
   1.97.0; 37 Rust tests, one compile-fail doctest, and six Python repository-tool
   tests passed
 - Remote GitHub Actions matrix: still not observed
