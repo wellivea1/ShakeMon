@@ -1,8 +1,9 @@
 # Security Policy
 
 This repository is an experimental R0 research workspace. It has no public alert
-service, provider connection, credential, signing key, or automated protective
-action. A successful local doctor report is not a security certification.
+service, production provider connection, credential, signing key, or automated
+protective action. A successful local doctor report is not a security
+certification.
 
 ## Reporting a vulnerability
 
@@ -34,6 +35,13 @@ release or rollback, and publish an incident record when disclosure is safe.
 These controls do not authenticate a provider, prove crash durability on every
 filesystem, or validate seismological evidence. The provider, distribution,
 signing, and operational threat models remain future gated work.
+
+The opt-in Iteration 0 provider-audit probe is a separately bounded evidence
+tool. Its plaintext public-data connection is unauthenticated, its header and
+INFO inputs are size bounded, and opaque payloads are hashed in memory and
+discarded. It is not approved for production ingestion or raw retention. The
+production network boundary remains blocked on the threat model, trusted
+transport, provider terms, and SEC-001 fuzz evidence.
 
 ## Supported versions
 

@@ -45,7 +45,11 @@ silently convert a library failure into success.
 
 ## Intentionally absent
 
-No provider ingestion, miniSEED decoding, decision ledger, database, broker,
+No production provider ingestion, miniSEED decoding, decision ledger, database, broker,
 microservice, generic plugin system, scientific processing, public API, alert
 protocol, desktop/mobile/browser client, container, or deployment platform is
 scaffolded. These require their own current-iteration authorization and evidence.
+
+`xtask provider-audit` is a narrow, opt-in audit instrument rather than an
+ingestion component. It has fixed provider, stream, packet, payload, timeout, and
+retention limits and never passes provider bytes into `eew-capture` or `eew-core`.

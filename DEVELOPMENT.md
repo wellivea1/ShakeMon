@@ -95,6 +95,20 @@ It uses a manual UTC/monotonic clock and contains no provider-derived waveform.
 Capture paths inside the Git worktree are rejected, including command-line
 overrides.
 
+## Opt-in provider audit
+
+The registered Iteration 0 EarthScope preflight is documented in
+[`docs/audits/provider-data-audit-v1.md`](docs/audits/provider-data-audit-v1.md).
+It is deliberately excluded from tests and CI:
+
+```text
+cargo xtask provider-audit earthscope-preflight --output <new-json-path>
+```
+
+This command makes one bounded public-data connection, hashes and discards four
+opaque payloads at most, and writes a no-replace observation. It is not a daemon
+provider adapter and must not be used as evidence of EEW latency or capability.
+
 ## Code policy
 
 - All crates inherit workspace lints and forbid unsafe Rust.

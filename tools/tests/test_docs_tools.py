@@ -4,6 +4,7 @@ from pathlib import Path
 
 from tools.build_full_plan import render_full_plan, repository_root
 from tools.check_docs import local_link_targets, validate_full_plan, validate_links
+from tools.check_provider_audit import validate_observation, validate_provider_audits
 
 
 def test_local_link_extraction_excludes_remote_and_anchors() -> None:
@@ -24,3 +25,11 @@ def test_render_has_stable_generated_warning() -> None:
     assert rendered.startswith("# Consolidated EEW Project Plan\n")
     assert "Generated file. Do not edit directly." in rendered
     assert Path(repository_root() / "FULL_PLAN.md").is_file()
+
+
+def test_provider_audit_validator_rejects_non_object() -> None:
+    assert validate_observation([]) == ["$: expected object"]
+
+
+def test_committed_provider_audits_validate() -> None:
+    assert validate_provider_audits(repository_root()) == []
