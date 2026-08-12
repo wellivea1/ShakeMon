@@ -109,6 +109,18 @@ This command makes one bounded public-data connection, hashes and discards four
 opaque payloads at most, and writes a no-replace observation. It is not a daemon
 provider adapter and must not be used as evidence of EEW latency or capability.
 
+The separately registered inventory-only command is documented in
+[`docs/audits/provider-inventory-query-v1.md`](docs/audits/provider-inventory-query-v1.md):
+
+```text
+cargo xtask provider-audit earthscope-inventory --output <new-json-path>
+```
+
+It negotiates SeedLink 4, sends one bounded `INFO STREAMS IU_ANMO *` request,
+then closes without entering the data phase. Do not execute it until its frozen
+registration commit has been recorded. Default tests exercise the same framing
+and matched/empty behavior against loopback only.
+
 ## Code policy
 
 - All crates inherit workspace lints and forbid unsafe Rust.

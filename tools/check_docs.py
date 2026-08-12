@@ -13,6 +13,7 @@ if str(REPOSITORY_IMPORT_ROOT) not in sys.path:
 
 from tools.build_full_plan import render_full_plan, repository_root  # noqa: E402
 from tools.check_provider_audit import validate_provider_audits  # noqa: E402
+from tools.check_provider_inventory import validate_provider_inventory_registrations  # noqa: E402
 
 LINK_PATTERN = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 SKIPPED_DIRECTORIES = {".git", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".venv", "target"}
@@ -75,7 +76,12 @@ def validate_full_plan(root: Path) -> list[str]:
 def main() -> int:
     """Run documentation checks and return a conventional process exit code."""
     root = repository_root()
-    failures = [*validate_links(root), *validate_full_plan(root), *validate_provider_audits(root)]
+    failures = [
+        *validate_links(root),
+        *validate_full_plan(root),
+        *validate_provider_audits(root),
+        *validate_provider_inventory_registrations(root),
+    ]
     if failures:
         for failure in failures:
             print(failure, file=sys.stderr)

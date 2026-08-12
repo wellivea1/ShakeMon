@@ -5,6 +5,10 @@ from pathlib import Path
 from tools.build_full_plan import render_full_plan, repository_root
 from tools.check_docs import local_link_targets, validate_full_plan, validate_links
 from tools.check_provider_audit import validate_observation, validate_provider_audits
+from tools.check_provider_inventory import (
+    validate_provider_inventory_registrations,
+    validate_registration,
+)
 
 
 def test_local_link_extraction_excludes_remote_and_anchors() -> None:
@@ -33,3 +37,12 @@ def test_provider_audit_validator_rejects_non_object() -> None:
 
 def test_committed_provider_audits_validate() -> None:
     assert validate_provider_audits(repository_root()) == []
+
+
+def test_provider_inventory_registration_rejects_non_object() -> None:
+    failures = validate_registration([])
+    assert failures == ["$: expected dict, observed list"]
+
+
+def test_committed_provider_inventory_registration_validates() -> None:
+    assert validate_provider_inventory_registrations(repository_root()) == []

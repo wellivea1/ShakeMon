@@ -43,6 +43,13 @@ discarded. It is not approved for production ingestion or raw retention. The
 production network boundary remains blocked on the threat model, trusted
 transport, provider terms, and SEC-001 fuzz evidence.
 
+The separately registered inventory-only probe uses the same unauthenticated
+transport limitation but is constrained to one INFO request. It rejects
+oversized or malformed framing before retaining structured inventory, discards
+the original INFO JSON, sends no data-phase command, and is covered by a local
+loopback mock. Those controls do not authenticate the provider or authorize
+production ingestion.
+
 ## Supported versions
 
 Only the current main branch and the latest released groundwork revision, if any,

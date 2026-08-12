@@ -1,0 +1,84 @@
+{
+  "schema_version": "eew.provider-inventory-query-registration/1",
+  "registered_at_utc_date": "2026-08-12",
+  "protocol_version": "eew.provider-inventory-query-protocol/1",
+  "audit_id": "iteration-0-earthscope-iu-anmo-inventory-2026-08-12",
+  "evidence_class": "component_only",
+  "observation_mode": "live_provider_inventory_only",
+  "execution_state": "registered_not_executed",
+  "command": "cargo xtask provider-audit earthscope-inventory --output docs/reports/2026-08-12-earthscope-provider-inventory-observation.json",
+  "provider": {
+    "name": "EarthScope SeedLink Export Service",
+    "host": "rtserve.earthscope.org",
+    "port": 18000,
+    "seedlink_protocol": "4.0",
+    "transport_security": "none_public_data_inventory_only"
+  },
+  "wire_sequence": [
+    "HELLO",
+    "SLPROTO 4.0",
+    "USERAGENT eew-iteration0-audit/0.1",
+    "INFO STREAMS IU_ANMO *"
+  ],
+  "query": {
+    "info_item": "STREAMS",
+    "station_pattern": "IU_ANMO",
+    "stream_pattern": "*",
+    "format_subformat_pattern": "omitted",
+    "empty_result_policy": "write_no_station_match_observation",
+    "unexpected_station_policy": "fail_without_observation"
+  },
+  "limits": {
+    "maximum_successful_connections": 1,
+    "maximum_info_requests": 1,
+    "maximum_info_payload_bytes": 262144,
+    "read_write_timeout_seconds": 10,
+    "observation_timeout_seconds": 45,
+    "heartbeat_sent": false,
+    "retry_count": 0,
+    "credentials_used": false
+  },
+  "forbidden_commands": [
+    "STATION",
+    "SELECT",
+    "DATA",
+    "FETCH",
+    "TIME",
+    "END",
+    "ENDFETCH"
+  ],
+  "retention": {
+    "raw_info_payload_persisted": false,
+    "raw_waveform_payloads_requested": false,
+    "raw_waveform_payloads_persisted": false,
+    "structured_inventory_persisted": true,
+    "info_payload_hash_persisted": true,
+    "credentials_persisted": false
+  },
+  "terms": {
+    "reviewed_at_utc_date": "2026-08-12",
+    "access_verdict": "permitted_with_conditions",
+    "local_retention_verdict": "structured_inventory_only",
+    "redistribution_verdict": "raw_provider_payload_not_authorized_for_repository",
+    "service_terms_url": "https://www.earthscope.org/terms-of-service/",
+    "service_documentation_url": "https://docs.earthscope.org/service/seedlink",
+    "network_access_url": "https://www.earthscope.org/gsn/",
+    "network_registry_url": "https://fdsn.org/networks/detail/IU/",
+    "citation_url": "https://www.earthscope.org/how-to-cite/",
+    "protocol_url": "https://docs.fdsn.org/projects/seedlink/en/v4.0-d0/protocol.html"
+  },
+  "prior_evidence": {
+    "attempt_schema_version": "eew.provider-audit-attempt/1",
+    "attempt_record": "docs/reports/2026-08-12-earthscope-provider-audit-attempt.json",
+    "prior_outcome": "registered_stream_not_observed",
+    "reason_for_new_query": "distinguish an empty exact-match response from broader station inventory without requesting data"
+  },
+  "qualification": {
+    "earthquake_detector_exists": false,
+    "warning_capability": false,
+    "latency_claim": false,
+    "availability_claim": false,
+    "scientific_gate_satisfied": false,
+    "public_candidate_gate_satisfied": false
+  }
+}
