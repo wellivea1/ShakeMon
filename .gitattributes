@@ -6,3 +6,9 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.bin binary
+
+# The future public source archive is created with `git archive`. Internal
+# project contracts and operator evidence remain in this working repository.
+/AGENTS.md export-ignore
+/internal export-ignore
+/docs export-ignore

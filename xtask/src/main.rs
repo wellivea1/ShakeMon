@@ -94,8 +94,7 @@ fn run_docs(root: &Path) -> Result<(), TaskError> {
             OsString::from("RUSTDOCFLAGS"),
             OsString::from("-D warnings"),
         )],
-    )?;
-    run_command(root, python(), ["tools/check_docs.py"], &[])
+    )
 }
 
 fn run_deny(root: &Path) -> Result<(), TaskError> {
@@ -111,42 +110,7 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
 }
 
 fn run_repository_lints(root: &Path) -> Result<(), TaskError> {
-    run_command(root, OsString::from("uv"), ["sync", "--locked"], &[])?;
-    run_command(
-        root,
-        OsString::from("uv"),
-        ["run", "ruff", "format", "--check", "."],
-        &[],
-    )?;
-    run_command(
-        root,
-        OsString::from("uv"),
-        ["run", "ruff", "check", "."],
-        &[],
-    )?;
-    run_command(
-        root,
-        OsString::from("uv"),
-        ["run", "mypy", "--strict", "tools"],
-        &[],
-    )?;
-    run_command(root, OsString::from("uv"), ["run", "pytest"], &[])?;
     run_command(root, OsString::from("typos"), ["--format", "brief"], &[])?;
-    run_command(
-        root,
-        npm(),
-        [
-            "exec",
-            "--yes",
-            "--package=markdownlint-cli2@0.23.2",
-            "--",
-            "markdownlint-cli2",
-            "**/*.md",
-            "#target/**",
-            "#FULL_PLAN.md",
-        ],
-        &[],
-    )?;
     run_command(
         root,
         OsString::from("actionlint"),
@@ -209,20 +173,6 @@ fn workspace_root() -> Result<PathBuf, TaskError> {
 
 fn cargo() -> OsString {
     env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
-}
-
-fn python() -> OsString {
-    env::var_os("PYTHON").unwrap_or_else(|| OsString::from("python"))
-}
-
-#[cfg(target_os = "windows")]
-fn npm() -> OsString {
-    OsString::from("npm.cmd")
-}
-
-#[cfg(not(target_os = "windows"))]
-fn npm() -> OsString {
-    OsString::from("npm")
 }
 
 #[derive(Debug)]

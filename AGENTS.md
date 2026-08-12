@@ -8,7 +8,8 @@ The system is intended to ingest legally accessible real-time seismic and geodet
 
 ## Mandatory working method
 
-Work on one bounded milestone in the current iteration from `docs/03-iterative-build-plan.md`.
+Work on one bounded milestone in the current iteration from
+`internal/planning/03-iterative-build-plan.md`.
 
 The following standing lanes may continue across iteration boundaries because stopping them would destroy evidence or security:
 
@@ -23,18 +24,20 @@ Before changing code, read:
 
 - `README.md`;
 - this file;
-- `docs/STATUS.md`, if present;
-- `docs/01-direction-and-architecture.md`;
-- `docs/02-evaluation-goals.md`;
-- `docs/03-iterative-build-plan.md`;
-- `docs/04-technical-references.md`;
-- `docs/05-licensing-and-governance.md`;
-- `docs/06-risks-and-open-questions.md`;
-- `docs/07-experimental-ideas.md` when relevant;
+- `internal/STATUS.md`, if present;
+- `internal/planning/01-direction-and-architecture.md`;
+- `internal/planning/02-evaluation-goals.md`;
+- `internal/planning/03-iterative-build-plan.md`;
+- `internal/planning/04-technical-references.md`;
+- `internal/planning/05-licensing-and-governance.md`;
+- `internal/planning/06-risks-and-open-questions.md`;
+- `internal/planning/07-experimental-ideas.md` when relevant;
 - accepted ADRs;
 - the latest benchmark, regression, incident, and prospective-scorecard reports.
 
-`docs/FULL_PLAN.md` is generated and non-canonical. Never edit it directly. Regenerate it after canonical planning documents change.
+The `internal/` tree is canonical project record material and is deliberately
+excluded from future public source archives. Do not duplicate it into a generated
+aggregate document.
 
 ## Evidence hierarchy
 
@@ -62,7 +65,9 @@ Never fabricate:
 
 Do not claim improved accuracy, warning time, latency, resource use, reliability, or calibration without a registered paired benchmark on the relevant slices.
 
-Do not weaken a threshold after viewing protected outcomes. Use the gate classes and `pass`, `fail`, or `insufficient evidence` rules in `docs/02`.
+Do not weaken a threshold after viewing protected outcomes. Use the gate classes
+and `pass`, `fail`, or `insufficient evidence` rules in
+`internal/planning/02-evaluation-goals.md`.
 
 A catalog is a versioned reference with uncertainty, not infallible truth. Preserve magnitude scale, channel/metadata epoch, site, processing, model, coefficient, and timing provenance.
 
@@ -158,16 +163,17 @@ Until the applicable C gates and reviews pass:
 
 ## Agent continuity
 
-If `STATUS.md` is absent, create it from `docs/templates/STATUS_TEMPLATE.md`.
+If `internal/STATUS.md` is absent, create it from
+`internal/templates/STATUS_TEMPLATE.md`.
 
 Use:
 
-- `docs/templates/ADR_TEMPLATE.md` for decisions;
-- `docs/templates/EXPERIMENT_RECORD_TEMPLATE.md` for challengers;
-- `docs/templates/BENCHMARK_REPORT_TEMPLATE.md` for gates;
-- `docs/templates/INCIDENT_REPORT_TEMPLATE.md` for live/shadow failures.
+- `internal/templates/ADR_TEMPLATE.md` for decisions;
+- `internal/templates/EXPERIMENT_RECORD_TEMPLATE.md` for challengers;
+- `internal/templates/BENCHMARK_REPORT_TEMPLATE.md` for gates;
+- `internal/templates/INCIDENT_REPORT_TEMPLATE.md` for live/shadow failures.
 
-Before ending work, update `docs/STATUS.md` with:
+Before ending work, update `internal/STATUS.md` with:
 
 - current iteration and bounded milestone;
 - exact gate verdicts and evidence paths;
@@ -187,5 +193,6 @@ An iteration or milestone is not complete because code compiles or a demo works.
 - failure, overload, degradation, recovery, and rollback are tested;
 - no new license, provider, provenance, patent/FTO, privacy, or security ambiguity is left unrecorded;
 - benchmark/regression or decision reports are committed;
-- `docs/STATUS.md` identifies the next bounded action;
-- canonical documentation changes are followed by `docs/FULL_PLAN.md` regeneration and document validation.
+- `internal/STATUS.md` identifies the next bounded action;
+- internal records remain consistent with accepted ADRs and the publication
+  boundary in `internal/policies/PUBLISHING.md`.

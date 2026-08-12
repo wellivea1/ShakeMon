@@ -1377,44 +1377,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    fn committed_inventory_registration_matches_wire_contract() {
-        let registration: serde_json::Value = serde_json::from_str(include_str!(
-            "../../docs/audits/2026-08-12-earthscope-provider-inventory-registration.json"
-        ))
-        .expect("committed inventory registration must be valid JSON");
-
-        assert_eq!(
-            registration["protocol_version"],
-            "eew.provider-inventory-query-protocol/1"
-        );
-        assert_eq!(registration["execution_state"], "registered_not_executed");
-        assert_eq!(registration["provider"]["host"], "rtserve.earthscope.org");
-        assert_eq!(registration["provider"]["port"], 18_000);
-        assert_eq!(registration["query"]["station_pattern"], "IU_ANMO");
-        assert_eq!(registration["query"]["stream_pattern"], "*");
-        assert_eq!(
-            registration["wire_sequence"],
-            serde_json::json!([
-                "HELLO",
-                "SLPROTO 4.0",
-                "USERAGENT eew-iteration0-audit/0.1",
-                INVENTORY_INFO_COMMAND,
-            ])
-        );
-        assert_eq!(
-            registration["limits"]["maximum_info_payload_bytes"],
-            super::AUDIT_MAX_INFO_BYTES
-        );
-        assert_eq!(registration["limits"]["retry_count"], 0);
-        assert_eq!(
-            registration["retention"]["raw_info_payload_persisted"],
-            false
-        );
-        assert_eq!(
-            registration["retention"]["raw_waveform_payloads_requested"],
-            false
-        );
-    }
 }

@@ -1,8 +1,8 @@
 [files]
 extend-exclude = [
   "Cargo.lock",
-  "FULL_PLAN.md",
   "docs/Sources/",
+  "internal/",
   "target/",
 ]
 

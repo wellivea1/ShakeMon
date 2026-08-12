@@ -1,48 +1,51 @@
 # Experimental EEW Groundwork
 
-This repository now contains a maintainable implementation foundation and a
-minimal, auditable **synthetic raw-transport capture path** for an experimental
-open-source earthquake early warning research program.
+This repository contains a Rust implementation foundation and a minimal,
+auditable synthetic raw-transport capture path for an experimental open-source
+earthquake early warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
 Nothing here provides earthquake warnings or is qualified for safety decisions.
-Official native alerts remain the appropriate primary source where available.
+Use official native alerts as the primary source where available.
 
-The implemented vertical slice is deliberately non-scientific:
+The implemented path is deliberately non-scientific:
 
 ```text
 committed synthetic bytes
-→ validated RawTransportRecord
-→ bounded in-process channel
-→ immutable versioned chunk
-→ versioned manifest and SHA-256 integrity
-→ read-back byte verification
-→ versioned JSON result
+-> validated RawTransportRecord
+-> bounded in-process channel
+-> immutable versioned chunk
+-> versioned manifest and SHA-256 integrity
+-> read-back byte verification
+-> versioned JSON result
 ```
 
-Results from this path are synthetic/fault-injection or component-only evidence.
-They establish software groundwork, not accuracy, warning time, provider latency,
+Its results are synthetic/fault-injection or component-only evidence. They
+establish software groundwork, not accuracy, warning time, provider latency,
 availability, or operational qualification.
 
 ## Workspace
 
-- `crates/eew-domain`: validated identity, time, evidence, version, and record
-  invariants without I/O or Tokio;
-- `crates/eew-capture`: version-1 envelope, immutable writes, manifests, hashes,
-  and verification;
-- `crates/eew-core`: strict configuration, injected clocks, bounded orchestration,
-  fixture execution, doctor checks, and health;
-- `apps/eewd`: background groundwork daemon with a safe dry-run mode;
-- `apps/eewctl`: local configuration, doctor, fixture capture, and verification;
-- `xtask`: authoritative cross-platform quality commands.
+- `crates/eew-domain` contains validated identity, time, evidence, version, and
+  record invariants without filesystem, network, or Tokio coupling.
+- `crates/eew-capture` implements the version-1 opaque envelope, immutable
+  writes, manifests, hashes, and read-back verification.
+- `crates/eew-core` owns strict configuration, injected clocks, bounded
+  orchestration, fixture execution, local doctor checks, and health state.
+- `apps/eewd` is a provider-disabled groundwork daemon with a safe dry-run mode.
+- `apps/eewctl` validates configuration and exercises local fixture capture and
+  verification.
+- `xtask` provides cross-platform formatting, lint, test, documentation,
+  dependency-policy, and CI commands.
 
-See [repository layout](docs/implementation/repository-layout.md) and
-[ADR-0001](adrs/0001-groundwork-repository-architecture.md) for exact boundaries.
+The initial deployment shape is a modular monolith. There is no broker,
+database cluster, microservice topology, plugin framework, or production
+provider adapter.
 
 ## Quick start
 
-The workspace pins Rust 1.97.0 and uses the Rust 2024 edition.
+The workspace uses Rust 2024 and pins Rust 1.97.0.
 
 ```text
 cargo build --workspace
@@ -53,35 +56,36 @@ cargo run -p eewctl -- fixture verify --json
 cargo run -p eewd -- --dry-run
 ```
 
-The example configuration resolves capture storage through the platform data
-directory and keeps real-provider connections disabled. A repeated fixture capture
-in the same directory fails explicitly as a duplicate; it never overwrites the
-first immutable record.
+The example configuration keeps real-provider connections disabled and resolves
+capture storage through the platform data directory. Repeating the same fixture
+capture in one directory fails explicitly as a duplicate and does not overwrite
+the immutable first record.
 
-Run the complete local gate after installing the pinned quality tools documented
-in [DEVELOPMENT.md](DEVELOPMENT.md):
+After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
+`actionlint`, run the complete local gate with:
 
 ```text
 cargo xtask ci
 ```
 
-## Project contracts
+The underlying Rust checks are:
 
-- [Agent and evidence rules](AGENTS.md)
-- [Current status](docs/STATUS.md)
-- [Canonical planning documents](docs/README.md)
-- [Development and quality gates](DEVELOPMENT.md)
-- [Contribution requirements](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [Capture format 1](docs/implementation/capture-format-v1.md)
-- [Configuration contract](docs/implementation/configuration.md)
-- [CI and required checks](docs/implementation/ci-and-branch-protection.md)
+```text
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --workspace --all-features --profile ci
+cargo test --workspace --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+cargo deny check
+```
 
-`FULL_PLAN.md` is generated and non-canonical. Do not edit it directly.
+Default tests are deterministic, use no external network service, and do not
+contain provider-derived waveform data or credentials.
 
-## Licensing state
+## Licensing and publication state
 
-The project has not selected the permissive-clean-core or integrated-copyleft
-strategy. No repository license is invented by this groundwork milestone, and
-workspace packages are not publishable. Distribution remains blocked pending the
-Iteration 0 licensing/provenance decision and appropriate legal review.
+The project has not selected its final clean-room permissive or integrated
+copyleft strategy. No repository license has been invented, packages are marked
+non-publishable, and distribution remains blocked pending the licensing,
+provenance, provider-rights, and legal decisions required for a public release.

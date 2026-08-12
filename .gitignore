@@ -16,6 +16,9 @@
 !.env.example
 config/local.toml
 
+# Private/local reference material; the public source tree contains only README.md
+/docs/
+
 # Python tooling environments and caches
 /.venv/
 **/__pycache__/
