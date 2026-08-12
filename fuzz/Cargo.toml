@@ -12,6 +12,7 @@ eew-capture = { version = "=0.1.0", path = "../crates/eew-capture" }
 libfuzzer-sys = "=0.4.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+time = { version = "=0.3.55", features = ["parsing"] }
 
 [[bin]]
 name = "capture_envelope"
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "provider_audit"
 path = "fuzz_targets/provider_audit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inventory_text"
+path = "fuzz_targets/inventory_text.rs"
 test = false
 doc = false
 bench = false

@@ -1,0 +1,5 @@
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+NZ|SYN01|00|HHZ|-41.000000|174.000000|100.0|0.0|0.0|-90.0|Synthetic broadband sensor|1.0|1.0|counts|100.0|2026-01-01T00:00:00Z|
+NZ|SYN01|00|HHE|-41.000000|174.000000|100.0|0.0|90.0|0.0|Synthetic broadband sensor|1.0|1.0|counts|100.0|2026-01-01T00:00:00Z|
+NZ|SYN02||BHZ|-42.000000|175.000000|25.0|0.0|0.0|-90.0|Synthetic broadband sensor|2.0|1.0|unknown-unit|50.0|2025-06-01T00:00:00Z|
+NZ|SYN02||HNZ|-42.000000|175.000000|25.0|0.0|0.0|-90.0|Synthetic accelerometer|4.0|1.0|m/s**2|200.0|2025-06-01T00:00:00Z|

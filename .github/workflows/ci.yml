@@ -124,6 +124,8 @@ jobs:
         include:
           - target: provider_audit
             max_len: 524292
+          - target: inventory_text
+            max_len: 262144
           - target: capture_envelope
             max_len: 262144
           - target: capture_manifest

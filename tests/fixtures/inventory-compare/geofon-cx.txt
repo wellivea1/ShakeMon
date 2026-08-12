@@ -1,0 +1,5 @@
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+CX|SYN03||BHZ|-21.000000|-69.000000|1200.0|0.0|0.0|-90.0|Synthetic broadband sensor|1.0|1.0|counts|100.0|2024-01-01T00:00:00Z|
+CX|SYN03||BHN|-21.000000|-69.000000|1200.0|0.0|0.0|0.0|Synthetic broadband sensor|1.0|1.0|counts|100.0|2024-01-01T00:00:00Z|
+CX|SYN04|10|BNZ|-22.000000|-70.000000|500.0|0.0|0.0|-90.0|Synthetic strong-motion sensor|3.0|1.0|unreviewed-unit|200.0|2025-01-01T00:00:00Z|
+CX|SYN04|10|HNE|-22.000000|-70.000000|500.0|0.0|90.0|0.0|Synthetic accelerometer|3.0|1.0|m/s**2|200.0|2025-01-01T00:00:00Z|

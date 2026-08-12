@@ -10,6 +10,8 @@
 /.gitattributes text eol=lf
 /.gitignore text eol=lf
 /fuzz/Cargo.lock text eol=lf
+/Cargo.lock text eol=lf
+/tests/fixtures/inventory-compare/*.txt text eol=lf
 /fuzz/corpus/** binary
 
 # The future public source archive is created with `git archive`. Internal

@@ -1025,6 +1025,7 @@ dependencies = [
  "eew-capture",
  "eew-core",
  "hex",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",

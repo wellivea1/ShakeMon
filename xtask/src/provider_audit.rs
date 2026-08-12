@@ -22,6 +22,7 @@ use self::parser::{
 };
 use crate::TaskError;
 
+pub(crate) mod inventory_compare;
 pub(crate) mod parser;
 
 impl From<parser::ParseError> for TaskError {
@@ -50,10 +51,17 @@ pub(crate) fn run(
     mut arguments: impl Iterator<Item = OsString>,
 ) -> Result<(), TaskError> {
     let action = arguments.next().ok_or(TaskError::Usage)?;
-    let output = output_argument(root, arguments)?;
     match action.to_string_lossy().as_ref() {
-        "earthscope-preflight" => run_earthscope_preflight(&output),
-        "earthscope-inventory" => run_earthscope_inventory(&output),
+        "compare-inventory" => inventory_compare::run_live(root, arguments),
+        "compare-inventory-fixture" => inventory_compare::run_fixture(root, arguments),
+        "earthscope-preflight" => {
+            let output = output_argument(root, arguments)?;
+            run_earthscope_preflight(&output)
+        }
+        "earthscope-inventory" => {
+            let output = output_argument(root, arguments)?;
+            run_earthscope_inventory(&output)
+        }
         _ => Err(TaskError::Usage),
     }
 }

@@ -1,0 +1,3 @@
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+NZ|SYN01||HHZ|-41|174|1|0|0|-90|Synthetic|1|1|counts|100|2026-01-01T00:00:00Z|
+NZ|SYN01||HHZ|-41|174|1|0|0|-90|Synthetic|1|1|counts|100|2026-01-01T00:00:00Z|
