@@ -23,7 +23,10 @@ def markdown_files(root: Path) -> list[Path]:
     """Return repository Markdown inputs in deterministic order."""
     files = []
     for path in root.rglob("*.md"):
-        if path.name == "FULL_PLAN.md" or any(part in SKIPPED_DIRECTORIES for part in path.parts):
+        relative_parts = path.relative_to(root).parts
+        if path.name == "FULL_PLAN.md" or any(
+            part in SKIPPED_DIRECTORIES for part in relative_parts
+        ):
             continue
         files.append(path)
     return sorted(files)

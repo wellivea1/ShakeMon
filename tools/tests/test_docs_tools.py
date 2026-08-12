@@ -3,7 +3,12 @@
 from pathlib import Path
 
 from tools.build_full_plan import render_full_plan, repository_root
-from tools.check_docs import local_link_targets, validate_full_plan, validate_links
+from tools.check_docs import (
+    local_link_targets,
+    markdown_files,
+    validate_full_plan,
+    validate_links,
+)
 from tools.check_provider_audit import validate_observation, validate_provider_audits
 from tools.check_provider_inventory import (
     validate_provider_inventory_registrations,
@@ -14,6 +19,18 @@ from tools.check_provider_inventory import (
 def test_local_link_extraction_excludes_remote_and_anchors() -> None:
     markdown = "[local](docs/file.md) [web](https://example.test) [same](#heading)"
     assert local_link_targets(markdown) == ["docs/file.md"]
+
+
+def test_markdown_exclusions_are_relative_to_repository_root(tmp_path: Path) -> None:
+    root = tmp_path / "target" / "clean-checkout"
+    included = root / "docs" / "included.md"
+    excluded = root / "target" / "generated.md"
+    included.parent.mkdir(parents=True)
+    excluded.parent.mkdir(parents=True)
+    included.write_text("# Included\n", encoding="utf-8")
+    excluded.write_text("# Excluded\n", encoding="utf-8")
+
+    assert markdown_files(root) == [included]
 
 
 def test_current_repository_links_resolve() -> None:
