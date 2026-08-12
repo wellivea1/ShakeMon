@@ -94,15 +94,18 @@ cargo xtask fuzz smoke
 Default tests are deterministic, use no external network service, and do not
 contain provider-derived waveform data or credentials.
 
-The optional sanitizer target requires cargo-fuzz 0.13.2, the pinned
+The optional sanitizer targets require cargo-fuzz 0.13.2, the pinned
 `nightly-2026-08-11` toolchain, and an AddressSanitizer-capable host:
 
 ```text
 cargo +nightly-2026-08-11 fuzz run provider_audit -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run capture_envelope -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 ```
 
-This exercises only the bounded audit framing/INFO parser. It does not connect
-to a provider, parse waveform samples, or authorize production ingestion.
+These exercise only the bounded audit framing/INFO parser and the format-1
+capture envelope/manifest readers. They do not connect to a provider, parse
+waveform samples, accept external capture, or authorize production ingestion.
 
 ## Licensing and publication state
 
