@@ -6,3 +6,8 @@ Use:
 - [`../templates/INCIDENT_REPORT_TEMPLATE.md`](../templates/INCIDENT_REPORT_TEMPLATE.md)
 
 Machine-readable gate results should live beside or be linked from the human-readable report. Never replace a prior report in place.
+
+Current groundwork evidence:
+
+- [`2026-08-12-groundwork-capture-evidence.md`](2026-08-12-groundwork-capture-evidence.md)
+- [`2026-08-12-groundwork-capture-evidence.json`](2026-08-12-groundwork-capture-evidence.json)
