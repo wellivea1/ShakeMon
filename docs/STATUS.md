@@ -50,9 +50,10 @@ component-only evidence. They do not upgrade the canonical verdicts above.
 - Focused evidence before contact: five Rust parser tests, six Python repository
   tool tests, warning-deny Clippy, documentation validation, `cargo deny`,
   spelling, Markdown, and TOML checks passed
-- Full repository gate: `cargo xtask ci` passed on Windows x86-64 with Rust
+- Full repository gate: `cargo xtask ci` passed in the implementation tree and a
+  clean clone of evidence commit `4d3c7b33fa2c` on Windows x86-64 with Rust
   1.97.0; 37 Rust tests, one compile-fail doctest, and six Python repository-tool
-  tests passed; clean-clone confirmation remains pending this session
+  tests passed
 - Remote GitHub Actions matrix: still not observed
 
 ## Open blockers
