@@ -1,0 +1,11 @@
+# Project-authored FDSN 1.x timestamp compatibility fixture
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime
+NZ|FDN01|00|BHZ|-41.0|174.0|100.0|0.0|0.0|-90.0|Synthetic|1.0|1.0|counts|100.0|2026-01-01|
+NZ|FDN02|00|BHN|-41.0|174.0|100.0|0.0|0.0|0.0|Synthetic|1.0|1.0|counts|100.0|2026-01-02T03:04:05|
+NZ|FDN03|00|BHE|-41.0|174.0|100.0|0.0|90.0|0.0|Synthetic|1.0|1.0|counts|100.0|2026-01-02T03:04:05.1|
+NZ|FDN04|00|HHZ|-41.0|174.0|100.0|0.0|0.0|-90.0|Synthetic|1.0|1.0|counts|100.0|2026-01-02T03:04:05.12|
+NZ|FDN05|00|HHN|-41.0|174.0|100.0|0.0|0.0|0.0|Synthetic|1.0|1.0|counts|100.0|2026-01-02T03:04:05.123|
+NZ|FDN06|00|HHE|-41.0|174.0|100.0|0.0|90.0|0.0|Synthetic|1.0|1.0|counts|100.0|2026-01-02T03:04:05.1234|
+NZ|FDN07|00|BNZ|-41.0|174.0|100.0|0.0|0.0|-90.0|Synthetic|1.0|1.0|counts|100.0|2026-01-02T03:04:05.12345|
+NZ|FDN08|00|HNZ|-41.0|174.0|100.0|0.0|0.0|-90.0|Synthetic|1.0|1.0|counts|100.0|2026-01-02T03:04:05.123456|
+# End of project-authored fixture

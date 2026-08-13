@@ -1,9 +1,12 @@
 use std::{collections::BTreeSet, fmt, str};
 
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
+use time::{
+    Date, Month, OffsetDateTime, PrimitiveDateTime, Time, format_description::well_known::Rfc3339,
+};
 
 pub(crate) const FDSN_CHANNEL_TEXT_HEADER: &str = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime";
+pub(crate) const FDSN_CHANNEL_TEXT_FORMAL_HEADER: &str = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime";
 pub(crate) const REGISTERED_CHANNEL_FAMILIES: [&str; 4] = ["BH?", "HH?", "BN?", "HN?"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +68,12 @@ pub(crate) struct ParseError {
     detail: String,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedEpoch {
+    start: OffsetDateTime,
+    end: Option<OffsetDateTime>,
+}
+
 impl ParseError {
     fn new(category: &'static str, detail: impl Into<String>) -> Self {
         Self {
@@ -102,20 +111,10 @@ pub(crate) fn parse_channel_text(
     let text = str::from_utf8(bytes)
         .map_err(|_| ParseError::new("invalid_utf8", "response is not valid UTF-8"))?;
     let mut lines = text.split('\n').peekable();
-    let raw_header = lines
-        .next()
-        .ok_or_else(|| ParseError::new("missing_header", "response is empty"))?;
-    let header = validate_line(raw_header, 1, limits.maximum_line_bytes)?;
-    if header != FDSN_CHANNEL_TEXT_HEADER {
-        return Err(ParseError::new(
-            "unexpected_header",
-            "response does not contain the exact FDSN channel-text header",
-        ));
-    }
-
     let mut rows = Vec::new();
     let mut identities = BTreeSet::new();
-    let mut line_number = 1_usize;
+    let mut line_number = 0_usize;
+    let mut header_seen = false;
     while let Some(raw_line) = lines.next() {
         line_number = line_number
             .checked_add(1)
@@ -132,9 +131,27 @@ pub(crate) fn parse_channel_text(
             ));
         }
         if line.starts_with('#') {
+            if is_channel_text_header(line) {
+                if header_seen {
+                    return Err(ParseError::new(
+                        "duplicate_header",
+                        format!("line {line_number} repeats the channel-text header"),
+                    ));
+                }
+                if !rows.is_empty() {
+                    return Err(ParseError::new(
+                        "header_after_data",
+                        format!("line {line_number} contains a header after data"),
+                    ));
+                }
+                header_seen = true;
+            }
+            continue;
+        }
+        if !header_seen {
             return Err(ParseError::new(
-                "trailing_non_data",
-                format!("line {line_number} is an unexpected comment or second header"),
+                "missing_header",
+                format!("line {line_number} contains data before a recognized header"),
             ));
         }
         if rows.len() >= limits.maximum_rows {
@@ -172,7 +189,7 @@ pub(crate) fn parse_channel_text(
             start_time: fields[15].to_owned(),
             end_time: fields[16].to_owned(),
         };
-        validate_inventory_row(&row, limits).map_err(|error| {
+        let epoch = validate_inventory_row(&row, limits).map_err(|error| {
             ParseError::new(
                 error.category(),
                 format!("line {line_number}: {}", error.detail),
@@ -183,8 +200,8 @@ pub(crate) fn parse_channel_text(
             row.station.clone(),
             row.location.clone(),
             row.channel.clone(),
-            row.start_time.clone(),
-            row.end_time.clone(),
+            epoch.start.unix_timestamp_nanos(),
+            epoch.end.map(OffsetDateTime::unix_timestamp_nanos),
         );
         if !identities.insert(identity) {
             return Err(ParseError::new(
@@ -194,8 +211,21 @@ pub(crate) fn parse_channel_text(
         }
         rows.push(row);
     }
+    if !header_seen {
+        return Err(ParseError::new(
+            "missing_header",
+            "response does not contain a recognized FDSN channel-text header",
+        ));
+    }
     rows.sort();
     Ok(rows)
+}
+
+fn is_channel_text_header(line: &str) -> bool {
+    matches!(
+        line,
+        FDSN_CHANNEL_TEXT_HEADER | FDSN_CHANNEL_TEXT_FORMAL_HEADER
+    )
 }
 
 pub(crate) fn normalize_fdsn_error(
@@ -287,7 +317,7 @@ fn trim_ascii_whitespace(value: &str) -> &str {
 pub(crate) fn validate_inventory_row(
     row: &InventoryRow,
     limits: ParseLimits<'_>,
-) -> Result<(), ParseError> {
+) -> Result<ValidatedEpoch, ParseError> {
     validate_limits(limits)?;
     validate_identity("network", &row.network, false)?;
     if row.network != limits.expected_network {
@@ -317,11 +347,11 @@ pub(crate) fn validate_inventory_row(
             "sample_rate must be greater than zero",
         ));
     }
-    let start = parse_utc_timestamp("start_time", &row.start_time)?;
+    let start = parse_fdsn_utc_timestamp("start_time", &row.start_time)?;
     let end = if row.end_time.is_empty() {
         None
     } else {
-        Some(parse_utc_timestamp("end_time", &row.end_time)?)
+        Some(parse_fdsn_utc_timestamp("end_time", &row.end_time)?)
     };
     if end.is_some_and(|end_time| end_time <= start) {
         return Err(ParseError::new(
@@ -329,15 +359,14 @@ pub(crate) fn validate_inventory_row(
             "end_time must be later than start_time",
         ));
     }
-    if start >= limits.reference_end
-        || end.is_some_and(|end_time| end_time <= limits.reference_start)
+    if start > limits.reference_end || end.is_some_and(|end_time| end_time < limits.reference_start)
     {
         return Err(ParseError::new(
             "epoch_outside_reference_interval",
             "metadata epoch does not overlap the registered reference interval",
         ));
     }
-    Ok(())
+    Ok(ValidatedEpoch { start, end })
 }
 
 pub(crate) fn channel_family<'a>(
@@ -483,20 +512,89 @@ fn parse_bounded_number(
     Ok(parsed)
 }
 
-fn parse_utc_timestamp(field: &str, value: &str) -> Result<OffsetDateTime, ParseError> {
-    let parsed = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| {
+fn parse_fdsn_utc_timestamp(field: &str, value: &str) -> Result<OffsetDateTime, ParseError> {
+    parse_fdsn_utc_timestamp_inner(value).map_err(|()| {
         ParseError::new(
             "invalid_timestamp",
-            format!("{field} is not an RFC 3339 timestamp"),
+            format!("{field} is not a valid FDSN UTC timestamp"),
         )
-    })?;
-    if parsed.offset() != UtcOffset::UTC {
-        return Err(ParseError::new(
-            "non_utc_timestamp",
-            format!("{field} must use the UTC offset"),
-        ));
+    })
+}
+
+fn parse_fdsn_utc_timestamp_inner(value: &str) -> Result<OffsetDateTime, ()> {
+    let bytes = value.as_bytes();
+    let core = if bytes.last() == Some(&b'Z') {
+        &bytes[..bytes.len().checked_sub(1).ok_or(())?]
+    } else {
+        bytes
+    };
+    if core.len() == 10 {
+        if bytes.len() != core.len() {
+            return Err(());
+        }
+        let date = parse_fdsn_date(core)?;
+        return Ok(PrimitiveDateTime::new(date, Time::MIDNIGHT).assume_utc());
     }
-    Ok(parsed)
+    if core.len() != 19 && !(21..=26).contains(&core.len()) {
+        return Err(());
+    }
+    if core.get(10) != Some(&b'T')
+        || core.get(13) != Some(&b':')
+        || core.get(16) != Some(&b':')
+        || (core.len() > 19 && core.get(19) != Some(&b'.'))
+    {
+        return Err(());
+    }
+    let date = parse_fdsn_date(&core[..10])?;
+    let hour = parse_two_digits(&core[11..13])?;
+    let minute = parse_two_digits(&core[14..16])?;
+    let second = parse_two_digits(&core[17..19])?;
+    let mut microsecond = 0_u32;
+    if core.len() > 19 {
+        for digit in &core[20..] {
+            if !digit.is_ascii_digit() {
+                return Err(());
+            }
+            microsecond = microsecond
+                .checked_mul(10)
+                .and_then(|scaled| scaled.checked_add(u32::from(*digit - b'0')))
+                .ok_or(())?;
+        }
+        for _ in core.len()..26 {
+            microsecond = microsecond.checked_mul(10).ok_or(())?;
+        }
+    }
+    let time = Time::from_hms_micro(hour, minute, second, microsecond).map_err(|_| ())?;
+    Ok(PrimitiveDateTime::new(date, time).assume_utc())
+}
+
+fn parse_fdsn_date(bytes: &[u8]) -> Result<Date, ()> {
+    if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return Err(());
+    }
+    let year = parse_four_digits(&bytes[..4])?;
+    let month = Month::try_from(parse_two_digits(&bytes[5..7])?).map_err(|_| ())?;
+    let day = parse_two_digits(&bytes[8..10])?;
+    Date::from_calendar_date(i32::from(year), month, day).map_err(|_| ())
+}
+
+fn parse_two_digits(bytes: &[u8]) -> Result<u8, ()> {
+    if bytes.len() != 2 || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(());
+    }
+    Ok((bytes[0] - b'0') * 10 + (bytes[1] - b'0'))
+}
+
+fn parse_four_digits(bytes: &[u8]) -> Result<u16, ()> {
+    if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(());
+    }
+    bytes.iter().try_fold(0_u16, |value, digit| {
+        value
+            .checked_mul(10)
+            .and_then(|scaled| scaled.checked_add(u16::from(*digit - b'0')))
+            .ok_or(())
+    })
 }
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
@@ -531,8 +629,9 @@ mod tests {
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
     use super::{
-        FDSN_CHANNEL_TEXT_HEADER, InventoryRow, ParseLimits, REGISTERED_CHANNEL_FAMILIES,
-        normalize_fdsn_error, parse_channel_text, validate_inventory_row,
+        FDSN_CHANNEL_TEXT_FORMAL_HEADER, FDSN_CHANNEL_TEXT_HEADER, InventoryRow, ParseLimits,
+        REGISTERED_CHANNEL_FAMILIES, normalize_fdsn_error, parse_channel_text,
+        parse_fdsn_utc_timestamp, validate_inventory_row,
     };
 
     fn limits(network: &'static str) -> ParseLimits<'static> {
@@ -551,7 +650,7 @@ mod tests {
 
     fn row(network: &str, station: &str, location: &str, channel: &str) -> String {
         format!(
-            "{network}|{station}|{location}|{channel}|-41.25|174.75|100.0|0.0|0.0|-90.0|Synthetic sensor|1.0|1.0|counts|100.0|2026-01-01T00:00:00Z|"
+            "{network}|{station}|{location}|{channel}|-41.25|174.75|100.0|0.0|0.0|-90.0|Synthetic sensor|1.0|1.0|counts|100.0|2026-01-01T00:00:00|"
         )
     }
 
@@ -575,10 +674,82 @@ mod tests {
     }
 
     #[test]
+    fn every_documented_fdsn_time_form_and_formal_header_are_accepted() {
+        let bytes = include_bytes!(
+            "../../../../tests/fixtures/inventory-compare/fdsn-station-text-forms.txt"
+        );
+        let rows = parse_channel_text(bytes, limits("NZ")).expect("FDSN forms must parse");
+        let observed = rows
+            .iter()
+            .map(|row| row.start_time.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            observed,
+            [
+                "2026-01-01",
+                "2026-01-02T03:04:05",
+                "2026-01-02T03:04:05.1",
+                "2026-01-02T03:04:05.12",
+                "2026-01-02T03:04:05.123",
+                "2026-01-02T03:04:05.1234",
+                "2026-01-02T03:04:05.12345",
+                "2026-01-02T03:04:05.123456",
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_explicit_z_fixture_form_remains_accepted() {
+        let legacy = row("NZ", "SYN01", "00", "HHZ").replacen(
+            "2026-01-01T00:00:00|",
+            "2026-01-01T00:00:00Z|",
+            1,
+        );
+        let rows = parse_channel_text(&response(&[legacy]), limits("NZ"))
+            .expect("historical explicit UTC form must parse");
+        assert_eq!(rows[0].start_time, "2026-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn bounded_comments_are_ignored_but_headers_remain_exact_and_unique() {
+        let with_comments = format!(
+            "# synthetic preface\n{FDSN_CHANNEL_TEXT_FORMAL_HEADER}\n{}\n# synthetic trailer\n",
+            row("NZ", "SYN01", "00", "HHZ")
+        );
+        assert_eq!(
+            parse_channel_text(with_comments.as_bytes(), limits("NZ"))
+                .expect("bounded comments must be ignored")
+                .len(),
+            1
+        );
+
+        let duplicate = format!(
+            "{FDSN_CHANNEL_TEXT_HEADER}\n{FDSN_CHANNEL_TEXT_FORMAL_HEADER}\n{}\n",
+            row("NZ", "SYN01", "00", "HHZ")
+        );
+        assert_eq!(
+            parse_channel_text(duplicate.as_bytes(), limits("NZ"))
+                .expect_err("a repeated recognized header must fail")
+                .category(),
+            "duplicate_header"
+        );
+    }
+
+    #[test]
     fn duplicate_identity_epoch_is_rejected() {
         let duplicate = row("NZ", "SYN01", "00", "HHZ");
         let error = parse_channel_text(&response(&[duplicate.clone(), duplicate]), limits("NZ"))
             .expect_err("duplicate must fail");
+        assert_eq!(error.category(), "duplicate_identity_epoch");
+    }
+
+    #[test]
+    fn semantic_timestamp_alias_cannot_bypass_duplicate_policy() {
+        let date_only =
+            row("NZ", "SYN01", "00", "HHZ").replacen("2026-01-01T00:00:00|", "2026-01-01|", 1);
+        let whole_second = row("NZ", "SYN01", "00", "HHZ");
+        let error = parse_channel_text(&response(&[date_only, whole_second]), limits("NZ"))
+            .expect_err("equivalent timestamp spellings must be duplicates");
         assert_eq!(error.category(), "duplicate_identity_epoch");
     }
 
@@ -619,7 +790,7 @@ mod tests {
         );
 
         let invalid_time =
-            row("NZ", "SYN01", "00", "HHZ").replacen("2026-01-01T00:00:00Z", "not-a-time", 1);
+            row("NZ", "SYN01", "00", "HHZ").replacen("2026-01-01T00:00:00", "not-a-time", 1);
         assert_eq!(
             parse_channel_text(&response(&[invalid_time]), limits("NZ"))
                 .expect_err("invalid time must fail")
@@ -628,13 +799,78 @@ mod tests {
         );
 
         let outside = row("NZ", "SYN01", "00", "HHZ").replacen(
-            "2026-01-01T00:00:00Z|",
-            "2026-01-01T00:00:00Z|2026-02-01T00:00:00Z",
+            "2026-01-01T00:00:00|",
+            "2026-01-01T00:00:00|2026-02-01T00:00:00",
             1,
         );
         assert_eq!(
             parse_channel_text(&response(&[outside]), limits("NZ"))
                 .expect_err("non-overlapping epoch must fail")
+                .category(),
+            "epoch_outside_reference_interval"
+        );
+    }
+
+    #[test]
+    fn timestamp_rejections_are_exact_and_do_not_copy_values() {
+        for value in [
+            "2026-01-01Z",
+            "2026-01-01T00:00",
+            "2026-01-01T00:00:00z",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00-00:00",
+            "2026-01-01T00:00:00.1234567",
+            "2026-01-01T00:00:00,1",
+            "2026-01-01T00:00:60",
+            "2026-02-30T00:00:00",
+            " 2026-01-01T00:00:00",
+            "2026-01-01T00:00:00 ",
+        ] {
+            let error = parse_fdsn_utc_timestamp("start_time", value)
+                .expect_err("unregistered timestamp spelling must fail");
+            assert_eq!(error.category(), "invalid_timestamp");
+            assert!(!error.detail.contains(value));
+        }
+    }
+
+    #[test]
+    fn reference_interval_overlap_is_inclusive_at_both_boundaries() {
+        let ending_at_start = row("NZ", "SYN01", "00", "HHZ").replacen(
+            "2026-01-01T00:00:00|",
+            "2026-01-01T00:00:00|2026-08-12T00:00:00",
+            1,
+        );
+        parse_channel_text(&response(&[ending_at_start]), limits("NZ"))
+            .expect("epoch ending at reference start must overlap");
+
+        let starting_at_end = row("NZ", "SYN02", "00", "HHZ").replacen(
+            "2026-01-01T00:00:00|",
+            "2026-08-13T00:00:00|",
+            1,
+        );
+        parse_channel_text(&response(&[starting_at_end]), limits("NZ"))
+            .expect("epoch starting at reference end must overlap");
+
+        let ending_before_start = row("NZ", "SYN03", "00", "HHZ").replacen(
+            "2026-01-01T00:00:00|",
+            "2026-01-01T00:00:00|2026-08-11T23:59:59.999999",
+            1,
+        );
+        assert_eq!(
+            parse_channel_text(&response(&[ending_before_start]), limits("NZ"))
+                .expect_err("epoch ending before reference start must fail")
+                .category(),
+            "epoch_outside_reference_interval"
+        );
+
+        let starting_after_end = row("NZ", "SYN04", "00", "HHZ").replacen(
+            "2026-01-01T00:00:00|",
+            "2026-08-13T00:00:00.000001|",
+            1,
+        );
+        assert_eq!(
+            parse_channel_text(&response(&[starting_after_end]), limits("NZ"))
+                .expect_err("epoch starting after reference end must fail")
                 .category(),
             "epoch_outside_reference_interval"
         );
@@ -718,6 +954,18 @@ mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn arbitrary_documented_fractional_precision_is_accepted(
+            fraction in "[0-9]{1,6}",
+        ) {
+            let value = format!("2026-01-02T03:04:05.{fraction}");
+            let parsed = parse_fdsn_utc_timestamp("start_time", &value)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            prop_assert_eq!(parsed.offset(), time::UtcOffset::UTC);
+        }
+    }
+
     #[test]
     fn independently_deserialized_rows_receive_the_same_validation() {
         let row = InventoryRow {
@@ -736,7 +984,7 @@ mod tests {
             scale_frequency: "1.0".to_owned(),
             scale_units: "unknown-unit".to_owned(),
             sample_rate: "100.0".to_owned(),
-            start_time: "2026-01-01T00:00:00Z".to_owned(),
+            start_time: "2026-01-01T00:00:00".to_owned(),
             end_time: String::new(),
         };
         validate_inventory_row(&row, limits("NZ")).expect("valid row must pass");

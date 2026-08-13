@@ -42,8 +42,9 @@ const PROVIDER_AUDIT_CORPUS_FILES: [&str; 14] = [
     "response-over-limit",
     "station-valid",
 ];
-const INVENTORY_TEXT_CORPUS_FILES: [&str; 15] = [
+const INVENTORY_TEXT_CORPUS_FILES: [&str; 19] = [
     "duplicate-identity",
+    "duplicate-time-alias",
     "empty-input",
     "error-later-lines",
     "error-long",
@@ -54,8 +55,11 @@ const INVENTORY_TEXT_CORPUS_FILES: [&str; 15] = [
     "interior-blank",
     "invalid-numeric",
     "invalid-time",
+    "invalid-time-offset",
     "unsupported-header",
+    "valid-comments-formal-header",
     "valid-cx",
+    "valid-fdsn-time-forms",
     "valid-nz",
     "wrong-channel",
 ];
