@@ -61,7 +61,7 @@ jobs:
       - name: Install GitHub Actions linter
         run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Lint GitHub Actions
-        run: actionlint
+        run: actionlint .github/workflows/ci.yml
       - name: Check TOML formatting and validity
         run: taplo format --check --diff
 

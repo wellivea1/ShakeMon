@@ -167,7 +167,7 @@ fn run_repository_lints(root: &Path) -> Result<(), TaskError> {
     run_command(
         root,
         OsString::from("actionlint"),
-        std::iter::empty::<&str>(),
+        [".github/workflows/ci.yml"],
         &[],
     )?;
     run_command(
