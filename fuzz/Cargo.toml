@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 eew-capture = { version = "=0.1.0", path = "../crates/eew-capture" }
+httparse = "=1.10.1"
 libfuzzer-sys = "=0.4.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -38,6 +39,13 @@ bench = false
 [[bin]]
 name = "inventory_text"
 path = "fuzz_targets/inventory_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_response"
+path = "fuzz_targets/http_response.rs"
 test = false
 doc = false
 bench = false

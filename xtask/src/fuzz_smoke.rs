@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     TaskError, capture_fuzz::exercise_fuzz_input as exercise_capture_fuzz_input,
+    provider_audit::inventory_compare::http1::exercise_fuzz_input as exercise_http_response_fuzz_input,
     provider_audit::inventory_compare::parser::exercise_fuzz_input as exercise_inventory_text_fuzz_input,
     provider_audit::parser::exercise_fuzz_input as exercise_provider_audit_fuzz_input,
 };
@@ -53,6 +54,18 @@ const INVENTORY_TEXT_CORPUS_FILES: [&str; 10] = [
     "valid-nz",
     "wrong-channel",
 ];
+const HTTP_RESPONSE_CORPUS_FILES: [&str; 10] = [
+    "ambiguous-framing",
+    "duplicate-length",
+    "empty-input",
+    "forbidden-headers",
+    "invalid-chunk",
+    "oversized-length",
+    "truncated-length",
+    "valid-chunked",
+    "valid-close",
+    "valid-length",
+];
 const CAPTURE_ENVELOPE_CORPUS_FILES: [&str; 8] = [
     "empty-input",
     "fixed-prefix-only",
@@ -82,7 +95,7 @@ struct TargetSpec {
     exercise: fn(&[u8]),
 }
 
-const TARGETS: [TargetSpec; 4] = [
+const TARGETS: [TargetSpec; 5] = [
     TargetSpec {
         name: "provider_audit",
         corpus_directory: "fuzz/corpus/provider_audit",
@@ -94,6 +107,12 @@ const TARGETS: [TargetSpec; 4] = [
         corpus_directory: "fuzz/corpus/inventory_text",
         expected_files: &INVENTORY_TEXT_CORPUS_FILES,
         exercise: exercise_inventory_text_fuzz_input,
+    },
+    TargetSpec {
+        name: "http_response",
+        corpus_directory: "fuzz/corpus/http_response",
+        expected_files: &HTTP_RESPONSE_CORPUS_FILES,
+        exercise: exercise_http_response_fuzz_input,
     },
     TargetSpec {
         name: "capture_envelope",
@@ -148,7 +167,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
     }
 
     Ok(FuzzSmokeReport {
-        schema_version: "eew.fuzz-smoke/3",
+        schema_version: "eew.fuzz-smoke/4",
         targets: reports,
         total_corpus_files,
         total_corpus_bytes,
@@ -344,7 +363,7 @@ mod tests {
         let root = super::super::workspace_root().expect("workspace root must resolve in tests");
         let first = run_all_corpora(&root).expect("committed corpora must pass");
         let second = run_all_corpora(&root).expect("committed corpora must repeat");
-        assert_eq!(first.schema_version, "eew.fuzz-smoke/3");
+        assert_eq!(first.schema_version, "eew.fuzz-smoke/4");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
         assert_eq!(first.total_executed_cases, second.total_executed_cases);

@@ -18,6 +18,8 @@ confidence-threshold = 0.93
 allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "ISC",
   "MIT",
   "Unicode-3.0",
 ]
@@ -41,8 +43,8 @@ multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
 deny = [
-  # Native TLS stacks are banned from this provider-free milestone to avoid an
-  # accidental platform-specific network boundary.
+  # ADR-0008 selects Rustls with explicit platform trust verification. Native
+  # TLS/OpenSSL alternatives remain banned to keep that boundary singular.
   { name = "native-tls" },
   { name = "openssl" },
 ]

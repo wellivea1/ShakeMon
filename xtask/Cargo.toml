@@ -10,6 +10,9 @@ description = "Cross-platform repository automation for the EEW groundwork works
 eew-capture.workspace = true
 eew-core.workspace = true
 hex.workspace = true
+httparse.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -19,6 +22,7 @@ toml.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true

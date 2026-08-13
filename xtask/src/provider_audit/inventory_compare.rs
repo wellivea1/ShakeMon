@@ -22,6 +22,8 @@ use self::parser::{
 };
 use crate::TaskError;
 
+pub(crate) mod http1;
+mod live;
 pub(crate) mod parser;
 
 const REGISTRATION_SCHEMA_VERSION: &str = "eew.region-inventory-comparison-registration/1";
@@ -92,6 +94,9 @@ pub(crate) fn run_live(
     arguments: impl Iterator<Item = OsString>,
 ) -> Result<(), TaskError> {
     let arguments = parse_arguments(root, arguments)?;
+    if arguments.registration != root.join(REGISTRATION_PATH) {
+        return live::run(root, arguments);
+    }
     let registration = load_registration(root, &arguments.registration)?;
     validate_new_output(root, &arguments.output)?;
     if !registration.execution_authorized {
@@ -786,6 +791,10 @@ impl CompareError {
             category,
             detail: detail.into(),
         }
+    }
+
+    fn category(&self) -> &'static str {
+        self.category
     }
 }
 
