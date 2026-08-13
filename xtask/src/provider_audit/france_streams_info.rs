@@ -40,19 +40,22 @@ const LIVE_REGISTRATION_SCHEMA_VERSION: &str = "eew.france-seedlink-streams-info
 const LIVE_REGISTRATION_ID: &str = "iteration-0-france-seedlink-streams-info-2026-08-13-v1";
 const LIVE_REGISTRATION_PATH: &str =
     "internal/audits/2026-08-13-france-seedlink-streams-info-registration-v1.json";
-const LIVE_REGISTRATION_SHA256: &str = "";
+const LIVE_REGISTRATION_SHA256: &str =
+    "0fc430e01965a582b7ac5bb8317025d83329dfda2885553be563ebbfae7b9626";
 const LIVE_TEMPORARY_DIRECTORY: &str = "target/france-seedlink-streams-info-v1";
-const IMPLEMENTATION_CHECKPOINT_COMMIT: &str = "";
-const EVIDENCE_CHECKPOINT_COMMIT: &str = "";
+const IMPLEMENTATION_CHECKPOINT_COMMIT: &str = "c6340df67e0e92ac969430edba3e0c570e901e1f";
+const EVIDENCE_CHECKPOINT_COMMIT: &str = "b5ec900fa9ce40ab3a00b2d9bd253c2babd07758";
 const IMPLEMENTATION_MACHINE_EVIDENCE_PATH: &str =
     "internal/evidence/reports/2026-08-13-france-seedlink-streams-info-implementation.json";
-const IMPLEMENTATION_MACHINE_EVIDENCE_BYTES: u64 = 0;
-const IMPLEMENTATION_MACHINE_EVIDENCE_SHA256: &str = "";
+const IMPLEMENTATION_MACHINE_EVIDENCE_BYTES: u64 = 18_336;
+const IMPLEMENTATION_MACHINE_EVIDENCE_SHA256: &str =
+    "a47a2b92ba6238987d15ad23b22ce3f79344cd4b9220be8a68a15e88a47c4eee";
 const IMPLEMENTATION_HUMAN_EVIDENCE_PATH: &str =
     "internal/evidence/reports/2026-08-13-france-seedlink-streams-info-implementation.md";
-const IMPLEMENTATION_HUMAN_EVIDENCE_BYTES: u64 = 0;
-const IMPLEMENTATION_HUMAN_EVIDENCE_SHA256: &str = "";
-const IMPLEMENTATION_NEXTEST_TESTS: u16 = 0;
+const IMPLEMENTATION_HUMAN_EVIDENCE_BYTES: u64 = 8_159;
+const IMPLEMENTATION_HUMAN_EVIDENCE_SHA256: &str =
+    "7b0eeb70bec820ea9c72a53f160717a6e0609e6fd22f729478217c29af88715b";
+const IMPLEMENTATION_NEXTEST_TESTS: u16 = 219;
 
 const DECISION_COMMIT: &str = "83254bbcc5a9492538ac9c12ada23b32dd9f76dc";
 const DECISION_PATH: &str =
@@ -3740,14 +3743,19 @@ mod tests {
     }
 
     #[test]
-    fn live_mode_registration_and_deadline_checks_fail_closed() -> Result<(), TaskError> {
+    fn live_mode_missing_or_tampered_registration_and_deadlines_fail_closed()
+    -> Result<(), TaskError> {
         let root = test_root()?;
         let error = run_live(root.path(), live_arguments())
             .err()
             .ok_or_else(|| {
-                TaskError::Audit("live-disabled command unexpectedly passed".to_owned())
+                TaskError::Audit("missing registration unexpectedly passed".to_owned())
             })?;
-        assert!(error.to_string().contains("no compiled live registration"));
+        assert!(
+            error
+                .to_string()
+                .contains("inspect bounded STREAMS INFO file")
+        );
         assert!(
             !root
                 .path()
@@ -3786,6 +3794,28 @@ mod tests {
             "total_timeout"
         );
         Ok(())
+    }
+
+    #[test]
+    fn compiled_registration_and_evidence_identities_are_frozen() {
+        assert_eq!(
+            super::LIVE_REGISTRATION_SHA256,
+            "0fc430e01965a582b7ac5bb8317025d83329dfda2885553be563ebbfae7b9626"
+        );
+        assert_eq!(
+            super::IMPLEMENTATION_CHECKPOINT_COMMIT,
+            "c6340df67e0e92ac969430edba3e0c570e901e1f"
+        );
+        assert_eq!(
+            super::EVIDENCE_CHECKPOINT_COMMIT,
+            "b5ec900fa9ce40ab3a00b2d9bd253c2babd07758"
+        );
+        assert_eq!(super::IMPLEMENTATION_MACHINE_EVIDENCE_BYTES, 18_336);
+        assert_eq!(super::IMPLEMENTATION_HUMAN_EVIDENCE_BYTES, 8_159);
+        assert_eq!(super::IMPLEMENTATION_NEXTEST_TESTS, 219);
+        assert_eq!(super::LIVE_REGISTRATION_SHA256.len(), 64);
+        assert_eq!(super::IMPLEMENTATION_MACHINE_EVIDENCE_SHA256.len(), 64);
+        assert_eq!(super::IMPLEMENTATION_HUMAN_EVIDENCE_SHA256.len(), 64);
     }
 
     #[test]
