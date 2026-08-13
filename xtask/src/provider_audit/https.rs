@@ -18,7 +18,6 @@ use time::OffsetDateTime;
 
 use super::http1::{self, ParsedResponse, ResponseLimits};
 use crate::TaskError;
-use crate::provider_audit::inventory_compare::{CompareError, ExpectedCandidate};
 
 const HTTPS_PORT: u16 = 443;
 const HTTP_1_1_ALPN: &[u8] = b"http/1.1";
@@ -238,6 +237,43 @@ pub(crate) struct TransportAttempt {
     pub(crate) result: Result<ParsedResponse, TransportFailure>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EvidenceContract<'a> {
+    pub(crate) expected_host: &'a str,
+    pub(crate) expected_url: &'a str,
+    pub(crate) maximum_header_bytes: usize,
+    pub(crate) maximum_response_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EvidenceValidationError {
+    category: &'static str,
+    detail: String,
+}
+
+impl EvidenceValidationError {
+    fn new(category: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            category,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn category(&self) -> &'static str {
+        self.category
+    }
+
+    pub(crate) fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl std::fmt::Display for EvidenceValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.category, self.detail)
+    }
+}
+
 pub(crate) trait AuditStream: Read + Write + Send {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
@@ -270,7 +306,7 @@ impl Resolver for SystemResolver {
         let host = host.to_owned();
         let (sender, receiver) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
-            .name("eew-inventory-dns".to_owned())
+            .name("eew-provider-audit-dns".to_owned())
             .spawn(move || {
                 let result = (host.as_str(), port)
                     .to_socket_addrs()
@@ -813,14 +849,16 @@ where
     }
 }
 
-pub(super) fn validate_evidence(
+pub(crate) fn validate_evidence(
     evidence: &TransportEvidence,
-    expected: &ExpectedCandidate,
-) -> Result<(), CompareError> {
-    if evidence.requested_host != expected.host || evidence.requested_url != expected.url {
-        return Err(CompareError::new(
+    contract: EvidenceContract<'_>,
+) -> Result<(), EvidenceValidationError> {
+    if evidence.requested_host != contract.expected_host
+        || evidence.requested_url != contract.expected_url
+    {
+        return Err(EvidenceValidationError::new(
             "transport_identity",
-            "transport host or URL differs from the frozen candidate",
+            "transport host or URL differs from the registered request",
         ));
     }
     if evidence.dns_queries > 1
@@ -833,28 +871,27 @@ pub(super) fn validate_evidence(
         || evidence.plaintext_fallback
         || evidence.connection_reused
     {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "transport_bounds",
             "transport evidence exceeds the one-shot direct-connection contract",
         ));
     }
-    let maximum_http_bytes =
-        u64::try_from(crate::provider_audit::inventory_compare::MAXIMUM_RESPONSE_BYTES)
-            .ok()
-            .and_then(|body| {
-                u64::try_from(crate::provider_audit::inventory_compare::live::MAXIMUM_HEADER_BYTES)
-                    .ok()
-                    .and_then(|header| header.checked_mul(2))
-                    .and_then(|headers| body.checked_add(headers))
-            })
-            .ok_or_else(|| {
-                CompareError::new(
-                    "http_byte_bound",
-                    "compiled HTTP evidence byte bound does not fit u64",
-                )
-            })?;
+    let maximum_http_bytes = u64::try_from(contract.maximum_response_bytes)
+        .ok()
+        .and_then(|body| {
+            u64::try_from(contract.maximum_header_bytes)
+                .ok()
+                .and_then(|header| header.checked_mul(2))
+                .and_then(|headers| body.checked_add(headers))
+        })
+        .ok_or_else(|| {
+            EvidenceValidationError::new(
+                "http_byte_bound",
+                "compiled HTTP evidence byte bound does not fit u64",
+            )
+        })?;
     if evidence.http_bytes_received > maximum_http_bytes {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "http_byte_bound",
             "recorded HTTP bytes exceed the bounded parser's maximum wire input",
         ));
@@ -864,7 +901,7 @@ pub(super) fn validate_evidence(
         .iter()
         .map(|value| {
             value.parse::<SocketAddr>().map_err(|source| {
-                CompareError::new(
+                EvidenceValidationError::new(
                     "resolved_address",
                     format!("parse recorded resolved address: {source}"),
                 )
@@ -872,14 +909,14 @@ pub(super) fn validate_evidence(
         })
         .collect::<Result<Vec<_>, _>>()?;
     if addresses.iter().any(|address| address.port() != HTTPS_PORT) {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "resolved_address",
             "recorded resolver address does not use the registered HTTPS port",
         ));
     }
     let mut unique = BTreeSet::new();
     if addresses.iter().any(|address| !unique.insert(*address)) {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "resolved_address",
             "recorded resolver addresses contain duplicates",
         ));
@@ -888,7 +925,7 @@ pub(super) fn validate_evidence(
         (Some(selected), Some(first)) if selected == &first.to_string() => {}
         (None, None) => {}
         _ => {
-            return Err(CompareError::new(
+            return Err(EvidenceValidationError::new(
                 "selected_address",
                 "selected address is not the first recorded resolver result",
             ));
@@ -896,13 +933,13 @@ pub(super) fn validate_evidence(
     }
     if evidence.connections_opened == 1 {
         if evidence.connected_peer != evidence.selected_address {
-            return Err(CompareError::new(
+            return Err(EvidenceValidationError::new(
                 "connected_peer",
                 "connected peer differs from the selected resolver address",
             ));
         }
     } else if evidence.connected_peer.is_some() {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "connected_peer",
             "connected peer exists without an opened connection",
         ));
@@ -913,16 +950,16 @@ pub(super) fn validate_evidence(
     Ok(())
 }
 
-fn validate_tls_evidence(evidence: &TransportEvidence) -> Result<(), CompareError> {
+fn validate_tls_evidence(evidence: &TransportEvidence) -> Result<(), EvidenceValidationError> {
     if let Some(protocol) = &evidence.tls_protocol {
         if !matches!(protocol.as_str(), "TLSv1_2" | "TLSv1_3") {
-            return Err(CompareError::new(
+            return Err(EvidenceValidationError::new(
                 "tls_protocol",
                 "recorded TLS protocol is outside TLS 1.2/1.3",
             ));
         }
         if evidence.tls_cipher_suite.is_none() || evidence.peer_certificate_sha256.is_none() {
-            return Err(CompareError::new(
+            return Err(EvidenceValidationError::new(
                 "tls_evidence",
                 "successful TLS evidence omitted cipher or leaf certificate hash",
             ));
@@ -931,7 +968,7 @@ fn validate_tls_evidence(evidence: &TransportEvidence) -> Result<(), CompareErro
         || evidence.alpn_protocol.is_some()
         || evidence.peer_certificate_sha256.is_some()
     {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "tls_evidence",
             "partial TLS success evidence exists without a negotiated protocol",
         ));
@@ -941,18 +978,32 @@ fn validate_tls_evidence(evidence: &TransportEvidence) -> Result<(), CompareErro
         .as_deref()
         .is_some_and(|protocol| protocol != "http/1.1")
     {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "alpn_protocol",
             "recorded ALPN is not HTTP/1.1",
         ));
     }
     if let Some(hash) = &evidence.peer_certificate_sha256 {
-        crate::provider_audit::inventory_compare::validate_sha256(hash, "peer certificate sha256")?;
+        validate_sha256(hash, "peer certificate sha256")?;
     }
     Ok(())
 }
 
-fn validate_phases(phases: &PhaseTimings) -> Result<(), CompareError> {
+fn validate_sha256(value: &str, field: &str) -> Result<(), EvidenceValidationError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(EvidenceValidationError::new(
+            "sha256",
+            format!("{field} is not a lowercase SHA-256 value"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_phases(phases: &PhaseTimings) -> Result<(), EvidenceValidationError> {
     let ordered = [
         phases.dns.as_ref(),
         phases.tcp_connect.as_ref(),
@@ -969,7 +1020,7 @@ fn validate_phases(phases: &PhaseTimings) -> Result<(), CompareError> {
             continue;
         };
         if gap_seen {
-            return Err(CompareError::new(
+            return Err(EvidenceValidationError::new(
                 "phase_order",
                 "transport phase evidence resumes after an omitted phase",
             ));
@@ -977,11 +1028,13 @@ fn validate_phases(phases: &PhaseTimings) -> Result<(), CompareError> {
         let duration = phase
             .completed_monotonic_ns
             .checked_sub(phase.started_monotonic_ns)
-            .ok_or_else(|| CompareError::new("phase_order", "transport phase clock regressed"))?;
+            .ok_or_else(|| {
+                EvidenceValidationError::new("phase_order", "transport phase clock regressed")
+            })?;
         if duration != phase.duration_monotonic_ns
             || prior_completed.is_some_and(|prior| phase.started_monotonic_ns < prior)
         {
-            return Err(CompareError::new(
+            return Err(EvidenceValidationError::new(
                 "phase_order",
                 "transport phase duration or serial ordering is inconsistent",
             ));
@@ -991,7 +1044,7 @@ fn validate_phases(phases: &PhaseTimings) -> Result<(), CompareError> {
     Ok(())
 }
 
-fn validate_phase_presence(evidence: &TransportEvidence) -> Result<(), CompareError> {
+fn validate_phase_presence(evidence: &TransportEvidence) -> Result<(), EvidenceValidationError> {
     if (evidence.dns_queries == 1) != evidence.phases.dns.is_some()
         || (evidence.address_attempts == 1) != evidence.phases.tcp_connect.is_some()
         || (evidence.connections_opened == 1) != evidence.phases.tls_handshake.is_some()
@@ -999,7 +1052,7 @@ fn validate_phase_presence(evidence: &TransportEvidence) -> Result<(), CompareEr
         || (evidence.phases.response_header.is_some() && evidence.phases.request_write.is_none())
         || (evidence.phases.response_body.is_some() && evidence.phases.response_header.is_none())
     {
-        return Err(CompareError::new(
+        return Err(EvidenceValidationError::new(
             "phase_presence",
             "transport phases do not match resolver, connection, or TLS evidence",
         ));
@@ -1007,11 +1060,11 @@ fn validate_phase_presence(evidence: &TransportEvidence) -> Result<(), CompareEr
     Ok(())
 }
 
-pub(super) fn validate_phase_bounds(
+pub(crate) fn validate_phase_bounds(
     evidence: &TransportEvidence,
     candidate_started_ns: u64,
     candidate_completed_ns: u64,
-) -> Result<(), CompareError> {
+) -> Result<(), EvidenceValidationError> {
     for phase in [
         evidence.phases.dns.as_ref(),
         evidence.phases.tcp_connect.as_ref(),
@@ -1026,7 +1079,7 @@ pub(super) fn validate_phase_bounds(
         if phase.started_monotonic_ns < candidate_started_ns
             || phase.completed_monotonic_ns > candidate_completed_ns
         {
-            return Err(CompareError::new(
+            return Err(EvidenceValidationError::new(
                 "phase_bounds",
                 "transport phase falls outside its candidate span",
             ));
@@ -1036,8 +1089,9 @@ pub(super) fn validate_phase_bounds(
 }
 
 #[cfg(test)]
-pub(super) fn scripted_authenticated_attempt(
-    expected: &ExpectedCandidate,
+pub(crate) fn scripted_authenticated_attempt(
+    expected_host: &str,
+    expected_url: &str,
     response_bytes: &[u8],
     phase_base_ns: u64,
 ) -> TransportAttempt {
@@ -1048,8 +1102,8 @@ pub(super) fn scripted_authenticated_attempt(
         )
     };
     let evidence = TransportEvidence {
-        requested_host: expected.host.to_owned(),
-        requested_url: expected.url.to_owned(),
+        requested_host: expected_host.to_owned(),
+        requested_url: expected_url.to_owned(),
         resolved_addresses: vec!["127.0.0.1:443".to_owned()],
         selected_address: Some("127.0.0.1:443".to_owned()),
         connected_peer: Some("127.0.0.1:443".to_owned()),
@@ -1090,14 +1144,15 @@ pub(super) fn scripted_authenticated_attempt(
 }
 
 #[cfg(test)]
-pub(super) fn scripted_dns_failure(
-    expected: &ExpectedCandidate,
+pub(crate) fn scripted_dns_failure(
+    expected_host: &str,
+    expected_url: &str,
     phase_base_ns: u64,
 ) -> TransportAttempt {
     TransportAttempt {
         evidence: TransportEvidence {
-            requested_host: expected.host.to_owned(),
-            requested_url: expected.url.to_owned(),
+            requested_host: expected_host.to_owned(),
+            requested_url: expected_url.to_owned(),
             resolved_addresses: Vec::new(),
             selected_address: None,
             connected_peer: None,
@@ -1157,11 +1212,13 @@ mod tests {
 
     use super::LiveClock;
     use super::{
-        AuditStream, Connector, HTTP_1_1_ALPN, HttpsTransport, Resolver, TransportAttempt,
+        AuditStream, Connector, EvidenceContract, HTTP_1_1_ALPN, HttpsTransport, Resolver,
+        TransportAttempt,
     };
-    use crate::provider_audit::inventory_compare::EXPECTED_CANDIDATES;
 
     const REPORTED_ADDRESS: &str = "127.0.0.1:443";
+    const TEST_HOST: &str = "service-nrt.geonet.org.nz";
+    const TEST_URL: &str = "https://service-nrt.geonet.org.nz/fdsnws/station/1/query";
     const TEST_UNIX_TIME_SECONDS: u64 = 1_800_000_000;
     const RESPONSE_BODY: &[u8] = b"hello";
 
@@ -1466,15 +1523,10 @@ mod tests {
     }
 
     fn request() -> super::HttpsRequest<'static> {
-        let candidate = &EXPECTED_CANDIDATES[0];
-        let (_, request_target) = candidate
-            .url
-            .split_once(candidate.host)
-            .expect("frozen candidate URL must contain its host");
         super::HttpsRequest {
-            host: candidate.host,
-            url: candidate.url,
-            request_target,
+            host: TEST_HOST,
+            url: TEST_URL,
+            request_target: "/fdsnws/station/1/query",
             user_agent: "eew-iteration0-inventory-compare/0.2",
             accept: "text/plain",
             accept_encoding: "identity",
@@ -1512,7 +1564,7 @@ mod tests {
 
     #[test]
     fn local_tls_round_trip_uses_exact_request_and_one_connection() {
-        let hostname = EXPECTED_CANDIDATES[0].host;
+        let hostname = TEST_HOST;
         let identity = test_identity(hostname, LeafValidity::Valid);
         let config = client_config(Some(identity.root.clone()));
         let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_vec();
@@ -1547,7 +1599,7 @@ mod tests {
 
     #[test]
     fn plaintext_response_cannot_trigger_a_fallback() {
-        let hostname = EXPECTED_CANDIDATES[0].host;
+        let hostname = TEST_HOST;
         let identity = test_identity(hostname, LeafValidity::Valid);
         let config = client_config(Some(identity.root));
         let server =
@@ -1570,7 +1622,7 @@ mod tests {
 
     #[test]
     fn certificate_hostname_validity_and_trust_fail_closed() {
-        let hostname = EXPECTED_CANDIDATES[0].host;
+        let hostname = TEST_HOST;
         for (certificate_hostname, validity, trust_root) in [
             ("wrong.inventory.test", LeafValidity::Valid, true),
             (hostname, LeafValidity::Expired, true),
@@ -1658,8 +1710,16 @@ mod tests {
         assert_eq!(attempt.evidence.resolved_addresses.len(), 2);
         assert_eq!(attempt.evidence.address_attempts, 1);
         assert_eq!(attempt.evidence.connections_opened, 0);
-        super::validate_evidence(&attempt.evidence, &EXPECTED_CANDIDATES[0])
-            .expect("bounded connector failure evidence must validate");
+        super::validate_evidence(
+            &attempt.evidence,
+            EvidenceContract {
+                expected_host: TEST_HOST,
+                expected_url: TEST_URL,
+                maximum_header_bytes: 65_536,
+                maximum_response_bytes: 8_388_608,
+            },
+        )
+        .expect("bounded connector failure evidence must validate");
     }
 
     #[test]

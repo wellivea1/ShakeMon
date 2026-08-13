@@ -374,6 +374,7 @@ fn execute_and_write(
             "rendered documentation request differs from its frozen bytes".to_owned(),
         ));
     }
+    reserve_temporary_output(output)?;
     let attempt = transport.get(&request);
     let completed = ClockReading::read(clock)?;
     let timing = TimingRecord::new(started, completed)?;
@@ -761,6 +762,7 @@ fn validate_observation(
         &observation.transport,
         &observation.execution_mode,
         observation.http.is_some(),
+        &observation.timing,
     )?;
     if observation.qualification.any_true() {
         return Err(TaskError::Audit(
@@ -893,6 +895,7 @@ fn validate_transport(
     transport: &TransportRecord,
     mode: &str,
     requires_complete_https: bool,
+    timing: &TimingRecord,
 ) -> Result<(), TaskError> {
     if transport.requested_host != HOST
         || transport.requested_url != URL
@@ -906,7 +909,7 @@ fn validate_transport(
             "temporary transport exceeds the direct one-shot contract".to_owned(),
         ));
     }
-    validate_phase_timings(&transport.phases)?;
+    validate_phase_timings(&transport.phases, timing)?;
     if mode == "synthetic_fixture" {
         if transport.network_access
             || transport.resolved_address_count != 0
@@ -931,27 +934,42 @@ fn validate_transport(
     Ok(())
 }
 
-fn validate_phase_timings(phases: &PhaseTimings) -> Result<(), TaskError> {
-    for phase in [
+fn validate_phase_timings(phases: &PhaseTimings, timing: &TimingRecord) -> Result<(), TaskError> {
+    let ordered = [
         phases.dns.as_ref(),
         phases.tcp_connect.as_ref(),
         phases.tls_handshake.as_ref(),
         phases.request_write.as_ref(),
         phases.response_header.as_ref(),
         phases.response_body.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    ];
+    let mut prior_completed = None;
+    let mut gap_seen = false;
+    for phase in ordered {
+        let Some(phase) = phase else {
+            gap_seen = true;
+            continue;
+        };
+        if gap_seen {
+            return Err(TaskError::Audit(
+                "transport phase evidence resumes after an omitted phase".to_owned(),
+            ));
+        }
         let duration = phase
             .completed_monotonic_ns
             .checked_sub(phase.started_monotonic_ns)
             .ok_or_else(|| TaskError::Audit("transport phase clock regressed".to_owned()))?;
-        if duration != phase.duration_monotonic_ns || duration > OPERATION_TIMEOUT_NS {
+        if duration != phase.duration_monotonic_ns
+            || duration > OPERATION_TIMEOUT_NS
+            || phase.started_monotonic_ns < timing.started_monotonic_ns
+            || phase.completed_monotonic_ns > timing.completed_monotonic_ns
+            || prior_completed.is_some_and(|completed| phase.started_monotonic_ns < completed)
+        {
             return Err(TaskError::Audit(
-                "transport phase timing exceeds or contradicts its bounds".to_owned(),
+                "transport phase timing exceeds or contradicts its serial bounds".to_owned(),
             ));
         }
+        prior_completed = Some(phase.completed_monotonic_ns);
     }
     Ok(())
 }
@@ -977,6 +995,7 @@ fn validate_live_transport(
         || transport.connections_opened > 1
         || transport.network_access != (transport.dns_queries == 1)
         || transport.phases.dns.is_some() != (transport.dns_queries == 1)
+        || (transport.dns_queries == 0 && transport.resolved_address_count != 0)
         || transport.address_attempts > transport.dns_queries
         || transport.connections_opened > transport.address_attempts
         || (transport.resolved_address_count == 0 && transport.selected_address_is_first)
@@ -991,7 +1010,8 @@ fn validate_live_transport(
             .as_deref()
             .is_some_and(|protocol| protocol != "http/1.1")
         || (transport.phases.tls_handshake.is_some() && transport.connections_opened != 1)
-        || (transport.phases.request_write.is_some() && !tls_complete)
+        || (tls_complete && transport.phases.tls_handshake.is_none())
+        || transport.phases.request_write.is_some() != tls_complete
         || (transport.phases.response_header.is_some() && transport.phases.request_write.is_none())
         || (transport.phases.response_body.is_some() && transport.phases.response_header.is_none())
         || (transport.http_bytes_received > 0 && !tls_complete);
@@ -1009,6 +1029,7 @@ fn validate_live_transport(
             || transport.phases.tls_handshake.is_none()
             || transport.phases.request_write.is_none()
             || transport.phases.response_header.is_none()
+            || transport.phases.response_body.is_none()
             || transport.http_bytes_received == 0);
     if structure_invalid || complete_invalid {
         return Err(TaskError::Audit(
@@ -1143,8 +1164,13 @@ fn write_temporary_output(
     observation: &TemporaryObservation,
     body: Option<&[u8]>,
 ) -> Result<(), TaskError> {
-    fs::create_dir(output)
-        .map_err(|source| TaskError::Io("create temporary documentation directory", source))?;
+    let metadata = fs::symlink_metadata(output)
+        .map_err(|source| TaskError::Io("inspect reserved documentation directory", source))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(TaskError::Audit(
+            "reserved documentation output is not a non-symlink directory".to_owned(),
+        ));
+    }
     if let Some(body) = body {
         write_new_file(&output.join(BODY_FILE_NAME), body, "write temporary body")?;
     }
@@ -1158,6 +1184,11 @@ fn write_temporary_output(
     )?;
     validate_written_output(output)?;
     Ok(())
+}
+
+fn reserve_temporary_output(output: &Path) -> Result<(), TaskError> {
+    fs::create_dir(output)
+        .map_err(|source| TaskError::Io("reserve temporary documentation directory", source))
 }
 
 fn write_new_file(path: &Path, bytes: &[u8], operation: &'static str) -> Result<(), TaskError> {
@@ -1435,7 +1466,7 @@ mod tests {
         TEMPORARY_SCHEMA_VERSION, TRANSPORT_FILE_NAME, TransportRecord, URL, ValidatedRegistration,
         ensure_registration_active, evaluate_response, execute_and_write, is_lowercase_sha256,
         parse_response_bytes, run_fixture, run_live, validate_failed_http, validate_live_transport,
-        validate_written_output, worktree_is_clean,
+        validate_phase_timings, validate_written_output, worktree_is_clean,
     };
     use crate::provider_audit::http1::ResponseLimits;
     use crate::provider_audit::https::PhaseTiming;
@@ -1675,6 +1706,62 @@ mod tests {
         validate_live_transport(&transport, false)
             .expect("bounded partial DNS evidence must be preservable");
         assert!(validate_live_transport(&transport, true).is_err());
+
+        let mut fabricated = transport.clone();
+        fabricated.network_access = false;
+        fabricated.dns_queries = 0;
+        fabricated.resolved_address_count = 1;
+        fabricated.selected_address_is_first = true;
+        fabricated.phases.dns = None;
+        assert!(validate_live_transport(&fabricated, false).is_err());
+    }
+
+    #[test]
+    fn phase_evidence_is_serial_and_inside_the_attempt_span() {
+        let timing = super::TimingRecord {
+            started_at_utc: "1970-01-01T00:00:00Z".to_owned(),
+            completed_at_utc: "1970-01-01T00:00:00Z".to_owned(),
+            started_monotonic_ns: 100,
+            completed_monotonic_ns: 500,
+            duration_monotonic_ns: 400,
+        };
+        let valid = PhaseTimings {
+            dns: Some(PhaseTiming {
+                started_monotonic_ns: 110,
+                completed_monotonic_ns: 120,
+                duration_monotonic_ns: 10,
+            }),
+            tcp_connect: Some(PhaseTiming {
+                started_monotonic_ns: 120,
+                completed_monotonic_ns: 130,
+                duration_monotonic_ns: 10,
+            }),
+            ..PhaseTimings::default()
+        };
+        validate_phase_timings(&valid, &timing).expect("serial bounded phases must pass");
+
+        let mut overlapping = valid.clone();
+        let phase = overlapping.tcp_connect.as_mut().expect("test phase exists");
+        phase.started_monotonic_ns = 119;
+        phase.duration_monotonic_ns = 11;
+        assert!(validate_phase_timings(&overlapping, &timing).is_err());
+
+        let mut outside = valid.clone();
+        let phase = outside.dns.as_mut().expect("test phase exists");
+        phase.started_monotonic_ns = 99;
+        phase.duration_monotonic_ns = 21;
+        assert!(validate_phase_timings(&outside, &timing).is_err());
+
+        let with_gap = PhaseTimings {
+            dns: valid.dns,
+            response_header: Some(PhaseTiming {
+                started_monotonic_ns: 200,
+                completed_monotonic_ns: 210,
+                duration_monotonic_ns: 10,
+            }),
+            ..PhaseTimings::default()
+        };
+        assert!(validate_phase_timings(&with_gap, &timing).is_err());
     }
 
     #[test]
@@ -1706,9 +1793,9 @@ mod tests {
                         http_bytes_received: 0,
                         phases: PhaseTimings {
                             dns: Some(PhaseTiming {
-                                started_monotonic_ns: 10,
-                                completed_monotonic_ns: 11,
-                                duration_monotonic_ns: 1,
+                                started_monotonic_ns: 1_000_100,
+                                completed_monotonic_ns: 1_000_200,
+                                duration_monotonic_ns: 100,
                             }),
                             ..PhaseTimings::default()
                         },
@@ -1813,6 +1900,26 @@ mod tests {
         )
         .expect("test mutation must write");
         assert!(validate_written_output(&output).is_err());
+
+        let (_incomplete_parent, incomplete) = fixture_output(&root);
+        fs::create_dir(&incomplete).expect("test must reserve an incomplete output");
+        assert!(
+            run_fixture(
+                &root,
+                [
+                    OsString::from("--temporary-output"),
+                    incomplete.as_os_str().to_owned(),
+                ]
+                .into_iter(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_dir(&incomplete)
+                .expect("incomplete directory must remain inspectable")
+                .count(),
+            0
+        );
     }
 
     #[test]

@@ -43,7 +43,7 @@ const SOURCE_REVIEW_SCHEMA_VERSION: &str = "eew.provider-source-recheck/1";
 const MAXIMUM_SOURCE_REVIEW_BYTES: u64 = 131_072;
 const MAXIMUM_REMOTE_SOURCE_BYTES: u64 = 2_097_152;
 const SOURCE_REVIEW_CLAIM_BOUNDARY: &str = "official documentation recheck only; no provider permission, waveform right, service guarantee, scientific qualification, region selection, or warning capability is established";
-pub(crate) const MAXIMUM_HEADER_BYTES: usize = 65_536;
+const MAXIMUM_HEADER_BYTES: usize = 65_536;
 const MAXIMUM_HEADER_FIELDS: usize = 64;
 const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
 const READ_WRITE_TIMEOUT_NS: u64 = 15_000_000_000;
@@ -1284,7 +1284,15 @@ fn validate_observation(observation: &LiveObservation) -> Result<(), super::Comp
             ));
         }
         prior_completed = candidate.completed_monotonic_ns;
-        https::validate_evidence(&candidate.transport, expected)?;
+        https::validate_evidence(
+            &candidate.transport,
+            https::EvidenceContract {
+                expected_host: expected.host,
+                expected_url: expected.url,
+                maximum_header_bytes: MAXIMUM_HEADER_BYTES,
+                maximum_response_bytes: MAXIMUM_RESPONSE_BYTES,
+            },
+        )?;
         https::validate_phase_bounds(
             &candidate.transport,
             candidate.started_monotonic_ns,
@@ -1761,7 +1769,12 @@ mod tests {
                     &body,
                 );
                 let phase_base = 1_000 + u64::try_from(index).expect("index must fit") * 2_000;
-                https::scripted_authenticated_attempt(expected, &response, phase_base)
+                https::scripted_authenticated_attempt(
+                    expected.host,
+                    expected.url,
+                    &response,
+                    phase_base,
+                )
             })
             .collect()
     }
@@ -1835,7 +1848,8 @@ mod tests {
     fn first_transport_failure_stops_the_second_candidate() {
         let clock = ManualClock::new();
         let mut transport = ScriptedTransport::new(vec![https::scripted_dns_failure(
-            &EXPECTED_CANDIDATES[0],
+            EXPECTED_CANDIDATES[0].host,
+            EXPECTED_CANDIDATES[0].url,
             1_000,
         )]);
         let observation = execute_comparison(
@@ -1896,8 +1910,12 @@ mod tests {
         ];
         for (response, category) in cases {
             let clock = ManualClock::new();
-            let attempt =
-                https::scripted_authenticated_attempt(&EXPECTED_CANDIDATES[0], &response, 1_000);
+            let attempt = https::scripted_authenticated_attempt(
+                EXPECTED_CANDIDATES[0].host,
+                EXPECTED_CANDIDATES[0].url,
+                &response,
+                1_000,
+            );
             let mut transport = ScriptedTransport::new(vec![attempt]);
             let observation = execute_comparison(
                 &registration(),
@@ -1918,8 +1936,12 @@ mod tests {
         let clock = ManualClock::new();
         let response =
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nxy";
-        let attempt =
-            https::scripted_authenticated_attempt(&EXPECTED_CANDIDATES[0], response, 1_000);
+        let attempt = https::scripted_authenticated_attempt(
+            EXPECTED_CANDIDATES[0].host,
+            EXPECTED_CANDIDATES[0].url,
+            response,
+            1_000,
+        );
         let mut transport = ScriptedTransport::new(vec![attempt]);
         let mut observation = execute_comparison(
             &registration(),

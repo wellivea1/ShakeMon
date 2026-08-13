@@ -1753,7 +1753,15 @@ fn process_response(
                 lineage.label
             )));
         };
-        if let Err(error) = https::validate_evidence(evidence, &request_spec.expected) {
+        if let Err(error) = https::validate_evidence(
+            evidence,
+            https::EvidenceContract {
+                expected_host: request_spec.expected.host,
+                expected_url: request_spec.expected.url,
+                maximum_header_bytes: MAXIMUM_HEADER_BYTES,
+                maximum_response_bytes: MAXIMUM_RESPONSE_BYTES_PER_REQUEST,
+            },
+        ) {
             let failure = failure(
                 request_spec.expected.candidate_id,
                 request_spec.request_id,
@@ -2833,7 +2841,15 @@ fn validate_request_observation(
         let transport = request.transport.as_ref().ok_or_else(|| {
             CompareError::new("request.transport", "live request lacks transport evidence")
         })?;
-        https::validate_evidence(transport, &expected.expected)?;
+        https::validate_evidence(
+            transport,
+            https::EvidenceContract {
+                expected_host: expected.expected.host,
+                expected_url: expected.expected.url,
+                maximum_header_bytes: MAXIMUM_HEADER_BYTES,
+                maximum_response_bytes: MAXIMUM_RESPONSE_BYTES_PER_REQUEST,
+            },
+        )?;
         let maximum_wire_bytes = u64::try_from(MAXIMUM_RESPONSE_BYTES_PER_REQUEST)
             .unwrap_or(u64::MAX)
             .saturating_add(u64::try_from(MAXIMUM_HEADER_BYTES).unwrap_or(u64::MAX) * 2);
