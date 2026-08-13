@@ -1,4 +1,4 @@
-use std::{env, fs, fs::OpenOptions, io::Write, path::Path, sync::Arc, time::Instant};
+use std::{env, fs, fs::OpenOptions, io::Write, path::Path, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,12 +13,13 @@ use super::{
     summarize_rows, validate_commit_identifier, validate_new_output,
 };
 use crate::TaskError;
+pub(crate) use crate::provider_audit::https;
+pub(crate) use crate::provider_audit::https::{LiveClock, SystemLiveClock};
 use crate::provider_audit::inventory_compare::{
     http1::ParsedResponse,
     parser::{InventoryRow, ParseLimits, parse_channel_text},
 };
 
-mod https;
 mod successor;
 
 const REGISTRATION_SCHEMA_VERSION: &str = "eew.region-inventory-comparison-registration/2";
@@ -42,7 +43,7 @@ const SOURCE_REVIEW_SCHEMA_VERSION: &str = "eew.provider-source-recheck/1";
 const MAXIMUM_SOURCE_REVIEW_BYTES: u64 = 131_072;
 const MAXIMUM_REMOTE_SOURCE_BYTES: u64 = 2_097_152;
 const SOURCE_REVIEW_CLAIM_BOUNDARY: &str = "official documentation recheck only; no provider permission, waveform right, service guarantee, scientific qualification, region selection, or warning capability is established";
-const MAXIMUM_HEADER_BYTES: usize = 65_536;
+pub(crate) const MAXIMUM_HEADER_BYTES: usize = 65_536;
 const MAXIMUM_HEADER_FIELDS: usize = 64;
 const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
 const READ_WRITE_TIMEOUT_NS: u64 = 15_000_000_000;
@@ -510,34 +511,6 @@ fn validate_source_review_document(document: &SourceReviewDocument) -> Result<()
     Ok(())
 }
 
-trait LiveClock: Send + Sync {
-    fn monotonic_ns(&self) -> u64;
-    fn utc_now(&self) -> OffsetDateTime;
-}
-
-#[derive(Debug)]
-struct SystemLiveClock {
-    origin: Instant,
-}
-
-impl SystemLiveClock {
-    fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-}
-
-impl LiveClock for SystemLiveClock {
-    fn monotonic_ns(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
-
-    fn utc_now(&self) -> OffsetDateTime {
-        OffsetDateTime::now_utc()
-    }
-}
-
 #[derive(Debug, Clone)]
 struct ClockReading {
     utc: String,
@@ -579,20 +552,7 @@ where
     }
 }
 
-struct LiveRequest<'a> {
-    candidate: &'a ExpectedCandidate,
-    request_target: &'a str,
-    user_agent: &'static str,
-    accept: &'static str,
-    accept_encoding: &'static str,
-    maximum_header_bytes: usize,
-    maximum_header_fields: usize,
-    maximum_response_bytes: usize,
-    connect_timeout_ns: u64,
-    read_write_timeout_ns: u64,
-    candidate_deadline_ns: u64,
-    total_deadline_ns: u64,
-}
+type LiveRequest<'a> = https::HttpsRequest<'a>;
 
 fn request_target(candidate: &ExpectedCandidate) -> Result<&str, TaskError> {
     let prefix = format!("https://{}", candidate.host);
@@ -628,7 +588,8 @@ fn execute_comparison(
             .ok_or_else(|| TaskError::Audit("candidate monotonic deadline overflow".to_owned()))?;
         let target = request_target(expected)?;
         let request = LiveRequest {
-            candidate: expected,
+            host: expected.host,
+            url: expected.url,
             request_target: target,
             user_agent: USER_AGENT,
             accept: ACCEPT,
@@ -1693,22 +1654,21 @@ mod tests {
     #[derive(Debug)]
     struct ScriptedTransport {
         attempts: VecDeque<https::TransportAttempt>,
-        requested_candidates: Vec<String>,
+        requested_urls: Vec<String>,
     }
 
     impl ScriptedTransport {
         fn new(attempts: Vec<https::TransportAttempt>) -> Self {
             Self {
                 attempts: attempts.into(),
-                requested_candidates: Vec::new(),
+                requested_urls: Vec::new(),
             }
         }
     }
 
     impl InventoryTransportV2 for ScriptedTransport {
         fn get(&mut self, request: &LiveRequest<'_>) -> https::TransportAttempt {
-            self.requested_candidates
-                .push(request.candidate.candidate_id.to_owned());
+            self.requested_urls.push(request.url.to_owned());
             self.attempts
                 .pop_front()
                 .expect("scripted transport must contain every expected attempt")
@@ -1846,7 +1806,7 @@ mod tests {
                 &mut transport,
             )
             .expect("scripted authenticated comparison must pass");
-            (observation, transport.requested_candidates)
+            (observation, transport.requested_urls)
         };
         let (first, first_order) = run_once();
         let (second, second_order) = run_once();
@@ -1861,7 +1821,7 @@ mod tests {
         );
         let expected_order = EXPECTED_CANDIDATES
             .iter()
-            .map(|candidate| candidate.candidate_id.to_owned())
+            .map(|candidate| candidate.url.to_owned())
             .collect::<Vec<_>>();
         assert_eq!(first_order, expected_order);
         assert_eq!(second_order, expected_order);
@@ -1891,10 +1851,7 @@ mod tests {
         assert_eq!(observation.failure_count, 1);
         assert_eq!(observation.failures[0].category, "dns_resolution_failed");
         assert!(!observation.provider_bytes_received);
-        assert_eq!(
-            transport.requested_candidates,
-            vec![EXPECTED_CANDIDATES[0].candidate_id]
-        );
+        assert_eq!(transport.requested_urls, vec![EXPECTED_CANDIDATES[0].url]);
     }
 
     #[test]

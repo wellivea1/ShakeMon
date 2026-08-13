@@ -3,7 +3,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-#[path = "../../xtask/src/provider_audit/inventory_compare/http1.rs"]
+#[path = "../../xtask/src/provider_audit/http1.rs"]
 mod http1;
 
 fuzz_target!(|data: &[u8]| {

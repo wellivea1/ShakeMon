@@ -1406,7 +1406,8 @@ fn execute(
         for request_spec in &lineage.requests[candidate.request_start..candidate.request_end] {
             let started = read_clock(clock)?;
             let request = LiveRequest {
-                candidate: &request_spec.expected,
+                host: request_spec.expected.host,
+                url: request_spec.expected.url,
                 request_target: request_target(&request_spec.expected)?,
                 user_agent: lineage.user_agent,
                 accept: ACCEPT,
@@ -3262,7 +3263,7 @@ mod tests {
 
     impl SuccessorTransport for ScriptedTransport {
         fn get(&mut self, request: &super::LiveRequest<'_>) -> SuccessorAttempt {
-            self.requested_urls.push(request.candidate.url.to_owned());
+            self.requested_urls.push(request.url.to_owned());
             self.attempts
                 .pop_front()
                 .expect("scripted version-3 transport must contain every attempt")

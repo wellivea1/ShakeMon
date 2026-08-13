@@ -5,7 +5,7 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rustls::{
@@ -14,23 +14,49 @@ use rustls::{
 use rustls_platform_verifier::BuilderVerifierExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
-use super::{LiveClock, LiveRequest};
+use super::http1::{self, ParsedResponse, ResponseLimits};
 use crate::TaskError;
-use crate::provider_audit::inventory_compare::{
-    CompareError, ExpectedCandidate,
-    http1::{self, ParsedResponse, ResponseLimits},
-};
+use crate::provider_audit::inventory_compare::{CompareError, ExpectedCandidate};
 
 const HTTPS_PORT: u16 = 443;
 const HTTP_1_1_ALPN: &[u8] = b"http/1.1";
 
+pub(crate) trait LiveClock: Send + Sync {
+    fn monotonic_ns(&self) -> u64;
+    fn utc_now(&self) -> OffsetDateTime;
+}
+
+#[derive(Debug)]
+pub(crate) struct SystemLiveClock {
+    origin: Instant,
+}
+
+impl SystemLiveClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl LiveClock for SystemLiveClock {
+    fn monotonic_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn utc_now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PhaseTiming {
-    started_monotonic_ns: u64,
-    completed_monotonic_ns: u64,
-    duration_monotonic_ns: u64,
+pub(crate) struct PhaseTiming {
+    pub(crate) started_monotonic_ns: u64,
+    pub(crate) completed_monotonic_ns: u64,
+    pub(crate) duration_monotonic_ns: u64,
 }
 
 impl PhaseTiming {
@@ -47,18 +73,42 @@ impl PhaseTiming {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PhaseTimings {
-    dns: Option<PhaseTiming>,
-    tcp_connect: Option<PhaseTiming>,
-    tls_handshake: Option<PhaseTiming>,
-    request_write: Option<PhaseTiming>,
-    response_header: Option<PhaseTiming>,
-    response_body: Option<PhaseTiming>,
+pub(crate) struct PhaseTimings {
+    pub(crate) dns: Option<PhaseTiming>,
+    pub(crate) tcp_connect: Option<PhaseTiming>,
+    pub(crate) tls_handshake: Option<PhaseTiming>,
+    pub(crate) request_write: Option<PhaseTiming>,
+    pub(crate) response_header: Option<PhaseTiming>,
+    pub(crate) response_body: Option<PhaseTiming>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct TransportEvidence {
+pub(crate) struct RedactedTransportEvidence {
+    pub(crate) requested_host: String,
+    pub(crate) requested_url: String,
+    pub(crate) resolved_address_count: usize,
+    pub(crate) selected_address_is_first: bool,
+    pub(crate) connected_peer_matches_selected: bool,
+    pub(crate) dns_queries: u8,
+    pub(crate) address_attempts: u8,
+    pub(crate) connections_opened: u8,
+    pub(crate) tls_protocol: Option<String>,
+    pub(crate) tls_cipher_suite: Option<String>,
+    pub(crate) alpn_protocol: Option<String>,
+    pub(crate) peer_certificate_sha256: Option<String>,
+    pub(crate) redirects_followed: u8,
+    pub(crate) retries: u8,
+    pub(crate) proxy_used: bool,
+    pub(crate) plaintext_fallback: bool,
+    pub(crate) connection_reused: bool,
+    pub(crate) http_bytes_received: u64,
+    pub(crate) phases: PhaseTimings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TransportEvidence {
     requested_host: String,
     requested_url: String,
     resolved_addresses: Vec<String>,
@@ -81,10 +131,10 @@ pub(super) struct TransportEvidence {
 }
 
 impl TransportEvidence {
-    fn initial(request: &LiveRequest<'_>) -> Self {
+    fn initial(request: &HttpsRequest<'_>) -> Self {
         Self {
-            requested_host: request.candidate.host.to_owned(),
-            requested_url: request.candidate.url.to_owned(),
+            requested_host: request.host.to_owned(),
+            requested_url: request.url.to_owned(),
             resolved_addresses: Vec::new(),
             selected_address: None,
             connected_peer: None,
@@ -131,13 +181,45 @@ impl TransportEvidence {
     pub(super) fn http_bytes_received(&self) -> u64 {
         self.http_bytes_received
     }
+
+    pub(crate) fn redacted(&self) -> RedactedTransportEvidence {
+        RedactedTransportEvidence {
+            requested_host: self.requested_host.clone(),
+            requested_url: self.requested_url.clone(),
+            resolved_address_count: self.resolved_addresses.len(),
+            selected_address_is_first: self
+                .selected_address
+                .as_ref()
+                .zip(self.resolved_addresses.first())
+                .is_some_and(|(selected, first)| selected == first),
+            connected_peer_matches_selected: self
+                .connected_peer
+                .as_ref()
+                .zip(self.selected_address.as_ref())
+                .is_some_and(|(peer, selected)| peer == selected),
+            dns_queries: self.dns_queries,
+            address_attempts: self.address_attempts,
+            connections_opened: self.connections_opened,
+            tls_protocol: self.tls_protocol.clone(),
+            tls_cipher_suite: self.tls_cipher_suite.clone(),
+            alpn_protocol: self.alpn_protocol.clone(),
+            peer_certificate_sha256: self.peer_certificate_sha256.clone(),
+            redirects_followed: self.redirects_followed,
+            retries: self.retries,
+            proxy_used: self.proxy_used,
+            plaintext_fallback: self.plaintext_fallback,
+            connection_reused: self.connection_reused,
+            http_bytes_received: self.http_bytes_received,
+            phases: self.phases.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct TransportFailure {
-    pub(super) stage: &'static str,
-    pub(super) category: &'static str,
-    pub(super) detail: String,
+pub(crate) struct TransportFailure {
+    pub(crate) stage: &'static str,
+    pub(crate) category: &'static str,
+    pub(crate) detail: String,
 }
 
 impl TransportFailure {
@@ -151,12 +233,12 @@ impl TransportFailure {
 }
 
 #[derive(Debug)]
-pub(super) struct TransportAttempt {
-    pub(super) evidence: TransportEvidence,
-    pub(super) result: Result<ParsedResponse, TransportFailure>,
+pub(crate) struct TransportAttempt {
+    pub(crate) evidence: TransportEvidence,
+    pub(crate) result: Result<ParsedResponse, TransportFailure>,
 }
 
-pub(super) trait AuditStream: Read + Write + Send {
+pub(crate) trait AuditStream: Read + Write + Send {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn peer_addr(&self) -> io::Result<SocketAddr>;
@@ -176,12 +258,12 @@ impl AuditStream for TcpStream {
     }
 }
 
-pub(super) trait Resolver {
+pub(crate) trait Resolver {
     fn resolve(&mut self, host: &str, port: u16, timeout: Duration) -> io::Result<Vec<SocketAddr>>;
 }
 
 #[derive(Debug, Default)]
-pub(super) struct SystemResolver;
+pub(crate) struct SystemResolver;
 
 impl Resolver for SystemResolver {
     fn resolve(&mut self, host: &str, port: u16, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
@@ -211,14 +293,14 @@ impl Resolver for SystemResolver {
     }
 }
 
-pub(super) trait Connector {
+pub(crate) trait Connector {
     type Stream: AuditStream;
 
     fn connect(&mut self, address: SocketAddr, timeout: Duration) -> io::Result<Self::Stream>;
 }
 
 #[derive(Debug, Default)]
-pub(super) struct SystemConnector;
+pub(crate) struct SystemConnector;
 
 impl Connector for SystemConnector {
     type Stream = TcpStream;
@@ -228,7 +310,7 @@ impl Connector for SystemConnector {
     }
 }
 
-pub(super) struct HttpsTransport<R, C> {
+pub(crate) struct HttpsTransport<R, C> {
     resolver: R,
     connector: C,
     tls_config: Arc<ClientConfig>,
@@ -236,7 +318,7 @@ pub(super) struct HttpsTransport<R, C> {
 }
 
 impl HttpsTransport<SystemResolver, SystemConnector> {
-    pub(super) fn production(clock: Arc<dyn LiveClock>) -> Result<Self, TaskError> {
+    pub(crate) fn production(clock: Arc<dyn LiveClock>) -> Result<Self, TaskError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -269,7 +351,7 @@ where
     C: Connector,
 {
     #[cfg(test)]
-    fn with_parts(
+    pub(crate) fn with_parts(
         resolver: R,
         connector: C,
         tls_config: Arc<ClientConfig>,
@@ -283,7 +365,7 @@ where
         }
     }
 
-    pub(super) fn execute(&mut self, request: &LiveRequest<'_>) -> TransportAttempt {
+    pub(crate) fn execute(&mut self, request: &HttpsRequest<'_>) -> TransportAttempt {
         let mut evidence = TransportEvidence::initial(request);
         let result = self.execute_inner(request, &mut evidence);
         TransportAttempt { evidence, result }
@@ -291,18 +373,17 @@ where
 
     fn execute_inner(
         &mut self,
-        request: &LiveRequest<'_>,
+        request: &HttpsRequest<'_>,
         evidence: &mut TransportEvidence,
     ) -> Result<ParsedResponse, TransportFailure> {
         validate_request(request)?;
-        let server_name =
-            ServerName::try_from(request.candidate.host.to_owned()).map_err(|source| {
-                TransportFailure::new(
-                    "request",
-                    "invalid_tls_server_name",
-                    format!("registered TLS server name is invalid: {source}"),
-                )
-            })?;
+        let server_name = ServerName::try_from(request.host.to_owned()).map_err(|source| {
+            TransportFailure::new(
+                "request",
+                "invalid_tls_server_name",
+                format!("registered TLS server name is invalid: {source}"),
+            )
+        })?;
 
         let dns_started = self.clock.monotonic_ns();
         let dns_timeout = remaining_duration(
@@ -313,9 +394,7 @@ where
             "dns_timeout",
         )?;
         evidence.dns_queries = 1;
-        let resolved = self
-            .resolver
-            .resolve(request.candidate.host, HTTPS_PORT, dns_timeout);
+        let resolved = self.resolver.resolve(request.host, HTTPS_PORT, dns_timeout);
         let dns_completed = self.clock.monotonic_ns();
         evidence.phases.dns = Some(PhaseTiming::measured(dns_started, dns_completed));
         let resolved = resolved.map_err(|source| {
@@ -511,7 +590,24 @@ where
     }
 }
 
-fn validate_request(request: &LiveRequest<'_>) -> Result<(), TransportFailure> {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HttpsRequest<'a> {
+    pub(crate) host: &'a str,
+    pub(crate) url: &'a str,
+    pub(crate) request_target: &'a str,
+    pub(crate) user_agent: &'a str,
+    pub(crate) accept: &'a str,
+    pub(crate) accept_encoding: &'a str,
+    pub(crate) maximum_header_bytes: usize,
+    pub(crate) maximum_header_fields: usize,
+    pub(crate) maximum_response_bytes: usize,
+    pub(crate) connect_timeout_ns: u64,
+    pub(crate) read_write_timeout_ns: u64,
+    pub(crate) candidate_deadline_ns: u64,
+    pub(crate) total_deadline_ns: u64,
+}
+
+fn validate_request(request: &HttpsRequest<'_>) -> Result<(), TransportFailure> {
     if !request.request_target.starts_with('/')
         || !request.request_target.is_ascii()
         || request
@@ -526,7 +622,7 @@ fn validate_request(request: &LiveRequest<'_>) -> Result<(), TransportFailure> {
         ));
     }
     for (name, value) in [
-        ("host", request.candidate.host),
+        ("host", request.host),
         ("user-agent", request.user_agent),
         ("accept", request.accept),
         ("accept-encoding", request.accept_encoding),
@@ -547,11 +643,16 @@ fn validate_request(request: &LiveRequest<'_>) -> Result<(), TransportFailure> {
     Ok(())
 }
 
-fn encode_request(request: &LiveRequest<'_>) -> String {
+pub(crate) fn render_request(request: &HttpsRequest<'_>) -> Result<String, TransportFailure> {
+    validate_request(request)?;
+    Ok(encode_request(request))
+}
+
+fn encode_request(request: &HttpsRequest<'_>) -> String {
     format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: {}\r\nAccept-Encoding: {}\r\nConnection: close\r\n\r\n",
         request.request_target,
-        request.candidate.host,
+        request.host,
         request.user_agent,
         request.accept,
         request.accept_encoding,
@@ -737,20 +838,21 @@ pub(super) fn validate_evidence(
             "transport evidence exceeds the one-shot direct-connection contract",
         ));
     }
-    let maximum_http_bytes = u64::try_from(super::MAXIMUM_RESPONSE_BYTES)
-        .ok()
-        .and_then(|body| {
-            u64::try_from(super::MAXIMUM_HEADER_BYTES)
-                .ok()
-                .and_then(|header| header.checked_mul(2))
-                .and_then(|headers| body.checked_add(headers))
-        })
-        .ok_or_else(|| {
-            CompareError::new(
-                "http_byte_bound",
-                "compiled HTTP evidence byte bound does not fit u64",
-            )
-        })?;
+    let maximum_http_bytes =
+        u64::try_from(crate::provider_audit::inventory_compare::MAXIMUM_RESPONSE_BYTES)
+            .ok()
+            .and_then(|body| {
+                u64::try_from(crate::provider_audit::inventory_compare::live::MAXIMUM_HEADER_BYTES)
+                    .ok()
+                    .and_then(|header| header.checked_mul(2))
+                    .and_then(|headers| body.checked_add(headers))
+            })
+            .ok_or_else(|| {
+                CompareError::new(
+                    "http_byte_bound",
+                    "compiled HTTP evidence byte bound does not fit u64",
+                )
+            })?;
     if evidence.http_bytes_received > maximum_http_bytes {
         return Err(CompareError::new(
             "http_byte_bound",
@@ -845,7 +947,7 @@ fn validate_tls_evidence(evidence: &TransportEvidence) -> Result<(), CompareErro
         ));
     }
     if let Some(hash) = &evidence.peer_certificate_sha256 {
-        super::super::validate_sha256(hash, "peer certificate sha256")?;
+        crate::provider_audit::inventory_compare::validate_sha256(hash, "peer certificate sha256")?;
     }
     Ok(())
 }
@@ -1053,11 +1155,11 @@ mod tests {
     };
     use time::OffsetDateTime;
 
+    use super::LiveClock;
     use super::{
         AuditStream, Connector, HTTP_1_1_ALPN, HttpsTransport, Resolver, TransportAttempt,
     };
     use crate::provider_audit::inventory_compare::EXPECTED_CANDIDATES;
-    use crate::provider_audit::inventory_compare::live::{LiveClock, LiveRequest};
 
     const REPORTED_ADDRESS: &str = "127.0.0.1:443";
     const TEST_UNIX_TIME_SECONDS: u64 = 1_800_000_000;
@@ -1363,14 +1465,15 @@ mod tests {
         }
     }
 
-    fn request() -> LiveRequest<'static> {
+    fn request() -> super::HttpsRequest<'static> {
         let candidate = &EXPECTED_CANDIDATES[0];
         let (_, request_target) = candidate
             .url
             .split_once(candidate.host)
             .expect("frozen candidate URL must contain its host");
-        LiveRequest {
-            candidate,
+        super::HttpsRequest {
+            host: candidate.host,
+            url: candidate.url,
             request_target,
             user_agent: "eew-iteration0-inventory-compare/0.2",
             accept: "text/plain",
@@ -1583,5 +1686,8 @@ mod tests {
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
         assert_eq!(connector_calls.load(Ordering::SeqCst), 0);
         assert!(!attempt.evidence.network_attempted());
+        let redacted = attempt.evidence.redacted();
+        assert!(!redacted.selected_address_is_first);
+        assert!(!redacted.connected_peer_matches_selected);
     }
 }

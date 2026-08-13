@@ -40,6 +40,7 @@ pub(crate) struct ParsedResponse {
     pub(crate) location_header_present: bool,
     pub(crate) authentication_challenge_present: bool,
     pub(crate) set_cookie_present: bool,
+    pub(crate) set_cookie_names: Vec<String>,
     pub(crate) upgrade_present: bool,
     pub(crate) declared_content_length: Option<u64>,
     pub(crate) header_bytes: usize,
@@ -104,7 +105,8 @@ pub(crate) fn read_response_with_header_observer(
         content_encoding: metadata.content_encoding,
         location_header_present: metadata.location_header_present,
         authentication_challenge_present: metadata.authentication_challenge_present,
-        set_cookie_present: metadata.set_cookie_present,
+        set_cookie_present: !metadata.set_cookie_names.is_empty(),
+        set_cookie_names: metadata.set_cookie_names,
         upgrade_present: metadata.upgrade_present,
         declared_content_length: metadata.content_length,
         header_bytes: head.len(),
@@ -185,7 +187,7 @@ struct HeaderMetadata {
     transfer_encoding: Option<String>,
     location_header_present: bool,
     authentication_challenge_present: bool,
-    set_cookie_present: bool,
+    set_cookie_names: Vec<String>,
     upgrade_present: bool,
 }
 
@@ -226,6 +228,7 @@ fn parse_head(head: &[u8], maximum_header_fields: usize) -> Result<HeaderMetadat
         .map(|value| parse_content_length(&value))
         .transpose()?;
     let transfer_encoding = unique_header(parsed_headers, "transfer-encoding")?;
+    let set_cookie_names = parse_set_cookie_names(parsed_headers)?;
     Ok(HeaderMetadata {
         status,
         header_fields: parsed_headers.len(),
@@ -236,7 +239,7 @@ fn parse_head(head: &[u8], maximum_header_fields: usize) -> Result<HeaderMetadat
         location_header_present: has_header(parsed_headers, "location"),
         authentication_challenge_present: has_header(parsed_headers, "www-authenticate")
             || has_header(parsed_headers, "proxy-authenticate"),
-        set_cookie_present: has_header(parsed_headers, "set-cookie"),
+        set_cookie_names,
         upgrade_present: has_header(parsed_headers, "upgrade")
             || header_contains_token(parsed_headers, "connection", "upgrade")?,
     })
@@ -281,6 +284,58 @@ fn has_header(headers: &[httparse::Header<'_>], name: &str) -> bool {
     headers
         .iter()
         .any(|header| header.name.eq_ignore_ascii_case(name))
+}
+
+fn parse_set_cookie_names(headers: &[httparse::Header<'_>]) -> Result<Vec<String>, Http1Error> {
+    headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("set-cookie"))
+        .map(|header| {
+            let value = std::str::from_utf8(header.value).map_err(|_| {
+                Http1Error::new("invalid_set_cookie", "Set-Cookie value is not valid UTF-8")
+            })?;
+            if value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
+            {
+                return Err(Http1Error::new(
+                    "invalid_set_cookie",
+                    "Set-Cookie value contains a control byte",
+                ));
+            }
+            let (name, _value_and_attributes) = value.trim().split_once('=').ok_or_else(|| {
+                Http1Error::new("invalid_set_cookie", "Set-Cookie omits the name delimiter")
+            })?;
+            if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+                return Err(Http1Error::new(
+                    "invalid_set_cookie",
+                    "Set-Cookie name is not a valid HTTP token",
+                ));
+            }
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn header_contains_token(
@@ -720,14 +775,29 @@ mod tests {
     #[test]
     fn records_forbidden_headers_without_interpreting_them() {
         let response = parse_response_bytes(
-            b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.invalid/\r\nWWW-Authenticate: Basic\r\nSet-Cookie: a=b\r\nUpgrade: h2c\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.invalid/\r\nWWW-Authenticate: Basic\r\nSet-Cookie: a=b; Path=/\r\nSet-Cookie: session-token=secret; Secure\r\nUpgrade: h2c\r\nContent-Length: 0\r\n\r\n",
             LIMITS,
         )
         .expect("framing is syntactically valid");
         assert!(response.location_header_present);
         assert!(response.authentication_challenge_present);
         assert!(response.set_cookie_present);
+        assert_eq!(response.set_cookie_names, ["a", "session-token"]);
         assert!(response.upgrade_present);
+    }
+
+    #[test]
+    fn rejects_malformed_cookie_names_without_retaining_values() {
+        for value in ["missing", "=empty", "bad name=value", "name,:=value"] {
+            let bytes =
+                format!("HTTP/1.1 200 OK\r\nSet-Cookie: {value}\r\nContent-Length: 0\r\n\r\n");
+            assert_eq!(
+                parse_response_bytes(bytes.as_bytes(), LIMITS)
+                    .expect_err("malformed cookie name must fail")
+                    .category(),
+                "invalid_set_cookie"
+            );
+        }
     }
 
     struct TimeoutReader;

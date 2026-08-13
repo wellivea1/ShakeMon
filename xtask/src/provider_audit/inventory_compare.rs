@@ -22,8 +22,8 @@ use self::parser::{
 };
 use crate::TaskError;
 
-pub(crate) mod http1;
-mod live;
+pub(crate) use crate::provider_audit::http1;
+pub(crate) mod live;
 pub(crate) mod parser;
 
 const REGISTRATION_SCHEMA_VERSION: &str = "eew.region-inventory-comparison-registration/1";
@@ -46,7 +46,7 @@ const ACCEPT: &str = "text/plain";
 const ACCEPT_ENCODING: &str = "identity";
 const MAXIMUM_REGISTRATION_BYTES: u64 = 65_536;
 const MAXIMUM_OBSERVATION_BYTES: usize = 67_108_864;
-const MAXIMUM_RESPONSE_BYTES: usize = 8_388_608;
+pub(crate) const MAXIMUM_RESPONSE_BYTES: usize = 8_388_608;
 const MAXIMUM_TOTAL_RESPONSE_BYTES: usize = 16_777_216;
 const MAXIMUM_LINE_BYTES: usize = 16_384;
 const MAXIMUM_ROWS: usize = 50_000;
@@ -58,17 +58,17 @@ const FIXTURE_REQUEST_DURATION_NS: u64 = 5_000_000;
 const EMPTY_BYTES_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 #[derive(Debug, Clone, Copy)]
-struct ExpectedCandidate {
+pub(crate) struct ExpectedCandidate {
     candidate_id: &'static str,
     provider: &'static str,
     network: &'static str,
-    host: &'static str,
-    url: &'static str,
+    pub(crate) host: &'static str,
+    pub(crate) url: &'static str,
     request_sha256: &'static str,
     fixture_path: &'static str,
 }
 
-const EXPECTED_CANDIDATES: [ExpectedCandidate; 2] = [
+pub(crate) const EXPECTED_CANDIDATES: [ExpectedCandidate; 2] = [
     ExpectedCandidate {
         candidate_id: "aotearoa_new_zealand_geonet_nrt",
         provider: "GeoNet",
@@ -783,13 +783,13 @@ impl InventoryTransport for FixtureTransport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CompareError {
+pub(crate) struct CompareError {
     category: &'static str,
     detail: String,
 }
 
 impl CompareError {
-    fn new(category: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(category: &'static str, detail: impl Into<String>) -> Self {
         Self {
             category,
             detail: detail.into(),
@@ -2056,7 +2056,7 @@ fn require_equal(field: &str, actual: &str, expected: &str) -> Result<(), Compar
     Ok(())
 }
 
-fn validate_sha256(value: &str, field: &str) -> Result<(), CompareError> {
+pub(crate) fn validate_sha256(value: &str, field: &str) -> Result<(), CompareError> {
     if value.len() != 64
         || !value
             .bytes()

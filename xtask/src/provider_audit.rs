@@ -22,6 +22,9 @@ use self::parser::{
 };
 use crate::TaskError;
 
+mod documentation;
+pub(crate) mod http1;
+pub(crate) mod https;
 pub(crate) mod inventory_compare;
 pub(crate) mod parser;
 
@@ -54,6 +57,8 @@ pub(crate) fn run(
     match action.to_string_lossy().as_ref() {
         "compare-inventory" => inventory_compare::run_live(root, arguments),
         "compare-inventory-fixture" => inventory_compare::run_fixture(root, arguments),
+        "france-doc-clarification-v2" => documentation::run_live(root, arguments),
+        "france-doc-clarification-v2-fixture" => documentation::run_fixture(root, arguments),
         "earthscope-preflight" => {
             let output = output_argument(root, arguments)?;
             run_earthscope_preflight(&output)
