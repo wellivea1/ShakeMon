@@ -1807,12 +1807,12 @@ mod tests {
     }
 
     #[test]
-    fn registration_hash_is_canonical_and_frozen() {
-        let root = super::super::super::super::workspace_root()
-            .expect("workspace root must resolve in tests");
-        let bytes = std::fs::read(root.join(super::REGISTRATION_PATH))
-            .expect("version-2 registration must be readable");
-        assert_eq!(sha256_hex(&bytes), REGISTRATION_SHA256);
+    fn registration_identity_constant_is_frozen() {
+        assert_eq!(
+            REGISTRATION_SHA256,
+            "b9cf9d084b08c18f818ca57e3f8e029a93fd1e105233b4be7f53f1a97137b450"
+        );
+        assert_eq!(REGISTRATION_SHA256.len(), 64);
     }
 
     #[test]

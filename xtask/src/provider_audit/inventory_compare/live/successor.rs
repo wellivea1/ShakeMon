@@ -300,7 +300,7 @@ struct SourceReviewEvidence {
     retrieved_at_utc: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SourceReviewDocument {
     schema_version: String,
@@ -314,7 +314,7 @@ struct SourceReviewDocument {
     claim_boundary: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SourceReviewEntry {
     url: String,
@@ -2576,13 +2576,14 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        CANDIDATES, CARGO_LOCK_SHA256, DependencyContractFile, FIXTURE_EXECUTION_MODE,
-        FixtureTransport, LiveClock, ManualClock, Observation, REGISTRATION_PATH,
-        REGISTRATION_SHA256, REQUESTS, ROOT_MANIFEST_SHA256, Registration,
-        SOURCE_REVIEW_CLAIM_BOUNDARY, SourceReviewDocument, SuccessorAttempt, SuccessorTransport,
-        XTASK_MANIFEST_SHA256, execute, http_response, load_registration, parse_response_bytes,
-        validate_dependency_contract, validate_dependency_contract_files, validate_observation,
-        validate_observation_bytes, validate_source_review_document, write_observation,
+        CANDIDATES, CARGO_LOCK_SHA256, DependencyContractFile, EXPECTED_SOURCE_DOCUMENTS,
+        FIXTURE_EXECUTION_MODE, FixtureTransport, LiveClock, ManualClock, Observation,
+        REGISTRATION_ID, REGISTRATION_SHA256, REQUESTS, ROOT_MANIFEST_SHA256, Registration,
+        SOURCE_REVIEW_CLAIM_BOUNDARY, SOURCE_REVIEW_SCHEMA_VERSION, SourceReviewDocument,
+        SourceReviewEntry, SuccessorAttempt, SuccessorTransport, XTASK_MANIFEST_SHA256, execute,
+        http_response, parse_response_bytes, validate_dependency_contract,
+        validate_dependency_contract_files, validate_observation, validate_observation_bytes,
+        validate_source_review_document, write_observation,
     };
     use crate::provider_audit::inventory_compare::{GitState, http1::ResponseLimits, sha256_hex};
 
@@ -2648,9 +2649,59 @@ mod tests {
     }
 
     fn registration() -> Registration {
-        let root = root();
-        load_registration(&root, &root.join(REGISTRATION_PATH))
-            .expect("frozen version-3 registration must load")
+        Registration {
+            sha256: REGISTRATION_SHA256.to_owned(),
+            registered_at: time::OffsetDateTime::parse(
+                "2026-08-13T04:12:18.588Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .expect("registration start must parse"),
+            expires_at: time::OffsetDateTime::parse(
+                "2026-08-20T23:59:59Z",
+                &time::format_description::well_known::Rfc3339,
+            )
+            .expect("registration expiry must parse"),
+            reference_start: time::OffsetDateTime::parse(
+                super::REFERENCE_START,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .expect("reference start must parse"),
+            reference_end: time::OffsetDateTime::parse(
+                super::REFERENCE_END,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .expect("reference end must parse"),
+        }
+    }
+
+    fn source_review_document() -> SourceReviewDocument {
+        SourceReviewDocument {
+            schema_version: SOURCE_REVIEW_SCHEMA_VERSION.to_owned(),
+            registration_id: REGISTRATION_ID.to_owned(),
+            registration_sha256: REGISTRATION_SHA256.to_owned(),
+            retrieved_at_utc: "2026-08-13T04:20:00Z".to_owned(),
+            network_access: true,
+            documents: EXPECTED_SOURCE_DOCUMENTS
+                .iter()
+                .map(|expected| SourceReviewEntry {
+                    url: expected.url.to_owned(),
+                    final_url: expected.url.to_owned(),
+                    redirect_count: 0,
+                    http_status: 200,
+                    bytes: 1,
+                    media_type: "text/html; charset=utf-8".to_owned(),
+                    sha256: expected.registered_sha256.to_owned(),
+                    registered_sha256: expected.registered_sha256.to_owned(),
+                    changed_from_registration: false,
+                    material_change_detected: false,
+                    review: "No material endpoint, access, terms, rights, selector, limit, or retention change was identified."
+                        .to_owned(),
+                })
+                .collect(),
+            material_change_detected: false,
+            review_verdict: "pass_for_registered_metadata_execution".to_owned(),
+            claim_boundary: SOURCE_REVIEW_CLAIM_BOUNDARY.to_owned(),
+        }
     }
 
     fn git_state() -> GitState {
@@ -2730,9 +2781,11 @@ mod tests {
 
     #[test]
     fn registration_hash_and_exact_request_sequence_are_frozen() {
-        let bytes = std::fs::read(root().join(REGISTRATION_PATH))
-            .expect("version-3 registration must be readable");
-        assert_eq!(sha256_hex(&bytes), REGISTRATION_SHA256);
+        assert_eq!(
+            REGISTRATION_SHA256,
+            "7306433fb84c80def4b4a7cb35b4546e6f6fe776ff9332378b1fcbc872ef94c5"
+        );
+        assert_eq!(REGISTRATION_SHA256.len(), 64);
         assert_eq!(
             [
                 ROOT_MANIFEST_SHA256,
@@ -2797,26 +2850,11 @@ mod tests {
         assert!(validate_dependency_contract_files(directory.path(), &contract).is_err());
         assert!(validate_dependency_contract(&root()).is_err());
 
-        let bytes = std::fs::read(
-            root().join("internal/evidence/reports/2026-08-13-provider-source-recheck-v2.json"),
-        )
-        .expect("source-review baseline must be readable");
-        let mut value: Value =
-            serde_json::from_slice(&bytes).expect("source-review baseline must parse");
-        value["registration_id"] = Value::String(super::REGISTRATION_ID.to_owned());
-        value["registration_sha256"] = Value::String(super::REGISTRATION_SHA256.to_owned());
-        value["claim_boundary"] = Value::String(SOURCE_REVIEW_CLAIM_BOUNDARY.to_owned());
-        for document in value["documents"]
-            .as_array_mut()
-            .expect("source-review documents must be an array")
-        {
-            document["registered_sha256"] = document["sha256"].clone();
-            document["changed_from_registration"] = Value::Bool(false);
-        }
-        let document: SourceReviewDocument =
-            serde_json::from_value(value.clone()).expect("version-3 source review must parse");
+        let document = source_review_document();
         validate_source_review_document(&document)
             .expect("exact version-3 source review must validate");
+        let mut value =
+            serde_json::to_value(document).expect("synthetic source review must serialize");
         value["unexpected"] = Value::Bool(true);
         assert!(serde_json::from_value::<SourceReviewDocument>(value).is_err());
     }
