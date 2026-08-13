@@ -116,6 +116,9 @@ pub(crate) fn run_fixture(
     arguments: impl Iterator<Item = OsString>,
 ) -> Result<(), TaskError> {
     let arguments = parse_arguments(root, arguments)?;
+    if arguments.registration == root.join(live::successor_registration_path()) {
+        return live::run_successor_fixture(root, arguments);
+    }
     let registration = load_registration(root, &arguments.registration)?;
     validate_new_output(root, &arguments.output)?;
     let git = read_git_state(root)?;

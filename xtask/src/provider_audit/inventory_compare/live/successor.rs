@@ -1,0 +1,2991 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    env, fs,
+    fs::OpenOptions,
+    io::Write,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use super::{
+    ACCEPT, ACCEPT_ENCODING, CONNECT_TIMEOUT_NS, HttpEvidence, LiveClock, LiveRequest,
+    MAXIMUM_HEADER_BYTES, MAXIMUM_HEADER_FIELDS, READ_WRITE_TIMEOUT_NS, SystemLiveClock, https,
+    read_clock, request_target,
+};
+use crate::TaskError;
+use crate::provider_audit::inventory_compare::parser::{
+    FdsnErrorDiagnostic, InventoryRow, ParseLimits, channel_family, normalize_fdsn_error,
+    parse_channel_text, validate_inventory_row,
+};
+use crate::provider_audit::inventory_compare::{
+    Arguments, COMPARISON_VERDICT, CompareError, EVIDENCE_CLASS, ExpectedCandidate, GitState,
+    MAXIMUM_LINE_BYTES, MAXIMUM_OBSERVATION_BYTES, MAXIMUM_REGISTRATION_BYTES,
+    REGISTERED_CHANNEL_FAMILIES, format_utc,
+    http1::{ParsedResponse, ResponseLimits, parse_response_bytes},
+    normalized_rows_sha256, read_bounded_file, read_git_state, require_json_bool,
+    require_json_string, require_json_u64, sha256_hex, summarize_rows, validate_commit_identifier,
+    validate_new_output,
+};
+
+pub(super) const REGISTRATION_PATH: &str =
+    "internal/audits/2026-08-13-two-region-inventory-comparison-registration-v3.json";
+const REGISTRATION_SHA256: &str =
+    "7306433fb84c80def4b4a7cb35b4546e6f6fe776ff9332378b1fcbc872ef94c5";
+const REGISTRATION_SCHEMA_VERSION: &str = "eew.region-inventory-comparison-registration/3";
+const REGISTRATION_ID: &str =
+    "iteration-0-geonet-nz-geofon-cx-split-inventory-comparison-2026-08-13";
+const PROTOCOL_VERSION: &str = "eew.region-inventory-comparison-protocol/3";
+const OBSERVATION_SCHEMA_VERSION: &str = "eew.region-inventory-comparison-observation/3";
+const LIVE_EXECUTION_MODE: &str = "live_provider_metadata_split_inventory_only";
+const FIXTURE_EXECUTION_MODE: &str = "synthetic_split_fixture";
+const LIVE_OUTPUT_PATH: &str =
+    "internal/evidence/reports/2026-08-13-two-region-inventory-comparison-live-v3.json";
+const FIXTURE_OUTPUT_PATH: &str =
+    "internal/evidence/reports/2026-08-13-two-region-inventory-comparison-split-fixture-v3.json";
+const SOURCE_REVIEW_PATH: &str =
+    "internal/evidence/reports/2026-08-13-provider-source-recheck-v3.json";
+const SOURCE_REVIEW_SCHEMA_VERSION: &str = "eew.provider-source-recheck/1";
+const SOURCE_REVIEW_CLAIM_BOUNDARY: &str = "official documentation recheck only; no provider permission, waveform right, service guarantee, scientific qualification, region selection, or warning capability is established";
+const MAXIMUM_SOURCE_REVIEW_BYTES: u64 = 131_072;
+const MAXIMUM_DEPENDENCY_CONTRACT_BYTES: u64 = 1_048_576;
+const ROOT_MANIFEST_SHA256: &str =
+    "9cf0443b3986971afe3fe5e5cba3bf86502e8453a674ecffcd1260fc5dc041da";
+const CARGO_LOCK_SHA256: &str = "bab0080c3de55c1ba347a7037d98c84e4e4aaf04258e669ca1781b534654a0a7";
+const XTASK_MANIFEST_SHA256: &str =
+    "a0934ad5cf3f8a09c3b5c567bc07ac705d5b85f024710b2200773a4e5b047a52";
+const MAXIMUM_RESPONSE_BYTES_PER_REQUEST: usize = 2_097_152;
+const MAXIMUM_RESPONSE_BYTES_PER_CANDIDATE: u64 = 8_388_608;
+const MAXIMUM_TOTAL_RESPONSE_BYTES: u64 = 16_777_216;
+const MAXIMUM_ROWS_PER_RESPONSE: usize = 15_000;
+const MAXIMUM_ROWS_PER_CANDIDATE: usize = 50_000;
+const MAXIMUM_ERROR_INPUT_BYTES: usize = 16_384;
+const MAXIMUM_ERROR_REASON_BYTES: usize = 160;
+const CANDIDATE_DEADLINE_NS: u64 = 45_000_000_000;
+const TOTAL_DEADLINE_NS: u64 = 90_000_000_000;
+const REFERENCE_START: &str = "2026-08-12T00:00:00Z";
+const REFERENCE_END: &str = "2026-08-13T00:00:00Z";
+const FIXTURE_UTC: &str = "2026-08-13T04:30:00Z";
+const USER_AGENT_V3: &str = "eew-iteration0-inventory-compare/0.3";
+
+#[derive(Debug, Clone, Copy)]
+struct RequestSpec {
+    request_id: &'static str,
+    channel_family: &'static str,
+    fixture_path: &'static str,
+    expected: ExpectedCandidate,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CandidateSpec {
+    candidate_id: &'static str,
+    provider: &'static str,
+    network: &'static str,
+    request_start: usize,
+    request_end: usize,
+}
+
+const CANDIDATES: [CandidateSpec; 2] = [
+    CandidateSpec {
+        candidate_id: "aotearoa_new_zealand_geonet_nrt",
+        provider: "GeoNet",
+        network: "NZ",
+        request_start: 0,
+        request_end: 4,
+    },
+    CandidateSpec {
+        candidate_id: "northern_chile_ipoc_geofon",
+        provider: "GEOFON Data Centre",
+        network: "CX",
+        request_start: 4,
+        request_end: 8,
+    },
+];
+
+const REQUESTS: [RequestSpec; 8] = [
+    RequestSpec {
+        request_id: "geonet_nz_bh",
+        channel_family: "BH?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-bh.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "aotearoa_new_zealand_geonet_nrt",
+            provider: "GeoNet",
+            network: "NZ",
+            host: "service-nrt.geonet.org.nz",
+            url: "https://service-nrt.geonet.org.nz/fdsnws/station/1/query?network=NZ&channel=BH%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "b436261d30ddf2cab83f4453ad751d000ce9ee79da4683ad7b534ff7b65aa884",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-bh.txt",
+        },
+    },
+    RequestSpec {
+        request_id: "geonet_nz_hh",
+        channel_family: "HH?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-hh.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "aotearoa_new_zealand_geonet_nrt",
+            provider: "GeoNet",
+            network: "NZ",
+            host: "service-nrt.geonet.org.nz",
+            url: "https://service-nrt.geonet.org.nz/fdsnws/station/1/query?network=NZ&channel=HH%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "6f6b4c22a02b51ecfb21e4a25cab3142180be015873799cfcc6b7d10b4cfab31",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-hh.txt",
+        },
+    },
+    RequestSpec {
+        request_id: "geonet_nz_bn",
+        channel_family: "BN?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-bn.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "aotearoa_new_zealand_geonet_nrt",
+            provider: "GeoNet",
+            network: "NZ",
+            host: "service-nrt.geonet.org.nz",
+            url: "https://service-nrt.geonet.org.nz/fdsnws/station/1/query?network=NZ&channel=BN%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "50dcebf7d31e27ae5a998079b3bb7ec64c353a770b484bb8c44fb734d68dfc92",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-bn.txt",
+        },
+    },
+    RequestSpec {
+        request_id: "geonet_nz_hn",
+        channel_family: "HN?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-hn.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "aotearoa_new_zealand_geonet_nrt",
+            provider: "GeoNet",
+            network: "NZ",
+            host: "service-nrt.geonet.org.nz",
+            url: "https://service-nrt.geonet.org.nz/fdsnws/station/1/query?network=NZ&channel=HN%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "aaec350d67532efd8000b7b04639e720dd6ad4f9e8b34fe3d7eea3f05cabab21",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geonet-nz-hn.txt",
+        },
+    },
+    RequestSpec {
+        request_id: "geofon_cx_bh",
+        channel_family: "BH?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-bh.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "northern_chile_ipoc_geofon",
+            provider: "GEOFON Data Centre",
+            network: "CX",
+            host: "geofon.gfz.de",
+            url: "https://geofon.gfz.de/fdsnws/station/1/query?network=CX&channel=BH%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "6593774707bdc3ca6c3e27c24cbe82b8bcb10867c93a31f769daa2f12cdf55bb",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-bh.txt",
+        },
+    },
+    RequestSpec {
+        request_id: "geofon_cx_hh",
+        channel_family: "HH?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-hh.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "northern_chile_ipoc_geofon",
+            provider: "GEOFON Data Centre",
+            network: "CX",
+            host: "geofon.gfz.de",
+            url: "https://geofon.gfz.de/fdsnws/station/1/query?network=CX&channel=HH%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "5fe231afae9db5442108ccafdff4694fbc66166c61b0ccce937beeca8e903d47",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-hh.txt",
+        },
+    },
+    RequestSpec {
+        request_id: "geofon_cx_bn",
+        channel_family: "BN?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-bn.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "northern_chile_ipoc_geofon",
+            provider: "GEOFON Data Centre",
+            network: "CX",
+            host: "geofon.gfz.de",
+            url: "https://geofon.gfz.de/fdsnws/station/1/query?network=CX&channel=BN%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "f24574f175301bd347ab11268716ce31c7307e98e99b8309e0584c671befec12",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-bn.txt",
+        },
+    },
+    RequestSpec {
+        request_id: "geofon_cx_hn",
+        channel_family: "HN?",
+        fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-hn.txt",
+        expected: ExpectedCandidate {
+            candidate_id: "northern_chile_ipoc_geofon",
+            provider: "GEOFON Data Centre",
+            network: "CX",
+            host: "geofon.gfz.de",
+            url: "https://geofon.gfz.de/fdsnws/station/1/query?network=CX&channel=HN%3F&starttime=2026-08-12T00%3A00%3A00Z&endtime=2026-08-13T00%3A00%3A00Z&level=channel&includerestricted=false&format=text&nodata=204",
+            request_sha256: "20a4c056148128c3bfbdc0280e511f356111e3b84633797832bd5d990267413d",
+            fixture_path: "tests/fixtures/inventory-compare/v3/geofon-cx-hn.txt",
+        },
+    },
+];
+
+#[derive(Debug, Clone, Copy)]
+struct ExpectedSourceDocument {
+    url: &'static str,
+    registered_sha256: &'static str,
+}
+
+const EXPECTED_SOURCE_DOCUMENTS: [ExpectedSourceDocument; 8] = [
+    ExpectedSourceDocument {
+        url: "https://www.geonet.org.nz/data/access/FDSN",
+        registered_sha256: "a9c2a24363d86f1a97b06c6e067d81fd239b404162ec90d788daa1610b86b0c6",
+    },
+    ExpectedSourceDocument {
+        url: "https://www.geonet.org.nz/policy",
+        registered_sha256: "f1bf8874d55d97013cba87d5623f840630676ad2797ecb80fe7f4250e4743b58",
+    },
+    ExpectedSourceDocument {
+        url: "https://www.geonet.org.nz/data/types/seismic_waveforms",
+        registered_sha256: "ed92b53ff7191d9e78ccdd694741fec8355e581892f4baea91b97fe5f2359d1f",
+    },
+    ExpectedSourceDocument {
+        url: "https://geofon.gfz.de/waveform/webservices/fdsnws.php",
+        registered_sha256: "8107a944b070928fa58ef755491e686bfea6df4daa38fc8a0d4b169dcdbbc08b",
+    },
+    ExpectedSourceDocument {
+        url: "https://geofon.gfz.de/waveform/archive/network.php?ncode=CX",
+        registered_sha256: "3b07cbe3b4bf75a95d4b1d79df550453aee7d04d96036a7b4edf39228fe2b36b",
+    },
+    ExpectedSourceDocument {
+        url: "https://geofon.gfz.de/imprint/",
+        registered_sha256: "97c2332b191db9a58e306e90fd6e4352d218a082c9519abb95ac057d30709ee4",
+    },
+    ExpectedSourceDocument {
+        url: "https://geofon.gfz.de/waveform/seedlink.php",
+        registered_sha256: "d3b0c1814d6258e5bcf737f7c773f93643cfc953b626ea888725ad8bbd2ec5de",
+    },
+    ExpectedSourceDocument {
+        url: "https://www.fdsn.org/webservices/",
+        registered_sha256: "89114b70bb4eeac35ff65c456b5ba7953cc2ac9d69d21c176a843c467d6ba1df",
+    },
+];
+
+#[derive(Debug)]
+struct Registration {
+    sha256: String,
+    registered_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+    reference_start: OffsetDateTime,
+    reference_end: OffsetDateTime,
+}
+
+#[derive(Debug)]
+struct SourceReviewEvidence {
+    path: String,
+    sha256: String,
+    retrieved_at_utc: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceReviewDocument {
+    schema_version: String,
+    registration_id: String,
+    registration_sha256: String,
+    retrieved_at_utc: String,
+    network_access: bool,
+    documents: Vec<SourceReviewEntry>,
+    material_change_detected: bool,
+    review_verdict: String,
+    claim_boundary: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceReviewEntry {
+    url: String,
+    final_url: String,
+    redirect_count: u64,
+    http_status: u16,
+    bytes: u64,
+    media_type: String,
+    sha256: String,
+    registered_sha256: String,
+    changed_from_registration: bool,
+    material_change_detected: bool,
+    review: String,
+}
+
+pub(super) fn run_live(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
+    let registration = load_registration(root, &arguments.registration)?;
+    validate_output(root, &arguments.output, LIVE_OUTPUT_PATH)?;
+    let now = OffsetDateTime::now_utc();
+    if now < registration.registered_at || now > registration.expires_at {
+        return Err(TaskError::Audit(
+            "version-3 inventory-comparison authorization is outside its UTC validity window; no resolver, DNS lookup, socket, or output write was attempted"
+                .to_owned(),
+        ));
+    }
+    let git = read_git_state(root)?;
+    if !git.worktree_clean_before_output {
+        return Err(TaskError::Audit(
+            "version-3 live comparison requires a clean committed worktree before resolver construction"
+                .to_owned(),
+        ));
+    }
+    let source_review = load_source_review(root, now)?;
+    let clock: Arc<dyn LiveClock> = Arc::new(SystemLiveClock::new());
+    let transport = https::HttpsTransport::production(Arc::clone(&clock))?;
+    let mut transport = LiveTransport { inner: transport };
+    let observation = execute(
+        &registration,
+        Some(&source_review),
+        &git,
+        clock.as_ref(),
+        &mut transport,
+        LIVE_EXECUTION_MODE,
+    )?;
+    let passed = observation.executor_verdict == "pass";
+    write_observation(&arguments.output, &observation)?;
+    if passed {
+        Ok(())
+    } else {
+        Err(TaskError::Audit(
+            "version-3 live inventory comparison failed; append-only evidence was written and no request was retried"
+                .to_owned(),
+        ))
+    }
+}
+
+pub(super) fn run_fixture(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
+    let registration = load_registration(root, &arguments.registration)?;
+    validate_output(root, &arguments.output, FIXTURE_OUTPUT_PATH)?;
+    let git = read_git_state(root)?;
+    let clock = ManualClock::new(
+        OffsetDateTime::parse(FIXTURE_UTC, &Rfc3339)
+            .map_err(|source| TaskError::Audit(format!("parse fixture UTC: {source}")))?,
+    );
+    let mut transport = FixtureTransport::load(root)?;
+    let observation = execute(
+        &registration,
+        None,
+        &git,
+        &clock,
+        &mut transport,
+        FIXTURE_EXECUTION_MODE,
+    )?;
+    if observation.executor_verdict != "pass" {
+        return Err(TaskError::Audit(
+            "version-3 synthetic fixture unexpectedly failed".to_owned(),
+        ));
+    }
+    write_observation(&arguments.output, &observation)
+}
+
+fn load_registration(root: &Path, path: &Path) -> Result<Registration, TaskError> {
+    if path != root.join(REGISTRATION_PATH) {
+        return Err(TaskError::Audit(format!(
+            "version-3 executor accepts only `{REGISTRATION_PATH}`"
+        )));
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|source| TaskError::Io("inspect version-3 registration", source))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(TaskError::Audit(
+            "version-3 registration must be a regular non-symlink file".to_owned(),
+        ));
+    }
+    if metadata.len() > MAXIMUM_REGISTRATION_BYTES {
+        return Err(TaskError::Audit(format!(
+            "version-3 registration exceeds {MAXIMUM_REGISTRATION_BYTES} bytes"
+        )));
+    }
+    let bytes = read_bounded_file(path, MAXIMUM_REGISTRATION_BYTES)
+        .map_err(|source| TaskError::Io("read version-3 registration", source))?;
+    let actual_sha256 = sha256_hex(&bytes);
+    if actual_sha256 != REGISTRATION_SHA256 {
+        return Err(TaskError::Audit(format!(
+            "version-3 registration SHA-256 mismatch: expected {REGISTRATION_SHA256}, found {actual_sha256}"
+        )));
+    }
+    let document: Value = serde_json::from_slice(&bytes)
+        .map_err(|source| TaskError::Audit(format!("parse version-3 registration: {source}")))?;
+    validate_registration_document(&document)?;
+    validate_dependency_contract(root)?;
+    Ok(Registration {
+        sha256: actual_sha256,
+        registered_at: parse_utc_pointer(&document, "/registered_at_utc")?,
+        expires_at: parse_utc_pointer(&document, "/expires_at_utc")?,
+        reference_start: parse_utc_pointer(&document, "/reference_interval_utc/start")?,
+        reference_end: parse_utc_pointer(&document, "/reference_interval_utc/end")?,
+    })
+}
+
+fn validate_dependency_contract(root: &Path) -> Result<(), TaskError> {
+    for (path, expected_sha256) in [
+        ("Cargo.toml", ROOT_MANIFEST_SHA256),
+        ("Cargo.lock", CARGO_LOCK_SHA256),
+        ("xtask/Cargo.toml", XTASK_MANIFEST_SHA256),
+    ] {
+        let full_path = root.join(path);
+        let metadata = fs::symlink_metadata(&full_path)
+            .map_err(|source| TaskError::Io("inspect version-3 dependency contract", source))?;
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.len() > MAXIMUM_DEPENDENCY_CONTRACT_BYTES
+        {
+            return Err(TaskError::Audit(format!(
+                "version-3 dependency contract file `{path}` is not a bounded regular file"
+            )));
+        }
+        let bytes = read_bounded_file(&full_path, MAXIMUM_DEPENDENCY_CONTRACT_BYTES)
+            .map_err(|source| TaskError::Io("read version-3 dependency contract", source))?;
+        let actual_sha256 = sha256_hex(&bytes);
+        if actual_sha256 != expected_sha256 {
+            return Err(TaskError::Audit(format!(
+                "version-3 dependency contract file `{path}` differs from its registered baseline"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_registration_document(document: &Value) -> Result<(), TaskError> {
+    require_json_string(document, "/schema_version", REGISTRATION_SCHEMA_VERSION)?;
+    require_json_string(document, "/registration_id", REGISTRATION_ID)?;
+    require_json_string(document, "/protocol_version", PROTOCOL_VERSION)?;
+    require_json_bool(document, "/execution_authorized", true)?;
+    require_json_u64(document, "/maximum_executions", 1)?;
+    require_json_string(document, "/executor/live_output_path", LIVE_OUTPUT_PATH)?;
+    require_json_string(
+        document,
+        "/executor/fixture_output_path",
+        FIXTURE_OUTPUT_PATH,
+    )?;
+    require_json_string(
+        document,
+        "/executor/required_result_schema_version",
+        OBSERVATION_SCHEMA_VERSION,
+    )?;
+    require_json_bool(
+        document,
+        "/executor/live_execution_permitted_during_implementation",
+        false,
+    )?;
+    require_json_u64(document, "/limits/requests", 8)?;
+    require_json_u64(document, "/limits/requests_per_candidate", 4)?;
+    require_json_u64(
+        document,
+        "/limits/maximum_response_bytes_per_request",
+        u64::try_from(MAXIMUM_RESPONSE_BYTES_PER_REQUEST).unwrap_or(u64::MAX),
+    )?;
+    require_json_u64(
+        document,
+        "/limits/maximum_response_bytes_per_candidate",
+        MAXIMUM_RESPONSE_BYTES_PER_CANDIDATE,
+    )?;
+    require_json_u64(
+        document,
+        "/limits/maximum_total_response_bytes",
+        MAXIMUM_TOTAL_RESPONSE_BYTES,
+    )?;
+    require_json_string(
+        document,
+        "/official_source_review/required_path",
+        SOURCE_REVIEW_PATH,
+    )?;
+    let order = document
+        .pointer("/request_order")
+        .and_then(Value::as_array)
+        .ok_or_else(|| TaskError::Audit("version-3 request_order must be an array".to_owned()))?;
+    if order.len() != REQUESTS.len() {
+        return Err(TaskError::Audit(
+            "version-3 request_order length differs from the compiled contract".to_owned(),
+        ));
+    }
+    for (value, expected) in order.iter().zip(REQUESTS.iter()) {
+        if value.as_str() != Some(expected.request_id) {
+            return Err(TaskError::Audit(
+                "version-3 request_order differs from the compiled contract".to_owned(),
+            ));
+        }
+    }
+    let registered_candidates = document
+        .pointer("/candidates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| TaskError::Audit("version-3 candidates must be an array".to_owned()))?;
+    if registered_candidates.len() != CANDIDATES.len() {
+        return Err(TaskError::Audit(
+            "version-3 candidate count differs from the compiled contract".to_owned(),
+        ));
+    }
+    for (candidate, expected_candidate) in registered_candidates.iter().zip(CANDIDATES.iter()) {
+        if candidate.pointer("/candidate_id").and_then(Value::as_str)
+            != Some(expected_candidate.candidate_id)
+            || candidate.pointer("/provider").and_then(Value::as_str)
+                != Some(expected_candidate.provider)
+            || candidate.pointer("/network").and_then(Value::as_str)
+                != Some(expected_candidate.network)
+        {
+            return Err(TaskError::Audit(
+                "version-3 candidate identity differs from the compiled contract".to_owned(),
+            ));
+        }
+        let registered_requests = candidate
+            .pointer("/requests")
+            .and_then(Value::as_array)
+            .ok_or_else(|| TaskError::Audit("candidate requests must be an array".to_owned()))?;
+        let expected_requests =
+            &REQUESTS[expected_candidate.request_start..expected_candidate.request_end];
+        if registered_requests.len() != expected_requests.len() {
+            return Err(TaskError::Audit(
+                "candidate request count differs from the compiled contract".to_owned(),
+            ));
+        }
+        for (request, expected) in registered_requests.iter().zip(expected_requests.iter()) {
+            if request.pointer("/request_id").and_then(Value::as_str) != Some(expected.request_id)
+                || request.pointer("/url").and_then(Value::as_str) != Some(expected.expected.url)
+                || request
+                    .pointer("/canonical_request_sha256")
+                    .and_then(Value::as_str)
+                    != Some(expected.expected.request_sha256)
+                || request.pointer("/channel_family").and_then(Value::as_str)
+                    != Some(expected.channel_family)
+            {
+                return Err(TaskError::Audit(
+                    "version-3 request differs from the compiled contract".to_owned(),
+                ));
+            }
+        }
+    }
+    let start = parse_utc_pointer(document, "/reference_interval_utc/start")?;
+    let end = parse_utc_pointer(document, "/reference_interval_utc/end")?;
+    if start >= end
+        || format_utc(start).map_err(TaskError::from)? != REFERENCE_START
+        || format_utc(end).map_err(TaskError::from)? != REFERENCE_END
+    {
+        return Err(TaskError::Audit(
+            "version-3 reference interval differs from the compiled contract".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_utc_pointer(document: &Value, pointer: &str) -> Result<OffsetDateTime, TaskError> {
+    let value = document
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .ok_or_else(|| TaskError::Audit(format!("missing UTC field `{pointer}`")))?;
+    OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|source| TaskError::Audit(format!("parse UTC field `{pointer}`: {source}")))
+}
+
+fn validate_output(root: &Path, output: &Path, expected: &str) -> Result<(), TaskError> {
+    if output != root.join(expected) {
+        return Err(TaskError::Audit(format!(
+            "version-3 output must be the fixed create-new path `{expected}`"
+        )));
+    }
+    validate_new_output(root, output)
+}
+
+fn load_source_review(root: &Path, now: OffsetDateTime) -> Result<SourceReviewEvidence, TaskError> {
+    let path = root.join(SOURCE_REVIEW_PATH);
+    let metadata = fs::symlink_metadata(&path)
+        .map_err(|source| TaskError::Io("inspect version-3 source review", source))?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(TaskError::Audit(
+            "version-3 source review must be a regular non-symlink file".to_owned(),
+        ));
+    }
+    if metadata.len() > MAXIMUM_SOURCE_REVIEW_BYTES {
+        return Err(TaskError::Audit(
+            "version-3 source review exceeds its byte bound".to_owned(),
+        ));
+    }
+    let bytes = read_bounded_file(&path, MAXIMUM_SOURCE_REVIEW_BYTES)
+        .map_err(|source| TaskError::Io("read version-3 source review", source))?;
+    let document: SourceReviewDocument = serde_json::from_slice(&bytes)
+        .map_err(|source| TaskError::Audit(format!("parse version-3 source review: {source}")))?;
+    validate_source_review_document(&document)?;
+    let retrieved = OffsetDateTime::parse(&document.retrieved_at_utc, &Rfc3339)
+        .map_err(|source| TaskError::Audit(format!("parse source-review UTC: {source}")))?;
+    let age = now - retrieved;
+    if age.is_negative() || age.whole_hours() >= 24 {
+        return Err(TaskError::Audit(
+            "version-3 source review must be no more than 24 hours old".to_owned(),
+        ));
+    }
+    Ok(SourceReviewEvidence {
+        path: SOURCE_REVIEW_PATH.to_owned(),
+        sha256: sha256_hex(&bytes),
+        retrieved_at_utc: document.retrieved_at_utc,
+    })
+}
+
+fn validate_source_review_document(document: &SourceReviewDocument) -> Result<(), TaskError> {
+    if document.schema_version != SOURCE_REVIEW_SCHEMA_VERSION
+        || document.registration_id != REGISTRATION_ID
+        || document.registration_sha256 != REGISTRATION_SHA256
+        || !document.network_access
+        || document.material_change_detected
+        || document.review_verdict != "pass_for_registered_metadata_execution"
+        || document.claim_boundary != SOURCE_REVIEW_CLAIM_BOUNDARY
+        || document.documents.len() != EXPECTED_SOURCE_DOCUMENTS.len()
+    {
+        return Err(TaskError::Audit(
+            "version-3 source review does not satisfy its strict top-level contract".to_owned(),
+        ));
+    }
+    for (entry, expected) in document
+        .documents
+        .iter()
+        .zip(EXPECTED_SOURCE_DOCUMENTS.iter())
+    {
+        if entry.url != expected.url
+            || entry.final_url != expected.url
+            || entry.redirect_count != 0
+            || entry.http_status != 200
+            || entry.bytes == 0
+            || entry.media_type.is_empty()
+            || entry.registered_sha256 != expected.registered_sha256
+            || entry.changed_from_registration != (entry.sha256 != entry.registered_sha256)
+            || entry.material_change_detected
+            || entry.review.trim().is_empty()
+        {
+            return Err(TaskError::Audit(
+                "version-3 source-review entry differs from the frozen source contract".to_owned(),
+            ));
+        }
+        validate_sha256(&entry.sha256, "source-review sha256")?;
+        validate_sha256(&entry.registered_sha256, "source-review registered sha256")?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ManualClock {
+    utc: OffsetDateTime,
+    next_monotonic_ns: AtomicU64,
+}
+
+impl ManualClock {
+    fn new(utc: OffsetDateTime) -> Self {
+        Self {
+            utc,
+            next_monotonic_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LiveClock for ManualClock {
+    fn monotonic_ns(&self) -> u64 {
+        self.next_monotonic_ns.fetch_add(1_000, Ordering::SeqCst)
+    }
+
+    fn utc_now(&self) -> OffsetDateTime {
+        self.utc
+    }
+}
+
+#[derive(Debug)]
+struct SuccessorAttempt {
+    transport: Option<https::TransportEvidence>,
+    result: Result<ParsedResponse, AttemptFailure>,
+}
+
+#[derive(Debug, Clone)]
+struct AttemptFailure {
+    stage: &'static str,
+    category: &'static str,
+    detail: String,
+}
+
+trait SuccessorTransport {
+    fn get(&mut self, request: &LiveRequest<'_>) -> SuccessorAttempt;
+}
+
+struct LiveTransport<R, C> {
+    inner: https::HttpsTransport<R, C>,
+}
+
+impl<R, C> SuccessorTransport for LiveTransport<R, C>
+where
+    R: https::Resolver,
+    C: https::Connector,
+{
+    fn get(&mut self, request: &LiveRequest<'_>) -> SuccessorAttempt {
+        let attempt = self.inner.execute(request);
+        SuccessorAttempt {
+            transport: Some(attempt.evidence),
+            result: attempt.result.map_err(|failure| AttemptFailure {
+                stage: failure.stage,
+                category: failure.category,
+                detail: failure.detail,
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FixtureTransport {
+    responses: VecDeque<ParsedResponse>,
+}
+
+impl FixtureTransport {
+    fn load(root: &Path) -> Result<Self, TaskError> {
+        let mut responses = VecDeque::with_capacity(REQUESTS.len());
+        for request in REQUESTS {
+            let body = read_bounded_file(
+                &root.join(request.fixture_path),
+                u64::try_from(MAXIMUM_RESPONSE_BYTES_PER_REQUEST).unwrap_or(u64::MAX),
+            )
+            .map_err(|source| TaskError::Io("read version-3 inventory fixture", source))?;
+            let bytes = http_response("200 OK", &["Content-Type: text/plain"], &body);
+            let response = parse_response_bytes(
+                &bytes,
+                ResponseLimits {
+                    maximum_header_bytes: MAXIMUM_HEADER_BYTES,
+                    maximum_header_fields: MAXIMUM_HEADER_FIELDS,
+                    maximum_body_bytes: MAXIMUM_RESPONSE_BYTES_PER_REQUEST,
+                },
+            )
+            .map_err(|source| TaskError::Audit(format!("parse fixture HTTP response: {source}")))?;
+            responses.push_back(response);
+        }
+        Ok(Self { responses })
+    }
+}
+
+impl SuccessorTransport for FixtureTransport {
+    fn get(&mut self, _request: &LiveRequest<'_>) -> SuccessorAttempt {
+        let result = self.responses.pop_front().ok_or_else(|| AttemptFailure {
+            stage: "fixture",
+            category: "missing_fixture_response",
+            detail: "fixture transport has no response for the registered request".to_owned(),
+        });
+        SuccessorAttempt {
+            transport: None,
+            result,
+        }
+    }
+}
+
+fn http_response(status: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 {status}\r\n").into_bytes();
+    for header in headers {
+        response.extend_from_slice(header.as_bytes());
+        response.extend_from_slice(b"\r\n");
+    }
+    response.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    response.extend_from_slice(body);
+    response
+}
+
+#[derive(Debug, Clone)]
+struct RequestTiming {
+    started_at_utc: String,
+    completed_at_utc: String,
+    started_monotonic_ns: u64,
+    completed_monotonic_ns: u64,
+    duration_monotonic_ns: u64,
+}
+
+#[derive(Debug)]
+struct ProcessedRequest {
+    observation: RequestObservation,
+    accepted_rows: Vec<InventoryRow>,
+    failure_scope: Option<&'static str>,
+}
+
+fn execute(
+    registration: &Registration,
+    source_review: Option<&SourceReviewEvidence>,
+    git: &GitState,
+    clock: &dyn LiveClock,
+    transport: &mut impl SuccessorTransport,
+    execution_mode: &str,
+) -> Result<Observation, TaskError> {
+    let total_started = read_clock(clock)?;
+    let mut execution_completed = total_started.clone();
+    let total_deadline_ns = total_started
+        .monotonic_ns
+        .checked_add(TOTAL_DEADLINE_NS)
+        .ok_or_else(|| TaskError::Audit("version-3 total deadline overflow".to_owned()))?;
+    let mut candidates = Vec::with_capacity(CANDIDATES.len());
+    let mut failures = Vec::new();
+    let mut total_response_bytes = 0_u64;
+    let mut global_stop = false;
+
+    for candidate in CANDIDATES {
+        if global_stop {
+            break;
+        }
+        let candidate_started = read_clock(clock)?;
+        let candidate_deadline_ns = candidate_started
+            .monotonic_ns
+            .checked_add(CANDIDATE_DEADLINE_NS)
+            .ok_or_else(|| TaskError::Audit("version-3 candidate deadline overflow".to_owned()))?;
+        let mut request_observations = Vec::with_capacity(4);
+        let mut accepted_rows = Vec::new();
+        let mut identities = BTreeSet::new();
+        let mut candidate_response_bytes = 0_u64;
+        let mut candidate_failure = None;
+        let mut candidate_completed = candidate_started.clone();
+
+        for request_spec in &REQUESTS[candidate.request_start..candidate.request_end] {
+            let started = read_clock(clock)?;
+            let request = LiveRequest {
+                candidate: &request_spec.expected,
+                request_target: request_target(&request_spec.expected)?,
+                user_agent: USER_AGENT_V3,
+                accept: ACCEPT,
+                accept_encoding: ACCEPT_ENCODING,
+                maximum_header_bytes: MAXIMUM_HEADER_BYTES,
+                maximum_header_fields: MAXIMUM_HEADER_FIELDS,
+                maximum_response_bytes: MAXIMUM_RESPONSE_BYTES_PER_REQUEST,
+                connect_timeout_ns: CONNECT_TIMEOUT_NS,
+                read_write_timeout_ns: READ_WRITE_TIMEOUT_NS,
+                candidate_deadline_ns,
+                total_deadline_ns,
+            };
+            let attempt = transport.get(&request);
+            let completed = read_clock(clock)?;
+            let timing = RequestTiming {
+                started_at_utc: started.utc,
+                completed_at_utc: completed.utc.clone(),
+                started_monotonic_ns: started.monotonic_ns,
+                completed_monotonic_ns: completed.monotonic_ns,
+                duration_monotonic_ns: completed
+                    .monotonic_ns
+                    .checked_sub(started.monotonic_ns)
+                    .ok_or_else(|| {
+                        TaskError::Audit("version-3 request monotonic clock regressed".to_owned())
+                    })?,
+            };
+            candidate_completed = completed.clone();
+            execution_completed = completed;
+            let mut processed = process_attempt(
+                request_spec,
+                registration,
+                execution_mode,
+                timing,
+                attempt,
+                &mut candidate_response_bytes,
+                &mut total_response_bytes,
+            )?;
+            apply_deadline_policy(
+                &mut processed,
+                request_spec,
+                candidate_completed.monotonic_ns,
+                candidate_deadline_ns,
+                total_deadline_ns,
+            );
+
+            if processed.failure_scope.is_none() {
+                let mut duplicate = false;
+                for row in &processed.accepted_rows {
+                    let identity = row_identity(row);
+                    if !identities.insert(identity) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if duplicate {
+                    for row in &processed.accepted_rows {
+                        identities.remove(&row_identity(row));
+                    }
+                    let failure = failure(
+                        candidate.candidate_id,
+                        request_spec.request_id,
+                        "aggregation",
+                        "duplicate_identity_epoch_across_responses",
+                        "candidate responses contain a duplicate identity and metadata epoch",
+                        "candidate_local",
+                    );
+                    processed.observation.outcome = "failed".to_owned();
+                    processed.observation.row_count = 0;
+                    processed.observation.normalized_rows_sha256 = sha256_hex(b"[]");
+                    processed.observation.failure = Some(failure.clone());
+                    processed.accepted_rows.clear();
+                    processed.failure_scope = Some("candidate_local");
+                }
+            }
+
+            if processed.failure_scope.is_none() {
+                let new_count = accepted_rows
+                    .len()
+                    .checked_add(processed.accepted_rows.len())
+                    .ok_or_else(|| TaskError::Audit("candidate row count overflow".to_owned()))?;
+                if new_count > MAXIMUM_ROWS_PER_CANDIDATE {
+                    let failure = failure(
+                        candidate.candidate_id,
+                        request_spec.request_id,
+                        "aggregation",
+                        "candidate_row_limit_exceeded",
+                        "candidate rows exceed the frozen aggregate row limit",
+                        "candidate_local",
+                    );
+                    processed.observation.outcome = "failed".to_owned();
+                    processed.observation.row_count = 0;
+                    processed.observation.normalized_rows_sha256 = sha256_hex(b"[]");
+                    processed.observation.failure = Some(failure.clone());
+                    processed.accepted_rows.clear();
+                    processed.failure_scope = Some("candidate_local");
+                }
+            }
+
+            accepted_rows.extend(processed.accepted_rows);
+            if let Some(request_failure) = processed.observation.failure.clone() {
+                failures.push(request_failure.clone());
+                candidate_failure = Some(request_failure);
+            }
+            let scope = processed.failure_scope;
+            request_observations.push(processed.observation);
+            if let Some(scope) = scope {
+                global_stop = scope == "global";
+                break;
+            }
+        }
+
+        accepted_rows.sort();
+        let complete = candidate_failure.is_none()
+            && request_observations.len() == candidate.request_end - candidate.request_start;
+        candidates.push(build_candidate(
+            candidate,
+            &candidate_started.utc,
+            &candidate_completed.utc,
+            candidate_started.monotonic_ns,
+            candidate_completed.monotonic_ns,
+            candidate_response_bytes,
+            request_observations,
+            accepted_rows,
+            candidate_failure,
+            complete,
+        )?);
+    }
+
+    let total_duration = execution_completed
+        .monotonic_ns
+        .checked_sub(total_started.monotonic_ns)
+        .ok_or_else(|| TaskError::Audit("version-3 total monotonic clock regressed".to_owned()))?;
+    let requests_attempted = candidates
+        .iter()
+        .try_fold(0_usize, |total, candidate| {
+            total.checked_add(candidate.requests.len())
+        })
+        .ok_or_else(|| TaskError::Audit("request count overflow".to_owned()))?;
+    let passed = failures.is_empty()
+        && candidates.len() == CANDIDATES.len()
+        && requests_attempted == REQUESTS.len()
+        && candidates.iter().all(|candidate| candidate.complete);
+    let observation = Observation {
+        schema_version: OBSERVATION_SCHEMA_VERSION.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        registration_id: REGISTRATION_ID.to_owned(),
+        registration_sha256: registration.sha256.clone(),
+        source_review: source_review.map(|review| SourceReviewEvidenceRecord {
+            path: review.path.clone(),
+            sha256: review.sha256.clone(),
+            retrieved_at_utc: review.retrieved_at_utc.clone(),
+        }),
+        implementation_commit: git.implementation_commit.clone(),
+        worktree_clean_before_output: git.worktree_clean_before_output,
+        execution_mode: execution_mode.to_owned(),
+        evidence_class: EVIDENCE_CLASS.to_owned(),
+        network_access: execution_mode == LIVE_EXECUTION_MODE
+            && candidates.iter().any(|candidate| {
+                candidate.requests.iter().any(|request| {
+                    request
+                        .transport
+                        .as_ref()
+                        .is_some_and(https::TransportEvidence::network_attempted)
+                })
+            }),
+        provider_bytes_received: execution_mode == LIVE_EXECUTION_MODE
+            && candidates.iter().any(|candidate| {
+                candidate.requests.iter().any(|request| {
+                    request
+                        .transport
+                        .as_ref()
+                        .is_some_and(https::TransportEvidence::provider_bytes_received)
+                })
+            }),
+        execution_host: ExecutionHost {
+            operating_system: env::consts::OS.to_owned(),
+            architecture: env::consts::ARCH.to_owned(),
+        },
+        started_at_utc: total_started.utc,
+        completed_at_utc: execution_completed.utc,
+        started_monotonic_ns: total_started.monotonic_ns,
+        completed_monotonic_ns: execution_completed.monotonic_ns,
+        duration_monotonic_ns: total_duration,
+        registered_request_order: REQUESTS
+            .iter()
+            .map(|request| request.request_id.to_owned())
+            .collect(),
+        requests_attempted,
+        total_response_bytes,
+        candidates,
+        failure_count: failures.len(),
+        failures,
+        executor_verdict: if passed { "pass" } else { "fail" }.to_owned(),
+        comparison_verdict: COMPARISON_VERDICT.to_owned(),
+        retention: Retention::frozen(),
+        qualification: Qualification::all_false(),
+    };
+    validate_observation(&observation).map_err(TaskError::from)?;
+    Ok(observation)
+}
+
+fn apply_deadline_policy(
+    processed: &mut ProcessedRequest,
+    request_spec: &RequestSpec,
+    completed_monotonic_ns: u64,
+    candidate_deadline_ns: u64,
+    total_deadline_ns: u64,
+) {
+    if processed.failure_scope == Some("global") {
+        return;
+    }
+    let deadline = if completed_monotonic_ns >= total_deadline_ns {
+        Some((
+            "total_deadline_exceeded",
+            "request completion reached the frozen total monotonic deadline",
+            "global",
+        ))
+    } else if completed_monotonic_ns >= candidate_deadline_ns {
+        Some((
+            "candidate_deadline_exceeded",
+            "request completion reached the frozen candidate monotonic deadline",
+            "candidate_local",
+        ))
+    } else {
+        None
+    };
+    let Some((category, detail, scope)) = deadline else {
+        return;
+    };
+    let deadline_failure = failure(
+        request_spec.expected.candidate_id,
+        request_spec.request_id,
+        "deadline",
+        category,
+        detail,
+        scope,
+    );
+    processed.observation.outcome = "failed".to_owned();
+    processed.observation.row_count = 0;
+    processed.observation.normalized_rows_sha256 = sha256_hex(b"[]");
+    processed.observation.failure = Some(deadline_failure);
+    processed.accepted_rows.clear();
+    processed.failure_scope = Some(scope);
+}
+
+fn process_attempt(
+    request_spec: &RequestSpec,
+    registration: &Registration,
+    execution_mode: &str,
+    timing: RequestTiming,
+    attempt: SuccessorAttempt,
+    candidate_response_bytes: &mut u64,
+    total_response_bytes: &mut u64,
+) -> Result<ProcessedRequest, TaskError> {
+    match attempt.result {
+        Err(attempt_failure) => {
+            let scope = if attempt_failure.category == "total_deadline_exceeded" {
+                "global"
+            } else {
+                "candidate_local"
+            };
+            let failure = failure(
+                request_spec.expected.candidate_id,
+                request_spec.request_id,
+                attempt_failure.stage,
+                attempt_failure.category,
+                &attempt_failure.detail,
+                scope,
+            );
+            Ok(ProcessedRequest {
+                observation: failed_request(
+                    request_spec,
+                    timing,
+                    attempt.transport,
+                    None,
+                    None,
+                    failure,
+                ),
+                accepted_rows: Vec::new(),
+                failure_scope: Some(scope),
+            })
+        }
+        Ok(response) => process_response(
+            request_spec,
+            registration,
+            execution_mode,
+            timing,
+            attempt.transport,
+            response,
+            candidate_response_bytes,
+            total_response_bytes,
+        ),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the response boundary keeps each frozen evidence input explicit"
+)]
+fn process_response(
+    request_spec: &RequestSpec,
+    registration: &Registration,
+    execution_mode: &str,
+    timing: RequestTiming,
+    transport: Option<https::TransportEvidence>,
+    response: ParsedResponse,
+    candidate_response_bytes: &mut u64,
+    total_response_bytes: &mut u64,
+) -> Result<ProcessedRequest, TaskError> {
+    let response_bytes = u64::try_from(response.body.len())
+        .map_err(|_| TaskError::Audit("response size does not fit result schema".to_owned()))?;
+    *candidate_response_bytes = candidate_response_bytes
+        .checked_add(response_bytes)
+        .ok_or_else(|| TaskError::Audit("candidate response byte count overflow".to_owned()))?;
+    *total_response_bytes = total_response_bytes
+        .checked_add(response_bytes)
+        .ok_or_else(|| TaskError::Audit("total response byte count overflow".to_owned()))?;
+    let http = HttpEvidence {
+        version: response.http_version.to_owned(),
+        status: response.status,
+        framing: response.framing.name().to_owned(),
+        header_bytes: response.header_bytes,
+        header_fields: response.header_fields,
+        media_type: response.media_type.clone(),
+        content_encoding: response.content_encoding.clone(),
+        location_header_present: response.location_header_present,
+        authentication_challenge_present: response.authentication_challenge_present,
+        set_cookie_present: response.set_cookie_present,
+        upgrade_present: response.upgrade_present,
+        declared_content_length: response.declared_content_length,
+        response_bytes,
+        response_sha256: sha256_hex(&response.body),
+    };
+    let diagnostic = error_diagnostic(&response);
+
+    if execution_mode == LIVE_EXECUTION_MODE {
+        let Some(evidence) = transport.as_ref() else {
+            return Err(TaskError::Audit(
+                "live version-3 attempt is missing transport evidence".to_owned(),
+            ));
+        };
+        if let Err(error) = https::validate_evidence(evidence, &request_spec.expected) {
+            let failure = failure(
+                request_spec.expected.candidate_id,
+                request_spec.request_id,
+                "transport_validation",
+                error.category(),
+                &error.to_string(),
+                "candidate_local",
+            );
+            return Ok(ProcessedRequest {
+                observation: failed_request(
+                    request_spec,
+                    timing,
+                    transport,
+                    Some(http),
+                    diagnostic,
+                    failure,
+                ),
+                accepted_rows: Vec::new(),
+                failure_scope: Some("candidate_local"),
+            });
+        }
+    } else if transport.is_some() {
+        return Err(TaskError::Audit(
+            "synthetic version-3 fixture unexpectedly contains network transport evidence"
+                .to_owned(),
+        ));
+    }
+
+    let policy_failure = classify_http_policy_failure(&response);
+    if let Some((category, detail, scope)) = policy_failure {
+        let failure = failure(
+            request_spec.expected.candidate_id,
+            request_spec.request_id,
+            "http_policy",
+            category,
+            detail,
+            scope,
+        );
+        return Ok(ProcessedRequest {
+            observation: failed_request(
+                request_spec,
+                timing,
+                transport,
+                Some(http),
+                diagnostic,
+                failure,
+            ),
+            accepted_rows: Vec::new(),
+            failure_scope: Some(scope),
+        });
+    }
+    if *total_response_bytes > MAXIMUM_TOTAL_RESPONSE_BYTES {
+        let failure = failure(
+            request_spec.expected.candidate_id,
+            request_spec.request_id,
+            "bounds",
+            "total_response_too_large",
+            "responses exceed the frozen total byte bound",
+            "global",
+        );
+        return Ok(ProcessedRequest {
+            observation: failed_request(
+                request_spec,
+                timing,
+                transport,
+                Some(http),
+                diagnostic,
+                failure,
+            ),
+            accepted_rows: Vec::new(),
+            failure_scope: Some("global"),
+        });
+    }
+    if *candidate_response_bytes > MAXIMUM_RESPONSE_BYTES_PER_CANDIDATE {
+        let failure = failure(
+            request_spec.expected.candidate_id,
+            request_spec.request_id,
+            "bounds",
+            "candidate_response_too_large",
+            "candidate responses exceed the frozen aggregate byte bound",
+            "candidate_local",
+        );
+        return Ok(ProcessedRequest {
+            observation: failed_request(
+                request_spec,
+                timing,
+                transport,
+                Some(http),
+                diagnostic,
+                failure,
+            ),
+            accepted_rows: Vec::new(),
+            failure_scope: Some("candidate_local"),
+        });
+    }
+
+    let rows = match response.status {
+        200 => {
+            if !response
+                .media_type
+                .as_deref()
+                .is_some_and(super::super::is_plain_text_media_type)
+            {
+                return Ok(local_response_failure(
+                    request_spec,
+                    timing,
+                    transport,
+                    http,
+                    diagnostic,
+                    "unexpected_media_type",
+                    "HTTP 200 is not text/plain",
+                ));
+            }
+            parse_channel_text(
+                &response.body,
+                ParseLimits {
+                    expected_network: request_spec.expected.network,
+                    channel_families: &[request_spec.channel_family],
+                    reference_start: registration.reference_start,
+                    reference_end: registration.reference_end,
+                    maximum_response_bytes: MAXIMUM_RESPONSE_BYTES_PER_REQUEST,
+                    maximum_line_bytes: MAXIMUM_LINE_BYTES,
+                    maximum_rows: MAXIMUM_ROWS_PER_RESPONSE,
+                },
+            )
+            .map_err(|error| {
+                crate::provider_audit::inventory_compare::CompareError::new(
+                    error.category(),
+                    error.to_string(),
+                )
+            })
+        }
+        204 if response.body.is_empty() => Ok(Vec::new()),
+        204 => Err(crate::provider_audit::inventory_compare::CompareError::new(
+            "body_on_no_content",
+            "HTTP 204 carried a body",
+        )),
+        status => Err(crate::provider_audit::inventory_compare::CompareError::new(
+            "unexpected_http_status",
+            format!("HTTP status {status} is not registered"),
+        )),
+    };
+    match rows {
+        Ok(rows) => {
+            let row_hash = normalized_rows_sha256(&rows).map_err(TaskError::from)?;
+            let outcome = if response.status == 204 {
+                "no_content_204"
+            } else if rows.is_empty() {
+                "empty_inventory_200"
+            } else {
+                "inventory_rows"
+            };
+            Ok(ProcessedRequest {
+                observation: RequestObservation {
+                    request_id: request_spec.request_id.to_owned(),
+                    candidate_id: request_spec.expected.candidate_id.to_owned(),
+                    channel_family: request_spec.channel_family.to_owned(),
+                    url: request_spec.expected.url.to_owned(),
+                    canonical_request_sha256: request_spec.expected.request_sha256.to_owned(),
+                    started_at_utc: timing.started_at_utc,
+                    completed_at_utc: timing.completed_at_utc,
+                    started_monotonic_ns: timing.started_monotonic_ns,
+                    completed_monotonic_ns: timing.completed_monotonic_ns,
+                    duration_monotonic_ns: timing.duration_monotonic_ns,
+                    outcome: outcome.to_owned(),
+                    transport,
+                    http: Some(http),
+                    error_diagnostic: None,
+                    row_count: rows.len(),
+                    normalized_rows_sha256: row_hash,
+                    failure: None,
+                },
+                accepted_rows: rows,
+                failure_scope: None,
+            })
+        }
+        Err(error) => Ok(local_response_failure(
+            request_spec,
+            timing,
+            transport,
+            http,
+            diagnostic,
+            error.category(),
+            &error.to_string(),
+        )),
+    }
+}
+
+fn classify_http_policy_failure(
+    response: &ParsedResponse,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    if response.location_header_present || (300..400).contains(&response.status) {
+        return Some((
+            "redirect",
+            "redirect status or Location header is globally forbidden",
+            "global",
+        ));
+    }
+    if response.authentication_challenge_present {
+        return Some((
+            "authentication_challenge",
+            "authentication challenge is globally forbidden",
+            "global",
+        ));
+    }
+    if matches!(response.status, 401 | 403 | 407 | 429) {
+        return Some((
+            "access_control_or_rate_limit",
+            "HTTP access-control, proxy-authentication, or rate-limit status requires a global stop",
+            "global",
+        ));
+    }
+    if response.set_cookie_present {
+        return Some(("cookie", "Set-Cookie is globally forbidden", "global"));
+    }
+    if response.upgrade_present {
+        return Some((
+            "protocol_upgrade",
+            "HTTP protocol upgrade is globally forbidden",
+            "global",
+        ));
+    }
+    if response
+        .content_encoding
+        .as_deref()
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case(ACCEPT_ENCODING))
+    {
+        return Some((
+            "unexpected_content_encoding",
+            "non-identity content encoding requires a global stop",
+            "global",
+        ));
+    }
+    None
+}
+
+fn classify_http_evidence_policy_failure(http: &HttpEvidence) -> Option<&'static str> {
+    if http.location_header_present || (300..400).contains(&http.status) {
+        return Some("redirect");
+    }
+    if http.authentication_challenge_present {
+        return Some("authentication_challenge");
+    }
+    if matches!(http.status, 401 | 403 | 407 | 429) {
+        return Some("access_control_or_rate_limit");
+    }
+    if http.set_cookie_present {
+        return Some("cookie");
+    }
+    if http.upgrade_present {
+        return Some("protocol_upgrade");
+    }
+    if http
+        .content_encoding
+        .as_deref()
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case(ACCEPT_ENCODING))
+    {
+        return Some("unexpected_content_encoding");
+    }
+    None
+}
+
+fn error_diagnostic(response: &ParsedResponse) -> Option<FdsnErrorDiagnostic> {
+    if matches!(response.status, 200 | 204)
+        || !response
+            .media_type
+            .as_deref()
+            .is_some_and(super::super::is_plain_text_media_type)
+    {
+        return None;
+    }
+    Some(normalize_fdsn_error(
+        &response.body,
+        response.status,
+        MAXIMUM_ERROR_INPUT_BYTES,
+        MAXIMUM_ERROR_REASON_BYTES,
+    ))
+}
+
+fn local_response_failure(
+    request_spec: &RequestSpec,
+    timing: RequestTiming,
+    transport: Option<https::TransportEvidence>,
+    http: HttpEvidence,
+    diagnostic: Option<FdsnErrorDiagnostic>,
+    category: &str,
+    detail: &str,
+) -> ProcessedRequest {
+    let failure = failure(
+        request_spec.expected.candidate_id,
+        request_spec.request_id,
+        "validation",
+        category,
+        detail,
+        "candidate_local",
+    );
+    ProcessedRequest {
+        observation: failed_request(
+            request_spec,
+            timing,
+            transport,
+            Some(http),
+            diagnostic,
+            failure,
+        ),
+        accepted_rows: Vec::new(),
+        failure_scope: Some("candidate_local"),
+    }
+}
+
+fn failed_request(
+    request_spec: &RequestSpec,
+    timing: RequestTiming,
+    transport: Option<https::TransportEvidence>,
+    http: Option<HttpEvidence>,
+    error_diagnostic: Option<FdsnErrorDiagnostic>,
+    failure: Failure,
+) -> RequestObservation {
+    RequestObservation {
+        request_id: request_spec.request_id.to_owned(),
+        candidate_id: request_spec.expected.candidate_id.to_owned(),
+        channel_family: request_spec.channel_family.to_owned(),
+        url: request_spec.expected.url.to_owned(),
+        canonical_request_sha256: request_spec.expected.request_sha256.to_owned(),
+        started_at_utc: timing.started_at_utc,
+        completed_at_utc: timing.completed_at_utc,
+        started_monotonic_ns: timing.started_monotonic_ns,
+        completed_monotonic_ns: timing.completed_monotonic_ns,
+        duration_monotonic_ns: timing.duration_monotonic_ns,
+        outcome: "failed".to_owned(),
+        transport,
+        http,
+        error_diagnostic,
+        row_count: 0,
+        normalized_rows_sha256: sha256_hex(b"[]"),
+        failure: Some(failure),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "candidate construction keeps timing, evidence, and aggregate inputs explicit"
+)]
+fn build_candidate(
+    candidate: CandidateSpec,
+    started_at_utc: &str,
+    completed_at_utc: &str,
+    started_monotonic_ns: u64,
+    completed_monotonic_ns: u64,
+    response_bytes: u64,
+    requests: Vec<RequestObservation>,
+    rows: Vec<InventoryRow>,
+    failure: Option<Failure>,
+    complete: bool,
+) -> Result<CandidateObservation, TaskError> {
+    let (station_count, family_summaries, missing_families) = summarize_rows(&rows);
+    let normalized_rows_sha256 = normalized_rows_sha256(&rows).map_err(TaskError::from)?;
+    let duration_monotonic_ns = completed_monotonic_ns
+        .checked_sub(started_monotonic_ns)
+        .ok_or_else(|| TaskError::Audit("candidate monotonic clock regressed".to_owned()))?;
+    let outcome = if complete {
+        "complete"
+    } else if rows.is_empty() {
+        "failed_no_rows"
+    } else {
+        "failed_partial_rows_retained"
+    };
+    Ok(CandidateObservation {
+        candidate_id: candidate.candidate_id.to_owned(),
+        provider: candidate.provider.to_owned(),
+        network: candidate.network.to_owned(),
+        started_at_utc: started_at_utc.to_owned(),
+        completed_at_utc: completed_at_utc.to_owned(),
+        started_monotonic_ns,
+        completed_monotonic_ns,
+        duration_monotonic_ns,
+        outcome: outcome.to_owned(),
+        complete,
+        response_bytes,
+        requests,
+        row_count: rows.len(),
+        station_count,
+        three_component_group_count: three_component_group_count(&rows)?,
+        family_summaries: family_summaries
+            .into_iter()
+            .map(|summary| FamilySummary {
+                family: summary.family,
+                row_count: summary.row_count,
+                station_count: summary.station_count,
+            })
+            .collect(),
+        missing_families,
+        sample_rate_summaries: sample_rate_summaries(&rows),
+        normalized_rows_sha256,
+        rows,
+        failure,
+    })
+}
+
+fn row_identity(row: &InventoryRow) -> (String, String, String, String, String, String) {
+    (
+        row.network.clone(),
+        row.station.clone(),
+        row.location.clone(),
+        row.channel.clone(),
+        row.start_time.clone(),
+        row.end_time.clone(),
+    )
+}
+
+type ComponentGroupIdentity = (String, String, String, String, String, String);
+
+fn three_component_group_count(rows: &[InventoryRow]) -> Result<usize, TaskError> {
+    let mut groups: BTreeMap<ComponentGroupIdentity, BTreeSet<u8>> = BTreeMap::new();
+    for row in rows {
+        let family = channel_family(&row.channel, &REGISTERED_CHANNEL_FAMILIES)
+            .map_err(|error| TaskError::Audit(error.to_string()))?;
+        let component =
+            row.channel.as_bytes().get(2).copied().ok_or_else(|| {
+                TaskError::Audit("validated channel lacks a component".to_owned())
+            })?;
+        groups
+            .entry((
+                row.network.clone(),
+                row.station.clone(),
+                row.location.clone(),
+                family.to_owned(),
+                row.start_time.clone(),
+                row.end_time.clone(),
+            ))
+            .or_default()
+            .insert(component);
+    }
+    Ok(groups
+        .values()
+        .filter(|components| components.len() >= 3)
+        .count())
+}
+
+fn sample_rate_summaries(rows: &[InventoryRow]) -> Vec<SampleRateSummary> {
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let count = counts.entry(row.sample_rate.clone()).or_insert(0_usize);
+        *count = count.saturating_add(1);
+    }
+    counts
+        .into_iter()
+        .map(|(sample_rate, row_count)| SampleRateSummary {
+            sample_rate,
+            row_count,
+        })
+        .collect()
+}
+
+fn failure(
+    candidate_id: &str,
+    request_id: &str,
+    stage: &str,
+    category: &str,
+    detail: &str,
+    scope: &str,
+) -> Failure {
+    Failure {
+        candidate_id: candidate_id.to_owned(),
+        request_id: request_id.to_owned(),
+        stage: stage.to_owned(),
+        category: category.to_owned(),
+        detail: detail.to_owned(),
+        scope: scope.to_owned(),
+        retryable: false,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    schema_version: String,
+    protocol_version: String,
+    registration_id: String,
+    registration_sha256: String,
+    source_review: Option<SourceReviewEvidenceRecord>,
+    implementation_commit: String,
+    worktree_clean_before_output: bool,
+    execution_mode: String,
+    evidence_class: String,
+    network_access: bool,
+    provider_bytes_received: bool,
+    execution_host: ExecutionHost,
+    started_at_utc: String,
+    completed_at_utc: String,
+    started_monotonic_ns: u64,
+    completed_monotonic_ns: u64,
+    duration_monotonic_ns: u64,
+    registered_request_order: Vec<String>,
+    requests_attempted: usize,
+    total_response_bytes: u64,
+    candidates: Vec<CandidateObservation>,
+    failure_count: usize,
+    failures: Vec<Failure>,
+    executor_verdict: String,
+    comparison_verdict: String,
+    retention: Retention,
+    qualification: Qualification,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceReviewEvidenceRecord {
+    path: String,
+    sha256: String,
+    retrieved_at_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutionHost {
+    operating_system: String,
+    architecture: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateObservation {
+    candidate_id: String,
+    provider: String,
+    network: String,
+    started_at_utc: String,
+    completed_at_utc: String,
+    started_monotonic_ns: u64,
+    completed_monotonic_ns: u64,
+    duration_monotonic_ns: u64,
+    outcome: String,
+    complete: bool,
+    response_bytes: u64,
+    requests: Vec<RequestObservation>,
+    row_count: usize,
+    station_count: usize,
+    three_component_group_count: usize,
+    family_summaries: Vec<FamilySummary>,
+    missing_families: Vec<String>,
+    sample_rate_summaries: Vec<SampleRateSummary>,
+    normalized_rows_sha256: String,
+    rows: Vec<InventoryRow>,
+    failure: Option<Failure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestObservation {
+    request_id: String,
+    candidate_id: String,
+    channel_family: String,
+    url: String,
+    canonical_request_sha256: String,
+    started_at_utc: String,
+    completed_at_utc: String,
+    started_monotonic_ns: u64,
+    completed_monotonic_ns: u64,
+    duration_monotonic_ns: u64,
+    outcome: String,
+    transport: Option<https::TransportEvidence>,
+    http: Option<HttpEvidence>,
+    error_diagnostic: Option<FdsnErrorDiagnostic>,
+    row_count: usize,
+    normalized_rows_sha256: String,
+    failure: Option<Failure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FamilySummary {
+    family: String,
+    row_count: usize,
+    station_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SampleRateSummary {
+    sample_rate: String,
+    row_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Failure {
+    candidate_id: String,
+    request_id: String,
+    stage: String,
+    category: String,
+    detail: String,
+    scope: String,
+    retryable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retention {
+    raw_http_response_persisted: bool,
+    raw_http_response_sha256_persisted: bool,
+    normalized_error_first_line_persisted_when_safe: bool,
+    normalized_station_channel_metadata_persisted: bool,
+    partial_candidate_rows_persisted: bool,
+    dns_tls_http_phase_evidence_persisted: bool,
+    certificate_bytes_persisted: bool,
+    waveform_requested: bool,
+    waveform_persisted: bool,
+    credentials_persisted: bool,
+    public_redistribution_authorized: bool,
+}
+
+impl Retention {
+    fn frozen() -> Self {
+        Self {
+            raw_http_response_persisted: false,
+            raw_http_response_sha256_persisted: true,
+            normalized_error_first_line_persisted_when_safe: true,
+            normalized_station_channel_metadata_persisted: true,
+            partial_candidate_rows_persisted: true,
+            dns_tls_http_phase_evidence_persisted: true,
+            certificate_bytes_persisted: false,
+            waveform_requested: false,
+            waveform_persisted: false,
+            credentials_persisted: false,
+            public_redistribution_authorized: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Qualification {
+    region_selected: bool,
+    provider_qualified: bool,
+    realtime_stream_inventory_claim: bool,
+    latency_claim: bool,
+    availability_claim: bool,
+    raw_retention_rights_established: bool,
+    earthquake_detector_exists: bool,
+    warning_capability: bool,
+    scientific_gate_satisfied: bool,
+    public_candidate_gate_satisfied: bool,
+}
+
+impl Qualification {
+    fn all_false() -> Self {
+        Self {
+            region_selected: false,
+            provider_qualified: false,
+            realtime_stream_inventory_claim: false,
+            latency_claim: false,
+            availability_claim: false,
+            raw_retention_rights_established: false,
+            earthquake_detector_exists: false,
+            warning_capability: false,
+            scientific_gate_satisfied: false,
+            public_candidate_gate_satisfied: false,
+        }
+    }
+}
+
+fn validate_observation(observation: &Observation) -> Result<(), CompareError> {
+    require_equal(
+        "schema_version",
+        &observation.schema_version,
+        OBSERVATION_SCHEMA_VERSION,
+    )?;
+    require_equal(
+        "protocol_version",
+        &observation.protocol_version,
+        PROTOCOL_VERSION,
+    )?;
+    require_equal(
+        "registration_id",
+        &observation.registration_id,
+        REGISTRATION_ID,
+    )?;
+    require_equal(
+        "registration_sha256",
+        &observation.registration_sha256,
+        REGISTRATION_SHA256,
+    )?;
+    validate_sha256(&observation.registration_sha256, "registration_sha256")
+        .map_err(task_error_to_compare)?;
+    validate_commit_identifier(&observation.implementation_commit)
+        .map_err(|detail| CompareError::new("implementation_commit", detail))?;
+    let is_live = observation.execution_mode == LIVE_EXECUTION_MODE;
+    if !is_live && observation.execution_mode != FIXTURE_EXECUTION_MODE {
+        return Err(CompareError::new(
+            "execution_mode",
+            "version-3 execution mode is not recognized",
+        ));
+    }
+    require_equal(
+        "evidence_class",
+        &observation.evidence_class,
+        EVIDENCE_CLASS,
+    )?;
+    if is_live {
+        if !observation.worktree_clean_before_output {
+            return Err(CompareError::new(
+                "worktree",
+                "live version-3 observation was not started from a clean worktree",
+            ));
+        }
+        let review = observation.source_review.as_ref().ok_or_else(|| {
+            CompareError::new(
+                "source_review",
+                "live observation lacks source-review evidence",
+            )
+        })?;
+        require_equal("source_review.path", &review.path, SOURCE_REVIEW_PATH)?;
+        validate_sha256(&review.sha256, "source_review.sha256").map_err(task_error_to_compare)?;
+        let _retrieved = validate_utc(&review.retrieved_at_utc, "source_review.retrieved_at_utc")?;
+    } else if observation.source_review.is_some()
+        || observation.network_access
+        || observation.provider_bytes_received
+    {
+        return Err(CompareError::new(
+            "fixture_boundary",
+            "synthetic fixture claims source review, network access, or provider bytes",
+        ));
+    }
+    if observation.execution_host.operating_system.is_empty()
+        || observation.execution_host.architecture.is_empty()
+    {
+        return Err(CompareError::new(
+            "execution_host",
+            "execution host fields must be nonempty",
+        ));
+    }
+    let _started = validate_utc(&observation.started_at_utc, "started_at_utc")?;
+    let _completed = validate_utc(&observation.completed_at_utc, "completed_at_utc")?;
+    validate_span(
+        observation.started_monotonic_ns,
+        observation.completed_monotonic_ns,
+        observation.duration_monotonic_ns,
+        "observation",
+    )?;
+    let expected_order = REQUESTS
+        .iter()
+        .map(|request| request.request_id.to_owned())
+        .collect::<Vec<_>>();
+    if observation.registered_request_order != expected_order {
+        return Err(CompareError::new(
+            "request_order",
+            "registered request order differs from version 3",
+        ));
+    }
+    if observation.candidates.is_empty() || observation.candidates.len() > CANDIDATES.len() {
+        return Err(CompareError::new(
+            "candidate_count",
+            "version-3 observation has an invalid candidate count",
+        ));
+    }
+
+    let mut expected_failures = Vec::new();
+    let mut response_total = 0_u64;
+    let mut request_total = 0_usize;
+    let mut network_access = false;
+    let mut provider_bytes = false;
+    let mut prior_global_failure = false;
+    for (candidate_index, candidate) in observation.candidates.iter().enumerate() {
+        if prior_global_failure {
+            return Err(CompareError::new(
+                "global_stop",
+                "candidate exists after a global-stop failure",
+            ));
+        }
+        let expected = CANDIDATES[candidate_index];
+        validate_candidate(candidate, expected, is_live)?;
+        request_total = request_total
+            .checked_add(candidate.requests.len())
+            .ok_or_else(|| CompareError::new("request_count", "request count overflow"))?;
+        response_total = response_total
+            .checked_add(candidate.response_bytes)
+            .ok_or_else(|| CompareError::new("response_bytes", "response byte total overflow"))?;
+        for request in &candidate.requests {
+            if let Some(transport) = &request.transport {
+                network_access |= transport.network_attempted();
+                provider_bytes |= transport.provider_bytes_received();
+            }
+            if let Some(failure) = &request.failure {
+                expected_failures.push(failure.clone());
+                prior_global_failure |= failure.scope == "global";
+            }
+        }
+    }
+    if request_total != observation.requests_attempted
+        || response_total != observation.total_response_bytes
+        || expected_failures != observation.failures
+        || observation.failure_count != observation.failures.len()
+    {
+        return Err(CompareError::new(
+            "observation_totals",
+            "request, response, or failure totals are inconsistent",
+        ));
+    }
+    if is_live
+        && (observation.network_access != network_access
+            || observation.provider_bytes_received != provider_bytes)
+    {
+        return Err(CompareError::new(
+            "provider_evidence",
+            "network/provider-byte flags differ from request transport evidence",
+        ));
+    }
+    let passed = observation.failures.is_empty()
+        && observation.candidates.len() == CANDIDATES.len()
+        && observation.requests_attempted == REQUESTS.len()
+        && observation
+            .candidates
+            .iter()
+            .all(|candidate| candidate.complete);
+    require_equal(
+        "executor_verdict",
+        &observation.executor_verdict,
+        if passed { "pass" } else { "fail" },
+    )?;
+    if passed && observation.duration_monotonic_ns >= TOTAL_DEADLINE_NS {
+        return Err(CompareError::new(
+            "total_deadline",
+            "passing observation reached the frozen total deadline",
+        ));
+    }
+    require_equal(
+        "comparison_verdict",
+        &observation.comparison_verdict,
+        COMPARISON_VERDICT,
+    )?;
+    if observation.total_response_bytes > MAXIMUM_TOTAL_RESPONSE_BYTES {
+        return Err(CompareError::new(
+            "total_response_bytes",
+            "observation exceeds the frozen total response bound",
+        ));
+    }
+    if observation.retention != Retention::frozen()
+        || observation.qualification != Qualification::all_false()
+    {
+        return Err(CompareError::new(
+            "claim_boundary",
+            "retention or qualification fields differ from the frozen all-false boundary",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_candidate(
+    candidate: &CandidateObservation,
+    expected: CandidateSpec,
+    is_live: bool,
+) -> Result<(), CompareError> {
+    require_equal(
+        "candidate_id",
+        &candidate.candidate_id,
+        expected.candidate_id,
+    )?;
+    require_equal("provider", &candidate.provider, expected.provider)?;
+    require_equal("network", &candidate.network, expected.network)?;
+    let _started = validate_utc(&candidate.started_at_utc, "candidate.started_at_utc")?;
+    let _completed = validate_utc(&candidate.completed_at_utc, "candidate.completed_at_utc")?;
+    validate_span(
+        candidate.started_monotonic_ns,
+        candidate.completed_monotonic_ns,
+        candidate.duration_monotonic_ns,
+        "candidate",
+    )?;
+    let expected_requests = &REQUESTS[expected.request_start..expected.request_end];
+    if candidate.requests.is_empty() || candidate.requests.len() > expected_requests.len() {
+        return Err(CompareError::new(
+            "candidate_requests",
+            "candidate has an invalid request count",
+        ));
+    }
+    let mut response_bytes = 0_u64;
+    let mut saw_failure = false;
+    for (request, request_spec) in candidate.requests.iter().zip(expected_requests.iter()) {
+        if saw_failure {
+            return Err(CompareError::new(
+                "request_after_failure",
+                "candidate contains a request after its first failure",
+            ));
+        }
+        validate_request_observation(request, request_spec, &candidate.rows, is_live)?;
+        response_bytes = response_bytes
+            .checked_add(request.http.as_ref().map_or(0, |http| http.response_bytes))
+            .ok_or_else(|| CompareError::new("response_bytes", "candidate byte overflow"))?;
+        saw_failure = request.failure.is_some();
+    }
+    if response_bytes != candidate.response_bytes
+        || candidate.response_bytes > MAXIMUM_RESPONSE_BYTES_PER_CANDIDATE
+    {
+        return Err(CompareError::new(
+            "candidate_response_bytes",
+            "candidate response-byte total is inconsistent or out of bounds",
+        ));
+    }
+    if candidate.rows.len() != candidate.row_count
+        || candidate.rows.len() > MAXIMUM_ROWS_PER_CANDIDATE
+        || !candidate
+            .rows
+            .windows(2)
+            .all(|window| window[0] < window[1])
+    {
+        return Err(CompareError::new(
+            "candidate_rows",
+            "candidate rows are not unique, sorted, or bounded",
+        ));
+    }
+    let limits = ParseLimits {
+        expected_network: expected.network,
+        channel_families: &REGISTERED_CHANNEL_FAMILIES,
+        reference_start: OffsetDateTime::parse(REFERENCE_START, &Rfc3339)
+            .map_err(|_| CompareError::new("reference_start", "compiled start is invalid"))?,
+        reference_end: OffsetDateTime::parse(REFERENCE_END, &Rfc3339)
+            .map_err(|_| CompareError::new("reference_end", "compiled end is invalid"))?,
+        maximum_response_bytes: MAXIMUM_RESPONSE_BYTES_PER_CANDIDATE
+            .try_into()
+            .unwrap_or(usize::MAX),
+        maximum_line_bytes: MAXIMUM_LINE_BYTES,
+        maximum_rows: MAXIMUM_ROWS_PER_CANDIDATE,
+    };
+    for row in &candidate.rows {
+        validate_inventory_row(row, limits)
+            .map_err(|error| CompareError::new(error.category(), error.to_string()))?;
+    }
+    require_equal(
+        "candidate.normalized_rows_sha256",
+        &candidate.normalized_rows_sha256,
+        &normalized_rows_sha256(&candidate.rows)?,
+    )?;
+    let (station_count, family_summaries, missing_families) = summarize_rows(&candidate.rows);
+    let expected_family_summaries = family_summaries
+        .into_iter()
+        .map(|summary| FamilySummary {
+            family: summary.family,
+            row_count: summary.row_count,
+            station_count: summary.station_count,
+        })
+        .collect::<Vec<_>>();
+    if candidate.station_count != station_count
+        || candidate.family_summaries != expected_family_summaries
+        || candidate.missing_families != missing_families
+        || candidate.sample_rate_summaries != sample_rate_summaries(&candidate.rows)
+        || candidate.three_component_group_count
+            != three_component_group_count(&candidate.rows).map_err(task_error_to_compare)?
+    {
+        return Err(CompareError::new(
+            "candidate_summaries",
+            "candidate summaries differ from normalized rows",
+        ));
+    }
+    let expected_failure = candidate
+        .requests
+        .last()
+        .and_then(|request| request.failure.clone());
+    if candidate.failure != expected_failure {
+        return Err(CompareError::new(
+            "candidate_failure",
+            "candidate failure differs from its final request",
+        ));
+    }
+    let complete =
+        candidate.requests.len() == expected_requests.len() && candidate.failure.is_none();
+    if candidate.complete != complete {
+        return Err(CompareError::new(
+            "candidate_complete",
+            "candidate completeness differs from request evidence",
+        ));
+    }
+    if complete && candidate.duration_monotonic_ns >= CANDIDATE_DEADLINE_NS {
+        return Err(CompareError::new(
+            "candidate_deadline",
+            "complete candidate reached the frozen candidate deadline",
+        ));
+    }
+    let expected_outcome = if complete {
+        "complete"
+    } else if candidate.rows.is_empty() {
+        "failed_no_rows"
+    } else {
+        "failed_partial_rows_retained"
+    };
+    require_equal("candidate.outcome", &candidate.outcome, expected_outcome)
+}
+
+fn validate_request_observation(
+    request: &RequestObservation,
+    expected: &RequestSpec,
+    candidate_rows: &[InventoryRow],
+    is_live: bool,
+) -> Result<(), CompareError> {
+    require_equal("request_id", &request.request_id, expected.request_id)?;
+    require_equal(
+        "request.candidate_id",
+        &request.candidate_id,
+        expected.expected.candidate_id,
+    )?;
+    require_equal(
+        "request.channel_family",
+        &request.channel_family,
+        expected.channel_family,
+    )?;
+    require_equal("request.url", &request.url, expected.expected.url)?;
+    require_equal(
+        "request.sha256",
+        &request.canonical_request_sha256,
+        expected.expected.request_sha256,
+    )?;
+    validate_sha256(&request.canonical_request_sha256, "request sha256")
+        .map_err(task_error_to_compare)?;
+    let _started = validate_utc(&request.started_at_utc, "request.started_at_utc")?;
+    let _completed = validate_utc(&request.completed_at_utc, "request.completed_at_utc")?;
+    validate_span(
+        request.started_monotonic_ns,
+        request.completed_monotonic_ns,
+        request.duration_monotonic_ns,
+        "request",
+    )?;
+    if is_live {
+        let transport = request.transport.as_ref().ok_or_else(|| {
+            CompareError::new("request.transport", "live request lacks transport evidence")
+        })?;
+        https::validate_evidence(transport, &expected.expected)?;
+        let maximum_wire_bytes = u64::try_from(MAXIMUM_RESPONSE_BYTES_PER_REQUEST)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(MAXIMUM_HEADER_BYTES).unwrap_or(u64::MAX) * 2);
+        if transport.http_bytes_received() > maximum_wire_bytes {
+            return Err(CompareError::new(
+                "request.transport_bytes",
+                "request wire bytes exceed the version-3 per-request bound",
+            ));
+        }
+    } else if request.transport.is_some() {
+        return Err(CompareError::new(
+            "fixture_transport",
+            "synthetic request contains transport evidence",
+        ));
+    }
+    if let Some(http) = &request.http {
+        validate_http(http)?;
+    }
+    if let Some(diagnostic) = &request.error_diagnostic {
+        validate_diagnostic(diagnostic, request.http.as_ref())?;
+    }
+    if let Some(failure) = &request.failure {
+        validate_failure(failure, expected)?;
+        if candidate_rows.iter().any(|row| {
+            channel_family(&row.channel, &[expected.channel_family])
+                .is_ok_and(|family| family == expected.channel_family)
+        }) {
+            return Err(CompareError::new(
+                "failed_request_rows",
+                "candidate retains rows attributed to its failed request",
+            ));
+        }
+        if let Some(global_category) = request
+            .http
+            .as_ref()
+            .and_then(classify_http_evidence_policy_failure)
+        {
+            if failure.scope != "global" || failure.category != global_category {
+                return Err(CompareError::new(
+                    "global_http_policy",
+                    "HTTP global-stop evidence was downgraded or misclassified",
+                ));
+            }
+        } else if failure.scope == "global"
+            && !matches!(
+                failure.category.as_str(),
+                "total_deadline_exceeded" | "total_response_too_large"
+            )
+        {
+            return Err(CompareError::new(
+                "global_failure",
+                "global failure is not derived from registered global-stop evidence",
+            ));
+        }
+        if (failure.category == "candidate_deadline_exceeded" && failure.scope != "candidate_local")
+            || (matches!(
+                failure.category.as_str(),
+                "total_deadline_exceeded" | "total_response_too_large"
+            ) && failure.scope != "global")
+        {
+            return Err(CompareError::new(
+                "failure_scope",
+                "deadline or total-bound failure has the wrong scope",
+            ));
+        }
+        if request.outcome != "failed"
+            || request.row_count != 0
+            || request.normalized_rows_sha256 != sha256_hex(b"[]")
+        {
+            return Err(CompareError::new(
+                "failed_request",
+                "failed request claims accepted rows or a success outcome",
+            ));
+        }
+        return Ok(());
+    }
+    if request.error_diagnostic.is_some() {
+        return Err(CompareError::new(
+            "success_diagnostic",
+            "successful request unexpectedly retains an error diagnostic",
+        ));
+    }
+    let http = request.http.as_ref().ok_or_else(|| {
+        CompareError::new("request.http", "successful request lacks HTTP evidence")
+    })?;
+    if classify_http_evidence_policy_failure(http).is_some()
+        || !matches!(http.status, 200 | 204)
+        || (http.status == 200
+            && !http
+                .media_type
+                .as_deref()
+                .is_some_and(super::super::is_plain_text_media_type))
+        || (http.status == 204
+            && (http.response_bytes != 0 || http.response_sha256 != sha256_hex(b"")))
+    {
+        return Err(CompareError::new(
+            "successful_http",
+            "successful request has an unregistered HTTP outcome",
+        ));
+    }
+    let rows = candidate_rows
+        .iter()
+        .filter(|row| {
+            channel_family(&row.channel, &[expected.channel_family])
+                .is_ok_and(|family| family == expected.channel_family)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if request.row_count != rows.len()
+        || request.normalized_rows_sha256 != normalized_rows_sha256(&rows)?
+    {
+        return Err(CompareError::new(
+            "request_rows",
+            "request row summary differs from candidate rows",
+        ));
+    }
+    let status = http.status;
+    let expected_outcome = if status == 204 {
+        "no_content_204"
+    } else if rows.is_empty() {
+        "empty_inventory_200"
+    } else {
+        "inventory_rows"
+    };
+    require_equal("request.outcome", &request.outcome, expected_outcome)
+}
+
+fn validate_http(http: &HttpEvidence) -> Result<(), CompareError> {
+    require_equal("http.version", &http.version, "HTTP/1.1")?;
+    if !matches!(
+        http.framing.as_str(),
+        "content_length" | "chunked" | "connection_close"
+    ) || http.header_bytes > MAXIMUM_HEADER_BYTES
+        || http.header_fields > MAXIMUM_HEADER_FIELDS
+        || http.response_bytes
+            > u64::try_from(MAXIMUM_RESPONSE_BYTES_PER_REQUEST).unwrap_or(u64::MAX)
+    {
+        return Err(CompareError::new(
+            "http_bounds",
+            "HTTP evidence framing or bounds are invalid",
+        ));
+    }
+    validate_sha256(&http.response_sha256, "http.response_sha256")
+        .map_err(task_error_to_compare)?;
+    if http.location_header_present
+        || http.authentication_challenge_present
+        || http.set_cookie_present
+        || http.upgrade_present
+        || http
+            .content_encoding
+            .as_deref()
+            .is_some_and(|encoding| !encoding.eq_ignore_ascii_case(ACCEPT_ENCODING))
+    {
+        // These are valid only on a failed request; request validation enforces
+        // the failure relationship while retaining the adverse header evidence.
+    }
+    Ok(())
+}
+
+fn validate_diagnostic(
+    diagnostic: &FdsnErrorDiagnostic,
+    http: Option<&HttpEvidence>,
+) -> Result<(), CompareError> {
+    let http = http.ok_or_else(|| {
+        CompareError::new(
+            "error_diagnostic",
+            "diagnostic exists without HTTP evidence",
+        )
+    })?;
+    if matches!(http.status, 200 | 204)
+        || !http
+            .media_type
+            .as_deref()
+            .is_some_and(super::super::is_plain_text_media_type)
+        || diagnostic.observed_status != http.status
+        || !matches!(
+            diagnostic.kind.as_str(),
+            "fdsn_error_first_line" | "unrecognized_or_unsafe"
+        )
+        || diagnostic
+            .reason
+            .as_ref()
+            .is_some_and(|reason| reason.len() > MAXIMUM_ERROR_REASON_BYTES)
+    {
+        return Err(CompareError::new(
+            "error_diagnostic",
+            "normalized error diagnostic is inconsistent or out of bounds",
+        ));
+    }
+    if diagnostic.kind == "unrecognized_or_unsafe"
+        && (diagnostic.reason.is_some() || diagnostic.reason_truncated)
+    {
+        return Err(CompareError::new(
+            "error_diagnostic",
+            "unrecognized diagnostic retained provider text",
+        ));
+    }
+    if diagnostic.kind == "fdsn_error_first_line" && diagnostic.reason.is_none() {
+        return Err(CompareError::new(
+            "error_diagnostic",
+            "recognized diagnostic has no safe reason",
+        ));
+    }
+    if let Some(reason) = &diagnostic.reason
+        && (reason.is_empty()
+            || !reason.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b' ' | b'.' | b',' | b'_' | b'-' | b'(' | b')' | b'/' | b'\''
+                    )
+            }))
+    {
+        return Err(CompareError::new(
+            "error_diagnostic",
+            "diagnostic reason contains unsafe bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_failure(failure: &Failure, expected: &RequestSpec) -> Result<(), CompareError> {
+    require_equal(
+        "failure.candidate_id",
+        &failure.candidate_id,
+        expected.expected.candidate_id,
+    )?;
+    require_equal(
+        "failure.request_id",
+        &failure.request_id,
+        expected.request_id,
+    )?;
+    if failure.stage.is_empty()
+        || failure.category.is_empty()
+        || failure.detail.is_empty()
+        || !matches!(failure.scope.as_str(), "candidate_local" | "global")
+        || failure.retryable
+    {
+        return Err(CompareError::new(
+            "failure",
+            "failure fields are empty, retryable, or have an invalid scope",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_span(
+    started: u64,
+    completed: u64,
+    duration: u64,
+    field: &str,
+) -> Result<(), CompareError> {
+    if completed.checked_sub(started) != Some(duration) {
+        return Err(CompareError::new(
+            "monotonic_span",
+            format!("{field} monotonic span is inconsistent"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_utc(value: &str, field: &str) -> Result<OffsetDateTime, CompareError> {
+    let timestamp = OffsetDateTime::parse(value, &Rfc3339)
+        .map_err(|_| CompareError::new("utc_timestamp", format!("{field} is not RFC 3339")))?;
+    let canonical = format_utc(timestamp)?;
+    if canonical != value {
+        return Err(CompareError::new(
+            "utc_timestamp",
+            format!("{field} is not canonical UTC"),
+        ));
+    }
+    Ok(timestamp)
+}
+
+fn validate_sha256(value: &str, field: &str) -> Result<(), TaskError> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(TaskError::Audit(format!(
+            "{field} is not canonical lowercase SHA-256"
+        )));
+    }
+    Ok(())
+}
+
+fn require_equal(field: &str, actual: &str, expected: &str) -> Result<(), CompareError> {
+    if actual != expected {
+        return Err(CompareError::new(
+            "field_mismatch",
+            format!("{field} differs from the frozen value"),
+        ));
+    }
+    Ok(())
+}
+
+fn task_error_to_compare(error: TaskError) -> CompareError {
+    CompareError::new("validation", error.to_string())
+}
+
+fn validate_observation_bytes(bytes: &[u8]) -> Result<Observation, CompareError> {
+    if bytes.len() > MAXIMUM_OBSERVATION_BYTES {
+        return Err(CompareError::new(
+            "observation_too_large",
+            "version-3 observation exceeds its byte bound",
+        ));
+    }
+    let observation: Observation = serde_json::from_slice(bytes).map_err(|source| {
+        CompareError::new(
+            "observation_json",
+            format!("parse strict version-3 observation: {source}"),
+        )
+    })?;
+    validate_observation(&observation)?;
+    Ok(observation)
+}
+
+fn write_observation(path: &Path, observation: &Observation) -> Result<(), TaskError> {
+    let mut bytes = serde_json::to_vec_pretty(observation)
+        .map_err(|source| TaskError::Audit(format!("serialize version-3 observation: {source}")))?;
+    bytes.push(b'\n');
+    let _validated = validate_observation_bytes(&bytes).map_err(TaskError::from)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| TaskError::Io("create version-3 observation", source))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|source| TaskError::Io("write version-3 observation", source))?;
+    drop(file);
+    let persisted = read_bounded_file(
+        path,
+        u64::try_from(MAXIMUM_OBSERVATION_BYTES).unwrap_or(u64::MAX),
+    )
+    .map_err(|source| TaskError::Io("read back version-3 observation", source))?;
+    if persisted != bytes {
+        return Err(TaskError::Audit(
+            "version-3 observation differs after durable file write".to_owned(),
+        ));
+    }
+    let _validated = validate_observation_bytes(&persisted).map_err(TaskError::from)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, sync::Mutex};
+
+    use serde_json::Value;
+    use tempfile::tempdir;
+
+    use super::{
+        CANDIDATES, CARGO_LOCK_SHA256, FIXTURE_EXECUTION_MODE, FixtureTransport, LiveClock,
+        ManualClock, Observation, REGISTRATION_PATH, REGISTRATION_SHA256, REQUESTS,
+        ROOT_MANIFEST_SHA256, Registration, SOURCE_REVIEW_CLAIM_BOUNDARY, SourceReviewDocument,
+        SuccessorAttempt, SuccessorTransport, XTASK_MANIFEST_SHA256, execute, http_response,
+        load_registration, parse_response_bytes, validate_dependency_contract,
+        validate_observation, validate_observation_bytes, validate_source_review_document,
+        write_observation,
+    };
+    use crate::provider_audit::inventory_compare::{GitState, http1::ResponseLimits, sha256_hex};
+
+    #[derive(Debug)]
+    struct ScriptedTransport {
+        attempts: VecDeque<SuccessorAttempt>,
+        requested_urls: Vec<String>,
+    }
+
+    #[derive(Debug)]
+    struct SequenceClock {
+        utc: time::OffsetDateTime,
+        monotonic_values: Mutex<VecDeque<u64>>,
+    }
+
+    impl SequenceClock {
+        fn new(monotonic_values: Vec<u64>) -> Self {
+            Self {
+                utc: time::OffsetDateTime::parse(
+                    super::FIXTURE_UTC,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .expect("fixture UTC must parse"),
+                monotonic_values: Mutex::new(monotonic_values.into()),
+            }
+        }
+    }
+
+    impl LiveClock for SequenceClock {
+        fn monotonic_ns(&self) -> u64 {
+            self.monotonic_values
+                .lock()
+                .expect("test clock mutex must not be poisoned")
+                .pop_front()
+                .expect("test clock must contain every monotonic reading")
+        }
+
+        fn utc_now(&self) -> time::OffsetDateTime {
+            self.utc
+        }
+    }
+
+    impl ScriptedTransport {
+        fn new(attempts: Vec<SuccessorAttempt>) -> Self {
+            Self {
+                attempts: attempts.into(),
+                requested_urls: Vec::new(),
+            }
+        }
+    }
+
+    impl SuccessorTransport for ScriptedTransport {
+        fn get(&mut self, request: &super::LiveRequest<'_>) -> SuccessorAttempt {
+            self.requested_urls.push(request.candidate.url.to_owned());
+            self.attempts
+                .pop_front()
+                .expect("scripted version-3 transport must contain every attempt")
+        }
+    }
+
+    fn root() -> std::path::PathBuf {
+        super::super::super::super::super::workspace_root().expect("workspace root must resolve")
+    }
+
+    fn registration() -> Registration {
+        let root = root();
+        load_registration(&root, &root.join(REGISTRATION_PATH))
+            .expect("frozen version-3 registration must load")
+    }
+
+    fn git_state() -> GitState {
+        GitState {
+            implementation_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            worktree_clean_before_output: true,
+        }
+    }
+
+    fn clock() -> ManualClock {
+        ManualClock::new(
+            time::OffsetDateTime::parse(
+                super::FIXTURE_UTC,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .expect("fixture UTC must parse"),
+        )
+    }
+
+    fn parsed_response(status: &str, headers: &[&str], body: &[u8]) -> SuccessorAttempt {
+        let bytes = http_response(status, headers, body);
+        let response = parse_response_bytes(
+            &bytes,
+            ResponseLimits {
+                maximum_header_bytes: super::MAXIMUM_HEADER_BYTES,
+                maximum_header_fields: super::MAXIMUM_HEADER_FIELDS,
+                maximum_body_bytes: super::MAXIMUM_RESPONSE_BYTES_PER_REQUEST,
+            },
+        )
+        .expect("scripted HTTP response must parse");
+        SuccessorAttempt {
+            transport: None,
+            result: Ok(response),
+        }
+    }
+
+    fn fixture_success(index: usize) -> SuccessorAttempt {
+        let body = std::fs::read(root().join(REQUESTS[index].fixture_path))
+            .expect("split fixture must be readable");
+        parsed_response("200 OK", &["Content-Type: text/plain"], &body)
+    }
+
+    fn run_scripted_with_clock(
+        attempts: Vec<SuccessorAttempt>,
+        clock: &dyn LiveClock,
+    ) -> (Observation, Vec<String>) {
+        let mut transport = ScriptedTransport::new(attempts);
+        let observation = execute(
+            &registration(),
+            None,
+            &git_state(),
+            clock,
+            &mut transport,
+            FIXTURE_EXECUTION_MODE,
+        )
+        .expect("scripted version-3 observation must validate");
+        (observation, transport.requested_urls)
+    }
+
+    fn run_scripted(attempts: Vec<SuccessorAttempt>) -> (Observation, Vec<String>) {
+        run_scripted_with_clock(attempts, &clock())
+    }
+
+    fn fixture_observation() -> Observation {
+        let root = root();
+        let mut transport = FixtureTransport::load(&root).expect("fixtures must load");
+        execute(
+            &registration(),
+            None,
+            &git_state(),
+            &clock(),
+            &mut transport,
+            FIXTURE_EXECUTION_MODE,
+        )
+        .expect("split fixture must pass")
+    }
+
+    #[test]
+    fn registration_hash_and_exact_request_sequence_are_frozen() {
+        let bytes = std::fs::read(root().join(REGISTRATION_PATH))
+            .expect("version-3 registration must be readable");
+        assert_eq!(sha256_hex(&bytes), REGISTRATION_SHA256);
+        for (path, expected_sha256) in [
+            ("Cargo.toml", ROOT_MANIFEST_SHA256),
+            ("Cargo.lock", CARGO_LOCK_SHA256),
+            ("xtask/Cargo.toml", XTASK_MANIFEST_SHA256),
+        ] {
+            let bytes = std::fs::read(root().join(path))
+                .expect("dependency contract file must be readable");
+            assert_eq!(sha256_hex(&bytes), expected_sha256);
+        }
+        assert_eq!(REQUESTS.len(), 8);
+        assert_eq!(CANDIDATES.len(), 2);
+        let unique = REQUESTS
+            .iter()
+            .map(|request| request.expected.request_sha256)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), REQUESTS.len());
+        assert!(
+            REQUESTS
+                .iter()
+                .all(|request| !request.expected.url.contains("%2C"))
+        );
+    }
+
+    #[test]
+    fn dependency_and_source_review_preconditions_fail_closed() {
+        let directory = tempdir().expect("temporary directory must exist");
+        std::fs::create_dir_all(directory.path().join("xtask"))
+            .expect("temporary xtask directory must exist");
+        for path in ["Cargo.toml", "Cargo.lock", "xtask/Cargo.toml"] {
+            std::fs::copy(root().join(path), directory.path().join(path))
+                .expect("dependency contract file must copy");
+        }
+        validate_dependency_contract(directory.path())
+            .expect("exact dependency contract copy must pass");
+        std::fs::write(directory.path().join("Cargo.lock"), b"changed")
+            .expect("temporary lockfile must change");
+        assert!(validate_dependency_contract(directory.path()).is_err());
+
+        let bytes = std::fs::read(
+            root().join("internal/evidence/reports/2026-08-13-provider-source-recheck-v2.json"),
+        )
+        .expect("source-review baseline must be readable");
+        let mut value: Value =
+            serde_json::from_slice(&bytes).expect("source-review baseline must parse");
+        value["registration_id"] = Value::String(super::REGISTRATION_ID.to_owned());
+        value["registration_sha256"] = Value::String(super::REGISTRATION_SHA256.to_owned());
+        value["claim_boundary"] = Value::String(SOURCE_REVIEW_CLAIM_BOUNDARY.to_owned());
+        for document in value["documents"]
+            .as_array_mut()
+            .expect("source-review documents must be an array")
+        {
+            document["registered_sha256"] = document["sha256"].clone();
+            document["changed_from_registration"] = Value::Bool(false);
+        }
+        let document: SourceReviewDocument =
+            serde_json::from_value(value.clone()).expect("version-3 source review must parse");
+        validate_source_review_document(&document)
+            .expect("exact version-3 source review must validate");
+        value["unexpected"] = Value::Bool(true);
+        assert!(serde_json::from_value::<SourceReviewDocument>(value).is_err());
+    }
+
+    #[test]
+    fn split_fixture_is_serial_complete_and_deterministic() {
+        let first = fixture_observation();
+        let second = fixture_observation();
+        assert_eq!(first.executor_verdict, "pass");
+        assert_eq!(first.requests_attempted, 8);
+        assert_eq!(first.candidates.len(), 2);
+        assert!(first.candidates.iter().all(|candidate| candidate.complete));
+        assert!(
+            first
+                .candidates
+                .iter()
+                .all(|candidate| candidate.row_count == 12)
+        );
+        assert!(
+            first
+                .candidates
+                .iter()
+                .all(|candidate| candidate.three_component_group_count == 4)
+        );
+        assert!(!first.network_access);
+        assert!(!first.provider_bytes_received);
+        assert_eq!(
+            serde_json::to_value(first).expect("first fixture must serialize"),
+            serde_json::to_value(second).expect("second fixture must serialize")
+        );
+    }
+
+    #[test]
+    fn candidate_local_failure_preserves_partial_rows_and_runs_second_candidate() {
+        let attempts = vec![
+            fixture_success(0),
+            parsed_response(
+                "400 Bad Request",
+                &["Content-Type: text/plain"],
+                b"Error 400: Query rejected.\nRequest details must not persist.\n",
+            ),
+            fixture_success(4),
+            fixture_success(5),
+            fixture_success(6),
+            fixture_success(7),
+        ];
+        let (observation, requested_urls) = run_scripted(attempts);
+        assert_eq!(observation.executor_verdict, "fail");
+        assert_eq!(observation.requests_attempted, 6);
+        assert_eq!(observation.candidates.len(), 2);
+        assert_eq!(
+            observation.candidates[0].outcome,
+            "failed_partial_rows_retained"
+        );
+        assert_eq!(observation.candidates[0].row_count, 3);
+        assert!(observation.candidates[1].complete);
+        assert_eq!(observation.failures[0].scope, "candidate_local");
+        assert_eq!(
+            observation.candidates[0].requests[1]
+                .error_diagnostic
+                .as_ref()
+                .and_then(|diagnostic| diagnostic.reason.as_deref()),
+            Some("Query rejected.")
+        );
+        assert_eq!(requested_urls.len(), 6);
+        assert_eq!(requested_urls[2], REQUESTS[4].expected.url);
+    }
+
+    #[test]
+    fn global_rate_limit_stops_all_remaining_requests() {
+        let attempts = vec![parsed_response(
+            "429 Too Many Requests",
+            &["Content-Type: text/plain"],
+            b"Error 429: Too many requests.\n",
+        )];
+        let (observation, requested_urls) = run_scripted(attempts);
+        assert_eq!(observation.requests_attempted, 1);
+        assert_eq!(observation.candidates.len(), 1);
+        assert_eq!(observation.failures[0].scope, "global");
+        assert_eq!(
+            observation.failures[0].category,
+            "access_control_or_rate_limit"
+        );
+        assert_eq!(requested_urls, vec![REQUESTS[0].expected.url]);
+    }
+
+    #[test]
+    fn candidate_local_first_request_failure_still_runs_independent_candidate() {
+        let attempts = vec![
+            parsed_response(
+                "500 Server Error",
+                &["Content-Type: text/plain"],
+                b"Error 500: Temporary service fault.\n",
+            ),
+            fixture_success(4),
+            fixture_success(5),
+            fixture_success(6),
+            fixture_success(7),
+        ];
+        let (observation, requested_urls) = run_scripted(attempts);
+        assert_eq!(observation.requests_attempted, 5);
+        assert_eq!(observation.candidates[0].row_count, 0);
+        assert!(observation.candidates[1].complete);
+        assert_eq!(requested_urls[1], REQUESTS[4].expected.url);
+    }
+
+    #[test]
+    fn candidate_deadline_is_local_and_total_deadline_is_global() {
+        let candidate_clock = SequenceClock::new(vec![
+            0,
+            1,
+            2,
+            45_000_000_001,
+            45_000_000_002,
+            45_000_000_003,
+            45_000_000_004,
+            45_000_000_005,
+            45_000_000_006,
+            45_000_000_007,
+            45_000_000_008,
+            45_000_000_009,
+            45_000_000_010,
+        ]);
+        let (candidate_observation, requested_urls) = run_scripted_with_clock(
+            vec![
+                fixture_success(0),
+                fixture_success(4),
+                fixture_success(5),
+                fixture_success(6),
+                fixture_success(7),
+            ],
+            &candidate_clock,
+        );
+        assert_eq!(candidate_observation.requests_attempted, 5);
+        assert_eq!(candidate_observation.failures[0].scope, "candidate_local");
+        assert_eq!(
+            candidate_observation.failures[0].category,
+            "candidate_deadline_exceeded"
+        );
+        assert_eq!(candidate_observation.candidates[0].row_count, 0);
+        assert!(candidate_observation.candidates[1].complete);
+        assert_eq!(requested_urls[1], REQUESTS[4].expected.url);
+
+        let total_clock = SequenceClock::new(vec![0, 1, 2, 90_000_000_000]);
+        let (total_observation, requested_urls) =
+            run_scripted_with_clock(vec![fixture_success(0)], &total_clock);
+        assert_eq!(total_observation.requests_attempted, 1);
+        assert_eq!(total_observation.candidates.len(), 1);
+        assert_eq!(total_observation.failures[0].scope, "global");
+        assert_eq!(
+            total_observation.failures[0].category,
+            "total_deadline_exceeded"
+        );
+        assert_eq!(requested_urls, vec![REQUESTS[0].expected.url]);
+    }
+
+    #[test]
+    fn strict_reader_rederives_global_policy_and_error_shape() {
+        let (mut global, _) = run_scripted(vec![parsed_response(
+            "429 Too Many Requests",
+            &["Content-Type: text/plain"],
+            b"Error 429: Too many requests.\n",
+        )]);
+        global.failures[0].scope = "candidate_local".to_owned();
+        global.candidates[0]
+            .failure
+            .as_mut()
+            .expect("candidate must retain failure")
+            .scope = "candidate_local".to_owned();
+        global.candidates[0].requests[0]
+            .failure
+            .as_mut()
+            .expect("request must retain failure")
+            .scope = "candidate_local".to_owned();
+        assert!(validate_observation(&global).is_err());
+
+        let (mut diagnostic, _) = run_scripted(vec![
+            parsed_response(
+                "400 Bad Request",
+                &["Content-Type: text/plain"],
+                b"Error 400: Bad request.\n",
+            ),
+            fixture_success(4),
+            fixture_success(5),
+            fixture_success(6),
+            fixture_success(7),
+        ]);
+        diagnostic.candidates[0].requests[0]
+            .error_diagnostic
+            .as_mut()
+            .expect("request must retain a normalized diagnostic")
+            .reason = None;
+        assert!(validate_observation(&diagnostic).is_err());
+    }
+
+    #[test]
+    fn strict_result_reader_and_create_new_writer_reject_mutation() {
+        let observation = fixture_observation();
+        let mut value = serde_json::to_value(&observation).expect("fixture must serialize");
+        value
+            .as_object_mut()
+            .expect("observation is an object")
+            .insert("unexpected".to_owned(), Value::Bool(true));
+        let bytes = serde_json::to_vec(&value).expect("mutated value must serialize");
+        assert!(validate_observation_bytes(&bytes).is_err());
+
+        let directory = tempdir().expect("temporary directory must exist");
+        let path = directory.path().join("observation.json");
+        write_observation(&path, &observation).expect("first create-new write must pass");
+        assert!(write_observation(&path, &observation).is_err());
+    }
+
+    #[test]
+    fn derived_claim_and_retention_fields_cannot_be_upgraded() {
+        let mut observation = fixture_observation();
+        observation.qualification.region_selected = true;
+        assert!(validate_observation(&observation).is_err());
+
+        let mut observation = fixture_observation();
+        observation.retention.raw_http_response_persisted = true;
+        assert!(validate_observation(&observation).is_err());
+    }
+}

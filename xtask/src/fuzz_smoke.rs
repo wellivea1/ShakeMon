@@ -42,9 +42,14 @@ const PROVIDER_AUDIT_CORPUS_FILES: [&str; 14] = [
     "response-over-limit",
     "station-valid",
 ];
-const INVENTORY_TEXT_CORPUS_FILES: [&str; 10] = [
+const INVENTORY_TEXT_CORPUS_FILES: [&str; 15] = [
     "duplicate-identity",
     "empty-input",
+    "error-later-lines",
+    "error-long",
+    "error-status-mismatch",
+    "error-unsafe",
+    "error-valid",
     "extra-column",
     "interior-blank",
     "invalid-numeric",

@@ -6,6 +6,26 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 pub(crate) const FDSN_CHANNEL_TEXT_HEADER: &str = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime";
 pub(crate) const REGISTERED_CHANNEL_FAMILIES: [&str; 4] = ["BH?", "HH?", "BN?", "HN?"];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FdsnErrorDiagnostic {
+    pub(crate) kind: String,
+    pub(crate) observed_status: u16,
+    pub(crate) reason: Option<String>,
+    pub(crate) reason_truncated: bool,
+}
+
+impl FdsnErrorDiagnostic {
+    fn unrecognized(observed_status: u16) -> Self {
+        Self {
+            kind: "unrecognized_or_unsafe".to_owned(),
+            observed_status,
+            reason: None,
+            reason_truncated: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InventoryRow {
@@ -178,6 +198,92 @@ pub(crate) fn parse_channel_text(
     Ok(rows)
 }
 
+pub(crate) fn normalize_fdsn_error(
+    bytes: &[u8],
+    observed_status: u16,
+    maximum_input_bytes: usize,
+    maximum_reason_bytes: usize,
+) -> FdsnErrorDiagnostic {
+    if bytes.len() > maximum_input_bytes || maximum_reason_bytes == 0 {
+        return FdsnErrorDiagnostic::unrecognized(observed_status);
+    }
+    let Ok(text) = str::from_utf8(bytes) else {
+        return FdsnErrorDiagnostic::unrecognized(observed_status);
+    };
+    let Some(line) = text
+        .lines()
+        .find(|line| !trim_ascii_whitespace(line).is_empty())
+    else {
+        return FdsnErrorDiagnostic::unrecognized(observed_status);
+    };
+    let expected_prefix = format!("Error {observed_status}:");
+    let Some(raw_reason) = trim_ascii_whitespace(line).strip_prefix(&expected_prefix) else {
+        return FdsnErrorDiagnostic::unrecognized(observed_status);
+    };
+    let raw_reason = trim_ascii_whitespace(raw_reason);
+    if raw_reason.is_empty()
+        || !raw_reason
+            .bytes()
+            .all(|byte| byte.is_ascii_whitespace() || is_safe_error_reason_byte(byte))
+    {
+        return FdsnErrorDiagnostic::unrecognized(observed_status);
+    }
+
+    let mut reason = String::with_capacity(raw_reason.len().min(maximum_reason_bytes));
+    let mut pending_space = false;
+    let mut truncated = false;
+    for byte in raw_reason.bytes() {
+        if byte.is_ascii_whitespace() {
+            pending_space = !reason.is_empty();
+            continue;
+        }
+        if !is_safe_error_reason_byte(byte) {
+            return FdsnErrorDiagnostic::unrecognized(observed_status);
+        }
+        let required = usize::from(pending_space).saturating_add(1);
+        if reason.len().saturating_add(required) > maximum_reason_bytes {
+            truncated = true;
+            break;
+        }
+        if pending_space {
+            reason.push(' ');
+            pending_space = false;
+        }
+        reason.push(char::from(byte));
+    }
+    if reason.is_empty() {
+        return FdsnErrorDiagnostic::unrecognized(observed_status);
+    }
+    if !truncated {
+        truncated = raw_reason
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .count()
+            > reason
+                .bytes()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .count();
+    }
+    FdsnErrorDiagnostic {
+        kind: "fdsn_error_first_line".to_owned(),
+        observed_status,
+        reason: Some(reason),
+        reason_truncated: truncated,
+    }
+}
+
+fn is_safe_error_reason_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b' ' | b'.' | b',' | b'_' | b'-' | b'(' | b')' | b'/' | b'\''
+        )
+}
+
+fn trim_ascii_whitespace(value: &str) -> &str {
+    value.trim_matches(|character: char| character.is_ascii_whitespace())
+}
+
 pub(crate) fn validate_inventory_row(
     row: &InventoryRow,
     limits: ParseLimits<'_>,
@@ -187,10 +293,7 @@ pub(crate) fn validate_inventory_row(
     if row.network != limits.expected_network {
         return Err(ParseError::new(
             "unexpected_network",
-            format!(
-                "network `{}` does not equal registered network `{}`",
-                row.network, limits.expected_network
-            ),
+            "response network does not equal the registered network",
         ));
     }
     validate_identity("station", &row.station, false)?;
@@ -262,7 +365,7 @@ pub(crate) fn channel_family<'a>(
         .ok_or_else(|| {
             ParseError::new(
                 "unrequested_channel",
-                format!("channel `{channel}` is outside the registered channel families"),
+                "response channel is outside the registered channel families",
             )
         })
 }
@@ -397,6 +500,13 @@ fn parse_utc_timestamp(field: &str, value: &str) -> Result<OffsetDateTime, Parse
 }
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
+    let status = if data.len() >= 2 {
+        u16::from_le_bytes([data[0], data[1]])
+    } else {
+        400
+    };
+    let _registered_status_diagnostic = normalize_fdsn_error(data, 400, 16_384, 160);
+    let _arbitrary_status_diagnostic = normalize_fdsn_error(data, status, 16_384, 160);
     let start = OffsetDateTime::parse("2026-08-12T00:00:00Z", &Rfc3339);
     let end = OffsetDateTime::parse("2026-08-13T00:00:00Z", &Rfc3339);
     if let (Ok(reference_start), Ok(reference_end)) = (start, end) {
@@ -422,7 +532,7 @@ mod tests {
 
     use super::{
         FDSN_CHANNEL_TEXT_HEADER, InventoryRow, ParseLimits, REGISTERED_CHANNEL_FAMILIES,
-        parse_channel_text, validate_inventory_row,
+        normalize_fdsn_error, parse_channel_text, validate_inventory_row,
     };
 
     fn limits(network: &'static str) -> ParseLimits<'static> {
@@ -483,6 +593,19 @@ mod tests {
             parse_channel_text(&response(&[row("NZ", "SYN01", "00", "EHZ")]), limits("NZ"))
                 .expect_err("wrong channel must fail");
         assert_eq!(wrong_channel.category(), "unrequested_channel");
+    }
+
+    #[test]
+    fn rejected_identity_values_are_not_copied_into_diagnostics() {
+        let wrong_network = response(&[row("NOSECRET", "SYN01", "00", "HHZ")]);
+        let error =
+            parse_channel_text(&wrong_network, limits("NZ")).expect_err("wrong network must fail");
+        assert!(!error.detail.contains("NOSECRET"));
+
+        let wrong_channel = response(&[row("NZ", "SYN01", "00", "ZZZ")]);
+        let error =
+            parse_channel_text(&wrong_channel, limits("NZ")).expect_err("wrong channel must fail");
+        assert!(!error.detail.contains("ZZZ"));
     }
 
     #[test]
@@ -617,5 +740,54 @@ mod tests {
             end_time: String::new(),
         };
         validate_inventory_row(&row, limits("NZ")).expect("valid row must pass");
+    }
+
+    #[test]
+    fn fdsn_error_normalization_is_bounded_and_first_line_only() {
+        let diagnostic = normalize_fdsn_error(
+            b"\nError 400: Bad   request.\nRequest: https://example.invalid/?secret\n",
+            400,
+            16_384,
+            160,
+        );
+        assert_eq!(diagnostic.kind, "fdsn_error_first_line");
+        assert_eq!(diagnostic.reason.as_deref(), Some("Bad request."));
+        assert!(!diagnostic.reason_truncated);
+
+        let truncated = normalize_fdsn_error(b"Error 400: abcdef", 400, 16_384, 3);
+        assert_eq!(truncated.reason.as_deref(), Some("abc"));
+        assert!(truncated.reason_truncated);
+    }
+
+    #[test]
+    fn fdsn_error_normalization_rejects_mismatch_unsafe_and_invalid_bytes() {
+        for bytes in [
+            b"Error 404: Bad request".as_slice(),
+            b"Error 400: https://example.invalid/?query".as_slice(),
+            b"Error 400: abcdef?unsafe-after-limit".as_slice(),
+            "Error 400: Bad request.\u{00a0}".as_bytes(),
+            b"Error 400:".as_slice(),
+            &[0xff],
+        ] {
+            let diagnostic = normalize_fdsn_error(bytes, 400, 16_384, 3);
+            assert_eq!(diagnostic.kind, "unrecognized_or_unsafe");
+            assert!(diagnostic.reason.is_none());
+        }
+
+        let oversized = normalize_fdsn_error(b"Error 400: Bad request", 400, 4, 160);
+        assert_eq!(oversized.kind, "unrecognized_or_unsafe");
+    }
+
+    proptest! {
+        #[test]
+        fn arbitrary_error_bytes_never_escape_the_reason_bound(
+            bytes in proptest::collection::vec(any::<u8>(), 0..1024),
+            status in any::<u16>(),
+            limit in 1_usize..256,
+        ) {
+            let diagnostic = normalize_fdsn_error(&bytes, status, 1024, limit);
+            prop_assert!(diagnostic.reason.as_ref().is_none_or(|reason| reason.len() <= limit));
+            prop_assert!(diagnostic.reason.as_ref().is_none_or(|reason| reason.bytes().all(super::is_safe_error_reason_byte)));
+        }
     }
 }

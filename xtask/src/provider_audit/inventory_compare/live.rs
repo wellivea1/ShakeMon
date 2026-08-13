@@ -19,6 +19,7 @@ use crate::provider_audit::inventory_compare::{
 };
 
 mod https;
+mod successor;
 
 const REGISTRATION_SCHEMA_VERSION: &str = "eew.region-inventory-comparison-registration/2";
 const REGISTRATION_ID: &str =
@@ -92,6 +93,9 @@ const EXPECTED_SOURCE_DOCUMENTS: [ExpectedSourceDocument; 8] = [
 ];
 
 pub(super) fn run(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
+    if arguments.registration == root.join(successor::REGISTRATION_PATH) {
+        return successor::run_live(root, arguments);
+    }
     let registration = load_registration(root, &arguments.registration)?;
     validate_exact_output(root, &arguments.output)?;
     if !registration.execution_authorized {
@@ -134,6 +138,14 @@ pub(super) fn run(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
                 .to_owned(),
         ))
     }
+}
+
+pub(super) fn successor_registration_path() -> &'static str {
+    successor::REGISTRATION_PATH
+}
+
+pub(super) fn run_successor_fixture(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
+    successor::run_fixture(root, arguments)
 }
 
 #[derive(Debug)]
