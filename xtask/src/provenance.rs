@@ -97,7 +97,7 @@ pub(crate) fn run(
         schema_version: INVENTORY_SCHEMA.to_owned(),
         generated_at_utc,
         generator: "cargo xtask provenance".to_owned(),
-        inventory_scope: "Iteration 0 R0 workspace, locked Rust dependency graph, pinned repository tools/actions, synthetic fixture, and audit-only provider boundary".to_owned(),
+        inventory_scope: "Iteration 0 R0 GPL-3.0-only project workspace, locked Rust dependency graph, pinned repository tools/actions, synthetic fixture, and audit-only provider boundary".to_owned(),
         source_evidence: SourceEvidence {
             cargo_lock: FileEvidence {
                 path: "Cargo.lock".to_owned(),
@@ -123,7 +123,7 @@ pub(crate) fn run(
             scientific_coefficients: "none present".to_owned(),
             scientific_patent_scope: "none implemented; future method-level patent/FTO review remains mandatory".to_owned(),
         },
-        distribution_status: "blocked: workspace code has no selected repository license; provider data rights and legal review remain unresolved".to_owned(),
+        distribution_status: "project-authored material is GPL-3.0-only; public release remains blocked pending reviewed history, complete third-party notices/SBOM, provider and external-artifact rights, security review, and release legal approval".to_owned(),
         records,
     };
     let mut encoded = serde_json::to_vec_pretty(&inventory).map_err(|source| {
@@ -539,8 +539,7 @@ fn workspace_components(
                 .clone()
                 .unwrap_or_else(|| "UNKNOWN".to_owned()),
             publish_allowed: false,
-            distribution_status: "blocked pending project licensing ADR and legal review"
-                .to_owned(),
+            distribution_status: "GPL-3.0-only; package publication remains disabled pending reviewed release provenance, notices/SBOM, security, and legal approval".to_owned(),
         });
     }
     components.sort_by(|left, right| left.id.cmp(&right.id));

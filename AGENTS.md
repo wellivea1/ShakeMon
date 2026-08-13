@@ -8,8 +8,18 @@ The system is intended to ingest legally accessible real-time seismic and geodet
 
 ## Mandatory working method
 
-Work on one bounded milestone in the current iteration from
-`internal/planning/03-iterative-build-plan.md`.
+Work through successive bounded, evidence-backed milestones in the current
+iteration and dependency order from
+`internal/planning/03-iterative-build-plan.md`. A bounded milestone is a
+reviewable commit unit, not a session stopping rule. After its evidence, gates,
+status update, and commit are complete, continue immediately to the next
+unblocked matrix item.
+
+Continue until the repository is software-complete under
+`internal/implementation/software-completion-matrix.md`, every remaining item
+is explicitly externally blocked, or a hard execution-environment limit makes
+further work impossible. A routine checkpoint, successful gate, or completed
+commit is not by itself a terminal condition.
 
 The following standing lanes may continue across iteration boundaries because stopping them would destroy evidence or security:
 

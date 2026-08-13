@@ -19,6 +19,7 @@ allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "BSD-3-Clause",
+  "GPL-3.0-only",
   "ISC",
   "MIT",
   "Unicode-3.0",
@@ -30,10 +31,9 @@ exceptions = [
 ]
 
 [licenses.private]
-# Workspace crates are unpublished and intentionally have no invented license
-# while Iteration 0's licensing-strategy ADR remains an explicit distribution
-# blocker. Third-party dependency licenses are still checked above.
-ignore = true
+# ADR-0010 selects GPL-3.0-only for every project-authored Cargo package.
+# Include private workspace packages so a missing or changed expression fails.
+ignore = false
 registries = []
 
 [bans]

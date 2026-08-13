@@ -1,0 +1,46 @@
+Experimental Earthquake Early Warning Groundwork
+
+Project license
+---------------
+
+Project-authored material in this repository, including source code, build and
+test tooling, documentation, and synthetic fixtures, is made available under
+the GNU General Public License version 3 only (SPDX: GPL-3.0-only), unless a
+file says otherwise. The complete license text is in LICENSE.
+
+No copyright-holder identity is inferred from Git author configuration. The
+working history currently contains one configured author identity, but public
+release still requires a maintainer review of authorship and authority.
+
+Material outside that grant
+---------------------------
+
+The GPL-3.0-only grant does not change or supply rights for:
+
+* third-party Rust crates, developer tools, or GitHub Actions, which retain
+  their respective licenses and notices;
+* provider-derived station metadata, waveforms, catalogs, or service content;
+* external standards, papers, reference catalogs, figures, or copied text;
+* models, model weights, datasets, scientific coefficients, calibration
+  packages, maps, or population products; or
+* a file that carries a different license or an explicit exclusion.
+
+No provider-derived waveform or station-metadata body is included in the
+public source boundary. Internal user-supplied reference catalogs are
+reference-only records with unresolved redistribution rights and are excluded
+from that boundary.
+
+Third-party and release obligations
+-----------------------------------
+
+Cargo.lock and fuzz/Cargo.lock identify the current locked Rust dependency
+graphs. Dependency licenses are checked by cargo-deny. The internal provenance
+inventory records package checksums and observed license files, but it is not a
+complete release SBOM or legal opinion. Before a public binary or source release,
+the project must generate and review a complete dependency notice/SBOM bundle,
+retain required attributions, provide Corresponding Source as required by the
+GPL, and resolve any UNKNOWN rights for material included in that release.
+
+This license and notice do not establish provider permission, patent freedom to
+operate, scientific validity, operational qualification, or earthquake warning
+capability.

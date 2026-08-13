@@ -11,6 +11,8 @@
 /.gitignore text eol=lf
 /fuzz/Cargo.lock text eol=lf
 /Cargo.lock text eol=lf
+/LICENSE text eol=lf
+/NOTICE text eol=lf
 /tests/fixtures/inventory-compare/** text eol=lf
 /fuzz/corpus/** binary
 

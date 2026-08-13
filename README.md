@@ -110,9 +110,23 @@ metadata parser, narrow HTTP/1.1 response framing parser, and format-1 capture
 envelope/manifest readers. They do not connect to a provider, parse waveform
 samples, accept external capture, or authorize production ingestion.
 
-## Licensing and publication state
+## License, contributions, and publication state
 
-The project has not selected its final clean-room permissive or integrated
-copyleft strategy. No repository license has been invented, packages are marked
-non-publishable, and distribution remains blocked pending the licensing,
-provenance, provider-rights, and legal decisions required for a public release.
+Project-authored material in this repository, including source code, build and
+test tooling, documentation, and synthetic fixtures, is licensed under the
+[GNU General Public License v3.0 only](LICENSE), expressed as
+`GPL-3.0-only`. Third-party dependencies retain their own licenses. The root
+`NOTICE` records the current scope and exclusions; in particular, the project
+license grants no rights to provider data, external reference material,
+standards text, models, weights, datasets, coefficients, or separately licensed
+files.
+
+Contributions are accepted under `GPL-3.0-only`. A contributor must have the
+right to submit the work and must disclose incorporated third-party material;
+no contributor license agreement is currently used.
+
+Cargo packages remain non-publishable while the reviewed public-source export,
+complete dependency notices/SBOM, provider-rights decisions, and release legal
+review are unfinished. Selecting a source-code license does not authorize a
+public alert service, provider capture, data redistribution, or any scientific
+or operational claim.

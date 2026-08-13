@@ -2,6 +2,7 @@
 name = "eew-capture"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 description = "Immutable raw transport capture and verification for experimental EEW groundwork"

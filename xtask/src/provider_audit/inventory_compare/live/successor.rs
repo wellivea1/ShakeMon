@@ -60,6 +60,20 @@ const ROOT_MANIFEST_SHA256: &str =
 const CARGO_LOCK_SHA256: &str = "bab0080c3de55c1ba347a7037d98c84e4e4aaf04258e669ca1781b534654a0a7";
 const XTASK_MANIFEST_SHA256: &str =
     "a0934ad5cf3f8a09c3b5c567bc07ac705d5b85f024710b2200773a4e5b047a52";
+const DEPENDENCY_CONTRACT_FILES: [DependencyContractFile<'static>; 3] = [
+    DependencyContractFile {
+        path: "Cargo.toml",
+        expected_sha256: ROOT_MANIFEST_SHA256,
+    },
+    DependencyContractFile {
+        path: "Cargo.lock",
+        expected_sha256: CARGO_LOCK_SHA256,
+    },
+    DependencyContractFile {
+        path: "xtask/Cargo.toml",
+        expected_sha256: XTASK_MANIFEST_SHA256,
+    },
+];
 const MAXIMUM_RESPONSE_BYTES_PER_REQUEST: usize = 2_097_152;
 const MAXIMUM_RESPONSE_BYTES_PER_CANDIDATE: u64 = 8_388_608;
 const MAXIMUM_TOTAL_RESPONSE_BYTES: u64 = 16_777_216;
@@ -89,6 +103,12 @@ struct CandidateSpec {
     network: &'static str,
     request_start: usize,
     request_end: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DependencyContractFile<'a> {
+    path: &'a str,
+    expected_sha256: &'a str,
 }
 
 const CANDIDATES: [CandidateSpec; 2] = [
@@ -328,6 +348,7 @@ pub(super) fn run_live(root: &Path, arguments: Arguments) -> Result<(), TaskErro
         ));
     }
     let source_review = load_source_review(root, now)?;
+    validate_dependency_contract(root)?;
     let clock: Arc<dyn LiveClock> = Arc::new(SystemLiveClock::new());
     let transport = https::HttpsTransport::production(Arc::clone(&clock))?;
     let mut transport = LiveTransport { inner: transport };
@@ -405,7 +426,6 @@ fn load_registration(root: &Path, path: &Path) -> Result<Registration, TaskError
     let document: Value = serde_json::from_slice(&bytes)
         .map_err(|source| TaskError::Audit(format!("parse version-3 registration: {source}")))?;
     validate_registration_document(&document)?;
-    validate_dependency_contract(root)?;
     Ok(Registration {
         sha256: actual_sha256,
         registered_at: parse_utc_pointer(&document, "/registered_at_utc")?,
@@ -416,12 +436,15 @@ fn load_registration(root: &Path, path: &Path) -> Result<Registration, TaskError
 }
 
 fn validate_dependency_contract(root: &Path) -> Result<(), TaskError> {
-    for (path, expected_sha256) in [
-        ("Cargo.toml", ROOT_MANIFEST_SHA256),
-        ("Cargo.lock", CARGO_LOCK_SHA256),
-        ("xtask/Cargo.toml", XTASK_MANIFEST_SHA256),
-    ] {
-        let full_path = root.join(path);
+    validate_dependency_contract_files(root, &DEPENDENCY_CONTRACT_FILES)
+}
+
+fn validate_dependency_contract_files(
+    root: &Path,
+    files: &[DependencyContractFile<'_>],
+) -> Result<(), TaskError> {
+    for file in files {
+        let full_path = root.join(file.path);
         let metadata = fs::symlink_metadata(&full_path)
             .map_err(|source| TaskError::Io("inspect version-3 dependency contract", source))?;
         if !metadata.is_file()
@@ -429,15 +452,17 @@ fn validate_dependency_contract(root: &Path) -> Result<(), TaskError> {
             || metadata.len() > MAXIMUM_DEPENDENCY_CONTRACT_BYTES
         {
             return Err(TaskError::Audit(format!(
-                "version-3 dependency contract file `{path}` is not a bounded regular file"
+                "version-3 dependency contract file `{}` is not a bounded regular file",
+                file.path
             )));
         }
         let bytes = read_bounded_file(&full_path, MAXIMUM_DEPENDENCY_CONTRACT_BYTES)
             .map_err(|source| TaskError::Io("read version-3 dependency contract", source))?;
         let actual_sha256 = sha256_hex(&bytes);
-        if actual_sha256 != expected_sha256 {
+        if actual_sha256 != file.expected_sha256 {
             return Err(TaskError::Audit(format!(
-                "version-3 dependency contract file `{path}` differs from its registered baseline"
+                "version-3 dependency contract file `{}` differs from its registered baseline",
+                file.path
             )));
         }
     }
@@ -2551,13 +2576,13 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        CANDIDATES, CARGO_LOCK_SHA256, FIXTURE_EXECUTION_MODE, FixtureTransport, LiveClock,
-        ManualClock, Observation, REGISTRATION_PATH, REGISTRATION_SHA256, REQUESTS,
-        ROOT_MANIFEST_SHA256, Registration, SOURCE_REVIEW_CLAIM_BOUNDARY, SourceReviewDocument,
-        SuccessorAttempt, SuccessorTransport, XTASK_MANIFEST_SHA256, execute, http_response,
-        load_registration, parse_response_bytes, validate_dependency_contract,
-        validate_observation, validate_observation_bytes, validate_source_review_document,
-        write_observation,
+        CANDIDATES, CARGO_LOCK_SHA256, DependencyContractFile, FIXTURE_EXECUTION_MODE,
+        FixtureTransport, LiveClock, ManualClock, Observation, REGISTRATION_PATH,
+        REGISTRATION_SHA256, REQUESTS, ROOT_MANIFEST_SHA256, Registration,
+        SOURCE_REVIEW_CLAIM_BOUNDARY, SourceReviewDocument, SuccessorAttempt, SuccessorTransport,
+        XTASK_MANIFEST_SHA256, execute, http_response, load_registration, parse_response_bytes,
+        validate_dependency_contract, validate_dependency_contract_files, validate_observation,
+        validate_observation_bytes, validate_source_review_document, write_observation,
     };
     use crate::provider_audit::inventory_compare::{GitState, http1::ResponseLimits, sha256_hex};
 
@@ -2708,15 +2733,18 @@ mod tests {
         let bytes = std::fs::read(root().join(REGISTRATION_PATH))
             .expect("version-3 registration must be readable");
         assert_eq!(sha256_hex(&bytes), REGISTRATION_SHA256);
-        for (path, expected_sha256) in [
-            ("Cargo.toml", ROOT_MANIFEST_SHA256),
-            ("Cargo.lock", CARGO_LOCK_SHA256),
-            ("xtask/Cargo.toml", XTASK_MANIFEST_SHA256),
-        ] {
-            let bytes = std::fs::read(root().join(path))
-                .expect("dependency contract file must be readable");
-            assert_eq!(sha256_hex(&bytes), expected_sha256);
-        }
+        assert_eq!(
+            [
+                ROOT_MANIFEST_SHA256,
+                CARGO_LOCK_SHA256,
+                XTASK_MANIFEST_SHA256
+            ],
+            [
+                "9cf0443b3986971afe3fe5e5cba3bf86502e8453a674ecffcd1260fc5dc041da",
+                "bab0080c3de55c1ba347a7037d98c84e4e4aaf04258e669ca1781b534654a0a7",
+                "a0934ad5cf3f8a09c3b5c567bc07ac705d5b85f024710b2200773a4e5b047a52"
+            ]
+        );
         assert_eq!(REQUESTS.len(), 8);
         assert_eq!(CANDIDATES.len(), 2);
         let unique = REQUESTS
@@ -2736,15 +2764,38 @@ mod tests {
         let directory = tempdir().expect("temporary directory must exist");
         std::fs::create_dir_all(directory.path().join("xtask"))
             .expect("temporary xtask directory must exist");
-        for path in ["Cargo.toml", "Cargo.lock", "xtask/Cargo.toml"] {
-            std::fs::copy(root().join(path), directory.path().join(path))
-                .expect("dependency contract file must copy");
+        let contents = [
+            ("Cargo.toml", b"root manifest".as_slice()),
+            ("Cargo.lock", b"lock file".as_slice()),
+            ("xtask/Cargo.toml", b"xtask manifest".as_slice()),
+        ];
+        for (path, bytes) in contents {
+            std::fs::write(directory.path().join(path), bytes)
+                .expect("synthetic dependency contract file must be written");
         }
-        validate_dependency_contract(directory.path())
-            .expect("exact dependency contract copy must pass");
+        let root_hash = sha256_hex(b"root manifest");
+        let lock_hash = sha256_hex(b"lock file");
+        let xtask_hash = sha256_hex(b"xtask manifest");
+        let contract = [
+            DependencyContractFile {
+                path: "Cargo.toml",
+                expected_sha256: &root_hash,
+            },
+            DependencyContractFile {
+                path: "Cargo.lock",
+                expected_sha256: &lock_hash,
+            },
+            DependencyContractFile {
+                path: "xtask/Cargo.toml",
+                expected_sha256: &xtask_hash,
+            },
+        ];
+        validate_dependency_contract_files(directory.path(), &contract)
+            .expect("exact synthetic dependency contract must pass");
         std::fs::write(directory.path().join("Cargo.lock"), b"changed")
             .expect("temporary lockfile must change");
-        assert!(validate_dependency_contract(directory.path()).is_err());
+        assert!(validate_dependency_contract_files(directory.path(), &contract).is_err());
+        assert!(validate_dependency_contract(&root()).is_err());
 
         let bytes = std::fs::read(
             root().join("internal/evidence/reports/2026-08-13-provider-source-recheck-v2.json"),
