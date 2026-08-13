@@ -6,9 +6,18 @@ pub(crate) const DATA_MAX_PAYLOAD_BYTES: usize = 65_536;
 pub(crate) const INFO_MAX_PAYLOAD_BYTES: usize = 262_144;
 pub(crate) const MAX_RESPONSE_LINE_BYTES: usize = 1_024;
 pub(crate) const MAX_GREETING_BYTES: usize = MAX_RESPONSE_LINE_BYTES * 2;
-const MAX_DECODED_SEED_BYTES: usize = INFO_MAX_PAYLOAD_BYTES + 1;
+pub(crate) const SEEDLINK3_INFO_HEADER_BYTES: usize = 8;
+pub(crate) const SEEDLINK3_INFO_RECORD_BYTES: usize = 512;
+pub(crate) const SEEDLINK3_INFO_FRAME_BYTES: usize =
+    SEEDLINK3_INFO_HEADER_BYTES + SEEDLINK3_INFO_RECORD_BYTES;
+pub(crate) const SEEDLINK3_INFO_MAX_FRAMES: usize =
+    INFO_MAX_PAYLOAD_BYTES / SEEDLINK3_INFO_RECORD_BYTES;
+pub(crate) const SEEDLINK3_INFO_MAX_WIRE_BYTES: usize =
+    SEEDLINK3_INFO_FRAME_BYTES * SEEDLINK3_INFO_MAX_FRAMES;
+const MAX_DECODED_SEED_BYTES: usize = SEEDLINK3_INFO_MAX_WIRE_BYTES + 1;
 const HEADER_LENGTH: usize = 17;
 const MAX_STATION_IDENTIFIER_BYTES: usize = 64;
+const SEEDLINK3_INFO_SIGNATURE: &[u8; 6] = b"SLINFO";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParseError {
@@ -35,6 +44,17 @@ pub(crate) enum ParseError {
     GreetingLineAscii(usize),
     GreetingServerPrefix,
     GreetingVersion,
+    SeedLink3InfoFrameLength(usize),
+    SeedLink3InfoSignature,
+    SeedLink3InfoFiller(u8),
+    SeedLink3InfoMarker(u8),
+    SeedLink3InfoResponseEmpty,
+    SeedLink3InfoResponseLength { length: usize, frame_length: usize },
+    SeedLink3InfoFrameBound { frames: usize, maximum: usize },
+    SeedLink3InfoWireBound { length: usize, maximum: usize },
+    SeedLink3InfoMissingFinal { frames: usize },
+    SeedLink3InfoTrailingAfterFinal { frame_index: usize },
+    SeedLink3InfoAccountingOverflow,
 }
 
 impl fmt::Display for ParseError {
@@ -106,6 +126,50 @@ impl fmt::Display for ParseError {
             ),
             Self::GreetingVersion => formatter
                 .write_str("SeedLink greeting version is not a bounded decimal major.minor token"),
+            Self::SeedLink3InfoFrameLength(length) => write!(
+                formatter,
+                "SeedLink 3 INFO frame length {length} is not {SEEDLINK3_INFO_FRAME_BYTES} bytes"
+            ),
+            Self::SeedLink3InfoSignature => {
+                formatter.write_str("invalid SeedLink 3 INFO frame signature")
+            }
+            Self::SeedLink3InfoFiller(value) => write!(
+                formatter,
+                "invalid SeedLink 3 INFO filler byte 0x{value:02x}"
+            ),
+            Self::SeedLink3InfoMarker(value) => write!(
+                formatter,
+                "invalid SeedLink 3 INFO marker byte 0x{value:02x}"
+            ),
+            Self::SeedLink3InfoResponseEmpty => {
+                formatter.write_str("SeedLink 3 INFO response is empty")
+            }
+            Self::SeedLink3InfoResponseLength {
+                length,
+                frame_length,
+            } => write!(
+                formatter,
+                "SeedLink 3 INFO response length {length} is not a multiple of {frame_length} bytes"
+            ),
+            Self::SeedLink3InfoFrameBound { frames, maximum } => write!(
+                formatter,
+                "SeedLink 3 INFO frame count {frames} exceeds {maximum}"
+            ),
+            Self::SeedLink3InfoWireBound { length, maximum } => write!(
+                formatter,
+                "SeedLink 3 INFO wire length {length} exceeds {maximum} bytes"
+            ),
+            Self::SeedLink3InfoMissingFinal { frames } => write!(
+                formatter,
+                "SeedLink 3 INFO response ended without a final marker after {frames} frames"
+            ),
+            Self::SeedLink3InfoTrailingAfterFinal { frame_index } => write!(
+                formatter,
+                "SeedLink 3 INFO frame {frame_index} follows the final marker"
+            ),
+            Self::SeedLink3InfoAccountingOverflow => {
+                formatter.write_str("SeedLink 3 INFO byte accounting overflow")
+            }
         }
     }
 }
@@ -125,6 +189,141 @@ pub(crate) struct ParsedSeedLinkHeader {
     pub(crate) payload_length: usize,
     pub(crate) sequence: u64,
     pub(crate) station_length: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeedLink3InfoMarker {
+    Continued,
+    Final,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedSeedLink3InfoFrame<'a> {
+    pub(crate) marker: SeedLink3InfoMarker,
+    pub(crate) record: &'a [u8; SEEDLINK3_INFO_RECORD_BYTES],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeedLink3InfoSequenceSummary {
+    pub(crate) frames: usize,
+    pub(crate) record_bytes: usize,
+    pub(crate) wire_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SeedLink3InfoSequence {
+    frames: usize,
+    record_bytes: usize,
+    wire_bytes: usize,
+    finished: bool,
+}
+
+impl SeedLink3InfoSequence {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn accept<'a>(
+        &mut self,
+        frame: &'a [u8],
+    ) -> Result<ParsedSeedLink3InfoFrame<'a>, ParseError> {
+        let next_frame = self
+            .frames
+            .checked_add(1)
+            .ok_or(ParseError::SeedLink3InfoAccountingOverflow)?;
+        if self.finished {
+            return Err(ParseError::SeedLink3InfoTrailingAfterFinal {
+                frame_index: next_frame,
+            });
+        }
+        if next_frame > SEEDLINK3_INFO_MAX_FRAMES {
+            return Err(ParseError::SeedLink3InfoFrameBound {
+                frames: next_frame,
+                maximum: SEEDLINK3_INFO_MAX_FRAMES,
+            });
+        }
+
+        let parsed = parse_seedlink3_info_frame(frame)?;
+        let next_record_bytes = self
+            .record_bytes
+            .checked_add(SEEDLINK3_INFO_RECORD_BYTES)
+            .ok_or(ParseError::SeedLink3InfoAccountingOverflow)?;
+        let next_wire_bytes = self
+            .wire_bytes
+            .checked_add(SEEDLINK3_INFO_FRAME_BYTES)
+            .ok_or(ParseError::SeedLink3InfoAccountingOverflow)?;
+
+        self.frames = next_frame;
+        self.record_bytes = next_record_bytes;
+        self.wire_bytes = next_wire_bytes;
+        self.finished = parsed.marker == SeedLink3InfoMarker::Final;
+        Ok(parsed)
+    }
+
+    pub(crate) fn finish(&self) -> Result<SeedLink3InfoSequenceSummary, ParseError> {
+        if self.frames == 0 {
+            return Err(ParseError::SeedLink3InfoResponseEmpty);
+        }
+        if !self.finished {
+            return Err(ParseError::SeedLink3InfoMissingFinal {
+                frames: self.frames,
+            });
+        }
+        Ok(SeedLink3InfoSequenceSummary {
+            frames: self.frames,
+            record_bytes: self.record_bytes,
+            wire_bytes: self.wire_bytes,
+        })
+    }
+}
+
+pub(crate) fn parse_seedlink3_info_frame(
+    frame: &[u8],
+) -> Result<ParsedSeedLink3InfoFrame<'_>, ParseError> {
+    let frame: &[u8; SEEDLINK3_INFO_FRAME_BYTES] = frame
+        .try_into()
+        .map_err(|_| ParseError::SeedLink3InfoFrameLength(frame.len()))?;
+    if &frame[..SEEDLINK3_INFO_SIGNATURE.len()] != SEEDLINK3_INFO_SIGNATURE {
+        return Err(ParseError::SeedLink3InfoSignature);
+    }
+    if frame[6] != b' ' {
+        return Err(ParseError::SeedLink3InfoFiller(frame[6]));
+    }
+    let marker = match frame[7] {
+        b'*' => SeedLink3InfoMarker::Continued,
+        b' ' => SeedLink3InfoMarker::Final,
+        value => return Err(ParseError::SeedLink3InfoMarker(value)),
+    };
+    let record = frame[SEEDLINK3_INFO_HEADER_BYTES..]
+        .try_into()
+        .map_err(|_| ParseError::SeedLink3InfoFrameLength(frame.len()))?;
+    Ok(ParsedSeedLink3InfoFrame { marker, record })
+}
+
+pub(crate) fn validate_seedlink3_info_response(
+    response: &[u8],
+) -> Result<SeedLink3InfoSequenceSummary, ParseError> {
+    if response.is_empty() {
+        return Err(ParseError::SeedLink3InfoResponseEmpty);
+    }
+    if response.len() > SEEDLINK3_INFO_MAX_WIRE_BYTES {
+        return Err(ParseError::SeedLink3InfoWireBound {
+            length: response.len(),
+            maximum: SEEDLINK3_INFO_MAX_WIRE_BYTES,
+        });
+    }
+    if !response.len().is_multiple_of(SEEDLINK3_INFO_FRAME_BYTES) {
+        return Err(ParseError::SeedLink3InfoResponseLength {
+            length: response.len(),
+            frame_length: SEEDLINK3_INFO_FRAME_BYTES,
+        });
+    }
+
+    let mut sequence = SeedLink3InfoSequence::new();
+    for frame in response.chunks_exact(SEEDLINK3_INFO_FRAME_BYTES) {
+        let _parsed = sequence.accept(frame)?;
+    }
+    sequence.finish()
 }
 
 pub(crate) fn parse_seedlink_header(
@@ -316,6 +515,8 @@ fn exercise_one_input(data: &[u8]) {
     let _unsupported_info_result = parse_info_payload(data, INFO_MAX_PAYLOAD_BYTES, 'X');
     let _response_result = parse_response_line(data);
     let _greeting_result = parse_seedlink_greeting(data);
+    let _seedlink3_frame_result = parse_seedlink3_info_frame(data);
+    let _seedlink3_response_result = validate_seedlink3_info_response(data);
 }
 
 fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {
@@ -496,9 +697,11 @@ mod tests {
 
     use super::{
         DATA_MAX_PAYLOAD_BYTES, INFO_MAX_PAYLOAD_BYTES, MAX_DECODED_SEED_BYTES, MAX_GREETING_BYTES,
-        MAX_RESPONSE_LINE_BYTES, ParseError, decode_seed, exercise_fuzz_input, parse_info_payload,
+        MAX_RESPONSE_LINE_BYTES, ParseError, SEEDLINK3_INFO_FRAME_BYTES, SEEDLINK3_INFO_MAX_FRAMES,
+        SEEDLINK3_INFO_MAX_WIRE_BYTES, SEEDLINK3_INFO_RECORD_BYTES, SeedLink3InfoMarker,
+        SeedLink3InfoSequence, decode_seed, exercise_fuzz_input, parse_info_payload,
         parse_response_line, parse_seedlink_greeting, parse_seedlink_header,
-        parse_station_identifier,
+        parse_seedlink3_info_frame, parse_station_identifier, validate_seedlink3_info_response,
     };
 
     fn header(payload_length: u32, station_length: u8) -> [u8; 17] {
@@ -510,6 +713,18 @@ mod tests {
         header[8..16].copy_from_slice(&42_u64.to_le_bytes());
         header[16] = station_length;
         header
+    }
+
+    fn seedlink3_info_frame(
+        record: &[u8; SEEDLINK3_INFO_RECORD_BYTES],
+        marker: u8,
+    ) -> [u8; SEEDLINK3_INFO_FRAME_BYTES] {
+        let mut frame = [0_u8; SEEDLINK3_INFO_FRAME_BYTES];
+        frame[..6].copy_from_slice(b"SLINFO");
+        frame[6] = b' ';
+        frame[7] = marker;
+        frame[8..].copy_from_slice(record);
+        frame
     }
 
     #[test]
@@ -596,6 +811,154 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn seedlink3_info_frames_preserve_opaque_bytes_and_sequence() -> Result<(), ParseError> {
+        let mut first_record = [0_u8; SEEDLINK3_INFO_RECORD_BYTES];
+        for (index, byte) in first_record.iter_mut().enumerate() {
+            *byte = u8::try_from(index % 251)
+                .map_err(|_| ParseError::SeedLink3InfoAccountingOverflow)?;
+        }
+        let second_record = [0xa5_u8; SEEDLINK3_INFO_RECORD_BYTES];
+        let first = seedlink3_info_frame(&first_record, b'*');
+        let second = seedlink3_info_frame(&second_record, b' ');
+
+        let parsed_first = parse_seedlink3_info_frame(&first)?;
+        assert_eq!(parsed_first.marker, SeedLink3InfoMarker::Continued);
+        assert_eq!(parsed_first.record, &first_record);
+        let parsed_second = parse_seedlink3_info_frame(&second)?;
+        assert_eq!(parsed_second.marker, SeedLink3InfoMarker::Final);
+        assert_eq!(parsed_second.record, &second_record);
+
+        let mut response = Vec::with_capacity(SEEDLINK3_INFO_FRAME_BYTES * 2);
+        response.extend_from_slice(&first);
+        response.extend_from_slice(&second);
+        let summary = validate_seedlink3_info_response(&response)?;
+        assert_eq!(summary.frames, 2);
+        assert_eq!(summary.record_bytes, SEEDLINK3_INFO_RECORD_BYTES * 2);
+        assert_eq!(summary.wire_bytes, response.len());
+        Ok(())
+    }
+
+    #[test]
+    fn seedlink3_info_exact_maximum_is_accepted_and_excess_is_rejected() -> Result<(), ParseError> {
+        let record = [0x5a_u8; SEEDLINK3_INFO_RECORD_BYTES];
+        let mut response = Vec::with_capacity(SEEDLINK3_INFO_MAX_WIRE_BYTES);
+        for frame_index in 0..SEEDLINK3_INFO_MAX_FRAMES {
+            let marker = if frame_index + 1 == SEEDLINK3_INFO_MAX_FRAMES {
+                b' '
+            } else {
+                b'*'
+            };
+            response.extend_from_slice(&seedlink3_info_frame(&record, marker));
+        }
+        let summary = validate_seedlink3_info_response(&response)?;
+        assert_eq!(summary.frames, SEEDLINK3_INFO_MAX_FRAMES);
+        assert_eq!(summary.record_bytes, INFO_MAX_PAYLOAD_BYTES);
+        assert_eq!(summary.wire_bytes, SEEDLINK3_INFO_MAX_WIRE_BYTES);
+
+        response.extend_from_slice(&seedlink3_info_frame(&record, b' '));
+        assert!(matches!(
+            validate_seedlink3_info_response(&response),
+            Err(ParseError::SeedLink3InfoWireBound { length, maximum })
+                if length == SEEDLINK3_INFO_MAX_WIRE_BYTES + SEEDLINK3_INFO_FRAME_BYTES
+                    && maximum == SEEDLINK3_INFO_MAX_WIRE_BYTES
+        ));
+
+        let continued = seedlink3_info_frame(&record, b'*');
+        let final_frame = seedlink3_info_frame(&record, b' ');
+        let mut sequence = SeedLink3InfoSequence::new();
+        for _ in 0..SEEDLINK3_INFO_MAX_FRAMES {
+            let _parsed = sequence.accept(&continued)?;
+        }
+        assert!(matches!(
+            sequence.accept(&final_frame),
+            Err(ParseError::SeedLink3InfoFrameBound { frames, maximum })
+                if frames == SEEDLINK3_INFO_MAX_FRAMES + 1
+                    && maximum == SEEDLINK3_INFO_MAX_FRAMES
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn seedlink3_info_rejects_malformed_headers_and_lengths() {
+        let record = [0x41_u8; SEEDLINK3_INFO_RECORD_BYTES];
+        let valid = seedlink3_info_frame(&record, b' ');
+        assert!(matches!(
+            parse_seedlink3_info_frame(&valid[..SEEDLINK3_INFO_FRAME_BYTES - 1]),
+            Err(ParseError::SeedLink3InfoFrameLength(length))
+                if length == SEEDLINK3_INFO_FRAME_BYTES - 1
+        ));
+        let mut long = valid.to_vec();
+        long.push(0);
+        assert!(matches!(
+            parse_seedlink3_info_frame(&long),
+            Err(ParseError::SeedLink3InfoFrameLength(length))
+                if length == SEEDLINK3_INFO_FRAME_BYTES + 1
+        ));
+
+        let mut invalid_signature = valid;
+        invalid_signature[..8].copy_from_slice(b"SL000001");
+        assert!(matches!(
+            parse_seedlink3_info_frame(&invalid_signature),
+            Err(ParseError::SeedLink3InfoSignature)
+        ));
+        let mut version4_header = valid;
+        version4_header[..8].copy_from_slice(b"SEJI\0\0\0\0");
+        assert!(matches!(
+            parse_seedlink3_info_frame(&version4_header),
+            Err(ParseError::SeedLink3InfoSignature)
+        ));
+        let mut invalid_filler = valid;
+        invalid_filler[6] = b'X';
+        assert!(matches!(
+            parse_seedlink3_info_frame(&invalid_filler),
+            Err(ParseError::SeedLink3InfoFiller(b'X'))
+        ));
+        let mut invalid_marker = valid;
+        invalid_marker[7] = b'?';
+        assert!(matches!(
+            parse_seedlink3_info_frame(&invalid_marker),
+            Err(ParseError::SeedLink3InfoMarker(b'?'))
+        ));
+
+        assert!(matches!(
+            validate_seedlink3_info_response(&[]),
+            Err(ParseError::SeedLink3InfoResponseEmpty)
+        ));
+        assert!(matches!(
+            validate_seedlink3_info_response(&valid[..SEEDLINK3_INFO_FRAME_BYTES - 1]),
+            Err(ParseError::SeedLink3InfoResponseLength { length, frame_length })
+                if length == SEEDLINK3_INFO_FRAME_BYTES - 1
+                    && frame_length == SEEDLINK3_INFO_FRAME_BYTES
+        ));
+    }
+
+    #[test]
+    fn seedlink3_info_sequence_requires_one_final_marker_at_the_end() -> Result<(), ParseError> {
+        let record = [0x42_u8; SEEDLINK3_INFO_RECORD_BYTES];
+        let continued = seedlink3_info_frame(&record, b'*');
+        let final_frame = seedlink3_info_frame(&record, b' ');
+
+        assert!(matches!(
+            validate_seedlink3_info_response(&continued),
+            Err(ParseError::SeedLink3InfoMissingFinal { frames: 1 })
+        ));
+        let mut early_final = Vec::with_capacity(SEEDLINK3_INFO_FRAME_BYTES * 2);
+        early_final.extend_from_slice(&final_frame);
+        early_final.extend_from_slice(&continued);
+        assert!(matches!(
+            validate_seedlink3_info_response(&early_final),
+            Err(ParseError::SeedLink3InfoTrailingAfterFinal { frame_index: 2 })
+        ));
+
+        let empty = SeedLink3InfoSequence::new();
+        assert!(matches!(
+            empty.finish(),
+            Err(ParseError::SeedLink3InfoResponseEmpty)
+        ));
+        Ok(())
+    }
+
     proptest! {
         #[test]
         fn valid_bounded_greeting_versions_round_trip(
@@ -614,6 +977,53 @@ mod tests {
             prop_assert_eq!(parsed.protocol_major, major);
             prop_assert_eq!(parsed.protocol_minor, minor);
             prop_assert_eq!(parsed.organization_line, organization);
+        }
+
+        #[test]
+        fn seedlink3_info_frame_preserves_arbitrary_record_bytes(
+            record in prop::collection::vec(any::<u8>(), SEEDLINK3_INFO_RECORD_BYTES),
+            final_frame in any::<bool>(),
+        ) {
+            let mut record_array = [0_u8; SEEDLINK3_INFO_RECORD_BYTES];
+            record_array.copy_from_slice(&record);
+            let marker = if final_frame { b' ' } else { b'*' };
+            let frame = seedlink3_info_frame(&record_array, marker);
+            let parsed = match parse_seedlink3_info_frame(&frame) {
+                Ok(parsed) => parsed,
+                Err(source) => return Err(TestCaseError::fail(source.to_string())),
+            };
+            let expected_marker = if final_frame {
+                SeedLink3InfoMarker::Final
+            } else {
+                SeedLink3InfoMarker::Continued
+            };
+            prop_assert_eq!(parsed.marker, expected_marker);
+            prop_assert_eq!(&parsed.record[..], record.as_slice());
+        }
+
+        #[test]
+        fn seedlink3_info_arbitrary_inputs_are_fail_closed(
+            input in prop::collection::vec(any::<u8>(), 0..=2_080),
+        ) {
+            let frame_result = parse_seedlink3_info_frame(&input);
+            if let Ok(parsed) = frame_result {
+                prop_assert_eq!(input.len(), SEEDLINK3_INFO_FRAME_BYTES);
+                prop_assert!(matches!(
+                    parsed.marker,
+                    SeedLink3InfoMarker::Continued | SeedLink3InfoMarker::Final
+                ));
+                prop_assert_eq!(parsed.record.len(), SEEDLINK3_INFO_RECORD_BYTES);
+            }
+            let response_result = validate_seedlink3_info_response(&input);
+            if let Ok(summary) = response_result {
+                prop_assert!(summary.frames > 0);
+                prop_assert!(summary.frames <= SEEDLINK3_INFO_MAX_FRAMES);
+                prop_assert_eq!(
+                    summary.record_bytes,
+                    summary.frames * SEEDLINK3_INFO_RECORD_BYTES
+                );
+                prop_assert_eq!(summary.wire_bytes, input.len());
+            }
         }
     }
 
