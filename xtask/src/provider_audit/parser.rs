@@ -14,6 +14,11 @@ pub(crate) const SEEDLINK3_INFO_MAX_FRAMES: usize =
     INFO_MAX_PAYLOAD_BYTES / SEEDLINK3_INFO_RECORD_BYTES;
 pub(crate) const SEEDLINK3_INFO_MAX_WIRE_BYTES: usize =
     SEEDLINK3_INFO_FRAME_BYTES * SEEDLINK3_INFO_MAX_FRAMES;
+pub(crate) const RINGSERVER_V2020_INFO_DATA_OFFSET: usize = 56;
+pub(crate) const RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES: usize =
+    SEEDLINK3_INFO_RECORD_BYTES - RINGSERVER_V2020_INFO_DATA_OFFSET;
+pub(crate) const RINGSERVER_V2020_INFO_MAX_EXTRACTED_BYTES: usize =
+    SEEDLINK3_INFO_MAX_FRAMES * RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES;
 const MAX_DECODED_SEED_BYTES: usize = SEEDLINK3_INFO_MAX_WIRE_BYTES + 1;
 const HEADER_LENGTH: usize = 17;
 const MAX_STATION_IDENTIFIER_BYTES: usize = 64;
@@ -25,15 +30,33 @@ pub(crate) enum ParseError {
     InvalidSignature,
     InvalidCode(&'static str),
     PayloadLengthPlatform,
-    PayloadLengthBound { length: usize, maximum: usize },
-    StationLengthBound { length: usize, required: bool },
-    StationLengthMismatch { declared: usize, actual: usize },
+    PayloadLengthBound {
+        length: usize,
+        maximum: usize,
+    },
+    StationLengthBound {
+        length: usize,
+        required: bool,
+    },
+    StationLengthMismatch {
+        declared: usize,
+        actual: usize,
+    },
     StationUtf8,
-    InfoPayloadBound { length: usize, maximum: usize },
+    InfoPayloadBound {
+        length: usize,
+        maximum: usize,
+    },
     InfoJson(String),
-    InfoError { code: String, message: String },
+    InfoError {
+        code: String,
+        message: String,
+    },
     InfoErrorDetailsMissing,
-    InfoSuccessCarriedError { code: String, message: String },
+    InfoSuccessCarriedError {
+        code: String,
+        message: String,
+    },
     InfoSubformat(char),
     ResponseLineBound(usize),
     ResponseLineTerminator,
@@ -49,12 +72,62 @@ pub(crate) enum ParseError {
     SeedLink3InfoFiller(u8),
     SeedLink3InfoMarker(u8),
     SeedLink3InfoResponseEmpty,
-    SeedLink3InfoResponseLength { length: usize, frame_length: usize },
-    SeedLink3InfoFrameBound { frames: usize, maximum: usize },
-    SeedLink3InfoWireBound { length: usize, maximum: usize },
-    SeedLink3InfoMissingFinal { frames: usize },
-    SeedLink3InfoTrailingAfterFinal { frame_index: usize },
+    SeedLink3InfoResponseLength {
+        length: usize,
+        frame_length: usize,
+    },
+    SeedLink3InfoFrameBound {
+        frames: usize,
+        maximum: usize,
+    },
+    SeedLink3InfoWireBound {
+        length: usize,
+        maximum: usize,
+    },
+    SeedLink3InfoMissingFinal {
+        frames: usize,
+    },
+    SeedLink3InfoTrailingAfterFinal {
+        frame_index: usize,
+    },
     SeedLink3InfoAccountingOverflow,
+    RingServerV2020InfoRecordLength(usize),
+    RingServerV2020InfoSequence,
+    RingServerV2020InfoIdentity(&'static str),
+    RingServerV2020InfoTimestamp(&'static str),
+    RingServerV2020InfoSampleCount(u16),
+    RingServerV2020InfoRate,
+    RingServerV2020InfoFlags,
+    RingServerV2020InfoBlockette(&'static str),
+    RingServerV2020InfoTextByte {
+        offset: usize,
+        value: u8,
+    },
+    RingServerV2020InfoPadding {
+        offset: usize,
+        value: u8,
+    },
+    RingServerV2020InfoErrorRecord {
+        frame_index: usize,
+    },
+    RingServerV2020InfoSequenceMismatch {
+        frame_index: usize,
+        record_sequence: u32,
+    },
+    RingServerV2020InfoTimestampMismatch {
+        frame_index: usize,
+    },
+    RingServerV2020InfoContinuedFragmentLength {
+        frame_index: usize,
+        length: usize,
+    },
+    RingServerV2020InfoExtractedBound {
+        length: usize,
+        maximum: usize,
+    },
+    RingServerV2020InfoAllocation {
+        requested: usize,
+    },
 }
 
 impl fmt::Display for ParseError {
@@ -170,6 +243,73 @@ impl fmt::Display for ParseError {
             Self::SeedLink3InfoAccountingOverflow => {
                 formatter.write_str("SeedLink 3 INFO byte accounting overflow")
             }
+            Self::RingServerV2020InfoRecordLength(length) => write!(
+                formatter,
+                "RingServer v2020.075 INFO record length {length} is not {SEEDLINK3_INFO_RECORD_BYTES} bytes"
+            ),
+            Self::RingServerV2020InfoSequence => formatter.write_str(
+                "RingServer v2020.075 INFO record sequence is not six decimal digits with a nonzero value",
+            ),
+            Self::RingServerV2020InfoIdentity(field) => write!(
+                formatter,
+                "RingServer v2020.075 INFO record has an unsupported {field} identity"
+            ),
+            Self::RingServerV2020InfoTimestamp(field) => write!(
+                formatter,
+                "RingServer v2020.075 INFO record has an invalid BTIME {field}"
+            ),
+            Self::RingServerV2020InfoSampleCount(count) => write!(
+                formatter,
+                "RingServer v2020.075 INFO sample count {count} is outside 1..={RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES}"
+            ),
+            Self::RingServerV2020InfoRate => formatter.write_str(
+                "RingServer v2020.075 INFO sample-rate factor and multiplier must both be zero",
+            ),
+            Self::RingServerV2020InfoFlags => formatter.write_str(
+                "RingServer v2020.075 INFO flags, blockette count, or time correction are unsupported",
+            ),
+            Self::RingServerV2020InfoBlockette(field) => write!(
+                formatter,
+                "RingServer v2020.075 INFO record has an unsupported {field} blockette profile"
+            ),
+            Self::RingServerV2020InfoTextByte { offset, value } => write!(
+                formatter,
+                "RingServer v2020.075 INFO text byte at record offset {offset} is unsupported 0x{value:02x}"
+            ),
+            Self::RingServerV2020InfoPadding { offset, value } => write!(
+                formatter,
+                "RingServer v2020.075 INFO padding byte at record offset {offset} is nonzero 0x{value:02x}"
+            ),
+            Self::RingServerV2020InfoErrorRecord { frame_index } => write!(
+                formatter,
+                "RingServer v2020.075 INFO frame {frame_index} carries the ERR channel"
+            ),
+            Self::RingServerV2020InfoSequenceMismatch {
+                frame_index,
+                record_sequence,
+            } => write!(
+                formatter,
+                "RingServer v2020.075 INFO frame {frame_index} carries record sequence {record_sequence}"
+            ),
+            Self::RingServerV2020InfoTimestampMismatch { frame_index } => write!(
+                formatter,
+                "RingServer v2020.075 INFO frame {frame_index} timestamp differs from the first frame"
+            ),
+            Self::RingServerV2020InfoContinuedFragmentLength {
+                frame_index,
+                length,
+            } => write!(
+                formatter,
+                "RingServer v2020.075 continued INFO frame {frame_index} has {length} fragment bytes instead of {RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES}"
+            ),
+            Self::RingServerV2020InfoExtractedBound { length, maximum } => write!(
+                formatter,
+                "RingServer v2020.075 extracted INFO length {length} exceeds {maximum} bytes"
+            ),
+            Self::RingServerV2020InfoAllocation { requested } => write!(
+                formatter,
+                "reserve {requested} bytes for RingServer v2020.075 INFO extraction"
+            ),
         }
     }
 }
@@ -208,6 +348,37 @@ pub(crate) struct SeedLink3InfoSequenceSummary {
     pub(crate) frames: usize,
     pub(crate) record_bytes: usize,
     pub(crate) wire_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RingServerV2020InfoChannel {
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RingServerV2020InfoTimestamp {
+    pub(crate) year: u16,
+    pub(crate) day_of_year: u16,
+    pub(crate) hour: u8,
+    pub(crate) minute: u8,
+    pub(crate) second: u8,
+    pub(crate) fraction_100_microseconds: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedRingServerV2020InfoRecord<'a> {
+    pub(crate) sequence: u32,
+    pub(crate) channel: RingServerV2020InfoChannel,
+    pub(crate) timestamp: RingServerV2020InfoTimestamp,
+    pub(crate) fragment: &'a [u8],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractedRingServerV2020Info {
+    pub(crate) records: usize,
+    pub(crate) timestamp: RingServerV2020InfoTimestamp,
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -324,6 +495,249 @@ pub(crate) fn validate_seedlink3_info_response(
         let _parsed = sequence.accept(frame)?;
     }
     sequence.finish()
+}
+
+pub(crate) fn parse_ringserver_v2020_info_record(
+    record: &[u8],
+) -> Result<ParsedRingServerV2020InfoRecord<'_>, ParseError> {
+    let record: &[u8; SEEDLINK3_INFO_RECORD_BYTES] = record
+        .try_into()
+        .map_err(|_| ParseError::RingServerV2020InfoRecordLength(record.len()))?;
+    let sequence = parse_ringserver_v2020_sequence(&record[..6])?;
+    require_ringserver_v2020_identity(record[6] == b'D', "data-quality")?;
+    require_ringserver_v2020_identity(record[7] == b' ', "reserved-byte")?;
+    require_ringserver_v2020_identity(&record[8..13] == b"INFO ", "station")?;
+    require_ringserver_v2020_identity(&record[13..15] == b"  ", "location")?;
+    let channel = match &record[15..18] {
+        b"INF" => RingServerV2020InfoChannel::Success,
+        b"ERR" => RingServerV2020InfoChannel::Error,
+        _ => return Err(ParseError::RingServerV2020InfoIdentity("channel")),
+    };
+    require_ringserver_v2020_identity(&record[18..20] == b"SL", "network")?;
+
+    let timestamp = parse_ringserver_v2020_timestamp(record)?;
+    let sample_count = read_be_u16(record, 30);
+    let sample_count_usize = usize::from(sample_count);
+    if sample_count_usize == 0 || sample_count_usize > RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES {
+        return Err(ParseError::RingServerV2020InfoSampleCount(sample_count));
+    }
+    if record[32..36] != [0, 0, 0, 0] {
+        return Err(ParseError::RingServerV2020InfoRate);
+    }
+    if record[36..39] != [0, 0, 0] || record[39] != 1 || record[40..44] != [0, 0, 0, 0] {
+        return Err(ParseError::RingServerV2020InfoFlags);
+    }
+    if read_be_u16(record, 44) != 56 {
+        return Err(ParseError::RingServerV2020InfoBlockette("data-offset"));
+    }
+    if read_be_u16(record, 46) != 48 {
+        return Err(ParseError::RingServerV2020InfoBlockette(
+            "first-blockette-offset",
+        ));
+    }
+    if read_be_u16(record, 48) != 1000 {
+        return Err(ParseError::RingServerV2020InfoBlockette("type"));
+    }
+    if read_be_u16(record, 50) != 0 {
+        return Err(ParseError::RingServerV2020InfoBlockette("next-offset"));
+    }
+    if record[52] != 0 {
+        return Err(ParseError::RingServerV2020InfoBlockette("encoding"));
+    }
+    if record[53] != 1 {
+        return Err(ParseError::RingServerV2020InfoBlockette("word-order"));
+    }
+    if record[54] != 9 {
+        return Err(ParseError::RingServerV2020InfoBlockette(
+            "record-length-exponent",
+        ));
+    }
+    if record[55] != 0 {
+        return Err(ParseError::RingServerV2020InfoBlockette("reserved-byte"));
+    }
+
+    let fragment_end = RINGSERVER_V2020_INFO_DATA_OFFSET + sample_count_usize;
+    let fragment = &record[RINGSERVER_V2020_INFO_DATA_OFFSET..fragment_end];
+    for (relative_offset, value) in fragment.iter().copied().enumerate() {
+        if !is_ringserver_v2020_info_text(value) {
+            return Err(ParseError::RingServerV2020InfoTextByte {
+                offset: RINGSERVER_V2020_INFO_DATA_OFFSET + relative_offset,
+                value,
+            });
+        }
+    }
+    for (offset, value) in record[fragment_end..].iter().copied().enumerate() {
+        if value != 0 {
+            return Err(ParseError::RingServerV2020InfoPadding {
+                offset: fragment_end + offset,
+                value,
+            });
+        }
+    }
+
+    Ok(ParsedRingServerV2020InfoRecord {
+        sequence,
+        channel,
+        timestamp,
+        fragment,
+    })
+}
+
+pub(crate) fn extract_ringserver_v2020_info_response(
+    response: &[u8],
+) -> Result<ExtractedRingServerV2020Info, ParseError> {
+    let summary = validate_seedlink3_info_response(response)?;
+    let mut expected_timestamp = None;
+    let mut extracted_length = 0_usize;
+
+    for (zero_based_index, frame_bytes) in response
+        .chunks_exact(SEEDLINK3_INFO_FRAME_BYTES)
+        .enumerate()
+    {
+        let frame_index = zero_based_index
+            .checked_add(1)
+            .ok_or(ParseError::SeedLink3InfoAccountingOverflow)?;
+        let expected_sequence =
+            u32::try_from(frame_index).map_err(|_| ParseError::SeedLink3InfoAccountingOverflow)?;
+        let frame = parse_seedlink3_info_frame(frame_bytes)?;
+        let record = parse_ringserver_v2020_info_record(frame.record)?;
+        if record.sequence != expected_sequence {
+            return Err(ParseError::RingServerV2020InfoSequenceMismatch {
+                frame_index,
+                record_sequence: record.sequence,
+            });
+        }
+        if record.channel == RingServerV2020InfoChannel::Error {
+            return Err(ParseError::RingServerV2020InfoErrorRecord { frame_index });
+        }
+        if let Some(timestamp) = expected_timestamp {
+            if record.timestamp != timestamp {
+                return Err(ParseError::RingServerV2020InfoTimestampMismatch { frame_index });
+            }
+        } else {
+            expected_timestamp = Some(record.timestamp);
+        }
+        if frame.marker == SeedLink3InfoMarker::Continued
+            && record.fragment.len() != RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES
+        {
+            return Err(ParseError::RingServerV2020InfoContinuedFragmentLength {
+                frame_index,
+                length: record.fragment.len(),
+            });
+        }
+        extracted_length = extracted_length
+            .checked_add(record.fragment.len())
+            .ok_or(ParseError::SeedLink3InfoAccountingOverflow)?;
+        if extracted_length > RINGSERVER_V2020_INFO_MAX_EXTRACTED_BYTES {
+            return Err(ParseError::RingServerV2020InfoExtractedBound {
+                length: extracted_length,
+                maximum: RINGSERVER_V2020_INFO_MAX_EXTRACTED_BYTES,
+            });
+        }
+    }
+
+    let timestamp = expected_timestamp.ok_or(ParseError::SeedLink3InfoResponseEmpty)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(extracted_length).map_err(|_| {
+        ParseError::RingServerV2020InfoAllocation {
+            requested: extracted_length,
+        }
+    })?;
+    for frame_bytes in response.chunks_exact(SEEDLINK3_INFO_FRAME_BYTES) {
+        let frame = parse_seedlink3_info_frame(frame_bytes)?;
+        let record = parse_ringserver_v2020_info_record(frame.record)?;
+        bytes.extend_from_slice(record.fragment);
+    }
+
+    Ok(ExtractedRingServerV2020Info {
+        records: summary.frames,
+        timestamp,
+        bytes,
+    })
+}
+
+fn parse_ringserver_v2020_sequence(bytes: &[u8]) -> Result<u32, ParseError> {
+    if bytes.len() != 6 || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(ParseError::RingServerV2020InfoSequence);
+    }
+    let mut sequence = 0_u32;
+    for byte in bytes {
+        sequence = sequence
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(u32::from(*byte - b'0')))
+            .ok_or(ParseError::RingServerV2020InfoSequence)?;
+    }
+    if sequence == 0 {
+        return Err(ParseError::RingServerV2020InfoSequence);
+    }
+    Ok(sequence)
+}
+
+fn require_ringserver_v2020_identity(valid: bool, field: &'static str) -> Result<(), ParseError> {
+    if valid {
+        Ok(())
+    } else {
+        Err(ParseError::RingServerV2020InfoIdentity(field))
+    }
+}
+
+fn parse_ringserver_v2020_timestamp(
+    record: &[u8; SEEDLINK3_INFO_RECORD_BYTES],
+) -> Result<RingServerV2020InfoTimestamp, ParseError> {
+    let year = read_be_u16(record, 20);
+    if year == 0 {
+        return Err(ParseError::RingServerV2020InfoTimestamp("year"));
+    }
+    let day_of_year = read_be_u16(record, 22);
+    let maximum_day = if is_gregorian_leap_year(year) {
+        366
+    } else {
+        365
+    };
+    if day_of_year == 0 || day_of_year > maximum_day {
+        return Err(ParseError::RingServerV2020InfoTimestamp("day-of-year"));
+    }
+    let hour = record[24];
+    if hour > 23 {
+        return Err(ParseError::RingServerV2020InfoTimestamp("hour"));
+    }
+    let minute = record[25];
+    if minute > 59 {
+        return Err(ParseError::RingServerV2020InfoTimestamp("minute"));
+    }
+    let second = record[26];
+    if second > 60 {
+        return Err(ParseError::RingServerV2020InfoTimestamp("second"));
+    }
+    if record[27] != 0 {
+        return Err(ParseError::RingServerV2020InfoTimestamp("unused-byte"));
+    }
+    let fraction_100_microseconds = read_be_u16(record, 28);
+    if fraction_100_microseconds > 9_999 {
+        return Err(ParseError::RingServerV2020InfoTimestamp(
+            "fraction-100-microseconds",
+        ));
+    }
+    Ok(RingServerV2020InfoTimestamp {
+        year,
+        day_of_year,
+        hour,
+        minute,
+        second,
+        fraction_100_microseconds,
+    })
+}
+
+fn is_gregorian_leap_year(year: u16) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+fn read_be_u16(record: &[u8; SEEDLINK3_INFO_RECORD_BYTES], offset: usize) -> u16 {
+    u16::from_be_bytes([record[offset], record[offset + 1]])
+}
+
+fn is_ringserver_v2020_info_text(value: u8) -> bool {
+    matches!(value, b'\t' | b'\n' | b'\r' | 0x20..=0x7e)
 }
 
 pub(crate) fn parse_seedlink_header(
@@ -517,6 +931,8 @@ fn exercise_one_input(data: &[u8]) {
     let _greeting_result = parse_seedlink_greeting(data);
     let _seedlink3_frame_result = parse_seedlink3_info_frame(data);
     let _seedlink3_response_result = validate_seedlink3_info_response(data);
+    let _ringserver_record_result = parse_ringserver_v2020_info_record(data);
+    let _ringserver_response_result = extract_ringserver_v2020_info_response(data);
 }
 
 fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {
@@ -697,10 +1113,13 @@ mod tests {
 
     use super::{
         DATA_MAX_PAYLOAD_BYTES, INFO_MAX_PAYLOAD_BYTES, MAX_DECODED_SEED_BYTES, MAX_GREETING_BYTES,
-        MAX_RESPONSE_LINE_BYTES, ParseError, SEEDLINK3_INFO_FRAME_BYTES, SEEDLINK3_INFO_MAX_FRAMES,
-        SEEDLINK3_INFO_MAX_WIRE_BYTES, SEEDLINK3_INFO_RECORD_BYTES, SeedLink3InfoMarker,
-        SeedLink3InfoSequence, decode_seed, exercise_fuzz_input, parse_info_payload,
-        parse_response_line, parse_seedlink_greeting, parse_seedlink_header,
+        MAX_RESPONSE_LINE_BYTES, ParseError, RINGSERVER_V2020_INFO_DATA_OFFSET,
+        RINGSERVER_V2020_INFO_MAX_EXTRACTED_BYTES, RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES,
+        RingServerV2020InfoChannel, RingServerV2020InfoTimestamp, SEEDLINK3_INFO_FRAME_BYTES,
+        SEEDLINK3_INFO_MAX_FRAMES, SEEDLINK3_INFO_MAX_WIRE_BYTES, SEEDLINK3_INFO_RECORD_BYTES,
+        SeedLink3InfoMarker, SeedLink3InfoSequence, decode_seed, exercise_fuzz_input,
+        extract_ringserver_v2020_info_response, parse_info_payload, parse_response_line,
+        parse_ringserver_v2020_info_record, parse_seedlink_greeting, parse_seedlink_header,
         parse_seedlink3_info_frame, parse_station_identifier, validate_seedlink3_info_response,
     };
 
@@ -725,6 +1144,64 @@ mod tests {
         frame[7] = marker;
         frame[8..].copy_from_slice(record);
         frame
+    }
+
+    fn ringserver_v2020_info_timestamp() -> RingServerV2020InfoTimestamp {
+        RingServerV2020InfoTimestamp {
+            year: 2024,
+            day_of_year: 60,
+            hour: 12,
+            minute: 34,
+            second: 56,
+            fraction_100_microseconds: 7_890,
+        }
+    }
+
+    fn ringserver_v2020_info_record(
+        sequence: u32,
+        channel: RingServerV2020InfoChannel,
+        timestamp: RingServerV2020InfoTimestamp,
+        fragment: &[u8],
+    ) -> Result<[u8; SEEDLINK3_INFO_RECORD_BYTES], ParseError> {
+        if fragment.is_empty() || fragment.len() > RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES {
+            return Err(ParseError::RingServerV2020InfoSampleCount(
+                u16::try_from(fragment.len()).unwrap_or(u16::MAX),
+            ));
+        }
+        let sequence_text = format!("{sequence:06}");
+        if sequence == 0 || sequence_text.len() != 6 {
+            return Err(ParseError::RingServerV2020InfoSequence);
+        }
+        let sample_count = u16::try_from(fragment.len())
+            .map_err(|_| ParseError::RingServerV2020InfoSampleCount(u16::MAX))?;
+        let mut record = [0_u8; SEEDLINK3_INFO_RECORD_BYTES];
+        record[..6].copy_from_slice(sequence_text.as_bytes());
+        record[6] = b'D';
+        record[7] = b' ';
+        record[8..13].copy_from_slice(b"INFO ");
+        record[13..15].copy_from_slice(b"  ");
+        record[15..18].copy_from_slice(match channel {
+            RingServerV2020InfoChannel::Success => b"INF",
+            RingServerV2020InfoChannel::Error => b"ERR",
+        });
+        record[18..20].copy_from_slice(b"SL");
+        record[20..22].copy_from_slice(&timestamp.year.to_be_bytes());
+        record[22..24].copy_from_slice(&timestamp.day_of_year.to_be_bytes());
+        record[24] = timestamp.hour;
+        record[25] = timestamp.minute;
+        record[26] = timestamp.second;
+        record[27] = 0;
+        record[28..30].copy_from_slice(&timestamp.fraction_100_microseconds.to_be_bytes());
+        record[30..32].copy_from_slice(&sample_count.to_be_bytes());
+        record[39] = 1;
+        record[44..46].copy_from_slice(&56_u16.to_be_bytes());
+        record[46..48].copy_from_slice(&48_u16.to_be_bytes());
+        record[48..50].copy_from_slice(&1000_u16.to_be_bytes());
+        record[53] = 1;
+        record[54] = 9;
+        let fragment_end = RINGSERVER_V2020_INFO_DATA_OFFSET + fragment.len();
+        record[RINGSERVER_V2020_INFO_DATA_OFFSET..fragment_end].copy_from_slice(fragment);
+        Ok(record)
     }
 
     #[test]
@@ -959,6 +1436,432 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ringserver_v2020_info_single_and_multipart_extraction_is_byte_exact()
+    -> Result<(), ParseError> {
+        let timestamp = ringserver_v2020_info_timestamp();
+        let single_payload = b"<seedlink software=\"project-authored-fixture\"/>\n";
+        let single_record = ringserver_v2020_info_record(
+            1,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            single_payload,
+        )?;
+        let parsed_record = parse_ringserver_v2020_info_record(&single_record)?;
+        assert_eq!(parsed_record.sequence, 1);
+        assert_eq!(parsed_record.channel, RingServerV2020InfoChannel::Success);
+        assert_eq!(parsed_record.timestamp, timestamp);
+        assert_eq!(parsed_record.fragment, single_payload);
+
+        let single_response = seedlink3_info_frame(&single_record, b' ');
+        let single = extract_ringserver_v2020_info_response(&single_response)?;
+        assert_eq!(single.records, 1);
+        assert_eq!(single.timestamp, timestamp);
+        assert_eq!(single.bytes, single_payload);
+
+        let first_payload = vec![b'A'; RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES];
+        let final_payload = b"<final/>\r\n";
+        let first_record = ringserver_v2020_info_record(
+            1,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            &first_payload,
+        )?;
+        let final_record = ringserver_v2020_info_record(
+            2,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            final_payload,
+        )?;
+        let mut multipart = Vec::with_capacity(SEEDLINK3_INFO_FRAME_BYTES * 2);
+        multipart.extend_from_slice(&seedlink3_info_frame(&first_record, b'*'));
+        multipart.extend_from_slice(&seedlink3_info_frame(&final_record, b' '));
+
+        let extracted = extract_ringserver_v2020_info_response(&multipart)?;
+        let mut expected = first_payload;
+        expected.extend_from_slice(final_payload);
+        assert_eq!(extracted.records, 2);
+        assert_eq!(extracted.timestamp, timestamp);
+        assert_eq!(extracted.bytes, expected);
+        assert_eq!(
+            extract_ringserver_v2020_info_response(&multipart)?,
+            extracted
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ringserver_v2020_info_rejects_identity_timestamp_and_header_variants()
+    -> Result<(), ParseError> {
+        let timestamp = ringserver_v2020_info_timestamp();
+        let valid = ringserver_v2020_info_record(
+            1,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            b"<info/>",
+        )?;
+        assert!(matches!(
+            parse_ringserver_v2020_info_record(&valid[..SEEDLINK3_INFO_RECORD_BYTES - 1]),
+            Err(ParseError::RingServerV2020InfoRecordLength(length))
+                if length == SEEDLINK3_INFO_RECORD_BYTES - 1
+        ));
+
+        for sequence in [b"000000", b"A00001"] {
+            let mut invalid = valid;
+            invalid[..6].copy_from_slice(sequence);
+            assert!(matches!(
+                parse_ringserver_v2020_info_record(&invalid),
+                Err(ParseError::RingServerV2020InfoSequence)
+            ));
+        }
+
+        for (offset, field) in [
+            (6, "data-quality"),
+            (7, "reserved-byte"),
+            (8, "station"),
+            (13, "location"),
+            (15, "channel"),
+            (18, "network"),
+        ] {
+            let mut invalid = valid;
+            invalid[offset] ^= 1;
+            assert_eq!(
+                parse_ringserver_v2020_info_record(&invalid),
+                Err(ParseError::RingServerV2020InfoIdentity(field))
+            );
+        }
+
+        let mut timestamp_cases = Vec::new();
+        let mut invalid = valid;
+        invalid[20..22].copy_from_slice(&0_u16.to_be_bytes());
+        timestamp_cases.push((invalid, "year"));
+        let mut invalid = valid;
+        invalid[22..24].copy_from_slice(&0_u16.to_be_bytes());
+        timestamp_cases.push((invalid, "day-of-year"));
+        let mut invalid = valid;
+        invalid[20..22].copy_from_slice(&2023_u16.to_be_bytes());
+        invalid[22..24].copy_from_slice(&366_u16.to_be_bytes());
+        timestamp_cases.push((invalid, "day-of-year"));
+        let mut invalid = valid;
+        invalid[24] = 24;
+        timestamp_cases.push((invalid, "hour"));
+        let mut invalid = valid;
+        invalid[25] = 60;
+        timestamp_cases.push((invalid, "minute"));
+        let mut invalid = valid;
+        invalid[26] = 61;
+        timestamp_cases.push((invalid, "second"));
+        let mut invalid = valid;
+        invalid[27] = 1;
+        timestamp_cases.push((invalid, "unused-byte"));
+        let mut invalid = valid;
+        invalid[28..30].copy_from_slice(&10_000_u16.to_be_bytes());
+        timestamp_cases.push((invalid, "fraction-100-microseconds"));
+        for (record, field) in timestamp_cases {
+            assert_eq!(
+                parse_ringserver_v2020_info_record(&record),
+                Err(ParseError::RingServerV2020InfoTimestamp(field))
+            );
+        }
+
+        for count in [0_u16, 457_u16] {
+            let mut invalid = valid;
+            invalid[30..32].copy_from_slice(&count.to_be_bytes());
+            assert_eq!(
+                parse_ringserver_v2020_info_record(&invalid),
+                Err(ParseError::RingServerV2020InfoSampleCount(count))
+            );
+        }
+        for offset in 32..36 {
+            let mut invalid = valid;
+            invalid[offset] = 1;
+            assert!(matches!(
+                parse_ringserver_v2020_info_record(&invalid),
+                Err(ParseError::RingServerV2020InfoRate)
+            ));
+        }
+        for offset in [36, 37, 38, 39, 40] {
+            let mut invalid = valid;
+            invalid[offset] ^= 1;
+            assert!(matches!(
+                parse_ringserver_v2020_info_record(&invalid),
+                Err(ParseError::RingServerV2020InfoFlags)
+            ));
+        }
+
+        for (offset, field) in [
+            (44, "data-offset"),
+            (46, "first-blockette-offset"),
+            (48, "type"),
+            (51, "next-offset"),
+            (52, "encoding"),
+            (53, "word-order"),
+            (54, "record-length-exponent"),
+            (55, "reserved-byte"),
+        ] {
+            let mut invalid = valid;
+            invalid[offset] ^= 1;
+            assert_eq!(
+                parse_ringserver_v2020_info_record(&invalid),
+                Err(ParseError::RingServerV2020InfoBlockette(field))
+            );
+        }
+
+        let mut invalid_text = valid;
+        invalid_text[RINGSERVER_V2020_INFO_DATA_OFFSET] = 0x1f;
+        assert_eq!(
+            parse_ringserver_v2020_info_record(&invalid_text),
+            Err(ParseError::RingServerV2020InfoTextByte {
+                offset: RINGSERVER_V2020_INFO_DATA_OFFSET,
+                value: 0x1f,
+            })
+        );
+        let mut invalid_high_text = valid;
+        invalid_high_text[RINGSERVER_V2020_INFO_DATA_OFFSET] = 0x80;
+        assert!(matches!(
+            parse_ringserver_v2020_info_record(&invalid_high_text),
+            Err(ParseError::RingServerV2020InfoTextByte { value: 0x80, .. })
+        ));
+        let padding_offset = RINGSERVER_V2020_INFO_DATA_OFFSET + b"<info/>".len();
+        let mut invalid_padding = valid;
+        invalid_padding[padding_offset] = b'X';
+        assert_eq!(
+            parse_ringserver_v2020_info_record(&invalid_padding),
+            Err(ParseError::RingServerV2020InfoPadding {
+                offset: padding_offset,
+                value: b'X',
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ringserver_v2020_info_timestamp_boundaries_are_leap_aware() -> Result<(), ParseError> {
+        let mut timestamp = ringserver_v2020_info_timestamp();
+        timestamp.year = 2024;
+        timestamp.day_of_year = 366;
+        timestamp.hour = 23;
+        timestamp.minute = 59;
+        timestamp.second = 60;
+        timestamp.fraction_100_microseconds = 9_999;
+        let leap_second = ringserver_v2020_info_record(
+            1,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            b"<leap/>",
+        )?;
+        assert_eq!(
+            parse_ringserver_v2020_info_record(&leap_second)?.timestamp,
+            timestamp
+        );
+
+        let mut century = leap_second;
+        century[20..22].copy_from_slice(&2000_u16.to_be_bytes());
+        assert!(parse_ringserver_v2020_info_record(&century).is_ok());
+        century[20..22].copy_from_slice(&1900_u16.to_be_bytes());
+        assert_eq!(
+            parse_ringserver_v2020_info_record(&century),
+            Err(ParseError::RingServerV2020InfoTimestamp("day-of-year"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ringserver_v2020_info_response_rejects_error_order_and_continuation_faults()
+    -> Result<(), ParseError> {
+        let timestamp = ringserver_v2020_info_timestamp();
+        let full_payload = vec![b'A'; RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES];
+        let final_payload = b"<final/>";
+        let first = ringserver_v2020_info_record(
+            1,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            &full_payload,
+        )?;
+        let second = ringserver_v2020_info_record(
+            2,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            final_payload,
+        )?;
+
+        let mut sequence_mismatch = Vec::new();
+        let wrong_sequence = ringserver_v2020_info_record(
+            3,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            final_payload,
+        )?;
+        sequence_mismatch.extend_from_slice(&seedlink3_info_frame(&first, b'*'));
+        sequence_mismatch.extend_from_slice(&seedlink3_info_frame(&wrong_sequence, b' '));
+        assert_eq!(
+            extract_ringserver_v2020_info_response(&sequence_mismatch),
+            Err(ParseError::RingServerV2020InfoSequenceMismatch {
+                frame_index: 2,
+                record_sequence: 3,
+            })
+        );
+
+        let mut changed_timestamp = timestamp;
+        changed_timestamp.minute = 35;
+        let different_time = ringserver_v2020_info_record(
+            2,
+            RingServerV2020InfoChannel::Success,
+            changed_timestamp,
+            final_payload,
+        )?;
+        let mut timestamp_mismatch = Vec::new();
+        timestamp_mismatch.extend_from_slice(&seedlink3_info_frame(&first, b'*'));
+        timestamp_mismatch.extend_from_slice(&seedlink3_info_frame(&different_time, b' '));
+        assert_eq!(
+            extract_ringserver_v2020_info_response(&timestamp_mismatch),
+            Err(ParseError::RingServerV2020InfoTimestampMismatch { frame_index: 2 })
+        );
+
+        let short_payload = vec![b'A'; RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES - 1];
+        let short_continued = ringserver_v2020_info_record(
+            1,
+            RingServerV2020InfoChannel::Success,
+            timestamp,
+            &short_payload,
+        )?;
+        let mut short_response = Vec::new();
+        short_response.extend_from_slice(&seedlink3_info_frame(&short_continued, b'*'));
+        short_response.extend_from_slice(&seedlink3_info_frame(&second, b' '));
+        assert_eq!(
+            extract_ringserver_v2020_info_response(&short_response),
+            Err(ParseError::RingServerV2020InfoContinuedFragmentLength {
+                frame_index: 1,
+                length: RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES - 1,
+            })
+        );
+
+        let error_record = ringserver_v2020_info_record(
+            1,
+            RingServerV2020InfoChannel::Error,
+            timestamp,
+            b"<seedlink><error/></seedlink>",
+        )?;
+        assert_eq!(
+            parse_ringserver_v2020_info_record(&error_record)?.channel,
+            RingServerV2020InfoChannel::Error
+        );
+        assert_eq!(
+            extract_ringserver_v2020_info_response(&seedlink3_info_frame(&error_record, b' ')),
+            Err(ParseError::RingServerV2020InfoErrorRecord { frame_index: 1 })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ringserver_v2020_info_exact_response_maximum_is_accepted() -> Result<(), ParseError> {
+        let timestamp = ringserver_v2020_info_timestamp();
+        let fragment = vec![b'Z'; RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES];
+        let mut response = Vec::with_capacity(SEEDLINK3_INFO_MAX_WIRE_BYTES);
+        for zero_based_index in 0..SEEDLINK3_INFO_MAX_FRAMES {
+            let sequence = u32::try_from(zero_based_index + 1)
+                .map_err(|_| ParseError::SeedLink3InfoAccountingOverflow)?;
+            let record = ringserver_v2020_info_record(
+                sequence,
+                RingServerV2020InfoChannel::Success,
+                timestamp,
+                &fragment,
+            )?;
+            let marker = if zero_based_index + 1 == SEEDLINK3_INFO_MAX_FRAMES {
+                b' '
+            } else {
+                b'*'
+            };
+            response.extend_from_slice(&seedlink3_info_frame(&record, marker));
+        }
+        let extracted = extract_ringserver_v2020_info_response(&response)?;
+        assert_eq!(response.len(), SEEDLINK3_INFO_MAX_WIRE_BYTES);
+        assert_eq!(extracted.records, SEEDLINK3_INFO_MAX_FRAMES);
+        assert_eq!(
+            extracted.bytes.len(),
+            RINGSERVER_V2020_INFO_MAX_EXTRACTED_BYTES
+        );
+        assert!(extracted.bytes.iter().all(|byte| *byte == b'Z'));
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_ringserver_v2020_fuzz_seeds_reach_expected_production_paths()
+    -> Result<(), ParseError> {
+        let valid_final = decode_seed(include_bytes!(
+            "../../../fuzz/corpus/provider_audit/ringserver-info-valid-final"
+        ))
+        .ok_or(ParseError::RingServerV2020InfoSequence)?;
+        assert_eq!(
+            extract_ringserver_v2020_info_response(&valid_final)?.bytes,
+            b"<seedlink/>"
+        );
+
+        let valid_multipart = decode_seed(include_bytes!(
+            "../../../fuzz/corpus/provider_audit/ringserver-info-valid-multipart"
+        ))
+        .ok_or(ParseError::RingServerV2020InfoSequence)?;
+        let multipart = extract_ringserver_v2020_info_response(&valid_multipart)?;
+        assert_eq!(multipart.records, 2);
+        assert_eq!(
+            multipart.bytes.len(),
+            RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES + b"<final/>".len()
+        );
+        assert!(
+            multipart.bytes[..RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES]
+                .iter()
+                .all(|byte| *byte == b'A')
+        );
+        assert_eq!(
+            &multipart.bytes[RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES..],
+            b"<final/>"
+        );
+
+        let bad_blockette = decode_seed(include_bytes!(
+            "../../../fuzz/corpus/provider_audit/ringserver-info-bad-blockette"
+        ))
+        .ok_or(ParseError::RingServerV2020InfoSequence)?;
+        assert!(matches!(
+            extract_ringserver_v2020_info_response(&bad_blockette),
+            Err(ParseError::RingServerV2020InfoBlockette(
+                "record-length-exponent"
+            ))
+        ));
+        let bad_padding = decode_seed(include_bytes!(
+            "../../../fuzz/corpus/provider_audit/ringserver-info-bad-padding"
+        ))
+        .ok_or(ParseError::RingServerV2020InfoSequence)?;
+        assert!(matches!(
+            extract_ringserver_v2020_info_response(&bad_padding),
+            Err(ParseError::RingServerV2020InfoPadding { .. })
+        ));
+        let bad_count = decode_seed(include_bytes!(
+            "../../../fuzz/corpus/provider_audit/ringserver-info-bad-sample-count"
+        ))
+        .ok_or(ParseError::RingServerV2020InfoSequence)?;
+        assert!(matches!(
+            extract_ringserver_v2020_info_response(&bad_count),
+            Err(ParseError::RingServerV2020InfoSampleCount(0))
+        ));
+        let bad_text = decode_seed(include_bytes!(
+            "../../../fuzz/corpus/provider_audit/ringserver-info-bad-text"
+        ))
+        .ok_or(ParseError::RingServerV2020InfoSequence)?;
+        assert!(matches!(
+            extract_ringserver_v2020_info_response(&bad_text),
+            Err(ParseError::RingServerV2020InfoTextByte { value: 0x80, .. })
+        ));
+        let error_channel = decode_seed(include_bytes!(
+            "../../../fuzz/corpus/provider_audit/ringserver-info-error-channel"
+        ))
+        .ok_or(ParseError::RingServerV2020InfoSequence)?;
+        assert_eq!(
+            extract_ringserver_v2020_info_response(&error_channel),
+            Err(ParseError::RingServerV2020InfoErrorRecord { frame_index: 1 })
+        );
+        Ok(())
+    }
+
     proptest! {
         #[test]
         fn valid_bounded_greeting_versions_round_trip(
@@ -1024,6 +1927,67 @@ mod tests {
                 );
                 prop_assert_eq!(summary.wire_bytes, input.len());
             }
+
+            let record_result = parse_ringserver_v2020_info_record(&input);
+            if let Ok(record) = record_result {
+                prop_assert_eq!(input.len(), SEEDLINK3_INFO_RECORD_BYTES);
+                prop_assert!(record.sequence > 0);
+                prop_assert!(!record.fragment.is_empty());
+                prop_assert!(
+                    record.fragment.len() <= RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES
+                );
+            }
+            let extraction_result = extract_ringserver_v2020_info_response(&input);
+            if let Ok(extracted) = extraction_result {
+                prop_assert!(!extracted.bytes.is_empty());
+                prop_assert!(
+                    extracted.bytes.len() <= RINGSERVER_V2020_INFO_MAX_EXTRACTED_BYTES
+                );
+                prop_assert!(extracted.records > 0);
+                prop_assert!(extracted.records <= SEEDLINK3_INFO_MAX_FRAMES);
+            }
+        }
+
+        #[test]
+        fn ringserver_v2020_info_preserves_arbitrary_allowed_text(
+            sequence in 1_u32..=512,
+            fragment in prop::collection::vec(
+                prop_oneof![Just(b'\t'), Just(b'\n'), Just(b'\r'), 0x20_u8..=0x7e],
+                1..=RINGSERVER_V2020_INFO_MAX_FRAGMENT_BYTES,
+            ),
+        ) {
+            let timestamp = ringserver_v2020_info_timestamp();
+            let record = match ringserver_v2020_info_record(
+                sequence,
+                RingServerV2020InfoChannel::Success,
+                timestamp,
+                &fragment,
+            ) {
+                Ok(record) => record,
+                Err(source) => return Err(TestCaseError::fail(source.to_string())),
+            };
+            let parsed = match parse_ringserver_v2020_info_record(&record) {
+                Ok(parsed) => parsed,
+                Err(source) => return Err(TestCaseError::fail(source.to_string())),
+            };
+            prop_assert_eq!(parsed.sequence, sequence);
+            prop_assert_eq!(parsed.fragment, fragment.as_slice());
+
+            let response_record = match ringserver_v2020_info_record(
+                1,
+                RingServerV2020InfoChannel::Success,
+                timestamp,
+                &fragment,
+            ) {
+                Ok(record) => record,
+                Err(source) => return Err(TestCaseError::fail(source.to_string())),
+            };
+            let response = seedlink3_info_frame(&response_record, b' ');
+            let extracted = match extract_ringserver_v2020_info_response(&response) {
+                Ok(extracted) => extracted,
+                Err(source) => return Err(TestCaseError::fail(source.to_string())),
+            };
+            prop_assert_eq!(extracted.bytes, fragment);
         }
     }
 

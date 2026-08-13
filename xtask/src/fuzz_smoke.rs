@@ -26,7 +26,7 @@ fn exercise_capture_manifest_fuzz_input(data: &[u8]) {
 const MAX_CORPUS_FILES_PER_TARGET: usize = 128;
 const MAX_ENCODED_SEED_BYTES: usize = 524_292;
 const MUTATION_POSITIONS: usize = 32;
-const PROVIDER_AUDIT_CORPUS_FILES: [&str; 23] = [
+const PROVIDER_AUDIT_CORPUS_FILES: [&str; 30] = [
     "greeting-bare-lf",
     "greeting-control",
     "greeting-valid-v3",
@@ -49,6 +49,13 @@ const PROVIDER_AUDIT_CORPUS_FILES: [&str; 23] = [
     "response-invalid-utf8",
     "response-ok",
     "response-over-limit",
+    "ringserver-info-bad-blockette",
+    "ringserver-info-bad-padding",
+    "ringserver-info-bad-sample-count",
+    "ringserver-info-bad-text",
+    "ringserver-info-error-channel",
+    "ringserver-info-valid-final",
+    "ringserver-info-valid-multipart",
     "station-valid",
 ];
 const INVENTORY_TEXT_CORPUS_FILES: [&str; 19] = [
