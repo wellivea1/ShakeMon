@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const DATA_MAX_PAYLOAD_BYTES: usize = 65_536;
 pub(crate) const INFO_MAX_PAYLOAD_BYTES: usize = 262_144;
 pub(crate) const MAX_RESPONSE_LINE_BYTES: usize = 1_024;
+pub(crate) const MAX_GREETING_BYTES: usize = MAX_RESPONSE_LINE_BYTES * 2;
 const MAX_DECODED_SEED_BYTES: usize = INFO_MAX_PAYLOAD_BYTES + 1;
 const HEADER_LENGTH: usize = 17;
 const MAX_STATION_IDENTIFIER_BYTES: usize = 64;
@@ -28,6 +29,12 @@ pub(crate) enum ParseError {
     ResponseLineBound(usize),
     ResponseLineTerminator,
     ResponseLineUtf8,
+    GreetingLength(usize),
+    GreetingLineCount,
+    GreetingLineEmpty(usize),
+    GreetingLineAscii(usize),
+    GreetingServerPrefix,
+    GreetingVersion,
 }
 
 impl fmt::Display for ParseError {
@@ -81,8 +88,34 @@ impl fmt::Display for ParseError {
                 formatter.write_str("provider response line is missing CRLF termination")
             }
             Self::ResponseLineUtf8 => formatter.write_str("provider response is not UTF-8"),
+            Self::GreetingLength(length) => write!(
+                formatter,
+                "SeedLink greeting length {length} exceeds {MAX_GREETING_BYTES} bytes"
+            ),
+            Self::GreetingLineCount => formatter
+                .write_str("SeedLink greeting must contain exactly two CRLF-terminated lines"),
+            Self::GreetingLineEmpty(line) => {
+                write!(formatter, "SeedLink greeting line {line} is empty")
+            }
+            Self::GreetingLineAscii(line) => write!(
+                formatter,
+                "SeedLink greeting line {line} contains non-printable ASCII"
+            ),
+            Self::GreetingServerPrefix => formatter.write_str(
+                "SeedLink greeting first line does not begin with the exact `SeedLink v` token",
+            ),
+            Self::GreetingVersion => formatter
+                .write_str("SeedLink greeting version is not a bounded decimal major.minor token"),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSeedLinkGreeting {
+    pub(crate) server_line: String,
+    pub(crate) organization_line: String,
+    pub(crate) protocol_major: u16,
+    pub(crate) protocol_minor: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +221,70 @@ pub(crate) fn parse_response_line(bytes: &[u8]) -> Result<&str, ParseError> {
     str::from_utf8(content).map_err(|_| ParseError::ResponseLineUtf8)
 }
 
+pub(crate) fn parse_seedlink_greeting(bytes: &[u8]) -> Result<ParsedSeedLinkGreeting, ParseError> {
+    if bytes.len() > MAX_GREETING_BYTES {
+        return Err(ParseError::GreetingLength(bytes.len()));
+    }
+
+    let first_end = find_crlf(bytes, 0).ok_or(ParseError::GreetingLineCount)?;
+    let second_start = first_end
+        .checked_add(2)
+        .ok_or(ParseError::GreetingLineCount)?;
+    let second_end = find_crlf(bytes, second_start).ok_or(ParseError::GreetingLineCount)?;
+    let greeting_end = second_end
+        .checked_add(2)
+        .ok_or(ParseError::GreetingLineCount)?;
+    if greeting_end != bytes.len() {
+        return Err(ParseError::GreetingLineCount);
+    }
+
+    let first_framed = bytes
+        .get(..second_start)
+        .ok_or(ParseError::GreetingLineCount)?;
+    let second_framed = bytes
+        .get(second_start..greeting_end)
+        .ok_or(ParseError::GreetingLineCount)?;
+    if first_framed.len() > MAX_RESPONSE_LINE_BYTES {
+        return Err(ParseError::ResponseLineBound(first_framed.len()));
+    }
+    if second_framed.len() > MAX_RESPONSE_LINE_BYTES {
+        return Err(ParseError::ResponseLineBound(second_framed.len()));
+    }
+
+    let first = bytes
+        .get(..first_end)
+        .ok_or(ParseError::GreetingLineCount)?;
+    let second = bytes
+        .get(second_start..second_end)
+        .ok_or(ParseError::GreetingLineCount)?;
+    validate_greeting_line(first, 1)?;
+    validate_greeting_line(second, 2)?;
+
+    let version_bytes = first
+        .strip_prefix(b"SeedLink v")
+        .ok_or(ParseError::GreetingServerPrefix)?
+        .split(|byte| byte.is_ascii_whitespace())
+        .next()
+        .ok_or(ParseError::GreetingVersion)?;
+    let mut version_parts = version_bytes.split(|byte| *byte == b'.');
+    let major = parse_version_component(version_parts.next())?;
+    let minor = parse_version_component(version_parts.next())?;
+    if version_parts.next().is_some() {
+        return Err(ParseError::GreetingVersion);
+    }
+
+    Ok(ParsedSeedLinkGreeting {
+        server_line: str::from_utf8(first)
+            .map_err(|_| ParseError::GreetingLineAscii(1))?
+            .to_owned(),
+        organization_line: str::from_utf8(second)
+            .map_err(|_| ParseError::GreetingLineAscii(2))?
+            .to_owned(),
+        protocol_major: major,
+        protocol_minor: minor,
+    })
+}
+
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     exercise_one_input(data);
     if let Some(decoded) = decode_seed(data) {
@@ -218,6 +315,43 @@ fn exercise_one_input(data: &[u8]) {
     let _error_info_result = parse_info_payload(data, INFO_MAX_PAYLOAD_BYTES, 'E');
     let _unsupported_info_result = parse_info_payload(data, INFO_MAX_PAYLOAD_BYTES, 'X');
     let _response_result = parse_response_line(data);
+    let _greeting_result = parse_seedlink_greeting(data);
+}
+
+fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {
+    bytes
+        .get(start..)?
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .and_then(|relative| start.checked_add(relative))
+}
+
+fn validate_greeting_line(bytes: &[u8], line: usize) -> Result<(), ParseError> {
+    if bytes.is_empty() {
+        return Err(ParseError::GreetingLineEmpty(line));
+    }
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        return Err(ParseError::GreetingLineAscii(line));
+    }
+    Ok(())
+}
+
+fn parse_version_component(bytes: Option<&[u8]>) -> Result<u16, ParseError> {
+    let bytes = bytes.ok_or(ParseError::GreetingVersion)?;
+    if bytes.is_empty() || bytes.len() > 3 || !bytes.iter().all(u8::is_ascii_digit) {
+        return Err(ParseError::GreetingVersion);
+    }
+    let mut value = 0_u16;
+    for byte in bytes {
+        value = value
+            .checked_mul(10)
+            .and_then(|current| current.checked_add(u16::from(*byte - b'0')))
+            .ok_or(ParseError::GreetingVersion)?;
+    }
+    Ok(value)
 }
 
 fn observe_info_shape(info: &SeedLinkInfo) {
@@ -358,10 +492,13 @@ pub(crate) struct SeedLinkInfoStream {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::{
-        DATA_MAX_PAYLOAD_BYTES, INFO_MAX_PAYLOAD_BYTES, MAX_DECODED_SEED_BYTES,
+        DATA_MAX_PAYLOAD_BYTES, INFO_MAX_PAYLOAD_BYTES, MAX_DECODED_SEED_BYTES, MAX_GREETING_BYTES,
         MAX_RESPONSE_LINE_BYTES, ParseError, decode_seed, exercise_fuzz_input, parse_info_payload,
-        parse_response_line, parse_seedlink_header, parse_station_identifier,
+        parse_response_line, parse_seedlink_greeting, parse_seedlink_header,
+        parse_station_identifier,
     };
 
     fn header(payload_length: u32, station_length: u8) -> [u8; 17] {
@@ -416,6 +553,68 @@ mod tests {
             Err(ParseError::ResponseLineBound(length)) if length == MAX_RESPONSE_LINE_BYTES + 1
         ));
         Ok(())
+    }
+
+    #[test]
+    fn seedlink_greetings_support_bounded_v3_and_v4_identity() -> Result<(), ParseError> {
+        let v3 = parse_seedlink_greeting(
+            b"SeedLink v3.1 (mock legacy server)\r\nProject-authored fixture\r\n",
+        )?;
+        assert_eq!(v3.protocol_major, 3);
+        assert_eq!(v3.protocol_minor, 1);
+        assert_eq!(v3.server_line, "SeedLink v3.1 (mock legacy server)");
+        assert_eq!(v3.organization_line, "Project-authored fixture");
+
+        let v4 = parse_seedlink_greeting(
+            b"SeedLink v4.0 (mock current server) :: SLPROTO:4.0\r\nFixture organization\r\n",
+        )?;
+        assert_eq!((v4.protocol_major, v4.protocol_minor), (4, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn seedlink_greeting_rejects_ambiguous_or_unsafe_framing() {
+        for invalid in [
+            b"SeedLink v3.1\nFixture\n".as_slice(),
+            b"SeedLink v3.1\r\n".as_slice(),
+            b"SeedLink v3.1\r\nFixture\r\nextra".as_slice(),
+            b"SeedLink v3.1\r\n\r\n".as_slice(),
+            b"SeedLink v3.1\r\nFixture\x7f\r\n".as_slice(),
+            b"Other v3.1\r\nFixture\r\n".as_slice(),
+            b"SeedLink v3\r\nFixture\r\n".as_slice(),
+            b"SeedLink v3.1.2\r\nFixture\r\n".as_slice(),
+            b"SeedLink v1234.1\r\nFixture\r\n".as_slice(),
+        ] {
+            assert!(parse_seedlink_greeting(invalid).is_err());
+        }
+
+        let mut oversized = b"SeedLink v3.1 ".to_vec();
+        oversized.resize(MAX_GREETING_BYTES + 1, b'A');
+        assert!(matches!(
+            parse_seedlink_greeting(&oversized),
+            Err(ParseError::GreetingLength(length)) if length == MAX_GREETING_BYTES + 1
+        ));
+    }
+
+    proptest! {
+        #[test]
+        fn valid_bounded_greeting_versions_round_trip(
+            major in 0_u16..=999,
+            minor in 0_u16..=999,
+            server_suffix in "[A-Z0-9]{1,32}",
+            organization in "[A-Z0-9 ]{1,64}",
+        ) {
+            let greeting = format!(
+                "SeedLink v{major}.{minor} {server_suffix}\r\n{organization}\r\n"
+            );
+            let parsed = match parse_seedlink_greeting(greeting.as_bytes()) {
+                Ok(parsed) => parsed,
+                Err(source) => return Err(TestCaseError::fail(source.to_string())),
+            };
+            prop_assert_eq!(parsed.protocol_major, major);
+            prop_assert_eq!(parsed.protocol_minor, minor);
+            prop_assert_eq!(parsed.organization_line, organization);
+        }
     }
 
     #[test]

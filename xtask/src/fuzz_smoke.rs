@@ -26,7 +26,11 @@ fn exercise_capture_manifest_fuzz_input(data: &[u8]) {
 const MAX_CORPUS_FILES_PER_TARGET: usize = 128;
 const MAX_ENCODED_SEED_BYTES: usize = 524_292;
 const MUTATION_POSITIONS: usize = 32;
-const PROVIDER_AUDIT_CORPUS_FILES: [&str; 14] = [
+const PROVIDER_AUDIT_CORPUS_FILES: [&str; 18] = [
+    "greeting-bare-lf",
+    "greeting-control",
+    "greeting-valid-v3",
+    "greeting-valid-v4",
     "header-data-over-limit",
     "header-invalid-signature",
     "header-station-over-limit",
