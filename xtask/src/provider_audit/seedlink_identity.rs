@@ -28,16 +28,22 @@ const LIVE_REGISTRATION_SCHEMA_VERSION: &str = "eew.france-seedlink-identity-reg
 const LIVE_REGISTRATION_ID: &str = "iteration-0-france-seedlink-identity-2026-08-13-v1";
 const LIVE_REGISTRATION_PATH: &str =
     "internal/audits/2026-08-13-france-seedlink-identity-registration-v1.json";
-
-// Live mode remains fail-closed until a clean implementation checkpoint and its
-// evidence have been committed, reviewed, and bound into a separate registration.
-const LIVE_REGISTRATION_SHA256: &str = "";
-const IMPLEMENTATION_CHECKPOINT_COMMIT: &str = "";
-const EVIDENCE_CHECKPOINT_COMMIT: &str = "";
-const IMPLEMENTATION_MACHINE_EVIDENCE_PATH: &str = "";
-const IMPLEMENTATION_MACHINE_EVIDENCE_SHA256: &str = "";
-const IMPLEMENTATION_HUMAN_EVIDENCE_PATH: &str = "";
-const IMPLEMENTATION_HUMAN_EVIDENCE_SHA256: &str = "";
+const LIVE_REGISTRATION_SHA256: &str =
+    "e033489dcf8b7352935dff18c83fdf4fca94ca35ed451ca652ade67fcf181bd7";
+const LIVE_TEMPORARY_DIRECTORY: &str = "target/france-seedlink-identity-v1";
+const IMPLEMENTATION_CHECKPOINT_COMMIT: &str = "25cb5b82f545ed983e394196326da5a6442e979d";
+const EVIDENCE_CHECKPOINT_COMMIT: &str = "b086bd4f37ccedce349763d1785370bc86575951";
+const IMPLEMENTATION_MACHINE_EVIDENCE_PATH: &str =
+    "internal/evidence/reports/2026-08-13-france-seedlink-identity-v1-implementation.json";
+const IMPLEMENTATION_MACHINE_EVIDENCE_BYTES: u64 = 9_305;
+const IMPLEMENTATION_MACHINE_EVIDENCE_SHA256: &str =
+    "f75391f840876799d8d7bc87c30e73291286568a6ce0fc7cd64f5482b3ebc15b";
+const IMPLEMENTATION_HUMAN_EVIDENCE_PATH: &str =
+    "internal/evidence/reports/2026-08-13-france-seedlink-identity-v1-implementation.md";
+const IMPLEMENTATION_HUMAN_EVIDENCE_BYTES: u64 = 6_813;
+const IMPLEMENTATION_HUMAN_EVIDENCE_SHA256: &str =
+    "0379501111984edd261e69b9a34edc94682c802cd06be781fc00721c2a572692";
+const IMPLEMENTATION_NEXTEST_TESTS: u16 = 172;
 
 const DECISION_COMMIT: &str = "30f50296f0d6b3a6280e2f06f68aac0e0b9bd65b";
 const PREDECESSOR_RESULT_COMMIT: &str = "5cc9e09447cbcd663704361ad618301dbf92dc61";
@@ -1759,12 +1765,15 @@ fn validate_live_registration(
         || registration.implementation_checkpoint_commit != IMPLEMENTATION_CHECKPOINT_COMMIT
         || registration.implementation_evidence.checkpoint_commit != EVIDENCE_CHECKPOINT_COMMIT
         || registration.implementation_evidence.machine_path != IMPLEMENTATION_MACHINE_EVIDENCE_PATH
+        || registration.implementation_evidence.machine_bytes
+            != IMPLEMENTATION_MACHINE_EVIDENCE_BYTES
         || registration.implementation_evidence.machine_sha256
             != IMPLEMENTATION_MACHINE_EVIDENCE_SHA256
         || registration.implementation_evidence.human_path != IMPLEMENTATION_HUMAN_EVIDENCE_PATH
+        || registration.implementation_evidence.human_bytes != IMPLEMENTATION_HUMAN_EVIDENCE_BYTES
         || registration.implementation_evidence.human_sha256 != IMPLEMENTATION_HUMAN_EVIDENCE_SHA256
         || !registration.implementation_evidence.clean_gate_passed
-        || registration.implementation_evidence.nextest_tests_passed == 0
+        || registration.implementation_evidence.nextest_tests_passed != IMPLEMENTATION_NEXTEST_TESTS
         || registration.implementation_evidence.nextest_tests_skipped != 0
         || registration.immutable_predecessor.result_commit != PREDECESSOR_RESULT_COMMIT
         || registration.immutable_predecessor.result_sha256 != PREDECESSOR_RESULT_SHA256
@@ -1778,6 +1787,7 @@ fn validate_live_registration(
         || registration.source.authenticated
         || !registration.output.create_new_only
         || !registration.output.internal_only
+        || registration.output.temporary_directory != LIVE_TEMPORARY_DIRECTORY
         || registration.request.command_name != COMMAND_NAME
         || registration.request.command_bytes != COMMAND.len()
         || registration.request.command_sha256 != request.command_sha256
@@ -1935,10 +1945,12 @@ mod tests {
 
     use super::{
         ATTEMPT_FILE_NAME, COMMAND, ExecutionContext, FIXTURE_GREETING, FixtureClock, HOST,
-        IdentityTransport, LIVE_REGISTRATION_PATH, MAX_RESPONSE_LINE_BYTES, PARTIAL_FILE_NAME,
-        PORT, TEMPORARY_SCHEMA_VERSION, ValidatedRegistration, execute_and_write,
-        fixture_first_address, fixture_second_address, read_temporary_output, run_fixture,
-        run_live, validate_temporary_output_path, worktree_is_clean, write_temporary_output,
+        IMPLEMENTATION_HUMAN_EVIDENCE_PATH, IMPLEMENTATION_MACHINE_EVIDENCE_PATH,
+        IdentityTransport, LIVE_REGISTRATION_PATH, LIVE_TEMPORARY_DIRECTORY,
+        MAX_RESPONSE_LINE_BYTES, PARTIAL_FILE_NAME, PORT, TEMPORARY_SCHEMA_VERSION,
+        ValidatedRegistration, execute_and_write, fixture_first_address, fixture_second_address,
+        load_live_registration, read_temporary_output, run_fixture, run_live,
+        validate_temporary_output_path, worktree_is_clean, write_temporary_output,
     };
     use crate::provider_audit::https::{AuditStream, Connector, LiveClock, Resolver};
 
@@ -2406,18 +2418,73 @@ mod tests {
     }
 
     #[test]
-    fn live_mode_is_ineligible_before_compiled_registration() {
+    fn frozen_live_registration_matches_the_compiled_contract() {
+        let root = crate::workspace_root().expect("workspace root must resolve");
+        let registration = load_live_registration(&root, &root.join(LIVE_REGISTRATION_PATH))
+            .expect("frozen identity registration must validate");
+        assert_eq!(registration.temporary_directory, LIVE_TEMPORARY_DIRECTORY);
+    }
+
+    #[test]
+    fn frozen_registration_rejects_changed_registration_or_evidence() {
+        let source_root = crate::workspace_root().expect("workspace root must resolve");
         let root = workspace();
+        for relative in [
+            LIVE_REGISTRATION_PATH,
+            IMPLEMENTATION_MACHINE_EVIDENCE_PATH,
+            IMPLEMENTATION_HUMAN_EVIDENCE_PATH,
+        ] {
+            let source = source_root.join(relative);
+            let destination = root.path().join(relative);
+            fs::create_dir_all(
+                destination
+                    .parent()
+                    .expect("copied file must have a parent"),
+            )
+            .expect("copied evidence parent must be created");
+            fs::copy(source, destination).expect("frozen registration dependency must copy");
+        }
+        let registration_path = root.path().join(LIVE_REGISTRATION_PATH);
+        load_live_registration(root.path(), &registration_path)
+            .expect("copied registration and evidence must validate");
+
+        fs::write(
+            root.path().join(IMPLEMENTATION_MACHINE_EVIDENCE_PATH),
+            b"changed evidence",
+        )
+        .expect("changed evidence must be written");
+        assert!(load_live_registration(root.path(), &registration_path).is_err());
+
+        fs::copy(
+            source_root.join(IMPLEMENTATION_MACHINE_EVIDENCE_PATH),
+            root.path().join(IMPLEMENTATION_MACHINE_EVIDENCE_PATH),
+        )
+        .expect("machine evidence must be restored");
+        let mut registration = fs::read(&registration_path).expect("registration must be read");
+        registration.extend_from_slice(b" ");
+        fs::write(&registration_path, registration).expect("registration must be changed");
+        assert!(load_live_registration(root.path(), &registration_path).is_err());
+    }
+
+    #[test]
+    fn live_mode_rejects_unregistered_output_before_network() {
+        let root = crate::workspace_root().expect("workspace root must resolve");
+        let output = "target/france-seedlink-identity-v1-unregistered-test";
+        assert!(!root.join(output).exists());
         let arguments = [
             OsString::from("--registration"),
             OsString::from(LIVE_REGISTRATION_PATH),
             OsString::from("--temporary-output"),
-            OsString::from("target/live-identity"),
+            OsString::from(output),
         ];
-        let error = run_live(root.path(), arguments.into_iter())
-            .expect_err("live execution must remain disabled");
-        assert!(error.to_string().contains("no compiled live registration"));
-        assert!(!root.path().join("target/live-identity").exists());
+        let error = run_live(&root, arguments.into_iter())
+            .expect_err("unregistered output must stop before network work");
+        assert!(
+            error
+                .to_string()
+                .contains("differs from the exact identity registration")
+        );
+        assert!(!root.join(output).exists());
     }
 
     #[test]
