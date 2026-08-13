@@ -27,8 +27,18 @@ const LIVE_REGISTRATION_ID: &str =
     "iteration-0-france-seedlink-documentation-clarification-2026-08-13-v2";
 const LIVE_REGISTRATION_PATH: &str =
     "internal/audits/2026-08-13-france-seedlink-documentation-clarification-registration-v2.json";
-const LIVE_REGISTRATION_SHA256: &str = "";
-const IMPLEMENTATION_CHECKPOINT_COMMIT: &str = "";
+const LIVE_REGISTRATION_SHA256: &str =
+    "25f588be6ac63a2c07b69bc1ad153dc2545ac5d4faca1dd652b882b7b9a78553";
+const IMPLEMENTATION_CHECKPOINT_COMMIT: &str = "f4aaf857e2234b8b6c624aaff6f4f085f99986b5";
+const EVIDENCE_CHECKPOINT_COMMIT: &str = "15c4e449917a2346f6c13e98d12ccd97435df3c2";
+const IMPLEMENTATION_MACHINE_EVIDENCE_PATH: &str =
+    "internal/evidence/reports/2026-08-13-france-seedlink-documentation-v2-implementation.json";
+const IMPLEMENTATION_MACHINE_EVIDENCE_SHA256: &str =
+    "cc9dac1a3cb8485148b07afaf81ca3a9aa635530225714d133a40c5995cc6760";
+const IMPLEMENTATION_HUMAN_EVIDENCE_PATH: &str =
+    "internal/evidence/reports/2026-08-13-france-seedlink-documentation-v2-implementation.md";
+const IMPLEMENTATION_HUMAN_EVIDENCE_SHA256: &str =
+    "7b54edd71d835b8696847d8a4f661e1a0db055e4dc53627a449e6207c1fd114a";
 const DECISION_COMMIT: &str = "c013e4089aca36b28997c8e682993c76aca6692e";
 const PREDECESSOR_RESULT_COMMIT: &str = "fa6cbe1249d9aaba9be9bbac0c09ad0c47c4c305";
 const PREDECESSOR_RESULT_SHA256: &str =
@@ -1274,11 +1284,27 @@ struct LiveRegistration {
     maximum_retrievals: u8,
     decision_commit: String,
     implementation_checkpoint_commit: String,
+    implementation_evidence: ImplementationEvidence,
     immutable_predecessor: Predecessor,
     source: RegisteredSource,
     outputs: RegisteredOutputs,
     request: RegisteredRequest,
     qualification: Qualification,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImplementationEvidence {
+    checkpoint_commit: String,
+    machine_path: String,
+    machine_bytes: u64,
+    machine_sha256: String,
+    human_path: String,
+    human_bytes: u64,
+    human_sha256: String,
+    clean_gate_passed: bool,
+    nextest_tests_passed: u16,
+    nextest_tests_skipped: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1368,10 +1394,11 @@ fn load_live_registration(root: &Path, path: &Path) -> Result<ValidatedRegistrat
     let document: LiveRegistration = serde_json::from_slice(&bytes).map_err(|source| {
         TaskError::Audit(format!("parse live documentation registration: {source}"))
     })?;
-    validate_live_registration(document)
+    validate_live_registration(root, document)
 }
 
 fn validate_live_registration(
+    root: &Path,
     registration: LiveRegistration,
 ) -> Result<ValidatedRegistration, TaskError> {
     if registration.schema_version != LIVE_REGISTRATION_SCHEMA_VERSION
@@ -1381,6 +1408,17 @@ fn validate_live_registration(
         || registration.maximum_retrievals != 1
         || registration.decision_commit != DECISION_COMMIT
         || registration.implementation_checkpoint_commit != IMPLEMENTATION_CHECKPOINT_COMMIT
+        || registration.implementation_evidence.checkpoint_commit != EVIDENCE_CHECKPOINT_COMMIT
+        || registration.implementation_evidence.machine_path != IMPLEMENTATION_MACHINE_EVIDENCE_PATH
+        || registration.implementation_evidence.machine_bytes != 4_133
+        || registration.implementation_evidence.machine_sha256
+            != IMPLEMENTATION_MACHINE_EVIDENCE_SHA256
+        || registration.implementation_evidence.human_path != IMPLEMENTATION_HUMAN_EVIDENCE_PATH
+        || registration.implementation_evidence.human_bytes != 7_743
+        || registration.implementation_evidence.human_sha256 != IMPLEMENTATION_HUMAN_EVIDENCE_SHA256
+        || !registration.implementation_evidence.clean_gate_passed
+        || registration.implementation_evidence.nextest_tests_passed != 154
+        || registration.implementation_evidence.nextest_tests_skipped != 0
         || registration.immutable_predecessor.result_commit != PREDECESSOR_RESULT_COMMIT
         || registration.immutable_predecessor.result_sha256 != PREDECESSOR_RESULT_SHA256
         || !registration.immutable_predecessor.authority_consumed
@@ -1421,6 +1459,7 @@ fn validate_live_registration(
             "live documentation registration differs from the compiled contract".to_owned(),
         ));
     }
+    validate_implementation_evidence(root, &registration.implementation_evidence)?;
     let registered_at = OffsetDateTime::parse(&registration.registered_at_utc, &Rfc3339)
         .map_err(|source| TaskError::Audit(format!("parse registration start: {source}")))?;
     let expires_at = OffsetDateTime::parse(&registration.expires_at_utc, &Rfc3339)
@@ -1435,6 +1474,35 @@ fn validate_live_registration(
         expires_at,
         outputs: registration.outputs,
     })
+}
+
+fn validate_implementation_evidence(
+    root: &Path,
+    evidence: &ImplementationEvidence,
+) -> Result<(), TaskError> {
+    for (path, expected_bytes, expected_sha256) in [
+        (
+            IMPLEMENTATION_MACHINE_EVIDENCE_PATH,
+            evidence.machine_bytes,
+            IMPLEMENTATION_MACHINE_EVIDENCE_SHA256,
+        ),
+        (
+            IMPLEMENTATION_HUMAN_EVIDENCE_PATH,
+            evidence.human_bytes,
+            IMPLEMENTATION_HUMAN_EVIDENCE_SHA256,
+        ),
+    ] {
+        let bytes = read_bounded_file(&root.join(path), 65_536)?;
+        let actual_bytes = u64::try_from(bytes.len()).map_err(|_| {
+            TaskError::Audit("implementation evidence length does not fit u64".to_owned())
+        })?;
+        if actual_bytes != expected_bytes || sha256_hex(&bytes) != expected_sha256 {
+            return Err(TaskError::Audit(format!(
+                "implementation evidence `{path}` differs from its registered checkpoint"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn worktree_is_clean(root: &Path) -> Result<bool, TaskError> {
@@ -1465,8 +1533,9 @@ mod tests {
         MAXIMUM_HEADER_BYTES, MAXIMUM_HEADER_FIELDS, PhaseTimings, RegisteredOutputs, SOURCE_ID,
         TEMPORARY_SCHEMA_VERSION, TRANSPORT_FILE_NAME, TransportRecord, URL, ValidatedRegistration,
         ensure_registration_active, evaluate_response, execute_and_write, is_lowercase_sha256,
-        parse_response_bytes, run_fixture, run_live, validate_failed_http, validate_live_transport,
-        validate_phase_timings, validate_written_output, worktree_is_clean,
+        load_live_registration, parse_response_bytes, run_fixture, run_live, validate_failed_http,
+        validate_live_transport, validate_phase_timings, validate_written_output,
+        worktree_is_clean,
     };
     use crate::provider_audit::http1::ResponseLimits;
     use crate::provider_audit::https::PhaseTiming;
@@ -1923,10 +1992,59 @@ mod tests {
     }
 
     #[test]
-    fn live_entry_is_ineligible_before_registration_integration() {
+    fn frozen_live_registration_matches_the_compiled_contract() {
+        let root = root();
+        let registration = load_live_registration(&root, &root.join(super::LIVE_REGISTRATION_PATH))
+            .expect("frozen live registration must match code and implementation evidence");
+        assert_eq!(
+            registration.outputs.temporary_directory,
+            "target/france-seedlink-documentation-clarification-v2"
+        );
+    }
+
+    #[test]
+    fn frozen_live_registration_rejects_changed_implementation_evidence() {
+        let root = root();
+        let repository = tempfile::Builder::new()
+            .prefix("france-doc-v2-evidence-")
+            .tempdir_in(root.join("target"))
+            .expect("target must accept a temporary evidence repository");
+        let temporary_root = repository.path();
+        for relative in [
+            super::LIVE_REGISTRATION_PATH,
+            super::IMPLEMENTATION_MACHINE_EVIDENCE_PATH,
+            super::IMPLEMENTATION_HUMAN_EVIDENCE_PATH,
+        ] {
+            let destination = temporary_root.join(relative);
+            fs::create_dir_all(
+                destination
+                    .parent()
+                    .expect("fixture path must have a parent"),
+            )
+            .expect("temporary evidence parent must be creatable");
+            fs::copy(root.join(relative), destination)
+                .expect("registered evidence fixture must be copied exactly");
+        }
+        fs::write(
+            temporary_root.join(super::IMPLEMENTATION_MACHINE_EVIDENCE_PATH),
+            b"changed",
+        )
+        .expect("test must corrupt the copied evidence");
+
+        assert!(
+            load_live_registration(
+                temporary_root,
+                &temporary_root.join(super::LIVE_REGISTRATION_PATH)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn live_entry_rejects_an_unregistered_output_before_network() {
         let root = root();
         let (_parent, output) = fixture_output(&root);
-        let result = run_live(
+        let error = run_live(
             &root,
             [
                 OsString::from("--registration"),
@@ -1935,8 +2053,12 @@ mod tests {
                 output.as_os_str().to_owned(),
             ]
             .into_iter(),
+        )
+        .expect_err("an unregistered output must stop live execution");
+        assert_eq!(
+            error.to_string(),
+            "temporary output differs from the exact registered path"
         );
-        assert!(result.is_err());
         assert!(!output.exists());
     }
 }
