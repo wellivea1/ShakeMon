@@ -1,0 +1,4 @@
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+NZ|GN03|20|BNZ|-43.000000|172.000000|12.0|0.0|0.0|-90.0|Synthetic strong-motion sensor|4.0|1.0|m/s**2|50.0|2025-01-01T00:00:00|
+NZ|GN03|20|BN1|-43.000000|172.000000|12.0|0.0|10.0|0.0|Synthetic strong-motion sensor|4.0|1.0|m/s**2|50.0|2025-01-01T00:00:00|
+NZ|GN03|20|BN2|-43.000000|172.000000|12.0|0.0|100.0|0.0|Synthetic strong-motion sensor|4.0|1.0|m/s**2|50.0|2025-01-01T00:00:00|

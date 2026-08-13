@@ -1,0 +1,5 @@
+# project-authored FDSN suffix-free fixture
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime
+NZ|GN01|00|BHZ|-41.000000|174.000000|100.0|0.0|0.0|-90.0|Synthetic broadband sensor|1.0|1.0|counts|50.0|2026-01-01|
+NZ|GN01|00|BHN|-41.000000|174.000000|100.0|0.0|0.0|0.0|Synthetic broadband sensor|1.0|1.0|counts|50.0|2026-01-01T00:00:00.1|
+NZ|GN01|00|BHE|-41.000000|174.000000|100.0|0.0|90.0|0.0|Synthetic broadband sensor|1.0|1.0|counts|50.0|2026-01-01T00:00:00.123456|

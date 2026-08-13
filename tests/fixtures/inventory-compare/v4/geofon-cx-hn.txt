@@ -1,0 +1,4 @@
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime
+CX|CX03|10|HNZ|-23.000000|-69.500000|750.0|0.0|0.0|-90.0|Synthetic accelerometer|3.0|1.0|m/s**2|200.0|2025-01-01T00:00:00.123456|
+CX|CX03|10|HN1|-23.000000|-69.500000|750.0|0.0|5.0|0.0|Synthetic accelerometer|3.0|1.0|m/s**2|200.0|2025-01-01T00:00:00.123456|
+CX|CX03|10|HN2|-23.000000|-69.500000|750.0|0.0|95.0|0.0|Synthetic accelerometer|3.0|1.0|m/s**2|200.0|2025-01-01T00:00:00.123456|

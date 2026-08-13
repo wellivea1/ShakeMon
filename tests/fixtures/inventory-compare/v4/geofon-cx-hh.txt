@@ -1,0 +1,4 @@
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+CX|CX02|00|HHZ|-22.000000|-70.000000|500.0|0.0|0.0|-90.0|Synthetic high-gain sensor|2.0|1.0|counts|100.0|2025-01-01T00:00:00|
+CX|CX02|00|HHN|-22.000000|-70.000000|500.0|0.0|0.0|0.0|Synthetic high-gain sensor|2.0|1.0|counts|100.0|2025-01-01T00:00:00.1|
+CX|CX02|00|HHE|-22.000000|-70.000000|500.0|0.0|90.0|0.0|Synthetic high-gain sensor|2.0|1.0|counts|100.0|2025-01-01T00:00:00.12|

@@ -1,0 +1,4 @@
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+CX|CX03|10|BNZ|-23.000000|-69.500000|750.0|0.0|0.0|-90.0|Synthetic strong-motion sensor|3.0|1.0|unreviewed-unit|50.0|2025-01-01T00:00:00|
+CX|CX03|10|BN1|-23.000000|-69.500000|750.0|0.0|5.0|0.0|Synthetic strong-motion sensor|3.0|1.0|unreviewed-unit|50.0|2025-01-01T00:00:00.1234|
+CX|CX03|10|BN2|-23.000000|-69.500000|750.0|0.0|95.0|0.0|Synthetic strong-motion sensor|3.0|1.0|unreviewed-unit|50.0|2025-01-01T00:00:00.12345|

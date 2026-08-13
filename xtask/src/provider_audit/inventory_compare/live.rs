@@ -93,7 +93,7 @@ const EXPECTED_SOURCE_DOCUMENTS: [ExpectedSourceDocument; 8] = [
 ];
 
 pub(super) fn run(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
-    if arguments.registration == root.join(successor::REGISTRATION_PATH) {
+    if successor::accepts_registration(root, &arguments.registration) {
         return successor::run_live(root, arguments);
     }
     let registration = load_registration(root, &arguments.registration)?;
@@ -140,8 +140,8 @@ pub(super) fn run(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
     }
 }
 
-pub(super) fn successor_registration_path() -> &'static str {
-    successor::REGISTRATION_PATH
+pub(super) fn is_successor_registration(root: &Path, path: &Path) -> bool {
+    successor::accepts_registration(root, path)
 }
 
 pub(super) fn run_successor_fixture(root: &Path, arguments: Arguments) -> Result<(), TaskError> {
