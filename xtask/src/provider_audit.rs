@@ -23,6 +23,7 @@ use self::parser::{
 use crate::TaskError;
 
 mod documentation;
+mod france_streams_info;
 pub(crate) mod http1;
 pub(crate) mod https;
 pub(crate) mod inventory_compare;
@@ -63,6 +64,10 @@ pub(crate) fn run(
         "france-doc-clarification-v2-fixture" => documentation::run_fixture(root, arguments),
         "france-seedlink-identity-v1" => seedlink_identity::run_live(root, arguments),
         "france-seedlink-identity-v1-fixture" => seedlink_identity::run_fixture(root, arguments),
+        "france-seedlink-streams-info-v1" => france_streams_info::run_live(root, arguments),
+        "france-seedlink-streams-info-v1-fixture" => {
+            france_streams_info::run_fixture(root, arguments)
+        }
         "earthscope-preflight" => {
             let output = output_argument(root, arguments)?;
             run_earthscope_preflight(&output)
