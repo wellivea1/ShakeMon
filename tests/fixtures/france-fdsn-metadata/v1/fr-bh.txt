@@ -1,0 +1,4 @@
+# Project-authored synthetic FR broadband metadata fixture.
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime
+FR|SYN01|00|BHZ|45.1000|2.2000|420.0|0.0|0.0|-90.0|Synthetic broadband sensor|1.0|1.0|count|20.0|2026-08-11T00:00:00|2026-08-14T00:00:00
+FR|SYN01|00|BHN|45.1000|2.2000|420.0|0.0|0.0|0.0|Synthetic broadband sensor|1.0|1.0|count|20.0|2026-08-11T00:00:00|2026-08-14T00:00:00

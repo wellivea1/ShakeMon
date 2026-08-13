@@ -1,0 +1,5 @@
+# Project-authored synthetic RA accelerometric metadata fixture.
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime
+RA|SYN03|10|HNZ|43.3000|5.4000|55.0|0.0|0.0|-90.0|Synthetic accelerometer|4.0|1.0|m/s2|100.0|2026-08-01T00:00:00.5|2026-08-31T23:59:59.5
+RA|SYN03|10|HNN|43.3000|5.4000|55.0|0.0|0.0|0.0|Synthetic accelerometer|4.0|1.0|m/s2|100.0|2026-08-01T00:00:00.5|2026-08-31T23:59:59.5
+RA|SYN03|10|HNE|43.3000|5.4000|55.0|0.0|90.0|0.0|Synthetic accelerometer|4.0|1.0|m/s2|100.0|2026-08-01T00:00:00.5|2026-08-31T23:59:59.5

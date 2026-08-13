@@ -1,0 +1,3 @@
+# Project-authored synthetic FR high-rate broadband metadata fixture.
+#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime
+FR|SYN02||HHZ|46.2000|3.3000|315.0|0.0|0.0|-90.0|Synthetic high-rate sensor|2.0|1.0|count|100.0|2026-08-12|2026-08-13T00:00:01
