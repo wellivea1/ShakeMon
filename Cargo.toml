@@ -25,6 +25,7 @@ eew-domain = { version = "=0.1.0", path = "crates/eew-domain" }
 hex = "0.4"
 httparse = "=1.10.1"
 proptest = "1.7"
+quick-xml = { version = "=0.41.0", default-features = false }
 rcgen = { version = "=0.14.8", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "=0.23.42", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "=0.7.0"

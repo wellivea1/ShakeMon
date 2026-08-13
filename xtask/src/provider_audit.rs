@@ -28,6 +28,7 @@ pub(crate) mod https;
 pub(crate) mod inventory_compare;
 pub(crate) mod parser;
 mod seedlink_identity;
+pub(crate) mod streams_xml;
 
 impl From<parser::ParseError> for TaskError {
     fn from(source: parser::ParseError) -> Self {

@@ -12,6 +12,7 @@ eew-capture.workspace = true
 eew-core.workspace = true
 hex.workspace = true
 httparse.workspace = true
+quick-xml.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
 serde.workspace = true

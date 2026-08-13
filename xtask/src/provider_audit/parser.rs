@@ -906,6 +906,7 @@ pub(crate) fn exercise_fuzz_input(data: &[u8]) {
 }
 
 fn exercise_one_input(data: &[u8]) {
+    super::streams_xml::exercise_fuzz_input(data);
     let station_required = data.first().is_some_and(|byte| byte & 1 == 1);
     let payload_limit = if data.get(1).is_some_and(|byte| byte & 1 == 1) {
         DATA_MAX_PAYLOAD_BYTES
@@ -987,7 +988,7 @@ fn observe_info_shape(info: &SeedLinkInfo) {
     }
 }
 
-fn decode_seed(data: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn decode_seed(data: &[u8]) -> Option<Vec<u8>> {
     decode_hex_seed(data).or_else(|| decode_repeat_seed(data))
 }
 

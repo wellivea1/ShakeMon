@@ -26,7 +26,7 @@ fn exercise_capture_manifest_fuzz_input(data: &[u8]) {
 const MAX_CORPUS_FILES_PER_TARGET: usize = 128;
 const MAX_ENCODED_SEED_BYTES: usize = 524_292;
 const MUTATION_POSITIONS: usize = 32;
-const PROVIDER_AUDIT_CORPUS_FILES: [&str; 30] = [
+const PROVIDER_AUDIT_CORPUS_FILES: [&str; 44] = [
     "greeting-bare-lf",
     "greeting-control",
     "greeting-valid-v3",
@@ -56,6 +56,20 @@ const PROVIDER_AUDIT_CORPUS_FILES: [&str; 30] = [
     "ringserver-info-error-channel",
     "ringserver-info-valid-final",
     "ringserver-info-valid-multipart",
+    "ringserver-streams-composed-valid",
+    "ringserver-streams-xml-attribute-order",
+    "ringserver-streams-xml-bad-declaration",
+    "ringserver-streams-xml-bad-entity",
+    "ringserver-streams-xml-bad-time",
+    "ringserver-streams-xml-doctype",
+    "ringserver-streams-xml-duplicate-station",
+    "ringserver-streams-xml-duplicate-stream",
+    "ringserver-streams-xml-invalid-utf8",
+    "ringserver-streams-xml-oversize",
+    "ringserver-streams-xml-stream-start-end",
+    "ringserver-streams-xml-text",
+    "ringserver-streams-xml-valid-empty",
+    "ringserver-streams-xml-valid-station",
     "station-valid",
 ];
 const INVENTORY_TEXT_CORPUS_FILES: [&str; 19] = [

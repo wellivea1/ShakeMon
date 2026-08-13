@@ -3220,12 +3220,12 @@ mod tests {
         FIXTURE_EXECUTION_MODE, FixtureTransport, ImplementationEvidenceDocument,
         ImplementationFileEvidence, ImplementationGateEvidence, LINEAGE_V3, LINEAGE_V4, LiveClock,
         ManualClock, Observation, Qualification, REGISTRATION_SHA256, REQUESTS, REQUESTS_V4,
-        ROOT_MANIFEST_SHA256, Registration, SUCCESSOR_SOURCE_PATH, SourceReviewDocument,
-        SourceReviewEntry, SuccessorAttempt, SuccessorTransport, XTASK_MANIFEST_SHA256, execute,
-        http_response, parse_response_bytes, validate_dependency_contract,
-        validate_dependency_contract_files, validate_implementation_evidence_document,
-        validate_observation, validate_observation_bytes, validate_source_review_document,
-        write_observation,
+        ROOT_MANIFEST_SHA256, ROOT_MANIFEST_SHA256_V4, Registration, SUCCESSOR_SOURCE_PATH,
+        SourceReviewDocument, SourceReviewEntry, SuccessorAttempt, SuccessorTransport,
+        XTASK_MANIFEST_SHA256, XTASK_MANIFEST_SHA256_V4, execute, http_response,
+        parse_response_bytes, validate_dependency_contract, validate_dependency_contract_files,
+        validate_implementation_evidence_document, validate_observation,
+        validate_observation_bytes, validate_source_review_document, write_observation,
     };
     use crate::provider_audit::inventory_compare::{GitState, http1::ResponseLimits, sha256_hex};
 
@@ -3494,10 +3494,22 @@ mod tests {
     }
 
     #[test]
-    fn version_4_registration_and_suffix_free_requests_are_frozen() {
+    fn version_4_consumed_registration_and_suffix_free_requests_are_frozen() {
         let root = root();
         let registration = registration_for(&LINEAGE_V4);
         assert_eq!(registration.sha256, LINEAGE_V4.registration_sha256);
+        assert_eq!(
+            [
+                ROOT_MANIFEST_SHA256_V4,
+                CARGO_LOCK_SHA256,
+                XTASK_MANIFEST_SHA256_V4,
+            ],
+            [
+                "8860123223cf2adff96d170756002e289db74dbd3a385898052374b6927274d3",
+                "bab0080c3de55c1ba347a7037d98c84e4e4aaf04258e669ca1781b534654a0a7",
+                "d5252229512af32a8abf5ac73e5f2cce26131c80667a9cd46c513fab89c5c9f7",
+            ]
+        );
         assert_eq!(REQUESTS_V4.len(), 8);
         assert_eq!(LINEAGE_V4.expected_source_documents.len(), 10);
         let unique = REQUESTS_V4
@@ -3519,8 +3531,7 @@ mod tests {
                 .iter()
                 .all(|request| request.expected.url.contains("%3A00Z"))
         );
-        validate_dependency_contract(&root, &LINEAGE_V4)
-            .expect("version-4 dependency contract must match");
+        assert!(validate_dependency_contract(&root, &LINEAGE_V4).is_err());
     }
 
     #[test]
