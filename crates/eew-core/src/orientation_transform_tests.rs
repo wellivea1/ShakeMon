@@ -16,13 +16,18 @@ use crate::{
     CanonicalOrientationConfig, CanonicalOrientationDesign, CanonicalOrientationError,
     CanonicalOrientationUnavailableReason, CausalPassbandConfig, CausalResamplingAnalyzer,
     CausalResamplingComponentWindow, CausalResamplingConfig, CausalResponseCorrectionAnalyzer,
-    ComponentAssembler, ComponentAssemblyConfig, ComponentCoherenceAnalyzer,
-    ComponentCoherenceAvailability, ComponentCoherenceAxis, ComponentCoherenceConfig,
-    ComponentCoherenceContinuity, ComponentCoherenceError, ComponentCoherenceResetReason,
-    ComponentCoherenceUnavailableReason, ComponentCoherenceUseRecommendation,
-    OrientationInputRowHandedness, OrientationMetadataUncertainty,
-    OrientationMetadataUncertaintyReason, ResamplingContinuity, WaveformHealthAnalyzer,
-    WaveformHealthConfig, normalization::normalize_admitted_waveform,
+    CommonModeCauseAttribution, ComponentAssembler, ComponentAssemblyConfig,
+    ComponentCoherenceAnalyzer, ComponentCoherenceAvailability, ComponentCoherenceAxis,
+    ComponentCoherenceConfig, ComponentCoherenceContinuity, ComponentCoherenceError,
+    ComponentCoherenceResetReason, ComponentCoherenceUnavailableReason,
+    ComponentCoherenceUseRecommendation, HealthDependencyIdentity,
+    InfrastructureIndependenceAssessment, OrientationInputRowHandedness,
+    OrientationMetadataUncertainty, OrientationMetadataUncertaintyReason,
+    RegisteredStationPathExposure, ResamplingContinuity, SharedInfrastructureDependency,
+    SharedInfrastructureDependencyKind, StationHealthRegistration,
+    StationProviderHealthAggregationAnalyzer, StationProviderHealthAggregationConfig,
+    StationProviderHealthAggregationError, WaveformHealthAnalyzer, WaveformHealthConfig,
+    WaveformHealthLevel, normalization::normalize_admitted_waveform,
 };
 
 #[derive(Clone, Copy)]
@@ -249,7 +254,7 @@ fn response_xml() -> &'static str {
     </Response>"#
 }
 
-fn stationxml(specs: &[AxisSpec]) -> String {
+fn stationxml_for_station(specs: &[AxisSpec], station: &str) -> String {
     let channels = specs
         .iter()
         .map(|spec| {
@@ -271,7 +276,7 @@ fn stationxml(specs: &[AxisSpec]) -> String {
 <FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
   <Source>canonical-orientation-fixture</Source><Created>2026-08-14T02:00:00Z</Created>
   <Network code="XF" startDate="2020-01-01T00:00:00Z">
-    <Station code="DIF01" startDate="2020-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2020-01-01T00:00:00Z">
       <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
       <Site><Name>Fixture</Name></Site>{channels}
     </Station>
@@ -281,8 +286,15 @@ fn stationxml(specs: &[AxisSpec]) -> String {
 }
 
 fn snapshot(specs: &[AxisSpec]) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    snapshot_for_station(specs, "DIF01")
+}
+
+fn snapshot_for_station(
+    specs: &[AxisSpec],
+    station: &str,
+) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
     Ok(admit_stationxml(
-        stationxml(specs).as_bytes(),
+        stationxml_for_station(specs, station).as_bytes(),
         metadata_provenance()?,
         StationXmlLimits::default(),
     )?)
@@ -292,8 +304,16 @@ fn normalized_record(
     metadata: &AdmittedStationXmlSnapshot,
     spec: &RecordSpec,
 ) -> Result<crate::NormalizedWaveformRecord, Box<dyn Error>> {
+    normalized_record_for_station(metadata, spec, "DIF01")
+}
+
+fn normalized_record_for_station(
+    metadata: &AdmittedStationXmlSnapshot,
+    spec: &RecordSpec,
+    station: &str,
+) -> Result<crate::NormalizedWaveformRecord, Box<dyn Error>> {
     let record = MseedRecord::new_v3()
-        .with_nslc("XF", "DIF01", "00", spec.channel)
+        .with_nslc("XF", station, "00", spec.channel)
         .with_start_time(NanoTime {
             year: 2026,
             day: 226,
@@ -307,13 +327,13 @@ fn normalized_record(
         .with_samples(Samples::Double(spec.samples.clone()));
     let bytes = encode(&record)?;
     let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
-    let subscription = "SEEDLINK:XF_DIF01:00HH?.D";
+    let subscription = format!("SEEDLINK:XF_{station}:00HH?.D");
     let raw_transport = RawRecordMetadata::new(
         RecordIdentity::new(
             ProviderId::new("waveform-provider")?,
             EndpointId::new("waveform-endpoint")?,
             TransportSessionId::new("waveform-session")?,
-            SourceIdentity::new(subscription, subscription)?,
+            SourceIdentity::new(&subscription, &subscription)?,
             RecordSequence::new(spec.sequence)?,
         ),
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
@@ -372,10 +392,18 @@ fn resampled_window(
     metadata_specs: &[AxisSpec],
     records: Vec<RecordSpec>,
 ) -> Result<CausalResamplingComponentWindow, Box<dyn Error>> {
-    let metadata = snapshot(metadata_specs)?;
+    resampled_window_for_station(metadata_specs, records, "DIF01")
+}
+
+fn resampled_window_for_station(
+    metadata_specs: &[AxisSpec],
+    records: Vec<RecordSpec>,
+    station: &str,
+) -> Result<CausalResamplingComponentWindow, Box<dyn Error>> {
+    let metadata = snapshot_for_station(metadata_specs, station)?;
     let records = records
         .iter()
-        .map(|record| normalized_record(&metadata, record))
+        .map(|record| normalized_record_for_station(&metadata, record, station))
         .collect::<Result<Vec<_>, _>>()?;
     let mut assembler =
         ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 24, 16, 48, 128)?);
@@ -533,6 +561,26 @@ fn coherence_coefficients(
     }
 }
 
+fn coherence_product_for_station(
+    station: &str,
+    canonical: &[Vec<f64>; 3],
+) -> Result<crate::ComponentCoherenceWindow, Box<dyn Error>> {
+    let oriented = oriented_product_for_station(&IDENTITY_AXES, canonical, station)?;
+    let mut analyzer =
+        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 8, 512)?);
+    Ok(analyzer.process_window(&oriented)?)
+}
+
+fn aggregation_health(
+    coherence: &crate::ComponentCoherenceWindowSummary,
+) -> &crate::HealthAssessedComponentWindowSummary {
+    &coherence
+        .orientation_window
+        .resampling_window
+        .correction_window
+        .health_assessed_window
+}
+
 #[test]
 fn complete_numeric_label_product_is_exact_value_free_and_repeatable() -> Result<(), Box<dyn Error>>
 {
@@ -626,8 +674,16 @@ fn oriented_product(
     specs: &[AxisSpec; 3],
     canonical: &[Vec<f64>; 3],
 ) -> Result<crate::CanonicalOrientationComponentWindow, Box<dyn Error>> {
+    oriented_product_for_station(specs, canonical, "DIF01")
+}
+
+fn oriented_product_for_station(
+    specs: &[AxisSpec; 3],
+    canonical: &[Vec<f64>; 3],
+    station: &str,
+) -> Result<crate::CanonicalOrientationComponentWindow, Box<dyn Error>> {
     let sensors = sensor_series(specs, canonical)?;
-    let window = resampled_window(specs, records_for_series(specs, sensors))?;
+    let window = resampled_window_for_station(specs, records_for_series(specs, sensors), station)?;
     let mut analyzer = CanonicalOrientationAnalyzer::new(CanonicalOrientationConfig::bounded());
     Ok(analyzer.process_window(&window)?)
 }
@@ -1301,5 +1357,295 @@ fn component_coherence_basis_change_is_an_explicit_atomic_reset() -> Result<(), 
         ComponentCoherenceAvailability::Available { .. }
     ));
     assert_eq!(analyzer.statistics().state_resets, 1);
+    Ok(())
+}
+
+#[test]
+fn station_provider_aggregation_exposes_current_missing_stale_and_common_mode_observations()
+-> Result<(), Box<dyn Error>> {
+    let zeros = [vec![0.0; 320], vec![0.0; 320], vec![0.0; 320]];
+    let first = coherence_product_for_station("DIF01", &zeros)?;
+    let second = coherence_product_for_station("DIF02", &zeros)?;
+    let third = coherence_product_for_station("DIF03", &proportional_series(160))?;
+    let first_health = aggregation_health(first.summary());
+    let second_health = aggregation_health(second.summary());
+    let third_health = aggregation_health(third.summary());
+    assert_eq!(
+        first_health.station_health.level,
+        WaveformHealthLevel::Ineligible
+    );
+    assert_eq!(
+        second_health.station_health.level,
+        WaveformHealthLevel::Ineligible
+    );
+
+    let shared_power = SharedInfrastructureDependency::new(
+        SharedInfrastructureDependencyKind::Power,
+        "power-domain-a",
+    )?;
+    let registrations = vec![
+        StationHealthRegistration::from_group(
+            &first_health.component_window.group,
+            vec![shared_power.clone()],
+        )?,
+        StationHealthRegistration::from_group(
+            &second_health.component_window.group,
+            vec![shared_power.clone()],
+        )?,
+        StationHealthRegistration::from_group(&third_health.component_window.group, vec![])?,
+    ];
+    let config = StationProviderHealthAggregationConfig::new(1_000_000, 8, 4, 64)?;
+    let mut analyzer = StationProviderHealthAggregationAnalyzer::new(config, registrations)?;
+
+    let first_snapshot = analyzer.process_observation(
+        MonotonicTimestamp::from_nanos(10_000_000),
+        first_health,
+        Some(first.summary()),
+    )?;
+    assert_eq!(first_snapshot.overall_counts.expected_paths, 3);
+    assert_eq!(first_snapshot.overall_counts.current_paths, 1);
+    assert_eq!(first_snapshot.overall_counts.never_observed_paths, 2);
+
+    let current = analyzer.process_observation(
+        MonotonicTimestamp::from_nanos(10_500_000),
+        second_health,
+        Some(second.summary()),
+    )?;
+    assert_eq!(current.overall_counts.current_paths, 2);
+    assert_eq!(current.overall_counts.never_observed_paths, 1);
+    assert_eq!(current.overall_counts.ineligible_current_paths, 2);
+    assert_eq!(current.overall_counts.excluded_current_paths, 2);
+    assert_eq!(
+        current.overall_counts.correlation_unavailable_current_paths,
+        2
+    );
+    assert_eq!(
+        current
+            .registered_paths
+            .iter()
+            .filter(|path| matches!(path.exposure, RegisteredStationPathExposure::Current { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        current
+            .registered_paths
+            .iter()
+            .filter(|path| matches!(path.exposure, RegisteredStationPathExposure::NeverObserved))
+            .count(),
+        1
+    );
+
+    let power_identity = HealthDependencyIdentity::SharedInfrastructure {
+        dependency: shared_power,
+    };
+    let power = current
+        .dependencies
+        .iter()
+        .find(|summary| summary.dependency == power_identity)
+        .expect("declared power dependency is aggregated");
+    assert_eq!(power.counts.expected_paths, 2);
+    assert_eq!(power.counts.current_paths, 2);
+    assert_eq!(power.expected_unique_stations, 2);
+    assert_eq!(power.current_unique_stations, 2);
+    assert_eq!(power.degraded_or_ineligible_current_unique_stations, 2);
+    assert!(power.multiple_station_degradation_observed);
+    assert!(power.complete_current_exposure);
+    assert_eq!(
+        power.cause_attribution,
+        CommonModeCauseAttribution::NotInferredObservationOnly
+    );
+    assert_eq!(
+        power.independence,
+        InfrastructureIndependenceAssessment::UnavailableRequiresReviewedDependencyModel
+    );
+    assert!(!power.automatic_weight_change);
+    assert!(!power.numeric_station_weight_emitted);
+    assert!(current.multiple_station_degradation_dependency_groups >= 1);
+    assert!(!current.waveform_correlation_used_to_infer_dependencies);
+    assert!(!current.automatic_weight_change);
+    assert!(!current.numeric_station_weight_emitted);
+    assert!(!current.sample_values_displayed);
+    let serialized = serde_json::to_string(&current)?;
+    assert!(!serialized.contains("original_sample_bits_sha256"));
+    assert!(!serialized.contains(r#""values""#));
+
+    let stale = analyzer.advance_clock(MonotonicTimestamp::from_nanos(11_500_001))?;
+    assert_eq!(stale.overall_counts.current_paths, 0);
+    assert_eq!(stale.overall_counts.stale_paths, 2);
+    assert_eq!(stale.overall_counts.never_observed_paths, 1);
+    assert_eq!(stale.multiple_station_degradation_dependency_groups, 0);
+    assert!(stale.dependencies.iter().all(|dependency| {
+        !dependency.multiple_station_degradation_observed && dependency.current_unique_stations == 0
+    }));
+
+    analyzer.reset()?;
+    let reset = analyzer.advance_clock(MonotonicTimestamp::from_nanos(11_500_001))?;
+    assert!(reset.state_reset);
+    assert_eq!(reset.overall_counts.never_observed_paths, 3);
+    assert_eq!(analyzer.statistics().tracked_latest_observations, 0);
+    assert_eq!(analyzer.statistics().state_resets_reported, 1);
+    Ok(())
+}
+
+#[test]
+fn station_provider_aggregation_registry_lineage_and_clock_failures_are_atomic()
+-> Result<(), Box<dyn Error>> {
+    let zeros = [vec![0.0; 320], vec![0.0; 320], vec![0.0; 320]];
+    let first = coherence_product_for_station("DIF01", &zeros)?;
+    let second = coherence_product_for_station("DIF02", &zeros)?;
+    let first_health = aggregation_health(first.summary());
+    let second_health = aggregation_health(second.summary());
+    let power = SharedInfrastructureDependency::new(
+        SharedInfrastructureDependencyKind::Power,
+        "power-domain-a",
+    )?;
+    let clock = SharedInfrastructureDependency::new(
+        SharedInfrastructureDependencyKind::Clock,
+        "clock-domain-a",
+    )?;
+    let mut ordered = StationHealthRegistration::from_group(
+        &first_health.component_window.group,
+        vec![clock.clone(), power.clone()],
+    )?;
+    let canonical = ordered.clone();
+    ordered.declared_shared_dependencies.reverse();
+    let config = StationProviderHealthAggregationConfig::new(1_000_000, 4, 4, 32)?;
+    let ordered_analyzer =
+        StationProviderHealthAggregationAnalyzer::new(config, vec![ordered.clone()])?;
+    let canonical_analyzer =
+        StationProviderHealthAggregationAnalyzer::new(config, vec![canonical.clone()])?;
+    assert_eq!(
+        ordered_analyzer.registry_sha256(),
+        canonical_analyzer.registry_sha256()
+    );
+
+    let mut duplicate_dependency = canonical.clone();
+    duplicate_dependency
+        .declared_shared_dependencies
+        .push(clock.clone());
+    assert!(matches!(
+        StationProviderHealthAggregationAnalyzer::new(config, vec![duplicate_dependency]),
+        Err(StationProviderHealthAggregationError::DuplicateDeclaredDependency { .. })
+    ));
+    assert!(matches!(
+        StationHealthRegistration::from_group(
+            &first_health.component_window.group,
+            vec![power.clone(), power.clone()]
+        ),
+        Err(StationProviderHealthAggregationError::DuplicateDeclaredDependency { .. })
+    ));
+
+    let second_registration =
+        StationHealthRegistration::from_group(&second_health.component_window.group, vec![])?;
+    assert!(matches!(
+        StationProviderHealthAggregationAnalyzer::new(
+            StationProviderHealthAggregationConfig::new(1_000_000, 1, 4, 32)?,
+            vec![canonical.clone(), second_registration.clone()]
+        ),
+        Err(
+            StationProviderHealthAggregationError::RegisteredPathCapacityExceeded {
+                capacity: 1,
+                ..
+            }
+        )
+    ));
+    assert!(matches!(
+        StationProviderHealthAggregationAnalyzer::new(
+            StationProviderHealthAggregationConfig::new(1_000_000, 4, 1, 32)?,
+            vec![canonical.clone()]
+        ),
+        Err(
+            StationProviderHealthAggregationError::DeclaredDependencyCapacityExceeded {
+                maximum: 1,
+                ..
+            }
+        )
+    ));
+    let no_declared =
+        StationHealthRegistration::from_group(&first_health.component_window.group, vec![])?;
+    assert!(matches!(
+        StationProviderHealthAggregationAnalyzer::new(
+            StationProviderHealthAggregationConfig::new(1_000_000, 4, 4, 1)?,
+            vec![no_declared.clone()]
+        ),
+        Err(
+            StationProviderHealthAggregationError::DependencyGroupCapacityExceeded {
+                capacity: 1,
+                ..
+            }
+        )
+    ));
+    assert!(matches!(
+        StationProviderHealthAggregationAnalyzer::new(
+            config,
+            vec![no_declared.clone(), no_declared.clone()]
+        ),
+        Err(StationProviderHealthAggregationError::DuplicateRegistration { .. })
+    ));
+
+    let mut analyzer = StationProviderHealthAggregationAnalyzer::new(config, vec![canonical])?;
+    let pristine = analyzer.statistics();
+    assert!(matches!(
+        analyzer.process_observation(
+            MonotonicTimestamp::from_nanos(10_000_000),
+            first_health,
+            Some(second.summary())
+        ),
+        Err(StationProviderHealthAggregationError::CoherenceSummaryMismatch)
+    ));
+    assert_eq!(analyzer.statistics(), pristine);
+
+    let mut invalid_health = first_health.clone();
+    invalid_health.channels[0].capture_record_id.push('x');
+    assert!(matches!(
+        analyzer.process_observation(
+            MonotonicTimestamp::from_nanos(10_000_000),
+            &invalid_health,
+            None
+        ),
+        Err(StationProviderHealthAggregationError::HealthSummaryMismatch)
+    ));
+    assert_eq!(analyzer.statistics(), pristine);
+
+    let accepted = analyzer.process_observation(
+        MonotonicTimestamp::from_nanos(10_000_000),
+        first_health,
+        None,
+    )?;
+    assert_eq!(
+        accepted
+            .overall_counts
+            .correlation_not_supplied_current_paths,
+        1
+    );
+    let accepted_statistics = analyzer.statistics();
+    assert!(matches!(
+        analyzer.process_observation(
+            MonotonicTimestamp::from_nanos(10_500_000),
+            second_health,
+            Some(second.summary())
+        ),
+        Err(StationProviderHealthAggregationError::UnregisteredPath { .. })
+    ));
+    assert_eq!(analyzer.statistics(), accepted_statistics);
+    assert!(matches!(
+        analyzer.advance_clock(MonotonicTimestamp::from_nanos(9_999_999)),
+        Err(StationProviderHealthAggregationError::ProcessingClockMovedBackwards { .. })
+    ));
+    assert_eq!(analyzer.statistics(), accepted_statistics);
+
+    let replaced = analyzer.process_observation(
+        MonotonicTimestamp::from_nanos(10_500_000),
+        first_health,
+        Some(first.summary()),
+    )?;
+    assert_eq!(
+        replaced
+            .overall_counts
+            .correlation_unavailable_current_paths,
+        1
+    );
+    assert_eq!(analyzer.statistics().tracked_latest_observations, 1);
     Ok(())
 }

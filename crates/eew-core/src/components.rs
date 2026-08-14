@@ -179,6 +179,31 @@ impl ComponentGroupKey {
     pub fn channel_family(&self) -> &str {
         &self.channel_family
     }
+
+    #[must_use]
+    pub const fn waveform_provider(&self) -> &ProviderId {
+        &self.waveform_provider
+    }
+
+    #[must_use]
+    pub const fn waveform_endpoint(&self) -> &EndpointId {
+        &self.waveform_endpoint
+    }
+
+    #[must_use]
+    pub const fn metadata_snapshot_sha256(&self) -> ContentHash {
+        self.metadata_snapshot_sha256
+    }
+
+    #[must_use]
+    pub const fn metadata_provider(&self) -> &ProviderId {
+        &self.metadata_provider
+    }
+
+    #[must_use]
+    pub const fn metadata_endpoint(&self) -> &EndpointId {
+        &self.metadata_endpoint
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]

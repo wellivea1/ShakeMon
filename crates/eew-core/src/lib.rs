@@ -13,6 +13,7 @@ mod config;
 mod doctor;
 mod fixture;
 mod health;
+mod health_aggregation;
 mod normalization;
 mod orientation_transform;
 #[cfg(test)]
@@ -86,6 +87,24 @@ pub use fixture::{
     run_fixture_verify,
 };
 pub use health::{GroundworkHealth, HealthStatus};
+pub use health_aggregation::{
+    CommonModeCauseAttribution, ComponentCorrelationAggregationState,
+    DEFAULT_HEALTH_AGGREGATION_FRESHNESS_NANOS,
+    DEFAULT_HEALTH_AGGREGATION_MAX_DECLARED_DEPENDENCIES_PER_PATH,
+    DEFAULT_HEALTH_AGGREGATION_MAX_DEPENDENCY_GROUPS,
+    DEFAULT_HEALTH_AGGREGATION_MAX_REGISTERED_PATHS, DependencyHealthAggregateSummary,
+    HealthDependencyIdentity, HealthExposureCounts, InfrastructureIndependenceAssessment,
+    MAX_HEALTH_AGGREGATION_DECLARED_DEPENDENCIES_PER_PATH,
+    MAX_HEALTH_AGGREGATION_DEPENDENCY_GROUPS, MAX_HEALTH_AGGREGATION_FRESHNESS_NANOS,
+    MAX_HEALTH_AGGREGATION_REGISTERED_PATHS, MAX_SHARED_INFRASTRUCTURE_IDENTIFIER_BYTES,
+    PhysicalStationHealthAggregateSummary, PhysicalStationIdentity, RegisteredStationPathExposure,
+    RegisteredStationPathHealthSummary, STATION_PROVIDER_HEALTH_AGGREGATION_IDENTITY,
+    SharedInfrastructureDependency, SharedInfrastructureDependencyKind, StationHealthRegistration,
+    StationInstrumentPathIdentity, StationPathHealthObservationSummary,
+    StationProviderHealthAggregationAnalyzer, StationProviderHealthAggregationConfig,
+    StationProviderHealthAggregationError, StationProviderHealthAggregationSnapshot,
+    StationProviderHealthAggregationStatistics, StationProviderHealthAggregationTrigger,
+};
 pub use normalization::{
     InstrumentSensitivityBasis, JoinedChannelMetadata, MAX_SAMPLE_RATE_RELATIVE_ERROR,
     NonPhysicalReason, NormalizationError, NormalizedWaveformRecord, PhysicalSampleState,

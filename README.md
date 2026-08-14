@@ -214,7 +214,8 @@ cargo run -p eewctl -- --json waveform assemble \
   --correct-response \
   --resample-hz 50 \
   --orient-zne \
-  --component-coherence
+  --component-coherence \
+  --aggregate-health
 ```
 
 The command sorts independently verified captures by exact arrival UTC,
@@ -233,7 +234,7 @@ ineligible windows with structured reasons. Missing components never block an
 unrelated station. Pending records, tracked groups/streams, recent duplicate
 IDs, input count, and capture span are bounded.
 
-Assembly output schema version 7 also applies bounded causal digital-health
+Assembly output schema version 8 also applies bounded causal digital-health
 checks without changing the retained records. For miniSEED 2 it exposes the
 datalogger's amplifier-saturation, digitizer-clipping, spike, and questionable-
 time flags; miniSEED 3 reports those legacy flags as unavailable. Integer
@@ -401,6 +402,38 @@ so the only emitted recommendation is observation-only with no automatic
 weight change. The committed analytical and end-to-end cases are class-5
 synthetic/fault-injection evidence, not representative waveform validation or
 an operational station-quality decision.
+
+`--aggregate-health` is optional and requires `--component-coherence`. It
+builds a deterministic registry from the exact station-instrument paths
+observed in that bounded CLI run, retains one latest value-free health and
+correlation observation per path, and emits one final clock-tick snapshot.
+Every registered path is explicitly `current`, `stale`, or `never_observed`;
+the default freshness interval is 30 seconds of the versioned monotonic
+processing clock and is an engineering reference bound, not a provider SLO.
+Clock-only ticks make age transitions visible even when no new waveform
+arrives. Clock regression, lineage mismatch, unregistered input, and capacity
+errors fail atomically.
+
+The exact observation path preserves waveform provider and endpoint, FDSN
+network, station, location, two-character channel family, and metadata
+provider and endpoint. Aggregation by network/station is a reporting hierarchy,
+never a replacement stream identity. This follows the
+[FDSN source-identifier hierarchy](https://docs.fdsn.org/projects/source-identifiers/en/latest/definition.html);
+the [FDSN location-code guidance](https://docs.fdsn.org/projects/source-identifiers/en/v1.0/location-codes.html)
+also makes clear that a location groups channels but need not identify one
+physical instrument.
+
+Dependency summaries are derived only from exact FDSN network, waveform
+provider/endpoint, and metadata provider/endpoint identities. The core API can
+add bounded caller-declared transport-path, clock, power, cable, landing, or
+interrogator identities, but this observed-input CLI mode declares none. It
+never infers a dependency from waveform similarity or correlation. A summary
+can report that two or more distinct registered network/station identities
+currently have existing degraded or ineligible observations under the same
+explicit dependency. It cannot attribute a cause, prove infrastructure
+independence, change an existing categorical recommendation, or emit a numeric
+station weight. Missing and stale exposure remain in every station and
+dependency denominator.
 
 CLI output retains filtered and corrected values only inside separate in-
 availability, warmup, and aggregate statistics, never raw, scalar, filtered, or

@@ -27,12 +27,14 @@ use eew_core::{
     GroundworkPipeline, HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary,
     RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions,
     ReplayResult, ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureSummary, SystemClock, ValidatedConfig, WaveformHealthAnalyzer,
-    WaveformHealthConfig, WaveformHealthStatistics, WaveformNormalizationSummary,
-    build_groundwork_runtime, find_repository_root, normalize_verified_seedlink_capture,
-    plan_capture_replay, read_replay_fault_plan_file, run_doctor, run_fixture_capture,
-    run_fixture_verify, run_seedlink_capture, verify_canonical_input_ledger_file_against_capture,
-    write_canonical_input_ledger_file,
+    SeedLinkCaptureSummary, StationHealthRegistration, StationProviderHealthAggregationAnalyzer,
+    StationProviderHealthAggregationConfig, StationProviderHealthAggregationSnapshot,
+    StationProviderHealthAggregationStatistics, SystemClock, ValidatedConfig,
+    WaveformHealthAnalyzer, WaveformHealthConfig, WaveformHealthStatistics,
+    WaveformNormalizationSummary, build_groundwork_runtime, find_repository_root,
+    normalize_verified_seedlink_capture, plan_capture_replay, read_replay_fault_plan_file,
+    run_doctor, run_fixture_capture, run_fixture_verify, run_seedlink_capture,
+    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
 };
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -243,6 +245,9 @@ enum WaveformCommand {
         /// Observe centered zero-lag canonical component correlations without changing weights.
         #[arg(long, requires = "orient_zne")]
         component_coherence: bool,
+        /// Aggregate explicit station/provider health paths without inferring causes or weights.
+        #[arg(long, requires = "component_coherence")]
+        aggregate_health: bool,
     },
 }
 
@@ -381,6 +386,9 @@ struct ComponentAssemblyOutput {
     resampling_config: Option<CausalResamplingConfig>,
     orientation_config: Option<CanonicalOrientationConfig>,
     coherence_config: Option<ComponentCoherenceConfig>,
+    health_aggregation_config: Option<StationProviderHealthAggregationConfig>,
+    health_aggregation_registry_source: Option<&'static str>,
+    health_aggregation_shared_dependencies_declared: bool,
     input_observations: Vec<ComponentInputObservation>,
     windows: Vec<HealthAssessedComponentWindowSummary>,
     filtered_windows: Vec<CausalPassbandComponentWindowSummary>,
@@ -388,6 +396,7 @@ struct ComponentAssemblyOutput {
     resampled_windows: Vec<CausalResamplingComponentWindowSummary>,
     oriented_windows: Vec<CanonicalOrientationComponentWindowSummary>,
     coherence_windows: Vec<ComponentCoherenceWindowSummary>,
+    health_aggregation_snapshot: Option<StationProviderHealthAggregationSnapshot>,
     statistics: ComponentAssemblyStatistics,
     health_statistics: WaveformHealthStatistics,
     filter_statistics: Option<CausalPassbandStatistics>,
@@ -395,6 +404,7 @@ struct ComponentAssemblyOutput {
     resampling_statistics: Option<CausalResamplingStatistics>,
     orientation_statistics: Option<CanonicalOrientationStatistics>,
     coherence_statistics: Option<ComponentCoherenceStatistics>,
+    health_aggregation_statistics: Option<StationProviderHealthAggregationStatistics>,
     raw_samples_displayed: bool,
     derived_sample_values_displayed: bool,
     all_records_response_removed: bool,
@@ -403,6 +413,7 @@ struct ComponentAssemblyOutput {
     all_orientation_windows_available: bool,
     all_orientation_windows_have_valid_samples: bool,
     all_coherence_windows_available: bool,
+    all_registered_health_paths_current: bool,
     warning_capability: bool,
     qualification: &'static str,
 }
@@ -774,6 +785,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     resample_hz,
                     orient_zne,
                     component_coherence,
+                    aggregate_health,
                 },
         } => {
             if !(1..=1_000_000).contains(max_records) {
@@ -797,6 +809,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             }
             if *component_coherence && !*orient_zne {
                 anyhow::bail!("--component-coherence requires --orient-zne");
+            }
+            if *aggregate_health && !*component_coherence {
+                anyhow::bail!("--aggregate-health requires --component-coherence");
             }
             let resampling_config = resample_hz
                 .map(CausalResamplingConfig::bounded)
@@ -903,6 +918,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let mut resampled_windows = Vec::new();
             let mut oriented_windows = Vec::new();
             let mut coherence_windows = Vec::new();
+            let mut health_observation_times = Vec::new();
             for capture in &verified {
                 let normalized = normalize_verified_seedlink_capture(
                     capture,
@@ -946,9 +962,11 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         }
                         corrected_windows.push(corrected.summary().clone());
                     }
+                    health_observation_times.push(MonotonicTimestamp::from_nanos(observed_nanos));
                     windows.push(health_summary);
                 }
             }
+            let final_observed_at = MonotonicTimestamp::from_nanos(capture_span_nanos_u64);
             for window in assembler.finish()? {
                 let health_summary = health.assess_window(&window)?;
                 if let Some(filter) = filter.as_mut() {
@@ -975,6 +993,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     }
                     corrected_windows.push(corrected.summary().clone());
                 }
+                health_observation_times.push(final_observed_at);
                 windows.push(health_summary);
             }
             let filter_statistics = filter.as_ref().map(CausalPassbandAnalyzer::statistics);
@@ -989,6 +1008,66 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let coherence_statistics = coherence
                 .as_ref()
                 .map(ComponentCoherenceAnalyzer::statistics);
+            let (
+                health_aggregation_config,
+                health_aggregation_registry_source,
+                health_aggregation_snapshot,
+                health_aggregation_statistics,
+                all_registered_health_paths_current,
+            ) = if *aggregate_health {
+                if windows.len() != coherence_windows.len()
+                    || windows.len() != health_observation_times.len()
+                {
+                    anyhow::bail!(
+                        "internal aggregation lineage mismatch: {} health windows, {} coherence windows, {} observation times",
+                        windows.len(),
+                        coherence_windows.len(),
+                        health_observation_times.len()
+                    );
+                }
+                let aggregation_config = StationProviderHealthAggregationConfig::bounded();
+                let mut registrations = windows
+                    .iter()
+                    .map(|window| {
+                        StationHealthRegistration::from_group(
+                            &window.component_window.group,
+                            Vec::new(),
+                        )
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                registrations.sort_by(|left, right| left.path().cmp(right.path()));
+                registrations.dedup_by(|left, right| left.path() == right.path());
+                let mut aggregation = StationProviderHealthAggregationAnalyzer::new(
+                    aggregation_config,
+                    registrations,
+                )?;
+                for ((window, observed_at), coherence_window) in windows
+                    .iter()
+                    .zip(&health_observation_times)
+                    .zip(&coherence_windows)
+                {
+                    aggregation.process_observation(
+                        *observed_at,
+                        window,
+                        Some(coherence_window),
+                    )?;
+                }
+                let snapshot = aggregation.advance_clock(final_observed_at)?;
+                let all_current = snapshot.overall_counts.expected_paths > 0
+                    && snapshot.overall_counts.current_paths
+                        == snapshot.overall_counts.expected_paths
+                    && snapshot.overall_counts.stale_paths == 0
+                    && snapshot.overall_counts.never_observed_paths == 0;
+                (
+                    Some(aggregation_config),
+                    Some("observed_input_paths_without_shared_infrastructure_declarations"),
+                    Some(snapshot),
+                    Some(aggregation.statistics()),
+                    all_current,
+                )
+            } else {
+                (None, None, None, None, false)
+            };
             let all_records_response_removed =
                 correction_statistics.as_ref().is_some_and(|statistics| {
                     statistics.input_records > 0
@@ -1031,7 +1110,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.unavailable_windows == 0
                 });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/7",
+                schema_version: "eewctl.waveform.assemble/8",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -1043,6 +1122,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 resampling_config,
                 orientation_config,
                 coherence_config,
+                health_aggregation_config,
+                health_aggregation_registry_source,
+                health_aggregation_shared_dependencies_declared: false,
                 input_observations: observations,
                 windows,
                 filtered_windows,
@@ -1050,6 +1132,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 resampled_windows,
                 oriented_windows,
                 coherence_windows,
+                health_aggregation_snapshot,
                 statistics: assembler.statistics(),
                 health_statistics: health.statistics(),
                 filter_statistics,
@@ -1057,6 +1140,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 resampling_statistics,
                 orientation_statistics,
                 coherence_statistics,
+                health_aggregation_statistics,
                 raw_samples_displayed: false,
                 derived_sample_values_displayed: false,
                 all_records_response_removed,
@@ -1065,8 +1149,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 all_orientation_windows_available,
                 all_orientation_windows_have_valid_samples,
                 all_coherence_windows_available,
+                all_registered_health_paths_current,
                 warning_capability: false,
-                qualification: "bounded component assembly, causal digital-health observations, optional causal passband filtering, registered-subset causal response correction, integer-ratio causal downsampling, metadata-derived canonical Z(up)/N/E transformation, and observation-only centered zero-lag component correlation; orientation uncertainty propagation, calibrated coherence classification or weighting, scientific accuracy, and operational qualification remain unavailable",
+                qualification: "bounded component assembly, causal digital-health observations, optional causal passband filtering, registered-subset causal response correction, integer-ratio causal downsampling, metadata-derived canonical Z(up)/N/E transformation, observation-only centered zero-lag component correlation, and optional aggregation over exact observed station/provider paths; shared-infrastructure declarations, cause attribution, infrastructure-independence proof, calibrated coherence classification or station weighting, scientific accuracy, and operational qualification remain unavailable",
             };
             write_output(cli.json, &output, || {
                 let filter_status = output.filter_statistics.as_ref().map_or_else(
@@ -1131,8 +1216,24 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         )
                     },
                 );
+                let aggregation_status = output
+                    .health_aggregation_snapshot
+                    .as_ref()
+                    .map_or_else(
+                        || "station/provider health aggregation not requested".to_owned(),
+                        |snapshot| {
+                            format!(
+                                "station/provider health aggregation {} current, {} stale, {} never observed across {} registered paths; {} dependency groups show simultaneous degradation at multiple stations; inferred causes: none; automatic weight changes: none",
+                                snapshot.overall_counts.current_paths,
+                                snapshot.overall_counts.stale_paths,
+                                snapshot.overall_counts.never_observed_paths,
+                                snapshot.overall_counts.expected_paths,
+                                snapshot.multiple_station_degradation_dependency_groups,
+                            )
+                        },
+                    );
                 format!(
-                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; {correction_status}; {resampling_status}; {orientation_status}; {coherence_status}; sample values not displayed; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; {correction_status}; {resampling_status}; {orientation_status}; {coherence_status}; {aggregation_status}; sample values not displayed; warning capability: none",
                     output.statistics.input_records,
                     output.statistics.emitted_windows,
                     output.statistics.eligible_windows,
@@ -1687,6 +1788,28 @@ mod tests {
 
     #[test]
     fn assembly_resampling_requires_response_correction() {
+        let aggregation_without_coherence = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "assemble",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+            "--metadata-provider-id",
+            "metadata-provider",
+            "--metadata-endpoint-id",
+            "metadata-endpoint",
+            "--metadata-session-id",
+            "metadata-session",
+            "--metadata-retrieved-utc-nanos",
+            "1786672800000000000",
+            "--metadata-source-url",
+            "https://metadata.invalid/snapshot.xml",
+            "--aggregate-health",
+        ]);
+        assert!(aggregation_without_coherence.is_err());
+
         let coherence_without_orientation = Cli::try_parse_from([
             "eewctl",
             "waveform",
@@ -1729,6 +1852,7 @@ mod tests {
             "https://metadata.invalid/snapshot.xml",
             "--orient-zne",
             "--component-coherence",
+            "--aggregate-health",
         ]);
         assert!(orientation_without_resampling.is_err());
 
@@ -1785,6 +1909,7 @@ mod tests {
             "50",
             "--orient-zne",
             "--component-coherence",
+            "--aggregate-health",
         ]);
         assert!(with_correction.is_ok());
     }
@@ -2036,6 +2161,7 @@ enabled = false
                     resample_hz: Some(50),
                     orient_zne: true,
                     component_coherence: true,
+                    aggregate_health: true,
                 },
             },
         };
