@@ -14,6 +14,7 @@ mod health;
 mod normalization;
 mod pipeline;
 mod replay;
+mod response_correction;
 mod runtime;
 mod waveform_health;
 
@@ -71,6 +72,18 @@ pub use replay::{
     plan_capture_replay, read_canonical_input_ledger, read_replay_fault_plan,
     read_replay_fault_plan_file, verify_canonical_input_ledger, verify_canonical_input_ledger_file,
     verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
+};
+pub use response_correction::{
+    CAUSAL_RESPONSE_CORRECTION_IDENTITY, CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY,
+    CausalResponseCorrectionAnalyzer, CausalResponseCorrectionAvailability,
+    CausalResponseCorrectionBasis, CausalResponseCorrectionChannel,
+    CausalResponseCorrectionChannelSummary, CausalResponseCorrectionComponentWindow,
+    CausalResponseCorrectionComponentWindowSummary, CausalResponseCorrectionDesign,
+    CausalResponseCorrectionError, CausalResponseCorrectionFrequencyResponse,
+    CausalResponseCorrectionSamples, CausalResponseCorrectionStatistics,
+    MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
+    ResponseCorrectionContinuity, ResponseCorrectionResetReason,
+    ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseRoot,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 pub use waveform_health::{

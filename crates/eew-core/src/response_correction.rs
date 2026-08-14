@@ -1,0 +1,2461 @@
+//! Stable bounded causal response correction for one deliberately narrow
+//! StationXML response subset.
+//!
+//! The input remains the separately retained scalar-sensitivity physical
+//! series. For one continuous-time two-zero/two-pole sensor stage, the two
+//! exact origin zeros are cancelled algebraically inside the configured
+//! second-order high-pass. The combined section and the existing low-pass are
+//! then run causally as direct-form II transposed SOS. Unsupported response
+//! families never fall back to scalar sensitivity while claiming correction.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use eew_domain::{ContentHash, EndpointId, ProviderId};
+use eew_ingest::{
+    AdmittedInstrumentResponse, AdmittedPoleZero, AdmittedResponseTransferFunction,
+    CalibrationSupport, ResponsePoleZeroTransferFunction, ResponseTransferFunctionKind,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::{
+    AssembledComponentWindow, CausalPassbandConfig, CausalPassbandDesign, ComponentRecordSummary,
+    HealthAssessedComponentWindowSummary, HealthUseRecommendation, InstrumentSensitivityBasis,
+    MetadataContinuity, NonPhysicalReason, NormalizedWaveformRecord, PhysicalSampleState,
+    PhysicalUnit, RateContinuity, SampleContinuity, SecondOrderSectionCoefficients,
+    SessionContinuity, WaveformHealthLevel,
+};
+
+pub const CAUSAL_RESPONSE_CORRECTION_IDENTITY: &str =
+    "eew-core/causal-sensitivity-anchored-pz-correction/1";
+pub const CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY: &str =
+    "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+sosfreqz/1.18.0";
+pub const RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES: usize = 0;
+pub const MAX_CORRECTION_RESPONSE_STAGES: usize = 16;
+const ROOT_PAIR_TOLERANCE: f64 = 1.0e-10;
+const MIN_ANCHOR_MAGNITUDE: f64 = 1.0e-300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ResponseRoot {
+    pub real: f64,
+    pub imaginary: f64,
+}
+
+impl From<AdmittedPoleZero> for ResponseRoot {
+    fn from(value: AdmittedPoleZero) -> Self {
+        Self {
+            real: value.real(),
+            imaginary: value.imaginary(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CausalResponseCorrectionDesign {
+    pub sample_rate_hz: f64,
+    pub high_pass_hz: f64,
+    pub low_pass_hz: f64,
+    pub sensitivity_frequency_hz: f64,
+    pub response_stage_number: u32,
+    pub response_stage_sha256: ContentHash,
+    pub response_normalization_factor: f64,
+    pub response_normalization_frequency_hz: f64,
+    pub response_normalization_magnitude: f64,
+    pub response_normalization_relative_error: f64,
+    pub analog_zeros: [ResponseRoot; 2],
+    pub analog_poles: [ResponseRoot; 2],
+    pub correction_high_pass: SecondOrderSectionCoefficients,
+    pub low_pass: SecondOrderSectionCoefficients,
+    pub section_order: [&'static str; 2],
+    pub discretization: &'static str,
+    pub sensitivity_anchor: &'static str,
+    pub direct_form: &'static str,
+    pub stable: bool,
+    pub lookahead_samples: usize,
+    pub constant_group_delay_samples: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CausalResponseCorrectionFrequencyResponse {
+    pub frequency_hz: f64,
+    pub magnitude: f64,
+    pub phase_radians: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ResponseCorrectionUnavailableReason {
+    PhysicalInputUnavailable {
+        detail: NonPhysicalReason,
+    },
+    CalibrationNotComplete {
+        observed: CalibrationSupport,
+    },
+    MissingResponseModel,
+    MissingInstrumentSensitivity,
+    InvalidSensitivityFrequency {
+        observed_hz: f64,
+    },
+    SensitivityFrequencyAtOrAboveNyquist {
+        sensitivity_frequency_hz: f64,
+        sample_rate_hz: f64,
+        nyquist_hz: f64,
+    },
+    MissingResponseStages,
+    TooManyResponseStages {
+        observed: usize,
+        maximum: usize,
+    },
+    MissingStageGain {
+        stage_number: u32,
+    },
+    InvalidStageGain {
+        stage_number: u32,
+    },
+    DecimationUnsupported {
+        stage_number: u32,
+        input_sample_rate_hz: f64,
+        factor: u32,
+        offset: u32,
+        delay_seconds: f64,
+        correction_seconds: f64,
+    },
+    UnsupportedTransferFunction {
+        stage_number: u32,
+        kind: ResponseTransferFunctionKind,
+    },
+    MultipleShapedStages,
+    MissingShapedStage,
+    UnsupportedPoleZeroConvention {
+        stage_number: u32,
+        observed: ResponsePoleZeroTransferFunction,
+    },
+    UnsupportedRootCardinality {
+        stage_number: u32,
+        zero_count: usize,
+        pole_count: usize,
+    },
+    NonOriginSensorZero {
+        stage_number: u32,
+    },
+    InvalidNormalizationFactor {
+        stage_number: u32,
+    },
+    InvalidNormalizationFrequency {
+        stage_number: u32,
+    },
+    UnstableAnalogPole {
+        stage_number: u32,
+        pole: ResponseRoot,
+    },
+    NonConjugatePoleSet {
+        stage_number: u32,
+    },
+    NonFiniteNormalizationResponse {
+        stage_number: u32,
+    },
+    PassbandUnavailable(crate::PassbandUnavailableReason),
+    NonRealDerivedCoefficients,
+    NonFiniteDerivedCoefficients,
+    UnstableDerivedCoefficients,
+    NonFiniteAnchorResponse,
+    ZeroAnchorResponse,
+}
+
+impl CausalResponseCorrectionDesign {
+    pub fn for_response(
+        config: CausalPassbandConfig,
+        sample_rate_hz: f64,
+        sensitivity_frequency_hz: f64,
+        response: &AdmittedInstrumentResponse,
+    ) -> Result<Self, ResponseCorrectionUnavailableReason> {
+        let passband = CausalPassbandDesign::for_sample_rate(config, sample_rate_hz)
+            .map_err(ResponseCorrectionUnavailableReason::PassbandUnavailable)?;
+        if !sensitivity_frequency_hz.is_finite() || sensitivity_frequency_hz <= 0.0 {
+            return Err(
+                ResponseCorrectionUnavailableReason::InvalidSensitivityFrequency {
+                    observed_hz: sensitivity_frequency_hz,
+                },
+            );
+        }
+        let nyquist_hz = sample_rate_hz / 2.0;
+        if sensitivity_frequency_hz >= nyquist_hz {
+            return Err(
+                ResponseCorrectionUnavailableReason::SensitivityFrequencyAtOrAboveNyquist {
+                    sensitivity_frequency_hz,
+                    sample_rate_hz,
+                    nyquist_hz,
+                },
+            );
+        }
+        if response.stages().is_empty() {
+            return Err(ResponseCorrectionUnavailableReason::MissingResponseStages);
+        }
+        if response.stages().len() > MAX_CORRECTION_RESPONSE_STAGES {
+            return Err(ResponseCorrectionUnavailableReason::TooManyResponseStages {
+                observed: response.stages().len(),
+                maximum: MAX_CORRECTION_RESPONSE_STAGES,
+            });
+        }
+
+        let mut shaped_stage = None;
+        for stage in response.stages() {
+            if let Some(decimation) = stage.decimation() {
+                return Err(ResponseCorrectionUnavailableReason::DecimationUnsupported {
+                    stage_number: stage.number(),
+                    input_sample_rate_hz: decimation.input_sample_rate_hz(),
+                    factor: decimation.factor(),
+                    offset: decimation.offset(),
+                    delay_seconds: decimation.delay_seconds(),
+                    correction_seconds: decimation.correction_seconds(),
+                });
+            }
+            let Some(gain) = stage.stage_gain() else {
+                return Err(ResponseCorrectionUnavailableReason::MissingStageGain {
+                    stage_number: stage.number(),
+                });
+            };
+            if !gain.value().is_finite()
+                || gain.value() <= 0.0
+                || !gain.frequency_hz().is_finite()
+                || gain.frequency_hz() < 0.0
+            {
+                return Err(ResponseCorrectionUnavailableReason::InvalidStageGain {
+                    stage_number: stage.number(),
+                });
+            }
+            match stage.transfer_function() {
+                AdmittedResponseTransferFunction::GainOnly => {}
+                AdmittedResponseTransferFunction::PolesZeros { zeros, poles, .. }
+                    if zeros.is_empty() && poles.is_empty() => {}
+                AdmittedResponseTransferFunction::PolesZeros {
+                    transfer_function_type,
+                    normalization_factor,
+                    normalization_frequency_hz,
+                    zeros,
+                    poles,
+                } => {
+                    if shaped_stage.is_some() {
+                        return Err(ResponseCorrectionUnavailableReason::MultipleShapedStages);
+                    }
+                    shaped_stage = Some((
+                        stage,
+                        *transfer_function_type,
+                        *normalization_factor,
+                        *normalization_frequency_hz,
+                        zeros,
+                        poles,
+                    ));
+                }
+                transfer => {
+                    return Err(
+                        ResponseCorrectionUnavailableReason::UnsupportedTransferFunction {
+                            stage_number: stage.number(),
+                            kind: transfer.kind(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let Some((
+            stage,
+            convention,
+            normalization_factor,
+            normalization_frequency_hz,
+            zeros,
+            poles,
+        )) = shaped_stage
+        else {
+            return Err(ResponseCorrectionUnavailableReason::MissingShapedStage);
+        };
+        if convention != ResponsePoleZeroTransferFunction::LaplaceRadiansPerSecond {
+            return Err(
+                ResponseCorrectionUnavailableReason::UnsupportedPoleZeroConvention {
+                    stage_number: stage.number(),
+                    observed: convention,
+                },
+            );
+        }
+        if zeros.len() != 2 || poles.len() != 2 {
+            return Err(
+                ResponseCorrectionUnavailableReason::UnsupportedRootCardinality {
+                    stage_number: stage.number(),
+                    zero_count: zeros.len(),
+                    pole_count: poles.len(),
+                },
+            );
+        }
+        if zeros
+            .iter()
+            .any(|root| root.real() != 0.0 || root.imaginary() != 0.0)
+        {
+            return Err(ResponseCorrectionUnavailableReason::NonOriginSensorZero {
+                stage_number: stage.number(),
+            });
+        }
+        if !normalization_factor.is_finite() || normalization_factor <= 0.0 {
+            return Err(
+                ResponseCorrectionUnavailableReason::InvalidNormalizationFactor {
+                    stage_number: stage.number(),
+                },
+            );
+        }
+        if !normalization_frequency_hz.is_finite() || normalization_frequency_hz <= 0.0 {
+            return Err(
+                ResponseCorrectionUnavailableReason::InvalidNormalizationFrequency {
+                    stage_number: stage.number(),
+                },
+            );
+        }
+
+        let mut analog_poles = [ResponseRoot::from(poles[0]), ResponseRoot::from(poles[1])];
+        analog_poles.sort_by(|left, right| {
+            left.real
+                .total_cmp(&right.real)
+                .then_with(|| left.imaginary.total_cmp(&right.imaginary))
+        });
+        validate_analog_poles(stage.number(), analog_poles)?;
+        let analog_zeros = [ResponseRoot::from(zeros[0]), ResponseRoot::from(zeros[1])];
+        let normalization_magnitude = analog_sensor_response(
+            analog_zeros,
+            analog_poles,
+            normalization_factor,
+            normalization_frequency_hz,
+        )
+        .ok_or(
+            ResponseCorrectionUnavailableReason::NonFiniteNormalizationResponse {
+                stage_number: stage.number(),
+            },
+        )?
+        .magnitude();
+        if !normalization_magnitude.is_finite() || normalization_magnitude <= 0.0 {
+            return Err(
+                ResponseCorrectionUnavailableReason::NonFiniteNormalizationResponse {
+                    stage_number: stage.number(),
+                },
+            );
+        }
+
+        let mapped_left = bilinear_root(analog_poles[0], sample_rate_hz)
+            .ok_or(ResponseCorrectionUnavailableReason::NonFiniteDerivedCoefficients)?;
+        let mapped_right = bilinear_root(analog_poles[1], sample_rate_hz)
+            .ok_or(ResponseCorrectionUnavailableReason::NonFiniteDerivedCoefficients)?;
+        let sum = mapped_left.add(mapped_right);
+        let product = mapped_left.multiply(mapped_right);
+        if !approximately_real(sum) || !approximately_real(product) {
+            return Err(ResponseCorrectionUnavailableReason::NonRealDerivedCoefficients);
+        }
+        let mut correction_high_pass = SecondOrderSectionCoefficients {
+            b0: 1.0,
+            b1: -sum.real,
+            b2: product.real,
+            a0: 1.0,
+            a1: passband.high_pass.a1,
+            a2: passband.high_pass.a2,
+        };
+        let anchor_omega = 2.0 * core::f64::consts::PI * sensitivity_frequency_hz / sample_rate_hz;
+        let anchor_z1 = Complex::new(anchor_omega.cos(), -anchor_omega.sin());
+        let anchor_z2 = anchor_z1.multiply(anchor_z1);
+        let raw_anchor = section_response(correction_high_pass, anchor_z1, anchor_z2)
+            .ok_or(ResponseCorrectionUnavailableReason::NonFiniteAnchorResponse)?
+            .magnitude();
+        let target_anchor = section_response(passband.high_pass, anchor_z1, anchor_z2)
+            .ok_or(ResponseCorrectionUnavailableReason::NonFiniteAnchorResponse)?
+            .magnitude();
+        if raw_anchor < MIN_ANCHOR_MAGNITUDE || target_anchor < MIN_ANCHOR_MAGNITUDE {
+            return Err(ResponseCorrectionUnavailableReason::ZeroAnchorResponse);
+        }
+        let gain = target_anchor / raw_anchor;
+        correction_high_pass.b0 *= gain;
+        correction_high_pass.b1 *= gain;
+        correction_high_pass.b2 *= gain;
+        if !coefficients_are_finite(correction_high_pass)
+            || !coefficients_are_finite(passband.low_pass)
+        {
+            return Err(ResponseCorrectionUnavailableReason::NonFiniteDerivedCoefficients);
+        }
+        let stable = coefficients_are_stable(correction_high_pass)
+            && coefficients_are_stable(passband.low_pass);
+        if !stable {
+            return Err(ResponseCorrectionUnavailableReason::UnstableDerivedCoefficients);
+        }
+        Ok(Self {
+            sample_rate_hz,
+            high_pass_hz: config.high_pass_hz(),
+            low_pass_hz: config.low_pass_hz(),
+            sensitivity_frequency_hz,
+            response_stage_number: stage.number(),
+            response_stage_sha256: stage.decoded_stage_sha256(),
+            response_normalization_factor: normalization_factor,
+            response_normalization_frequency_hz: normalization_frequency_hz,
+            response_normalization_magnitude: normalization_magnitude,
+            response_normalization_relative_error: (normalization_magnitude - 1.0).abs(),
+            analog_zeros,
+            analog_poles,
+            correction_high_pass,
+            low_pass: passband.low_pass,
+            section_order: ["response_correction_high_pass", "low_pass"],
+            discretization: "tustin_sensor_roots_without_prewarp+exact_digital_butterworth_passband",
+            sensitivity_anchor: "match_high_pass_magnitude_at_instrument_sensitivity_frequency",
+            direct_form: "direct_form_ii_transposed",
+            stable,
+            lookahead_samples: RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
+            constant_group_delay_samples: None,
+        })
+    }
+
+    pub fn response_at(
+        self,
+        frequency_hz: f64,
+    ) -> Result<CausalResponseCorrectionFrequencyResponse, CausalResponseCorrectionError> {
+        if !frequency_hz.is_finite()
+            || frequency_hz < 0.0
+            || frequency_hz > self.sample_rate_hz / 2.0
+        {
+            return Err(
+                CausalResponseCorrectionError::InvalidFrequencyResponseQuery {
+                    frequency_hz,
+                    sample_rate_hz: self.sample_rate_hz,
+                },
+            );
+        }
+        let omega = 2.0 * core::f64::consts::PI * frequency_hz / self.sample_rate_hz;
+        let z1 = Complex::new(omega.cos(), -omega.sin());
+        let z2 = z1.multiply(z1);
+        let high = section_response(self.correction_high_pass, z1, z2)
+            .ok_or(CausalResponseCorrectionError::NonFiniteFrequencyResponse)?;
+        let low = section_response(self.low_pass, z1, z2)
+            .ok_or(CausalResponseCorrectionError::NonFiniteFrequencyResponse)?;
+        let response = high.multiply(low);
+        Ok(CausalResponseCorrectionFrequencyResponse {
+            frequency_hz,
+            magnitude: response.magnitude(),
+            phase_radians: response.imaginary.atan2(response.real),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ResponseCorrectionResetReason {
+    AssemblerFirstObservation,
+    CorrectionStateMissing,
+    Gap { duration_nanos: u64 },
+    Overlap { duration_nanos: u64 },
+    ConflictingDuplicateSource,
+    MetadataEpochChanged,
+    MetadataSnapshotChanged,
+    SampleRateChanged,
+    ExactDesignChanged,
+    TransportSessionChanged,
+    PhysicalInputUnavailable,
+    CorrectionUnavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ResponseCorrectionContinuity {
+    FirstObserved,
+    Continuous,
+    Reset {
+        reasons: Vec<ResponseCorrectionResetReason>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ResponseCorrectionValidity {
+    pub required_warmup_samples: usize,
+    pub samples_before_record: usize,
+    pub samples_after_record: usize,
+    pub valid_from_sample_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CausalResponseCorrectionBasis {
+    pub method_identity: &'static str,
+    pub independent_reference_identity: &'static str,
+    pub config: CausalPassbandConfig,
+    pub design: CausalResponseCorrectionDesign,
+    pub input_basis: InstrumentSensitivityBasis,
+    pub metadata_epoch_sha256: ContentHash,
+    pub response_sha256: ContentHash,
+    pub retained_response_model_sha256: ContentHash,
+    pub response_removed: bool,
+    pub passband_limited: bool,
+    pub causal: bool,
+    pub lookahead_samples: usize,
+    pub constant_group_delay_samples: Option<usize>,
+    pub phase_semantics: &'static str,
+    pub initialization: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CausalResponseCorrectionSamples {
+    unit: PhysicalUnit,
+    values: Vec<f64>,
+    basis: CausalResponseCorrectionBasis,
+}
+
+impl CausalResponseCorrectionSamples {
+    #[must_use]
+    pub const fn unit(&self) -> PhysicalUnit {
+        self.unit
+    }
+
+    #[must_use]
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
+
+    #[must_use]
+    pub const fn basis(&self) -> &CausalResponseCorrectionBasis {
+        &self.basis
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CausalResponseCorrectionAvailability {
+    Available {
+        unit: PhysicalUnit,
+    },
+    Unavailable {
+        reason: ResponseCorrectionUnavailableReason,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CausalResponseCorrectionChannelSummary {
+    pub schema_version: &'static str,
+    pub correction_identity: &'static str,
+    pub capture_record_id: String,
+    pub canonical_source: String,
+    pub continuity: ResponseCorrectionContinuity,
+    pub health_level: WaveformHealthLevel,
+    pub detection_recommendation: HealthUseRecommendation,
+    pub amplitude_recommendation: HealthUseRecommendation,
+    pub availability: CausalResponseCorrectionAvailability,
+    pub design: Option<CausalResponseCorrectionDesign>,
+    pub validity: Option<ResponseCorrectionValidity>,
+    pub input_sample_count: usize,
+    pub output_sample_count: usize,
+    pub input_scalar_physical_value_sha256: Option<ContentHash>,
+    pub output_response_corrected_value_sha256: Option<ContentHash>,
+    pub original_record_retained: bool,
+    pub scalar_sensitivity_values_retained: bool,
+    pub corrected_values_retained: bool,
+    pub sample_values_displayed: bool,
+    pub response_removed: bool,
+    pub passband_limited: bool,
+    pub experimental: bool,
+    pub warning_capability: bool,
+    pub qualification: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CausalResponseCorrectionChannel {
+    summary: CausalResponseCorrectionChannelSummary,
+    corrected: Option<CausalResponseCorrectionSamples>,
+}
+
+impl CausalResponseCorrectionChannel {
+    #[must_use]
+    pub const fn summary(&self) -> &CausalResponseCorrectionChannelSummary {
+        &self.summary
+    }
+
+    #[must_use]
+    pub const fn corrected(&self) -> Option<&CausalResponseCorrectionSamples> {
+        self.corrected.as_ref()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CausalResponseCorrectionComponentWindowSummary {
+    pub schema_version: &'static str,
+    pub correction_identity: &'static str,
+    pub config: CausalPassbandConfig,
+    pub health_assessed_window: HealthAssessedComponentWindowSummary,
+    pub channels: Vec<CausalResponseCorrectionChannelSummary>,
+    pub corrected_channels: usize,
+    pub unavailable_channels: usize,
+    pub channels_without_valid_samples: usize,
+    pub channels_with_valid_samples: usize,
+    pub original_records_retained: bool,
+    pub scalar_sensitivity_values_retained: bool,
+    pub corrected_values_retained: bool,
+    pub sample_values_displayed: bool,
+    pub all_channels_response_removed: bool,
+    pub passband_limited: bool,
+    pub experimental: bool,
+    pub warning_capability: bool,
+    pub qualification: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CausalResponseCorrectionComponentWindow {
+    channels: Vec<CausalResponseCorrectionChannel>,
+    summary: CausalResponseCorrectionComponentWindowSummary,
+}
+
+impl CausalResponseCorrectionComponentWindow {
+    #[must_use]
+    pub fn channels(&self) -> &[CausalResponseCorrectionChannel] {
+        &self.channels
+    }
+
+    #[must_use]
+    pub const fn summary(&self) -> &CausalResponseCorrectionComponentWindowSummary {
+        &self.summary
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CausalResponseCorrectionStatistics {
+    pub schema_version: &'static str,
+    pub input_windows: u64,
+    pub input_records: u64,
+    pub corrected_records: u64,
+    pub unavailable_records: u64,
+    pub records_without_valid_samples: u64,
+    pub records_with_valid_samples: u64,
+    pub state_resets: u64,
+    pub explicit_resets: u64,
+    pub overload_rejections: u64,
+    pub corrected_samples: u64,
+    pub tracked_streams: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Counters {
+    input_windows: u64,
+    input_records: u64,
+    corrected_records: u64,
+    unavailable_records: u64,
+    records_without_valid_samples: u64,
+    records_with_valid_samples: u64,
+    state_resets: u64,
+    explicit_resets: u64,
+    overload_rejections: u64,
+    corrected_samples: u64,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct StreamKey {
+    provider: ProviderId,
+    endpoint: EndpointId,
+    canonical_source: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SectionState {
+    s1: f64,
+    s2: f64,
+}
+
+impl SectionState {
+    fn run(&mut self, coefficients: SecondOrderSectionCoefficients, input: f64) -> f64 {
+        let output = self.s1 + coefficients.b0 * input;
+        self.s1 = self.s2 + coefficients.b1 * input - coefficients.a1 * output;
+        self.s2 = coefficients.b2 * input - coefficients.a2 * output;
+        output
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StreamCorrectionState {
+    design: CausalResponseCorrectionDesign,
+    correction_high_pass: SectionState,
+    low_pass: SectionState,
+    processed_samples: usize,
+}
+
+impl StreamCorrectionState {
+    fn new(design: CausalResponseCorrectionDesign) -> Self {
+        Self {
+            design,
+            correction_high_pass: SectionState::default(),
+            low_pass: SectionState::default(),
+            processed_samples: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum CausalResponseCorrectionError {
+    #[error("component, health, and retained-record summaries disagree")]
+    WindowSummaryMismatch,
+    #[error("tracked response-correction stream capacity {capacity} is full")]
+    TrackedStreamCapacityExceeded { capacity: usize },
+    #[error("record has {actual} samples; response-correction maximum is {maximum}")]
+    SampleCapacityExceeded { actual: usize, maximum: usize },
+    #[error("non-finite response-correction input at sample {sample_index}")]
+    NonFiniteInput { sample_index: usize },
+    #[error("non-finite response-correction {stage} output at sample {sample_index}")]
+    NonFiniteOutput {
+        stage: &'static str,
+        sample_index: usize,
+    },
+    #[error("response-correction sample arithmetic overflow")]
+    SampleArithmeticOverflow,
+    #[error("response-correction time arithmetic overflow")]
+    TimeArithmeticOverflow,
+    #[error("response-correction statistics counter overflow")]
+    CounterOverflow,
+    #[error(
+        "invalid response-correction frequency query {frequency_hz} Hz for {sample_rate_hz} Hz sampling"
+    )]
+    InvalidFrequencyResponseQuery {
+        frequency_hz: f64,
+        sample_rate_hz: f64,
+    },
+    #[error("non-finite response-correction frequency response")]
+    NonFiniteFrequencyResponse,
+}
+
+#[derive(Clone, Debug)]
+pub struct CausalResponseCorrectionAnalyzer {
+    config: CausalPassbandConfig,
+    streams: BTreeMap<StreamKey, StreamCorrectionState>,
+    counters: Counters,
+}
+
+impl CausalResponseCorrectionAnalyzer {
+    #[must_use]
+    pub fn new(config: CausalPassbandConfig) -> Self {
+        Self {
+            config,
+            streams: BTreeMap::new(),
+            counters: Counters::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> CausalPassbandConfig {
+        self.config
+    }
+
+    pub fn process_window(
+        &mut self,
+        window: &AssembledComponentWindow,
+        health: &HealthAssessedComponentWindowSummary,
+    ) -> Result<CausalResponseCorrectionComponentWindow, CausalResponseCorrectionError> {
+        let mut prior_states = BTreeMap::new();
+        for record in window.records() {
+            let key = stream_key(record);
+            prior_states
+                .entry(key.clone())
+                .or_insert_with(|| self.streams.get(&key).cloned());
+        }
+        let prior_counters = self.counters.clone();
+        match self.process_window_inner(window, health) {
+            Ok(processed) => Ok(processed),
+            Err(error) => {
+                for (key, state) in prior_states {
+                    if let Some(state) = state {
+                        self.streams.insert(key, state);
+                    } else {
+                        self.streams.remove(&key);
+                    }
+                }
+                self.counters = prior_counters;
+                if matches!(
+                    error,
+                    CausalResponseCorrectionError::TrackedStreamCapacityExceeded { .. }
+                        | CausalResponseCorrectionError::SampleCapacityExceeded { .. }
+                ) {
+                    bump(&mut self.counters.overload_rejections)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<(), CausalResponseCorrectionError> {
+        let next = self
+            .counters
+            .explicit_resets
+            .checked_add(1)
+            .ok_or(CausalResponseCorrectionError::CounterOverflow)?;
+        self.streams.clear();
+        self.counters.explicit_resets = next;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn statistics(&self) -> CausalResponseCorrectionStatistics {
+        CausalResponseCorrectionStatistics {
+            schema_version: "eew.causal-response-correction.statistics/1",
+            input_windows: self.counters.input_windows,
+            input_records: self.counters.input_records,
+            corrected_records: self.counters.corrected_records,
+            unavailable_records: self.counters.unavailable_records,
+            records_without_valid_samples: self.counters.records_without_valid_samples,
+            records_with_valid_samples: self.counters.records_with_valid_samples,
+            state_resets: self.counters.state_resets,
+            explicit_resets: self.counters.explicit_resets,
+            overload_rejections: self.counters.overload_rejections,
+            corrected_samples: self.counters.corrected_samples,
+            tracked_streams: self.streams.len(),
+        }
+    }
+
+    fn process_window_inner(
+        &mut self,
+        window: &AssembledComponentWindow,
+        health: &HealthAssessedComponentWindowSummary,
+    ) -> Result<CausalResponseCorrectionComponentWindow, CausalResponseCorrectionError> {
+        if window.summary() != &health.component_window
+            || window.records().len() != window.summary().components.len()
+            || window.records().len() != health.channels.len()
+        {
+            return Err(CausalResponseCorrectionError::WindowSummaryMismatch);
+        }
+        let mut channels = Vec::with_capacity(window.records().len());
+        for ((record, component), channel_health) in window
+            .records()
+            .iter()
+            .zip(&window.summary().components)
+            .zip(&health.channels)
+        {
+            if component.normalization.capture_record_id != record.capture().record_id
+                || channel_health.capture_record_id != record.capture().record_id
+                || component.normalization.canonical_source != canonical_source(record)
+                || channel_health.canonical_source != canonical_source(record)
+            {
+                return Err(CausalResponseCorrectionError::WindowSummaryMismatch);
+            }
+            channels.push(self.process_record(record, component, channel_health)?);
+        }
+        let corrected_channels = channels
+            .iter()
+            .filter(|channel| channel.corrected.is_some())
+            .count();
+        let unavailable_channels = channels.len().saturating_sub(corrected_channels);
+        let channels_without_valid_samples = channels
+            .iter()
+            .filter(|channel| {
+                channel
+                    .summary
+                    .validity
+                    .as_ref()
+                    .is_some_and(|validity| validity.valid_from_sample_index.is_none())
+            })
+            .count();
+        let channels_with_valid_samples = channels
+            .iter()
+            .filter(|channel| {
+                channel
+                    .summary
+                    .validity
+                    .as_ref()
+                    .is_some_and(|validity| validity.valid_from_sample_index.is_some())
+            })
+            .count();
+        let scalar_sensitivity_values_retained = channels
+            .iter()
+            .any(|channel| channel.summary.scalar_sensitivity_values_retained);
+        let channel_summaries = channels
+            .iter()
+            .map(|channel| channel.summary.clone())
+            .collect();
+        bump(&mut self.counters.input_windows)?;
+        let summary = CausalResponseCorrectionComponentWindowSummary {
+            schema_version: "eew.causal-response-correction-component-window.summary/1",
+            correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+            config: self.config,
+            health_assessed_window: health.clone(),
+            channels: channel_summaries,
+            corrected_channels,
+            unavailable_channels,
+            channels_without_valid_samples,
+            channels_with_valid_samples,
+            original_records_retained: true,
+            scalar_sensitivity_values_retained,
+            corrected_values_retained: corrected_channels > 0,
+            sample_values_displayed: false,
+            all_channels_response_removed: !channels.is_empty() && unavailable_channels == 0,
+            passband_limited: true,
+            experimental: true,
+            warning_capability: false,
+            qualification: "bounded causal passband-limited correction for the registered analog two-zero/two-pole subset only; not generic evalresp equivalence, scientific accuracy, or operational qualification",
+        };
+        Ok(CausalResponseCorrectionComponentWindow { channels, summary })
+    }
+
+    fn process_record(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        component: &ComponentRecordSummary,
+        health: &crate::ChannelWaveformHealthSummary,
+    ) -> Result<CausalResponseCorrectionChannel, CausalResponseCorrectionError> {
+        let key = stream_key(record);
+        let sample_rate_hz = record.admitted_miniseed().effective_sample_rate_hz();
+        let had_state = self.streams.contains_key(&key);
+        let (mut continuity, reset_existing) =
+            correction_continuity(component, self.streams.get(&key), sample_rate_hz);
+        let physical = match record.physical() {
+            PhysicalSampleState::Available(samples) => samples,
+            PhysicalSampleState::Unavailable { reason } => {
+                self.clear_unavailable_state(
+                    &key,
+                    had_state,
+                    &mut continuity,
+                    ResponseCorrectionResetReason::PhysicalInputUnavailable,
+                )?;
+                bump(&mut self.counters.input_records)?;
+                bump(&mut self.counters.unavailable_records)?;
+                return Ok(unavailable_channel(
+                    record,
+                    health,
+                    continuity,
+                    ResponseCorrectionUnavailableReason::PhysicalInputUnavailable {
+                        detail: reason.clone(),
+                    },
+                    None,
+                    None,
+                ));
+            }
+        };
+        let sample_count = physical.values().len();
+        if sample_count > self.config.max_samples_per_record() {
+            return Err(CausalResponseCorrectionError::SampleCapacityExceeded {
+                actual: sample_count,
+                maximum: self.config.max_samples_per_record(),
+            });
+        }
+        let input_hash = value_hash(
+            b"eew-response-correction-input-scalar-sample-bits-v1\0",
+            physical.unit(),
+            physical.values(),
+            None,
+        );
+        let epoch = record.metadata().epoch();
+        let design_result = if epoch.calibration_support() != &CalibrationSupport::CompleteResponse
+        {
+            Err(
+                ResponseCorrectionUnavailableReason::CalibrationNotComplete {
+                    observed: epoch.calibration_support().clone(),
+                },
+            )
+        } else if let Some(response) = epoch.instrument_response() {
+            if response.sensitivity().is_none() {
+                Err(ResponseCorrectionUnavailableReason::MissingInstrumentSensitivity)
+            } else {
+                CausalResponseCorrectionDesign::for_response(
+                    self.config,
+                    sample_rate_hz,
+                    physical.basis().sensitivity_frequency_hz(),
+                    response,
+                )
+            }
+        } else {
+            Err(ResponseCorrectionUnavailableReason::MissingResponseModel)
+        };
+        let design = match design_result {
+            Ok(design) => design,
+            Err(reason) => {
+                self.clear_unavailable_state(
+                    &key,
+                    had_state,
+                    &mut continuity,
+                    ResponseCorrectionResetReason::CorrectionUnavailable,
+                )?;
+                bump(&mut self.counters.input_records)?;
+                bump(&mut self.counters.unavailable_records)?;
+                return Ok(unavailable_channel(
+                    record,
+                    health,
+                    continuity,
+                    reason,
+                    Some(input_hash),
+                    None,
+                ));
+            }
+        };
+
+        if !had_state && self.streams.len() >= self.config.max_tracked_streams() {
+            return Err(
+                CausalResponseCorrectionError::TrackedStreamCapacityExceeded {
+                    capacity: self.config.max_tracked_streams(),
+                },
+            );
+        }
+        if reset_existing {
+            self.streams
+                .insert(key.clone(), StreamCorrectionState::new(design));
+            bump(&mut self.counters.state_resets)?;
+        } else if !had_state {
+            self.streams
+                .insert(key.clone(), StreamCorrectionState::new(design));
+        }
+        let state = self
+            .streams
+            .get_mut(&key)
+            .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
+        if state.design != design {
+            return Err(CausalResponseCorrectionError::WindowSummaryMismatch);
+        }
+        let samples_before_record = state.processed_samples;
+        let mut output = Vec::with_capacity(sample_count);
+        for (sample_index, input) in physical.values().iter().copied().enumerate() {
+            if !input.is_finite() {
+                return Err(CausalResponseCorrectionError::NonFiniteInput { sample_index });
+            }
+            let high = state
+                .correction_high_pass
+                .run(design.correction_high_pass, input);
+            if !high.is_finite() {
+                return Err(CausalResponseCorrectionError::NonFiniteOutput {
+                    stage: "response_correction_high_pass",
+                    sample_index,
+                });
+            }
+            let corrected_value = state.low_pass.run(design.low_pass, high);
+            if !corrected_value.is_finite() {
+                return Err(CausalResponseCorrectionError::NonFiniteOutput {
+                    stage: "low_pass",
+                    sample_index,
+                });
+            }
+            output.push(corrected_value);
+        }
+        state.processed_samples = state
+            .processed_samples
+            .checked_add(sample_count)
+            .ok_or(CausalResponseCorrectionError::SampleArithmeticOverflow)?;
+        let samples_after_record = state.processed_samples;
+        let required_warmup_samples =
+            duration_samples(self.config.warmup_duration_nanos(), sample_rate_hz)?;
+        let valid_from_sample_index =
+            valid_from_sample_index(required_warmup_samples, samples_before_record, sample_count);
+        let validity = ResponseCorrectionValidity {
+            required_warmup_samples,
+            samples_before_record,
+            samples_after_record,
+            valid_from_sample_index,
+        };
+        let output_hash = value_hash(
+            b"eew-response-correction-output-sample-bits-v1\0",
+            physical.unit(),
+            &output,
+            Some(design),
+        );
+        let response = epoch
+            .instrument_response()
+            .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
+        let response_sha256 = epoch
+            .response_sha256()
+            .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
+        let corrected = CausalResponseCorrectionSamples {
+            unit: physical.unit(),
+            values: output,
+            basis: CausalResponseCorrectionBasis {
+                method_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+                independent_reference_identity: CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY,
+                config: self.config,
+                design,
+                input_basis: physical.basis().clone(),
+                metadata_epoch_sha256: epoch.epoch_sha256(),
+                response_sha256,
+                retained_response_model_sha256: response.retained_model_sha256(),
+                response_removed: true,
+                passband_limited: true,
+                causal: true,
+                lookahead_samples: RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
+                constant_group_delay_samples: None,
+                phase_semantics: "frequency_dependent_causal_iir_no_constant_group_delay_claim",
+                initialization: "zero_state_after_visible_reset_with_post_reset_warmup",
+            },
+        };
+        bump(&mut self.counters.input_records)?;
+        bump(&mut self.counters.corrected_records)?;
+        if valid_from_sample_index.is_some() {
+            bump(&mut self.counters.records_with_valid_samples)?;
+        } else {
+            bump(&mut self.counters.records_without_valid_samples)?;
+        }
+        bump_by(
+            &mut self.counters.corrected_samples,
+            u64::try_from(sample_count)
+                .map_err(|_| CausalResponseCorrectionError::SampleArithmeticOverflow)?,
+        )?;
+        let summary = CausalResponseCorrectionChannelSummary {
+            schema_version: "eew.causal-response-correction-channel.summary/1",
+            correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+            capture_record_id: record.capture().record_id.clone(),
+            canonical_source: canonical_source(record).to_owned(),
+            continuity,
+            health_level: health.level,
+            detection_recommendation: health.detection_recommendation,
+            amplitude_recommendation: health.amplitude_recommendation,
+            availability: CausalResponseCorrectionAvailability::Available {
+                unit: physical.unit(),
+            },
+            design: Some(design),
+            validity: Some(validity),
+            input_sample_count: sample_count,
+            output_sample_count: corrected.values.len(),
+            input_scalar_physical_value_sha256: Some(input_hash),
+            output_response_corrected_value_sha256: Some(output_hash),
+            original_record_retained: true,
+            scalar_sensitivity_values_retained: true,
+            corrected_values_retained: true,
+            sample_values_displayed: false,
+            response_removed: true,
+            passband_limited: true,
+            experimental: true,
+            warning_capability: false,
+            qualification: "causal sensitivity-anchored response correction for the registered analog two-zero/two-pole subset; passband limited and experimental",
+        };
+        Ok(CausalResponseCorrectionChannel {
+            summary,
+            corrected: Some(corrected),
+        })
+    }
+
+    fn clear_unavailable_state(
+        &mut self,
+        key: &StreamKey,
+        had_state: bool,
+        continuity: &mut ResponseCorrectionContinuity,
+        reason: ResponseCorrectionResetReason,
+    ) -> Result<(), CausalResponseCorrectionError> {
+        if had_state {
+            self.streams.remove(key);
+            *continuity = append_reset_reason(continuity.clone(), reason);
+            bump(&mut self.counters.state_resets)?;
+        }
+        Ok(())
+    }
+}
+
+fn unavailable_channel(
+    record: &NormalizedWaveformRecord,
+    health: &crate::ChannelWaveformHealthSummary,
+    continuity: ResponseCorrectionContinuity,
+    reason: ResponseCorrectionUnavailableReason,
+    input_hash: Option<ContentHash>,
+    design: Option<CausalResponseCorrectionDesign>,
+) -> CausalResponseCorrectionChannel {
+    CausalResponseCorrectionChannel {
+        summary: CausalResponseCorrectionChannelSummary {
+            schema_version: "eew.causal-response-correction-channel.summary/1",
+            correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+            capture_record_id: record.capture().record_id.clone(),
+            canonical_source: canonical_source(record).to_owned(),
+            continuity,
+            health_level: health.level,
+            detection_recommendation: health.detection_recommendation,
+            amplitude_recommendation: health.amplitude_recommendation,
+            availability: CausalResponseCorrectionAvailability::Unavailable { reason },
+            design,
+            validity: None,
+            input_sample_count: record.original_samples().len(),
+            output_sample_count: 0,
+            input_scalar_physical_value_sha256: input_hash,
+            output_response_corrected_value_sha256: None,
+            original_record_retained: true,
+            scalar_sensitivity_values_retained: matches!(
+                record.physical(),
+                PhysicalSampleState::Available(_)
+            ),
+            corrected_values_retained: false,
+            sample_values_displayed: false,
+            response_removed: false,
+            passband_limited: true,
+            experimental: true,
+            warning_capability: false,
+            qualification: "causal response correction unavailable; original and any scalar-sensitivity values retained without corrected fallback",
+        },
+        corrected: None,
+    }
+}
+
+fn validate_analog_poles(
+    stage_number: u32,
+    poles: [ResponseRoot; 2],
+) -> Result<(), ResponseCorrectionUnavailableReason> {
+    for pole in poles {
+        if !pole.real.is_finite() || !pole.imaginary.is_finite() || pole.real >= 0.0 {
+            return Err(ResponseCorrectionUnavailableReason::UnstableAnalogPole {
+                stage_number,
+                pole,
+            });
+        }
+    }
+    let both_real =
+        approximately_zero(poles[0].imaginary) && approximately_zero(poles[1].imaginary);
+    let conjugate = approximately_equal(poles[0].real, poles[1].real)
+        && approximately_equal(poles[0].imaginary, -poles[1].imaginary);
+    if !both_real && !conjugate {
+        return Err(ResponseCorrectionUnavailableReason::NonConjugatePoleSet { stage_number });
+    }
+    Ok(())
+}
+
+fn analog_sensor_response(
+    zeros: [ResponseRoot; 2],
+    poles: [ResponseRoot; 2],
+    normalization_factor: f64,
+    frequency_hz: f64,
+) -> Option<Complex> {
+    let s = Complex::new(0.0, 2.0 * core::f64::consts::PI * frequency_hz);
+    let numerator = s
+        .subtract(Complex::from(zeros[0]))
+        .multiply(s.subtract(Complex::from(zeros[1])))
+        .scale(normalization_factor);
+    let denominator = s
+        .subtract(Complex::from(poles[0]))
+        .multiply(s.subtract(Complex::from(poles[1])));
+    numerator.divide(denominator)
+}
+
+fn bilinear_root(root: ResponseRoot, sample_rate_hz: f64) -> Option<Complex> {
+    let scale = 2.0 * sample_rate_hz;
+    Complex::new(scale + root.real, root.imaginary)
+        .divide(Complex::new(scale - root.real, -root.imaginary))
+}
+
+fn coefficients_are_finite(coefficients: SecondOrderSectionCoefficients) -> bool {
+    coefficients.as_sos_row().into_iter().all(f64::is_finite)
+}
+
+fn coefficients_are_stable(coefficients: SecondOrderSectionCoefficients) -> bool {
+    coefficients.a0.to_bits() == 1.0_f64.to_bits()
+        && coefficients.a2.abs() < 1.0
+        && 1.0 + coefficients.a1 + coefficients.a2 > 0.0
+        && 1.0 - coefficients.a1 + coefficients.a2 > 0.0
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Complex {
+    real: f64,
+    imaginary: f64,
+}
+
+impl Complex {
+    const fn new(real: f64, imaginary: f64) -> Self {
+        Self { real, imaginary }
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self::new(self.real + other.real, self.imaginary + other.imaginary)
+    }
+
+    fn subtract(self, other: Self) -> Self {
+        Self::new(self.real - other.real, self.imaginary - other.imaginary)
+    }
+
+    fn multiply(self, other: Self) -> Self {
+        Self::new(
+            self.real * other.real - self.imaginary * other.imaginary,
+            self.real * other.imaginary + self.imaginary * other.real,
+        )
+    }
+
+    fn scale(self, value: f64) -> Self {
+        Self::new(self.real * value, self.imaginary * value)
+    }
+
+    fn divide(self, denominator: Self) -> Option<Self> {
+        let norm =
+            denominator.real * denominator.real + denominator.imaginary * denominator.imaginary;
+        if !norm.is_finite() || norm == 0.0 {
+            return None;
+        }
+        let value = Self::new(
+            (self.real * denominator.real + self.imaginary * denominator.imaginary) / norm,
+            (self.imaginary * denominator.real - self.real * denominator.imaginary) / norm,
+        );
+        (value.real.is_finite() && value.imaginary.is_finite()).then_some(value)
+    }
+
+    fn magnitude(self) -> f64 {
+        self.real.hypot(self.imaginary)
+    }
+}
+
+impl From<ResponseRoot> for Complex {
+    fn from(value: ResponseRoot) -> Self {
+        Self::new(value.real, value.imaginary)
+    }
+}
+
+fn section_response(
+    coefficients: SecondOrderSectionCoefficients,
+    z1: Complex,
+    z2: Complex,
+) -> Option<Complex> {
+    let numerator = Complex::new(coefficients.b0, 0.0)
+        .add(z1.scale(coefficients.b1))
+        .add(z2.scale(coefficients.b2));
+    let denominator = Complex::new(coefficients.a0, 0.0)
+        .add(z1.scale(coefficients.a1))
+        .add(z2.scale(coefficients.a2));
+    numerator.divide(denominator)
+}
+
+fn approximately_zero(value: f64) -> bool {
+    value.abs() <= ROOT_PAIR_TOLERANCE
+}
+
+fn approximately_equal(left: f64, right: f64) -> bool {
+    (left - right).abs() <= ROOT_PAIR_TOLERANCE * (1.0 + left.abs().max(right.abs()))
+}
+
+fn approximately_real(value: Complex) -> bool {
+    value.imaginary.abs() <= ROOT_PAIR_TOLERANCE * (1.0 + value.real.abs())
+}
+
+fn stream_key(record: &NormalizedWaveformRecord) -> StreamKey {
+    let identity = record.raw_transport().identity();
+    StreamKey {
+        provider: identity.provider().clone(),
+        endpoint: identity.endpoint().clone(),
+        canonical_source: canonical_source(record).to_owned(),
+    }
+}
+
+fn canonical_source(record: &NormalizedWaveformRecord) -> &str {
+    record.admitted_miniseed().source().source().canonical()
+}
+
+fn correction_continuity(
+    component: &ComponentRecordSummary,
+    state: Option<&StreamCorrectionState>,
+    current_rate_hz: f64,
+) -> (ResponseCorrectionContinuity, bool) {
+    let Some(previous) = state else {
+        let first = matches!(component.sample_continuity, SampleContinuity::FirstObserved)
+            && matches!(
+                component.metadata_continuity,
+                MetadataContinuity::FirstObserved
+            )
+            && matches!(component.rate_continuity, RateContinuity::FirstObserved)
+            && matches!(
+                component.session_continuity,
+                SessionContinuity::FirstObserved
+            );
+        return if first {
+            (ResponseCorrectionContinuity::FirstObserved, false)
+        } else {
+            (
+                ResponseCorrectionContinuity::Reset {
+                    reasons: vec![ResponseCorrectionResetReason::CorrectionStateMissing],
+                },
+                false,
+            )
+        };
+    };
+    let mut reasons = Vec::new();
+    match component.sample_continuity {
+        SampleContinuity::FirstObserved => {
+            reasons.push(ResponseCorrectionResetReason::AssemblerFirstObservation);
+        }
+        SampleContinuity::Contiguous => {}
+        SampleContinuity::Gap { duration_nanos } => {
+            reasons.push(ResponseCorrectionResetReason::Gap { duration_nanos });
+        }
+        SampleContinuity::Overlap { duration_nanos } => {
+            reasons.push(ResponseCorrectionResetReason::Overlap { duration_nanos });
+        }
+        SampleContinuity::ConflictingDuplicateSource => {
+            reasons.push(ResponseCorrectionResetReason::ConflictingDuplicateSource);
+        }
+    }
+    match component.metadata_continuity {
+        MetadataContinuity::FirstObserved => {
+            reasons.push(ResponseCorrectionResetReason::AssemblerFirstObservation);
+        }
+        MetadataContinuity::Unchanged => {}
+        MetadataContinuity::EpochChanged { .. } => {
+            reasons.push(ResponseCorrectionResetReason::MetadataEpochChanged);
+        }
+        MetadataContinuity::SnapshotChanged { .. } => {
+            reasons.push(ResponseCorrectionResetReason::MetadataSnapshotChanged);
+        }
+    }
+    match component.rate_continuity {
+        RateContinuity::FirstObserved => {
+            reasons.push(ResponseCorrectionResetReason::AssemblerFirstObservation);
+        }
+        RateContinuity::Unchanged => {}
+        RateContinuity::Changed { .. } => {
+            reasons.push(ResponseCorrectionResetReason::SampleRateChanged);
+        }
+    }
+    if previous.design.sample_rate_hz.to_bits() != current_rate_hz.to_bits() {
+        reasons.push(ResponseCorrectionResetReason::ExactDesignChanged);
+    }
+    match component.session_continuity {
+        SessionContinuity::FirstObserved => {
+            reasons.push(ResponseCorrectionResetReason::AssemblerFirstObservation);
+        }
+        SessionContinuity::Unchanged => {}
+        SessionContinuity::Changed { .. } => {
+            reasons.push(ResponseCorrectionResetReason::TransportSessionChanged);
+        }
+    }
+    reasons.sort_by_key(reset_reason_order);
+    reasons.dedup();
+    if reasons.is_empty() {
+        (ResponseCorrectionContinuity::Continuous, false)
+    } else {
+        (ResponseCorrectionContinuity::Reset { reasons }, true)
+    }
+}
+
+fn append_reset_reason(
+    continuity: ResponseCorrectionContinuity,
+    reason: ResponseCorrectionResetReason,
+) -> ResponseCorrectionContinuity {
+    match continuity {
+        ResponseCorrectionContinuity::Reset { mut reasons } => {
+            reasons.push(reason);
+            reasons.sort_by_key(reset_reason_order);
+            reasons.dedup();
+            ResponseCorrectionContinuity::Reset { reasons }
+        }
+        ResponseCorrectionContinuity::FirstObserved | ResponseCorrectionContinuity::Continuous => {
+            ResponseCorrectionContinuity::Reset {
+                reasons: vec![reason],
+            }
+        }
+    }
+}
+
+fn reset_reason_order(reason: &ResponseCorrectionResetReason) -> u8 {
+    match reason {
+        ResponseCorrectionResetReason::AssemblerFirstObservation => 0,
+        ResponseCorrectionResetReason::CorrectionStateMissing => 1,
+        ResponseCorrectionResetReason::Gap { .. } => 2,
+        ResponseCorrectionResetReason::Overlap { .. } => 3,
+        ResponseCorrectionResetReason::ConflictingDuplicateSource => 4,
+        ResponseCorrectionResetReason::MetadataEpochChanged => 5,
+        ResponseCorrectionResetReason::MetadataSnapshotChanged => 6,
+        ResponseCorrectionResetReason::SampleRateChanged => 7,
+        ResponseCorrectionResetReason::ExactDesignChanged => 8,
+        ResponseCorrectionResetReason::TransportSessionChanged => 9,
+        ResponseCorrectionResetReason::PhysicalInputUnavailable => 10,
+        ResponseCorrectionResetReason::CorrectionUnavailable => 11,
+    }
+}
+
+fn duration_samples(
+    duration_nanos: u64,
+    sample_rate_hz: f64,
+) -> Result<usize, CausalResponseCorrectionError> {
+    let samples = Duration::from_nanos(duration_nanos).as_secs_f64() * sample_rate_hz;
+    if !samples.is_finite() || samples < 0.0 {
+        return Err(CausalResponseCorrectionError::TimeArithmeticOverflow);
+    }
+    format!("{:.0}", samples.ceil())
+        .parse::<usize>()
+        .map_err(|_| CausalResponseCorrectionError::TimeArithmeticOverflow)
+}
+
+fn valid_from_sample_index(
+    required_warmup_samples: usize,
+    samples_before_record: usize,
+    record_samples: usize,
+) -> Option<usize> {
+    if samples_before_record >= required_warmup_samples {
+        return (record_samples > 0).then_some(0);
+    }
+    let remaining = required_warmup_samples - samples_before_record;
+    (remaining < record_samples).then_some(remaining)
+}
+
+fn value_hash(
+    domain: &[u8],
+    unit: PhysicalUnit,
+    values: &[f64],
+    design: Option<CausalResponseCorrectionDesign>,
+) -> ContentHash {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(unit.stationxml_symbol().as_bytes());
+    hasher.update([0]);
+    if let Some(design) = design {
+        hasher.update(design.sample_rate_hz.to_bits().to_be_bytes());
+        hasher.update(design.high_pass_hz.to_bits().to_be_bytes());
+        hasher.update(design.low_pass_hz.to_bits().to_be_bytes());
+        hasher.update(design.sensitivity_frequency_hz.to_bits().to_be_bytes());
+        hasher.update(design.response_stage_sha256.as_bytes());
+        for coefficient in design
+            .correction_high_pass
+            .as_sos_row()
+            .into_iter()
+            .chain(design.low_pass.as_sos_row())
+        {
+            hasher.update(coefficient.to_bits().to_be_bytes());
+        }
+    }
+    for value in values {
+        hasher.update(value.to_bits().to_be_bytes());
+    }
+    ContentHash::from_bytes(hasher.finalize().into())
+}
+
+fn bump(value: &mut u64) -> Result<(), CausalResponseCorrectionError> {
+    bump_by(value, 1)
+}
+
+fn bump_by(value: &mut u64, amount: u64) -> Result<(), CausalResponseCorrectionError> {
+    *value = value
+        .checked_add(amount)
+        .ok_or(CausalResponseCorrectionError::CounterOverflow)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use eew_capture::CaptureReceipt;
+    use eew_domain::{
+        EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, RawRecordMetadata,
+        RecordIdentity, RecordSequence, ServerReceiptTimestamp, SourceIdentity, TransportSessionId,
+        UtcTimestamp,
+    };
+    use eew_ingest::{
+        MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance, admit_miniseed,
+        admit_stationxml,
+    };
+    use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::{
+        ComponentAssembler, ComponentAssemblyConfig, WaveformHealthAnalyzer,
+        normalization::normalize_admitted_waveform,
+    };
+
+    const SCIPY_REFERENCE: &str =
+        include_str!("../../../tests/fixtures/scipy-response-correction/v1/reference.json");
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceCorpus {
+        schema: String,
+        reference: ReferenceIdentity,
+        configuration: ReferenceConfiguration,
+        sos: Vec<[f64; 6]>,
+        input: Vec<f64>,
+        output: Vec<f64>,
+        split: ReferenceSplit,
+        frequency_response: Vec<ReferenceFrequencyResponse>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceIdentity {
+        implementation: String,
+        scipy_version: String,
+        numpy_version: String,
+        generator: String,
+        input_definition: String,
+        initial_state: String,
+        section_order: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceConfiguration {
+        sample_rate_hz: f64,
+        high_pass_hz: f64,
+        low_pass_hz: f64,
+        sensitivity_frequency_hz: f64,
+        normalization_frequency_hz: f64,
+        normalization_factor: f64,
+        sensor_zeros: Vec<[f64; 2]>,
+        sensor_poles: Vec<[f64; 2]>,
+        anchor_high_pass_magnitude: f64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceSplit {
+        index: usize,
+        first_final_state: Vec<[f64; 2]>,
+        second_final_state: Vec<[f64; 2]>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceFrequencyResponse {
+        frequency_hz: f64,
+        magnitude: f64,
+        phase_radians: f64,
+    }
+
+    fn test_config() -> Result<CausalPassbandConfig, Box<dyn Error>> {
+        Ok(CausalPassbandConfig::new(0.5, 20.0, 100_000_000, 8, 512)?)
+    }
+
+    fn provenance() -> Result<StationXmlSnapshotProvenance, Box<dyn Error>> {
+        Ok(StationXmlSnapshotProvenance::new(
+            ProviderId::new("metadata-provider")?,
+            EndpointId::new("metadata-endpoint")?,
+            TransportSessionId::new("metadata-session")?,
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+            "https://metadata.invalid/response.xml",
+        )?)
+    }
+
+    fn supported_stationxml(configuration: &ReferenceConfiguration) -> String {
+        let zeros = configuration
+            .sensor_zeros
+            .iter()
+            .enumerate()
+            .map(|(index, root)| {
+                let number = index + 2;
+                format!(
+                    "<Zero number=\"{number}\"><Real>{}</Real><Imaginary>{}</Imaginary></Zero>",
+                    root[0], root[1]
+                )
+            })
+            .collect::<String>();
+        let poles = configuration
+            .sensor_poles
+            .iter()
+            .enumerate()
+            .map(|(number, root)| {
+                format!(
+                    "<Pole number=\"{number}\"><Real>{}</Real><Imaginary>{}</Imaginary></Pole>",
+                    root[0], root[1]
+                )
+            })
+            .collect::<String>();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>response-correction-fixture</Source><Created>2026-08-14T02:00:00Z</Created>
+  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+    <Station code="DIF01" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>Fixture</Name></Site>
+      <Channel code="HHZ" locationCode="00" startDate="2026-08-14T01:02:03Z">
+        <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+        <Depth>1</Depth><Azimuth>0</Azimuth><Dip>-90</Dip><SampleRate>{sample_rate}</SampleRate>
+        <Response>
+          <InstrumentSensitivity><Value>2000</Value><Frequency>{sensitivity_frequency}</Frequency>
+            <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+          </InstrumentSensitivity>
+          <Stage number="1"><PolesZeros>
+            <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
+            <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+            <NormalizationFactor>{normalization_factor}</NormalizationFactor>
+            <NormalizationFrequency>{normalization_frequency}</NormalizationFrequency>
+            {zeros}{poles}
+          </PolesZeros><StageGain><Value>2</Value><Frequency>{sensitivity_frequency}</Frequency></StageGain></Stage>
+          <Stage number="2"><PolesZeros>
+            <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+            <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+            <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency>
+          </PolesZeros><StageGain><Value>1000</Value><Frequency>{sensitivity_frequency}</Frequency></StageGain></Stage>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#,
+            sample_rate = configuration.sample_rate_hz,
+            sensitivity_frequency = configuration.sensitivity_frequency_hz,
+            normalization_factor = configuration.normalization_factor,
+            normalization_frequency = configuration.normalization_frequency_hz,
+        )
+    }
+
+    fn sensitivity_only_stationxml(configuration: &ReferenceConfiguration) -> String {
+        let mut document = supported_stationxml(configuration);
+        let start = document.find("<Stage number=\"1\">").expect("stage one");
+        let end = document.rfind("</Stage>").expect("last stage") + "</Stage>".len();
+        document.replace_range(start..end, "");
+        document
+    }
+
+    fn replace_stage(document: &str, stage_number: u32, replacement: &str) -> String {
+        let marker = format!("<Stage number=\"{stage_number}\">");
+        let start = document.find(&marker).expect("requested response stage");
+        let relative_end = document[start..]
+            .find("</Stage>")
+            .expect("response stage close");
+        let end = start + relative_end + "</Stage>".len();
+        let mut replaced = document.to_owned();
+        replaced.replace_range(start..end, replacement);
+        replaced
+    }
+
+    fn admitted_response(
+        document: &str,
+    ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        Ok(admit_stationxml(
+            document.as_bytes(),
+            provenance()?,
+            StationXmlLimits::default(),
+        )?)
+    }
+
+    fn normalized_record(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        nanosecond: u32,
+        samples: Vec<f64>,
+        sequence: u64,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        let record = MseedRecord::new_v3()
+            .with_nslc("XF", "DIF01", "00", "HHZ")
+            .with_start_time(NanoTime {
+                year: 2026,
+                day: 226,
+                hour: 1,
+                minute: 2,
+                second: 3,
+                nanosecond,
+            })
+            .with_sample_rate(100.0)
+            .with_encoding(EncodingFormat::Float64)
+            .with_samples(Samples::Double(samples));
+        let bytes = encode(&record)?;
+        let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
+        let subscription = "SEEDLINK:XF_DIF01:00HH?.D";
+        let raw_transport = RawRecordMetadata::new(
+            RecordIdentity::new(
+                ProviderId::new("waveform-provider")?,
+                EndpointId::new("waveform-endpoint")?,
+                TransportSessionId::new("waveform-session")?,
+                SourceIdentity::new(subscription, subscription)?,
+                RecordSequence::new(sequence)?,
+            ),
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                1_786_669_324_000_000_000 + i64::try_from(sequence)?,
+            )?),
+            MonotonicTimestamp::from_nanos(sequence),
+            EvidenceClass::SyntheticFaultInjection,
+        );
+        let receipt = CaptureReceipt {
+            result_schema_version: "eew.capture.result/1",
+            evidence_class: "synthetic_fault_injection",
+            record_id: format!("{sequence:064x}"),
+            chunk_id: format!("{:064x}", sequence + 10_000),
+            payload_sha256: format!("{:064x}", sequence + 20_000),
+            manifest_sha256: format!("{:064x}", sequence + 30_000),
+            chunk_file: format!("{sequence}.eewc"),
+            manifest_file: format!("{sequence}.eewm.json"),
+            payload_size_bytes: u64::try_from(bytes.len())?,
+        };
+        Ok(normalize_admitted_waveform(
+            admitted,
+            raw_transport,
+            receipt,
+            &[metadata],
+        )?)
+    }
+
+    fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
+        Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
+            0, 24, 16, 48, 128,
+        )?))
+    }
+
+    fn emit_one(
+        assembler: &mut ComponentAssembler,
+        record: &NormalizedWaveformRecord,
+        clock_nanos: u64,
+    ) -> Result<AssembledComponentWindow, Box<dyn Error>> {
+        let mut emitted = assembler
+            .ingest(record, MonotonicTimestamp::from_nanos(clock_nanos))?
+            .into_emitted();
+        assert_eq!(emitted.len(), 1);
+        Ok(emitted.remove(0))
+    }
+
+    fn physical_values(record: &NormalizedWaveformRecord) -> Result<&[f64], Box<dyn Error>> {
+        match record.physical() {
+            PhysicalSampleState::Available(samples) => Ok(samples.values()),
+            PhysicalSampleState::Unavailable { reason } => {
+                Err(format!("missing physical values: {reason:?}").into())
+            }
+        }
+    }
+
+    fn process_reference(design: CausalResponseCorrectionDesign, input: &[f64]) -> Vec<f64> {
+        let mut high = SectionState::default();
+        let mut low = SectionState::default();
+        input
+            .iter()
+            .map(|value| {
+                let high_value = high.run(design.correction_high_pass, *value);
+                low.run(design.low_pass, high_value)
+            })
+            .collect()
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "actual {actual:.17e}, expected {expected:.17e}, tolerance {tolerance:.3e}"
+        );
+    }
+
+    #[test]
+    fn coefficients_streaming_state_and_response_match_scipy_1_18() -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        assert_eq!(
+            reference.schema,
+            "eew.scipy-response-correction-reference/1"
+        );
+        assert_eq!(
+            reference.reference.implementation,
+            "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+sosfreqz"
+        );
+        assert_eq!(reference.reference.scipy_version, "1.18.0");
+        assert_eq!(reference.reference.numpy_version, "2.5.2");
+        assert_eq!(reference.reference.generator, "generate_reference.py/1");
+        assert_eq!(
+            reference.reference.input_definition,
+            "three_tones+impulse+step/1"
+        );
+        assert_eq!(reference.reference.initial_state, "zeros");
+        assert_eq!(
+            reference.reference.section_order,
+            ["response_correction_high_pass", "low_pass"]
+        );
+        assert_eq!(reference.configuration.sensor_zeros.len(), 2);
+        assert_eq!(reference.configuration.sensor_poles.len(), 2);
+        assert_eq!(reference.configuration.high_pass_hz, 0.5);
+        assert_eq!(reference.configuration.low_pass_hz, 20.0);
+
+        let snapshot = admitted_response(&supported_stationxml(&reference.configuration))?;
+        let epoch = &snapshot.catalog().epochs()[0];
+        assert_eq!(
+            epoch.calibration_support(),
+            &CalibrationSupport::CompleteResponse
+        );
+        let response = epoch
+            .instrument_response()
+            .ok_or("missing retained response")?;
+        let design = CausalResponseCorrectionDesign::for_response(
+            test_config()?,
+            reference.configuration.sample_rate_hz,
+            reference.configuration.sensitivity_frequency_hz,
+            response,
+        )
+        .map_err(|error| format!("unexpected correction design rejection: {error:?}"))?;
+        assert!(design.stable);
+        assert_eq!(design.lookahead_samples, 0);
+        assert_eq!(
+            design.section_order,
+            ["response_correction_high_pass", "low_pass"]
+        );
+        assert_close(design.response_normalization_magnitude, 1.0, 5.0e-15);
+        assert_close(design.response_normalization_relative_error, 0.0, 5.0e-15);
+
+        let actual_sos = [
+            design.correction_high_pass.as_sos_row(),
+            design.low_pass.as_sos_row(),
+        ];
+        assert_eq!(reference.sos.len(), actual_sos.len());
+        let mut coefficient_max_abs_error = 0.0_f64;
+        for (actual, expected) in actual_sos.iter().zip(&reference.sos) {
+            for (actual, expected) in actual.iter().zip(expected) {
+                coefficient_max_abs_error =
+                    coefficient_max_abs_error.max((*actual - *expected).abs());
+            }
+        }
+        assert_close(coefficient_max_abs_error, 0.0, 8.0e-13);
+
+        let mut states = [SectionState::default(), SectionState::default()];
+        let mut observed = Vec::with_capacity(reference.input.len());
+        for input in &reference.input[..reference.split.index] {
+            let high = states[0].run(design.correction_high_pass, *input);
+            observed.push(states[1].run(design.low_pass, high));
+        }
+        let mut state_max_abs_error = 0.0_f64;
+        for (actual, expected) in states.iter().zip(&reference.split.first_final_state) {
+            state_max_abs_error = state_max_abs_error
+                .max((actual.s1 - expected[0]).abs())
+                .max((actual.s2 - expected[1]).abs());
+        }
+        for input in &reference.input[reference.split.index..] {
+            let high = states[0].run(design.correction_high_pass, *input);
+            observed.push(states[1].run(design.low_pass, high));
+        }
+        for (actual, expected) in states.iter().zip(&reference.split.second_final_state) {
+            state_max_abs_error = state_max_abs_error
+                .max((actual.s1 - expected[0]).abs())
+                .max((actual.s2 - expected[1]).abs());
+        }
+        assert_close(state_max_abs_error, 0.0, 2.0e-12);
+        assert_eq!(observed.len(), reference.output.len());
+        let output_max_abs_error = observed
+            .iter()
+            .zip(&reference.output)
+            .map(|(actual, expected)| (*actual - *expected).abs())
+            .fold(0.0_f64, f64::max);
+        assert_close(output_max_abs_error, 0.0, 3.0e-12);
+
+        let mut response_magnitude_max_abs_error = 0.0_f64;
+        let mut response_phase_max_abs_error = 0.0_f64;
+        for expected in reference.frequency_response {
+            let actual = design.response_at(expected.frequency_hz)?;
+            response_magnitude_max_abs_error =
+                response_magnitude_max_abs_error.max((actual.magnitude - expected.magnitude).abs());
+            response_phase_max_abs_error = response_phase_max_abs_error
+                .max((actual.phase_radians - expected.phase_radians).abs());
+        }
+        assert_close(response_magnitude_max_abs_error, 0.0, 2.0e-12);
+        assert_close(response_phase_max_abs_error, 0.0, 2.0e-12);
+        let passband = CausalPassbandDesign::for_sample_rate(
+            test_config()?,
+            reference.configuration.sample_rate_hz,
+        )
+        .map_err(|error| format!("unexpected passband design rejection: {error:?}"))?;
+        let omega = 2.0 * core::f64::consts::PI * reference.configuration.sensitivity_frequency_hz
+            / reference.configuration.sample_rate_hz;
+        let z1 = Complex::new(omega.cos(), -omega.sin());
+        let z2 = z1.multiply(z1);
+        let high_pass_magnitude = section_response(passband.high_pass, z1, z2)
+            .ok_or("non-finite high-pass anchor")?
+            .magnitude();
+        assert_close(
+            high_pass_magnitude,
+            reference.configuration.anchor_high_pass_magnitude,
+            5.0e-15,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_response_families_and_unstable_metadata_are_explicit()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let supported = supported_stationxml(&reference.configuration);
+        let config = test_config()?;
+
+        let digital = supported.replace("LAPLACE (RADIANS/SECOND)", "DIGITAL (Z-TRANSFORM)");
+        let snapshot = admitted_response(&digital)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::UnsupportedPoleZeroConvention { .. })
+        ));
+
+        let non_origin = supported.replacen(
+            "<Real>0</Real><Imaginary>0</Imaginary>",
+            "<Real>1</Real><Imaginary>0</Imaginary>",
+            1,
+        );
+        let snapshot = admitted_response(&non_origin)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::NonOriginSensorZero { .. })
+        ));
+
+        let non_conjugate = supported.replacen(
+            "<Imaginary>8.887</Imaginary>",
+            "<Imaginary>9.887</Imaginary>",
+            1,
+        );
+        let snapshot = admitted_response(&non_conjugate)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::NonConjugatePoleSet { .. })
+        ));
+
+        let decimated = supported.replacen(
+            "</PolesZeros><StageGain><Value>2</Value>",
+            "</PolesZeros><Decimation><InputSampleRate>200</InputSampleRate><Factor>2</Factor><Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation><StageGain><Value>2</Value>",
+            1,
+        );
+        let snapshot = admitted_response(&decimated)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::DecimationUnsupported { .. })
+        ));
+
+        let snapshot = admitted_response(&supported)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 50.0, response),
+            Err(ResponseCorrectionUnavailableReason::SensitivityFrequencyAtOrAboveNyquist { .. })
+        ));
+
+        let missing_gain = supported.replace(
+            "<StageGain><Value>2</Value><Frequency>10</Frequency></StageGain>",
+            "",
+        );
+        let snapshot = admitted_response(&missing_gain)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::MissingStageGain { stage_number: 1 })
+        ));
+
+        let one_zero = supported.replace(
+            "<Zero number=\"2\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+            "",
+        );
+        let snapshot = admitted_response(&one_zero)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(
+                ResponseCorrectionUnavailableReason::UnsupportedRootCardinality {
+                    zero_count: 1,
+                    pole_count: 2,
+                    ..
+                }
+            )
+        ));
+
+        let unstable = supported.replacen("<Real>-8.884</Real>", "<Real>8.884</Real>", 1);
+        let snapshot = admitted_response(&unstable)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::UnstableAnalogPole { .. })
+        ));
+
+        let coefficients = replace_stage(
+            &supported,
+            2,
+            r#"<Stage number="2"><Coefficients>
+              <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+              <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+              <Numerator number="0">1</Numerator><Denominator number="0">1</Denominator>
+            </Coefficients><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>"#,
+        );
+        let snapshot = admitted_response(&coefficients)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(
+                ResponseCorrectionUnavailableReason::UnsupportedTransferFunction {
+                    stage_number: 2,
+                    kind: ResponseTransferFunctionKind::Coefficients,
+                }
+            )
+        ));
+
+        let fir = replace_stage(
+            &supported,
+            2,
+            r#"<Stage number="2"><FIR>
+              <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+              <Symmetry>NONE</Symmetry><NumeratorCoefficient number="0">1</NumeratorCoefficient>
+            </FIR><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>"#,
+        );
+        let snapshot = admitted_response(&fir)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(
+                ResponseCorrectionUnavailableReason::UnsupportedTransferFunction {
+                    stage_number: 2,
+                    kind: ResponseTransferFunctionKind::Fir,
+                }
+            )
+        ));
+
+        let multiple_shaped = replace_stage(
+            &supported,
+            2,
+            r#"<Stage number="2"><PolesZeros>
+              <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+              <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+              <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>10</NormalizationFrequency>
+              <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+              <Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+              <Pole number="2"><Real>-2</Real><Imaginary>-2</Imaginary></Pole>
+              <Pole number="3"><Real>-2</Real><Imaginary>2</Imaginary></Pole>
+            </PolesZeros><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>"#,
+        );
+        let snapshot = admitted_response(&multiple_shaped)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::MultipleShapedStages)
+        ));
+
+        let nyquist_config = CausalPassbandConfig::new(0.5, 50.0, 100_000_000, 8, 512)?;
+        let snapshot = admitted_response(&supported)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(nyquist_config, 100.0, 10.0, response,),
+            Err(ResponseCorrectionUnavailableReason::PassbandUnavailable(
+                crate::PassbandUnavailableReason::LowPassAtOrAboveNyquist { .. }
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_records_stream_with_visible_warmup_gap_reset_and_value_lineage()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let snapshot = admitted_response(&supported_stationxml(&reference.configuration))?;
+        let first_counts = reference.input[..32]
+            .iter()
+            .map(|value| value * 2_000.0)
+            .collect::<Vec<_>>();
+        let second_counts = reference.input[32..64]
+            .iter()
+            .map(|value| value * 2_000.0)
+            .collect::<Vec<_>>();
+        let gap_counts = reference.input[64..96]
+            .iter()
+            .map(|value| value * 2_000.0)
+            .collect::<Vec<_>>();
+        let first = normalized_record(&snapshot, 0, first_counts, 1)?;
+        let second = normalized_record(&snapshot, 320_000_000, second_counts, 2)?;
+        let after_gap = normalized_record(&snapshot, 800_000_000, gap_counts, 3)?;
+
+        let mut assembler = assembler()?;
+        let first_window = emit_one(&mut assembler, &first, 1)?;
+        let second_window = emit_one(&mut assembler, &second, 2)?;
+        let gap_window = emit_one(&mut assembler, &after_gap, 3)?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let first_health = health.assess_window(&first_window)?;
+        let second_health = health.assess_window(&second_window)?;
+        let gap_health = health.assess_window(&gap_window)?;
+
+        let mut correction = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        let mut mismatched = first_health.clone();
+        mismatched.component_window.component_count += 1;
+        assert_eq!(
+            correction.process_window(&first_window, &mismatched),
+            Err(CausalResponseCorrectionError::WindowSummaryMismatch)
+        );
+        assert_eq!(correction.statistics().input_records, 0);
+        assert_eq!(correction.statistics().tracked_streams, 0);
+
+        let first_corrected = correction.process_window(&first_window, &first_health)?;
+        let second_corrected = correction.process_window(&second_window, &second_health)?;
+        let gap_corrected = correction.process_window(&gap_window, &gap_health)?;
+        let first_channel = &first_corrected.channels()[0];
+        let second_channel = &second_corrected.channels()[0];
+        let gap_channel = &gap_corrected.channels()[0];
+        assert_eq!(
+            first_channel.summary().continuity,
+            ResponseCorrectionContinuity::FirstObserved
+        );
+        assert_eq!(
+            second_channel.summary().continuity,
+            ResponseCorrectionContinuity::Continuous
+        );
+        assert!(matches!(
+            gap_channel.summary().continuity,
+            ResponseCorrectionContinuity::Reset { ref reasons }
+                if reasons == &[ResponseCorrectionResetReason::Gap {
+                    duration_nanos: 160_000_000,
+                }]
+        ));
+        assert_eq!(
+            first_channel
+                .summary()
+                .validity
+                .as_ref()
+                .ok_or("missing first validity")?
+                .valid_from_sample_index,
+            Some(10)
+        );
+        assert_eq!(
+            second_channel
+                .summary()
+                .validity
+                .as_ref()
+                .ok_or("missing second validity")?
+                .valid_from_sample_index,
+            Some(0)
+        );
+        assert_eq!(
+            gap_channel
+                .summary()
+                .validity
+                .as_ref()
+                .ok_or("missing gap validity")?
+                .valid_from_sample_index,
+            Some(10)
+        );
+
+        let first_values = physical_values(&first)?;
+        let second_values = physical_values(&second)?;
+        let gap_values = physical_values(&after_gap)?;
+        let mut contiguous_input = first_values.to_vec();
+        contiguous_input.extend_from_slice(second_values);
+        let contiguous_expected = process_reference(
+            first_channel
+                .corrected()
+                .ok_or("missing first corrected values")?
+                .basis()
+                .design,
+            &contiguous_input,
+        );
+        let mut contiguous_actual = first_channel
+            .corrected()
+            .ok_or("missing first corrected values")?
+            .values()
+            .to_vec();
+        contiguous_actual.extend_from_slice(
+            second_channel
+                .corrected()
+                .ok_or("missing second corrected values")?
+                .values(),
+        );
+        for (actual, expected) in contiguous_actual.iter().zip(&contiguous_expected) {
+            assert_close(*actual, *expected, 2.0e-12);
+        }
+        let gap_expected = process_reference(
+            gap_channel
+                .corrected()
+                .ok_or("missing gap corrected values")?
+                .basis()
+                .design,
+            gap_values,
+        );
+        for (actual, expected) in gap_channel
+            .corrected()
+            .ok_or("missing gap corrected values")?
+            .values()
+            .iter()
+            .zip(&gap_expected)
+        {
+            assert_close(*actual, *expected, 2.0e-12);
+        }
+        assert!(first_channel.summary().response_removed);
+        assert!(first_channel.summary().passband_limited);
+        assert!(!first_channel.summary().sample_values_displayed);
+        assert!(first_corrected.summary().all_channels_response_removed);
+        assert_eq!(first_corrected.summary().corrected_channels, 1);
+        let basis = first_channel
+            .corrected()
+            .ok_or("missing corrected values")?
+            .basis();
+        assert!(basis.response_removed);
+        assert!(basis.passband_limited);
+        assert_eq!(
+            basis.response_sha256,
+            snapshot.catalog().epochs()[0]
+                .response_sha256()
+                .ok_or("missing response hash")?
+        );
+        assert_eq!(
+            basis.retained_response_model_sha256,
+            snapshot.catalog().epochs()[0]
+                .instrument_response()
+                .ok_or("missing response")?
+                .retained_model_sha256()
+        );
+        let statistics = correction.statistics();
+        assert_eq!(statistics.input_windows, 3);
+        assert_eq!(statistics.input_records, 3);
+        assert_eq!(statistics.corrected_records, 3);
+        assert_eq!(statistics.unavailable_records, 0);
+        assert_eq!(statistics.state_resets, 1);
+        assert_eq!(statistics.corrected_samples, 96);
+        Ok(())
+    }
+
+    #[test]
+    fn sample_overload_is_atomic_and_counted_without_tracking_state() -> Result<(), Box<dyn Error>>
+    {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let snapshot = admitted_response(&supported_stationxml(&reference.configuration))?;
+        let counts = reference.input[..32]
+            .iter()
+            .map(|value| value * 2_000.0)
+            .collect::<Vec<_>>();
+        let record = normalized_record(&snapshot, 0, counts, 1)?;
+        let mut assembler = assembler()?;
+        let window = emit_one(&mut assembler, &record, 1)?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let health = health.assess_window(&window)?;
+        let config = CausalPassbandConfig::new(0.5, 20.0, 100_000_000, 8, 16)?;
+        let mut correction = CausalResponseCorrectionAnalyzer::new(config);
+        assert_eq!(
+            correction.process_window(&window, &health),
+            Err(CausalResponseCorrectionError::SampleCapacityExceeded {
+                actual: 32,
+                maximum: 16,
+            })
+        );
+        let statistics = correction.statistics();
+        assert_eq!(statistics.overload_rejections, 1);
+        assert_eq!(statistics.input_windows, 0);
+        assert_eq!(statistics.input_records, 0);
+        assert_eq!(statistics.tracked_streams, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sensitivity_only_metadata_resets_state_and_never_claims_correction()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let complete = admitted_response(&supported_stationxml(&reference.configuration))?;
+        let sensitivity_only =
+            admitted_response(&sensitivity_only_stationxml(&reference.configuration))?;
+        assert_eq!(
+            sensitivity_only.catalog().epochs()[0].calibration_support(),
+            &CalibrationSupport::SensitivityOnly
+        );
+        let first_counts = reference.input[..16]
+            .iter()
+            .map(|value| value * 2_000.0)
+            .collect::<Vec<_>>();
+        let second_counts = reference.input[16..32]
+            .iter()
+            .map(|value| value * 2_000.0)
+            .collect::<Vec<_>>();
+        let first = normalized_record(&complete, 0, first_counts, 1)?;
+        let second = normalized_record(&sensitivity_only, 160_000_000, second_counts, 2)?;
+        assert!(matches!(
+            second.physical(),
+            PhysicalSampleState::Available(_)
+        ));
+        let mut assembler = assembler()?;
+        let first_window = emit_one(&mut assembler, &first, 1)?;
+        let second_window = emit_one(&mut assembler, &second, 2)?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let first_health = health.assess_window(&first_window)?;
+        let second_health = health.assess_window(&second_window)?;
+        let mut correction = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        let first_corrected = correction.process_window(&first_window, &first_health)?;
+        assert!(first_corrected.channels()[0].corrected().is_some());
+        let unavailable = correction.process_window(&second_window, &second_health)?;
+        let channel = &unavailable.channels()[0];
+        assert!(channel.corrected().is_none());
+        assert!(matches!(
+            channel.summary().availability,
+            CausalResponseCorrectionAvailability::Unavailable {
+                reason: ResponseCorrectionUnavailableReason::CalibrationNotComplete {
+                    observed: CalibrationSupport::SensitivityOnly,
+                }
+            }
+        ));
+        assert!(!channel.summary().response_removed);
+        assert!(channel.summary().scalar_sensitivity_values_retained);
+        assert!(!channel.summary().corrected_values_retained);
+        assert_eq!(channel.summary().output_sample_count, 0);
+        assert!(!unavailable.summary().all_channels_response_removed);
+        assert!(unavailable.summary().scalar_sensitivity_values_retained);
+        let statistics = correction.statistics();
+        assert_eq!(statistics.corrected_records, 1);
+        assert_eq!(statistics.unavailable_records, 1);
+        assert_eq!(statistics.state_resets, 1);
+        assert_eq!(statistics.tracked_streams, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn real_and_conjugate_poles_are_accepted_but_unstable_or_unpaired_are_not() {
+        assert!(
+            validate_analog_poles(
+                1,
+                [
+                    ResponseRoot {
+                        real: -2.0,
+                        imaginary: 0.0
+                    },
+                    ResponseRoot {
+                        real: -3.0,
+                        imaginary: 0.0
+                    },
+                ],
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_analog_poles(
+                1,
+                [
+                    ResponseRoot {
+                        real: -2.0,
+                        imaginary: -3.0
+                    },
+                    ResponseRoot {
+                        real: -2.0,
+                        imaginary: 3.0
+                    },
+                ],
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_analog_poles(
+                1,
+                [
+                    ResponseRoot {
+                        real: 0.1,
+                        imaginary: 0.0
+                    },
+                    ResponseRoot {
+                        real: -2.0,
+                        imaginary: 0.0
+                    },
+                ],
+            ),
+            Err(ResponseCorrectionUnavailableReason::UnstableAnalogPole { .. })
+        ));
+        assert!(matches!(
+            validate_analog_poles(
+                1,
+                [
+                    ResponseRoot {
+                        real: -2.0,
+                        imaginary: -3.0
+                    },
+                    ResponseRoot {
+                        real: -2.0,
+                        imaginary: 4.0
+                    },
+                ],
+            ),
+            Err(ResponseCorrectionUnavailableReason::NonConjugatePoleSet { .. })
+        ));
+    }
+
+    #[test]
+    fn bilinear_root_maps_stable_analog_poles_inside_unit_circle() {
+        let mapped = bilinear_root(
+            ResponseRoot {
+                real: -8.884,
+                imaginary: 8.887,
+            },
+            100.0,
+        )
+        .expect("finite mapped root");
+        assert!(mapped.magnitude() < 1.0);
+    }
+
+    #[test]
+    fn warmup_validity_is_strictly_post_warmup() {
+        assert_eq!(valid_from_sample_index(10, 0, 10), None);
+        assert_eq!(valid_from_sample_index(10, 0, 11), Some(10));
+        assert_eq!(valid_from_sample_index(10, 10, 1), Some(0));
+    }
+}

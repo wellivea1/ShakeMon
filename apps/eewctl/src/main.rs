@@ -16,11 +16,13 @@ use eew_capture::{
 };
 use eew_core::{
     CausalPassbandAnalyzer, CausalPassbandComponentWindowSummary, CausalPassbandConfig,
-    CausalPassbandStatistics, ComponentAssembler, ComponentAssemblyConfig,
-    ComponentAssemblyStatistics, ComponentInputObservation, ConfigValidationContext,
-    GroundworkPipeline, HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary,
-    RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions,
-    ReplayResult, ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
+    CausalPassbandStatistics, CausalResponseCorrectionAnalyzer,
+    CausalResponseCorrectionComponentWindowSummary, CausalResponseCorrectionStatistics,
+    ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyStatistics,
+    ComponentInputObservation, ConfigValidationContext, GroundworkPipeline,
+    HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary, RELEASE_STAGE_ID,
+    RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
+    ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
     SeedLinkCaptureSummary, SystemClock, ValidatedConfig, WaveformHealthAnalyzer,
     WaveformHealthConfig, WaveformHealthStatistics, WaveformNormalizationSummary,
     build_groundwork_runtime, find_repository_root, normalize_verified_seedlink_capture,
@@ -218,6 +220,16 @@ enum WaveformCommand {
             requires_all = ["filter_high_pass_hz", "filter_low_pass_hz"]
         )]
         filter_warmup_millis: Option<u64>,
+        /// Apply the registered narrow causal response correction as a distinct product.
+        #[arg(
+            long,
+            requires_all = [
+                "filter_high_pass_hz",
+                "filter_low_pass_hz",
+                "filter_warmup_millis"
+            ]
+        )]
+        correct_response: bool,
     },
 }
 
@@ -352,15 +364,18 @@ struct ComponentAssemblyOutput {
     assembler_config: ComponentAssemblyConfig,
     health_config: WaveformHealthConfig,
     filter_config: Option<CausalPassbandConfig>,
+    response_correction_requested: bool,
     input_observations: Vec<ComponentInputObservation>,
     windows: Vec<HealthAssessedComponentWindowSummary>,
     filtered_windows: Vec<CausalPassbandComponentWindowSummary>,
+    corrected_windows: Vec<CausalResponseCorrectionComponentWindowSummary>,
     statistics: ComponentAssemblyStatistics,
     health_statistics: WaveformHealthStatistics,
     filter_statistics: Option<CausalPassbandStatistics>,
+    correction_statistics: Option<CausalResponseCorrectionStatistics>,
     raw_samples_displayed: bool,
     derived_sample_values_displayed: bool,
-    response_removed: bool,
+    all_records_response_removed: bool,
     warning_capability: bool,
     qualification: &'static str,
 }
@@ -728,6 +743,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     filter_high_pass_hz,
                     filter_low_pass_hz,
                     filter_warmup_millis,
+                    correct_response,
                 },
         } => {
             if !(1..=1_000_000).contains(max_records) {
@@ -738,6 +754,11 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 *filter_low_pass_hz,
                 *filter_warmup_millis,
             )?;
+            if *correct_response && filter_config.is_none() {
+                anyhow::bail!(
+                    "--correct-response requires explicit high-pass, low-pass, and warmup options"
+                );
+            }
             let config = ValidatedConfig::load(&cli.config, &context)?;
             let config = apply_override(config, capture_dir.as_deref(), &context)?;
             let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
@@ -820,9 +841,17 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let health_config = WaveformHealthConfig::default();
             let mut health = WaveformHealthAnalyzer::new(health_config);
             let mut filter = filter_config.map(CausalPassbandAnalyzer::new);
+            let mut correction = if *correct_response {
+                Some(CausalResponseCorrectionAnalyzer::new(
+                    filter_config.context("response correction requires filter configuration")?,
+                ))
+            } else {
+                None
+            };
             let mut observations = Vec::with_capacity(verified.len());
             let mut windows = Vec::new();
             let mut filtered_windows = Vec::new();
+            let mut corrected_windows = Vec::new();
             for capture in &verified {
                 let normalized = normalize_verified_seedlink_capture(
                     capture,
@@ -849,6 +878,14 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                                 .clone(),
                         );
                     }
+                    if let Some(correction) = correction.as_mut() {
+                        corrected_windows.push(
+                            correction
+                                .process_window(&window, &health_summary)?
+                                .summary()
+                                .clone(),
+                        );
+                    }
                     windows.push(health_summary);
                 }
             }
@@ -862,11 +899,28 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                             .clone(),
                     );
                 }
+                if let Some(correction) = correction.as_mut() {
+                    corrected_windows.push(
+                        correction
+                            .process_window(&window, &health_summary)?
+                            .summary()
+                            .clone(),
+                    );
+                }
                 windows.push(health_summary);
             }
             let filter_statistics = filter.as_ref().map(CausalPassbandAnalyzer::statistics);
+            let correction_statistics = correction
+                .as_ref()
+                .map(CausalResponseCorrectionAnalyzer::statistics);
+            let all_records_response_removed =
+                correction_statistics.as_ref().is_some_and(|statistics| {
+                    statistics.input_records > 0
+                        && statistics.corrected_records == statistics.input_records
+                        && statistics.unavailable_records == 0
+                });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/3",
+                schema_version: "eewctl.waveform.assemble/4",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -874,17 +928,20 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 assembler_config,
                 health_config,
                 filter_config,
+                response_correction_requested: *correct_response,
                 input_observations: observations,
                 windows,
                 filtered_windows,
+                corrected_windows,
                 statistics: assembler.statistics(),
                 health_statistics: health.statistics(),
                 filter_statistics,
+                correction_statistics,
                 raw_samples_displayed: false,
                 derived_sample_values_displayed: false,
-                response_removed: false,
+                all_records_response_removed,
                 warning_capability: false,
-                qualification: "bounded component assembly, causal digital-health observations, and optional explicit causal passband filtering only; not response removal, calibrated scientific weighting, scientific accuracy, or operational qualification",
+                qualification: "bounded component assembly, causal digital-health observations, optional causal passband filtering, and optional registered-subset causal response correction; not generic evalresp equivalence, scientific accuracy, or operational qualification",
             };
             write_output(cli.json, &output, || {
                 let filter_status = output.filter_statistics.as_ref().map_or_else(
@@ -898,8 +955,20 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         )
                     },
                 );
+                let correction_status = output.correction_statistics.as_ref().map_or_else(
+                    || "response correction not requested".to_owned(),
+                    |statistics| {
+                        format!(
+                            "causal response correction {} corrected, {} unavailable, {} without valid post-warmup samples; all records response removed: {}",
+                            statistics.corrected_records,
+                            statistics.unavailable_records,
+                            statistics.records_without_valid_samples,
+                            if output.all_records_response_removed { "yes" } else { "no" },
+                        )
+                    },
+                );
                 format!(
-                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; sample values not displayed; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; {correction_status}; sample values not displayed; warning capability: none",
                     output.statistics.input_records,
                     output.statistics.emitted_windows,
                     output.statistics.eligible_windows,
@@ -1421,6 +1490,27 @@ mod tests {
             "0.5",
         ]);
         assert!(incomplete.is_err());
+        let correction_without_filter = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "assemble",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+            "--metadata-provider-id",
+            "metadata-provider",
+            "--metadata-endpoint-id",
+            "metadata-endpoint",
+            "--metadata-session-id",
+            "metadata-session",
+            "--metadata-retrieved-utc-nanos",
+            "1786672800000000000",
+            "--metadata-source-url",
+            "https://metadata.invalid/snapshot.xml",
+            "--correct-response",
+        ]);
+        assert!(correction_without_filter.is_err());
         assert!(causal_passband_config(Some(0.5), None, Some(100)).is_err());
         assert!(causal_passband_config(None, None, None)?.is_none());
         let config = causal_passband_config(Some(0.5), Some(20.0), Some(100))?
@@ -1470,7 +1560,15 @@ mod tests {
   <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip><SampleRate>100</SampleRate>
   <Response><InstrumentSensitivity><Value>2000</Value><Frequency>1</Frequency>
     <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
-  </InstrumentSensitivity></Response>
+  </InstrumentSensitivity><Stage number="1"><PolesZeros>
+    <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+    <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+    <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency>
+    <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+    <Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+    <Pole number="2"><Real>-1</Real><Imaginary>-1</Imaginary></Pole>
+    <Pole number="3"><Real>-1</Real><Imaginary>1</Imaginary></Pole>
+  </PolesZeros><StageGain><Value>2000</Value><Frequency>1</Frequency></StageGain></Stage></Response>
 </Channel>"#
         )
     }
@@ -1666,6 +1764,7 @@ enabled = false
                     filter_high_pass_hz: Some(0.5),
                     filter_low_pass_hz: Some(20.0),
                     filter_warmup_millis: Some(100),
+                    correct_response: true,
                 },
             },
         };
