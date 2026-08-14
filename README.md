@@ -6,8 +6,9 @@ SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
 immutable-capture replay, a canonical input ledger, an exact typed
 waveform-to-metadata normalization seam, and bounded three-component assembly
 with explicit continuity, eligibility, causal digital-health, and optional
-causal passband and narrow response-correction states for an experimental
-open-source earthquake early warning research program.
+causal passband, narrow response-correction, and stable causal
+integer-downsampling states for an experimental open-source earthquake early
+warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -33,6 +34,7 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> causal digital-health assessment
 -> optional explicitly configured causal passband filter with visible warmup
 -> optional narrow causal response correction as a separate passband-limited product
+-> optional stable causal integer downsampling of corrected values onto an exact UTC grid
 -> versioned events and JSON result
 -> verified deterministic original-time, accelerated, or stepped replay
 -> canonical input ledger referencing capture hashes without raw payload bytes
@@ -52,8 +54,9 @@ availability, or operational qualification.
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   deterministic replay ordering/pacing, canonical input-ledger version 1,
   exact waveform/metadata joining, typed sensitivity scaling, local doctor
-  checks, causal digital-health state, bounded causal passband state, and the
-  registered narrow causal response-correction boundary.
+  checks, causal digital-health state, bounded causal passband state, the
+  registered narrow causal response-correction boundary, and stable causal
+  integer downsampling of corrected physical samples.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
   SeedLink connection/reconnect primitives, and indexes bounded exact
@@ -67,7 +70,8 @@ availability, or operational qualification.
   StationXML snapshot, assembles bounded component windows from verified
   captures, optionally filters sensitivity-scaled physical samples under an
   explicit passband, optionally produces a separately typed correction for the
-  registered analog response subset, runs bounded capture replay, and
+  registered analog response subset, optionally downsamples that corrected
+  product by an exact bounded integer ratio, runs bounded capture replay, and
   independently verifies canonical ledgers.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
@@ -200,7 +204,8 @@ cargo run -p eewctl -- --json waveform assemble \
   --filter-high-pass-hz 0.5 \
   --filter-low-pass-hz 20 \
   --filter-warmup-millis 1000 \
-  --correct-response
+  --correct-response \
+  --resample-hz 50
 ```
 
 The command sorts independently verified captures by exact arrival UTC,
@@ -219,7 +224,7 @@ ineligible windows with structured reasons. Missing components never block an
 unrelated station. Pending records, tracked groups/streams, recent duplicate
 IDs, input count, and capture span are bounded.
 
-Assembly output schema version 4 also applies bounded causal digital-health
+Assembly output schema version 5 also applies bounded causal digital-health
 checks without changing the retained records. For miniSEED 2 it exposes the
 datalogger's amplifier-saturation, digitizer-clipping, spike, and questionable-
 time flags; miniSEED 3 reports those legacy flags as unavailable. Integer
@@ -296,14 +301,47 @@ registered synthetic/component evidence, not representative natural-record
 validation, passband suitability, scientific accuracy, or public-candidate
 qualification.
 
+`--resample-hz` is optional and requires `--correct-response`; response
+correction in turn requires the complete explicit passband configuration.
+There is no resampling default. The first boundary accepts only corrected,
+response-removed physical values at a finite positive integer-Hz input rate
+with a whole-nanosecond period. The target must also have a whole-nanosecond
+period, cannot exceed the input rate, and must divide it exactly. The default
+runtime bound permits decimation factors through 16; upsampling and fractional
+ratios remain typed unavailable states.
+
+An identity-rate request is a bit-exact copy with zero delay. For decimation,
+the core applies a zero-lookahead odd-length symmetric Hamming-window FIR with
+`2 * 16 * factor + 1` taps, unity DC gain, and cutoff at 80 percent of the
+target Nyquist frequency. It reports a linear-phase signal group delay of 16
+target samples. Output samples are selected on the target grid anchored at
+Unix-epoch UTC nanoseconds zero. Their timestamps are causal computation times
+and are not shifted backward to hide the reported filter delay.
+
+Filter history crosses only records with exact corrected-basis, design, and
+input-grid continuity. Upstream correction resets, gaps, basis changes,
+unsupported rates or grids, unavailable correction, and explicit reset clear
+history visibly. Original digital, scalar-sensitivity, and corrected values
+remain separately retained; an unavailable resampling channel never falls
+back to any of them while claiming a resampled product. Input/output samples,
+tracked streams, decimation factor, and FIR tap count all have compiled bounds.
+
+The project-authored causal-resampling fixture uses pinned SciPy 1.18.0 and
+NumPy 2.5.2 to compare a 65-tap 100-to-50 Hz design, split streaming state,
+257 mixed tone/impulse/step samples, exact UTC-grid selection, post-history
+validity, and selected magnitude/phase responses. The Python implementation is
+an offline reference only, never a runtime dependency or fallback. This is
+synthetic/component evidence, not representative waveform validation,
+passband suitability, scientific accuracy, or public-candidate qualification.
+
 CLI output retains filtered and corrected values only inside separate in-
-process typed results and serializes hashes, states, counts, units, provenance,
 availability, warmup, and aggregate statistics, never raw, scalar, filtered, or
-corrected sample values. Passband-only summaries remain
+corrected or resampled sample values. Passband-only summaries remain
 `response_removed: false`; supported correction summaries alone say
-`response_removed: true`. Resampling, orientation rotation, component
-coherence, calibrated station weights, detection, and warning capability do
-not yet exist.
+`response_removed: true`; resampling preserves that assertion only for a
+supported corrected input. Orientation rotation, component coherence,
+calibrated station weights, detection, and warning capability do not yet
+exist.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:

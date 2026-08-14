@@ -32,11 +32,12 @@ Apache-2.0 license. The tracked oracle source and synthetic corpus are
 project-authored material under the project license.
 
 SciPy 1.18.0 and NumPy 2.5.2 are used only as offline differential references
-for project-authored synthetic causal-passband and response-correction
-fixtures. Their source and binaries are not included or linked into platform
-components and they are not runtime fallbacks; each retains its own license.
-The tracked synthetic inputs, configurations, generators, and numeric
-observation fixtures are project-authored material under the project license.
+for project-authored synthetic causal-passband, response-correction, and
+causal-resampling fixtures. Their source and binaries are not included or
+linked into platform components and they are not runtime fallbacks; each
+retains its own license. The tracked synthetic inputs, configurations,
+generators, and numeric observation fixtures are project-authored material
+under the project license.
 
 No provider-derived waveform or station-metadata body is included in the
 public source boundary. Internal user-supplied reference catalogs are

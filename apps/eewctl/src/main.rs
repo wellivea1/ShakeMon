@@ -16,7 +16,8 @@ use eew_capture::{
 };
 use eew_core::{
     CausalPassbandAnalyzer, CausalPassbandComponentWindowSummary, CausalPassbandConfig,
-    CausalPassbandStatistics, CausalResponseCorrectionAnalyzer,
+    CausalPassbandStatistics, CausalResamplingAnalyzer, CausalResamplingComponentWindowSummary,
+    CausalResamplingConfig, CausalResamplingStatistics, CausalResponseCorrectionAnalyzer,
     CausalResponseCorrectionComponentWindowSummary, CausalResponseCorrectionStatistics,
     ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyStatistics,
     ComponentInputObservation, ConfigValidationContext, GroundworkPipeline,
@@ -230,6 +231,9 @@ enum WaveformCommand {
             ]
         )]
         correct_response: bool,
+        /// Causally downsample corrected values to this exact integer-Hz UTC grid.
+        #[arg(long, requires = "correct_response")]
+        resample_hz: Option<u32>,
     },
 }
 
@@ -365,17 +369,22 @@ struct ComponentAssemblyOutput {
     health_config: WaveformHealthConfig,
     filter_config: Option<CausalPassbandConfig>,
     response_correction_requested: bool,
+    resampling_config: Option<CausalResamplingConfig>,
     input_observations: Vec<ComponentInputObservation>,
     windows: Vec<HealthAssessedComponentWindowSummary>,
     filtered_windows: Vec<CausalPassbandComponentWindowSummary>,
     corrected_windows: Vec<CausalResponseCorrectionComponentWindowSummary>,
+    resampled_windows: Vec<CausalResamplingComponentWindowSummary>,
     statistics: ComponentAssemblyStatistics,
     health_statistics: WaveformHealthStatistics,
     filter_statistics: Option<CausalPassbandStatistics>,
     correction_statistics: Option<CausalResponseCorrectionStatistics>,
+    resampling_statistics: Option<CausalResamplingStatistics>,
     raw_samples_displayed: bool,
     derived_sample_values_displayed: bool,
     all_records_response_removed: bool,
+    all_resampled_records_response_removed: bool,
+    all_resampled_records_on_target_grid: bool,
     warning_capability: bool,
     qualification: &'static str,
 }
@@ -744,6 +753,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     filter_low_pass_hz,
                     filter_warmup_millis,
                     correct_response,
+                    resample_hz,
                 },
         } => {
             if !(1..=1_000_000).contains(max_records) {
@@ -759,6 +769,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     "--correct-response requires explicit high-pass, low-pass, and warmup options"
                 );
             }
+            if resample_hz.is_some() && !*correct_response {
+                anyhow::bail!("--resample-hz requires --correct-response");
+            }
+            let resampling_config = resample_hz
+                .map(CausalResamplingConfig::bounded)
+                .transpose()?;
             let config = ValidatedConfig::load(&cli.config, &context)?;
             let config = apply_override(config, capture_dir.as_deref(), &context)?;
             let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
@@ -848,10 +864,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             } else {
                 None
             };
+            let mut resampler = resampling_config.map(CausalResamplingAnalyzer::new);
             let mut observations = Vec::with_capacity(verified.len());
             let mut windows = Vec::new();
             let mut filtered_windows = Vec::new();
             let mut corrected_windows = Vec::new();
+            let mut resampled_windows = Vec::new();
             for capture in &verified {
                 let normalized = normalize_verified_seedlink_capture(
                     capture,
@@ -879,12 +897,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         );
                     }
                     if let Some(correction) = correction.as_mut() {
-                        corrected_windows.push(
-                            correction
-                                .process_window(&window, &health_summary)?
-                                .summary()
-                                .clone(),
-                        );
+                        let corrected = correction.process_window(&window, &health_summary)?;
+                        if let Some(resampler) = resampler.as_mut() {
+                            resampled_windows
+                                .push(resampler.process_window(&corrected)?.summary().clone());
+                        }
+                        corrected_windows.push(corrected.summary().clone());
                     }
                     windows.push(health_summary);
                 }
@@ -900,12 +918,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     );
                 }
                 if let Some(correction) = correction.as_mut() {
-                    corrected_windows.push(
-                        correction
-                            .process_window(&window, &health_summary)?
-                            .summary()
-                            .clone(),
-                    );
+                    let corrected = correction.process_window(&window, &health_summary)?;
+                    if let Some(resampler) = resampler.as_mut() {
+                        resampled_windows
+                            .push(resampler.process_window(&corrected)?.summary().clone());
+                    }
+                    corrected_windows.push(corrected.summary().clone());
                 }
                 windows.push(health_summary);
             }
@@ -913,14 +931,32 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let correction_statistics = correction
                 .as_ref()
                 .map(CausalResponseCorrectionAnalyzer::statistics);
+            let resampling_statistics =
+                resampler.as_ref().map(CausalResamplingAnalyzer::statistics);
             let all_records_response_removed =
                 correction_statistics.as_ref().is_some_and(|statistics| {
                     statistics.input_records > 0
                         && statistics.corrected_records == statistics.input_records
                         && statistics.unavailable_records == 0
                 });
+            let all_resampled_records_response_removed =
+                resampling_statistics.as_ref().is_some_and(|statistics| {
+                    statistics.available_records > 0
+                        && statistics.unavailable_records == 0
+                        && resampled_windows
+                            .iter()
+                            .all(|window| window.all_available_channels_response_removed)
+                });
+            let all_resampled_records_on_target_grid =
+                resampling_statistics.as_ref().is_some_and(|statistics| {
+                    statistics.available_records > 0
+                        && statistics.unavailable_records == 0
+                        && resampled_windows
+                            .iter()
+                            .all(|window| window.all_available_channels_on_target_grid)
+                });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/4",
+                schema_version: "eewctl.waveform.assemble/5",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -929,19 +965,24 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 health_config,
                 filter_config,
                 response_correction_requested: *correct_response,
+                resampling_config,
                 input_observations: observations,
                 windows,
                 filtered_windows,
                 corrected_windows,
+                resampled_windows,
                 statistics: assembler.statistics(),
                 health_statistics: health.statistics(),
                 filter_statistics,
                 correction_statistics,
+                resampling_statistics,
                 raw_samples_displayed: false,
                 derived_sample_values_displayed: false,
                 all_records_response_removed,
+                all_resampled_records_response_removed,
+                all_resampled_records_on_target_grid,
                 warning_capability: false,
-                qualification: "bounded component assembly, causal digital-health observations, optional causal passband filtering, and optional registered-subset causal response correction; not generic evalresp equivalence, scientific accuracy, or operational qualification",
+                qualification: "bounded component assembly, causal digital-health observations, optional causal passband filtering, registered-subset causal response correction, and integer-ratio causal downsampling; not arbitrary-rate resampling, generic evalresp equivalence, scientific accuracy, or operational qualification",
             };
             write_output(cli.json, &output, || {
                 let filter_status = output.filter_statistics.as_ref().map_or_else(
@@ -967,8 +1008,21 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         )
                     },
                 );
+                let resampling_status = output.resampling_statistics.as_ref().map_or_else(
+                    || "causal resampling not requested".to_owned(),
+                    |statistics| {
+                        format!(
+                            "causal resampling {} available, {} unavailable, {} without valid post-filter-history samples; all available records response removed: {}; all available records on target UTC grid: {}",
+                            statistics.available_records,
+                            statistics.unavailable_records,
+                            statistics.records_without_valid_samples,
+                            if output.all_resampled_records_response_removed { "yes" } else { "no" },
+                            if output.all_resampled_records_on_target_grid { "yes" } else { "no" },
+                        )
+                    },
+                );
                 format!(
-                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; {correction_status}; sample values not displayed; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; {correction_status}; {resampling_status}; sample values not displayed; warning capability: none",
                     output.statistics.input_records,
                     output.statistics.emitted_windows,
                     output.statistics.eligible_windows,
@@ -1521,6 +1575,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn assembly_resampling_requires_response_correction() {
+        let without_correction = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "assemble",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+            "--metadata-provider-id",
+            "metadata-provider",
+            "--metadata-endpoint-id",
+            "metadata-endpoint",
+            "--metadata-session-id",
+            "metadata-session",
+            "--metadata-retrieved-utc-nanos",
+            "1786672800000000000",
+            "--metadata-source-url",
+            "https://metadata.invalid/snapshot.xml",
+            "--resample-hz",
+            "50",
+        ]);
+        assert!(without_correction.is_err());
+
+        let with_correction = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "assemble",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+            "--metadata-provider-id",
+            "metadata-provider",
+            "--metadata-endpoint-id",
+            "metadata-endpoint",
+            "--metadata-session-id",
+            "metadata-session",
+            "--metadata-retrieved-utc-nanos",
+            "1786672800000000000",
+            "--metadata-source-url",
+            "https://metadata.invalid/snapshot.xml",
+            "--filter-high-pass-hz",
+            "0.5",
+            "--filter-low-pass-hz",
+            "20",
+            "--filter-warmup-millis",
+            "100",
+            "--correct-response",
+            "--resample-hz",
+            "50",
+        ]);
+        assert!(with_correction.is_ok());
+    }
+
     fn seedlink_v4_frame(sequence: u64, payload: &[u8]) -> Result<Vec<u8>> {
         let station = b"XF_DIF01";
         let mut bytes = Vec::new();
@@ -1765,6 +1875,7 @@ enabled = false
                     filter_low_pass_hz: Some(20.0),
                     filter_warmup_millis: Some(100),
                     correct_response: true,
+                    resample_hz: Some(50),
                 },
             },
         };

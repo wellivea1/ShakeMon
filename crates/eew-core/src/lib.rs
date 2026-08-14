@@ -5,6 +5,7 @@
 
 mod acquisition;
 mod causal_filter;
+mod causal_resampling;
 mod clock;
 mod components;
 mod config;
@@ -32,6 +33,18 @@ pub use causal_filter::{
     MAX_FILTER_WARMUP_NANOS, PASSBAND_LOOKAHEAD_SAMPLES, PASSBAND_SECTION_ORDER,
     PASSBAND_TOTAL_ORDER, PassbandContinuity, PassbandResetReason, PassbandUnavailableReason,
     PassbandValidity, SecondOrderSectionCoefficients,
+};
+pub use causal_resampling::{
+    CAUSAL_RESAMPLING_IDENTITY, CAUSAL_RESAMPLING_REFERENCE_IDENTITY, CausalResampledSamples,
+    CausalResamplingAnalyzer, CausalResamplingAvailability, CausalResamplingBasis,
+    CausalResamplingChannel, CausalResamplingChannelSummary, CausalResamplingComponentWindow,
+    CausalResamplingComponentWindowSummary, CausalResamplingConfig, CausalResamplingDesign,
+    CausalResamplingDesignSummary, CausalResamplingError, CausalResamplingFrequencyResponse,
+    CausalResamplingStatistics, CausalResamplingValidity, MAX_RESAMPLING_DECIMATION_FACTOR,
+    MAX_RESAMPLING_FILTER_TAPS, MAX_RESAMPLING_SAMPLES_PER_RECORD, MAX_RESAMPLING_TARGET_RATE_HZ,
+    RESAMPLING_CUTOFF_FRACTION_OF_TARGET_NYQUIST, RESAMPLING_FILTER_HALF_LENGTH_TARGET_SAMPLES,
+    RESAMPLING_LOOKAHEAD_SAMPLES, ResamplingContinuity, ResamplingResetReason,
+    ResamplingUnavailableReason,
 };
 pub use clock::{Clock, ClockError, ClockReading, ManualClock, SystemClock};
 pub use components::{
