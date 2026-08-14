@@ -10,6 +10,7 @@ mod frame;
 mod mseed;
 mod sequence;
 mod stationxml;
+mod transport;
 
 pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError, StationXmlError};
 pub use frame::{
@@ -27,4 +28,10 @@ pub use stationxml::{
     AdmittedChannelEpoch, AdmittedStationXmlSnapshot, CalibrationSupport, ChannelEpochCatalog,
     StationXmlCounts, StationXmlLimitConfig, StationXmlLimits, StationXmlSnapshotProvenance,
     StationXmlSupportIssue, admit_stationxml,
+};
+pub use transport::{
+    BoxedSeedLinkIo, ReconnectDecision, ReconnectPolicy, ReconnectSchedule, ResumeState,
+    SeedLinkEndpoint, SeedLinkIo, SeedLinkServerGreeting, SeedLinkSession, SeedLinkSessionConfig,
+    SeedLinkStationKey, SeedLinkStationSubscription, SeedLinkTransportError,
+    SeedLinkTransportSecurity, TransportSecurityState, connect_seedlink, negotiate_seedlink_stream,
 };

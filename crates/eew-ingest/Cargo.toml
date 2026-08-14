@@ -12,6 +12,8 @@ chrono.workspace = true
 eew-domain.workspace = true
 miniseed-rs.workspace = true
 quick-xml.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 seedlink-rs-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,9 +22,11 @@ stationxml-rs.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rcgen.workspace = true
 
 [lints]
 workspace = true
