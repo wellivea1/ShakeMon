@@ -8,12 +8,15 @@ publish.workspace = true
 description = "Bounded exact transport ingestion for the experimental EEW platform"
 
 [dependencies]
+chrono.workspace = true
 eew-domain.workspace = true
 miniseed-rs.workspace = true
+quick-xml.workspace = true
 seedlink-rs-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+stationxml-rs.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true

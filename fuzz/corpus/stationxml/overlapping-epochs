@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>fuzz</Source>
+  <Created>2026-08-14T00:00:00Z</Created>
+  <Network code="FR" startDate="2020-01-01T00:00:00Z">
+    <Station code="TEST" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48</Latitude>
+      <Longitude>2</Longitude>
+      <Elevation>100</Elevation>
+      <Site><Name>Fuzz</Name></Site>
+      <Channel code="HHZ" locationCode="00" startDate="2024-01-01T00:00:00Z" endDate="2024-07-01T00:00:00Z">
+        <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+        <Depth>1</Depth><Azimuth>0</Azimuth><Dip>-90</Dip><SampleRate>100</SampleRate>
+      </Channel>
+      <Channel code="HHZ" locationCode="00" startDate="2024-06-01T00:00:00Z" endDate="2025-01-01T00:00:00Z">
+        <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+        <Depth>1</Depth><Azimuth>0</Azimuth><Dip>-90</Dip><SampleRate>100</SampleRate>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>

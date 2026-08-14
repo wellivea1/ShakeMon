@@ -13,6 +13,7 @@ use crate::{
     provider_audit::inventory_compare::http1::exercise_fuzz_input as exercise_http_response_fuzz_input,
     provider_audit::inventory_compare::parser::exercise_fuzz_input as exercise_inventory_text_fuzz_input,
     provider_audit::parser::exercise_fuzz_input as exercise_provider_audit_fuzz_input,
+    stationxml_fuzz::exercise_fuzz_input as exercise_stationxml_fuzz_input,
 };
 
 fn exercise_capture_envelope_fuzz_input(data: &[u8]) {
@@ -125,6 +126,14 @@ const CAPTURE_MANIFEST_CORPUS_FILES: [&str; 8] = [
     "unsupported-manifest-version",
     "valid-manifest",
 ];
+const STATIONXML_CORPUS_FILES: [&str; 6] = [
+    "doctype",
+    "malformed-root",
+    "overlapping-epochs",
+    "timezone-free",
+    "valid-minimal",
+    "wrong-namespace",
+];
 
 #[derive(Clone, Copy)]
 struct TargetSpec {
@@ -134,7 +143,7 @@ struct TargetSpec {
     exercise: fn(&[u8]),
 }
 
-const TARGETS: [TargetSpec; 5] = [
+const TARGETS: [TargetSpec; 6] = [
     TargetSpec {
         name: "provider_audit",
         corpus_directory: "fuzz/corpus/provider_audit",
@@ -164,6 +173,12 @@ const TARGETS: [TargetSpec; 5] = [
         corpus_directory: "fuzz/corpus/capture_manifest",
         expected_files: &CAPTURE_MANIFEST_CORPUS_FILES,
         exercise: exercise_capture_manifest_fuzz_input,
+    },
+    TargetSpec {
+        name: "stationxml",
+        corpus_directory: "fuzz/corpus/stationxml",
+        expected_files: &STATIONXML_CORPUS_FILES,
+        exercise: exercise_stationxml_fuzz_input,
     },
 ];
 
@@ -206,7 +221,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
     }
 
     Ok(FuzzSmokeReport {
-        schema_version: "eew.fuzz-smoke/4",
+        schema_version: "eew.fuzz-smoke/5",
         targets: reports,
         total_corpus_files,
         total_corpus_bytes,
@@ -402,7 +417,7 @@ mod tests {
         let root = super::super::workspace_root().expect("workspace root must resolve in tests");
         let first = run_all_corpora(&root).expect("committed corpora must pass");
         let second = run_all_corpora(&root).expect("committed corpora must repeat");
-        assert_eq!(first.schema_version, "eew.fuzz-smoke/4");
+        assert_eq!(first.schema_version, "eew.fuzz-smoke/5");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
         assert_eq!(first.total_executed_cases, second.total_executed_cases);

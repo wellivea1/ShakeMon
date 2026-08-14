@@ -9,8 +9,9 @@ mod error;
 mod frame;
 mod mseed;
 mod sequence;
+mod stationxml;
 
-pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError};
+pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError, StationXmlError};
 pub use frame::{
     DEFAULT_MAX_SEEDLINK_FRAME_BYTES, DEFAULT_MAX_V4_PAYLOAD_BYTES, ExactSeedLinkFrame,
     FrameLimits, SeedLinkPayloadFormat, SeedLinkPayloadSubformat, SeedLinkProtocol,
@@ -22,3 +23,8 @@ pub use mseed::{
     MiniSeedVersion, WaveformSourceIdentity, admit_miniseed, admit_seedlink_waveform,
 };
 pub use sequence::{SequenceDisposition, SequenceTracker};
+pub use stationxml::{
+    AdmittedChannelEpoch, AdmittedStationXmlSnapshot, CalibrationSupport, ChannelEpochCatalog,
+    StationXmlCounts, StationXmlLimitConfig, StationXmlLimits, StationXmlSnapshotProvenance,
+    StationXmlSupportIssue, admit_stationxml,
+};

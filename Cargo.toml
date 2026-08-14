@@ -19,6 +19,7 @@ publish = false
 
 [workspace.dependencies]
 anyhow = "1.0"
+chrono = "=0.4.45"
 clap = { version = "4.5", features = ["derive"] }
 eew-capture = { version = "=0.1.0", path = "crates/eew-capture" }
 eew-core = { version = "=0.1.0", path = "crates/eew-core" }
@@ -36,6 +37,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 seedlink-rs-protocol = "=0.4.0"
+stationxml-rs = "=0.2.4"
 tempfile = "3.20"
 thiserror = "2.0"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }

@@ -10,6 +10,8 @@ description = "Cross-platform repository automation for the EEW groundwork works
 [dependencies]
 eew-capture.workspace = true
 eew-core.workspace = true
+eew-domain.workspace = true
+eew-ingest.workspace = true
 hex.workspace = true
 httparse.workspace = true
 quick-xml.workspace = true

@@ -10,6 +10,8 @@ cargo-fuzz = true
 
 [dependencies]
 eew-capture = { version = "=0.1.0", path = "../crates/eew-capture" }
+eew-domain = { version = "=0.1.0", path = "../crates/eew-domain" }
+eew-ingest = { version = "=0.1.0", path = "../crates/eew-ingest" }
 httparse = "=1.10.1"
 libfuzzer-sys = "=0.4.13"
 quick-xml = { version = "=0.41.0", default-features = false }
@@ -48,6 +50,13 @@ bench = false
 [[bin]]
 name = "http_response"
 path = "fuzz_targets/http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stationxml"
+path = "fuzz_targets/stationxml.rs"
 test = false
 doc = false
 bench = false

@@ -137,3 +137,45 @@ pub enum MiniSeedError {
     #[error("invalid miniSEED limits: {reason}")]
     InvalidLimits { reason: &'static str },
 }
+
+/// Bounded FDSN StationXML snapshot and epoch-admission failures.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum StationXmlError {
+    #[error("StationXML document is empty")]
+    Empty,
+    #[error("StationXML document length {actual} exceeds configured maximum {maximum}")]
+    DocumentTooLarge { actual: usize, maximum: usize },
+    #[error("StationXML document is not UTF-8")]
+    InvalidUtf8,
+    #[error("StationXML contains prohibited XML construct: {construct}")]
+    ProhibitedConstruct { construct: &'static str },
+    #[error("invalid StationXML syntax: {reason}")]
+    InvalidXmlSyntax { reason: String },
+    #[error("invalid StationXML root contract: {reason}")]
+    InvalidRoot { reason: &'static str },
+    #[error("StationXML {kind} count {actual} exceeds configured maximum {maximum}")]
+    LimitExceeded {
+        kind: &'static str,
+        actual: usize,
+        maximum: usize,
+    },
+    #[error("StationXML {field} must be an explicit-offset RFC 3339 timestamp")]
+    InvalidTimestamp { field: &'static str },
+    #[error("reviewed StationXML decoder panicked after project preflight")]
+    DecoderPanicked,
+    #[error("reviewed StationXML decoder rejected the preflighted snapshot: {reason}")]
+    DecoderRejected { reason: String },
+    #[error("reviewed StationXML decoder disagreed with preflight field {field}")]
+    DecoderMismatch { field: &'static str },
+    #[error("invalid StationXML metadata {field}: {reason}")]
+    InvalidMetadata {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error("duplicate or overlapping StationXML channel epochs for {canonical_source}")]
+    OverlappingEpoch { canonical_source: String },
+    #[error("invalid StationXML snapshot provenance: {reason}")]
+    InvalidProvenance { reason: &'static str },
+    #[error("invalid StationXML limits: {reason}")]
+    InvalidLimits { reason: &'static str },
+}

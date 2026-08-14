@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE FDSNStationXML>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>fuzz</Source>
+  <Created>2026-08-14T00:00:00Z</Created>
+</FDSNStationXML>

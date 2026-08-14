@@ -1,0 +1,2340 @@
+use std::{
+    collections::BTreeSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+
+use chrono::{DateTime, Utc};
+use eew_domain::{
+    ContentHash, EndpointId, ProviderId, ServerReceiptTimestamp, SourceIdentity,
+    TransportSessionId, UtcTimestamp,
+};
+use quick_xml::{
+    Reader,
+    events::{BytesStart, Event},
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use stationxml_rs::{
+    Channel, Fdsn, Inventory, Response, ResponseStage, Station, StationXmlFormat, Units,
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::StationXmlError;
+
+const STATIONXML_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1";
+const STATIONXML_SCHEMA_VERSION: &str = "1.2";
+const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/1";
+const MAX_SOURCE_URL_BYTES: usize = 2048;
+const MAX_ATTRIBUTE_COUNT: usize = 64;
+const MAX_ATTRIBUTE_VALUE_BYTES: usize = 4096;
+const MAX_ELEMENT_NAME_BYTES: usize = 128;
+const MAX_TEXT_NODE_BYTES: usize = 65_536;
+
+const HARD_MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+const HARD_MAX_NETWORKS: usize = 65_536;
+const HARD_MAX_STATIONS: usize = 1_000_000;
+const HARD_MAX_CHANNELS: usize = 4_000_000;
+const HARD_MAX_RESPONSE_STAGES: usize = 16_000_000;
+const HARD_MAX_RESPONSE_VALUES: usize = 32_000_000;
+const HARD_MAX_ELEMENTS: usize = 64_000_000;
+const HARD_MAX_DEPTH: usize = 256;
+
+/// Public limit input; conversion rejects zero, incoherent, or excessively
+/// broad configurations before parsing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct StationXmlLimitConfig {
+    pub max_document_bytes: usize,
+    pub max_networks: usize,
+    pub max_stations: usize,
+    pub max_channels: usize,
+    pub max_response_stages: usize,
+    pub max_response_values: usize,
+    pub max_elements: usize,
+    pub max_depth: usize,
+}
+
+impl Default for StationXmlLimitConfig {
+    fn default() -> Self {
+        Self {
+            max_document_bytes: 16 * 1024 * 1024,
+            max_networks: 4096,
+            max_stations: 100_000,
+            max_channels: 250_000,
+            max_response_stages: 1_000_000,
+            max_response_values: 4_000_000,
+            max_elements: 8_000_000,
+            max_depth: 128,
+        }
+    }
+}
+
+/// Validated XML and scientific-object bounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StationXmlLimits(StationXmlLimitConfig);
+
+impl StationXmlLimits {
+    pub fn new(config: StationXmlLimitConfig) -> Result<Self, StationXmlError> {
+        let values = [
+            (config.max_document_bytes, HARD_MAX_DOCUMENT_BYTES),
+            (config.max_networks, HARD_MAX_NETWORKS),
+            (config.max_stations, HARD_MAX_STATIONS),
+            (config.max_channels, HARD_MAX_CHANNELS),
+            (config.max_response_stages, HARD_MAX_RESPONSE_STAGES),
+            (config.max_response_values, HARD_MAX_RESPONSE_VALUES),
+            (config.max_elements, HARD_MAX_ELEMENTS),
+            (config.max_depth, HARD_MAX_DEPTH),
+        ];
+        if values
+            .iter()
+            .any(|(actual, maximum)| *actual == 0 || actual > maximum)
+        {
+            return Err(StationXmlError::InvalidLimits {
+                reason: "every bound must be non-zero and within the compiled hard maximum",
+            });
+        }
+        let structural_minimum = config
+            .max_networks
+            .checked_add(config.max_stations)
+            .and_then(|value| value.checked_add(config.max_channels))
+            .ok_or(StationXmlError::InvalidLimits {
+                reason: "structural limit arithmetic overflowed",
+            })?;
+        if config.max_elements < structural_minimum {
+            return Err(StationXmlError::InvalidLimits {
+                reason: "element bound is smaller than network, station, and channel bounds",
+            });
+        }
+        Ok(Self(config))
+    }
+
+    #[must_use]
+    pub fn conservative() -> Self {
+        Self(StationXmlLimitConfig::default())
+    }
+
+    #[must_use]
+    pub const fn config(self) -> StationXmlLimitConfig {
+        self.0
+    }
+}
+
+impl Default for StationXmlLimits {
+    fn default() -> Self {
+        Self::conservative()
+    }
+}
+
+/// Retrieval and trust provenance retained separately from document content.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct StationXmlSnapshotProvenance {
+    provider: ProviderId,
+    endpoint: EndpointId,
+    session: TransportSessionId,
+    retrieved_at: ServerReceiptTimestamp,
+    source_url: String,
+    parser_identity: &'static str,
+}
+
+impl StationXmlSnapshotProvenance {
+    pub fn new(
+        provider: ProviderId,
+        endpoint: EndpointId,
+        session: TransportSessionId,
+        retrieved_at: ServerReceiptTimestamp,
+        source_url: impl Into<String>,
+    ) -> Result<Self, StationXmlError> {
+        let source_url = source_url.into();
+        validate_source_url(&source_url)?;
+        Ok(Self {
+            provider,
+            endpoint,
+            session,
+            retrieved_at,
+            source_url,
+            parser_identity: PARSER_IDENTITY,
+        })
+    }
+
+    #[must_use]
+    pub const fn provider(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    #[must_use]
+    pub const fn endpoint(&self) -> &EndpointId {
+        &self.endpoint
+    }
+
+    #[must_use]
+    pub const fn session(&self) -> &TransportSessionId {
+        &self.session
+    }
+
+    #[must_use]
+    pub const fn retrieved_at(&self) -> ServerReceiptTimestamp {
+        self.retrieved_at
+    }
+
+    #[must_use]
+    pub fn source_url(&self) -> &str {
+        &self.source_url
+    }
+
+    #[must_use]
+    pub const fn parser_identity(&self) -> &'static str {
+        self.parser_identity
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct StationXmlCounts {
+    pub networks: usize,
+    pub stations: usize,
+    pub channels: usize,
+    pub response_stages: usize,
+    pub response_values: usize,
+    pub elements: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StationXmlSupportIssue {
+    MissingResponse,
+    MissingSensitivity,
+    UnsupportedInputUnits,
+    OutputUnitsAreNotCounts,
+    MissingStageUnits,
+    ResponseUnitChainMismatch,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "level", content = "issues", rename_all = "snake_case")]
+pub enum CalibrationSupport {
+    CompleteResponse,
+    SensitivityOnly,
+    Unsupported(Vec<StationXmlSupportIssue>),
+}
+
+/// One non-overlapping channel metadata epoch tied to an exact snapshot hash.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdmittedChannelEpoch {
+    source: SourceIdentity,
+    start_utc: UtcTimestamp,
+    end_utc: Option<UtcTimestamp>,
+    snapshot_sha256: ContentHash,
+    epoch_sha256: ContentHash,
+    response_sha256: Option<ContentHash>,
+    latitude_degrees: f64,
+    longitude_degrees: f64,
+    elevation_meters: f64,
+    depth_meters: f64,
+    azimuth_degrees: f64,
+    dip_degrees: f64,
+    sample_rate_hz: f64,
+    sensitivity_value: Option<f64>,
+    sensitivity_frequency_hz: Option<f64>,
+    input_units: Option<String>,
+    output_units: Option<String>,
+    response_stage_count: usize,
+    calibration_support: CalibrationSupport,
+    sensor_model: Option<String>,
+    sensor_serial_number: Option<String>,
+    data_logger_model: Option<String>,
+    data_logger_serial_number: Option<String>,
+}
+
+impl AdmittedChannelEpoch {
+    #[must_use]
+    pub const fn source(&self) -> &SourceIdentity {
+        &self.source
+    }
+
+    #[must_use]
+    pub const fn start_utc(&self) -> UtcTimestamp {
+        self.start_utc
+    }
+
+    #[must_use]
+    pub const fn end_utc(&self) -> Option<UtcTimestamp> {
+        self.end_utc
+    }
+
+    #[must_use]
+    pub const fn snapshot_sha256(&self) -> ContentHash {
+        self.snapshot_sha256
+    }
+
+    #[must_use]
+    pub const fn epoch_sha256(&self) -> ContentHash {
+        self.epoch_sha256
+    }
+
+    #[must_use]
+    pub const fn response_sha256(&self) -> Option<ContentHash> {
+        self.response_sha256
+    }
+
+    #[must_use]
+    pub const fn sample_rate_hz(&self) -> f64 {
+        self.sample_rate_hz
+    }
+
+    #[must_use]
+    pub const fn latitude_degrees(&self) -> f64 {
+        self.latitude_degrees
+    }
+
+    #[must_use]
+    pub const fn longitude_degrees(&self) -> f64 {
+        self.longitude_degrees
+    }
+
+    #[must_use]
+    pub const fn elevation_meters(&self) -> f64 {
+        self.elevation_meters
+    }
+
+    #[must_use]
+    pub const fn depth_meters(&self) -> f64 {
+        self.depth_meters
+    }
+
+    #[must_use]
+    pub const fn azimuth_degrees(&self) -> f64 {
+        self.azimuth_degrees
+    }
+
+    #[must_use]
+    pub const fn dip_degrees(&self) -> f64 {
+        self.dip_degrees
+    }
+
+    #[must_use]
+    pub const fn sensitivity_value(&self) -> Option<f64> {
+        self.sensitivity_value
+    }
+
+    #[must_use]
+    pub const fn sensitivity_frequency_hz(&self) -> Option<f64> {
+        self.sensitivity_frequency_hz
+    }
+
+    #[must_use]
+    pub fn input_units(&self) -> Option<&str> {
+        self.input_units.as_deref()
+    }
+
+    #[must_use]
+    pub fn output_units(&self) -> Option<&str> {
+        self.output_units.as_deref()
+    }
+
+    #[must_use]
+    pub const fn response_stage_count(&self) -> usize {
+        self.response_stage_count
+    }
+
+    #[must_use]
+    pub const fn calibration_support(&self) -> &CalibrationSupport {
+        &self.calibration_support
+    }
+
+    #[must_use]
+    pub fn sensor_model(&self) -> Option<&str> {
+        self.sensor_model.as_deref()
+    }
+
+    #[must_use]
+    pub fn sensor_serial_number(&self) -> Option<&str> {
+        self.sensor_serial_number.as_deref()
+    }
+
+    #[must_use]
+    pub fn data_logger_model(&self) -> Option<&str> {
+        self.data_logger_model.as_deref()
+    }
+
+    #[must_use]
+    pub fn data_logger_serial_number(&self) -> Option<&str> {
+        self.data_logger_serial_number.as_deref()
+    }
+}
+
+/// Sorted non-overlapping epoch index with start-inclusive/end-exclusive lookup.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ChannelEpochCatalog {
+    epochs: Vec<AdmittedChannelEpoch>,
+}
+
+impl ChannelEpochCatalog {
+    #[must_use]
+    pub fn epochs(&self) -> &[AdmittedChannelEpoch] {
+        &self.epochs
+    }
+
+    #[must_use]
+    pub fn resolve(
+        &self,
+        canonical_source: &str,
+        at: UtcTimestamp,
+    ) -> Option<&AdmittedChannelEpoch> {
+        let start = self
+            .epochs
+            .partition_point(|epoch| epoch.source.canonical() < canonical_source);
+        self.epochs[start..]
+            .iter()
+            .take_while(|epoch| epoch.source.canonical() == canonical_source)
+            .find(|epoch| epoch.start_utc <= at && epoch.end_utc.is_none_or(|end| at < end))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdmittedStationXmlSnapshot {
+    raw_document: Box<[u8]>,
+    raw_sha256: ContentHash,
+    provenance: StationXmlSnapshotProvenance,
+    namespace: &'static str,
+    schema_version: &'static str,
+    document_source: String,
+    document_sender: Option<String>,
+    document_created_utc: UtcTimestamp,
+    counts: StationXmlCounts,
+    catalog: ChannelEpochCatalog,
+}
+
+impl AdmittedStationXmlSnapshot {
+    #[must_use]
+    pub fn raw_document(&self) -> &[u8] {
+        &self.raw_document
+    }
+
+    #[must_use]
+    pub const fn raw_sha256(&self) -> ContentHash {
+        self.raw_sha256
+    }
+
+    #[must_use]
+    pub const fn provenance(&self) -> &StationXmlSnapshotProvenance {
+        &self.provenance
+    }
+
+    #[must_use]
+    pub const fn namespace(&self) -> &'static str {
+        self.namespace
+    }
+
+    #[must_use]
+    pub const fn schema_version(&self) -> &'static str {
+        self.schema_version
+    }
+
+    #[must_use]
+    pub fn document_source(&self) -> &str {
+        &self.document_source
+    }
+
+    #[must_use]
+    pub fn document_sender(&self) -> Option<&str> {
+        self.document_sender.as_deref()
+    }
+
+    #[must_use]
+    pub const fn document_created_utc(&self) -> UtcTimestamp {
+        self.document_created_utc
+    }
+
+    #[must_use]
+    pub const fn counts(&self) -> StationXmlCounts {
+        self.counts
+    }
+
+    #[must_use]
+    pub const fn catalog(&self) -> &ChannelEpochCatalog {
+        &self.catalog
+    }
+}
+
+#[derive(Debug)]
+struct Preflight {
+    counts: StationXmlCounts,
+}
+
+#[derive(Debug)]
+struct TimestampCapture {
+    field: &'static str,
+    depth: usize,
+    value: String,
+}
+
+/// Admits one exact FDSN StationXML 1.2 document after bounded XML preflight,
+/// reviewed dependency decoding, count cross-checks, and project semantic checks.
+pub fn admit_stationxml(
+    document: &[u8],
+    provenance: StationXmlSnapshotProvenance,
+    limits: StationXmlLimits,
+) -> Result<AdmittedStationXmlSnapshot, StationXmlError> {
+    let preflight = preflight_document(document, limits)?;
+    let inventory = guarded_decode(|| Fdsn::read_from_bytes(document))?;
+    crosscheck_counts(&inventory, preflight.counts)?;
+    build_snapshot(document, provenance, inventory, preflight.counts)
+}
+
+fn preflight_document(
+    document: &[u8],
+    limits: StationXmlLimits,
+) -> Result<Preflight, StationXmlError> {
+    if document.is_empty() {
+        return Err(StationXmlError::Empty);
+    }
+    let config = limits.config();
+    if document.len() > config.max_document_bytes {
+        return Err(StationXmlError::DocumentTooLarge {
+            actual: document.len(),
+            maximum: config.max_document_bytes,
+        });
+    }
+    let text = std::str::from_utf8(document).map_err(|_| StationXmlError::InvalidUtf8)?;
+    if text.starts_with('\u{feff}') {
+        return Err(StationXmlError::ProhibitedConstruct {
+            construct: "UTF-8 byte-order mark",
+        });
+    }
+
+    let mut reader = Reader::from_reader(document);
+    {
+        let reader_config = reader.config_mut();
+        reader_config.allow_dangling_amp = false;
+        reader_config.allow_unmatched_ends = false;
+        reader_config.enable_all_checks(true);
+        reader_config.expand_empty_elements = false;
+        reader_config.trim_markup_names_in_closing_tags = false;
+        reader_config.trim_text(false);
+    }
+
+    let mut counts = StationXmlCounts::default();
+    let mut buffer = Vec::new();
+    let mut depth = 0_usize;
+    let mut root_seen = false;
+    let mut root_closed = false;
+    let mut declaration_seen = false;
+    let mut timestamp = None::<TimestampCapture>;
+
+    loop {
+        let event = reader.read_event_into(&mut buffer).map_err(|error| {
+            StationXmlError::InvalidXmlSyntax {
+                reason: error.to_string(),
+            }
+        })?;
+        match event {
+            Event::Start(start) => {
+                if root_closed {
+                    return Err(invalid_xml("element appears after the root element"));
+                }
+                validate_element(&start, &reader, depth, root_seen)?;
+                validate_attributes(&start, &reader)?;
+                if !root_seen {
+                    validate_root(&start, &reader)?;
+                    root_seen = true;
+                } else {
+                    reject_namespace_redeclaration(&start)?;
+                }
+                count_element(start.name().as_ref(), &mut counts, config)?;
+                depth = depth
+                    .checked_add(1)
+                    .ok_or_else(|| limit_error("nesting depth", usize::MAX, config.max_depth))?;
+                if depth > config.max_depth {
+                    return Err(limit_error("nesting depth", depth, config.max_depth));
+                }
+                validate_timestamp_attributes(&start, &reader)?;
+                if let Some(field) = timestamp_element(start.name().as_ref()) {
+                    if timestamp.is_some() {
+                        return Err(invalid_xml("timestamp elements cannot be nested"));
+                    }
+                    timestamp = Some(TimestampCapture {
+                        field,
+                        depth,
+                        value: String::new(),
+                    });
+                }
+            }
+            Event::Empty(start) => {
+                if root_closed {
+                    return Err(invalid_xml("element appears after the root element"));
+                }
+                validate_element(&start, &reader, depth, root_seen)?;
+                validate_attributes(&start, &reader)?;
+                if !root_seen {
+                    validate_root(&start, &reader)?;
+                    root_seen = true;
+                    root_closed = true;
+                } else {
+                    reject_namespace_redeclaration(&start)?;
+                }
+                count_element(start.name().as_ref(), &mut counts, config)?;
+                if depth.saturating_add(1) > config.max_depth {
+                    return Err(limit_error(
+                        "nesting depth",
+                        depth.saturating_add(1),
+                        config.max_depth,
+                    ));
+                }
+                validate_timestamp_attributes(&start, &reader)?;
+                if let Some(field) = timestamp_element(start.name().as_ref()) {
+                    return Err(StationXmlError::InvalidTimestamp { field });
+                }
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return Err(invalid_xml("closing element appears outside the root"));
+                }
+                if let Some(capture) = timestamp.take_if(|capture| capture.depth == depth) {
+                    validate_explicit_timestamp(capture.field, capture.value.trim())?;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    root_closed = true;
+                }
+            }
+            Event::Text(value) => {
+                if value.len() > MAX_TEXT_NODE_BYTES {
+                    return Err(limit_error(
+                        "text-node byte",
+                        value.len(),
+                        MAX_TEXT_NODE_BYTES,
+                    ));
+                }
+                let decoded = value
+                    .decode()
+                    .map_err(|error| invalid_xml(error.to_string()))?;
+                if depth == 0 && !decoded.trim().is_empty() {
+                    return Err(invalid_xml("non-whitespace text appears outside the root"));
+                }
+                append_timestamp_text(&mut timestamp, depth, &decoded)?;
+            }
+            Event::CData(value) => {
+                if value.len() > MAX_TEXT_NODE_BYTES {
+                    return Err(limit_error("CDATA byte", value.len(), MAX_TEXT_NODE_BYTES));
+                }
+                let decoded = value
+                    .decode()
+                    .map_err(|error| invalid_xml(error.to_string()))?;
+                if depth == 0 {
+                    return Err(invalid_xml("CDATA appears outside the root"));
+                }
+                append_timestamp_text(&mut timestamp, depth, &decoded)?;
+            }
+            Event::GeneralRef(reference) => {
+                validate_general_reference(&reference)?;
+                if depth == 0 {
+                    return Err(invalid_xml("entity reference appears outside the root"));
+                }
+                if let Some(capture) = timestamp.as_ref().filter(|capture| capture.depth == depth) {
+                    return Err(StationXmlError::InvalidTimestamp {
+                        field: capture.field,
+                    });
+                }
+            }
+            Event::Comment(comment) => {
+                if comment.len() > MAX_TEXT_NODE_BYTES {
+                    return Err(limit_error(
+                        "comment byte",
+                        comment.len(),
+                        MAX_TEXT_NODE_BYTES,
+                    ));
+                }
+            }
+            Event::Decl(declaration) => {
+                if declaration_seen || root_seen {
+                    return Err(invalid_xml("XML declaration is repeated or misplaced"));
+                }
+                declaration_seen = true;
+                if declaration.len() > MAX_ATTRIBUTE_VALUE_BYTES {
+                    return Err(limit_error(
+                        "XML declaration byte",
+                        declaration.len(),
+                        MAX_ATTRIBUTE_VALUE_BYTES,
+                    ));
+                }
+                let version = declaration
+                    .version()
+                    .map_err(|error| invalid_xml(error.to_string()))?;
+                if version.as_ref() != b"1.0" {
+                    return Err(StationXmlError::ProhibitedConstruct {
+                        construct: "non-XML-1.0 declaration",
+                    });
+                }
+                if let Some(encoding) = declaration.encoding() {
+                    let encoding = encoding.map_err(|error| invalid_xml(error.to_string()))?;
+                    if !encoding.as_ref().eq_ignore_ascii_case(b"utf-8") {
+                        return Err(StationXmlError::ProhibitedConstruct {
+                            construct: "non-UTF-8 XML encoding",
+                        });
+                    }
+                }
+            }
+            Event::PI(_) => {
+                return Err(StationXmlError::ProhibitedConstruct {
+                    construct: "processing instruction",
+                });
+            }
+            Event::DocType(_) => {
+                return Err(StationXmlError::ProhibitedConstruct {
+                    construct: "document type definition",
+                });
+            }
+            Event::Eof => break,
+        }
+        buffer.clear();
+    }
+
+    if !root_seen || !root_closed || depth != 0 {
+        return Err(StationXmlError::InvalidRoot {
+            reason: "one complete FDSNStationXML root is required",
+        });
+    }
+    if timestamp.is_some() {
+        return Err(invalid_xml("timestamp element was not closed"));
+    }
+    Ok(Preflight { counts })
+}
+
+fn validate_element(
+    element: &BytesStart<'_>,
+    _reader: &Reader<&[u8]>,
+    depth: usize,
+    root_seen: bool,
+) -> Result<(), StationXmlError> {
+    let name = element.name();
+    let name = name.as_ref();
+    if name.is_empty()
+        || name.len() > MAX_ELEMENT_NAME_BYTES
+        || !name.iter().all(u8::is_ascii)
+        || name.contains(&b':')
+    {
+        return Err(invalid_xml(
+            "only bounded unprefixed ASCII StationXML element names are supported",
+        ));
+    }
+    if !root_seen && depth != 0 {
+        return Err(StationXmlError::InvalidRoot {
+            reason: "the root must be the first element",
+        });
+    }
+    Ok(())
+}
+
+fn validate_root(root: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<(), StationXmlError> {
+    if root.name().as_ref() != b"FDSNStationXML" {
+        return Err(StationXmlError::InvalidRoot {
+            reason: "root name must be exactly FDSNStationXML",
+        });
+    }
+    let mut namespace = None::<String>;
+    let mut schema_version = None::<String>;
+    let mut xsi_namespace = None::<String>;
+    let mut schema_location = None::<String>;
+    let mut attributes = root.attributes();
+    attributes.with_checks(true);
+    for attribute in attributes {
+        let attribute = attribute.map_err(|error| invalid_xml(error.to_string()))?;
+        let value = attribute
+            .decoded_and_normalized_value(quick_xml::XmlVersion::Explicit1_0, reader.decoder())
+            .map_err(|error| invalid_xml(error.to_string()))?
+            .into_owned();
+        match attribute.key.as_ref() {
+            b"xmlns" => namespace = Some(value),
+            b"schemaVersion" => schema_version = Some(value),
+            b"xmlns:xsi" => xsi_namespace = Some(value),
+            b"xsi:schemaLocation" => schema_location = Some(value),
+            _ => {
+                return Err(StationXmlError::InvalidRoot {
+                    reason: "root contains an unsupported attribute",
+                });
+            }
+        }
+    }
+    if namespace.as_deref() != Some(STATIONXML_NAMESPACE) {
+        return Err(StationXmlError::InvalidRoot {
+            reason: "default namespace must be the FDSN StationXML namespace",
+        });
+    }
+    if schema_version.as_deref() != Some(STATIONXML_SCHEMA_VERSION) {
+        return Err(StationXmlError::InvalidRoot {
+            reason: "schemaVersion must be exactly 1.2",
+        });
+    }
+    if xsi_namespace
+        .as_deref()
+        .is_some_and(|value| value != "http://www.w3.org/2001/XMLSchema-instance")
+    {
+        return Err(StationXmlError::InvalidRoot {
+            reason: "xsi namespace is not the XML Schema instance namespace",
+        });
+    }
+    if schema_location.is_some() && xsi_namespace.is_none() {
+        return Err(StationXmlError::InvalidRoot {
+            reason: "xsi:schemaLocation requires the standard xsi namespace",
+        });
+    }
+    if let Some(schema_location) = schema_location.as_deref() {
+        let mut fields = schema_location.split_ascii_whitespace();
+        if fields.next() != Some(STATIONXML_NAMESPACE)
+            || fields.next().is_none()
+            || fields.next().is_some()
+        {
+            return Err(StationXmlError::InvalidRoot {
+                reason: "xsi:schemaLocation must contain one FDSN namespace/location pair",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn reject_namespace_redeclaration(element: &BytesStart<'_>) -> Result<(), StationXmlError> {
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|error| invalid_xml(error.to_string()))?;
+        let key = attribute.key.as_ref();
+        if key == b"xmlns" || key.starts_with(b"xmlns:") {
+            return Err(StationXmlError::ProhibitedConstruct {
+                construct: "nested namespace redeclaration",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_attributes(
+    element: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+) -> Result<(), StationXmlError> {
+    let mut count = 0_usize;
+    let mut attributes = element.attributes();
+    attributes.with_checks(true);
+    for attribute in attributes {
+        count = count.saturating_add(1);
+        if count > MAX_ATTRIBUTE_COUNT {
+            return Err(limit_error(
+                "per-element attribute",
+                count,
+                MAX_ATTRIBUTE_COUNT,
+            ));
+        }
+        let attribute = attribute.map_err(|error| invalid_xml(error.to_string()))?;
+        if attribute.key.as_ref().len() > MAX_ELEMENT_NAME_BYTES
+            || !attribute.key.as_ref().iter().all(u8::is_ascii)
+        {
+            return Err(invalid_xml(
+                "only bounded ASCII StationXML attribute names are supported",
+            ));
+        }
+        if attribute.value.len() > MAX_ATTRIBUTE_VALUE_BYTES {
+            return Err(limit_error(
+                "attribute-value byte",
+                attribute.value.len(),
+                MAX_ATTRIBUTE_VALUE_BYTES,
+            ));
+        }
+        let value = attribute
+            .decoded_and_normalized_value(quick_xml::XmlVersion::Explicit1_0, reader.decoder())
+            .map_err(|error| invalid_xml(error.to_string()))?;
+        if value.len() > MAX_ATTRIBUTE_VALUE_BYTES {
+            return Err(limit_error(
+                "decoded attribute-value byte",
+                value.len(),
+                MAX_ATTRIBUTE_VALUE_BYTES,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_timestamp_attributes(
+    element: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+) -> Result<(), StationXmlError> {
+    for attribute in element.attributes() {
+        let attribute = attribute.map_err(|error| invalid_xml(error.to_string()))?;
+        let field = match attribute.key.as_ref() {
+            b"startDate" => Some("startDate"),
+            b"endDate" => Some("endDate"),
+            _ => None,
+        };
+        if let Some(field) = field {
+            let value = attribute
+                .decoded_and_normalized_value(quick_xml::XmlVersion::Explicit1_0, reader.decoder())
+                .map_err(|_| StationXmlError::InvalidTimestamp { field })?;
+            validate_explicit_timestamp(field, &value)?;
+        }
+    }
+    Ok(())
+}
+
+const fn timestamp_element(name: &[u8]) -> Option<&'static str> {
+    match name {
+        b"Created" => Some("Created"),
+        b"CreationDate" => Some("CreationDate"),
+        b"TerminationDate" => Some("TerminationDate"),
+        b"InstallationDate" => Some("InstallationDate"),
+        b"RemovalDate" => Some("RemovalDate"),
+        _ => None,
+    }
+}
+
+fn append_timestamp_text(
+    capture: &mut Option<TimestampCapture>,
+    depth: usize,
+    value: &str,
+) -> Result<(), StationXmlError> {
+    let Some(capture) = capture.as_mut().filter(|capture| capture.depth == depth) else {
+        return Ok(());
+    };
+    if capture.value.len().saturating_add(value.len()) > MAX_ATTRIBUTE_VALUE_BYTES {
+        return Err(StationXmlError::InvalidTimestamp {
+            field: capture.field,
+        });
+    }
+    capture.value.push_str(value);
+    Ok(())
+}
+
+fn validate_explicit_timestamp(field: &'static str, value: &str) -> Result<(), StationXmlError> {
+    if value.is_empty() || OffsetDateTime::parse(value, &Rfc3339).is_err() {
+        return Err(StationXmlError::InvalidTimestamp { field });
+    }
+    Ok(())
+}
+
+fn validate_general_reference(
+    reference: &quick_xml::events::BytesRef<'_>,
+) -> Result<(), StationXmlError> {
+    if matches!(
+        reference.as_ref(),
+        b"lt" | b"gt" | b"amp" | b"apos" | b"quot"
+    ) {
+        return Ok(());
+    }
+    if reference.is_char_ref()
+        && reference
+            .resolve_char_ref()
+            .map_err(|error| invalid_xml(error.to_string()))?
+            .is_some()
+    {
+        return Ok(());
+    }
+    Err(StationXmlError::ProhibitedConstruct {
+        construct: "custom entity reference",
+    })
+}
+
+fn count_element(
+    name: &[u8],
+    counts: &mut StationXmlCounts,
+    limits: StationXmlLimitConfig,
+) -> Result<(), StationXmlError> {
+    increment_count(&mut counts.elements, "element", limits.max_elements)?;
+    match name {
+        b"Network" => increment_count(&mut counts.networks, "network", limits.max_networks),
+        b"Station" => increment_count(&mut counts.stations, "station", limits.max_stations),
+        b"Channel" => increment_count(&mut counts.channels, "channel", limits.max_channels),
+        b"Stage" => increment_count(
+            &mut counts.response_stages,
+            "response stage",
+            limits.max_response_stages,
+        ),
+        b"Zero" | b"Pole" | b"Numerator" | b"Denominator" | b"NumeratorCoefficient" => {
+            increment_count(
+                &mut counts.response_values,
+                "response value",
+                limits.max_response_values,
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+fn increment_count(
+    count: &mut usize,
+    kind: &'static str,
+    maximum: usize,
+) -> Result<(), StationXmlError> {
+    *count = count
+        .checked_add(1)
+        .ok_or_else(|| limit_error(kind, usize::MAX, maximum))?;
+    if *count > maximum {
+        return Err(limit_error(kind, *count, maximum));
+    }
+    Ok(())
+}
+
+fn limit_error(kind: &'static str, actual: usize, maximum: usize) -> StationXmlError {
+    StationXmlError::LimitExceeded {
+        kind,
+        actual,
+        maximum,
+    }
+}
+
+fn invalid_xml(reason: impl Into<String>) -> StationXmlError {
+    StationXmlError::InvalidXmlSyntax {
+        reason: reason.into(),
+    }
+}
+
+fn guarded_decode<F, E>(decode: F) -> Result<Inventory, StationXmlError>
+where
+    F: FnOnce() -> Result<Inventory, E>,
+    E: std::fmt::Display,
+{
+    catch_unwind(AssertUnwindSafe(decode))
+        .map_err(|_| StationXmlError::DecoderPanicked)?
+        .map_err(|error| StationXmlError::DecoderRejected {
+            reason: error.to_string(),
+        })
+}
+
+fn crosscheck_counts(
+    inventory: &Inventory,
+    preflight: StationXmlCounts,
+) -> Result<(), StationXmlError> {
+    let mut decoded = StationXmlCounts {
+        networks: inventory.networks.len(),
+        ..StationXmlCounts::default()
+    };
+    for network in &inventory.networks {
+        decoded.stations = decoded.stations.checked_add(network.stations.len()).ok_or(
+            StationXmlError::DecoderMismatch {
+                field: "station count",
+            },
+        )?;
+        for station in &network.stations {
+            decoded.channels = decoded.channels.checked_add(station.channels.len()).ok_or(
+                StationXmlError::DecoderMismatch {
+                    field: "channel count",
+                },
+            )?;
+            for channel in &station.channels {
+                let Some(response) = &channel.response else {
+                    continue;
+                };
+                decoded.response_stages = decoded
+                    .response_stages
+                    .checked_add(response.stages.len())
+                    .ok_or(StationXmlError::DecoderMismatch {
+                        field: "response-stage count",
+                    })?;
+                decoded.response_values = decoded
+                    .response_values
+                    .checked_add(decoded_response_value_count(response)?)
+                    .ok_or(StationXmlError::DecoderMismatch {
+                        field: "response-value count",
+                    })?;
+            }
+        }
+    }
+    for (field, actual, expected) in [
+        ("network count", decoded.networks, preflight.networks),
+        ("station count", decoded.stations, preflight.stations),
+        ("channel count", decoded.channels, preflight.channels),
+        (
+            "response-stage count",
+            decoded.response_stages,
+            preflight.response_stages,
+        ),
+        (
+            "response-value count",
+            decoded.response_values,
+            preflight.response_values,
+        ),
+    ] {
+        if actual != expected {
+            return Err(StationXmlError::DecoderMismatch { field });
+        }
+    }
+    Ok(())
+}
+
+fn decoded_response_value_count(response: &Response) -> Result<usize, StationXmlError> {
+    let mut count = 0_usize;
+    for stage in &response.stages {
+        if let Some(poles_zeros) = &stage.poles_zeros {
+            count = count
+                .checked_add(poles_zeros.zeros.len())
+                .and_then(|value| value.checked_add(poles_zeros.poles.len()))
+                .ok_or(StationXmlError::DecoderMismatch {
+                    field: "response-value count",
+                })?;
+        }
+        if let Some(coefficients) = &stage.coefficients {
+            count = count
+                .checked_add(coefficients.numerators.len())
+                .and_then(|value| value.checked_add(coefficients.denominators.len()))
+                .ok_or(StationXmlError::DecoderMismatch {
+                    field: "response-value count",
+                })?;
+        }
+        if let Some(fir) = &stage.fir {
+            count = count.checked_add(fir.numerator_coefficients.len()).ok_or(
+                StationXmlError::DecoderMismatch {
+                    field: "response-value count",
+                },
+            )?;
+        }
+    }
+    Ok(count)
+}
+
+fn build_snapshot(
+    document: &[u8],
+    provenance: StationXmlSnapshotProvenance,
+    inventory: Inventory,
+    counts: StationXmlCounts,
+) -> Result<AdmittedStationXmlSnapshot, StationXmlError> {
+    validate_document_label("Source", &inventory.source)?;
+    if let Some(sender) = &inventory.sender {
+        validate_document_label("Sender", sender)?;
+    }
+    let created = required_decoded_timestamp(inventory.created.as_ref(), "Created")?;
+    let raw_sha256 = content_hash(document);
+    let mut epochs = Vec::with_capacity(counts.channels);
+
+    for network in &inventory.networks {
+        validate_code("network code", &network.code, 1, 8)?;
+        let network_start =
+            optional_decoded_timestamp(network.start_date.as_ref(), "network startDate")?;
+        let network_end = optional_decoded_timestamp(network.end_date.as_ref(), "network endDate")?;
+        validate_interval(network_start, network_end, "network epoch")?;
+        for station in &network.stations {
+            validate_code("station code", &station.code, 1, 8)?;
+            validate_station_coordinates(station)?;
+            let station_start =
+                optional_decoded_timestamp(station.start_date.as_ref(), "station startDate")?;
+            let station_end =
+                optional_decoded_timestamp(station.end_date.as_ref(), "station endDate")?;
+            validate_interval(station_start, station_end, "station epoch")?;
+            validate_containment(
+                station_start,
+                station_end,
+                network_start,
+                network_end,
+                "station epoch",
+            )?;
+            for channel in &station.channels {
+                epochs.push(build_channel_epoch(
+                    &network.code,
+                    &station.code,
+                    channel,
+                    ParentEpochBounds {
+                        station_start,
+                        station_end,
+                        network_start,
+                        network_end,
+                    },
+                    raw_sha256,
+                )?);
+            }
+        }
+    }
+
+    epochs.sort_by(|left, right| {
+        left.source
+            .canonical()
+            .cmp(right.source.canonical())
+            .then(left.start_utc.cmp(&right.start_utc))
+    });
+    validate_non_overlapping_epochs(&epochs)?;
+
+    Ok(AdmittedStationXmlSnapshot {
+        raw_document: document.to_vec().into_boxed_slice(),
+        raw_sha256,
+        provenance,
+        namespace: STATIONXML_NAMESPACE,
+        schema_version: STATIONXML_SCHEMA_VERSION,
+        document_source: inventory.source,
+        document_sender: inventory.sender,
+        document_created_utc: created,
+        counts,
+        catalog: ChannelEpochCatalog { epochs },
+    })
+}
+
+fn validate_document_label(field: &'static str, value: &str) -> Result<(), StationXmlError> {
+    if value.trim().is_empty()
+        || value.len() > 1024
+        || value.trim() != value
+        || value.chars().any(char::is_control)
+    {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "must be bounded, trimmed, non-control text",
+        });
+    }
+    Ok(())
+}
+
+fn required_decoded_timestamp(
+    value: Option<&DateTime<Utc>>,
+    field: &'static str,
+) -> Result<UtcTimestamp, StationXmlError> {
+    let value = value.ok_or(StationXmlError::InvalidMetadata {
+        field,
+        reason: "required timestamp is missing",
+    })?;
+    decoded_timestamp(value, field)
+}
+
+fn optional_decoded_timestamp(
+    value: Option<&DateTime<Utc>>,
+    field: &'static str,
+) -> Result<Option<UtcTimestamp>, StationXmlError> {
+    value
+        .map(|value| decoded_timestamp(value, field))
+        .transpose()
+}
+
+fn decoded_timestamp(
+    value: &DateTime<Utc>,
+    field: &'static str,
+) -> Result<UtcTimestamp, StationXmlError> {
+    let nanos = value
+        .timestamp_nanos_opt()
+        .ok_or(StationXmlError::InvalidMetadata {
+            field,
+            reason: "timestamp cannot be represented as Unix nanoseconds",
+        })?;
+    UtcTimestamp::from_unix_nanos(nanos).map_err(|_| StationXmlError::InvalidMetadata {
+        field,
+        reason: "timestamp is outside the supported 1970 through 2100 UTC range",
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ParentEpochBounds {
+    station_start: Option<UtcTimestamp>,
+    station_end: Option<UtcTimestamp>,
+    network_start: Option<UtcTimestamp>,
+    network_end: Option<UtcTimestamp>,
+}
+
+fn build_channel_epoch(
+    network_code: &str,
+    station_code: &str,
+    channel: &Channel,
+    parent: ParentEpochBounds,
+    snapshot_sha256: ContentHash,
+) -> Result<AdmittedChannelEpoch, StationXmlError> {
+    validate_code("channel code", &channel.code, 3, 3)?;
+    validate_code("location code", &channel.location_code, 0, 8)?;
+    validate_channel_coordinates(channel)?;
+    let start_utc = required_decoded_timestamp(channel.start_date.as_ref(), "channel startDate")?;
+    let end_utc = optional_decoded_timestamp(channel.end_date.as_ref(), "channel endDate")?;
+    validate_interval(Some(start_utc), end_utc, "channel epoch")?;
+    validate_containment(
+        Some(start_utc),
+        end_utc,
+        parent.station_start,
+        parent.station_end,
+        "channel epoch within station",
+    )?;
+    validate_containment(
+        Some(start_utc),
+        end_utc,
+        parent.network_start,
+        parent.network_end,
+        "channel epoch within network",
+    )?;
+
+    let original = format!(
+        "{network_code}.{station_code}.{}.{}",
+        channel.location_code, channel.code
+    );
+    let channel_bytes = channel.code.as_bytes();
+    let canonical = format!(
+        "FDSN:{network_code}_{station_code}_{}_{}_{}_{}",
+        channel.location_code,
+        char::from(channel_bytes[0]),
+        char::from(channel_bytes[1]),
+        char::from(channel_bytes[2]),
+    );
+    let source =
+        SourceIdentity::new(original, canonical).map_err(|_| StationXmlError::InvalidMetadata {
+            field: "channel source identity",
+            reason: "could not construct a canonical FDSN source identifier",
+        })?;
+    let response = analyze_response(channel.response.as_ref())?;
+    let epoch_sha256 = epoch_hash(snapshot_sha256, &source, start_utc, end_utc);
+
+    Ok(AdmittedChannelEpoch {
+        source,
+        start_utc,
+        end_utc,
+        snapshot_sha256,
+        epoch_sha256,
+        response_sha256: response.sha256,
+        latitude_degrees: channel.latitude,
+        longitude_degrees: channel.longitude,
+        elevation_meters: channel.elevation,
+        depth_meters: channel.depth,
+        azimuth_degrees: channel.azimuth,
+        dip_degrees: channel.dip,
+        sample_rate_hz: channel.sample_rate,
+        sensitivity_value: response.sensitivity_value,
+        sensitivity_frequency_hz: response.sensitivity_frequency_hz,
+        input_units: response.input_units,
+        output_units: response.output_units,
+        response_stage_count: response.stage_count,
+        calibration_support: response.support,
+        sensor_model: channel
+            .sensor
+            .as_ref()
+            .and_then(|value| value.model.clone()),
+        sensor_serial_number: channel
+            .sensor
+            .as_ref()
+            .and_then(|value| value.serial_number.clone()),
+        data_logger_model: channel
+            .data_logger
+            .as_ref()
+            .and_then(|value| value.model.clone()),
+        data_logger_serial_number: channel
+            .data_logger
+            .as_ref()
+            .and_then(|value| value.serial_number.clone()),
+    })
+}
+
+fn validate_code(
+    field: &'static str,
+    value: &str,
+    minimum: usize,
+    maximum: usize,
+) -> Result<(), StationXmlError> {
+    if value.len() < minimum
+        || value.len() > maximum
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "must be bounded uppercase ASCII alphanumeric text",
+        });
+    }
+    Ok(())
+}
+
+fn validate_station_coordinates(station: &Station) -> Result<(), StationXmlError> {
+    validate_range("station latitude", station.latitude, -90.0, 90.0)?;
+    validate_range("station longitude", station.longitude, -180.0, 180.0)?;
+    validate_finite("station elevation", station.elevation)
+}
+
+fn validate_channel_coordinates(channel: &Channel) -> Result<(), StationXmlError> {
+    validate_range("channel latitude", channel.latitude, -90.0, 90.0)?;
+    validate_range("channel longitude", channel.longitude, -180.0, 180.0)?;
+    validate_finite("channel elevation", channel.elevation)?;
+    validate_range("channel depth", channel.depth, 0.0, 100_000.0)?;
+    validate_range("channel azimuth", channel.azimuth, 0.0, 360.0)?;
+    validate_range("channel dip", channel.dip, -90.0, 90.0)?;
+    validate_range(
+        "channel sample rate",
+        channel.sample_rate,
+        f64::MIN_POSITIVE,
+        1_000_000.0,
+    )
+}
+
+fn validate_finite(field: &'static str, value: f64) -> Result<(), StationXmlError> {
+    if !value.is_finite() {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "value must be finite",
+        });
+    }
+    Ok(())
+}
+
+fn validate_range(
+    field: &'static str,
+    value: f64,
+    minimum: f64,
+    maximum: f64,
+) -> Result<(), StationXmlError> {
+    if !value.is_finite() || !(minimum..=maximum).contains(&value) {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "value is non-finite or outside the supported range",
+        });
+    }
+    Ok(())
+}
+
+fn validate_interval(
+    start: Option<UtcTimestamp>,
+    end: Option<UtcTimestamp>,
+    field: &'static str,
+) -> Result<(), StationXmlError> {
+    if let (Some(start), Some(end)) = (start, end)
+        && start >= end
+    {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "epoch start must precede epoch end",
+        });
+    }
+    Ok(())
+}
+
+fn validate_containment(
+    child_start: Option<UtcTimestamp>,
+    child_end: Option<UtcTimestamp>,
+    parent_start: Option<UtcTimestamp>,
+    parent_end: Option<UtcTimestamp>,
+    field: &'static str,
+) -> Result<(), StationXmlError> {
+    if let (Some(child), Some(parent)) = (child_start, parent_start)
+        && child < parent
+    {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "child epoch starts before its parent epoch",
+        });
+    }
+    if let Some(parent) = parent_end
+        && child_end.is_none_or(|child| child > parent)
+    {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "child epoch extends beyond its parent epoch",
+        });
+    }
+    Ok(())
+}
+
+fn validate_non_overlapping_epochs(epochs: &[AdmittedChannelEpoch]) -> Result<(), StationXmlError> {
+    for pair in epochs.windows(2) {
+        let previous = &pair[0];
+        let current = &pair[1];
+        if previous.source.canonical() == current.source.canonical()
+            && previous
+                .end_utc
+                .is_none_or(|previous_end| current.start_utc < previous_end)
+        {
+            return Err(StationXmlError::OverlappingEpoch {
+                canonical_source: current.source.canonical().to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ResponseSummary {
+    sha256: Option<ContentHash>,
+    sensitivity_value: Option<f64>,
+    sensitivity_frequency_hz: Option<f64>,
+    input_units: Option<String>,
+    output_units: Option<String>,
+    stage_count: usize,
+    support: CalibrationSupport,
+}
+
+fn analyze_response(response: Option<&Response>) -> Result<ResponseSummary, StationXmlError> {
+    let Some(response) = response else {
+        return Ok(ResponseSummary {
+            sha256: None,
+            sensitivity_value: None,
+            sensitivity_frequency_hz: None,
+            input_units: None,
+            output_units: None,
+            stage_count: 0,
+            support: CalibrationSupport::Unsupported(vec![StationXmlSupportIssue::MissingResponse]),
+        });
+    };
+    validate_response_structure(response)?;
+    let serialized =
+        serde_json::to_vec(response).map_err(|_| StationXmlError::InvalidMetadata {
+            field: "response",
+            reason: "validated response could not be deterministically serialized",
+        })?;
+    let mut issues = BTreeSet::new();
+    let sensitivity = response.instrument_sensitivity.as_ref();
+    if sensitivity.is_none() {
+        issues.insert(StationXmlSupportIssue::MissingSensitivity);
+    }
+    let input_units = sensitivity
+        .map(|value| normalized_unit(&value.input_units, "sensitivity input units"))
+        .transpose()?
+        .flatten();
+    let output_units = sensitivity
+        .map(|value| normalized_unit(&value.output_units, "sensitivity output units"))
+        .transpose()?
+        .flatten();
+    if sensitivity.is_some()
+        && input_units
+            .as_deref()
+            .is_none_or(|value| !matches!(value, "M/S" | "M/S**2" | "M" | "PA"))
+    {
+        issues.insert(StationXmlSupportIssue::UnsupportedInputUnits);
+    }
+    if sensitivity.is_some() && output_units.as_deref() != Some("COUNTS") {
+        issues.insert(StationXmlSupportIssue::OutputUnitsAreNotCounts);
+    }
+
+    let mut stages: Vec<&ResponseStage> = response.stages.iter().collect();
+    stages.sort_by_key(|stage| stage.number);
+    let mut stage_units = Vec::with_capacity(stages.len());
+    for stage in stages {
+        let Some((input, output)) = stage.resolved_units() else {
+            issues.insert(StationXmlSupportIssue::MissingStageUnits);
+            stage_units.push(None);
+            continue;
+        };
+        let input = normalized_unit(input, "response-stage input units")?;
+        let output = normalized_unit(output, "response-stage output units")?;
+        if input.is_none() || output.is_none() {
+            issues.insert(StationXmlSupportIssue::MissingStageUnits);
+            stage_units.push(None);
+        } else {
+            stage_units.push(input.zip(output));
+        }
+    }
+    if !stage_units.is_empty() && stage_units.iter().all(Option::is_some) {
+        let pairs: Vec<(&str, &str)> = stage_units
+            .iter()
+            .filter_map(|pair| pair.as_ref())
+            .map(|(input, output)| (input.as_str(), output.as_str()))
+            .collect();
+        let first_mismatch = input_units
+            .as_deref()
+            .zip(pairs.first().map(|pair| pair.0))
+            .is_some_and(|(sensitivity_input, stage_input)| sensitivity_input != stage_input);
+        let last_mismatch = output_units
+            .as_deref()
+            .zip(pairs.last().map(|pair| pair.1))
+            .is_some_and(|(sensitivity_output, stage_output)| sensitivity_output != stage_output);
+        let internal_mismatch = pairs.windows(2).any(|pair| pair[0].1 != pair[1].0);
+        if first_mismatch || last_mismatch || internal_mismatch {
+            issues.insert(StationXmlSupportIssue::ResponseUnitChainMismatch);
+        }
+    }
+
+    let support = if !issues.is_empty() {
+        CalibrationSupport::Unsupported(issues.into_iter().collect())
+    } else if response.stages.is_empty() {
+        CalibrationSupport::SensitivityOnly
+    } else {
+        CalibrationSupport::CompleteResponse
+    };
+    Ok(ResponseSummary {
+        sha256: Some(content_hash(&serialized)),
+        sensitivity_value: sensitivity.map(|value| value.value),
+        sensitivity_frequency_hz: sensitivity.map(|value| value.frequency),
+        input_units,
+        output_units,
+        stage_count: response.stages.len(),
+        support,
+    })
+}
+
+fn validate_response_structure(response: &Response) -> Result<(), StationXmlError> {
+    if let Some(sensitivity) = &response.instrument_sensitivity {
+        validate_range(
+            "sensitivity value",
+            sensitivity.value,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+        )?;
+        validate_range(
+            "sensitivity frequency",
+            sensitivity.frequency,
+            0.0,
+            1_000_000.0,
+        )?;
+    }
+    let mut stage_numbers = BTreeSet::new();
+    for stage in &response.stages {
+        if stage.number == 0 || !stage_numbers.insert(stage.number) {
+            return Err(StationXmlError::InvalidMetadata {
+                field: "response-stage number",
+                reason: "stage numbers must be unique, contiguous, and one-based",
+            });
+        }
+        validate_response_stage(stage)?;
+    }
+    let expected_last =
+        u32::try_from(response.stages.len()).map_err(|_| StationXmlError::InvalidMetadata {
+            field: "response-stage count",
+            reason: "stage count cannot be represented by the StationXML model",
+        })?;
+    if stage_numbers.iter().copied().ne(1..=expected_last) {
+        return Err(StationXmlError::InvalidMetadata {
+            field: "response-stage number",
+            reason: "stage numbers must be unique, contiguous, and one-based",
+        });
+    }
+    Ok(())
+}
+
+fn validate_response_stage(stage: &ResponseStage) -> Result<(), StationXmlError> {
+    let transfer_functions = usize::from(stage.poles_zeros.is_some())
+        + usize::from(stage.coefficients.is_some())
+        + usize::from(stage.fir.is_some());
+    if transfer_functions > 1 {
+        return Err(StationXmlError::InvalidMetadata {
+            field: "response stage",
+            reason: "a stage may contain at most one transfer function",
+        });
+    }
+    if let Some(gain) = &stage.stage_gain {
+        validate_finite("response-stage gain", gain.value)?;
+        validate_range(
+            "response-stage gain frequency",
+            gain.frequency,
+            0.0,
+            1_000_000.0,
+        )?;
+    }
+    if let Some(poles_zeros) = &stage.poles_zeros {
+        validate_finite(
+            "response normalization factor",
+            poles_zeros.normalization_factor,
+        )?;
+        validate_range(
+            "response normalization frequency",
+            poles_zeros.normalization_frequency,
+            0.0,
+            1_000_000.0,
+        )?;
+        let mut identifiers = BTreeSet::new();
+        for value in poles_zeros.zeros.iter().chain(&poles_zeros.poles) {
+            if !identifiers.insert(value.number) {
+                return Err(StationXmlError::InvalidMetadata {
+                    field: "pole/zero number",
+                    reason: "pole and zero identifiers must be unique within a stage",
+                });
+            }
+            validate_finite("pole/zero real component", value.real)?;
+            validate_finite("pole/zero imaginary component", value.imaginary)?;
+        }
+    }
+    if let Some(coefficients) = &stage.coefficients {
+        for value in coefficients
+            .numerators
+            .iter()
+            .chain(&coefficients.denominators)
+        {
+            validate_finite("response coefficient", *value)?;
+        }
+    }
+    if let Some(fir) = &stage.fir {
+        for value in &fir.numerator_coefficients {
+            validate_finite("FIR coefficient", *value)?;
+        }
+    }
+    if let Some(decimation) = &stage.decimation {
+        validate_range(
+            "decimation input sample rate",
+            decimation.input_sample_rate,
+            f64::MIN_POSITIVE,
+            1_000_000.0,
+        )?;
+        if decimation.factor == 0 {
+            return Err(StationXmlError::InvalidMetadata {
+                field: "decimation factor",
+                reason: "factor must be non-zero",
+            });
+        }
+        validate_finite("decimation delay", decimation.delay)?;
+        validate_finite("decimation correction", decimation.correction)?;
+    }
+    Ok(())
+}
+
+fn normalized_unit(units: &Units, field: &'static str) -> Result<Option<String>, StationXmlError> {
+    if units.name.is_empty() {
+        return Ok(None);
+    }
+    if units.name.len() > 64
+        || units.name.trim() != units.name
+        || !units.name.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(StationXmlError::InvalidMetadata {
+            field,
+            reason: "unit name must be bounded trimmed printable ASCII",
+        });
+    }
+    Ok(Some(units.name.to_ascii_uppercase()))
+}
+
+fn content_hash(bytes: &[u8]) -> ContentHash {
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    ContentHash::from_bytes(digest)
+}
+
+fn epoch_hash(
+    snapshot: ContentHash,
+    source: &SourceIdentity,
+    start: UtcTimestamp,
+    end: Option<UtcTimestamp>,
+) -> ContentHash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"stationxml-channel-epoch-v1\0");
+    hasher.update(snapshot.as_bytes());
+    hasher.update(source.canonical().as_bytes());
+    hasher.update([0]);
+    hasher.update(start.unix_nanos().to_be_bytes());
+    if let Some(end) = end {
+        hasher.update([1]);
+        hasher.update(end.unix_nanos().to_be_bytes());
+    } else {
+        hasher.update([0]);
+    }
+    ContentHash::from_bytes(hasher.finalize().into())
+}
+
+fn validate_source_url(value: &str) -> Result<(), StationXmlError> {
+    if value.len() > MAX_SOURCE_URL_BYTES
+        || !value.bytes().all(|byte| byte.is_ascii_graphic())
+        || !value.starts_with("https://")
+    {
+        return Err(StationXmlError::InvalidProvenance {
+            reason: "source URL must be bounded printable ASCII HTTPS",
+        });
+    }
+    let remainder = &value["https://".len()..];
+    let authority = remainder.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(StationXmlError::InvalidProvenance {
+            reason: "source URL must have a non-userinfo HTTPS authority",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use eew_domain::{
+        EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
+    };
+
+    use super::*;
+
+    const SENSITIVITY: &str = r#"
+<Response>
+  <InstrumentSensitivity>
+    <Value>2000</Value>
+    <Frequency>1</Frequency>
+    <InputUnits><Name>M/S</Name></InputUnits>
+    <OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity>
+</Response>"#;
+
+    const COMPLETE_RESPONSE: &str = r#"
+<Response>
+  <InstrumentSensitivity>
+    <Value>2000</Value>
+    <Frequency>1</Frequency>
+    <InputUnits><Name>M/S</Name></InputUnits>
+    <OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity>
+  <Stage number="1">
+    <PolesZeros>
+      <InputUnits><Name>M/S</Name></InputUnits>
+      <OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1</NormalizationFactor>
+      <NormalizationFrequency>1</NormalizationFrequency>
+      <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Pole number="1"><Real>-1</Real><Imaginary>0</Imaginary></Pole>
+    </PolesZeros>
+    <StageGain><Value>1</Value><Frequency>1</Frequency></StageGain>
+  </Stage>
+</Response>"#;
+
+    fn channel(start: &str, end: Option<&str>, response: &str) -> String {
+        let end = end.map_or_else(String::new, |value| format!(r#" endDate="{value}""#));
+        format!(
+            r#"<Channel code="HHZ" locationCode="00" startDate="{start}"{end}>
+  <Latitude>48.0</Latitude>
+  <Longitude>2.0</Longitude>
+  <Elevation>100.0</Elevation>
+  <Depth>1.0</Depth>
+  <Azimuth>0.0</Azimuth>
+  <Dip>-90.0</Dip>
+  <SampleRate>100.0</SampleRate>
+  <Sensor><Model>Trillium</Model><SerialNumber>S-1</SerialNumber></Sensor>
+  <DataLogger><Model>Centaur</Model><SerialNumber>D-1</SerialNumber></DataLogger>
+  {response}
+</Channel>"#
+        )
+    }
+
+    fn document(channels: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>fixture-authority</Source>
+  <Sender>fixture-sender</Sender>
+  <Created>2026-08-14T00:00:00Z</Created>
+  <Network code="FR" startDate="2020-01-01T00:00:00Z">
+    <Station code="TEST" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48.0</Latitude>
+      <Longitude>2.0</Longitude>
+      <Elevation>100.0</Elevation>
+      <Site><Name>Fixture site</Name></Site>
+      {channels}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+        )
+        .into_bytes()
+    }
+
+    fn provenance() -> Result<StationXmlSnapshotProvenance, Box<dyn Error>> {
+        Ok(StationXmlSnapshotProvenance::new(
+            ProviderId::new("epos-france")?,
+            EndpointId::new("station-service")?,
+            TransportSessionId::new("fixture-session")?,
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_776_297_600_000_000_000)?),
+            "https://fixture.invalid/fdsnws/station/1/query",
+        )?)
+    }
+
+    fn admit(document: &[u8]) -> Result<AdmittedStationXmlSnapshot, StationXmlError> {
+        let provenance = provenance().map_err(|_| StationXmlError::InvalidProvenance {
+            reason: "test provenance construction failed",
+        })?;
+        admit_stationxml(document, provenance, StationXmlLimits::default())
+    }
+
+    #[test]
+    fn exact_snapshot_and_sensitivity_only_epoch_are_admitted() -> Result<(), Box<dyn Error>> {
+        let bytes = document(&channel(
+            "2024-01-01T00:00:00Z",
+            Some("2025-01-01T00:00:00Z"),
+            SENSITIVITY,
+        ));
+        let snapshot = admit(&bytes)?;
+        assert_eq!(snapshot.raw_document(), bytes);
+        assert_eq!(snapshot.namespace(), STATIONXML_NAMESPACE);
+        assert_eq!(snapshot.schema_version(), "1.2");
+        assert_eq!(snapshot.document_source(), "fixture-authority");
+        assert_eq!(snapshot.document_sender(), Some("fixture-sender"));
+        assert_eq!(snapshot.counts().networks, 1);
+        assert_eq!(snapshot.counts().stations, 1);
+        assert_eq!(snapshot.counts().channels, 1);
+        assert_eq!(snapshot.catalog().epochs().len(), 1);
+
+        let epoch = &snapshot.catalog().epochs()[0];
+        assert_eq!(epoch.source().original(), "FR.TEST.00.HHZ");
+        assert_eq!(epoch.source().canonical(), "FDSN:FR_TEST_00_H_H_Z");
+        assert_eq!(epoch.snapshot_sha256(), snapshot.raw_sha256());
+        assert_eq!(epoch.sample_rate_hz(), 100.0);
+        assert_eq!(epoch.input_units(), Some("M/S"));
+        assert_eq!(epoch.output_units(), Some("COUNTS"));
+        assert_eq!(epoch.sensor_model(), Some("Trillium"));
+        assert_eq!(epoch.data_logger_serial_number(), Some("D-1"));
+        assert_eq!(
+            epoch.calibration_support(),
+            &CalibrationSupport::SensitivityOnly
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_lookup_is_start_inclusive_and_end_exclusive() -> Result<(), Box<dyn Error>> {
+        let first = channel(
+            "2024-01-01T00:00:00Z",
+            Some("2024-06-01T00:00:00Z"),
+            SENSITIVITY,
+        );
+        let second = channel(
+            "2024-06-01T00:00:00Z",
+            Some("2025-01-01T00:00:00Z"),
+            SENSITIVITY,
+        );
+        let snapshot = admit(&document(&format!("{first}\n{second}")))?;
+        let boundary = UtcTimestamp::from_unix_nanos(1_717_200_000_000_000_000)?;
+        let resolved = snapshot
+            .catalog()
+            .resolve("FDSN:FR_TEST_00_H_H_Z", boundary)
+            .ok_or("boundary epoch was not resolved")?;
+        assert_eq!(resolved.start_utc(), boundary);
+        let before = UtcTimestamp::from_unix_nanos(boundary.unix_nanos() - 1)?;
+        assert_ne!(
+            snapshot
+                .catalog()
+                .resolve("FDSN:FR_TEST_00_H_H_Z", before)
+                .ok_or("first epoch was not resolved")?
+                .start_utc(),
+            boundary
+        );
+        let end = UtcTimestamp::from_unix_nanos(1_735_689_600_000_000_000)?;
+        assert!(
+            snapshot
+                .catalog()
+                .resolve("FDSN:FR_TEST_00_H_H_Z", end)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_channel_epochs_are_rejected() {
+        let first = channel(
+            "2024-01-01T00:00:00Z",
+            Some("2024-07-01T00:00:00Z"),
+            SENSITIVITY,
+        );
+        let second = channel(
+            "2024-06-01T00:00:00Z",
+            Some("2025-01-01T00:00:00Z"),
+            SENSITIVITY,
+        );
+        let error = admit(&document(&format!("{first}\n{second}")));
+        assert!(matches!(
+            error,
+            Err(StationXmlError::OverlappingEpoch { .. })
+        ));
+    }
+
+    #[test]
+    fn complete_response_is_distinct_from_sensitivity_only() -> Result<(), Box<dyn Error>> {
+        let snapshot = admit(&document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            COMPLETE_RESPONSE,
+        )))?;
+        let epoch = &snapshot.catalog().epochs()[0];
+        assert_eq!(epoch.response_stage_count(), 1);
+        assert!(epoch.response_sha256().is_some());
+        assert_eq!(
+            epoch.calibration_support(),
+            &CalibrationSupport::CompleteResponse
+        );
+        assert_eq!(snapshot.counts().response_stages, 1);
+        assert_eq!(snapshot.counts().response_values, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn dtd_and_custom_entities_are_rejected_before_decoding() {
+        let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let dtd =
+            String::from_utf8_lossy(&valid).replace("?>\n", "?>\n<!DOCTYPE FDSNStationXML>\n");
+        assert!(matches!(
+            admit(dtd.as_bytes()),
+            Err(StationXmlError::ProhibitedConstruct {
+                construct: "document type definition"
+            })
+        ));
+
+        let custom = String::from_utf8_lossy(&valid).replace(
+            "<Source>fixture-authority</Source>",
+            "<Source>&custom;</Source>",
+        );
+        assert!(matches!(
+            admit(custom.as_bytes()),
+            Err(StationXmlError::ProhibitedConstruct {
+                construct: "custom entity reference"
+            })
+        ));
+    }
+
+    #[test]
+    fn namespace_schema_and_root_attributes_are_exact() {
+        let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let with_schema_location = String::from_utf8_lossy(&valid).replace(
+            r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">"#,
+            r#"<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.fdsn.org/xml/station/1 https://www.fdsn.org/xml/station/fdsn-station-1.2.xsd" schemaVersion="1.2">"#,
+        );
+        assert!(admit(with_schema_location.as_bytes()).is_ok());
+        let incomplete_schema_location = with_schema_location.replace(
+            r#"xsi:schemaLocation="http://www.fdsn.org/xml/station/1 https://www.fdsn.org/xml/station/fdsn-station-1.2.xsd""#,
+            r#"xsi:schemaLocation="http://www.fdsn.org/xml/station/1""#,
+        );
+        assert!(matches!(
+            admit(incomplete_schema_location.as_bytes()),
+            Err(StationXmlError::InvalidRoot { .. })
+        ));
+        for invalid in [
+            String::from_utf8_lossy(&valid).replace(
+                "http://www.fdsn.org/xml/station/1",
+                "https://example.invalid/station",
+            ),
+            String::from_utf8_lossy(&valid)
+                .replace("schemaVersion=\"1.2\"", "schemaVersion=\"1.1\""),
+            String::from_utf8_lossy(&valid).replace(
+                "schemaVersion=\"1.2\"",
+                "schemaVersion=\"1.2\" surprise=\"true\"",
+            ),
+        ] {
+            assert!(matches!(
+                admit(invalid.as_bytes()),
+                Err(StationXmlError::InvalidRoot { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn timezone_free_document_and_epoch_dates_are_rejected() {
+        let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let created = String::from_utf8_lossy(&valid).replace(
+            "<Created>2026-08-14T00:00:00Z</Created>",
+            "<Created>2026-08-14T00:00:00</Created>",
+        );
+        assert_eq!(
+            admit(created.as_bytes()),
+            Err(StationXmlError::InvalidTimestamp { field: "Created" })
+        );
+        let channel_date = String::from_utf8_lossy(&valid).replace(
+            "startDate=\"2024-01-01T00:00:00Z\"",
+            "startDate=\"2024-01-01T00:00:00\"",
+        );
+        assert_eq!(
+            admit(channel_date.as_bytes()),
+            Err(StationXmlError::InvalidTimestamp { field: "startDate" })
+        );
+    }
+
+    #[test]
+    fn missing_channel_start_and_parent_escape_are_rejected() {
+        let missing_start = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let missing_start = String::from_utf8_lossy(&missing_start)
+            .replace(" startDate=\"2024-01-01T00:00:00Z\"", "");
+        assert!(matches!(
+            admit(missing_start.as_bytes()),
+            Err(StationXmlError::InvalidMetadata {
+                field: "channel startDate",
+                ..
+            })
+        ));
+
+        let before_parent = document(&channel("2019-01-01T00:00:00Z", None, SENSITIVITY));
+        assert!(matches!(
+            admit(&before_parent),
+            Err(StationXmlError::InvalidMetadata {
+                field: "channel epoch within station",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unsupported_calibration_states_remain_explicit() -> Result<(), Box<dyn Error>> {
+        let missing = admit(&document(&channel("2024-01-01T00:00:00Z", None, "")))?;
+        assert_eq!(
+            missing.catalog().epochs()[0].calibration_support(),
+            &CalibrationSupport::Unsupported(vec![StationXmlSupportIssue::MissingResponse])
+        );
+
+        let mismatched = COMPLETE_RESPONSE.replace(
+            "<PolesZeros>\n      <InputUnits><Name>M/S</Name>",
+            "<PolesZeros>\n      <InputUnits><Name>M/S**2</Name>",
+        );
+        let mismatched = admit(&document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            &mismatched,
+        )))?;
+        assert!(matches!(
+            mismatched.catalog().epochs()[0].calibration_support(),
+            CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch)
+        ));
+
+        let gain_without_units = SENSITIVITY.replace(
+            "</Response>",
+            "<Stage number=\"1\"><StageGain><Value>2</Value><Frequency>1</Frequency></StageGain></Stage></Response>",
+        );
+        let gain_without_units = admit(&document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            &gain_without_units,
+        )))?;
+        assert!(matches!(
+            gain_without_units.catalog().epochs()[0].calibration_support(),
+            CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::MissingStageUnits)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_response_structures_fail_closed() {
+        let non_contiguous =
+            COMPLETE_RESPONSE.replace("<Stage number=\"1\">", "<Stage number=\"2\">");
+        assert!(matches!(
+            admit(&document(&channel(
+                "2024-01-01T00:00:00Z",
+                None,
+                &non_contiguous,
+            ))),
+            Err(StationXmlError::InvalidMetadata {
+                field: "response-stage number",
+                ..
+            })
+        ));
+
+        let duplicate_pole_zero =
+            COMPLETE_RESPONSE.replace("<Pole number=\"1\">", "<Pole number=\"0\">");
+        assert!(matches!(
+            admit(&document(&channel(
+                "2024-01-01T00:00:00Z",
+                None,
+                &duplicate_pole_zero,
+            ))),
+            Err(StationXmlError::InvalidMetadata {
+                field: "pole/zero number",
+                ..
+            })
+        ));
+
+        let non_finite = SENSITIVITY.replacen("<Value>2000</Value>", "<Value>NaN</Value>", 1);
+        assert!(matches!(
+            admit(&document(&channel(
+                "2024-01-01T00:00:00Z",
+                None,
+                &non_finite,
+            ))),
+            Err(StationXmlError::InvalidMetadata {
+                field: "sensitivity value",
+                ..
+            })
+        ));
+
+        let zero_sensitivity = SENSITIVITY.replacen("<Value>2000</Value>", "<Value>0</Value>", 1);
+        assert!(matches!(
+            admit(&document(&channel(
+                "2024-01-01T00:00:00Z",
+                None,
+                &zero_sensitivity,
+            ))),
+            Err(StationXmlError::InvalidMetadata {
+                field: "sensitivity value",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn independent_document_count_depth_and_value_limits_fail_closed() -> Result<(), Box<dyn Error>>
+    {
+        let one = document(&channel("2024-01-01T00:00:00Z", None, COMPLETE_RESPONSE));
+        let config = StationXmlLimitConfig {
+            max_document_bytes: one.len() - 1,
+            ..StationXmlLimitConfig::default()
+        };
+        let error = admit_stationxml(&one, provenance()?, StationXmlLimits::new(config)?);
+        assert_eq!(
+            error,
+            Err(StationXmlError::DocumentTooLarge {
+                actual: one.len(),
+                maximum: one.len() - 1,
+            })
+        );
+
+        let two_channels = format!(
+            "{}\n{}",
+            channel("2024-01-01T00:00:00Z", None, SENSITIVITY),
+            channel("2025-01-01T00:00:00Z", None, SENSITIVITY),
+        );
+        let two = document(&two_channels);
+        let config = StationXmlLimitConfig {
+            max_channels: 1,
+            ..StationXmlLimitConfig::default()
+        };
+        assert_eq!(
+            admit_stationxml(&two, provenance()?, StationXmlLimits::new(config)?),
+            Err(StationXmlError::LimitExceeded {
+                kind: "channel",
+                actual: 2,
+                maximum: 1,
+            })
+        );
+
+        let config = StationXmlLimitConfig {
+            max_depth: 5,
+            ..StationXmlLimitConfig::default()
+        };
+        assert!(matches!(
+            admit_stationxml(&one, provenance()?, StationXmlLimits::new(config)?),
+            Err(StationXmlError::LimitExceeded {
+                kind: "nesting depth",
+                ..
+            })
+        ));
+
+        let config = StationXmlLimitConfig {
+            max_response_values: 1,
+            ..StationXmlLimitConfig::default()
+        };
+        assert_eq!(
+            admit_stationxml(&one, provenance()?, StationXmlLimits::new(config)?),
+            Err(StationXmlError::LimitExceeded {
+                kind: "response value",
+                actual: 2,
+                maximum: 1,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_text_and_attribute_nodes_fail_before_object_allocation() {
+        let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let long_source = "A".repeat(MAX_TEXT_NODE_BYTES + 1);
+        let long_text = String::from_utf8_lossy(&valid).replace(
+            "<Source>fixture-authority</Source>",
+            &format!("<Source>{long_source}</Source>"),
+        );
+        assert!(matches!(
+            admit(long_text.as_bytes()),
+            Err(StationXmlError::LimitExceeded {
+                kind: "text-node byte",
+                ..
+            })
+        ));
+
+        let long_location = "A".repeat(MAX_ATTRIBUTE_VALUE_BYTES + 1);
+        let long_attribute = String::from_utf8_lossy(&valid).replace(
+            "locationCode=\"00\"",
+            &format!("locationCode=\"{long_location}\""),
+        );
+        assert!(matches!(
+            admit(long_attribute.as_bytes()),
+            Err(StationXmlError::LimitExceeded {
+                kind: "attribute-value byte",
+                ..
+            })
+        ));
+
+        let long_schema = "A".repeat(MAX_ATTRIBUTE_VALUE_BYTES + 1);
+        let long_root_attribute = String::from_utf8_lossy(&valid).replace(
+            r#"schemaVersion="1.2""#,
+            &format!(r#"schemaVersion="{long_schema}""#),
+        );
+        assert!(matches!(
+            admit(long_root_attribute.as_bytes()),
+            Err(StationXmlError::LimitExceeded {
+                kind: "attribute-value byte",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn invalid_channel_geometry_and_sample_rates_are_rejected() {
+        let cases = [
+            (
+                channel("2024-01-01T00:00:00Z", None, SENSITIVITY)
+                    .replace("<Latitude>48.0</Latitude>", "<Latitude>91.0</Latitude>"),
+                "channel latitude",
+            ),
+            (
+                channel("2024-01-01T00:00:00Z", None, SENSITIVITY)
+                    .replace("<Azimuth>0.0</Azimuth>", "<Azimuth>361.0</Azimuth>"),
+                "channel azimuth",
+            ),
+            (
+                channel("2024-01-01T00:00:00Z", None, SENSITIVITY).replace(
+                    "<SampleRate>100.0</SampleRate>",
+                    "<SampleRate>0</SampleRate>",
+                ),
+                "channel sample rate",
+            ),
+        ];
+        for (channel, field) in cases {
+            assert!(matches!(
+                admit(&document(&channel)),
+                Err(StationXmlError::InvalidMetadata {
+                    field: actual,
+                    ..
+                }) if actual == field
+            ));
+        }
+    }
+
+    #[test]
+    fn domain_clock_range_is_enforced_after_explicit_offset_parsing() {
+        let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let old = String::from_utf8_lossy(&valid).replace(
+            "<Created>2026-08-14T00:00:00Z</Created>",
+            "<Created>1900-01-01T00:00:00Z</Created>",
+        );
+        assert!(matches!(
+            admit(old.as_bytes()),
+            Err(StationXmlError::InvalidMetadata {
+                field: "Created",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn provenance_requires_bounded_https_without_userinfo() -> Result<(), Box<dyn Error>> {
+        let provider = ProviderId::new("provider")?;
+        let endpoint = EndpointId::new("endpoint")?;
+        let session = TransportSessionId::new("session")?;
+        let retrieved = ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1)?);
+        for url in [
+            "http://fixture.invalid/station.xml",
+            "https://user@fixture.invalid/station.xml",
+            "https://",
+        ] {
+            assert!(matches!(
+                StationXmlSnapshotProvenance::new(
+                    provider.clone(),
+                    endpoint.clone(),
+                    session.clone(),
+                    retrieved,
+                    url,
+                ),
+                Err(StationXmlError::InvalidProvenance { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_limit_configuration_is_rejected() {
+        let config = StationXmlLimitConfig {
+            max_document_bytes: 0,
+            ..StationXmlLimitConfig::default()
+        };
+        assert!(matches!(
+            StationXmlLimits::new(config),
+            Err(StationXmlError::InvalidLimits { .. })
+        ));
+    }
+
+    #[test]
+    fn reviewed_decoder_panics_are_contained() {
+        let caught = guarded_decode(|| -> Result<Inventory, &'static str> {
+            std::panic::resume_unwind(Box::new("injected StationXML decoder panic"));
+        });
+        assert!(matches!(caught, Err(StationXmlError::DecoderPanicked)));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(512))]
+
+        #[test]
+        fn arbitrary_bounded_bytes_never_escape_as_a_panic(
+            bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..4096)
+        ) {
+            let outcome = std::panic::catch_unwind(|| {
+                if let Ok(provenance) = provenance() {
+                    let _admission = admit_stationxml(
+                        &bytes,
+                        provenance,
+                        StationXmlLimits::default(),
+                    );
+                }
+            });
+            proptest::prop_assert!(outcome.is_ok());
+        }
+    }
+}

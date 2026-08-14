@@ -13,6 +13,7 @@ mod fuzz_smoke;
 mod gates;
 mod provenance;
 mod provider_audit;
+mod stationxml_fuzz;
 mod workload;
 
 fn main() {

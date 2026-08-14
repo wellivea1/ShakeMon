@@ -1,9 +1,9 @@
 # Experimental EEW Groundwork
 
 This repository contains a Rust implementation foundation, a minimal auditable
-synthetic raw-transport capture path, and a bounded offline SeedLink/miniSEED
-admission boundary for an experimental open-source earthquake early warning
-research program.
+synthetic raw-transport capture path, and bounded offline SeedLink, miniSEED,
+and StationXML admission boundaries for an experimental open-source earthquake
+early warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -36,9 +36,10 @@ availability, or operational qualification.
   writes, manifests, hashes, and read-back verification.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, fixture execution, local doctor checks, and health state.
-- `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames and admits
-  strictly checked synthetic miniSEED 2/3 waveform records; it does not
-  negotiate or connect to a provider.
+- `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
+  strictly checked synthetic miniSEED 2/3 waveform records, and indexes bounded
+  exact StationXML 1.2 channel epochs with explicit calibration support; it
+  does not retrieve metadata, join live waveforms, or connect to a provider.
 - `apps/eewd` is a provider-disabled groundwork daemon with a safe dry-run mode.
 - `apps/eewctl` validates configuration and exercises local fixture capture and
   verification.
@@ -118,12 +119,14 @@ cargo +nightly-2026-08-11 fuzz run inventory_text -- -runs=100000 -max_len=26214
 cargo +nightly-2026-08-11 fuzz run http_response -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_envelope -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
 ```
 
 These exercise only the bounded audit framing/INFO parser, FDSN channel-text
-metadata parser, narrow HTTP/1.1 response framing parser, and format-1 capture
-envelope/manifest readers. They do not connect to a provider, parse waveform
-samples, accept external capture, or authorize production ingestion.
+metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
+envelope/manifest readers, and exact StationXML admission boundary. They do not
+connect to a provider, parse live waveform samples, accept external capture, or
+authorize production ingestion.
 
 ## License, contributions, and publication state
 
