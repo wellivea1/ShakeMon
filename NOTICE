@@ -45,6 +45,12 @@ external standards reference for azimuth (clockwise from true north) and dip
 schema are not copied into or redistributed by this repository and retain
 their own terms.
 
+The public EarthScope MUSTANG `cross_talk` metric description is used only as a
+conceptual reference for inspecting zero-lag channel correlation. Its text,
+implementation, service output, and provider data are not copied or
+redistributed here. The project-authored causal rolling calculation does not
+claim MUSTANG metric equivalence or retrieve MUSTANG data.
+
 No provider-derived waveform or station-metadata body is included in the
 public source boundary. Internal user-supplied reference catalogs are
 reference-only records with unresolved redistribution rights and are excluded

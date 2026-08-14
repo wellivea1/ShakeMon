@@ -22,10 +22,11 @@ use eew_core::{
     CausalResamplingStatistics, CausalResponseCorrectionAnalyzer,
     CausalResponseCorrectionComponentWindowSummary, CausalResponseCorrectionStatistics,
     ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyStatistics,
-    ComponentInputObservation, ConfigValidationContext, GroundworkPipeline,
-    HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary, RELEASE_STAGE_ID,
-    RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
-    ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
+    ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceStatistics,
+    ComponentCoherenceWindowSummary, ComponentInputObservation, ConfigValidationContext,
+    GroundworkPipeline, HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary,
+    RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions,
+    ReplayResult, ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
     SeedLinkCaptureSummary, SystemClock, ValidatedConfig, WaveformHealthAnalyzer,
     WaveformHealthConfig, WaveformHealthStatistics, WaveformNormalizationSummary,
     build_groundwork_runtime, find_repository_root, normalize_verified_seedlink_capture,
@@ -239,6 +240,9 @@ enum WaveformCommand {
         /// Transform a complete supported resampled triad to metadata-derived Z(up)/N/E.
         #[arg(long, requires = "resample_hz")]
         orient_zne: bool,
+        /// Observe centered zero-lag canonical component correlations without changing weights.
+        #[arg(long, requires = "orient_zne")]
+        component_coherence: bool,
     },
 }
 
@@ -376,18 +380,21 @@ struct ComponentAssemblyOutput {
     response_correction_requested: bool,
     resampling_config: Option<CausalResamplingConfig>,
     orientation_config: Option<CanonicalOrientationConfig>,
+    coherence_config: Option<ComponentCoherenceConfig>,
     input_observations: Vec<ComponentInputObservation>,
     windows: Vec<HealthAssessedComponentWindowSummary>,
     filtered_windows: Vec<CausalPassbandComponentWindowSummary>,
     corrected_windows: Vec<CausalResponseCorrectionComponentWindowSummary>,
     resampled_windows: Vec<CausalResamplingComponentWindowSummary>,
     oriented_windows: Vec<CanonicalOrientationComponentWindowSummary>,
+    coherence_windows: Vec<ComponentCoherenceWindowSummary>,
     statistics: ComponentAssemblyStatistics,
     health_statistics: WaveformHealthStatistics,
     filter_statistics: Option<CausalPassbandStatistics>,
     correction_statistics: Option<CausalResponseCorrectionStatistics>,
     resampling_statistics: Option<CausalResamplingStatistics>,
     orientation_statistics: Option<CanonicalOrientationStatistics>,
+    coherence_statistics: Option<ComponentCoherenceStatistics>,
     raw_samples_displayed: bool,
     derived_sample_values_displayed: bool,
     all_records_response_removed: bool,
@@ -395,6 +402,7 @@ struct ComponentAssemblyOutput {
     all_resampled_records_on_target_grid: bool,
     all_orientation_windows_available: bool,
     all_orientation_windows_have_valid_samples: bool,
+    all_coherence_windows_available: bool,
     warning_capability: bool,
     qualification: &'static str,
 }
@@ -765,6 +773,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     correct_response,
                     resample_hz,
                     orient_zne,
+                    component_coherence,
                 },
         } => {
             if !(1..=1_000_000).contains(max_records) {
@@ -786,10 +795,15 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             if *orient_zne && resample_hz.is_none() {
                 anyhow::bail!("--orient-zne requires --resample-hz");
             }
+            if *component_coherence && !*orient_zne {
+                anyhow::bail!("--component-coherence requires --orient-zne");
+            }
             let resampling_config = resample_hz
                 .map(CausalResamplingConfig::bounded)
                 .transpose()?;
             let orientation_config = (*orient_zne).then_some(CanonicalOrientationConfig::bounded());
+            let coherence_config =
+                (*component_coherence).then_some(ComponentCoherenceConfig::bounded());
             let config = ValidatedConfig::load(&cli.config, &context)?;
             let config = apply_override(config, capture_dir.as_deref(), &context)?;
             let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
@@ -881,12 +895,14 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             };
             let mut resampler = resampling_config.map(CausalResamplingAnalyzer::new);
             let mut orientation = orientation_config.map(CanonicalOrientationAnalyzer::new);
+            let mut coherence = coherence_config.map(ComponentCoherenceAnalyzer::new);
             let mut observations = Vec::with_capacity(verified.len());
             let mut windows = Vec::new();
             let mut filtered_windows = Vec::new();
             let mut corrected_windows = Vec::new();
             let mut resampled_windows = Vec::new();
             let mut oriented_windows = Vec::new();
+            let mut coherence_windows = Vec::new();
             for capture in &verified {
                 let normalized = normalize_verified_seedlink_capture(
                     capture,
@@ -918,9 +934,13 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         if let Some(resampler) = resampler.as_mut() {
                             let resampled = resampler.process_window(&corrected)?;
                             if let Some(orientation) = orientation.as_mut() {
-                                oriented_windows.push(
-                                    orientation.process_window(&resampled)?.summary().clone(),
-                                );
+                                let oriented = orientation.process_window(&resampled)?;
+                                if let Some(coherence) = coherence.as_mut() {
+                                    coherence_windows.push(
+                                        coherence.process_window(&oriented)?.summary().clone(),
+                                    );
+                                }
+                                oriented_windows.push(oriented.summary().clone());
                             }
                             resampled_windows.push(resampled.summary().clone());
                         }
@@ -944,8 +964,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     if let Some(resampler) = resampler.as_mut() {
                         let resampled = resampler.process_window(&corrected)?;
                         if let Some(orientation) = orientation.as_mut() {
-                            oriented_windows
-                                .push(orientation.process_window(&resampled)?.summary().clone());
+                            let oriented = orientation.process_window(&resampled)?;
+                            if let Some(coherence) = coherence.as_mut() {
+                                coherence_windows
+                                    .push(coherence.process_window(&oriented)?.summary().clone());
+                            }
+                            oriented_windows.push(oriented.summary().clone());
                         }
                         resampled_windows.push(resampled.summary().clone());
                     }
@@ -962,6 +986,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let orientation_statistics = orientation
                 .as_ref()
                 .map(CanonicalOrientationAnalyzer::statistics);
+            let coherence_statistics = coherence
+                .as_ref()
+                .map(ComponentCoherenceAnalyzer::statistics);
             let all_records_response_removed =
                 correction_statistics.as_ref().is_some_and(|statistics| {
                     statistics.input_records > 0
@@ -997,8 +1024,14 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.windows_with_valid_samples == statistics.available_windows
                         && statistics.windows_without_valid_samples == 0
                 });
+            let all_coherence_windows_available =
+                coherence_statistics.as_ref().is_some_and(|statistics| {
+                    statistics.input_windows > 0
+                        && statistics.available_windows == statistics.input_windows
+                        && statistics.unavailable_windows == 0
+                });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/6",
+                schema_version: "eewctl.waveform.assemble/7",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -1009,18 +1042,21 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 response_correction_requested: *correct_response,
                 resampling_config,
                 orientation_config,
+                coherence_config,
                 input_observations: observations,
                 windows,
                 filtered_windows,
                 corrected_windows,
                 resampled_windows,
                 oriented_windows,
+                coherence_windows,
                 statistics: assembler.statistics(),
                 health_statistics: health.statistics(),
                 filter_statistics,
                 correction_statistics,
                 resampling_statistics,
                 orientation_statistics,
+                coherence_statistics,
                 raw_samples_displayed: false,
                 derived_sample_values_displayed: false,
                 all_records_response_removed,
@@ -1028,8 +1064,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 all_resampled_records_on_target_grid,
                 all_orientation_windows_available,
                 all_orientation_windows_have_valid_samples,
+                all_coherence_windows_available,
                 warning_capability: false,
-                qualification: "bounded component assembly, causal digital-health observations, optional causal passband filtering, registered-subset causal response correction, integer-ratio causal downsampling, and metadata-derived canonical Z(up)/N/E transformation; orientation measurement uncertainty, scientific accuracy, and operational qualification remain unavailable",
+                qualification: "bounded component assembly, causal digital-health observations, optional causal passband filtering, registered-subset causal response correction, integer-ratio causal downsampling, metadata-derived canonical Z(up)/N/E transformation, and observation-only centered zero-lag component correlation; orientation uncertainty propagation, calibrated coherence classification or weighting, scientific accuracy, and operational qualification remain unavailable",
             };
             write_output(cli.json, &output, || {
                 let filter_status = output.filter_statistics.as_ref().map_or_else(
@@ -1081,8 +1118,21 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         )
                     },
                 );
+                let coherence_status = output.coherence_statistics.as_ref().map_or_else(
+                    || "component coherence not requested".to_owned(),
+                    |statistics| {
+                        format!(
+                            "component correlation {} available, {} unavailable, {} warmup, {} numerically constant; all windows available: {}; automatic weight changes: none",
+                            statistics.available_windows,
+                            statistics.unavailable_windows,
+                            statistics.warmup_windows,
+                            statistics.numerically_constant_windows,
+                            if output.all_coherence_windows_available { "yes" } else { "no" },
+                        )
+                    },
+                );
                 format!(
-                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; {correction_status}; {resampling_status}; {orientation_status}; sample values not displayed; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; {correction_status}; {resampling_status}; {orientation_status}; {coherence_status}; sample values not displayed; warning capability: none",
                     output.statistics.input_records,
                     output.statistics.emitted_windows,
                     output.statistics.eligible_windows,
@@ -1637,6 +1687,28 @@ mod tests {
 
     #[test]
     fn assembly_resampling_requires_response_correction() {
+        let coherence_without_orientation = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "assemble",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+            "--metadata-provider-id",
+            "metadata-provider",
+            "--metadata-endpoint-id",
+            "metadata-endpoint",
+            "--metadata-session-id",
+            "metadata-session",
+            "--metadata-retrieved-utc-nanos",
+            "1786672800000000000",
+            "--metadata-source-url",
+            "https://metadata.invalid/snapshot.xml",
+            "--component-coherence",
+        ]);
+        assert!(coherence_without_orientation.is_err());
+
         let orientation_without_resampling = Cli::try_parse_from([
             "eewctl",
             "waveform",
@@ -1656,6 +1728,7 @@ mod tests {
             "--metadata-source-url",
             "https://metadata.invalid/snapshot.xml",
             "--orient-zne",
+            "--component-coherence",
         ]);
         assert!(orientation_without_resampling.is_err());
 
@@ -1711,6 +1784,7 @@ mod tests {
             "--resample-hz",
             "50",
             "--orient-zne",
+            "--component-coherence",
         ]);
         assert!(with_correction.is_ok());
     }
@@ -1961,6 +2035,7 @@ enabled = false
                     correct_response: true,
                     resample_hz: Some(50),
                     orient_zne: true,
+                    component_coherence: true,
                 },
             },
         };

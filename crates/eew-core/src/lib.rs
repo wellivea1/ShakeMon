@@ -7,6 +7,7 @@ mod acquisition;
 mod causal_filter;
 mod causal_resampling;
 mod clock;
+mod component_coherence;
 mod components;
 mod config;
 mod doctor;
@@ -50,6 +51,21 @@ pub use causal_resampling::{
     ResamplingUnavailableReason,
 };
 pub use clock::{Clock, ClockError, ClockReading, ManualClock, SystemClock};
+pub use component_coherence::{
+    COMPONENT_COHERENCE_BOUND_ROUNDOFF_TOLERANCE, COMPONENT_COHERENCE_IDENTITY,
+    COMPONENT_COHERENCE_LOOKAHEAD_SAMPLES, COMPONENT_COHERENCE_NORMALIZED_CENTERED_ENERGY_FLOOR,
+    COMPONENT_COHERENCE_REFERENCE_IDENTITY, ComponentCoherenceAnalyzer,
+    ComponentCoherenceAvailability, ComponentCoherenceAxis, ComponentCoherenceConfig,
+    ComponentCoherenceContinuity, ComponentCoherenceError, ComponentCoherenceInputSegmentSummary,
+    ComponentCoherenceResetReason, ComponentCoherenceStatistics,
+    ComponentCoherenceUnavailableReason, ComponentCoherenceUseRecommendation,
+    ComponentCoherenceWindow, ComponentCoherenceWindowSummary, ComponentPairCorrelation,
+    DEFAULT_COMPONENT_COHERENCE_ANALYSIS_WINDOW_SAMPLES,
+    DEFAULT_COMPONENT_COHERENCE_MAX_TRACKED_GROUPS,
+    DEFAULT_COMPONENT_COHERENCE_MINIMUM_VALID_SAMPLES, EARTHSCOPE_MUSTANG_CROSS_TALK_REFERENCE,
+    MAX_COMPONENT_COHERENCE_ANALYSIS_WINDOW_SAMPLES, MAX_COMPONENT_COHERENCE_INPUT_VECTORS,
+    MAX_COMPONENT_COHERENCE_TRACKED_GROUPS,
+};
 pub use components::{
     AssembledComponentWindow, AssembledComponentWindowSummary, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,

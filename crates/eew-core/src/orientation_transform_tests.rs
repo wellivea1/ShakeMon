@@ -16,9 +16,13 @@ use crate::{
     CanonicalOrientationConfig, CanonicalOrientationDesign, CanonicalOrientationError,
     CanonicalOrientationUnavailableReason, CausalPassbandConfig, CausalResamplingAnalyzer,
     CausalResamplingComponentWindow, CausalResamplingConfig, CausalResponseCorrectionAnalyzer,
-    ComponentAssembler, ComponentAssemblyConfig, OrientationInputRowHandedness,
-    OrientationMetadataUncertainty, OrientationMetadataUncertaintyReason, ResamplingContinuity,
-    WaveformHealthAnalyzer, WaveformHealthConfig, normalization::normalize_admitted_waveform,
+    ComponentAssembler, ComponentAssemblyConfig, ComponentCoherenceAnalyzer,
+    ComponentCoherenceAvailability, ComponentCoherenceAxis, ComponentCoherenceConfig,
+    ComponentCoherenceContinuity, ComponentCoherenceError, ComponentCoherenceResetReason,
+    ComponentCoherenceUnavailableReason, ComponentCoherenceUseRecommendation,
+    OrientationInputRowHandedness, OrientationMetadataUncertainty,
+    OrientationMetadataUncertaintyReason, ResamplingContinuity, WaveformHealthAnalyzer,
+    WaveformHealthConfig, normalization::normalize_admitted_waveform,
 };
 
 #[derive(Clone, Copy)]
@@ -432,18 +436,101 @@ fn sensor_series(
 }
 
 fn records_for_series(specs: &[AxisSpec; 3], series: [Vec<f64>; 3]) -> Vec<RecordSpec> {
+    records_for_series_at(specs, series, 0, 0, 100)
+}
+
+fn records_for_series_at(
+    specs: &[AxisSpec; 3],
+    series: [Vec<f64>; 3],
+    second: u8,
+    nanosecond: u32,
+    sequence_base: u64,
+) -> Vec<RecordSpec> {
     specs
         .iter()
         .zip(series)
         .enumerate()
         .map(|(index, (spec, samples))| RecordSpec {
             channel: spec.channel,
-            second: 0,
-            nanosecond: 0,
+            second,
+            nanosecond,
             samples,
-            sequence: 100 + u64::try_from(index).expect("three indexes fit u64"),
+            sequence: sequence_base + u64::try_from(index).expect("three indexes fit u64"),
         })
         .collect()
+}
+
+fn oriented_sequence(
+    specs: &[AxisSpec; 3],
+    record_windows: Vec<Vec<RecordSpec>>,
+) -> Result<Vec<crate::CanonicalOrientationComponentWindow>, Box<dyn Error>> {
+    let metadata = snapshot(specs)?;
+    let mut assembler =
+        ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 64, 16, 48, 256)?);
+    let (mut health, mut correction, mut resampler) = standard_processors()?;
+    let mut orientation = CanonicalOrientationAnalyzer::new(CanonicalOrientationConfig::bounded());
+    let mut outputs = Vec::with_capacity(record_windows.len());
+    for (window_index, records) in record_windows.into_iter().enumerate() {
+        let records = records
+            .iter()
+            .map(|record| normalized_record(&metadata, record))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut emitted = Vec::new();
+        for record in &records {
+            emitted.extend(
+                assembler
+                    .ingest(
+                        record,
+                        MonotonicTimestamp::from_nanos(
+                            100 + u64::try_from(window_index).expect("fixture index fits u64"),
+                        ),
+                    )?
+                    .into_emitted(),
+            );
+        }
+        emitted.extend(assembler.finish()?);
+        assert_eq!(emitted.len(), 1);
+        let resampled = process_assembled_window(
+            &emitted.remove(0),
+            &mut health,
+            &mut correction,
+            &mut resampler,
+        )?;
+        outputs.push(orientation.process_window(&resampled)?);
+    }
+    Ok(outputs)
+}
+
+fn proportional_series(sample_count: usize) -> [Vec<f64>; 3] {
+    let mut z_up = Vec::with_capacity(sample_count);
+    let mut north = Vec::with_capacity(sample_count);
+    let mut east = Vec::with_capacity(sample_count);
+    for index in 0..sample_count {
+        let index = u32::try_from(index).expect("bounded fixture index fits u32");
+        let time = f64::from(index) / 100.0;
+        let value = 20.0 * (2.0 * PI * 3.0 * time).sin() + 7.0 * (2.0 * PI * 7.0 * time).cos();
+        z_up.push(value);
+        north.push(3.0 * value);
+        east.push(-2.0 * value);
+    }
+    [z_up, north, east]
+}
+
+fn coherence_coefficients(
+    summary: &crate::ComponentCoherenceWindowSummary,
+) -> Result<[f64; 3], Box<dyn Error>> {
+    match &summary.availability {
+        ComponentCoherenceAvailability::Available {
+            pairwise_centered_zero_lag_correlations,
+            ..
+        } => {
+            Ok(pairwise_centered_zero_lag_correlations
+                .map(|pair| pair.centered_zero_lag_correlation))
+        }
+        ComponentCoherenceAvailability::Unavailable { reason } => {
+            Err(format!("coherence unexpectedly unavailable: {reason:?}").into())
+        }
+    }
 }
 
 #[test]
@@ -851,5 +938,368 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
     );
     assert_eq!(analyzer.statistics().input_windows, 2);
     assert_eq!(analyzer.statistics().available_windows, 2);
+    Ok(())
+}
+
+#[test]
+fn component_coherence_product_is_analytical_repeatable_and_value_free()
+-> Result<(), Box<dyn Error>> {
+    let oriented = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
+    let config = ComponentCoherenceConfig::new(16, 32, 4, 512)?;
+    let mut first_analyzer = ComponentCoherenceAnalyzer::new(config);
+    let first = first_analyzer.process_window(&oriented)?;
+    let mut second_analyzer = ComponentCoherenceAnalyzer::new(config);
+    let second = second_analyzer.process_window(&oriented)?;
+    assert_eq!(first, second);
+    assert_eq!(first_analyzer.statistics(), second_analyzer.statistics());
+    assert!(matches!(
+        first.summary().continuity,
+        ComponentCoherenceContinuity::FirstObserved
+    ));
+    let coefficients = coherence_coefficients(first.summary())?;
+    assert_close(coefficients[0], 1.0, 5.0e-13);
+    assert_close(coefficients[1], -1.0, 5.0e-13);
+    assert_close(coefficients[2], -1.0, 5.0e-13);
+    let ComponentCoherenceAvailability::Available {
+        pairwise_centered_zero_lag_correlations,
+        maximum_absolute_correlation,
+        ..
+    } = first.summary().availability
+    else {
+        return Err("coherence product unavailable".into());
+    };
+    assert_eq!(
+        pairwise_centered_zero_lag_correlations[0].first_axis,
+        ComponentCoherenceAxis::ZUp
+    );
+    assert_eq!(
+        pairwise_centered_zero_lag_correlations[0].second_axis,
+        ComponentCoherenceAxis::North
+    );
+    assert_close(maximum_absolute_correlation, 1.0, 5.0e-13);
+    assert_eq!(
+        first.summary().recommendation,
+        ComponentCoherenceUseRecommendation::ObservationOnlyNoAutomaticWeightChange
+    );
+    assert!(!first.summary().conceptual_reference_equivalent);
+    assert!(!first.summary().spectral_coherence);
+    assert!(!first.summary().health_classification_calibrated);
+    assert!(!first.summary().numeric_station_weight_emitted);
+    assert_eq!(first.summary().retained_vectors_after_input, 32);
+    assert_eq!(first.summary().analysis_input_segments.len(), 1);
+    assert!(first.summary().analysis_basis_sha256.is_some());
+    assert!(first.summary().analysis_input_lineage_sha256.is_some());
+    assert!(first.summary().observation_sha256.is_some());
+    let statistics = first_analyzer.statistics();
+    assert_eq!(statistics.input_windows, 1);
+    assert_eq!(statistics.available_windows, 1);
+    assert_eq!(statistics.analyzed_vectors, 32);
+    assert_eq!(statistics.tracked_groups, 1);
+    let serialized = serde_json::to_string(first.summary())?;
+    assert!(!serialized.contains(r#""values""#));
+    assert!(serialized.contains("observation_only_no_automatic_weight_change"));
+    Ok(())
+}
+
+#[test]
+fn component_coherence_rolls_across_packet_windows_and_matches_one_shot()
+-> Result<(), Box<dyn Error>> {
+    let first_series = canonical_series(96);
+    let second_series = canonical_series(96);
+    let mut combined = [Vec::new(), Vec::new(), Vec::new()];
+    for axis in 0..3 {
+        combined[axis].extend_from_slice(&first_series[axis]);
+        combined[axis].extend_from_slice(&second_series[axis]);
+    }
+    let mut split = oriented_sequence(
+        &IDENTITY_AXES,
+        vec![
+            records_for_series_at(&IDENTITY_AXES, first_series, 0, 0, 400),
+            records_for_series_at(&IDENTITY_AXES, second_series, 0, 960_000_000, 410),
+        ],
+    )?;
+    let config = ComponentCoherenceConfig::new(32, 55, 4, 512)?;
+    let mut split_analyzer = ComponentCoherenceAnalyzer::new(config);
+    let first = split_analyzer.process_window(&split.remove(0))?;
+    assert!(matches!(
+        first.summary().availability,
+        ComponentCoherenceAvailability::Unavailable {
+            reason: ComponentCoherenceUnavailableReason::InsufficientValidSamples {
+                required: 32,
+                ..
+            }
+        }
+    ));
+    let retained_after_first = first.summary().retained_vectors_after_input;
+    assert!(retained_after_first < 32);
+    let second = split_analyzer.process_window(&split.remove(0))?;
+    assert!(matches!(
+        second.summary().continuity,
+        ComponentCoherenceContinuity::Continuous
+    ));
+    assert_eq!(
+        second.summary().retained_vectors_before_input,
+        retained_after_first
+    );
+    assert_eq!(second.summary().analysis_input_segments.len(), 2);
+
+    let one_shot = oriented_product(&IDENTITY_AXES, &combined)?;
+    let mut one_shot_analyzer = ComponentCoherenceAnalyzer::new(config);
+    let one_shot = one_shot_analyzer.process_window(&one_shot)?;
+    assert_eq!(
+        second.summary().retained_vectors_after_input,
+        one_shot.summary().retained_vectors_after_input
+    );
+    assert_eq!(second.summary().retained_vectors_after_input, 55);
+    for (actual, expected) in coherence_coefficients(second.summary())?
+        .into_iter()
+        .zip(coherence_coefficients(one_shot.summary())?)
+    {
+        assert_close(actual, expected, 2.0e-12);
+    }
+    assert_ne!(
+        second.summary().analysis_input_lineage_sha256,
+        one_shot.summary().analysis_input_lineage_sha256
+    );
+    Ok(())
+}
+
+#[test]
+fn component_coherence_gap_and_explicit_reset_are_visible_and_recover() -> Result<(), Box<dyn Error>>
+{
+    let mut oriented = oriented_sequence(
+        &IDENTITY_AXES,
+        vec![
+            records_for_series_at(&IDENTITY_AXES, proportional_series(160), 0, 0, 500),
+            records_for_series_at(
+                &IDENTITY_AXES,
+                proportional_series(160),
+                1,
+                600_000_000,
+                510,
+            ),
+            records_for_series_at(
+                &IDENTITY_AXES,
+                proportional_series(160),
+                4,
+                200_000_000,
+                520,
+            ),
+            records_for_series_at(
+                &IDENTITY_AXES,
+                proportional_series(160),
+                5,
+                800_000_000,
+                530,
+            ),
+            records_for_series_at(
+                &IDENTITY_AXES,
+                proportional_series(160),
+                7,
+                400_000_000,
+                540,
+            ),
+        ],
+    )?;
+    let config = ComponentCoherenceConfig::new(64, 96, 4, 512)?;
+    let mut analyzer = ComponentCoherenceAnalyzer::new(config);
+    let first = analyzer.process_window(&oriented.remove(0))?;
+    assert!(matches!(
+        first.summary().availability,
+        ComponentCoherenceAvailability::Unavailable {
+            reason: ComponentCoherenceUnavailableReason::InsufficientValidSamples { .. }
+        }
+    ));
+    let second = analyzer.process_window(&oriented.remove(0))?;
+    assert!(matches!(
+        second.summary().availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+
+    let after_gap = analyzer.process_window(&oriented.remove(0))?;
+    assert!(after_gap.summary().state_reset);
+    assert!(after_gap.summary().retained_vectors_before_input > 0);
+    assert_eq!(
+        after_gap.summary().discarded_retained_vectors_on_reset,
+        after_gap.summary().retained_vectors_before_input
+    );
+    assert!(matches!(
+        after_gap.summary().continuity,
+        ComponentCoherenceContinuity::Reset { ref reasons }
+            if reasons.iter().any(|reason| matches!(
+                reason,
+                ComponentCoherenceResetReason::UpstreamResamplingReset { .. }
+            )) && reasons.iter().any(|reason| matches!(
+                reason,
+                ComponentCoherenceResetReason::InputGridDiscontinuity { .. }
+            ))
+    ));
+    assert!(matches!(
+        after_gap.summary().availability,
+        ComponentCoherenceAvailability::Unavailable {
+            reason: ComponentCoherenceUnavailableReason::InsufficientValidSamples { .. }
+        }
+    ));
+    let recovered = analyzer.process_window(&oriented.remove(0))?;
+    assert!(matches!(
+        recovered.summary().availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+
+    analyzer.reset()?;
+    let after_explicit_reset = analyzer.process_window(&oriented.remove(0))?;
+    assert!(matches!(
+        after_explicit_reset.summary().continuity,
+        ComponentCoherenceContinuity::Reset { ref reasons }
+            if reasons.contains(&ComponentCoherenceResetReason::AnalyzerStateMissing)
+    ));
+    assert!(matches!(
+        after_explicit_reset.summary().availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+    let statistics = analyzer.statistics();
+    assert_eq!(statistics.input_windows, 5);
+    assert_eq!(statistics.available_windows, 3);
+    assert_eq!(statistics.unavailable_windows, 2);
+    assert_eq!(statistics.state_resets, 1);
+    assert_eq!(statistics.explicit_resets, 1);
+    assert_eq!(statistics.tracked_groups, 1);
+    Ok(())
+}
+
+#[test]
+fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
+-> Result<(), Box<dyn Error>> {
+    let incomplete_resampled = resampled_window(
+        &IDENTITY_AXES[..1],
+        vec![RecordSpec {
+            channel: "HH1",
+            second: 0,
+            nanosecond: 0,
+            samples: proportional_series(160)[0].clone(),
+            sequence: 600,
+        }],
+    )?;
+    let mut orientation = CanonicalOrientationAnalyzer::new(CanonicalOrientationConfig::bounded());
+    let incomplete = orientation.process_window(&incomplete_resampled)?;
+    let mut unavailable_analyzer =
+        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 4, 512)?);
+    let unavailable = unavailable_analyzer.process_window(&incomplete)?;
+    assert!(matches!(
+        unavailable.summary().availability,
+        ComponentCoherenceAvailability::Unavailable {
+            reason: ComponentCoherenceUnavailableReason::CanonicalOrientationUnavailable { .. }
+        }
+    ));
+    assert_eq!(unavailable_analyzer.statistics().tracked_groups, 0);
+
+    let zeros = [vec![0.0; 160], vec![0.0; 160], vec![0.0; 160]];
+    let constant = oriented_product(&IDENTITY_AXES, &zeros)?;
+    let constant = unavailable_analyzer.process_window(&constant)?;
+    assert!(matches!(
+        constant.summary().availability,
+        ComponentCoherenceAvailability::Unavailable {
+            reason: ComponentCoherenceUnavailableReason::NumericallyConstantAxis {
+                axis: ComponentCoherenceAxis::ZUp,
+                ..
+            }
+        }
+    ));
+    assert_eq!(
+        constant.summary().recommendation,
+        ComponentCoherenceUseRecommendation::UnavailableNoInference
+    );
+
+    let identity = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
+    let rotated = oriented_product(&HORIZONTAL_ROTATION_AXES, &proportional_series(160))?;
+    let mut bounded =
+        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 1, 512)?);
+    assert!(matches!(
+        bounded.process_window(&identity)?.summary().availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+    assert!(matches!(
+        bounded.process_window(&rotated),
+        Err(ComponentCoherenceError::TrackedGroupCapacityExceeded { capacity: 1 })
+    ));
+    let after_failure = bounded.statistics();
+    assert_eq!(after_failure.input_windows, 1);
+    assert_eq!(after_failure.available_windows, 1);
+    assert_eq!(after_failure.overload_rejections, 1);
+    assert_eq!(after_failure.tracked_groups, 1);
+    bounded.reset()?;
+    assert!(matches!(
+        bounded.process_window(&rotated)?.summary().availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+    let after_recovery = bounded.statistics();
+    assert_eq!(after_recovery.input_windows, 2);
+    assert_eq!(after_recovery.overload_rejections, 1);
+    assert_eq!(after_recovery.explicit_resets, 1);
+    assert_eq!(after_recovery.tracked_groups, 1);
+
+    let oversized = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
+    let recoverable = oriented_product(&IDENTITY_AXES, &proportional_series(128))?;
+    let mut input_bounded =
+        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 4, 64)?);
+    assert!(matches!(
+        input_bounded.process_window(&oversized),
+        Err(ComponentCoherenceError::InputVectorCapacityExceeded { maximum: 64, .. })
+    ));
+    let after_input_rejection = input_bounded.statistics();
+    assert_eq!(after_input_rejection.input_windows, 0);
+    assert_eq!(after_input_rejection.overload_rejections, 1);
+    assert_eq!(after_input_rejection.tracked_groups, 0);
+    assert!(matches!(
+        input_bounded
+            .process_window(&recoverable)?
+            .summary()
+            .availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+    let after_input_recovery = input_bounded.statistics();
+    assert_eq!(after_input_recovery.input_windows, 1);
+    assert_eq!(after_input_recovery.available_windows, 1);
+    assert_eq!(after_input_recovery.overload_rejections, 1);
+    Ok(())
+}
+
+#[test]
+fn component_coherence_basis_change_is_an_explicit_atomic_reset() -> Result<(), Box<dyn Error>> {
+    let canonical = proportional_series(160);
+    let sensors = sensor_series(&IDENTITY_AXES, &canonical)?;
+    let resampled = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, sensors))?;
+    let mut first_orientation =
+        CanonicalOrientationAnalyzer::new(CanonicalOrientationConfig::bounded());
+    let first = first_orientation.process_window(&resampled)?;
+    let changed_orientation_config = CanonicalOrientationConfig::new(0.05, 20.0, 512)?;
+    let mut changed_orientation = CanonicalOrientationAnalyzer::new(changed_orientation_config);
+    let changed = changed_orientation.process_window(&resampled)?;
+
+    let mut analyzer =
+        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 4, 512)?);
+    assert!(matches!(
+        analyzer.process_window(&first)?.summary().availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+    let changed = analyzer.process_window(&changed)?;
+    assert!(changed.summary().state_reset);
+    assert_eq!(
+        changed.summary().discarded_retained_vectors_on_reset,
+        changed.summary().retained_vectors_before_input
+    );
+    assert!(matches!(
+        changed.summary().continuity,
+        ComponentCoherenceContinuity::Reset { ref reasons }
+            if reasons.iter().any(|reason| matches!(
+                reason,
+                ComponentCoherenceResetReason::InputBasisChanged { .. }
+            ))
+    ));
+    assert!(matches!(
+        changed.summary().availability,
+        ComponentCoherenceAvailability::Available { .. }
+    ));
+    assert_eq!(analyzer.statistics().state_resets, 1);
     Ok(())
 }
