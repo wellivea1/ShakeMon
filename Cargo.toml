@@ -7,6 +7,7 @@ members = [
   "crates/eew-capture",
   "crates/eew-core",
   "crates/eew-domain",
+  "crates/eew-ingest",
   "xtask",
 ]
 
@@ -22,8 +23,10 @@ clap = { version = "4.5", features = ["derive"] }
 eew-capture = { version = "=0.1.0", path = "crates/eew-capture" }
 eew-core = { version = "=0.1.0", path = "crates/eew-core" }
 eew-domain = { version = "=0.1.0", path = "crates/eew-domain" }
+eew-ingest = { version = "=0.1.0", path = "crates/eew-ingest" }
 hex = "0.4"
 httparse = "=1.10.1"
+miniseed-rs = "=0.2.1"
 proptest = "1.7"
 quick-xml = { version = "=0.41.0", default-features = false }
 rcgen = { version = "=0.14.8", default-features = false, features = ["crypto", "ring"] }
@@ -32,10 +35,19 @@ rustls-platform-verifier = "=0.7.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+seedlink-rs-protocol = "=0.4.0"
 tempfile = "3.20"
 thiserror = "2.0"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
-tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "signal", "sync"] }
+tokio = { version = "1.47", features = [
+  "io-util",
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

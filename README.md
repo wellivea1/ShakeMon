@@ -1,8 +1,9 @@
 # Experimental EEW Groundwork
 
-This repository contains a Rust implementation foundation and a minimal,
-auditable synthetic raw-transport capture path for an experimental open-source
-earthquake early warning research program.
+This repository contains a Rust implementation foundation, a minimal auditable
+synthetic raw-transport capture path, and a bounded offline SeedLink/miniSEED
+admission boundary for an experimental open-source earthquake early warning
+research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -35,6 +36,9 @@ availability, or operational qualification.
   writes, manifests, hashes, and read-back verification.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, fixture execution, local doctor checks, and health state.
+- `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames and admits
+  strictly checked synthetic miniSEED 2/3 waveform records; it does not
+  negotiate or connect to a provider.
 - `apps/eewd` is a provider-disabled groundwork daemon with a safe dry-run mode.
 - `apps/eewctl` validates configuration and exercises local fixture capture and
   verification.

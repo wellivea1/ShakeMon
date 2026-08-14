@@ -1,0 +1,24 @@
+//! Bounded exact transport ingestion for the experimental EEW platform.
+//!
+//! Complete wire frames remain authoritative. Protocol and waveform decoders
+//! operate only after project-owned length, identity, and resource checks.
+
+#![forbid(unsafe_code)]
+
+mod error;
+mod frame;
+mod mseed;
+mod sequence;
+
+pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError};
+pub use frame::{
+    DEFAULT_MAX_SEEDLINK_FRAME_BYTES, DEFAULT_MAX_V4_PAYLOAD_BYTES, ExactSeedLinkFrame,
+    FrameLimits, SeedLinkPayloadFormat, SeedLinkPayloadSubformat, SeedLinkProtocol,
+    parse_exact_frame, read_exact_frame,
+};
+pub use mseed::{
+    AdmittedMiniSeedRecord, DEFAULT_MAX_MINISEED_RECORD_BYTES, DEFAULT_MAX_MINISEED_SAMPLES,
+    MiniSeedByteOrder, MiniSeedEncoding, MiniSeedLimits, MiniSeedSamples, MiniSeedTimingQuality,
+    MiniSeedVersion, WaveformSourceIdentity, admit_miniseed, admit_seedlink_waveform,
+};
+pub use sequence::{SequenceDisposition, SequenceTracker};
