@@ -8,6 +8,7 @@ use std::{
 };
 
 mod capture_fuzz;
+mod completion_status;
 mod fuzz_smoke;
 mod gates;
 mod provenance;
@@ -42,6 +43,7 @@ fn run() -> Result<(), TaskError> {
             run_repository_lints(&root)
         }
         "provider-audit" => provider_audit::run(&root, arguments),
+        "completion-status" => completion_status::run(&root, arguments),
         "fuzz" => fuzz_smoke::run(&root, arguments),
         "provenance" => provenance::run(&root, arguments),
         "workload" => workload::run(&root, arguments),
@@ -246,6 +248,8 @@ enum TaskError {
     Workload(String),
     Gates(String),
     Fuzz(String),
+    Completion(String),
+    CompletionIncomplete,
 }
 
 impl TaskError {
@@ -257,7 +261,9 @@ impl TaskError {
             | Self::Provenance(_)
             | Self::Workload(_)
             | Self::Gates(_)
-            | Self::Fuzz(_) => 1,
+            | Self::Fuzz(_)
+            | Self::Completion(_)
+            | Self::CompletionIncomplete => 1,
         }
     }
 }
@@ -266,6 +272,8 @@ impl fmt::Display for TaskError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage => {
+                formatter
+                    .write_str("completion status: cargo xtask completion-status [--json]\n")?;
                 formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask fuzz smoke | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provider-audit <compare-inventory|compare-inventory-fixture> --registration <internal/audits/registration.json> --output <internal/evidence/reports/file.json> | cargo xtask provider-audit france-doc-clarification-v2 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-doc-clarification-v2-fixture --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provider-audit france-seedlink-identity-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-identity-v1-fixture --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
             }
             Self::WorkspaceRoot => formatter.write_str("could not resolve workspace root"),
@@ -285,6 +293,10 @@ impl fmt::Display for TaskError {
             Self::Workload(message) => formatter.write_str(message),
             Self::Gates(message) => formatter.write_str(message),
             Self::Fuzz(message) => formatter.write_str(message),
+            Self::Completion(message) => formatter.write_str(message),
+            Self::CompletionIncomplete => {
+                formatter.write_str("software completion contract is not satisfied")
+            }
         }
     }
 }

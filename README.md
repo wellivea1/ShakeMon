@@ -75,6 +75,17 @@ After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 cargo xtask ci
 ```
 
+Query the canonical software-completion contract with:
+
+```text
+cargo xtask completion-status --json
+```
+
+The command reports every implemented, partial, unimplemented, externally
+blocked, superseded, and invalid/stale matrix row. It exits nonzero until all
+required software rows are implemented; operational qualification remains a
+separate prospective and independent-review gate.
+
 The underlying Rust checks are:
 
 ```text
