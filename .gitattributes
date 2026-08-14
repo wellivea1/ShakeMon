@@ -18,10 +18,9 @@
 /tests/fixtures/provider-audit/** binary
 /fuzz/corpus/** binary
 
-# The future public source archive is created with `git archive`. Internal
-# project contracts and operator evidence remain in this working repository.
+# The future public source archive is created with `git archive`. The internal
+# project record is no longer tracked here at all; see the separate private
+# repository wellivea1/seismic-code-internal.
 /AGENTS.md export-ignore
-/internal export-ignore
-/internal/** export-ignore
 /docs export-ignore
 /docs/** export-ignore

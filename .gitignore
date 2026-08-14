@@ -1,3 +1,8 @@
+# Private project record. Tracked in the separate private repository
+# wellivea1/seismic-code-internal, which is rooted at this path. Tooling still
+# writes here; those writes are version controlled by that repository.
+/internal/
+
 # Rust build and generated coverage output
 /target/
 /coverage/
