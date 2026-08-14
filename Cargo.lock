@@ -415,6 +415,7 @@ dependencies = [
  "eew-capture",
  "eew-core",
  "eew-domain",
+ "eew-ingest",
  "serde",
  "serde_json",
  "tempfile",

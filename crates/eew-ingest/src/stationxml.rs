@@ -372,18 +372,28 @@ impl ChannelEpochCatalog {
         &self.epochs
     }
 
+    /// Returns the exact sorted epoch slice for one canonical source identity.
+    ///
+    /// The slice can be empty. Epochs within it are already validated as
+    /// non-overlapping and start-time ordered.
+    #[must_use]
+    pub fn epochs_for_source(&self, canonical_source: &str) -> &[AdmittedChannelEpoch] {
+        let start = self
+            .epochs
+            .partition_point(|epoch| epoch.source.canonical() < canonical_source);
+        let length = self.epochs[start..]
+            .partition_point(|epoch| epoch.source.canonical() == canonical_source);
+        &self.epochs[start..start + length]
+    }
+
     #[must_use]
     pub fn resolve(
         &self,
         canonical_source: &str,
         at: UtcTimestamp,
     ) -> Option<&AdmittedChannelEpoch> {
-        let start = self
-            .epochs
-            .partition_point(|epoch| epoch.source.canonical() < canonical_source);
-        self.epochs[start..]
+        self.epochs_for_source(canonical_source)
             .iter()
-            .take_while(|epoch| epoch.source.canonical() == canonical_source)
             .find(|epoch| epoch.start_utc <= at && epoch.end_utc.is_none_or(|end| at < end))
     }
 }

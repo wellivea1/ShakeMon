@@ -9,6 +9,7 @@ mod config;
 mod doctor;
 mod fixture;
 mod health;
+mod normalization;
 mod pipeline;
 mod replay;
 mod runtime;
@@ -29,6 +30,12 @@ pub use fixture::{
     run_fixture_verify,
 };
 pub use health::{GroundworkHealth, HealthStatus};
+pub use normalization::{
+    InstrumentSensitivityBasis, JoinedChannelMetadata, MAX_SAMPLE_RATE_RELATIVE_ERROR,
+    NonPhysicalReason, NormalizationError, NormalizedWaveformRecord, PhysicalSampleState,
+    PhysicalSamples, PhysicalSummary, PhysicalUnit, StationXmlSnapshotReference,
+    WaveformNormalizationSummary, normalize_verified_seedlink_capture,
+};
 pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
 pub use replay::{
     CANONICAL_INPUT_LEDGER_SCHEMA, CanonicalInputDecision, CanonicalInputLedger,

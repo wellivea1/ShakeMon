@@ -13,6 +13,7 @@ clap.workspace = true
 eew-capture.workspace = true
 eew-core.workspace = true
 eew-domain.workspace = true
+eew-ingest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

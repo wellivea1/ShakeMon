@@ -3,8 +3,9 @@
 This repository contains a Rust implementation foundation, auditable synthetic
 and explicitly configured live raw-transport capture paths, and bounded
 SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
-immutable-capture replay and a canonical input ledger for an experimental
-open-source earthquake early warning research program.
+immutable-capture replay, a canonical input ledger, and an exact typed
+waveform-to-metadata normalization seam for an experimental open-source
+earthquake early warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -23,6 +24,8 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> versioned manifest and SHA-256 integrity
 -> read-back byte verification
 -> strict post-capture waveform admission and per-stream data age
+-> exact StationXML epoch join with original digital samples preserved
+-> SI-typed sensitivity-scaled samples or an explicit non-physical reason
 -> versioned events and JSON result
 -> verified deterministic original-time, accelerated, or stepped replay
 -> canonical input ledger referencing capture hashes without raw payload bytes
@@ -41,7 +44,8 @@ availability, or operational qualification.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   deterministic replay ordering/pacing, canonical input-ledger version 1,
-  local doctor checks, and health state.
+  exact waveform/metadata joining, typed sensitivity scaling, local doctor
+  checks, and health state.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
   SeedLink connection/reconnect primitives, and indexes bounded exact
@@ -50,7 +54,9 @@ availability, or operational qualification.
   explicitly enabled, and retains a no-connect dry-run mode.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
-  runs bounded capture replay, and independently verifies canonical ledgers.
+  normalizes one exact verified capture against an explicitly provenanced
+  StationXML snapshot, runs bounded capture replay, and independently verifies
+  canonical ledgers.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
 - `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
@@ -127,6 +133,35 @@ regenerates the complete replay without wall-time sleeping, and requires exact
 canonical ledger bytes; it never prints payload bytes. A replay ledger is
 deterministic input evidence, not an earthquake decision, warning, latency
 benchmark, or operational qualification.
+
+One exact verified SeedLink capture can be joined to one local StationXML 1.2
+snapshot through the reference CLI. The framing version and metadata retrieval
+provenance are mandatory; a record ID is mandatory when the capture directory
+contains more than one record:
+
+```text
+cargo run -p eewctl -- --json waveform normalize \
+  --capture-dir path/to/capture \
+  --record-id exact-64-digit-record-id \
+  --seedlink-protocol v4 \
+  --stationxml path/to/exact-snapshot.xml \
+  --metadata-provider-id exact-provider \
+  --metadata-endpoint-id exact-endpoint \
+  --metadata-session-id exact-retrieval-session \
+  --metadata-retrieved-utc-nanos 1786672800000000000 \
+  --metadata-source-url https://example.invalid/fdsnws/station/1/query
+```
+
+The command re-verifies the immutable capture before parser trust, reads the
+metadata file under the StationXML admission bound, and requires one canonical
+source/complete-record-interval epoch match. Missing, ambiguous, crossing, or
+sample-rate-mismatched metadata fails closed. The admitted miniSEED record
+retains the exact digital samples, parser identity, timing quality, and payload
+hash. A separate SI acceleration, velocity, or displacement series is produced
+only when the admitted sensitivity and unit chain support it; otherwise the
+result retains a structured non-physical reason. This scalar sensitivity
+division is explicitly not response removal. CLI output contains hashes,
+counts, units, and state but never raw or converted sample values.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:

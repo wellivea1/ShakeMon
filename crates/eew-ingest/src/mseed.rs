@@ -17,6 +17,7 @@ const MAX_BLOCKETTES: usize = 64;
 const MAX_CONFIGURED_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIGURED_SAMPLES: usize = 16 * 1024 * 1024;
 const MAX_EXTRA_HEADERS_BYTES: usize = 65_535;
+const PARSER_IDENTITY: &str = "miniseed-rs/0.2.1+eew-preflight/1";
 
 /// Conservative ceiling for one real-time miniSEED record (1 MiB).
 pub const DEFAULT_MAX_MINISEED_RECORD_BYTES: usize = 1024 * 1024;
@@ -214,6 +215,7 @@ impl MiniSeedSamples {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AdmittedMiniSeedRecord {
+    parser_identity: &'static str,
     version: MiniSeedVersion,
     raw_record: Box<[u8]>,
     raw_sha256: ContentHash,
@@ -234,6 +236,12 @@ pub struct AdmittedMiniSeedRecord {
 }
 
 impl AdmittedMiniSeedRecord {
+    /// Exact reviewed decoder and project preflight identity.
+    #[must_use]
+    pub const fn parser_identity(&self) -> &'static str {
+        self.parser_identity
+    }
+
     #[must_use]
     pub const fn version(&self) -> MiniSeedVersion {
         self.version
@@ -383,6 +391,7 @@ pub fn admit_miniseed(
     let raw_sha256 = ContentHash::from_bytes(Sha256::digest(bytes).into());
 
     Ok(AdmittedMiniSeedRecord {
+        parser_identity: PARSER_IDENTITY,
         version: preflight.version,
         raw_record: bytes.to_vec().into_boxed_slice(),
         raw_sha256,

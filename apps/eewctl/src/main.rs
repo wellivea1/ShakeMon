@@ -1,6 +1,7 @@
 use std::{
     env,
-    io::{self, Write},
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -9,17 +10,26 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use eew_capture::{CaptureReceipt, FilesystemCaptureStorage, verify_capture_directory};
+use eew_capture::{
+    CaptureReceipt, FilesystemCaptureStorage, VerifiedCapture, verify_capture_directory,
+};
 use eew_core::{
-    ConfigValidationContext, GroundworkPipeline, ManualClock, RELEASE_STAGE_ID,
+    ConfigValidationContext, GroundworkPipeline, ManualClock, PhysicalSummary, RELEASE_STAGE_ID,
     RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
     ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureSummary, SystemClock, ValidatedConfig, build_groundwork_runtime,
-    find_repository_root, plan_capture_replay, read_replay_fault_plan_file, run_doctor,
-    run_fixture_capture, run_fixture_verify, run_seedlink_capture,
-    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
+    SeedLinkCaptureSummary, SystemClock, ValidatedConfig, WaveformNormalizationSummary,
+    build_groundwork_runtime, find_repository_root, normalize_verified_seedlink_capture,
+    plan_capture_replay, read_replay_fault_plan_file, run_doctor, run_fixture_capture,
+    run_fixture_verify, run_seedlink_capture, verify_canonical_input_ledger_file_against_capture,
+    write_canonical_input_ledger_file,
 };
-use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+use eew_domain::{
+    EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
+    UtcTimestamp,
+};
+use eew_ingest::{
+    SeedLinkProtocol, StationXmlLimits, StationXmlSnapshotProvenance, admit_stationxml,
+};
 use serde::Serialize;
 
 const FIXTURE_BYTES: &[u8] = include_bytes!("../../../tests/fixtures/synthetic-transport.bin");
@@ -64,6 +74,11 @@ enum Command {
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
+    },
+    /// Join one verified capture to an exact StationXML epoch and typed units.
+    Waveform {
+        #[command(subcommand)]
+        command: WaveformCommand,
     },
     /// Replay verified immutable captures into a canonical input ledger.
     Replay {
@@ -111,6 +126,40 @@ enum ProviderCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum WaveformCommand {
+    /// Normalize one already verified SeedLink capture without displaying samples.
+    Normalize {
+        /// Override the configured immutable capture directory.
+        #[arg(long)]
+        capture_dir: Option<PathBuf>,
+        /// Exact capture record ID; required when the directory contains more than one record.
+        #[arg(long)]
+        record_id: Option<String>,
+        /// SeedLink framing version used by the exact captured bytes.
+        #[arg(long, value_enum)]
+        seedlink_protocol: SeedLinkProtocolCli,
+        /// Exact StationXML 1.2 snapshot file.
+        #[arg(long)]
+        stationxml: PathBuf,
+        /// Provider identity for this metadata retrieval.
+        #[arg(long)]
+        metadata_provider_id: String,
+        /// Endpoint identity for this metadata retrieval.
+        #[arg(long)]
+        metadata_endpoint_id: String,
+        /// Transport/retrieval session identity for this metadata snapshot.
+        #[arg(long)]
+        metadata_session_id: String,
+        /// Authoritative UTC retrieval time as Unix nanoseconds.
+        #[arg(long)]
+        metadata_retrieved_utc_nanos: i64,
+        /// Exact HTTPS URL from which this metadata snapshot was obtained.
+        #[arg(long)]
+        metadata_source_url: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum ReplayCommand {
     /// Execute a verified capture replay and optionally persist its canonical ledger.
     Run {
@@ -152,6 +201,21 @@ enum ReplayCliMode {
     OriginalTime,
     Accelerated,
     Step,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SeedLinkProtocolCli {
+    V3,
+    V4,
+}
+
+impl From<SeedLinkProtocolCli> for SeedLinkProtocol {
+    fn from(value: SeedLinkProtocolCli) -> Self {
+        match value {
+            SeedLinkProtocolCli::V3 => Self::V3,
+            SeedLinkProtocolCli::V4 => Self::V4,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -203,6 +267,17 @@ struct ProviderVerifiedCapture {
     arrival_monotonic_nanos: u64,
     capture: CaptureReceipt,
     exact_payload_bytes_verified: bool,
+}
+
+#[derive(Serialize)]
+struct WaveformNormalizationOutput {
+    schema_version: &'static str,
+    release_stage: &'static str,
+    status: &'static str,
+    normalization: WaveformNormalizationSummary,
+    raw_samples_displayed: bool,
+    warning_capability: bool,
+    qualification: &'static str,
 }
 
 #[derive(Serialize)]
@@ -486,6 +561,70 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             })?;
             Ok(CommandStatus::Success)
         }
+        Command::Waveform {
+            command:
+                WaveformCommand::Normalize {
+                    capture_dir,
+                    record_id,
+                    seedlink_protocol,
+                    stationxml,
+                    metadata_provider_id,
+                    metadata_endpoint_id,
+                    metadata_session_id,
+                    metadata_retrieved_utc_nanos,
+                    metadata_source_url,
+                },
+        } => {
+            let config = ValidatedConfig::load(&cli.config, &context)?;
+            let config = apply_override(config, capture_dir.as_deref(), &context)?;
+            let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
+            let verified = verify_capture_directory(&storage)?;
+            let capture = select_verified_capture(&verified, record_id.as_deref())?;
+            let limits = StationXmlLimits::default();
+            let stationxml_bytes = read_bounded_file(
+                stationxml,
+                limits.config().max_document_bytes,
+                "StationXML snapshot",
+            )?;
+            let provenance = StationXmlSnapshotProvenance::new(
+                ProviderId::new(metadata_provider_id.clone())?,
+                EndpointId::new(metadata_endpoint_id.clone())?,
+                TransportSessionId::new(metadata_session_id.clone())?,
+                ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                    *metadata_retrieved_utc_nanos,
+                )?),
+                metadata_source_url.clone(),
+            )?;
+            let metadata = admit_stationxml(&stationxml_bytes, provenance, limits)?;
+            let normalized = normalize_verified_seedlink_capture(
+                capture,
+                (*seedlink_protocol).into(),
+                &[&metadata],
+            )?;
+            let output = WaveformNormalizationOutput {
+                schema_version: "eewctl.waveform.normalize/1",
+                release_stage: RELEASE_STAGE_ID,
+                status: "ok",
+                normalization: normalized.summary(),
+                raw_samples_displayed: false,
+                warning_capability: false,
+                qualification: "exact typed normalization boundary only; not response removal, scientific accuracy, or operational qualification",
+            };
+            write_output(cli.json, &output, || {
+                let physical = match &output.normalization.physical {
+                    PhysicalSummary::Available { unit, .. } => format!("available ({unit:?})"),
+                    PhysicalSummary::Unavailable { reason } => {
+                        format!("explicitly unavailable ({reason:?})")
+                    }
+                };
+                format!(
+                    "{RELEASE_STAGE_LABEL}; normalized verified capture {} to exact epoch {}; physical samples: {physical}; raw values not displayed; warning capability: none",
+                    output.normalization.capture_record_id,
+                    output.normalization.metadata_epoch_sha256
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
         Command::Replay {
             command:
                 ReplayCommand::Run {
@@ -601,6 +740,63 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             Ok(CommandStatus::Success)
         }
     }
+}
+
+fn select_verified_capture<'a>(
+    captures: &'a [VerifiedCapture],
+    record_id: Option<&str>,
+) -> Result<&'a VerifiedCapture> {
+    if captures.is_empty() {
+        anyhow::bail!("capture directory contains no finalized captures");
+    }
+    if let Some(record_id) = record_id {
+        let mut matches = captures
+            .iter()
+            .filter(|capture| capture.receipt().record_id == record_id);
+        let selected = matches
+            .next()
+            .with_context(|| format!("capture record ID {record_id} was not found"))?;
+        if matches.next().is_some() {
+            anyhow::bail!("capture record ID {record_id} is not unique");
+        }
+        return Ok(selected);
+    }
+    if captures.len() != 1 {
+        anyhow::bail!(
+            "capture directory contains {} records; --record-id is required for an exact selection",
+            captures.len()
+        );
+    }
+    Ok(&captures[0])
+}
+
+fn read_bounded_file(path: &Path, maximum: usize, kind: &str) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {kind} {}", path.display()))?;
+    let declared = file
+        .metadata()
+        .with_context(|| format!("inspect {kind} {}", path.display()))?
+        .len();
+    let maximum_u64 = u64::try_from(maximum).context("file bound does not fit u64")?;
+    if declared > maximum_u64 {
+        anyhow::bail!(
+            "{kind} {} is {declared} bytes; maximum is {maximum}",
+            path.display()
+        );
+    }
+    let read_limit = maximum_u64
+        .checked_add(1)
+        .context("bounded file read limit overflowed")?;
+    let mut bytes = Vec::with_capacity(usize::try_from(declared).unwrap_or(maximum));
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {kind} {}", path.display()))?;
+    if bytes.len() > maximum {
+        anyhow::bail!(
+            "{kind} {} grew beyond the {maximum}-byte maximum while being read",
+            path.display()
+        );
+    }
+    Ok(bytes)
 }
 
 async fn execute_capture_replay(schedule: ReplaySchedule) -> Result<(ReplayResult, u64, u64, u64)> {
@@ -795,4 +991,188 @@ fn write_output<T: Serialize>(json: bool, value: &T, human: impl FnOnce() -> Str
 fn write_json_to(mut writer: impl Write, value: &impl Serialize) -> Result<()> {
     serde_json::to_writer_pretty(&mut writer, value).context("serialize JSON output")?;
     writeln!(writer).context("finish JSON output")
+}
+
+#[cfg(test)]
+mod tests {
+    use eew_capture::CaptureWriter;
+    use eew_domain::{
+        EvidenceClass, RawRecordMetadata, RawTransportRecord, RecordIdentity, RecordSequence,
+        SourceIdentity,
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const V3_INT16_MINISEED: &[u8] =
+        include_bytes!("../../../tests/fixtures/miniseed-differential/v1/records/v3-int16.mseed");
+
+    fn captured_record(sequence: u64) -> Result<RawTransportRecord> {
+        Ok(RawTransportRecord::new(
+            RawRecordMetadata::new(
+                RecordIdentity::new(
+                    ProviderId::new("fixture-provider")?,
+                    EndpointId::new("fixture-endpoint")?,
+                    TransportSessionId::new("fixture-session")?,
+                    SourceIdentity::new("fixture-source", "fixture-source")?,
+                    RecordSequence::new(sequence)?,
+                ),
+                ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                    1_800_000_000_000_000_000 + i64::try_from(sequence)?,
+                )?),
+                MonotonicTimestamp::from_nanos(sequence),
+                EvidenceClass::SyntheticFaultInjection,
+            ),
+            vec![u8::try_from(sequence)?, 1, 2, 3],
+        )?)
+    }
+
+    #[test]
+    fn exact_capture_selection_requires_an_id_for_multiple_records() -> Result<()> {
+        let temporary = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(temporary.path())?);
+        let writer = CaptureWriter::new(storage.clone());
+        writer.capture(&captured_record(1)?)?;
+        writer.capture(&captured_record(2)?)?;
+        let captures = verify_capture_directory(storage.as_ref())?;
+        assert!(select_verified_capture(&captures, None).is_err());
+        let expected = captures[1].receipt().record_id.clone();
+        assert_eq!(
+            select_verified_capture(&captures, Some(&expected))?
+                .receipt()
+                .record_id,
+            expected
+        );
+        assert!(select_verified_capture(&captures, Some(&"ff".repeat(32))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_metadata_reader_rejects_oversize_files() -> Result<()> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("metadata.xml");
+        std::fs::write(&path, b"1234")?;
+        assert_eq!(read_bounded_file(&path, 4, "fixture")?, b"1234");
+        assert!(read_bounded_file(&path, 3, "fixture").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn normalization_cli_requires_explicit_provenance() {
+        let result = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "normalize",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+        ]);
+        assert!(result.is_err());
+    }
+
+    fn seedlink_v4_frame(sequence: u64, payload: &[u8]) -> Result<Vec<u8>> {
+        let station = b"XF_DIF01";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"SE");
+        bytes.push(b'3');
+        bytes.push(b'D');
+        bytes.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
+        bytes.extend_from_slice(&sequence.to_le_bytes());
+        bytes.push(u8::try_from(station.len())?);
+        bytes.extend_from_slice(station);
+        bytes.extend_from_slice(payload);
+        Ok(bytes)
+    }
+
+    #[tokio::test]
+    async fn normalization_command_reaches_verified_capture_and_stationxml() -> Result<()> {
+        let temporary = TempDir::new()?;
+        let capture_directory = temporary.path().join("capture");
+        let storage = Arc::new(FilesystemCaptureStorage::new(&capture_directory)?);
+        let raw = RawTransportRecord::new(
+            RawRecordMetadata::new(
+                RecordIdentity::new(
+                    ProviderId::new("fixture-provider")?,
+                    EndpointId::new("seedlink4+tls://fixture.invalid:18000")?,
+                    TransportSessionId::new("fixture-session")?,
+                    SourceIdentity::new("SEEDLINK:XF_DIF01:00HH?.D", "SEEDLINK:XF_DIF01:00HH?.D")?,
+                    RecordSequence::new(42)?,
+                ),
+                ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                    1_786_669_324_000_000_000,
+                )?),
+                MonotonicTimestamp::from_nanos(42),
+                EvidenceClass::SyntheticFaultInjection,
+            ),
+            seedlink_v4_frame(42, V3_INT16_MINISEED)?,
+        )?;
+        CaptureWriter::new(storage).capture(&raw)?;
+
+        let stationxml = temporary.path().join("snapshot.xml");
+        std::fs::write(
+            &stationxml,
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>eewctl-fixture</Source>
+  <Created>2026-08-14T02:00:00Z</Created>
+  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+    <Station code="DIF01" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>Fixture</Name></Site>
+      <Channel code="HHZ" locationCode="00" startDate="2026-08-14T01:02:03.4Z" endDate="2026-08-14T01:02:03.45Z">
+        <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+        <Depth>1</Depth><Azimuth>0</Azimuth><Dip>-90</Dip><SampleRate>100</SampleRate>
+        <Response><InstrumentSensitivity><Value>2000</Value><Frequency>1</Frequency>
+          <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+        </InstrumentSensitivity></Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#,
+        )?;
+
+        let config_path = temporary.path().join("config.toml");
+        let toml_capture_path = capture_directory
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"schema_version = 1
+[runtime]
+channel_capacity = 2
+[capture]
+max_payload_bytes = 1048576
+[capture.data_directory]
+kind = "absolute"
+path = "{toml_capture_path}"
+[provider]
+enabled = false
+"#
+            ),
+        )?;
+
+        let cli = Cli {
+            json: false,
+            config: config_path,
+            command: Command::Waveform {
+                command: WaveformCommand::Normalize {
+                    capture_dir: None,
+                    record_id: None,
+                    seedlink_protocol: SeedLinkProtocolCli::V4,
+                    stationxml,
+                    metadata_provider_id: "metadata-provider".to_owned(),
+                    metadata_endpoint_id: "metadata-endpoint".to_owned(),
+                    metadata_session_id: "metadata-session".to_owned(),
+                    metadata_retrieved_utc_nanos: 1_786_672_800_000_000_000,
+                    metadata_source_url: "https://metadata.invalid/fdsnws/station/1/query"
+                        .to_owned(),
+                },
+            },
+        };
+        assert!(matches!(run(&cli).await?, CommandStatus::Success));
+        Ok(())
+    }
 }
