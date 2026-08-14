@@ -1,0 +1,206 @@
+{
+  "schema": "eew-miniseed-differential-corpus-v1",
+  "corpus_id": "project-synthetic-miniseed-v1",
+  "generator": {
+    "name": "miniseed-rs",
+    "version": "0.2.1",
+    "role": "fixture serialization only; never the differential oracle"
+  },
+  "official_reference": {
+    "name": "EarthScope libmseed",
+    "version": "3.5.4",
+    "tag": "v3.5.4",
+    "commit": "d6e6ad306de5b7bdde072e5a5e3d58ddcc11abd8",
+    "license": "Apache-2.0",
+    "role": "external non-production differential oracle",
+    "observations_file": "official-libmseed-3.5.4-observations.json"
+  },
+  "cases": [
+    {
+      "id": "v2-int16-big",
+      "file": "records/v2-int16-big.mseed",
+      "description": "miniSEED 2 INT16 big-endian boundary values",
+      "sha256": "6109c2b40da711c1c07b0be1cc2dc29babb64e099fd803ed3c25d17286186124",
+      "length": 512,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v2-int32-little-corrected",
+      "file": "records/v2-int32-little-corrected.mseed",
+      "description": "miniSEED 2 INT32 little-endian with unapplied fixed and microsecond corrections",
+      "sha256": "79a1d6f7d6ce26e682f135009f6a48663923c0c232bd35f65057cf188a1621b9",
+      "length": 512,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v2-float32-big",
+      "file": "records/v2-float32-big.mseed",
+      "description": "miniSEED 2 FLOAT32 big-endian finite values including negative zero",
+      "sha256": "ac5b33b427dff90326be4b6b236c4493a90c9e951b3e914dff84f20b41641f34",
+      "length": 512,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v2-float64-little",
+      "file": "records/v2-float64-little.mseed",
+      "description": "miniSEED 2 FLOAT64 little-endian finite values",
+      "sha256": "6497ec4a65084e2481e1e31a235bb8aec8c7c30a4c19e551ae36da5c5d4330de",
+      "length": 512,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v2-steim1-big",
+      "file": "records/v2-steim1-big.mseed",
+      "description": "miniSEED 2 Steim-1 big-endian signed differences",
+      "sha256": "7e61b4d8d71a6aef007b69cdff350ec22476998bcc9472a2216b6e7fa75fbc13",
+      "length": 512,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v2-steim2-little",
+      "file": "records/v2-steim2-little.mseed",
+      "description": "miniSEED 2 Steim-2 little-endian signed differences",
+      "sha256": "1df5d4e557c714bcd4ac981587ebdddab57a656919b21143eb0803098028fc75",
+      "length": 512,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v3-int16",
+      "file": "records/v3-int16.mseed",
+      "description": "miniSEED 3 INT16 boundary values",
+      "sha256": "f31c1892dbba549fcc46a8642d8cf958a9c8d34d0ab13219b7d7ee77a9fbf7eb",
+      "length": 72,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v3-int32-negative-period",
+      "file": "records/v3-int32-negative-period.mseed",
+      "description": "miniSEED 3 INT32 negative period, flags, publication version, CRC, and JSON headers",
+      "sha256": "d7c16a77f7f9ce94685328040ac0efebcf2f3310c688294f17cab14183bfc712",
+      "length": 110,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v3-float32",
+      "file": "records/v3-float32.mseed",
+      "description": "miniSEED 3 FLOAT32 finite values including negative zero",
+      "sha256": "73f311c18c9e5da1441b5354ab961deb17fa6b02efc7adcf8042690af6987a3c",
+      "length": 78,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v3-float64",
+      "file": "records/v3-float64.mseed",
+      "description": "miniSEED 3 FLOAT64 finite values",
+      "sha256": "b5347634f34a821282df806e40ce5994fcb6583ee7db04a8c65c152c8ecd265c",
+      "length": 94,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v3-steim1",
+      "file": "records/v3-steim1.mseed",
+      "description": "miniSEED 3 Steim-1 signed differences",
+      "sha256": "2e59c5244ee752d1edaec25fcb4f0b1104c1bd25ef2590f11e4da1f24a980898",
+      "length": 126,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v3-steim2",
+      "file": "records/v3-steim2.mseed",
+      "description": "miniSEED 3 Steim-2 signed differences",
+      "sha256": "b3bab9f8e164b17354f76281006586a397a7d9ca0cf9d5b39ac5334c57f40b57",
+      "length": 126,
+      "relation": "equivalent_accept"
+    },
+    {
+      "id": "v2-cyclic-blockette",
+      "file": "records/v2-cyclic-blockette.mseed",
+      "description": "miniSEED 2 backward Blockette 1000 link",
+      "sha256": "807f58150cc79e8151e0824d4acc648df1458a8b15298b7327ba3b1eee20b448",
+      "length": 512,
+      "relation": "project_stricter",
+      "expected_project_error": "invalid miniSEED blockette chain: next offset is zero, backward, cyclic, or outside the blockette area"
+    },
+    {
+      "id": "v2-unsupported-encoding",
+      "file": "records/v2-unsupported-encoding.mseed",
+      "description": "miniSEED 2 unknown encoding code 99",
+      "sha256": "7c7ff09d8e6fbc0aa7dbe10f024f430b0737ab7a3a310ad9d93c36a8677745cc",
+      "length": 512,
+      "relation": "both_reject",
+      "expected_project_error": "unsupported miniSEED encoding code 99"
+    },
+    {
+      "id": "v2-leap-second",
+      "file": "records/v2-leap-second.mseed",
+      "description": "miniSEED 2 preserved leap-second timestamp outside semantic time support",
+      "sha256": "91af6308890ed77620535588f323b4a62a2879c54e323530ea99f74afc05ccaa",
+      "length": 512,
+      "relation": "project_stricter",
+      "expected_project_error": "miniSEED leap-second timestamp is preserved in raw capture but unsupported for semantic admission"
+    },
+    {
+      "id": "v2-declared-length-too-large",
+      "file": "records/v2-declared-length-too-large.mseed",
+      "description": "miniSEED 2 Blockette 1000 declares 1024 bytes but only 512 are present",
+      "sha256": "ba3bd67b4c7ec49ab089c7be81f707c5ae22341ce16caca906bd66b2d7db2b27",
+      "length": 512,
+      "relation": "reference_crash_project_reject",
+      "expected_project_error": "miniSEED record is truncated: expected at least 1024 bytes, received 512"
+    },
+    {
+      "id": "v2-impossible-sample-capacity",
+      "file": "records/v2-impossible-sample-capacity.mseed",
+      "description": "miniSEED 2 sample count exceeds the uncompressed payload capacity",
+      "sha256": "272ab69e678a178a3b089e813524619e35b84de65fed64b1a371b45f2188a84a",
+      "length": 512,
+      "relation": "both_reject",
+      "expected_project_error": "miniSEED encoding 3 cannot contain 300 samples in 448 bytes"
+    },
+    {
+      "id": "v3-corrupt-crc",
+      "file": "records/v3-corrupt-crc.mseed",
+      "description": "miniSEED 3 payload corruption without CRC repair",
+      "sha256": "387f815a9b0432529eb6ada8f29e8c21ce31554a7d0d4b0360afcf5271f2134a",
+      "length": 78,
+      "relation": "both_reject",
+      "expected_project_error": "miniSEED 3 CRC-32C verification failed"
+    },
+    {
+      "id": "v3-trailing-byte",
+      "file": "records/v3-trailing-byte.mseed",
+      "description": "miniSEED 3 complete record followed by an unframed byte",
+      "sha256": "4e7b7dd921647880997b7e4a9b1d27e2544aefdd7b11ab12efffeac0792dc1cf",
+      "length": 79,
+      "relation": "project_stricter",
+      "expected_project_error": "miniSEED record has trailing bytes: expected 78, received 79"
+    },
+    {
+      "id": "v3-non-object-extra-headers",
+      "file": "records/v3-non-object-extra-headers.mseed",
+      "description": "miniSEED 3 syntactically valid JSON extra headers with a non-object root",
+      "sha256": "ad134686f2d32152bc394a6c41f9b99d3460d6e0eee5e4f26da67a7b989502ff",
+      "length": 80,
+      "relation": "project_stricter",
+      "expected_project_error": "invalid miniSEED extra_headers: top-level JSON value is not an object"
+    },
+    {
+      "id": "v3-lowercase-network",
+      "file": "records/v3-lowercase-network.mseed",
+      "description": "miniSEED 3 FDSN waveform SID outside the project uppercase profile",
+      "sha256": "20f4fa237ea821ed8c1c76456473eb035b8bc8c4425df82592e06a9da8096f58",
+      "length": 78,
+      "relation": "project_stricter",
+      "expected_project_error": "invalid miniSEED network: source component is outside the uppercase-alphanumeric waveform profile"
+    },
+    {
+      "id": "v3-non-finite-sample",
+      "file": "records/v3-non-finite-sample.mseed",
+      "description": "miniSEED 3 FLOAT32 NaN sample",
+      "sha256": "51120f7f0ad84ed59b3bd818ec53928ac4ff63c32a4715601088cdf7adbc46fc",
+      "length": 66,
+      "relation": "project_stricter",
+      "expected_project_error": "decoded miniSEED floating-point samples contain a non-finite value"
+    }
+  ]
+}

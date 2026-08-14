@@ -25,6 +25,12 @@ The GPL-3.0-only grant does not change or supply rights for:
   packages, maps, or population products; or
 * a file that carries a different license or an explicit exclusion.
 
+EarthScope libmseed 3.5.4 is used only as an external differential reference
+for project-authored synthetic miniSEED fixtures. Its source and binaries are
+not included or linked into platform components; libmseed retains its
+Apache-2.0 license. The tracked oracle source and synthetic corpus are
+project-authored material under the project license.
+
 No provider-derived waveform or station-metadata body is included in the
 public source boundary. Internal user-supplied reference catalogs are
 reference-only records with unresolved redistribution rights and are excluded

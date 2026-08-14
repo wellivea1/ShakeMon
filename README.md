@@ -159,11 +159,45 @@ cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 cargo deny check
 cargo deny --manifest-path fuzz/Cargo.toml check
+cargo xtask miniseed-differential verify
 cargo xtask fuzz smoke
 ```
 
 Default tests are deterministic, use no external network service, and do not
 contain provider-derived waveform data or credentials.
+
+Before decoded samples can enter scientific processing, the stable gate also
+regenerates and verifies a versioned 22-case project-authored miniSEED corpus:
+
+```text
+cargo xtask miniseed-differential verify
+```
+
+The corpus covers miniSEED 2 and 3 across INT16, INT32, FLOAT32, FLOAT64,
+Steim-1, and Steim-2, plus registered timing, framing, CRC, blockette, SID,
+JSON-header, sample-capacity, and non-finite boundaries. It compares project
+admission with committed observations from official EarthScope libmseed 3.5.4
+at commit `d6e6ad306de5b7bdde072e5a5e3d58ddcc11abd8`. Fixture bytes, the
+manifest, oracle source, and observation snapshot are hash-bound. The default
+gate is network-free and does not execute C code.
+
+libmseed is an Apache-2.0 external differential reference only. It is not
+vendored, linked into a production component, or used as a silent fallback.
+To repeat the live check, build and test that exact external checkout using its
+upstream procedure, compile `tools/libmseed-reference/oracle.c` against the
+resulting static library with compiler warnings treated as errors, and run:
+
+```text
+cargo xtask miniseed-differential verify --oracle path/to/libmseed-oracle --libmseed-source path/to/libmseed-v3.5.4
+```
+
+The registered Windows x64/MSVC reference run found 12 exact common-field and
+sample agreements, three mutual rejections, six explicit project-stricter
+rejections, and one isolated reference-process crash. The crash occurred when
+a 512-byte miniSEED 2 record declared a 1024-byte record length; project
+preflight rejected it before decoder entry. This is registered
+synthetic/fault-injection evidence for that exact build, not a claim about all
+libmseed builds or provider data.
 
 The optional sanitizer targets require cargo-fuzz 0.13.2, the pinned
 `nightly-2026-08-11` toolchain, and an AddressSanitizer-capable host:
