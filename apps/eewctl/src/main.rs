@@ -15,15 +15,17 @@ use eew_capture::{
     verify_capture_directory_bounded,
 };
 use eew_core::{
-    AssembledComponentWindowSummary, ComponentAssembler, ComponentAssemblyConfig,
-    ComponentAssemblyStatistics, ComponentInputObservation, ConfigValidationContext,
-    GroundworkPipeline, ManualClock, PhysicalSummary, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
-    ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult, ReplaySchedule,
-    ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary, SystemClock,
-    ValidatedConfig, WaveformNormalizationSummary, build_groundwork_runtime, find_repository_root,
-    normalize_verified_seedlink_capture, plan_capture_replay, read_replay_fault_plan_file,
-    run_doctor, run_fixture_capture, run_fixture_verify, run_seedlink_capture,
-    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
+    ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyStatistics,
+    ComponentInputObservation, ConfigValidationContext, GroundworkPipeline,
+    HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary, RELEASE_STAGE_ID,
+    RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
+    ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
+    SeedLinkCaptureSummary, SystemClock, ValidatedConfig, WaveformHealthAnalyzer,
+    WaveformHealthConfig, WaveformHealthStatistics, WaveformNormalizationSummary,
+    build_groundwork_runtime, find_repository_root, normalize_verified_seedlink_capture,
+    plan_capture_replay, read_replay_fault_plan_file, run_doctor, run_fixture_capture,
+    run_fixture_verify, run_seedlink_capture, verify_canonical_input_ledger_file_against_capture,
+    write_canonical_input_ledger_file,
 };
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -329,9 +331,11 @@ struct ComponentAssemblyOutput {
     processing_clock_identity: &'static str,
     processing_clock_origin_utc: UtcTimestamp,
     assembler_config: ComponentAssemblyConfig,
+    health_config: WaveformHealthConfig,
     input_observations: Vec<ComponentInputObservation>,
-    windows: Vec<AssembledComponentWindowSummary>,
+    windows: Vec<HealthAssessedComponentWindowSummary>,
     statistics: ComponentAssemblyStatistics,
+    health_statistics: WaveformHealthStatistics,
     raw_samples_displayed: bool,
     warning_capability: bool,
     qualification: &'static str,
@@ -781,6 +785,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 *max_records,
             )?;
             let mut assembler = ComponentAssembler::new(assembler_config);
+            let health_config = WaveformHealthConfig::default();
+            let mut health = WaveformHealthAnalyzer::new(health_config);
             let mut observations = Vec::with_capacity(verified.len());
             let mut windows = Vec::new();
             for capture in &verified {
@@ -799,41 +805,41 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 let result = assembler
                     .ingest(&normalized, MonotonicTimestamp::from_nanos(observed_nanos))?;
                 observations.push(result.observation().clone());
-                windows.extend(
-                    result
-                        .into_emitted()
-                        .into_iter()
-                        .map(|window| window.summary().clone()),
-                );
+                for window in result.into_emitted() {
+                    windows.push(health.assess_window(&window)?);
+                }
             }
-            windows.extend(
-                assembler
-                    .finish()?
-                    .into_iter()
-                    .map(|window| window.summary().clone()),
-            );
+            for window in assembler.finish()? {
+                windows.push(health.assess_window(&window)?);
+            }
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/1",
+                schema_version: "eewctl.waveform.assemble/2",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
                 processing_clock_origin_utc: UtcTimestamp::from_unix_nanos(first_arrival)?,
                 assembler_config,
+                health_config,
                 input_observations: observations,
                 windows,
                 statistics: assembler.statistics(),
+                health_statistics: health.statistics(),
                 raw_samples_displayed: false,
                 warning_capability: false,
-                qualification: "bounded component assembly and continuity only; not response removal, signal health, scientific accuracy, or operational qualification",
+                qualification: "bounded component assembly and causal digital-health observations only; not response removal, calibrated scientific weighting, scientific accuracy, or operational qualification",
             };
             write_output(cli.json, &output, || {
                 format!(
-                    "{RELEASE_STAGE_LABEL}; assembled {} verified normalized record(s) into {} component window(s): {} eligible, {} degraded, {} ineligible; raw values not displayed; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; raw values not displayed; warning capability: none",
                     output.statistics.input_records,
                     output.statistics.emitted_windows,
                     output.statistics.eligible_windows,
                     output.statistics.degraded_windows,
-                    output.statistics.ineligible_windows
+                    output.statistics.ineligible_windows,
+                    output.health_statistics.healthy_records,
+                    output.health_statistics.unknown_records,
+                    output.health_statistics.degraded_records,
+                    output.health_statistics.ineligible_records,
                 )
             })?;
             Ok(CommandStatus::Success)

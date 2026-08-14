@@ -14,6 +14,7 @@ mod normalization;
 mod pipeline;
 mod replay;
 mod runtime;
+mod waveform_health;
 
 pub use acquisition::{
     AcquisitionError, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary,
@@ -60,6 +61,20 @@ pub use replay::{
     verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
+pub use waveform_health::{
+    CausalNoiseState, CausalSpikeAssessment, ChannelWaveformHealthSummary,
+    DEFAULT_CLIPPING_MIN_DURATION_NANOS, DEFAULT_NOISE_ADAPTATION_LIMIT_RATIO,
+    DEFAULT_NOISE_BASELINE_MAX_RECORDS, DEFAULT_NOISE_BASELINE_MIN_RECORDS,
+    DEFAULT_NOISE_ELEVATED_RATIO, DEFAULT_NOISE_QUIET_RATIO, DEFAULT_NOISE_WARMUP_DURATION_NANOS,
+    DEFAULT_SPIKE_MAD_MULTIPLIER, DEFAULT_SPIKE_MAX_DURATION_NANOS,
+    DEFAULT_SPIKE_WINDOW_DURATION_NANOS, DEFAULT_STUCK_MIN_DURATION_NANOS,
+    DataQualityFlagAssessment, DataQualityFlagState, EncodingRailAssessment, EncodingRailBasis,
+    HealthAssessedComponentWindowSummary, HealthContinuity, HealthResetReason,
+    HealthUseRecommendation, MAX_SPIKE_WINDOW_SAMPLES, NoiseUnavailableReason,
+    RailUnavailableReason, RepeatedRailAssessment, StationWaveformHealthSummary, StuckAssessment,
+    WAVEFORM_HEALTH_ANALYZER_IDENTITY, WaveformHealthAnalyzer, WaveformHealthConfig,
+    WaveformHealthError, WaveformHealthLevel, WaveformHealthReason, WaveformHealthStatistics,
+};
 
 /// Stable machine-readable identifier for the currently authorized release stage.
 pub const RELEASE_STAGE_ID: &str = "r0_offline_research";

@@ -201,11 +201,32 @@ ineligible windows with structured reasons. Missing components never block an
 unrelated station. Pending records, tracked groups/streams, recent duplicate
 IDs, input count, and capture span are bounded.
 
-This is only the first component/continuity boundary. Scalar sensitivity is
-still not response removal, and clipping, saturation, stuck/spike detection,
-adaptive noise, component coherence, causal filters, resampling, station
-weights, detection, or any warning capability do not yet exist. CLI summaries
-never include raw or converted sample values.
+Assembly output schema version 2 also applies bounded causal digital-health
+checks without changing the retained records. For miniSEED 2 it exposes the
+datalogger's amplifier-saturation, digitizer-clipping, spike, and questionable-
+time flags; miniSEED 3 reports those legacy flags as unavailable. Integer
+encodings are checked for exact representable-rail contact and repeated rail
+runs. Floating encodings have no inferred finite rail and remain explicitly
+unavailable for that check.
+
+Exact-value stuck runs carry only across contiguous records. A trailing,
+prior-sample MAD check emits short spike candidates and confirms them after
+recovery, including across record boundaries. A bounded prior-record baseline
+compares per-record digital sample standard deviation after explicit clean-
+exposure warmup and reports
+nominal, elevated, quiet, warmup, or unavailable. Gap, overlap, metadata,
+sample-rate, transport-session, encoding, or explicit analyzer resets discard
+causal history visibly. Per-channel detection and amplitude recommendations are
+`no_restriction`, `downweight`, or `exclude`; the reasons remain separate.
+
+These are classifiable digital diagnostics, not proof that a sensor is healthy.
+Encoding-rail contact does not reveal an undocumented lower instrument rail,
+the causal spike check is not the noncausal daily MUSTANG metric, and the noise
+baseline is neither response-corrected nor a regional noise model. Scalar
+sensitivity is still not response removal; component coherence, causal filters,
+resampling, calibrated station weights, detection, and warning capability do
+not yet exist. CLI summaries include aggregate counts and ratios but never raw
+or converted sample values.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:
