@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -24,6 +25,8 @@ use crate::StationXmlError;
 const STATIONXML_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1";
 const STATIONXML_SCHEMA_VERSION: &str = "1.2";
 const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/1";
+/// Stable schema for the project-owned response model retained after parsing.
+pub const ADMITTED_INSTRUMENT_RESPONSE_SCHEMA: &str = "eew.stationxml.instrument-response/1";
 const MAX_SOURCE_URL_BYTES: usize = 2048;
 const MAX_ATTRIBUTE_COUNT: usize = 64;
 const MAX_ATTRIBUTE_VALUE_BYTES: usize = 4096;
@@ -215,6 +218,288 @@ pub enum CalibrationSupport {
     Unsupported(Vec<StationXmlSupportIssue>),
 }
 
+/// Transfer-function family retained for one validated response stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseTransferFunctionKind {
+    GainOnly,
+    PolesZeros,
+    Coefficients,
+    Fir,
+}
+
+/// Project-owned representation of the StationXML poles-and-zeros convention.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsePoleZeroTransferFunction {
+    LaplaceRadiansPerSecond,
+    LaplaceHertz,
+    DigitalZTransform,
+}
+
+/// Project-owned representation of the StationXML coefficients convention.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseCoefficientTransferFunction {
+    AnalogRadiansPerSecond,
+    AnalogHertz,
+    Digital,
+}
+
+/// Project-owned representation of the StationXML FIR symmetry declaration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseFirSymmetry {
+    None,
+    Even,
+    Odd,
+}
+
+/// One retained complex pole or zero with its stage-local source identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct AdmittedPoleZero {
+    number: u32,
+    real: f64,
+    imaginary: f64,
+}
+
+impl AdmittedPoleZero {
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        self.number
+    }
+
+    #[must_use]
+    pub const fn real(self) -> f64 {
+        self.real
+    }
+
+    #[must_use]
+    pub const fn imaginary(self) -> f64 {
+        self.imaginary
+    }
+}
+
+/// Validated transfer-function parameters retained without parser-owned types.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AdmittedResponseTransferFunction {
+    GainOnly,
+    PolesZeros {
+        transfer_function_type: ResponsePoleZeroTransferFunction,
+        normalization_factor: f64,
+        normalization_frequency_hz: f64,
+        zeros: Vec<AdmittedPoleZero>,
+        poles: Vec<AdmittedPoleZero>,
+    },
+    Coefficients {
+        transfer_function_type: ResponseCoefficientTransferFunction,
+        numerators: Vec<f64>,
+        denominators: Vec<f64>,
+    },
+    Fir {
+        symmetry: ResponseFirSymmetry,
+        numerator_coefficients: Vec<f64>,
+    },
+}
+
+impl AdmittedResponseTransferFunction {
+    #[must_use]
+    pub const fn kind(&self) -> ResponseTransferFunctionKind {
+        match self {
+            Self::GainOnly => ResponseTransferFunctionKind::GainOnly,
+            Self::PolesZeros { .. } => ResponseTransferFunctionKind::PolesZeros,
+            Self::Coefficients { .. } => ResponseTransferFunctionKind::Coefficients,
+            Self::Fir { .. } => ResponseTransferFunctionKind::Fir,
+        }
+    }
+}
+
+/// Optional gain declared for one response stage.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct AdmittedResponseStageGain {
+    value: f64,
+    frequency_hz: f64,
+}
+
+impl AdmittedResponseStageGain {
+    #[must_use]
+    pub const fn value(self) -> f64 {
+        self.value
+    }
+
+    #[must_use]
+    pub const fn frequency_hz(self) -> f64 {
+        self.frequency_hz
+    }
+}
+
+/// Optional decimation declaration retained for one response stage.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct AdmittedResponseDecimation {
+    input_sample_rate_hz: f64,
+    factor: u32,
+    offset: u32,
+    delay_seconds: f64,
+    correction_seconds: f64,
+}
+
+impl AdmittedResponseDecimation {
+    #[must_use]
+    pub const fn input_sample_rate_hz(self) -> f64 {
+        self.input_sample_rate_hz
+    }
+
+    #[must_use]
+    pub const fn factor(self) -> u32 {
+        self.factor
+    }
+
+    #[must_use]
+    pub const fn offset(self) -> u32 {
+        self.offset
+    }
+
+    #[must_use]
+    pub const fn delay_seconds(self) -> f64 {
+        self.delay_seconds
+    }
+
+    #[must_use]
+    pub const fn correction_seconds(self) -> f64 {
+        self.correction_seconds
+    }
+}
+
+/// One validated response stage in exact stage-number order.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdmittedResponseStage {
+    number: u32,
+    decoded_stage_sha256: ContentHash,
+    input_units: Option<String>,
+    output_units: Option<String>,
+    stage_gain: Option<AdmittedResponseStageGain>,
+    transfer_function: AdmittedResponseTransferFunction,
+    decimation: Option<AdmittedResponseDecimation>,
+}
+
+impl AdmittedResponseStage {
+    #[must_use]
+    pub const fn number(&self) -> u32 {
+        self.number
+    }
+
+    #[must_use]
+    pub const fn decoded_stage_sha256(&self) -> ContentHash {
+        self.decoded_stage_sha256
+    }
+
+    #[must_use]
+    pub fn input_units(&self) -> Option<&str> {
+        self.input_units.as_deref()
+    }
+
+    #[must_use]
+    pub fn output_units(&self) -> Option<&str> {
+        self.output_units.as_deref()
+    }
+
+    #[must_use]
+    pub const fn stage_gain(&self) -> Option<AdmittedResponseStageGain> {
+        self.stage_gain
+    }
+
+    #[must_use]
+    pub const fn transfer_function(&self) -> &AdmittedResponseTransferFunction {
+        &self.transfer_function
+    }
+
+    #[must_use]
+    pub const fn decimation(&self) -> Option<AdmittedResponseDecimation> {
+        self.decimation
+    }
+}
+
+/// Instrument sensitivity retained as part of the response model.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdmittedInstrumentSensitivity {
+    value: f64,
+    frequency_hz: f64,
+    input_units: Option<String>,
+    output_units: Option<String>,
+}
+
+impl AdmittedInstrumentSensitivity {
+    #[must_use]
+    pub const fn value(&self) -> f64 {
+        self.value
+    }
+
+    #[must_use]
+    pub const fn frequency_hz(&self) -> f64 {
+        self.frequency_hz
+    }
+
+    #[must_use]
+    pub fn input_units(&self) -> Option<&str> {
+        self.input_units.as_deref()
+    }
+
+    #[must_use]
+    pub fn output_units(&self) -> Option<&str> {
+        self.output_units.as_deref()
+    }
+}
+
+/// Bounded project-owned response model tied to exact source and parser lineage.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AdmittedInstrumentResponse {
+    schema_version: &'static str,
+    parser_identity: &'static str,
+    snapshot_sha256: ContentHash,
+    decoded_response_sha256: ContentHash,
+    retained_model_sha256: ContentHash,
+    sensitivity: Option<AdmittedInstrumentSensitivity>,
+    stages: Vec<AdmittedResponseStage>,
+}
+
+impl AdmittedInstrumentResponse {
+    #[must_use]
+    pub const fn schema_version(&self) -> &'static str {
+        self.schema_version
+    }
+
+    #[must_use]
+    pub const fn parser_identity(&self) -> &'static str {
+        self.parser_identity
+    }
+
+    #[must_use]
+    pub const fn snapshot_sha256(&self) -> ContentHash {
+        self.snapshot_sha256
+    }
+
+    #[must_use]
+    pub const fn decoded_response_sha256(&self) -> ContentHash {
+        self.decoded_response_sha256
+    }
+
+    #[must_use]
+    pub const fn retained_model_sha256(&self) -> ContentHash {
+        self.retained_model_sha256
+    }
+
+    #[must_use]
+    pub const fn sensitivity(&self) -> Option<&AdmittedInstrumentSensitivity> {
+        self.sensitivity.as_ref()
+    }
+
+    #[must_use]
+    pub fn stages(&self) -> &[AdmittedResponseStage] {
+        &self.stages
+    }
+}
+
 /// One non-overlapping channel metadata epoch tied to an exact snapshot hash.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AdmittedChannelEpoch {
@@ -224,6 +509,7 @@ pub struct AdmittedChannelEpoch {
     snapshot_sha256: ContentHash,
     epoch_sha256: ContentHash,
     response_sha256: Option<ContentHash>,
+    instrument_response: Option<AdmittedInstrumentResponse>,
     latitude_degrees: f64,
     longitude_degrees: f64,
     elevation_meters: f64,
@@ -272,6 +558,11 @@ impl AdmittedChannelEpoch {
     #[must_use]
     pub const fn response_sha256(&self) -> Option<ContentHash> {
         self.response_sha256
+    }
+
+    #[must_use]
+    pub const fn instrument_response(&self) -> Option<&AdmittedInstrumentResponse> {
+        self.instrument_response.as_ref()
     }
 
     #[must_use]
@@ -1270,7 +1561,7 @@ fn build_channel_epoch(
             field: "channel source identity",
             reason: "could not construct a canonical FDSN source identifier",
         })?;
-    let response = analyze_response(channel.response.as_ref())?;
+    let response = analyze_response(channel.response.as_ref(), snapshot_sha256)?;
     let epoch_sha256 = epoch_hash(snapshot_sha256, &source, start_utc, end_utc);
 
     Ok(AdmittedChannelEpoch {
@@ -1280,6 +1571,7 @@ fn build_channel_epoch(
         snapshot_sha256,
         epoch_sha256,
         response_sha256: response.sha256,
+        instrument_response: response.instrument_response,
         latitude_degrees: channel.latitude,
         longitude_degrees: channel.longitude,
         elevation_meters: channel.elevation,
@@ -1440,6 +1732,7 @@ fn validate_non_overlapping_epochs(epochs: &[AdmittedChannelEpoch]) -> Result<()
 #[derive(Debug)]
 struct ResponseSummary {
     sha256: Option<ContentHash>,
+    instrument_response: Option<AdmittedInstrumentResponse>,
     sensitivity_value: Option<f64>,
     sensitivity_frequency_hz: Option<f64>,
     input_units: Option<String>,
@@ -1448,10 +1741,14 @@ struct ResponseSummary {
     support: CalibrationSupport,
 }
 
-fn analyze_response(response: Option<&Response>) -> Result<ResponseSummary, StationXmlError> {
+fn analyze_response(
+    response: Option<&Response>,
+    snapshot_sha256: ContentHash,
+) -> Result<ResponseSummary, StationXmlError> {
     let Some(response) = response else {
         return Ok(ResponseSummary {
             sha256: None,
+            instrument_response: None,
             sensitivity_value: None,
             sensitivity_frequency_hz: None,
             input_units: None,
@@ -1466,6 +1763,9 @@ fn analyze_response(response: Option<&Response>) -> Result<ResponseSummary, Stat
             field: "response",
             reason: "validated response could not be deterministically serialized",
         })?;
+    let decoded_response_sha256 = content_hash(&serialized);
+    let instrument_response =
+        retain_instrument_response(response, snapshot_sha256, decoded_response_sha256)?;
     let mut issues = BTreeSet::new();
     let sensitivity = response.instrument_sensitivity.as_ref();
     if sensitivity.is_none() {
@@ -1536,7 +1836,8 @@ fn analyze_response(response: Option<&Response>) -> Result<ResponseSummary, Stat
         CalibrationSupport::CompleteResponse
     };
     Ok(ResponseSummary {
-        sha256: Some(content_hash(&serialized)),
+        sha256: Some(decoded_response_sha256),
+        instrument_response: Some(instrument_response),
         sensitivity_value: sensitivity.map(|value| value.value),
         sensitivity_frequency_hz: sensitivity.map(|value| value.frequency),
         input_units,
@@ -1544,6 +1845,201 @@ fn analyze_response(response: Option<&Response>) -> Result<ResponseSummary, Stat
         stage_count: response.stages.len(),
         support,
     })
+}
+
+fn retain_instrument_response(
+    response: &Response,
+    snapshot_sha256: ContentHash,
+    decoded_response_sha256: ContentHash,
+) -> Result<AdmittedInstrumentResponse, StationXmlError> {
+    let sensitivity = response
+        .instrument_sensitivity
+        .as_ref()
+        .map(|value| {
+            Ok(AdmittedInstrumentSensitivity {
+                value: value.value,
+                frequency_hz: value.frequency,
+                input_units: normalized_unit(&value.input_units, "sensitivity input units")?,
+                output_units: normalized_unit(&value.output_units, "sensitivity output units")?,
+            })
+        })
+        .transpose()?;
+    let mut source_stages: Vec<&ResponseStage> = response.stages.iter().collect();
+    source_stages.sort_by_key(|stage| stage.number);
+    let stages = source_stages
+        .into_iter()
+        .map(retain_response_stage)
+        .collect::<Result<Vec<_>, _>>()?;
+    let retained_model_sha256 = retained_response_model_hash(
+        snapshot_sha256,
+        decoded_response_sha256,
+        &sensitivity,
+        &stages,
+    )?;
+    Ok(AdmittedInstrumentResponse {
+        schema_version: ADMITTED_INSTRUMENT_RESPONSE_SCHEMA,
+        parser_identity: PARSER_IDENTITY,
+        snapshot_sha256,
+        decoded_response_sha256,
+        retained_model_sha256,
+        sensitivity,
+        stages,
+    })
+}
+
+fn retain_response_stage(stage: &ResponseStage) -> Result<AdmittedResponseStage, StationXmlError> {
+    let serialized = serde_json::to_vec(stage).map_err(|_| StationXmlError::InvalidMetadata {
+        field: "response stage",
+        reason: "validated response stage could not be deterministically serialized",
+    })?;
+    let (input_units, output_units) = if let Some((input, output)) = stage.resolved_units() {
+        (
+            normalized_unit(input, "response-stage input units")?,
+            normalized_unit(output, "response-stage output units")?,
+        )
+    } else {
+        (None, None)
+    };
+    let stage_gain = stage
+        .stage_gain
+        .as_ref()
+        .map(|gain| AdmittedResponseStageGain {
+            value: gain.value,
+            frequency_hz: gain.frequency,
+        });
+    let transfer_function = if let Some(poles_zeros) = &stage.poles_zeros {
+        let transfer_function_type = match &poles_zeros.pz_transfer_function_type {
+            stationxml_rs::PzTransferFunction::LaplaceRadians => {
+                ResponsePoleZeroTransferFunction::LaplaceRadiansPerSecond
+            }
+            stationxml_rs::PzTransferFunction::LaplaceHertz => {
+                ResponsePoleZeroTransferFunction::LaplaceHertz
+            }
+            stationxml_rs::PzTransferFunction::DigitalZTransform => {
+                ResponsePoleZeroTransferFunction::DigitalZTransform
+            }
+        };
+        AdmittedResponseTransferFunction::PolesZeros {
+            transfer_function_type,
+            normalization_factor: poles_zeros.normalization_factor,
+            normalization_frequency_hz: poles_zeros.normalization_frequency,
+            zeros: poles_zeros
+                .zeros
+                .iter()
+                .map(|value| AdmittedPoleZero {
+                    number: value.number,
+                    real: value.real,
+                    imaginary: value.imaginary,
+                })
+                .collect(),
+            poles: poles_zeros
+                .poles
+                .iter()
+                .map(|value| AdmittedPoleZero {
+                    number: value.number,
+                    real: value.real,
+                    imaginary: value.imaginary,
+                })
+                .collect(),
+        }
+    } else if let Some(coefficients) = &stage.coefficients {
+        let transfer_function_type = match &coefficients.cf_transfer_function_type {
+            stationxml_rs::CfTransferFunction::AnalogRadians => {
+                ResponseCoefficientTransferFunction::AnalogRadiansPerSecond
+            }
+            stationxml_rs::CfTransferFunction::AnalogHertz => {
+                ResponseCoefficientTransferFunction::AnalogHertz
+            }
+            stationxml_rs::CfTransferFunction::Digital => {
+                ResponseCoefficientTransferFunction::Digital
+            }
+        };
+        AdmittedResponseTransferFunction::Coefficients {
+            transfer_function_type,
+            numerators: coefficients.numerators.clone(),
+            denominators: coefficients.denominators.clone(),
+        }
+    } else if let Some(fir) = &stage.fir {
+        let symmetry = match &fir.symmetry {
+            stationxml_rs::Symmetry::None => ResponseFirSymmetry::None,
+            stationxml_rs::Symmetry::Even => ResponseFirSymmetry::Even,
+            stationxml_rs::Symmetry::Odd => ResponseFirSymmetry::Odd,
+        };
+        AdmittedResponseTransferFunction::Fir {
+            symmetry,
+            numerator_coefficients: fir.numerator_coefficients.clone(),
+        }
+    } else {
+        AdmittedResponseTransferFunction::GainOnly
+    };
+    let decimation = stage
+        .decimation
+        .as_ref()
+        .map(|value| AdmittedResponseDecimation {
+            input_sample_rate_hz: value.input_sample_rate,
+            factor: value.factor,
+            offset: value.offset,
+            delay_seconds: value.delay,
+            correction_seconds: value.correction,
+        });
+    Ok(AdmittedResponseStage {
+        number: stage.number,
+        decoded_stage_sha256: content_hash(&serialized),
+        input_units,
+        output_units,
+        stage_gain,
+        transfer_function,
+        decimation,
+    })
+}
+
+fn retained_response_model_hash(
+    snapshot_sha256: ContentHash,
+    decoded_response_sha256: ContentHash,
+    sensitivity: &Option<AdmittedInstrumentSensitivity>,
+    stages: &[AdmittedResponseStage],
+) -> Result<ContentHash, StationXmlError> {
+    #[derive(Serialize)]
+    struct HashMaterial<'a> {
+        schema_version: &'static str,
+        parser_identity: &'static str,
+        snapshot_sha256: ContentHash,
+        decoded_response_sha256: ContentHash,
+        sensitivity: &'a Option<AdmittedInstrumentSensitivity>,
+        stages: &'a [AdmittedResponseStage],
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"eew-stationxml-instrument-response-v1\0");
+    serde_json::to_writer(
+        Sha256Writer(&mut hasher),
+        &HashMaterial {
+            schema_version: ADMITTED_INSTRUMENT_RESPONSE_SCHEMA,
+            parser_identity: PARSER_IDENTITY,
+            snapshot_sha256,
+            decoded_response_sha256,
+            sensitivity,
+            stages,
+        },
+    )
+    .map_err(|_| StationXmlError::InvalidMetadata {
+        field: "retained instrument response",
+        reason: "validated response model could not be deterministically hashed",
+    })?;
+    Ok(ContentHash::from_bytes(hasher.finalize().into()))
+}
+
+struct Sha256Writer<'a>(&'a mut Sha256);
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn validate_response_structure(response: &Response) -> Result<(), StationXmlError> {
@@ -1763,6 +2259,68 @@ mod tests {
   </Stage>
 </Response>"#;
 
+    const MULTI_STAGE_RESPONSE: &str = r#"
+<Response>
+  <InstrumentSensitivity>
+    <Value>3200000</Value>
+    <Frequency>5</Frequency>
+    <InputUnits><Name>M/S</Name></InputUnits>
+    <OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity>
+  <Stage number="1">
+    <PolesZeros>
+      <InputUnits><Name>M/S</Name></InputUnits>
+      <OutputUnits><Name>V</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>2</NormalizationFactor>
+      <NormalizationFrequency>5</NormalizationFrequency>
+      <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Pole number="1"><Real>-3</Real><Imaginary>4</Imaginary></Pole>
+    </PolesZeros>
+    <StageGain><Value>32</Value><Frequency>5</Frequency></StageGain>
+  </Stage>
+  <Stage number="2">
+    <Coefficients>
+      <InputUnits><Name>V</Name></InputUnits>
+      <OutputUnits><Name>V</Name></OutputUnits>
+      <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+      <Numerator number="0">0.25</Numerator>
+      <Numerator number="1">0.5</Numerator>
+      <Denominator number="0">1</Denominator>
+      <Denominator number="1">-0.1</Denominator>
+    </Coefficients>
+    <Decimation>
+      <InputSampleRate>200</InputSampleRate>
+      <Factor>2</Factor>
+      <Offset>1</Offset>
+      <Delay>0.015</Delay>
+      <Correction>0.005</Correction>
+    </Decimation>
+    <StageGain><Value>2</Value><Frequency>5</Frequency></StageGain>
+  </Stage>
+  <Stage number="3">
+    <FIR>
+      <InputUnits><Name>V</Name></InputUnits>
+      <OutputUnits><Name>V</Name></OutputUnits>
+      <Symmetry>EVEN</Symmetry>
+      <NumeratorCoefficient number="0">0.2</NumeratorCoefficient>
+      <NumeratorCoefficient number="1">0.6</NumeratorCoefficient>
+      <NumeratorCoefficient number="2">0.2</NumeratorCoefficient>
+    </FIR>
+    <StageGain><Value>1</Value><Frequency>5</Frequency></StageGain>
+  </Stage>
+  <Stage number="4">
+    <PolesZeros>
+      <InputUnits><Name>V</Name></InputUnits>
+      <OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1</NormalizationFactor>
+      <NormalizationFrequency>5</NormalizationFrequency>
+    </PolesZeros>
+    <StageGain><Value>50000</Value><Frequency>5</Frequency></StageGain>
+  </Stage>
+</Response>"#;
+
     fn channel(start: &str, end: Option<&str>, response: &str) -> String {
         let end = end.map_or_else(String::new, |value| format!(r#" endDate="{value}""#));
         format!(
@@ -1926,6 +2484,195 @@ mod tests {
         );
         assert_eq!(snapshot.counts().response_stages, 1);
         assert_eq!(snapshot.counts().response_values, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn project_owned_response_model_retains_every_supported_stage_family()
+    -> Result<(), Box<dyn Error>> {
+        let bytes = document(&channel("2024-01-01T00:00:00Z", None, MULTI_STAGE_RESPONSE));
+        let snapshot = admit(&bytes)?;
+        let epoch = &snapshot.catalog().epochs()[0];
+        let response = epoch
+            .instrument_response()
+            .ok_or("instrument response was not retained")?;
+        assert_eq!(
+            response.schema_version(),
+            ADMITTED_INSTRUMENT_RESPONSE_SCHEMA
+        );
+        assert_eq!(response.parser_identity(), PARSER_IDENTITY);
+        assert_eq!(response.snapshot_sha256(), snapshot.raw_sha256());
+        assert_eq!(
+            Some(response.decoded_response_sha256()),
+            epoch.response_sha256()
+        );
+        assert_ne!(
+            response.retained_model_sha256(),
+            response.decoded_response_sha256()
+        );
+        let sensitivity = response
+            .sensitivity()
+            .ok_or("instrument sensitivity was not retained")?;
+        assert_eq!(sensitivity.value(), 3_200_000.0);
+        assert_eq!(sensitivity.frequency_hz(), 5.0);
+        assert_eq!(sensitivity.input_units(), Some("M/S"));
+        assert_eq!(sensitivity.output_units(), Some("COUNTS"));
+
+        let stages = response.stages();
+        assert_eq!(stages.len(), 4);
+        assert_eq!(
+            stages
+                .iter()
+                .map(|stage| stage.number())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            stages
+                .iter()
+                .map(|stage| stage.transfer_function().kind())
+                .collect::<Vec<_>>(),
+            vec![
+                ResponseTransferFunctionKind::PolesZeros,
+                ResponseTransferFunctionKind::Coefficients,
+                ResponseTransferFunctionKind::Fir,
+                ResponseTransferFunctionKind::GainOnly,
+            ]
+        );
+        assert_eq!(stages[0].input_units(), Some("M/S"));
+        assert_eq!(stages[0].output_units(), Some("V"));
+        assert_eq!(stages[0].stage_gain().map(|gain| gain.value()), Some(32.0));
+        assert!(matches!(
+            stages[0].transfer_function(),
+            AdmittedResponseTransferFunction::PolesZeros {
+                transfer_function_type:
+                    ResponsePoleZeroTransferFunction::LaplaceRadiansPerSecond,
+                normalization_factor: 2.0,
+                normalization_frequency_hz: 5.0,
+                zeros,
+                poles,
+            } if zeros == &[AdmittedPoleZero { number: 0, real: 0.0, imaginary: 0.0 }]
+                && poles == &[AdmittedPoleZero { number: 1, real: -3.0, imaginary: 4.0 }]
+        ));
+        assert!(matches!(
+            stages[1].transfer_function(),
+            AdmittedResponseTransferFunction::Coefficients {
+                transfer_function_type: ResponseCoefficientTransferFunction::Digital,
+                numerators,
+                denominators,
+            } if numerators == &[0.25, 0.5] && denominators == &[1.0, -0.1]
+        ));
+        let decimation = stages[1]
+            .decimation()
+            .ok_or("stage decimation was not retained")?;
+        assert_eq!(decimation.input_sample_rate_hz(), 200.0);
+        assert_eq!(decimation.factor(), 2);
+        assert_eq!(decimation.offset(), 1);
+        assert_eq!(decimation.delay_seconds(), 0.015);
+        assert_eq!(decimation.correction_seconds(), 0.005);
+        assert!(matches!(
+            stages[2].transfer_function(),
+            AdmittedResponseTransferFunction::Fir {
+                symmetry: ResponseFirSymmetry::Even,
+                numerator_coefficients,
+            } if numerator_coefficients == &[0.2, 0.6, 0.2]
+        ));
+        assert_eq!(stages[3].input_units(), Some("V"));
+        assert_eq!(stages[3].output_units(), Some("COUNTS"));
+        assert_eq!(
+            stages[3]
+                .stage_gain()
+                .map(|gain| (gain.value(), gain.frequency_hz())),
+            Some((50_000.0, 5.0))
+        );
+        assert_eq!(
+            epoch.calibration_support(),
+            &CalibrationSupport::CompleteResponse
+        );
+        assert_eq!(snapshot.counts().response_stages, 4);
+        assert_eq!(snapshot.counts().response_values, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_response_identity_is_deterministic_and_content_sensitive()
+    -> Result<(), Box<dyn Error>> {
+        let bytes = document(&channel("2024-01-01T00:00:00Z", None, MULTI_STAGE_RESPONSE));
+        let first = admit(&bytes)?;
+        let second = admit(&bytes)?;
+        let first_response = first.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("first response was not retained")?;
+        let second_response = second.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("second response was not retained")?;
+        assert_eq!(first_response, second_response);
+        assert_eq!(
+            first_response.retained_model_sha256(),
+            second_response.retained_model_sha256()
+        );
+        assert!(
+            first_response
+                .stages()
+                .windows(2)
+                .all(|pair| pair[0].decoded_stage_sha256() != pair[1].decoded_stage_sha256())
+        );
+
+        let changed = String::from_utf8_lossy(&bytes).replace(
+            "<Numerator number=\"0\">0.25</Numerator>",
+            "<Numerator number=\"0\">0.3</Numerator>",
+        );
+        let changed = admit(changed.as_bytes())?;
+        let changed_response = changed.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("changed response was not retained")?;
+        assert_ne!(
+            first_response.decoded_response_sha256(),
+            changed_response.decoded_response_sha256()
+        );
+        assert_ne!(
+            first_response.retained_model_sha256(),
+            changed_response.retained_model_sha256()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sensitivity_only_and_unsupported_responses_remain_auditable() -> Result<(), Box<dyn Error>> {
+        let sensitivity_only = admit(&document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            SENSITIVITY,
+        )))?;
+        let response = sensitivity_only.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("sensitivity-only response was not retained")?;
+        assert!(response.stages().is_empty());
+        assert!(response.sensitivity().is_some());
+
+        let mismatched = COMPLETE_RESPONSE.replace(
+            "<PolesZeros>\n      <InputUnits><Name>M/S</Name>",
+            "<PolesZeros>\n      <InputUnits><Name>M/S**2</Name>",
+        );
+        let mismatched = admit(&document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            &mismatched,
+        )))?;
+        let epoch = &mismatched.catalog().epochs()[0];
+        assert!(epoch.instrument_response().is_some());
+        assert!(matches!(
+            epoch.calibration_support(),
+            CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch)
+        ));
+
+        let missing = admit(&document(&channel("2024-01-01T00:00:00Z", None, "")))?;
+        assert!(
+            missing.catalog().epochs()[0]
+                .instrument_response()
+                .is_none()
+        );
         Ok(())
     }
 

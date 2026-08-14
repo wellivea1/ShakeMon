@@ -25,9 +25,13 @@ pub use mseed::{
 };
 pub use sequence::{SequenceDisposition, SequenceTracker};
 pub use stationxml::{
-    AdmittedChannelEpoch, AdmittedStationXmlSnapshot, CalibrationSupport, ChannelEpochCatalog,
-    StationXmlCounts, StationXmlLimitConfig, StationXmlLimits, StationXmlSnapshotProvenance,
-    StationXmlSupportIssue, admit_stationxml,
+    ADMITTED_INSTRUMENT_RESPONSE_SCHEMA, AdmittedChannelEpoch, AdmittedInstrumentResponse,
+    AdmittedInstrumentSensitivity, AdmittedPoleZero, AdmittedResponseDecimation,
+    AdmittedResponseStage, AdmittedResponseStageGain, AdmittedResponseTransferFunction,
+    AdmittedStationXmlSnapshot, CalibrationSupport, ChannelEpochCatalog,
+    ResponseCoefficientTransferFunction, ResponseFirSymmetry, ResponsePoleZeroTransferFunction,
+    ResponseTransferFunctionKind, StationXmlCounts, StationXmlLimitConfig, StationXmlLimits,
+    StationXmlSnapshotProvenance, StationXmlSupportIssue, admit_stationxml,
 };
 pub use transport::{
     BoxedSeedLinkIo, ReconnectDecision, ReconnectPolicy, ReconnectSchedule, ResumeState,

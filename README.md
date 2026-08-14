@@ -27,6 +27,7 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> read-back byte verification
 -> strict post-capture waveform admission and per-stream data age
 -> exact StationXML epoch join with original digital samples preserved
+-> project-owned response-stage model with exact snapshot/parser lineage
 -> SI-typed sensitivity-scaled samples or an explicit non-physical reason
 -> bounded component wait, orientation geometry, continuity, and eligibility
 -> causal digital-health assessment
@@ -54,7 +55,8 @@ availability, or operational qualification.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
   SeedLink connection/reconnect primitives, and indexes bounded exact
-  StationXML 1.2 channel epochs with explicit calibration support.
+  StationXML 1.2 channel epochs with explicit calibration support and retained
+  project-owned poles/zeros, coefficient, FIR, gain, and decimation stages.
 - `apps/eewd` continuously runs the configured SeedLink capture path when
   explicitly enabled, and retains a no-connect dry-run mode.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
@@ -167,8 +169,13 @@ retains the exact digital samples, parser identity, timing quality, and payload
 hash. A separate SI acceleration, velocity, or displacement series is produced
 only when the admitted sensitivity and unit chain support it; otherwise the
 result retains a structured non-physical reason. This scalar sensitivity
-division is explicitly not response removal. CLI output contains hashes,
-counts, units, and state but never raw or converted sample values.
+division is explicitly not response removal. Complete, sensitivity-only, and
+unsupported response states remain distinct. When a response exists, its
+validated stages are retained in numeric order under a project-owned schema
+with exact snapshot hash, decoded-response hash, parser identity, normalized
+units, stage-local hashes, gains, transfer parameters, and decimation fields.
+CLI output exposes only fixed-size stage-family counts and lineage hashes; it
+never emits response coefficients, raw samples, or converted sample values.
 
 All verified captures in one bounded directory can then be normalized and
 assembled through the reference CLI:

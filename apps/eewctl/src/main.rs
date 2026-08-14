@@ -687,7 +687,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 &[&metadata],
             )?;
             let output = WaveformNormalizationOutput {
-                schema_version: "eewctl.waveform.normalize/1",
+                schema_version: "eewctl.waveform.normalize/2",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 normalization: normalized.summary(),

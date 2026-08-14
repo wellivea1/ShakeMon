@@ -12,8 +12,8 @@ use eew_domain::{
 use eew_ingest::{
     AdmittedChannelEpoch, AdmittedMiniSeedRecord, AdmittedStationXmlSnapshot, CalibrationSupport,
     FrameError, FrameLimits, MiniSeedByteOrder, MiniSeedEncoding, MiniSeedError, MiniSeedSamples,
-    MiniSeedTimingQuality, MiniSeedVersion, SeedLinkProtocol, StationXmlSupportIssue,
-    admit_seedlink_waveform, parse_exact_frame,
+    MiniSeedTimingQuality, MiniSeedVersion, ResponseTransferFunctionKind, SeedLinkProtocol,
+    StationXmlSupportIssue, admit_seedlink_waveform, parse_exact_frame,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -293,7 +293,7 @@ impl NormalizedWaveformRecord {
             },
         };
         WaveformNormalizationSummary {
-            schema_version: "eew.waveform-normalization.summary/1",
+            schema_version: "eew.waveform-normalization.summary/2",
             normalizer_identity: self.normalizer_identity,
             evidence_class: self.raw_transport.evidence_class(),
             provider_id: identity.provider().as_str().to_owned(),
@@ -350,6 +350,7 @@ impl NormalizedWaveformRecord {
             ),
             metadata_epoch_sha256: epoch.epoch_sha256().to_hex(),
             response_sha256: epoch.response_sha256().map(ContentHash::to_hex),
+            response_model: response_model_summary(epoch),
             metadata_parser_identity: self.metadata.snapshot().parser_identity(),
             metadata_epoch_start_utc: epoch.start_utc(),
             metadata_epoch_end_utc: epoch.end_utc(),
@@ -412,6 +413,7 @@ pub struct WaveformNormalizationSummary {
     pub metadata_source_url_sha256: String,
     pub metadata_epoch_sha256: String,
     pub response_sha256: Option<String>,
+    pub response_model: Option<ResponseModelSummary>,
     pub metadata_parser_identity: &'static str,
     pub metadata_epoch_start_utc: UtcTimestamp,
     pub metadata_epoch_end_utc: Option<UtcTimestamp>,
@@ -423,6 +425,67 @@ pub struct WaveformNormalizationSummary {
     pub experimental: bool,
     pub warning_capability: bool,
     pub qualification: &'static str,
+}
+
+/// Fixed-size transfer-function counts for a retained response model.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ResponseStageKindCounts {
+    pub gain_only: usize,
+    pub poles_zeros: usize,
+    pub coefficients: usize,
+    pub fir: usize,
+}
+
+/// Value-free response provenance exposed by normalized products.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ResponseModelSummary {
+    pub schema_version: &'static str,
+    pub parser_identity: &'static str,
+    pub snapshot_sha256: String,
+    pub decoded_response_sha256: String,
+    pub retained_model_sha256: String,
+    pub stage_count: usize,
+    pub stage_kinds: ResponseStageKindCounts,
+    pub stages_with_gain: usize,
+    pub stages_with_decimation: usize,
+}
+
+fn response_model_summary(epoch: &AdmittedChannelEpoch) -> Option<ResponseModelSummary> {
+    let response = epoch.instrument_response()?;
+    let mut stage_kinds = ResponseStageKindCounts::default();
+    let mut stages_with_gain = 0_usize;
+    let mut stages_with_decimation = 0_usize;
+    for stage in response.stages() {
+        match stage.transfer_function().kind() {
+            ResponseTransferFunctionKind::GainOnly => {
+                stage_kinds.gain_only = stage_kinds.gain_only.saturating_add(1);
+            }
+            ResponseTransferFunctionKind::PolesZeros => {
+                stage_kinds.poles_zeros = stage_kinds.poles_zeros.saturating_add(1);
+            }
+            ResponseTransferFunctionKind::Coefficients => {
+                stage_kinds.coefficients = stage_kinds.coefficients.saturating_add(1);
+            }
+            ResponseTransferFunctionKind::Fir => {
+                stage_kinds.fir = stage_kinds.fir.saturating_add(1);
+            }
+        }
+        stages_with_gain =
+            stages_with_gain.saturating_add(usize::from(stage.stage_gain().is_some()));
+        stages_with_decimation =
+            stages_with_decimation.saturating_add(usize::from(stage.decimation().is_some()));
+    }
+    Some(ResponseModelSummary {
+        schema_version: response.schema_version(),
+        parser_identity: response.parser_identity(),
+        snapshot_sha256: response.snapshot_sha256().to_hex(),
+        decoded_response_sha256: response.decoded_response_sha256().to_hex(),
+        retained_model_sha256: response.retained_model_sha256().to_hex(),
+        stage_count: response.stages().len(),
+        stage_kinds,
+        stages_with_gain,
+        stages_with_decimation,
+    })
 }
 
 /// Value-free physical result summary.
@@ -1056,7 +1119,35 @@ mod tests {
             physical.basis().calibration_support(),
             CalibrationSupport::CompleteResponse
         ));
-        assert_eq!(normalized.summary().original_sample_count, 4);
+        let summary = normalized.summary();
+        assert_eq!(
+            summary.schema_version,
+            "eew.waveform-normalization.summary/2"
+        );
+        assert_eq!(summary.original_sample_count, 4);
+        let response_model = summary
+            .response_model
+            .ok_or("response model summary was not emitted")?;
+        assert_eq!(
+            response_model.snapshot_sha256,
+            summary.metadata_snapshot_sha256
+        );
+        assert_eq!(
+            response_model.decoded_response_sha256,
+            summary
+                .response_sha256
+                .ok_or("response hash was not emitted")?
+        );
+        assert_eq!(response_model.stage_count, 1);
+        assert_eq!(
+            response_model.stage_kinds,
+            ResponseStageKindCounts {
+                poles_zeros: 1,
+                ..ResponseStageKindCounts::default()
+            }
+        );
+        assert_eq!(response_model.stages_with_gain, 1);
+        assert_eq!(response_model.stages_with_decimation, 0);
         Ok(())
     }
 
@@ -1247,6 +1338,10 @@ mod tests {
         assert_eq!(first_summary.metadata_source_url_sha256.len(), 64);
         let summary_text = std::str::from_utf8(&first_bytes)?;
         assert!(!summary_text.contains("\"values\""));
+        assert!(!summary_text.contains("normalization_factor"));
+        assert!(!summary_text.contains("numerators"));
+        assert!(!summary_text.contains("\"zeros\":"));
+        assert!(!summary_text.contains("\"poles\":"));
         assert!(!summary_text.contains("https://metadata.invalid/fdsnws/station/1/query"));
         Ok(())
     }
