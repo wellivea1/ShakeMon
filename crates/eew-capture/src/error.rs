@@ -142,6 +142,19 @@ pub enum CaptureError {
         name: String,
     },
 
+    /// A caller supplied an unusable directory-verification record bound.
+    #[error("capture-directory verification maximum must be at least one record")]
+    InvalidVerificationLimit,
+
+    /// A capture directory exceeds the caller's bound before payloads are read.
+    #[error("capture directory contains {observed} manifests; verification maximum is {maximum}")]
+    CaptureDirectoryLimitExceeded {
+        /// Exact manifest count observed.
+        observed: usize,
+        /// Configured maximum manifest count.
+        maximum: usize,
+    },
+
     /// A manifest references a chunk that is absent.
     #[error("capture manifest references missing chunk `{file_name}`")]
     MissingChunk {
@@ -199,7 +212,10 @@ impl CaptureError {
     #[must_use]
     pub const fn category(&self) -> CaptureErrorCategory {
         match self {
-            Self::Domain(_) | Self::InvalidFileName { .. } => CaptureErrorCategory::Validation,
+            Self::Domain(_)
+            | Self::InvalidFileName { .. }
+            | Self::InvalidVerificationLimit
+            | Self::CaptureDirectoryLimitExceeded { .. } => CaptureErrorCategory::Validation,
             Self::UnsupportedVersion { .. } => CaptureErrorCategory::UnsupportedVersion,
             Self::DuplicateRecord { .. } | Self::IdentityConflict { .. } => {
                 CaptureErrorCategory::Duplicate

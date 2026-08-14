@@ -12,16 +12,18 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use eew_capture::{
     CaptureReceipt, FilesystemCaptureStorage, VerifiedCapture, verify_capture_directory,
+    verify_capture_directory_bounded,
 };
 use eew_core::{
-    ConfigValidationContext, GroundworkPipeline, ManualClock, PhysicalSummary, RELEASE_STAGE_ID,
-    RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
-    ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureSummary, SystemClock, ValidatedConfig, WaveformNormalizationSummary,
-    build_groundwork_runtime, find_repository_root, normalize_verified_seedlink_capture,
-    plan_capture_replay, read_replay_fault_plan_file, run_doctor, run_fixture_capture,
-    run_fixture_verify, run_seedlink_capture, verify_canonical_input_ledger_file_against_capture,
-    write_canonical_input_ledger_file,
+    AssembledComponentWindowSummary, ComponentAssembler, ComponentAssemblyConfig,
+    ComponentAssemblyStatistics, ComponentInputObservation, ConfigValidationContext,
+    GroundworkPipeline, ManualClock, PhysicalSummary, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
+    ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult, ReplaySchedule,
+    ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary, SystemClock,
+    ValidatedConfig, WaveformNormalizationSummary, build_groundwork_runtime, find_repository_root,
+    normalize_verified_seedlink_capture, plan_capture_replay, read_replay_fault_plan_file,
+    run_doctor, run_fixture_capture, run_fixture_verify, run_seedlink_capture,
+    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
 };
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -157,6 +159,45 @@ enum WaveformCommand {
         #[arg(long)]
         metadata_source_url: String,
     },
+    /// Assemble all verified captures into bounded component/continuity windows.
+    Assemble {
+        /// Override the configured immutable capture directory.
+        #[arg(long)]
+        capture_dir: Option<PathBuf>,
+        /// SeedLink framing version used by every exact captured frame.
+        #[arg(long, value_enum)]
+        seedlink_protocol: SeedLinkProtocolCli,
+        /// Exact StationXML 1.2 snapshot file covering every input record.
+        #[arg(long)]
+        stationxml: PathBuf,
+        /// Provider identity for this metadata retrieval.
+        #[arg(long)]
+        metadata_provider_id: String,
+        /// Endpoint identity for this metadata retrieval.
+        #[arg(long)]
+        metadata_endpoint_id: String,
+        /// Transport/retrieval session identity for this metadata snapshot.
+        #[arg(long)]
+        metadata_session_id: String,
+        /// Authoritative UTC retrieval time as Unix nanoseconds.
+        #[arg(long)]
+        metadata_retrieved_utc_nanos: i64,
+        /// Exact HTTPS URL from which this metadata snapshot was obtained.
+        #[arg(long)]
+        metadata_source_url: String,
+        /// Maximum causal component wait in milliseconds.
+        #[arg(long, default_value_t = 250)]
+        reorder_window_millis: u64,
+        /// Maximum verified captures accepted by this bounded run.
+        #[arg(long, default_value_t = 10_000)]
+        max_records: usize,
+        /// Maximum capture-arrival UTC span in seconds.
+        #[arg(long, default_value_t = 3_600)]
+        max_span_seconds: u64,
+        /// Maximum normalized records retained pending a component deadline.
+        #[arg(long, default_value_t = 4_096)]
+        max_pending_records: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -275,6 +316,22 @@ struct WaveformNormalizationOutput {
     release_stage: &'static str,
     status: &'static str,
     normalization: WaveformNormalizationSummary,
+    raw_samples_displayed: bool,
+    warning_capability: bool,
+    qualification: &'static str,
+}
+
+#[derive(Serialize)]
+struct ComponentAssemblyOutput {
+    schema_version: &'static str,
+    release_stage: &'static str,
+    status: &'static str,
+    processing_clock_identity: &'static str,
+    processing_clock_origin_utc: UtcTimestamp,
+    assembler_config: ComponentAssemblyConfig,
+    input_observations: Vec<ComponentInputObservation>,
+    windows: Vec<AssembledComponentWindowSummary>,
+    statistics: ComponentAssemblyStatistics,
     raw_samples_displayed: bool,
     warning_capability: bool,
     qualification: &'static str,
@@ -621,6 +678,162 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     "{RELEASE_STAGE_LABEL}; normalized verified capture {} to exact epoch {}; physical samples: {physical}; raw values not displayed; warning capability: none",
                     output.normalization.capture_record_id,
                     output.normalization.metadata_epoch_sha256
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
+        Command::Waveform {
+            command:
+                WaveformCommand::Assemble {
+                    capture_dir,
+                    seedlink_protocol,
+                    stationxml,
+                    metadata_provider_id,
+                    metadata_endpoint_id,
+                    metadata_session_id,
+                    metadata_retrieved_utc_nanos,
+                    metadata_source_url,
+                    reorder_window_millis,
+                    max_records,
+                    max_span_seconds,
+                    max_pending_records,
+                },
+        } => {
+            if !(1..=1_000_000).contains(max_records) {
+                anyhow::bail!("--max-records must be between 1 and 1,000,000");
+            }
+            let config = ValidatedConfig::load(&cli.config, &context)?;
+            let config = apply_override(config, capture_dir.as_deref(), &context)?;
+            let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
+            let mut verified = verify_capture_directory_bounded(&storage, *max_records)?;
+            if verified.is_empty() {
+                anyhow::bail!("capture directory contains no finalized captures");
+            }
+            verified.sort_by(|left, right| {
+                let left_metadata = left.record().metadata();
+                let right_metadata = right.record().metadata();
+                left_metadata
+                    .arrival_utc()
+                    .cmp(&right_metadata.arrival_utc())
+                    .then_with(|| {
+                        left_metadata
+                            .arrival_monotonic()
+                            .cmp(&right_metadata.arrival_monotonic())
+                    })
+                    .then_with(|| left.receipt().record_id.cmp(&right.receipt().record_id))
+            });
+            let first_arrival = verified
+                .first()
+                .context("verified capture list became empty")?
+                .record()
+                .metadata()
+                .arrival_utc()
+                .utc()
+                .unix_nanos();
+            let last_arrival = verified
+                .last()
+                .context("verified capture list became empty")?
+                .record()
+                .metadata()
+                .arrival_utc()
+                .utc()
+                .unix_nanos();
+            let capture_span_nanos = last_arrival
+                .checked_sub(first_arrival)
+                .context("capture arrival UTC span overflowed")?;
+            let maximum_span_nanos = max_span_seconds
+                .checked_mul(1_000_000_000)
+                .context("convert component maximum span seconds to nanoseconds")?;
+            let capture_span_nanos_u64 =
+                u64::try_from(capture_span_nanos).context("capture arrival UTC order reversed")?;
+            if capture_span_nanos_u64 > maximum_span_nanos {
+                anyhow::bail!(
+                    "capture arrival UTC span is {} ns; configured maximum is {} ns",
+                    capture_span_nanos_u64,
+                    maximum_span_nanos
+                );
+            }
+
+            let limits = StationXmlLimits::default();
+            let stationxml_bytes = read_bounded_file(
+                stationxml,
+                limits.config().max_document_bytes,
+                "StationXML snapshot",
+            )?;
+            let provenance = StationXmlSnapshotProvenance::new(
+                ProviderId::new(metadata_provider_id.clone())?,
+                EndpointId::new(metadata_endpoint_id.clone())?,
+                TransportSessionId::new(metadata_session_id.clone())?,
+                ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                    *metadata_retrieved_utc_nanos,
+                )?),
+                metadata_source_url.clone(),
+            )?;
+            let metadata = admit_stationxml(&stationxml_bytes, provenance, limits)?;
+            let reorder_window_nanos = reorder_window_millis
+                .checked_mul(1_000_000)
+                .context("convert component reorder milliseconds to nanoseconds")?;
+            let assembler_config = ComponentAssemblyConfig::new(
+                reorder_window_nanos,
+                *max_pending_records,
+                1_024,
+                3_072,
+                *max_records,
+            )?;
+            let mut assembler = ComponentAssembler::new(assembler_config);
+            let mut observations = Vec::with_capacity(verified.len());
+            let mut windows = Vec::new();
+            for capture in &verified {
+                let normalized = normalize_verified_seedlink_capture(
+                    capture,
+                    (*seedlink_protocol).into(),
+                    &[&metadata],
+                )?;
+                let arrival = capture.record().metadata().arrival_utc().utc().unix_nanos();
+                let observed_nanos = u64::try_from(
+                    arrival
+                        .checked_sub(first_arrival)
+                        .context("capture arrival UTC offset overflowed")?,
+                )
+                .context("capture arrival UTC offset was negative")?;
+                let result = assembler
+                    .ingest(&normalized, MonotonicTimestamp::from_nanos(observed_nanos))?;
+                observations.push(result.observation().clone());
+                windows.extend(
+                    result
+                        .into_emitted()
+                        .into_iter()
+                        .map(|window| window.summary().clone()),
+                );
+            }
+            windows.extend(
+                assembler
+                    .finish()?
+                    .into_iter()
+                    .map(|window| window.summary().clone()),
+            );
+            let output = ComponentAssemblyOutput {
+                schema_version: "eewctl.waveform.assemble/1",
+                release_stage: RELEASE_STAGE_ID,
+                status: "ok",
+                processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
+                processing_clock_origin_utc: UtcTimestamp::from_unix_nanos(first_arrival)?,
+                assembler_config,
+                input_observations: observations,
+                windows,
+                statistics: assembler.statistics(),
+                raw_samples_displayed: false,
+                warning_capability: false,
+                qualification: "bounded component assembly and continuity only; not response removal, signal health, scientific accuracy, or operational qualification",
+            };
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; assembled {} verified normalized record(s) into {} component window(s): {} eligible, {} degraded, {} ineligible; raw values not displayed; warning capability: none",
+                    output.statistics.input_records,
+                    output.statistics.emitted_windows,
+                    output.statistics.eligible_windows,
+                    output.statistics.degraded_windows,
+                    output.statistics.ineligible_windows
                 )
             })?;
             Ok(CommandStatus::Success)
@@ -1000,6 +1213,7 @@ mod tests {
         EvidenceClass, RawRecordMetadata, RawTransportRecord, RecordIdentity, RecordSequence,
         SourceIdentity,
     };
+    use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
     use tempfile::TempDir;
 
     use super::*;
@@ -1071,6 +1285,20 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[test]
+    fn assembly_cli_requires_explicit_provenance() {
+        let result = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "assemble",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+        ]);
+        assert!(result.is_err());
+    }
+
     fn seedlink_v4_frame(sequence: u64, payload: &[u8]) -> Result<Vec<u8>> {
         let station = b"XF_DIF01";
         let mut bytes = Vec::new();
@@ -1083,6 +1311,81 @@ mod tests {
         bytes.extend_from_slice(station);
         bytes.extend_from_slice(payload);
         Ok(bytes)
+    }
+
+    fn component_miniseed(channel: &str) -> Result<Vec<u8>> {
+        Ok(encode(
+            &MseedRecord::new_v3()
+                .with_nslc("XF", "DIF01", "00", channel)
+                .with_start_time(NanoTime {
+                    year: 2026,
+                    day: 226,
+                    hour: 1,
+                    minute: 2,
+                    second: 3,
+                    nanosecond: 400_000_000,
+                })
+                .with_sample_rate(100.0)
+                .with_encoding(EncodingFormat::Int32)
+                .with_samples(Samples::Int(vec![1, -2, 3, -4])),
+        )?)
+    }
+
+    fn component_channel_xml(code: &str, azimuth: u16, dip: i16) -> String {
+        format!(
+            r#"<Channel code="{code}" locationCode="00" startDate="2026-08-14T01:02:03Z">
+  <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip><SampleRate>100</SampleRate>
+  <Response><InstrumentSensitivity><Value>2000</Value><Frequency>1</Frequency>
+    <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity></Response>
+</Channel>"#
+        )
+    }
+
+    fn component_stationxml() -> String {
+        let channels = [
+            component_channel_xml("HHZ", 0, -90),
+            component_channel_xml("HHN", 0, 0),
+            component_channel_xml("HHE", 90, 0),
+        ]
+        .join("");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>eewctl-component-fixture</Source><Created>2026-08-14T02:00:00Z</Created>
+  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+    <Station code="DIF01" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>Fixture</Name></Site>{channels}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+        )
+    }
+
+    fn write_test_config(path: &Path, capture_directory: &Path) -> Result<()> {
+        let toml_capture_path = capture_directory
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
+        std::fs::write(
+            path,
+            format!(
+                r#"schema_version = 1
+[runtime]
+channel_capacity = 2
+[capture]
+max_payload_bytes = 1048576
+[capture.data_directory]
+kind = "absolute"
+path = "{toml_capture_path}"
+[provider]
+enabled = false
+"#
+            ),
+        )?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -1169,6 +1472,65 @@ enabled = false
                     metadata_retrieved_utc_nanos: 1_786_672_800_000_000_000,
                     metadata_source_url: "https://metadata.invalid/fdsnws/station/1/query"
                         .to_owned(),
+                },
+            },
+        };
+        assert!(matches!(run(&cli).await?, CommandStatus::Success));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn assembly_command_reaches_three_verified_components() -> Result<()> {
+        let temporary = TempDir::new()?;
+        let capture_directory = temporary.path().join("component-capture");
+        let storage = Arc::new(FilesystemCaptureStorage::new(&capture_directory)?);
+        let writer = CaptureWriter::new(storage);
+        for (index, channel) in ["HHE", "HHZ", "HHN"].into_iter().enumerate() {
+            let sequence = 200 + u64::try_from(index)?;
+            let raw = RawTransportRecord::new(
+                RawRecordMetadata::new(
+                    RecordIdentity::new(
+                        ProviderId::new("fixture-provider")?,
+                        EndpointId::new("seedlink4+tls://fixture.invalid:18000")?,
+                        TransportSessionId::new("fixture-session")?,
+                        SourceIdentity::new(
+                            "SEEDLINK:XF_DIF01:00HH?.D",
+                            "SEEDLINK:XF_DIF01:00HH?.D",
+                        )?,
+                        RecordSequence::new(sequence)?,
+                    ),
+                    ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                        1_786_669_324_000_000_000 + i64::try_from(index)?,
+                    )?),
+                    MonotonicTimestamp::from_nanos(sequence),
+                    EvidenceClass::SyntheticFaultInjection,
+                ),
+                seedlink_v4_frame(sequence, &component_miniseed(channel)?)?,
+            )?;
+            writer.capture(&raw)?;
+        }
+
+        let stationxml = temporary.path().join("components.xml");
+        std::fs::write(&stationxml, component_stationxml())?;
+        let config_path = temporary.path().join("config.toml");
+        write_test_config(&config_path, &capture_directory)?;
+        let cli = Cli {
+            json: false,
+            config: config_path,
+            command: Command::Waveform {
+                command: WaveformCommand::Assemble {
+                    capture_dir: None,
+                    seedlink_protocol: SeedLinkProtocolCli::V4,
+                    stationxml,
+                    metadata_provider_id: "metadata-provider".to_owned(),
+                    metadata_endpoint_id: "metadata-endpoint".to_owned(),
+                    metadata_session_id: "metadata-session".to_owned(),
+                    metadata_retrieved_utc_nanos: 1_786_672_800_000_000_000,
+                    metadata_source_url: "https://metadata.invalid/components.xml".to_owned(),
+                    reorder_window_millis: 250,
+                    max_records: 3,
+                    max_span_seconds: 1,
+                    max_pending_records: 3,
                 },
             },
         };

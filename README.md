@@ -3,9 +3,10 @@
 This repository contains a Rust implementation foundation, auditable synthetic
 and explicitly configured live raw-transport capture paths, and bounded
 SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
-immutable-capture replay, a canonical input ledger, and an exact typed
-waveform-to-metadata normalization seam for an experimental open-source
-earthquake early warning research program.
+immutable-capture replay, a canonical input ledger, an exact typed
+waveform-to-metadata normalization seam, and bounded three-component assembly
+with explicit continuity and eligibility states for an experimental
+open-source earthquake early warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -26,6 +27,7 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> strict post-capture waveform admission and per-stream data age
 -> exact StationXML epoch join with original digital samples preserved
 -> SI-typed sensitivity-scaled samples or an explicit non-physical reason
+-> bounded component wait, orientation geometry, continuity, and eligibility
 -> versioned events and JSON result
 -> verified deterministic original-time, accelerated, or stepped replay
 -> canonical input ledger referencing capture hashes without raw payload bytes
@@ -55,8 +57,9 @@ availability, or operational qualification.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced
-  StationXML snapshot, runs bounded capture replay, and independently verifies
-  canonical ledgers.
+  StationXML snapshot, assembles bounded component windows from verified
+  captures, runs bounded capture replay, and independently verifies canonical
+  ledgers.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
 - `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
@@ -162,6 +165,47 @@ only when the admitted sensitivity and unit chain support it; otherwise the
 result retains a structured non-physical reason. This scalar sensitivity
 division is explicitly not response removal. CLI output contains hashes,
 counts, units, and state but never raw or converted sample values.
+
+All verified captures in one bounded directory can then be normalized and
+assembled through the reference CLI:
+
+```text
+cargo run -p eewctl -- --json waveform assemble \
+  --capture-dir path/to/capture \
+  --seedlink-protocol v4 \
+  --stationxml path/to/exact-snapshot.xml \
+  --metadata-provider-id exact-provider \
+  --metadata-endpoint-id exact-endpoint \
+  --metadata-session-id exact-retrieval-session \
+  --metadata-retrieved-utc-nanos 1786672800000000000 \
+  --metadata-source-url https://example.invalid/fdsnws/station/1/query \
+  --reorder-window-millis 250 \
+  --max-records 10000 \
+  --max-span-seconds 3600 \
+  --max-pending-records 4096
+```
+
+The command sorts independently verified captures by exact arrival UTC,
+defines a versioned virtual processing clock as the offset from the first
+arrival, normalizes every record fail-closed, and waits no longer than the
+configured component deadline. It groups only an exact waveform provider,
+endpoint, network, station, location, two-character channel family, and
+StationXML snapshot identity. Every component retains its full source, epoch,
+response, unit, sample, capture, session, and retrieval provenance.
+
+Outputs explicitly distinguish accepted, duplicate, and late inputs; first,
+contiguous, gap, overlap, metadata-change, sample-rate-change, and
+session-change continuity; complete or incomplete component sets; vertical,
+horizontal, oblique, and non-orthogonal geometry; and eligible, degraded, or
+ineligible windows with structured reasons. Missing components never block an
+unrelated station. Pending records, tracked groups/streams, recent duplicate
+IDs, input count, and capture span are bounded.
+
+This is only the first component/continuity boundary. Scalar sensitivity is
+still not response removal, and clipping, saturation, stuck/spike detection,
+adaptive noise, component coherence, causal filters, resampling, station
+weights, detection, or any warning capability do not yet exist. CLI summaries
+never include raw or converted sample values.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:

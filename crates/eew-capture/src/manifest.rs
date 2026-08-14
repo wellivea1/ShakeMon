@@ -171,6 +171,26 @@ impl CaptureWriter {
 pub fn verify_capture_directory(
     storage: &dyn CaptureStorage,
 ) -> Result<Vec<VerifiedCapture>, CaptureError> {
+    verify_capture_directory_with_limit(storage, usize::MAX)
+}
+
+/// Verifies a directory only when its manifest count fits the caller's bound.
+///
+/// The count check occurs before any manifest-referenced chunk payload is read.
+pub fn verify_capture_directory_bounded(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+) -> Result<Vec<VerifiedCapture>, CaptureError> {
+    if max_records == 0 {
+        return Err(CaptureError::InvalidVerificationLimit);
+    }
+    verify_capture_directory_with_limit(storage, max_records)
+}
+
+fn verify_capture_directory_with_limit(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+) -> Result<Vec<VerifiedCapture>, CaptureError> {
     let names = storage.list_file_names()?;
     for name in &names {
         if name.starts_with(".eew-capture-") && name.ends_with(".tmp") {
@@ -185,6 +205,12 @@ pub fn verify_capture_directory(
         .filter(|name| name.ends_with(MANIFEST_SUFFIX))
         .cloned()
         .collect();
+    if manifests.len() > max_records {
+        return Err(CaptureError::CaptureDirectoryLimitExceeded {
+            observed: manifests.len(),
+            maximum: max_records,
+        });
+    }
     let chunks: BTreeSet<String> = names
         .iter()
         .filter(|name| name.ends_with(CHUNK_SUFFIX))
@@ -420,8 +446,8 @@ mod tests {
 
     use crate::{
         CaptureError, CaptureStorage, CaptureWriter, FilesystemCaptureStorage,
-        MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory, verify_manifest_bytes,
-        verify_manifest_file,
+        MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory, verify_capture_directory_bounded,
+        verify_manifest_bytes, verify_manifest_file,
     };
 
     fn record(payload: &[u8]) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
@@ -474,6 +500,27 @@ mod tests {
             verify_manifest_bytes(&receipt.manifest_file, &manifest_bytes, &chunk_bytes)?;
         assert_eq!(verified.receipt(), &receipt);
         assert_eq!(verified.record().payload(), [0, 1, 2, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_directory_verifier_rejects_manifest_count_before_payload_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(directory.path())?;
+        storage.write_immutable("a.manifest.json", b"not parsed")?;
+        storage.write_immutable("b.manifest.json", b"not parsed")?;
+        assert!(matches!(
+            verify_capture_directory_bounded(&storage, 1),
+            Err(CaptureError::CaptureDirectoryLimitExceeded {
+                observed: 2,
+                maximum: 1
+            })
+        ));
+        assert!(matches!(
+            verify_capture_directory_bounded(&storage, 0),
+            Err(CaptureError::InvalidVerificationLimit)
+        ));
         Ok(())
     }
 

@@ -1,0 +1,2109 @@
+//! Bounded causal component assembly and waveform-continuity observations.
+//!
+//! The assembler consumes already normalized records. It preserves those records
+//! unchanged, waits only for a configured processing-clock deadline, and emits
+//! explicit component, geometry, continuity, and eligibility states. It does not
+//! remove instrument response, filter samples, or estimate station noise.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use eew_domain::{
+    ContentHash, EndpointId, MonotonicTimestamp, ProviderId, TransportSessionId, UtcTimestamp,
+};
+use serde::Serialize;
+use thiserror::Error;
+
+use crate::{
+    MAX_SAMPLE_RATE_RELATIVE_ERROR, NonPhysicalReason, NormalizedWaveformRecord,
+    PhysicalSampleState, PhysicalUnit, WaveformNormalizationSummary,
+    normalization::sample_rates_match,
+};
+
+/// Default priority-path wait for components of the same record interval.
+pub const DEFAULT_COMPONENT_REORDER_WINDOW_NANOS: u64 = 250_000_000;
+/// Conservative ceiling for a configured component wait.
+pub const MAX_COMPONENT_REORDER_WINDOW_NANOS: u64 = 5_000_000_000;
+/// Maximum number of distinct component records retained for one interval.
+pub const MAX_COMPONENT_RECORDS_PER_WINDOW: usize = 6;
+/// Registered geometry tolerance for vertical, horizontal, and orthogonal axes.
+pub const COMPONENT_ORIENTATION_TOLERANCE_DEGREES: f64 = 5.0;
+
+const COMPONENT_ASSEMBLER_IDENTITY: &str = "eew-core/component-assembler/1";
+
+/// Fixed resource bounds for one assembler instance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct ComponentAssemblyConfig {
+    reorder_window_nanos: u64,
+    max_pending_records: usize,
+    max_tracked_groups: usize,
+    max_tracked_streams: usize,
+    max_recent_record_ids: usize,
+}
+
+impl ComponentAssemblyConfig {
+    /// Validates all memory and causal-wait bounds.
+    pub fn new(
+        reorder_window_nanos: u64,
+        max_pending_records: usize,
+        max_tracked_groups: usize,
+        max_tracked_streams: usize,
+        max_recent_record_ids: usize,
+    ) -> Result<Self, ComponentAssemblyError> {
+        if reorder_window_nanos > MAX_COMPONENT_REORDER_WINDOW_NANOS {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "reorder window exceeds the five-second configured ceiling",
+            });
+        }
+        if !(3..=1_000_000).contains(&max_pending_records) {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "pending-record capacity must be between 3 and 1,000,000",
+            });
+        }
+        if !(1..=100_000).contains(&max_tracked_groups) {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "tracked-group capacity must be between 1 and 100,000",
+            });
+        }
+        if !(3..=300_000).contains(&max_tracked_streams) {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "tracked-stream capacity must be between 3 and 300,000",
+            });
+        }
+        if !(1..=1_000_000).contains(&max_recent_record_ids) {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "recent-record capacity must be between 1 and 1,000,000",
+            });
+        }
+        Ok(Self {
+            reorder_window_nanos,
+            max_pending_records,
+            max_tracked_groups,
+            max_tracked_streams,
+            max_recent_record_ids,
+        })
+    }
+
+    #[must_use]
+    pub const fn reorder_window_nanos(self) -> u64 {
+        self.reorder_window_nanos
+    }
+
+    #[must_use]
+    pub const fn max_pending_records(self) -> usize {
+        self.max_pending_records
+    }
+
+    #[must_use]
+    pub const fn max_tracked_groups(self) -> usize {
+        self.max_tracked_groups
+    }
+
+    #[must_use]
+    pub const fn max_tracked_streams(self) -> usize {
+        self.max_tracked_streams
+    }
+
+    #[must_use]
+    pub const fn max_recent_record_ids(self) -> usize {
+        self.max_recent_record_ids
+    }
+}
+
+impl Default for ComponentAssemblyConfig {
+    fn default() -> Self {
+        Self {
+            reorder_window_nanos: DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
+            max_pending_records: 4_096,
+            max_tracked_groups: 1_024,
+            max_tracked_streams: 3_072,
+            max_recent_record_ids: 8_192,
+        }
+    }
+}
+
+/// Stable physical-instrument grouping identity.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct ComponentGroupKey {
+    waveform_provider: ProviderId,
+    waveform_endpoint: EndpointId,
+    network: String,
+    station: String,
+    location: String,
+    channel_family: String,
+    metadata_snapshot_sha256: ContentHash,
+    metadata_provider: ProviderId,
+    metadata_endpoint: EndpointId,
+}
+
+impl ComponentGroupKey {
+    fn from_record(record: &NormalizedWaveformRecord) -> Result<Self, ComponentAssemblyError> {
+        let waveform = record.admitted_miniseed().source();
+        let channel = waveform.channel();
+        if channel.len() != 3 || !channel.bytes().all(|value| value.is_ascii_alphanumeric()) {
+            return Err(ComponentAssemblyError::UnsupportedChannelCode {
+                canonical_source: waveform.source().canonical().to_owned(),
+                channel: channel.to_owned(),
+            });
+        }
+        let identity = record.raw_transport().identity();
+        let snapshot = record.metadata().snapshot();
+        Ok(Self {
+            waveform_provider: identity.provider().clone(),
+            waveform_endpoint: identity.endpoint().clone(),
+            network: waveform.network().to_owned(),
+            station: waveform.station().to_owned(),
+            location: waveform.location().to_owned(),
+            channel_family: channel[..2].to_owned(),
+            metadata_snapshot_sha256: snapshot.raw_sha256(),
+            metadata_provider: snapshot.provider().clone(),
+            metadata_endpoint: snapshot.endpoint().clone(),
+        })
+    }
+
+    #[must_use]
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
+    #[must_use]
+    pub fn station(&self) -> &str {
+        &self.station
+    }
+
+    #[must_use]
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
+    #[must_use]
+    pub fn channel_family(&self) -> &str {
+        &self.channel_family
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct WindowKey {
+    start_utc: UtcTimestamp,
+    end_exclusive_utc: UtcTimestamp,
+    group: ComponentGroupKey,
+}
+
+#[derive(Clone, Debug)]
+struct PendingWindow {
+    first_observed_at: MonotonicTimestamp,
+    deadline: MonotonicTimestamp,
+    records: Vec<NormalizedWaveformRecord>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ChannelStreamKey {
+    waveform_provider: ProviderId,
+    waveform_endpoint: EndpointId,
+    canonical_source: String,
+}
+
+#[derive(Clone, Debug)]
+struct StreamContinuityState {
+    end_exclusive_utc: UtcTimestamp,
+    metadata_snapshot_sha256: ContentHash,
+    metadata_epoch_sha256: ContentHash,
+    sample_rate_hz: f64,
+    transport_session: TransportSessionId,
+}
+
+/// Why one input record was or was not admitted to pending assembly.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum ComponentInputDisposition {
+    AcceptedPending,
+    Duplicate,
+    Late {
+        finalized_through_start_utc: UtcTimestamp,
+    },
+}
+
+/// Value-free observation returned for every non-error input.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ComponentInputObservation {
+    pub capture_record_id: String,
+    pub canonical_source: String,
+    pub record_start_utc: UtcTimestamp,
+    pub disposition: ComponentInputDisposition,
+}
+
+/// Why an assembled interval was emitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentEmissionReason {
+    Deadline,
+    FinalFlush,
+}
+
+/// Geometry class derived from admitted StationXML azimuth and dip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentOrientationClass {
+    Vertical,
+    Horizontal,
+    Oblique,
+}
+
+/// Exact record-to-record sample-time relation for one canonical channel.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SampleContinuity {
+    FirstObserved,
+    Contiguous,
+    Gap { duration_nanos: u64 },
+    Overlap { duration_nanos: u64 },
+    ConflictingDuplicateSource,
+}
+
+/// Exact metadata relation to the preceding emitted record for one channel.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MetadataContinuity {
+    FirstObserved,
+    Unchanged,
+    EpochChanged { previous: String, current: String },
+    SnapshotChanged { previous: String, current: String },
+}
+
+/// Exact rate relation to the preceding emitted record for one channel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RateContinuity {
+    FirstObserved,
+    Unchanged,
+    Changed { previous_hz: f64, current_hz: f64 },
+}
+
+/// Exact transport-session relation to the preceding channel record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SessionContinuity {
+    FirstObserved,
+    Unchanged,
+    Changed { previous: String, current: String },
+}
+
+/// Eligibility exported to later causal calibration and health stages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentEligibility {
+    Eligible,
+    Degraded,
+    Ineligible,
+}
+
+/// Stable, structured reason for component ineligibility or degradation.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ComponentQualityReason {
+    IncompleteComponentCount {
+        observed: usize,
+        required: usize,
+    },
+    DuplicateCanonicalSource {
+        canonical_source: String,
+        count: usize,
+    },
+    MissingVertical {
+        observed: usize,
+    },
+    UnexpectedHorizontalCount {
+        observed: usize,
+        required: usize,
+    },
+    ObliqueOrientation {
+        canonical_source: String,
+        azimuth_degrees: f64,
+        dip_degrees: f64,
+    },
+    ChannelOrientationMismatch {
+        canonical_source: String,
+        channel: String,
+        azimuth_degrees: f64,
+        dip_degrees: f64,
+    },
+    UnsupportedOrientationCode {
+        canonical_source: String,
+        channel: String,
+    },
+    NonOrthogonalAxes {
+        first_source: String,
+        second_source: String,
+        deviation_degrees: f64,
+    },
+    ComponentPositionMismatch {
+        canonical_source: String,
+    },
+    SampleRateMismatch {
+        canonical_source: String,
+        reference_hz: f64,
+        observed_hz: f64,
+        maximum_relative_error: f64,
+    },
+    SampleCountMismatch {
+        canonical_source: String,
+        reference_count: usize,
+        observed_count: usize,
+    },
+    PhysicalUnavailable {
+        canonical_source: String,
+        detail: NonPhysicalReason,
+    },
+    PhysicalUnitMismatch {
+        canonical_source: String,
+        reference: PhysicalUnit,
+        observed: PhysicalUnit,
+    },
+    GapBeforeRecord {
+        canonical_source: String,
+        duration_nanos: u64,
+    },
+    OverlapBeforeRecord {
+        canonical_source: String,
+        duration_nanos: u64,
+    },
+    MetadataTransition {
+        canonical_source: String,
+    },
+    SampleRateTransition {
+        canonical_source: String,
+        previous_hz: f64,
+        current_hz: f64,
+    },
+    TransportSessionTransition {
+        canonical_source: String,
+        previous: String,
+        current: String,
+    },
+}
+
+/// Value-free component-level provenance and continuity summary.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ComponentRecordSummary {
+    pub normalization: WaveformNormalizationSummary,
+    pub channel: String,
+    pub azimuth_degrees: f64,
+    pub dip_degrees: f64,
+    pub orientation_class: ComponentOrientationClass,
+    pub sample_continuity: SampleContinuity,
+    pub metadata_continuity: MetadataContinuity,
+    pub rate_continuity: RateContinuity,
+    pub session_continuity: SessionContinuity,
+}
+
+/// Value-free summary of one emitted component interval.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AssembledComponentWindowSummary {
+    pub schema_version: &'static str,
+    pub assembler_identity: &'static str,
+    pub group: ComponentGroupKey,
+    pub record_start_utc: UtcTimestamp,
+    pub record_end_exclusive_utc: UtcTimestamp,
+    pub processing_clock_identity: &'static str,
+    pub first_observed_at: MonotonicTimestamp,
+    pub deadline: MonotonicTimestamp,
+    pub emission_reason: ComponentEmissionReason,
+    pub eligibility: ComponentEligibility,
+    pub quality_reasons: Vec<ComponentQualityReason>,
+    pub component_count: usize,
+    pub components: Vec<ComponentRecordSummary>,
+    pub original_records_retained: bool,
+    pub sample_values_displayed: bool,
+    pub experimental: bool,
+    pub warning_capability: bool,
+    pub qualification: &'static str,
+}
+
+/// An emitted interval retaining every normalized record unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssembledComponentWindow {
+    records: Vec<NormalizedWaveformRecord>,
+    summary: AssembledComponentWindowSummary,
+}
+
+impl AssembledComponentWindow {
+    #[must_use]
+    pub fn records(&self) -> &[NormalizedWaveformRecord] {
+        &self.records
+    }
+
+    #[must_use]
+    pub const fn summary(&self) -> &AssembledComponentWindowSummary {
+        &self.summary
+    }
+}
+
+/// Bounded assembler counters and current retained-state sizes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ComponentAssemblyStatistics {
+    pub schema_version: &'static str,
+    pub input_records: u64,
+    pub accepted_records: u64,
+    pub duplicate_records: u64,
+    pub late_records: u64,
+    pub overload_rejections: u64,
+    pub state_resets: u64,
+    pub emitted_windows: u64,
+    pub eligible_windows: u64,
+    pub degraded_windows: u64,
+    pub ineligible_windows: u64,
+    pub pending_records: usize,
+    pub pending_windows: usize,
+    pub tracked_groups: usize,
+    pub tracked_streams: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Counters {
+    input_records: u64,
+    accepted_records: u64,
+    duplicate_records: u64,
+    late_records: u64,
+    overload_rejections: u64,
+    state_resets: u64,
+    emitted_windows: u64,
+    eligible_windows: u64,
+    degraded_windows: u64,
+    ineligible_windows: u64,
+}
+
+/// Result of one input, including any windows whose deadlines expired first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentIngestResult {
+    observation: ComponentInputObservation,
+    emitted: Vec<AssembledComponentWindow>,
+}
+
+impl ComponentIngestResult {
+    #[must_use]
+    pub const fn observation(&self) -> &ComponentInputObservation {
+        &self.observation
+    }
+
+    #[must_use]
+    pub fn emitted(&self) -> &[AssembledComponentWindow] {
+        &self.emitted
+    }
+
+    #[must_use]
+    pub fn into_emitted(self) -> Vec<AssembledComponentWindow> {
+        self.emitted
+    }
+}
+
+/// Configuration, clock, identity, or explicit resource failure.
+#[derive(Debug, Error, PartialEq)]
+pub enum ComponentAssemblyError {
+    #[error("invalid component-assembly configuration: {reason}")]
+    InvalidConfig { reason: &'static str },
+    #[error("component processing clock moved backwards from {previous_nanos} to {current_nanos}")]
+    ProcessingClockMovedBackwards {
+        previous_nanos: u64,
+        current_nanos: u64,
+    },
+    #[error("component deadline overflow for processing time {observed_nanos}")]
+    DeadlineOverflow { observed_nanos: u64 },
+    #[error("unsupported three-character channel code {channel} for {canonical_source}")]
+    UnsupportedChannelCode {
+        canonical_source: String,
+        channel: String,
+    },
+    #[error(
+        "component pending-record capacity {capacity} is full; rejected capture {capture_record_id}"
+    )]
+    PendingCapacityExceeded {
+        capacity: usize,
+        capture_record_id: String,
+    },
+    #[error(
+        "component interval already retains {capacity} records; rejected capture {capture_record_id}"
+    )]
+    WindowCapacityExceeded {
+        capacity: usize,
+        capture_record_id: String,
+    },
+    #[error("tracked component-group capacity {capacity} is full")]
+    TrackedGroupCapacityExceeded { capacity: usize },
+    #[error("tracked channel-stream capacity {capacity} is full")]
+    TrackedStreamCapacityExceeded { capacity: usize },
+    #[error("component time arithmetic overflow")]
+    TimeArithmeticOverflow,
+    #[error("component statistics counter overflow")]
+    CounterOverflow,
+    #[error("component pending-state invariant failed")]
+    PendingStateInvariant,
+    #[error("component state cannot reset while {pending_records} record(s) remain pending")]
+    ResetWithPendingRecords { pending_records: usize },
+}
+
+/// Stateful bounded component assembler.
+#[derive(Debug)]
+pub struct ComponentAssembler {
+    config: ComponentAssemblyConfig,
+    last_processing_time: Option<MonotonicTimestamp>,
+    pending: BTreeMap<WindowKey, PendingWindow>,
+    pending_record_ids: BTreeSet<String>,
+    pending_record_count: usize,
+    tracked_groups: BTreeSet<ComponentGroupKey>,
+    tracked_streams: BTreeSet<ChannelStreamKey>,
+    finalized_through: BTreeMap<ComponentGroupKey, UtcTimestamp>,
+    stream_state: BTreeMap<ChannelStreamKey, StreamContinuityState>,
+    recent_record_ids: BTreeSet<String>,
+    recent_record_order: VecDeque<String>,
+    counters: Counters,
+}
+
+impl ComponentAssembler {
+    #[must_use]
+    pub fn new(config: ComponentAssemblyConfig) -> Self {
+        Self {
+            config,
+            last_processing_time: None,
+            pending: BTreeMap::new(),
+            pending_record_ids: BTreeSet::new(),
+            pending_record_count: 0,
+            tracked_groups: BTreeSet::new(),
+            tracked_streams: BTreeSet::new(),
+            finalized_through: BTreeMap::new(),
+            stream_state: BTreeMap::new(),
+            recent_record_ids: BTreeSet::new(),
+            recent_record_order: VecDeque::new(),
+            counters: Counters::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> ComponentAssemblyConfig {
+        self.config
+    }
+
+    #[must_use]
+    pub fn statistics(&self) -> ComponentAssemblyStatistics {
+        ComponentAssemblyStatistics {
+            schema_version: "eew.component-assembly.statistics/1",
+            input_records: self.counters.input_records,
+            accepted_records: self.counters.accepted_records,
+            duplicate_records: self.counters.duplicate_records,
+            late_records: self.counters.late_records,
+            overload_rejections: self.counters.overload_rejections,
+            state_resets: self.counters.state_resets,
+            emitted_windows: self.counters.emitted_windows,
+            eligible_windows: self.counters.eligible_windows,
+            degraded_windows: self.counters.degraded_windows,
+            ineligible_windows: self.counters.ineligible_windows,
+            pending_records: self.pending_record_count,
+            pending_windows: self.pending.len(),
+            tracked_groups: self.tracked_groups.len(),
+            tracked_streams: self.tracked_streams.len(),
+        }
+    }
+
+    /// Admits one record at an explicit monotonic processing-clock instant.
+    pub fn ingest(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        observed_at: MonotonicTimestamp,
+    ) -> Result<ComponentIngestResult, ComponentAssemblyError> {
+        bump(&mut self.counters.input_records)?;
+        let mut emitted = self.advance_to(observed_at)?;
+        let capture_record_id = record.capture().record_id.clone();
+        let canonical_source = record
+            .admitted_miniseed()
+            .source()
+            .source()
+            .canonical()
+            .to_owned();
+        let record_start_utc = record.admitted_miniseed().start_time_utc();
+        if self.pending_record_ids.contains(&capture_record_id)
+            || self.recent_record_ids.contains(&capture_record_id)
+        {
+            bump(&mut self.counters.duplicate_records)?;
+            return Ok(ComponentIngestResult {
+                observation: ComponentInputObservation {
+                    capture_record_id,
+                    canonical_source,
+                    record_start_utc,
+                    disposition: ComponentInputDisposition::Duplicate,
+                },
+                emitted,
+            });
+        }
+
+        let group = ComponentGroupKey::from_record(record)?;
+        if let Some(finalized) = self.finalized_through.get(&group)
+            && record_start_utc <= *finalized
+        {
+            bump(&mut self.counters.late_records)?;
+            return Ok(ComponentIngestResult {
+                observation: ComponentInputObservation {
+                    capture_record_id,
+                    canonical_source,
+                    record_start_utc,
+                    disposition: ComponentInputDisposition::Late {
+                        finalized_through_start_utc: *finalized,
+                    },
+                },
+                emitted,
+            });
+        }
+        self.ensure_capacity(record, &group)?;
+
+        let deadline_nanos = observed_at
+            .nanos()
+            .checked_add(self.config.reorder_window_nanos)
+            .ok_or(ComponentAssemblyError::DeadlineOverflow {
+                observed_nanos: observed_at.nanos(),
+            })?;
+        let key = WindowKey {
+            start_utc: record_start_utc,
+            end_exclusive_utc: record.admitted_miniseed().expected_next_sample_time_utc(),
+            group: group.clone(),
+        };
+        let window = self.pending.entry(key).or_insert_with(|| PendingWindow {
+            first_observed_at: observed_at,
+            deadline: MonotonicTimestamp::from_nanos(deadline_nanos),
+            records: Vec::new(),
+        });
+        if window.records.len() >= MAX_COMPONENT_RECORDS_PER_WINDOW {
+            bump(&mut self.counters.overload_rejections)?;
+            return Err(ComponentAssemblyError::WindowCapacityExceeded {
+                capacity: MAX_COMPONENT_RECORDS_PER_WINDOW,
+                capture_record_id,
+            });
+        }
+        window.records.push(record.clone());
+        self.pending_record_ids.insert(capture_record_id.clone());
+        self.pending_record_count = self
+            .pending_record_count
+            .checked_add(1)
+            .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+        self.tracked_groups.insert(group);
+        self.tracked_streams.insert(stream_key(record));
+        bump(&mut self.counters.accepted_records)?;
+
+        if self.config.reorder_window_nanos == 0 {
+            emitted.append(&mut self.flush_ready(observed_at)?);
+        }
+        Ok(ComponentIngestResult {
+            observation: ComponentInputObservation {
+                capture_record_id,
+                canonical_source,
+                record_start_utc,
+                disposition: ComponentInputDisposition::AcceptedPending,
+            },
+            emitted,
+        })
+    }
+
+    /// Advances the processing clock and emits every expired interval.
+    pub fn advance_to(
+        &mut self,
+        now: MonotonicTimestamp,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        if let Some(previous) = self.last_processing_time
+            && now < previous
+        {
+            return Err(ComponentAssemblyError::ProcessingClockMovedBackwards {
+                previous_nanos: previous.nanos(),
+                current_nanos: now.nanos(),
+            });
+        }
+        self.last_processing_time = Some(now);
+        self.flush_ready(now)
+    }
+
+    /// Emits all retained intervals in deterministic event-time order.
+    pub fn finish(&mut self) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        let keys = self.pending.keys().cloned().collect::<Vec<_>>();
+        self.flush_keys(keys, ComponentEmissionReason::FinalFlush)
+    }
+
+    /// Explicitly clears all continuity/deduplication state while preserving counters.
+    ///
+    /// A caller must surface this reset because records seen before it can no longer
+    /// be recognized as duplicates or late arrivals.
+    pub fn reset_state(&mut self) -> Result<(), ComponentAssemblyError> {
+        if self.pending_record_count != 0 {
+            return Err(ComponentAssemblyError::ResetWithPendingRecords {
+                pending_records: self.pending_record_count,
+            });
+        }
+        self.last_processing_time = None;
+        self.pending.clear();
+        self.pending_record_ids.clear();
+        self.pending_record_count = 0;
+        self.tracked_groups.clear();
+        self.tracked_streams.clear();
+        self.finalized_through.clear();
+        self.stream_state.clear();
+        self.recent_record_ids.clear();
+        self.recent_record_order.clear();
+        bump(&mut self.counters.state_resets)
+    }
+
+    fn ensure_capacity(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        group: &ComponentGroupKey,
+    ) -> Result<(), ComponentAssemblyError> {
+        if self.pending_record_count >= self.config.max_pending_records {
+            bump(&mut self.counters.overload_rejections)?;
+            return Err(ComponentAssemblyError::PendingCapacityExceeded {
+                capacity: self.config.max_pending_records,
+                capture_record_id: record.capture().record_id.clone(),
+            });
+        }
+        if !self.tracked_groups.contains(group)
+            && self.tracked_groups.len() >= self.config.max_tracked_groups
+        {
+            bump(&mut self.counters.overload_rejections)?;
+            return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
+                capacity: self.config.max_tracked_groups,
+            });
+        }
+        let stream = stream_key(record);
+        if !self.tracked_streams.contains(&stream)
+            && self.tracked_streams.len() >= self.config.max_tracked_streams
+        {
+            bump(&mut self.counters.overload_rejections)?;
+            return Err(ComponentAssemblyError::TrackedStreamCapacityExceeded {
+                capacity: self.config.max_tracked_streams,
+            });
+        }
+        Ok(())
+    }
+
+    fn flush_ready(
+        &mut self,
+        now: MonotonicTimestamp,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        let keys = self
+            .pending
+            .iter()
+            .filter(|(_, window)| window.deadline <= now)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        self.flush_keys(keys, ComponentEmissionReason::Deadline)
+    }
+
+    fn flush_keys(
+        &mut self,
+        mut keys: Vec<WindowKey>,
+        reason: ComponentEmissionReason,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        keys.sort();
+        let mut emitted = Vec::with_capacity(keys.len());
+        for key in keys {
+            let window = self
+                .pending
+                .remove(&key)
+                .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+            self.pending_record_count = self
+                .pending_record_count
+                .checked_sub(window.records.len())
+                .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+            for record in &window.records {
+                if !self.pending_record_ids.remove(&record.capture().record_id) {
+                    return Err(ComponentAssemblyError::PendingStateInvariant);
+                }
+            }
+            let assembled = self.assemble_window(key.clone(), window, reason)?;
+            self.finalized_through
+                .entry(key.group)
+                .and_modify(|value| *value = (*value).max(key.start_utc))
+                .or_insert(key.start_utc);
+            self.record_emission(assembled.summary().eligibility)?;
+            emitted.push(assembled);
+        }
+        Ok(emitted)
+    }
+
+    fn record_emission(
+        &mut self,
+        eligibility: ComponentEligibility,
+    ) -> Result<(), ComponentAssemblyError> {
+        bump(&mut self.counters.emitted_windows)?;
+        match eligibility {
+            ComponentEligibility::Eligible => bump(&mut self.counters.eligible_windows),
+            ComponentEligibility::Degraded => bump(&mut self.counters.degraded_windows),
+            ComponentEligibility::Ineligible => bump(&mut self.counters.ineligible_windows),
+        }
+    }
+
+    fn remember_record_id(&mut self, record_id: String) {
+        if self.recent_record_ids.insert(record_id.clone()) {
+            self.recent_record_order.push_back(record_id);
+        }
+        while self.recent_record_order.len() > self.config.max_recent_record_ids {
+            if let Some(expired) = self.recent_record_order.pop_front() {
+                self.recent_record_ids.remove(&expired);
+            }
+        }
+    }
+}
+
+fn bump(value: &mut u64) -> Result<(), ComponentAssemblyError> {
+    *value = value
+        .checked_add(1)
+        .ok_or(ComponentAssemblyError::CounterOverflow)?;
+    Ok(())
+}
+
+fn stream_key(record: &NormalizedWaveformRecord) -> ChannelStreamKey {
+    let identity = record.raw_transport().identity();
+    ChannelStreamKey {
+        waveform_provider: identity.provider().clone(),
+        waveform_endpoint: identity.endpoint().clone(),
+        canonical_source: record
+            .admitted_miniseed()
+            .source()
+            .source()
+            .canonical()
+            .to_owned(),
+    }
+}
+
+impl ComponentAssembler {
+    fn assemble_window(
+        &mut self,
+        key: WindowKey,
+        mut window: PendingWindow,
+        emission_reason: ComponentEmissionReason,
+    ) -> Result<AssembledComponentWindow, ComponentAssemblyError> {
+        window.records.sort_by(|left, right| {
+            canonical_source(left)
+                .cmp(canonical_source(right))
+                .then_with(|| left.capture().record_id.cmp(&right.capture().record_id))
+        });
+        let mut seen_sources = BTreeSet::new();
+        let mut components = Vec::with_capacity(window.records.len());
+        for record in &window.records {
+            let source = canonical_source(record).to_owned();
+            let is_first_source = seen_sources.insert(source);
+            let (mut sample_continuity, metadata_continuity, rate_continuity, session_continuity) =
+                self.continuity_for(record, is_first_source)?;
+            if !is_first_source {
+                sample_continuity = SampleContinuity::ConflictingDuplicateSource;
+            }
+            let epoch = record.metadata().epoch();
+            components.push(ComponentRecordSummary {
+                normalization: record.summary(),
+                channel: record.admitted_miniseed().source().channel().to_owned(),
+                azimuth_degrees: epoch.azimuth_degrees(),
+                dip_degrees: epoch.dip_degrees(),
+                orientation_class: orientation_class(epoch.dip_degrees()),
+                sample_continuity,
+                metadata_continuity,
+                rate_continuity,
+                session_continuity,
+            });
+            self.remember_record_id(record.capture().record_id.clone());
+        }
+        let (eligibility, quality_reasons) = evaluate_quality(&window.records, &components);
+        let summary = AssembledComponentWindowSummary {
+            schema_version: "eew.component-window.summary/1",
+            assembler_identity: COMPONENT_ASSEMBLER_IDENTITY,
+            group: key.group,
+            record_start_utc: key.start_utc,
+            record_end_exclusive_utc: key.end_exclusive_utc,
+            processing_clock_identity: "caller_supplied_monotonic",
+            first_observed_at: window.first_observed_at,
+            deadline: window.deadline,
+            emission_reason,
+            eligibility,
+            quality_reasons,
+            component_count: window.records.len(),
+            components,
+            original_records_retained: true,
+            sample_values_displayed: false,
+            experimental: true,
+            warning_capability: false,
+            qualification: "component assembly and continuity only; not response removal, signal health, scientific accuracy, or operational qualification",
+        };
+        Ok(AssembledComponentWindow {
+            records: window.records,
+            summary,
+        })
+    }
+
+    fn continuity_for(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        update: bool,
+    ) -> Result<
+        (
+            SampleContinuity,
+            MetadataContinuity,
+            RateContinuity,
+            SessionContinuity,
+        ),
+        ComponentAssemblyError,
+    > {
+        let key = stream_key(record);
+        let start = record.admitted_miniseed().start_time_utc();
+        let end = record.admitted_miniseed().expected_next_sample_time_utc();
+        let snapshot = record.metadata().snapshot().raw_sha256();
+        let epoch = record.metadata().epoch().epoch_sha256();
+        let rate = record.admitted_miniseed().effective_sample_rate_hz();
+        let session = record.raw_transport().identity().session().clone();
+        let relations = if let Some(previous) = self.stream_state.get(&key) {
+            let sample = compare_sample_times(previous.end_exclusive_utc, start)?;
+            let metadata = if previous.metadata_snapshot_sha256 != snapshot {
+                MetadataContinuity::SnapshotChanged {
+                    previous: previous.metadata_snapshot_sha256.to_hex(),
+                    current: snapshot.to_hex(),
+                }
+            } else if previous.metadata_epoch_sha256 != epoch {
+                MetadataContinuity::EpochChanged {
+                    previous: previous.metadata_epoch_sha256.to_hex(),
+                    current: epoch.to_hex(),
+                }
+            } else {
+                MetadataContinuity::Unchanged
+            };
+            let rate_state = if sample_rates_match(previous.sample_rate_hz, rate) {
+                RateContinuity::Unchanged
+            } else {
+                RateContinuity::Changed {
+                    previous_hz: previous.sample_rate_hz,
+                    current_hz: rate,
+                }
+            };
+            let session_state = if previous.transport_session == session {
+                SessionContinuity::Unchanged
+            } else {
+                SessionContinuity::Changed {
+                    previous: previous.transport_session.as_str().to_owned(),
+                    current: session.as_str().to_owned(),
+                }
+            };
+            (sample, metadata, rate_state, session_state)
+        } else {
+            (
+                SampleContinuity::FirstObserved,
+                MetadataContinuity::FirstObserved,
+                RateContinuity::FirstObserved,
+                SessionContinuity::FirstObserved,
+            )
+        };
+        let should_update = update
+            && self
+                .stream_state
+                .get(&key)
+                .is_none_or(|previous| end > previous.end_exclusive_utc);
+        if should_update {
+            self.stream_state.insert(
+                key,
+                StreamContinuityState {
+                    end_exclusive_utc: end,
+                    metadata_snapshot_sha256: snapshot,
+                    metadata_epoch_sha256: epoch,
+                    sample_rate_hz: rate,
+                    transport_session: session,
+                },
+            );
+        }
+        Ok(relations)
+    }
+}
+
+fn canonical_source(record: &NormalizedWaveformRecord) -> &str {
+    record.admitted_miniseed().source().source().canonical()
+}
+
+fn compare_sample_times(
+    previous_end: UtcTimestamp,
+    current_start: UtcTimestamp,
+) -> Result<SampleContinuity, ComponentAssemblyError> {
+    let previous = previous_end.unix_nanos();
+    let current = current_start.unix_nanos();
+    if current == previous {
+        return Ok(SampleContinuity::Contiguous);
+    }
+    if current > previous {
+        let duration_nanos = u64::try_from(
+            current
+                .checked_sub(previous)
+                .ok_or(ComponentAssemblyError::TimeArithmeticOverflow)?,
+        )
+        .map_err(|_| ComponentAssemblyError::TimeArithmeticOverflow)?;
+        Ok(SampleContinuity::Gap { duration_nanos })
+    } else {
+        let duration_nanos = u64::try_from(
+            previous
+                .checked_sub(current)
+                .ok_or(ComponentAssemblyError::TimeArithmeticOverflow)?,
+        )
+        .map_err(|_| ComponentAssemblyError::TimeArithmeticOverflow)?;
+        Ok(SampleContinuity::Overlap { duration_nanos })
+    }
+}
+
+fn evaluate_quality(
+    records: &[NormalizedWaveformRecord],
+    components: &[ComponentRecordSummary],
+) -> (ComponentEligibility, Vec<ComponentQualityReason>) {
+    let mut reasons = Vec::new();
+    let mut ineligible = false;
+    let mut degraded = false;
+    if records.len() != 3 {
+        reasons.push(ComponentQualityReason::IncompleteComponentCount {
+            observed: records.len(),
+            required: 3,
+        });
+        ineligible = true;
+    }
+
+    let mut source_counts = BTreeMap::<&str, usize>::new();
+    for record in records {
+        *source_counts.entry(canonical_source(record)).or_default() += 1;
+    }
+    for (source, count) in &source_counts {
+        if *count > 1 {
+            reasons.push(ComponentQualityReason::DuplicateCanonicalSource {
+                canonical_source: (*source).to_owned(),
+                count: *count,
+            });
+            ineligible = true;
+        }
+    }
+    let unique = records
+        .iter()
+        .zip(components)
+        .filter(|(record, _)| source_counts.get(canonical_source(record)) == Some(&1))
+        .collect::<Vec<_>>();
+    let vertical_count = unique
+        .iter()
+        .filter(|(_, summary)| summary.orientation_class == ComponentOrientationClass::Vertical)
+        .count();
+    let horizontal_count = unique
+        .iter()
+        .filter(|(_, summary)| summary.orientation_class == ComponentOrientationClass::Horizontal)
+        .count();
+    if vertical_count != 1 {
+        reasons.push(ComponentQualityReason::MissingVertical {
+            observed: vertical_count,
+        });
+        ineligible = true;
+    }
+    if horizontal_count != 2 {
+        reasons.push(ComponentQualityReason::UnexpectedHorizontalCount {
+            observed: horizontal_count,
+            required: 2,
+        });
+        ineligible = true;
+    }
+
+    for (record, summary) in &unique {
+        let source = canonical_source(record).to_owned();
+        if summary.orientation_class == ComponentOrientationClass::Oblique {
+            reasons.push(ComponentQualityReason::ObliqueOrientation {
+                canonical_source: source,
+                azimuth_degrees: summary.azimuth_degrees,
+                dip_degrees: summary.dip_degrees,
+            });
+            ineligible = true;
+            continue;
+        }
+        let channel = record.admitted_miniseed().source().channel();
+        let suffix = channel.as_bytes()[2];
+        let mismatch = match suffix {
+            b'Z' => summary.orientation_class != ComponentOrientationClass::Vertical,
+            b'N' => {
+                summary.orientation_class != ComponentOrientationClass::Horizontal
+                    || circular_difference(summary.azimuth_degrees, 0.0)
+                        > COMPONENT_ORIENTATION_TOLERANCE_DEGREES
+            }
+            b'E' => {
+                summary.orientation_class != ComponentOrientationClass::Horizontal
+                    || circular_difference(summary.azimuth_degrees, 90.0)
+                        > COMPONENT_ORIENTATION_TOLERANCE_DEGREES
+            }
+            b'1' | b'2' | b'3' => false,
+            _ => {
+                reasons.push(ComponentQualityReason::UnsupportedOrientationCode {
+                    canonical_source: source,
+                    channel: channel.to_owned(),
+                });
+                ineligible = true;
+                continue;
+            }
+        };
+        if mismatch {
+            reasons.push(ComponentQualityReason::ChannelOrientationMismatch {
+                canonical_source: canonical_source(record).to_owned(),
+                channel: channel.to_owned(),
+                azimuth_degrees: summary.azimuth_degrees,
+                dip_degrees: summary.dip_degrees,
+            });
+            ineligible = true;
+        }
+    }
+
+    for first in 0..unique.len() {
+        for second in (first + 1)..unique.len() {
+            let first_summary = unique[first].1;
+            let second_summary = unique[second].1;
+            if first_summary.orientation_class == ComponentOrientationClass::Oblique
+                || second_summary.orientation_class == ComponentOrientationClass::Oblique
+            {
+                continue;
+            }
+            let deviation = orthogonality_deviation_degrees(
+                first_summary.azimuth_degrees,
+                first_summary.dip_degrees,
+                second_summary.azimuth_degrees,
+                second_summary.dip_degrees,
+            );
+            if deviation > COMPONENT_ORIENTATION_TOLERANCE_DEGREES {
+                reasons.push(ComponentQualityReason::NonOrthogonalAxes {
+                    first_source: canonical_source(unique[first].0).to_owned(),
+                    second_source: canonical_source(unique[second].0).to_owned(),
+                    deviation_degrees: deviation,
+                });
+                ineligible = true;
+            }
+        }
+    }
+
+    evaluate_compatibility(&unique, &mut reasons, &mut ineligible);
+    evaluate_continuity(components, &mut reasons, &mut degraded);
+    let eligibility = if ineligible {
+        ComponentEligibility::Ineligible
+    } else if degraded {
+        ComponentEligibility::Degraded
+    } else {
+        ComponentEligibility::Eligible
+    };
+    (eligibility, reasons)
+}
+
+fn evaluate_compatibility(
+    unique: &[(&NormalizedWaveformRecord, &ComponentRecordSummary)],
+    reasons: &mut Vec<ComponentQualityReason>,
+    ineligible: &mut bool,
+) {
+    let Some((reference, _)) = unique.first() else {
+        return;
+    };
+    let reference_rate = reference.admitted_miniseed().effective_sample_rate_hz();
+    let reference_count = reference.original_samples().len();
+    let reference_epoch = reference.metadata().epoch();
+    let mut physical_reference = None;
+    for (record, _) in unique {
+        let source = canonical_source(record).to_owned();
+        let epoch = record.metadata().epoch();
+        if !same_position(reference_epoch, epoch) {
+            reasons.push(ComponentQualityReason::ComponentPositionMismatch {
+                canonical_source: source.clone(),
+            });
+            *ineligible = true;
+        }
+        let rate = record.admitted_miniseed().effective_sample_rate_hz();
+        if !sample_rates_match(reference_rate, rate) {
+            reasons.push(ComponentQualityReason::SampleRateMismatch {
+                canonical_source: source.clone(),
+                reference_hz: reference_rate,
+                observed_hz: rate,
+                maximum_relative_error: MAX_SAMPLE_RATE_RELATIVE_ERROR,
+            });
+            *ineligible = true;
+        }
+        let sample_count = record.original_samples().len();
+        if sample_count != reference_count {
+            reasons.push(ComponentQualityReason::SampleCountMismatch {
+                canonical_source: source.clone(),
+                reference_count,
+                observed_count: sample_count,
+            });
+            *ineligible = true;
+        }
+        match record.physical() {
+            PhysicalSampleState::Available(samples) => {
+                if let Some(reference_unit) = physical_reference {
+                    if samples.unit() != reference_unit {
+                        reasons.push(ComponentQualityReason::PhysicalUnitMismatch {
+                            canonical_source: source,
+                            reference: reference_unit,
+                            observed: samples.unit(),
+                        });
+                        *ineligible = true;
+                    }
+                } else {
+                    physical_reference = Some(samples.unit());
+                }
+            }
+            PhysicalSampleState::Unavailable { reason } => {
+                reasons.push(ComponentQualityReason::PhysicalUnavailable {
+                    canonical_source: source,
+                    detail: reason.clone(),
+                });
+                *ineligible = true;
+            }
+        }
+    }
+}
+
+fn evaluate_continuity(
+    components: &[ComponentRecordSummary],
+    reasons: &mut Vec<ComponentQualityReason>,
+    degraded: &mut bool,
+) {
+    for component in components {
+        let source = component.normalization.canonical_source.clone();
+        match component.sample_continuity {
+            SampleContinuity::Gap { duration_nanos } => {
+                reasons.push(ComponentQualityReason::GapBeforeRecord {
+                    canonical_source: source.clone(),
+                    duration_nanos,
+                });
+                *degraded = true;
+            }
+            SampleContinuity::Overlap { duration_nanos } => {
+                reasons.push(ComponentQualityReason::OverlapBeforeRecord {
+                    canonical_source: source.clone(),
+                    duration_nanos,
+                });
+                *degraded = true;
+            }
+            SampleContinuity::FirstObserved
+            | SampleContinuity::Contiguous
+            | SampleContinuity::ConflictingDuplicateSource => {}
+        }
+        if matches!(
+            component.metadata_continuity,
+            MetadataContinuity::EpochChanged { .. } | MetadataContinuity::SnapshotChanged { .. }
+        ) {
+            reasons.push(ComponentQualityReason::MetadataTransition {
+                canonical_source: source.clone(),
+            });
+            *degraded = true;
+        }
+        if let RateContinuity::Changed {
+            previous_hz,
+            current_hz,
+        } = component.rate_continuity
+        {
+            reasons.push(ComponentQualityReason::SampleRateTransition {
+                canonical_source: source.clone(),
+                previous_hz,
+                current_hz,
+            });
+            *degraded = true;
+        }
+        if let SessionContinuity::Changed {
+            ref previous,
+            ref current,
+        } = component.session_continuity
+        {
+            reasons.push(ComponentQualityReason::TransportSessionTransition {
+                canonical_source: source,
+                previous: previous.clone(),
+                current: current.clone(),
+            });
+            *degraded = true;
+        }
+    }
+}
+
+fn orientation_class(dip_degrees: f64) -> ComponentOrientationClass {
+    if (dip_degrees.abs() - 90.0).abs() <= COMPONENT_ORIENTATION_TOLERANCE_DEGREES {
+        ComponentOrientationClass::Vertical
+    } else if dip_degrees.abs() <= COMPONENT_ORIENTATION_TOLERANCE_DEGREES {
+        ComponentOrientationClass::Horizontal
+    } else {
+        ComponentOrientationClass::Oblique
+    }
+}
+
+fn circular_difference(first: f64, second: f64) -> f64 {
+    let difference = (first - second).abs();
+    difference.min(360.0 - difference)
+}
+
+fn orthogonality_deviation_degrees(
+    first_azimuth: f64,
+    first_dip: f64,
+    second_azimuth: f64,
+    second_dip: f64,
+) -> f64 {
+    let first = orientation_vector(first_azimuth, first_dip);
+    let second = orientation_vector(second_azimuth, second_dip);
+    let dot = (first[0] * second[0] + first[1] * second[1] + first[2] * second[2])
+        .abs()
+        .clamp(0.0, 1.0);
+    dot.asin().to_degrees()
+}
+
+fn orientation_vector(azimuth_degrees: f64, dip_degrees: f64) -> [f64; 3] {
+    let azimuth = azimuth_degrees.to_radians();
+    let dip = dip_degrees.to_radians();
+    [
+        dip.cos() * azimuth.cos(),
+        dip.cos() * azimuth.sin(),
+        dip.sin(),
+    ]
+}
+
+fn same_position(
+    first: &eew_ingest::AdmittedChannelEpoch,
+    second: &eew_ingest::AdmittedChannelEpoch,
+) -> bool {
+    first.latitude_degrees().to_bits() == second.latitude_degrees().to_bits()
+        && first.longitude_degrees().to_bits() == second.longitude_degrees().to_bits()
+        && first.elevation_meters().to_bits() == second.elevation_meters().to_bits()
+        && first.depth_meters().to_bits() == second.depth_meters().to_bits()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use eew_capture::CaptureReceipt;
+    use eew_domain::{
+        EvidenceClass, RawRecordMetadata, RecordIdentity, RecordSequence, ServerReceiptTimestamp,
+        SourceIdentity,
+    };
+    use eew_ingest::{
+        MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance, admit_miniseed,
+        admit_stationxml,
+    };
+    use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+
+    use super::*;
+    use crate::normalization::normalize_admitted_waveform;
+
+    #[derive(Clone, Copy)]
+    struct ChannelSpec {
+        code: &'static str,
+        azimuth: f64,
+        dip: f64,
+        sample_rate_hz: f64,
+        input_unit: &'static str,
+    }
+
+    fn snapshot(
+        station: &str,
+        label: &str,
+        channels: &[ChannelSpec],
+    ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        let channel_xml = channels
+            .iter()
+            .map(|channel| {
+                format!(
+                    r#"<Channel code="{}" locationCode="00" startDate="2026-08-14T01:02:03Z">
+  <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{}</Azimuth><Dip>{}</Dip>
+  <SampleRate>{}</SampleRate>
+  <Response><InstrumentSensitivity><Value>2000</Value><Frequency>1</Frequency>
+    <InputUnits><Name>{}</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity></Response>
+</Channel>"#,
+                    channel.code,
+                    channel.azimuth,
+                    channel.dip,
+                    channel.sample_rate_hz,
+                    channel.input_unit
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>{label}</Source><Created>2026-08-14T02:00:00Z</Created>
+  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>Fixture</Name></Site>{channel_xml}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+        );
+        let provenance = StationXmlSnapshotProvenance::new(
+            ProviderId::new("metadata-provider")?,
+            EndpointId::new("metadata-endpoint")?,
+            TransportSessionId::new(format!("metadata-{label}"))?,
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+            format!("https://metadata.invalid/{label}.xml"),
+        )?;
+        Ok(admit_stationxml(
+            document.as_bytes(),
+            provenance,
+            StationXmlLimits::default(),
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normalized_record(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        station: &str,
+        channel: &str,
+        start_nanosecond: u32,
+        sample_rate_hz: f64,
+        samples: Vec<i32>,
+        sequence: u64,
+        session: &str,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        let bytes = encode(
+            &MseedRecord::new_v3()
+                .with_nslc("XF", station, "00", channel)
+                .with_start_time(NanoTime {
+                    year: 2026,
+                    day: 226,
+                    hour: 1,
+                    minute: 2,
+                    second: 3,
+                    nanosecond: start_nanosecond,
+                })
+                .with_sample_rate(sample_rate_hz)
+                .with_encoding(EncodingFormat::Int32)
+                .with_samples(Samples::Int(samples)),
+        )?;
+        let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
+        let subscription = format!("SEEDLINK:XF_{station}:00HH?.D");
+        let raw_transport = RawRecordMetadata::new(
+            RecordIdentity::new(
+                ProviderId::new("waveform-provider")?,
+                EndpointId::new("waveform-endpoint")?,
+                TransportSessionId::new(session)?,
+                SourceIdentity::new(&subscription, &subscription)?,
+                RecordSequence::new(sequence)?,
+            ),
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                1_786_669_324_000_000_000 + i64::try_from(sequence)?,
+            )?),
+            MonotonicTimestamp::from_nanos(sequence),
+            EvidenceClass::SyntheticFaultInjection,
+        );
+        let receipt = CaptureReceipt {
+            result_schema_version: "eew.capture.result/1",
+            evidence_class: "synthetic_fault_injection",
+            record_id: format!("{sequence:064x}"),
+            chunk_id: format!("{:064x}", sequence + 10_000),
+            payload_sha256: format!("{:064x}", sequence + 20_000),
+            manifest_sha256: format!("{:064x}", sequence + 30_000),
+            chunk_file: format!("{sequence}.eewc"),
+            manifest_file: format!("{sequence}.eewm.json"),
+            payload_size_bytes: u64::try_from(bytes.len())?,
+        };
+        Ok(normalize_admitted_waveform(
+            admitted,
+            raw_transport,
+            receipt,
+            &[metadata],
+        )?)
+    }
+
+    fn zne_specs() -> [ChannelSpec; 3] {
+        [
+            ChannelSpec {
+                code: "HHZ",
+                azimuth: 0.0,
+                dip: -90.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HHN",
+                azimuth: 0.0,
+                dip: 0.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HHE",
+                azimuth: 90.0,
+                dip: 0.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+        ]
+    }
+
+    fn epoch_transition_snapshot() -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>>
+    {
+        let channel_xml = zne_specs()
+            .iter()
+            .flat_map(|channel| {
+                [
+                    ("2026-08-14T01:02:03Z", Some("2026-08-14T01:02:03.44Z")),
+                    ("2026-08-14T01:02:03.44Z", None),
+                ]
+                .into_iter()
+                .map(move |(start, end)| {
+                    let end =
+                        end.map_or_else(String::new, |value| format!(r#" endDate="{value}""#));
+                    format!(
+                        r#"<Channel code="{}" locationCode="00" startDate="{start}"{end}>
+  <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{}</Azimuth><Dip>{}</Dip>
+  <SampleRate>{}</SampleRate>
+  <Response><InstrumentSensitivity><Value>2000</Value><Frequency>1</Frequency>
+    <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity></Response>
+</Channel>"#,
+                        channel.code, channel.azimuth, channel.dip, channel.sample_rate_hz
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>epoch-transition</Source><Created>2026-08-14T02:00:00Z</Created>
+  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+    <Station code="DIF01" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>Fixture</Name></Site>{channel_xml}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+        );
+        let provenance = StationXmlSnapshotProvenance::new(
+            ProviderId::new("metadata-provider")?,
+            EndpointId::new("metadata-endpoint")?,
+            TransportSessionId::new("metadata-epoch-transition")?,
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+            "https://metadata.invalid/epoch-transition.xml",
+        )?;
+        Ok(admit_stationxml(
+            document.as_bytes(),
+            provenance,
+            StationXmlLimits::default(),
+        )?)
+    }
+
+    fn standard_config(
+        max_pending_records: usize,
+    ) -> Result<ComponentAssemblyConfig, ComponentAssemblyError> {
+        ComponentAssemblyConfig::new(250, max_pending_records, 8, 24, 32)
+    }
+
+    fn group_records(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        station: &str,
+        start_nanosecond: u32,
+        sequence_base: u64,
+        session: &str,
+    ) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+        ["HHZ", "HHN", "HHE"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                normalized_record(
+                    metadata,
+                    station,
+                    channel,
+                    start_nanosecond,
+                    100.0,
+                    vec![1, -2, 3, -4],
+                    sequence_base + u64::try_from(index)?,
+                    session,
+                )
+            })
+            .collect()
+    }
+
+    fn ingest_all(
+        assembler: &mut ComponentAssembler,
+        records: &[NormalizedWaveformRecord],
+        first_observed_nanos: u64,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        let mut emitted = Vec::new();
+        for (index, record) in records.iter().enumerate() {
+            let offset =
+                u64::try_from(index).map_err(|_| ComponentAssemblyError::PendingStateInvariant)?;
+            emitted.extend(
+                assembler
+                    .ingest(
+                        record,
+                        MonotonicTimestamp::from_nanos(first_observed_nanos + offset),
+                    )?
+                    .into_emitted(),
+            );
+        }
+        Ok(emitted)
+    }
+
+    #[test]
+    fn complete_zne_waits_for_deadline_and_retains_records_without_values_in_summary()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("DIF01", "zne", &zne_specs())?;
+        let records = group_records(&metadata, "DIF01", 400_000_000, 10, "session-a")?;
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        let mut emitted = ingest_all(&mut assembler, &records, 1_000)?;
+        assert!(emitted.is_empty());
+        assert!(
+            assembler
+                .advance_to(MonotonicTimestamp::from_nanos(1_249))?
+                .is_empty()
+        );
+        emitted = assembler.advance_to(MonotonicTimestamp::from_nanos(1_250))?;
+        assert_eq!(emitted.len(), 1);
+        let window = &emitted[0];
+        assert_eq!(window.records().len(), 3);
+        assert_eq!(window.summary().eligibility, ComponentEligibility::Eligible);
+        assert!(window.summary().quality_reasons.is_empty());
+        assert_eq!(
+            window
+                .records()
+                .iter()
+                .map(canonical_source)
+                .collect::<Vec<_>>(),
+            [
+                "FDSN:XF_DIF01_00_H_H_E",
+                "FDSN:XF_DIF01_00_H_H_N",
+                "FDSN:XF_DIF01_00_H_H_Z",
+            ]
+        );
+        assert!(
+            window
+                .records()
+                .iter()
+                .all(|record| record.original_samples().len() == 4)
+        );
+        let first = serde_json::to_vec(window.summary())?;
+        assert_eq!(first, serde_json::to_vec(window.summary())?);
+        let text = std::str::from_utf8(&first)?;
+        assert!(!text.contains(r#""values""#));
+        assert!(!text.contains("[1,-2,3,-4]"));
+        assert!(!window.summary().sample_values_displayed);
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_numeric_horizontals_use_metadata_geometry() -> Result<(), Box<dyn Error>> {
+        let specs = [
+            ChannelSpec {
+                code: "HHZ",
+                azimuth: 0.0,
+                dip: -90.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HH1",
+                azimuth: 30.0,
+                dip: 0.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HH2",
+                azimuth: 120.0,
+                dip: 0.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+        ];
+        let metadata = snapshot("DIF01", "rotated", &specs)?;
+        let mut records = Vec::new();
+        for (index, channel) in ["HH2", "HHZ", "HH1"].into_iter().enumerate() {
+            records.push(normalized_record(
+                &metadata,
+                "DIF01",
+                channel,
+                400_000_000,
+                100.0,
+                vec![1, 2, 3, 4],
+                30 + u64::try_from(index)?,
+                "session-a",
+            )?);
+        }
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        assert!(ingest_all(&mut assembler, &records, 0)?.is_empty());
+        let emitted = assembler.finish()?;
+        assert_eq!(
+            emitted[0].summary().eligibility,
+            ComponentEligibility::Eligible
+        );
+        assert!(emitted[0].summary().quality_reasons.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_station_does_not_block_an_unrelated_complete_station() -> Result<(), Box<dyn Error>>
+    {
+        let first_metadata = snapshot("DIF01", "first", &zne_specs())?;
+        let second_metadata = snapshot("DIF02", "second", &zne_specs())?;
+        let lone = normalized_record(
+            &first_metadata,
+            "DIF01",
+            "HHZ",
+            400_000_000,
+            100.0,
+            vec![1, 2, 3, 4],
+            40,
+            "session-a",
+        )?;
+        let complete = group_records(&second_metadata, "DIF02", 400_000_000, 50, "session-a")?;
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        assert!(
+            assembler
+                .ingest(&lone, MonotonicTimestamp::from_nanos(0))?
+                .emitted()
+                .is_empty()
+        );
+        assert!(ingest_all(&mut assembler, &complete, 1)?.is_empty());
+        let emitted = assembler.advance_to(MonotonicTimestamp::from_nanos(251))?;
+        assert_eq!(emitted.len(), 2);
+        let incomplete = emitted
+            .iter()
+            .find(|window| window.summary().group.station() == "DIF01")
+            .ok_or("missing incomplete station")?;
+        let complete = emitted
+            .iter()
+            .find(|window| window.summary().group.station() == "DIF02")
+            .ok_or("missing complete station")?;
+        assert_eq!(
+            incomplete.summary().eligibility,
+            ComponentEligibility::Ineligible
+        );
+        assert_eq!(
+            complete.summary().eligibility,
+            ComponentEligibility::Eligible
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicates_are_idempotent_and_new_records_for_finalized_windows_are_late()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("DIF01", "dedupe", &zne_specs())?;
+        let records = group_records(&metadata, "DIF01", 400_000_000, 60, "session-a")?;
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        let first = assembler.ingest(&records[0], MonotonicTimestamp::from_nanos(0))?;
+        assert_eq!(
+            first.observation().disposition,
+            ComponentInputDisposition::AcceptedPending
+        );
+        let duplicate = assembler.ingest(&records[0], MonotonicTimestamp::from_nanos(1))?;
+        assert_eq!(
+            duplicate.observation().disposition,
+            ComponentInputDisposition::Duplicate
+        );
+        assembler.ingest(&records[1], MonotonicTimestamp::from_nanos(2))?;
+        assembler.ingest(&records[2], MonotonicTimestamp::from_nanos(3))?;
+        assert_eq!(assembler.finish()?.len(), 1);
+
+        let new_copy = normalized_record(
+            &metadata,
+            "DIF01",
+            "HHZ",
+            400_000_000,
+            100.0,
+            vec![9, 9, 9, 9],
+            70,
+            "session-a",
+        )?;
+        let late = assembler.ingest(&new_copy, MonotonicTimestamp::from_nanos(4))?;
+        assert!(matches!(
+            late.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        let stats = assembler.statistics();
+        assert_eq!(stats.duplicate_records, 1);
+        assert_eq!(stats.late_records, 1);
+        assert_eq!(stats.emitted_windows, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn gap_overlap_snapshot_and_session_transitions_are_explicit() -> Result<(), Box<dyn Error>> {
+        let first_metadata = snapshot("DIF01", "continuity-a", &zne_specs())?;
+        let second_metadata = snapshot("DIF01", "continuity-b", &zne_specs())?;
+        let first = group_records(&first_metadata, "DIF01", 400_000_000, 80, "session-a")?;
+        let gap = group_records(&first_metadata, "DIF01", 450_000_000, 90, "session-a")?;
+        let overlap = group_records(&second_metadata, "DIF01", 480_000_000, 100, "session-b")?;
+        let mut assembler = ComponentAssembler::new(standard_config(18)?);
+        ingest_all(&mut assembler, &first, 0)?;
+        let first_emission = assembler.finish()?;
+        assert_eq!(
+            first_emission[0].summary().eligibility,
+            ComponentEligibility::Eligible
+        );
+        ingest_all(&mut assembler, &gap, 300)?;
+        let gap_emission = assembler.finish()?;
+        assert_eq!(
+            gap_emission[0].summary().eligibility,
+            ComponentEligibility::Degraded
+        );
+        assert_eq!(
+            gap_emission[0]
+                .summary()
+                .quality_reasons
+                .iter()
+                .filter(|reason| matches!(
+                    reason,
+                    ComponentQualityReason::GapBeforeRecord {
+                        duration_nanos: 10_000_000,
+                        ..
+                    }
+                ))
+                .count(),
+            3
+        );
+
+        ingest_all(&mut assembler, &overlap, 600)?;
+        let overlap_emission = assembler.finish()?;
+        let reasons = &overlap_emission[0].summary().quality_reasons;
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|reason| matches!(
+                    reason,
+                    ComponentQualityReason::OverlapBeforeRecord {
+                        duration_nanos: 10_000_000,
+                        ..
+                    }
+                ))
+                .count(),
+            3
+        );
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|reason| matches!(
+                    reason,
+                    ComponentQualityReason::MetadataTransition { .. }
+                ))
+                .count(),
+            3
+        );
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|reason| matches!(
+                    reason,
+                    ComponentQualityReason::TransportSessionTransition { .. }
+                ))
+                .count(),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_stationxml_epoch_transition_is_degraded_and_identified() -> Result<(), Box<dyn Error>>
+    {
+        let metadata = epoch_transition_snapshot()?;
+        let first = group_records(&metadata, "DIF01", 400_000_000, 105, "session-a")?;
+        let second = group_records(&metadata, "DIF01", 440_000_000, 108, "session-a")?;
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        ingest_all(&mut assembler, &first, 0)?;
+        assert_eq!(
+            assembler.finish()?[0].summary().eligibility,
+            ComponentEligibility::Eligible
+        );
+        ingest_all(&mut assembler, &second, 300)?;
+        let emitted = assembler.finish()?;
+        assert_eq!(
+            emitted[0].summary().eligibility,
+            ComponentEligibility::Degraded
+        );
+        assert!(emitted[0].summary().components.iter().all(|component| {
+            matches!(
+                component.metadata_continuity,
+                MetadataContinuity::EpochChanged { .. }
+            )
+        }));
+        assert_eq!(
+            emitted[0]
+                .summary()
+                .quality_reasons
+                .iter()
+                .filter(|reason| matches!(
+                    reason,
+                    ComponentQualityReason::MetadataTransition { .. }
+                ))
+                .count(),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_windows_are_emitted_in_event_time_after_bounded_reorder()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("DIF01", "reorder", &zne_specs())?;
+        let later = group_records(&metadata, "DIF01", 440_000_000, 110, "session-a")?;
+        let earlier = group_records(&metadata, "DIF01", 400_000_000, 120, "session-a")?;
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        ingest_all(&mut assembler, &later, 0)?;
+        ingest_all(&mut assembler, &earlier, 10)?;
+        let emitted = assembler.finish()?;
+        assert_eq!(emitted.len(), 2);
+        assert!(emitted[0].summary().record_start_utc < emitted[1].summary().record_start_utc);
+        assert_eq!(
+            emitted[0].summary().eligibility,
+            ComponentEligibility::Eligible
+        );
+        assert_eq!(
+            emitted[1].summary().eligibility,
+            ComponentEligibility::Eligible
+        );
+        assert!(
+            emitted[1]
+                .summary()
+                .components
+                .iter()
+                .all(|component| { component.sample_continuity == SampleContinuity::Contiguous })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn geometry_rate_count_and_unit_disagreements_are_ineligible() -> Result<(), Box<dyn Error>> {
+        let specs = [
+            ChannelSpec {
+                code: "HHZ",
+                azimuth: 0.0,
+                dip: -90.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HHN",
+                azimuth: 30.0,
+                dip: 0.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HHE",
+                azimuth: 90.0,
+                dip: 0.0,
+                sample_rate_hz: 50.0,
+                input_unit: "M",
+            },
+        ];
+        let metadata = snapshot("DIF01", "mismatch", &specs)?;
+        let records = vec![
+            normalized_record(
+                &metadata,
+                "DIF01",
+                "HHZ",
+                400_000_000,
+                100.0,
+                vec![1, 2, 3, 4],
+                130,
+                "session-a",
+            )?,
+            normalized_record(
+                &metadata,
+                "DIF01",
+                "HHN",
+                400_000_000,
+                100.0,
+                vec![1, 2, 3, 4],
+                131,
+                "session-a",
+            )?,
+            normalized_record(
+                &metadata,
+                "DIF01",
+                "HHE",
+                400_000_000,
+                50.0,
+                vec![1, 2],
+                132,
+                "session-a",
+            )?,
+        ];
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        ingest_all(&mut assembler, &records, 0)?;
+        let emitted = assembler.finish()?;
+        let summary = emitted[0].summary();
+        assert_eq!(summary.eligibility, ComponentEligibility::Ineligible);
+        assert!(summary.quality_reasons.iter().any(|reason| matches!(
+            reason,
+            ComponentQualityReason::ChannelOrientationMismatch { .. }
+        )));
+        assert!(
+            summary
+                .quality_reasons
+                .iter()
+                .any(|reason| matches!(reason, ComponentQualityReason::NonOrthogonalAxes { .. }))
+        );
+        assert!(
+            summary
+                .quality_reasons
+                .iter()
+                .any(|reason| matches!(reason, ComponentQualityReason::SampleRateMismatch { .. }))
+        );
+        assert!(
+            summary
+                .quality_reasons
+                .iter()
+                .any(|reason| matches!(reason, ComponentQualityReason::SampleCountMismatch { .. }))
+        );
+        assert!(
+            summary.quality_reasons.iter().any(|reason| matches!(
+                reason,
+                ComponentQualityReason::PhysicalUnitMismatch { .. }
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overload_and_clock_regression_fail_without_loss_and_reset_recovers()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("DIF01", "overload", &zne_specs())?;
+        let first = group_records(&metadata, "DIF01", 400_000_000, 140, "session-a")?;
+        let next = normalized_record(
+            &metadata,
+            "DIF01",
+            "HHZ",
+            440_000_000,
+            100.0,
+            vec![1, 2, 3, 4],
+            150,
+            "session-a",
+        )?;
+        let mut assembler = ComponentAssembler::new(standard_config(3)?);
+        ingest_all(&mut assembler, &first, 0)?;
+        assert!(matches!(
+            assembler.ingest(&next, MonotonicTimestamp::from_nanos(3)),
+            Err(ComponentAssemblyError::PendingCapacityExceeded { capacity: 3, .. })
+        ));
+        assert!(matches!(
+            assembler.advance_to(MonotonicTimestamp::from_nanos(2)),
+            Err(ComponentAssemblyError::ProcessingClockMovedBackwards { .. })
+        ));
+        assert!(matches!(
+            assembler.reset_state(),
+            Err(ComponentAssemblyError::ResetWithPendingRecords { pending_records: 3 })
+        ));
+        let retained = assembler.finish()?;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].records().len(), 3);
+        assembler.reset_state()?;
+        assert!(
+            assembler
+                .ingest(&next, MonotonicTimestamp::from_nanos(0))?
+                .emitted()
+                .is_empty()
+        );
+        let stats = assembler.statistics();
+        assert_eq!(stats.overload_rejections, 1);
+        assert_eq!(stats.state_resets, 1);
+        assert_eq!(stats.pending_records, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_bounds_are_fail_closed() {
+        assert!(ComponentAssemblyConfig::new(5_000_000_001, 3, 1, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 2, 1, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 0, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 1, 2, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 1, 3, 0).is_err());
+    }
+}

@@ -5,6 +5,7 @@
 
 mod acquisition;
 mod clock;
+mod components;
 mod config;
 mod doctor;
 mod fixture;
@@ -19,6 +20,15 @@ pub use acquisition::{
     SeedLinkCaptureTermination, WaveformObservation, run_seedlink_capture,
 };
 pub use clock::{Clock, ClockError, ClockReading, ManualClock, SystemClock};
+pub use components::{
+    AssembledComponentWindow, AssembledComponentWindowSummary, ComponentAssembler,
+    ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
+    ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult,
+    ComponentInputDisposition, ComponentInputObservation, ComponentOrientationClass,
+    ComponentQualityReason, ComponentRecordSummary, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
+    MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
+    RateContinuity, SampleContinuity, SessionContinuity,
+};
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
     MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, ValidatedProvider, ValidatedSeedLinkProvider,

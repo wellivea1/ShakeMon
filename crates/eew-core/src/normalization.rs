@@ -684,7 +684,7 @@ fn interval_relevant(start: UtcTimestamp, end: UtcTimestamp, epoch: &AdmittedCha
     starts_before_record_end && record_starts_before_epoch_end
 }
 
-fn sample_rates_match(waveform_hz: f64, metadata_hz: f64) -> bool {
+pub(crate) fn sample_rates_match(waveform_hz: f64, metadata_hz: f64) -> bool {
     let scale = waveform_hz.abs().max(metadata_hz.abs());
     scale.is_finite()
         && scale > 0.0

@@ -416,6 +416,7 @@ dependencies = [
  "eew-core",
  "eew-domain",
  "eew-ingest",
+ "miniseed-rs",
  "serde",
  "serde_json",
  "tempfile",
