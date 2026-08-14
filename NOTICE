@@ -39,6 +39,12 @@ retains its own license. The tracked synthetic inputs, configurations,
 generators, and numeric observation fixtures are project-authored material
 under the project license.
 
+The official FDSN StationXML 1.2 reference documentation is used as the
+external standards reference for azimuth (clockwise from true north) and dip
+(positive down, with -90 degrees vertical up) semantics. The documentation and
+schema are not copied into or redistributed by this repository and retain
+their own terms.
+
 No provider-derived waveform or station-metadata body is included in the
 public source boundary. Internal user-supplied reference catalogs are
 reference-only records with unresolved redistribution rights and are excluded

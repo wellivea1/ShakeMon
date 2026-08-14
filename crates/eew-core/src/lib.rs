@@ -13,6 +13,9 @@ mod doctor;
 mod fixture;
 mod health;
 mod normalization;
+mod orientation_transform;
+#[cfg(test)]
+mod orientation_transform_tests;
 mod pipeline;
 mod replay;
 mod response_correction;
@@ -72,6 +75,22 @@ pub use normalization::{
     NonPhysicalReason, NormalizationError, NormalizedWaveformRecord, PhysicalSampleState,
     PhysicalSamples, PhysicalSummary, PhysicalUnit, ResponseModelSummary, ResponseStageKindCounts,
     StationXmlSnapshotReference, WaveformNormalizationSummary, normalize_verified_seedlink_capture,
+};
+pub use orientation_transform::{
+    CANONICAL_ORIENTATION_AXES, CANONICAL_ORIENTATION_IDENTITY,
+    CANONICAL_ORIENTATION_REFERENCE_IDENTITY, CanonicalOrientationAnalyzer,
+    CanonicalOrientationAvailability, CanonicalOrientationBasis,
+    CanonicalOrientationComponentWindow, CanonicalOrientationComponentWindowSummary,
+    CanonicalOrientationConfig, CanonicalOrientationDesign, CanonicalOrientationDesignSummary,
+    CanonicalOrientationError, CanonicalOrientationInputBasis,
+    CanonicalOrientationInputComponentSummary, CanonicalOrientationStatistics,
+    CanonicalOrientationUnavailableReason, CanonicalOrientationValidity, CanonicalZneSamples,
+    CanonicalZneVector, DEFAULT_MAXIMUM_ORIENTATION_CONDITION_NUMBER,
+    DEFAULT_MINIMUM_ABSOLUTE_ORIENTATION_DETERMINANT, FDSN_STATIONXML_ORIENTATION_REFERENCE,
+    MAX_ORIENTATION_SAMPLES_PER_AXIS, ORIENTATION_DIRECTION_COSINE_SNAP_TOLERANCE,
+    ORIENTATION_LOOKAHEAD_SAMPLES, ORIENTATION_SOLVE_RELATIVE_RESIDUAL_TOLERANCE,
+    OrientationInputRowHandedness, OrientationMetadataUncertainty,
+    OrientationMetadataUncertaintyReason,
 };
 pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
 pub use replay::{

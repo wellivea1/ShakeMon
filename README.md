@@ -7,8 +7,8 @@ immutable-capture replay, a canonical input ledger, an exact typed
 waveform-to-metadata normalization seam, and bounded three-component assembly
 with explicit continuity, eligibility, causal digital-health, and optional
 causal passband, narrow response-correction, and stable causal
-integer-downsampling states for an experimental open-source earthquake early
-warning research program.
+integer-downsampling and metadata-derived canonical-orientation states for an
+experimental open-source earthquake early warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -35,6 +35,7 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> optional explicitly configured causal passband filter with visible warmup
 -> optional narrow causal response correction as a separate passband-limited product
 -> optional stable causal integer downsampling of corrected values onto an exact UTC grid
+-> optional metadata-derived transformation of a complete resampled triad to Z(up)/N/E
 -> versioned events and JSON result
 -> verified deterministic original-time, accelerated, or stepped replay
 -> canonical input ledger referencing capture hashes without raw payload bytes
@@ -56,7 +57,8 @@ availability, or operational qualification.
   exact waveform/metadata joining, typed sensitivity scaling, local doctor
   checks, causal digital-health state, bounded causal passband state, the
   registered narrow causal response-correction boundary, and stable causal
-  integer downsampling of corrected physical samples.
+  integer downsampling of corrected physical samples, plus a bounded
+  StationXML direction-cosine transform to separately typed Z(up)/N/E vectors.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
   SeedLink connection/reconnect primitives, and indexes bounded exact
@@ -71,8 +73,9 @@ availability, or operational qualification.
   captures, optionally filters sensitivity-scaled physical samples under an
   explicit passband, optionally produces a separately typed correction for the
   registered analog response subset, optionally downsamples that corrected
-  product by an exact bounded integer ratio, runs bounded capture replay, and
-  independently verifies canonical ledgers.
+  product by an exact bounded integer ratio, optionally transforms a complete
+  supported resampled triad to canonical axes, runs bounded capture replay,
+  and independently verifies canonical ledgers.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
 - `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
@@ -205,7 +208,8 @@ cargo run -p eewctl -- --json waveform assemble \
   --filter-low-pass-hz 20 \
   --filter-warmup-millis 1000 \
   --correct-response \
-  --resample-hz 50
+  --resample-hz 50 \
+  --orient-zne
 ```
 
 The command sorts independently verified captures by exact arrival UTC,
@@ -224,7 +228,7 @@ ineligible windows with structured reasons. Missing components never block an
 unrelated station. Pending records, tracked groups/streams, recent duplicate
 IDs, input count, and capture span are bounded.
 
-Assembly output schema version 5 also applies bounded causal digital-health
+Assembly output schema version 6 also applies bounded causal digital-health
 checks without changing the retained records. For miniSEED 2 it exposes the
 datalogger's amplifier-saturation, digitizer-clipping, spike, and questionable-
 time flags; miniSEED 3 reports those legacy flags as unavailable. Integer
@@ -334,14 +338,47 @@ an offline reference only, never a runtime dependency or fallback. This is
 synthetic/component evidence, not representative waveform validation,
 passband suitability, scientific accuracy, or public-candidate qualification.
 
+`--orient-zne` is optional and requires `--resample-hz`. The transform accepts
+only exactly three supported resampled components with compatible snapshot,
+unit, correction configuration, resampling design, target rate, UTC start/end,
+sample count, response-removal state, and validity. It retains channel labels
+for provenance but never uses their suffixes to determine direction or to
+supply a fallback.
+
+The canonical output order is `Z(up), N, E`. For StationXML azimuth clockwise
+from true north and dip positive down, each sensor row is
+`[-sin(dip), cos(dip)*cos(azimuth), cos(dip)*sin(azimuth)]`. A closed-form
+3-by-3 inverse is admitted only when the absolute determinant is at least 0.1
+and the infinity-norm condition number is at most 10. The normalized
+reconstruction residual is bounded at `1e-12`; row-order handedness, matrix,
+inverse, determinant, condition number, geometry hash, output-axis signs, and
+the exact input epoch/response/resampling/value hashes are retained.
+
+Validity is the maximum of the three valid-from indices only when all three
+inputs become valid. Input resets remain visible, but the pointwise transform
+has no cross-window state and no lookahead. Missing or duplicate components,
+unavailable resampling, incompatible units/grids/bases, singular or ill-
+conditioned geometry, non-finite arithmetic, and capacity failures never emit
+an unrotated series while claiming canonical axes.
+
+The admitted model does not yet retain StationXML's optional azimuth/dip
+measurement-error attributes. Every orientation product therefore reports
+that measurement uncertainty as unavailable rather than treating it as zero.
+Registered project-authored analytical and end-to-end synthetic cases cover
+identity, horizontal rotation, an oblique triad, permutation/sign, impulse and
+vector norm, near-singular rejection, asymmetric validity intersection,
+timestamps, overload rollback/recovery, repeatability, and value-free output.
+This is component evidence, not surveyed installation accuracy, representative
+waveform validation, scientific accuracy, or operational qualification.
+
 CLI output retains filtered and corrected values only inside separate in-
 availability, warmup, and aggregate statistics, never raw, scalar, filtered, or
-corrected or resampled sample values. Passband-only summaries remain
+corrected, resampled, or canonical sample values. Passband-only summaries remain
 `response_removed: false`; supported correction summaries alone say
 `response_removed: true`; resampling preserves that assertion only for a
-supported corrected input. Orientation rotation, component coherence,
-calibrated station weights, detection, and warning capability do not yet
-exist.
+supported corrected input, and canonical orientation preserves it only for a
+complete compatible resampled triad. Component coherence, calibrated station
+weights, detection, and warning capability do not yet exist.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:
