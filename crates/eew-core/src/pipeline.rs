@@ -410,11 +410,14 @@ async fn run_worker(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        sync::{Arc, Condvar, Mutex as StdMutex},
+        time::Duration,
+    };
 
     use tempfile::TempDir;
 
-    use eew_capture::FilesystemCaptureStorage;
+    use eew_capture::{CaptureError, CaptureStorage, FilesystemCaptureStorage};
     use eew_domain::{
         EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, RawRecordMetadata,
         RawTransportRecord, RecordIdentity, RecordSequence, ServerReceiptTimestamp, SourceIdentity,
@@ -424,6 +427,76 @@ mod tests {
     use crate::RELEASE_STAGE_ID;
 
     use super::{GroundworkPipeline, PipelineError};
+
+    struct BlockingStorage {
+        inner: FilesystemCaptureStorage,
+        state: StdMutex<BlockingState>,
+        release: Condvar,
+        entered: tokio::sync::Notify,
+    }
+
+    struct BlockingState {
+        first_write_entered: bool,
+        released: bool,
+    }
+
+    impl BlockingStorage {
+        fn new(inner: FilesystemCaptureStorage) -> Self {
+            Self {
+                inner,
+                state: StdMutex::new(BlockingState {
+                    first_write_entered: false,
+                    released: false,
+                }),
+                release: Condvar::new(),
+                entered: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn release(&self) -> Result<(), CaptureError> {
+            let mut state = self.state.lock().map_err(|_| test_storage_lock_error())?;
+            state.released = true;
+            self.release.notify_all();
+            Ok(())
+        }
+    }
+
+    impl CaptureStorage for BlockingStorage {
+        fn write_immutable(&self, file_name: &str, bytes: &[u8]) -> Result<(), CaptureError> {
+            let mut state = self.state.lock().map_err(|_| test_storage_lock_error())?;
+            if !state.first_write_entered {
+                state.first_write_entered = true;
+                self.entered.notify_waiters();
+                while !state.released {
+                    state = self
+                        .release
+                        .wait(state)
+                        .map_err(|_| test_storage_lock_error())?;
+                }
+            }
+            drop(state);
+            self.inner.write_immutable(file_name, bytes)
+        }
+
+        fn read(&self, file_name: &str) -> Result<Vec<u8>, CaptureError> {
+            self.inner.read(file_name)
+        }
+
+        fn read_optional(&self, file_name: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+            self.inner.read_optional(file_name)
+        }
+
+        fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+            self.inner.list_file_names()
+        }
+    }
+
+    fn test_storage_lock_error() -> CaptureError {
+        CaptureError::StorageFailure {
+            operation: "test_lock",
+            message: "blocking storage test lock is poisoned".to_owned(),
+        }
+    }
 
     fn record(sequence: u64) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
         let identity = RecordIdentity::new(
@@ -512,6 +585,50 @@ mod tests {
                 ..
             }
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saturated_queue_returns_explicit_backpressure_without_waiting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(BlockingStorage::new(FilesystemCaptureStorage::new(
+            directory.path(),
+        )?));
+        let entered = storage.entered.notified();
+        let pipeline = GroundworkPipeline::start(storage.clone(), 1, 1024)?;
+        let client = pipeline.client();
+
+        let first_client = client.clone();
+        let first_record = record(1)?;
+        let first = tokio::spawn(async move { first_client.submit(first_record).await });
+        tokio::time::timeout(Duration::from_secs(2), entered).await?;
+
+        let second_client = client.clone();
+        let second_record = record(2)?;
+        let second = tokio::spawn(async move { second_client.submit(second_record).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if client.health()?.accepted_records == 2 {
+                    return Ok::<(), PipelineError>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+
+        let error = client
+            .submit(record(3)?)
+            .await
+            .expect_err("a full queue must reject immediately");
+        assert!(matches!(error, PipelineError::Backpressure { capacity: 1 }));
+
+        storage.release()?;
+        let _first_receipt = first.await??;
+        let _second_receipt = second.await??;
+        let health = pipeline.shutdown().await?;
+        assert_eq!(health.accepted_records, 2);
+        assert_eq!(health.captured_records, 2);
         Ok(())
     }
 }

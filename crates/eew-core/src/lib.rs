@@ -1,8 +1,9 @@
-//! Bounded orchestration, configuration, clocks, and health for the groundwork slice.
+//! Bounded orchestration, configuration, clocks, capture, and SeedLink acquisition.
 //!
-//! No earthquake detection, scientific processing, alert policy, or provider
-//! client exists in this crate.
+//! No earthquake detection, source estimation, alert policy, or warning
+//! capability exists in this crate.
 
+mod acquisition;
 mod clock;
 mod config;
 mod doctor;
@@ -11,10 +12,15 @@ mod health;
 mod pipeline;
 mod runtime;
 
+pub use acquisition::{
+    AcquisitionError, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary,
+    SeedLinkCaptureTermination, WaveformObservation, run_seedlink_capture,
+};
 pub use clock::{Clock, ClockError, ClockReading, ManualClock, SystemClock};
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
-    MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, find_repository_root,
+    MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, ValidatedProvider, ValidatedSeedLinkProvider,
+    find_repository_root,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use fixture::{

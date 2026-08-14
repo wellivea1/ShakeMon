@@ -10,6 +10,7 @@ description = "Bounded modular-monolith orchestration for experimental EEW groun
 [dependencies]
 eew-capture.workspace = true
 eew-domain.workspace = true
+eew-ingest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -19,6 +20,7 @@ toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+miniseed-rs.workspace = true
 proptest.workspace = true
 
 [lints]

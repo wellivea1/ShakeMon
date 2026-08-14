@@ -93,7 +93,7 @@ impl CaptureWriter {
         Self { storage }
     }
 
-    /// Encodes, atomically finalizes, and verifies enough metadata for one record.
+    /// Encodes, atomically finalizes, and reads back one fully verified record.
     pub fn capture(&self, record: &RawTransportRecord) -> Result<CaptureReceipt, CaptureError> {
         let encoded = encode_envelope(record)?;
         let record_id = encoded.record_id().to_hex();
@@ -147,6 +147,9 @@ impl CaptureWriter {
             Err(error) => return Err(error),
         }
 
+        let verified = verify_manifest_file(self.storage.as_ref(), &manifest_file)?;
+        let receipt = verified.receipt().clone();
+
         tracing::info!(
             component = "capture",
             provider = record.metadata().identity().provider().as_str(),
@@ -154,22 +157,13 @@ impl CaptureWriter {
             session = record.metadata().identity().session().as_str(),
             source_identifier = record.metadata().identity().source().original(),
             sequence = record.metadata().identity().sequence().get(),
+            evidence_class = evidence_class_name(record.metadata().evidence_class()),
             format_version = CAPTURE_FORMAT_VERSION,
             chunk_identifier = chunk_id,
-            "immutable synthetic transport record captured"
+            "immutable transport record captured and read back"
         );
 
-        Ok(CaptureReceipt {
-            result_schema_version: "eew.capture.receipt/1",
-            evidence_class: evidence_class_name(record.metadata().evidence_class()),
-            record_id,
-            chunk_id,
-            payload_sha256: payload_hash,
-            manifest_sha256: sha256(&manifest_bytes).to_hex(),
-            chunk_file,
-            manifest_file,
-            payload_size_bytes,
-        })
+        Ok(receipt)
     }
 }
 
@@ -512,6 +506,31 @@ mod tests {
         writes: Mutex<usize>,
     }
 
+    struct ReadbackFailingStorage {
+        inner: FilesystemCaptureStorage,
+    }
+
+    impl CaptureStorage for ReadbackFailingStorage {
+        fn write_immutable(&self, file_name: &str, bytes: &[u8]) -> Result<(), CaptureError> {
+            self.inner.write_immutable(file_name, bytes)
+        }
+
+        fn read(&self, _file_name: &str) -> Result<Vec<u8>, CaptureError> {
+            Err(CaptureError::StorageFailure {
+                operation: "simulated_readback",
+                message: "registered post-finalization read fault".to_owned(),
+            })
+        }
+
+        fn read_optional(&self, file_name: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+            self.inner.read_optional(file_name)
+        }
+
+        fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+            self.inner.list_file_names()
+        }
+    }
+
     impl CaptureStorage for FailingStorage {
         fn write_immutable(&self, _file_name: &str, _bytes: &[u8]) -> Result<(), CaptureError> {
             let mut writes = self
@@ -551,6 +570,29 @@ mod tests {
             .capture(&record(&[1, 2, 3])?)
             .expect_err("storage fault must not look successful");
         assert_eq!(error.category().as_str(), "storage");
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledgement_requires_post_finalization_readback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(ReadbackFailingStorage {
+            inner: FilesystemCaptureStorage::new(directory.path())?,
+        });
+        let error = CaptureWriter::new(storage)
+            .capture(&record(&[1, 2, 3])?)
+            .expect_err("a readback failure must prevent acknowledgement");
+        assert!(matches!(
+            error,
+            CaptureError::StorageFailure {
+                operation: "simulated_readback",
+                ..
+            }
+        ));
+
+        let independent = FilesystemCaptureStorage::new(directory.path())?;
+        assert_eq!(verify_capture_directory(&independent)?.len(), 1);
         Ok(())
     }
 

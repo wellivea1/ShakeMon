@@ -1,0 +1,38 @@
+# Disabled example of the selected experimental EPOS-France development profile.
+# This file does not authorize a connection or raw retention as committed.
+schema_version = 1
+
+[runtime]
+channel_capacity = 64
+
+[capture]
+# Large enough for the independently bounded complete SeedLink frame.
+max_payload_bytes = 2097152
+
+[capture.data_directory]
+kind = "platform_data"
+relative = "experimental-eew/live-seedlink-capture"
+
+[provider]
+# Fail closed. To run, an operator must deliberately set this true, set
+# live_raw_retention_permitted = true, and add a non-empty retention_basis that
+# reflects their actual permission. Captured provider bytes must not be committed.
+enabled = false
+id = "epos-france"
+
+[provider.seedlink]
+host = "rtserve.resif.fr"
+port = 18000
+protocol = "v3"
+security = "plaintext"
+network = "FR"
+station = "ABJF"
+selectors = ["00HH?.D"]
+connection_timeout_ms = 10000
+negotiation_timeout_ms = 10000
+frame_timeout_ms = 30000
+max_v4_payload_bytes = 1048576
+max_frame_bytes = 1048848
+reconnect_initial_ms = 1000
+reconnect_maximum_ms = 30000
+reconnect_maximum_attempts = 20

@@ -1,9 +1,9 @@
 # Experimental EEW Groundwork
 
-This repository contains a Rust implementation foundation, a minimal auditable
-synthetic raw-transport capture path, and bounded offline SeedLink, miniSEED,
-and StationXML admission boundaries for an experimental open-source earthquake
-early warning research program.
+This repository contains a Rust implementation foundation, auditable synthetic
+and explicitly configured live raw-transport capture paths, and bounded
+SeedLink, miniSEED, and StationXML admission boundaries for an experimental
+open-source earthquake early warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -15,13 +15,14 @@ Use official native alerts as the primary source where available.
 The implemented path is deliberately non-scientific:
 
 ```text
-committed synthetic bytes
+committed synthetic bytes or an explicitly permitted SeedLink session
 -> validated RawTransportRecord
 -> bounded in-process channel
 -> immutable versioned chunk
 -> versioned manifest and SHA-256 integrity
 -> read-back byte verification
--> versioned JSON result
+-> strict post-capture waveform admission and per-stream data age
+-> versioned events and JSON result
 ```
 
 Its results are synthetic/fault-injection or component-only evidence. They
@@ -35,14 +36,16 @@ availability, or operational qualification.
 - `crates/eew-capture` implements the version-1 opaque envelope, immutable
   writes, manifests, hashes, and read-back verification.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
-  orchestration, fixture execution, local doctor checks, and health state.
+  orchestration, the shared SeedLink-to-capture runtime, fixture execution,
+  local doctor checks, and health state.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
-  strictly checked synthetic miniSEED 2/3 waveform records, and indexes bounded
-  exact StationXML 1.2 channel epochs with explicit calibration support; it
-  does not retrieve metadata, join live waveforms, or connect to a provider.
-- `apps/eewd` is a provider-disabled groundwork daemon with a safe dry-run mode.
-- `apps/eewctl` validates configuration and exercises local fixture capture and
-  verification.
+  strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
+  SeedLink connection/reconnect primitives, and indexes bounded exact
+  StationXML 1.2 channel epochs with explicit calibration support.
+- `apps/eewd` continuously runs the configured SeedLink capture path when
+  explicitly enabled, and retains a no-connect dry-run mode.
+- `apps/eewctl` validates configuration, exercises local fixture capture and
+  verification, and can capture a bounded number of configured provider frames.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
 - `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
@@ -53,7 +56,7 @@ capture queue has explicit backpressure, a 256 MiB payload-slot admission
 ceiling, two async executor threads, and one serial persistence consumer. These
 are software safety bounds, not throughput, latency, or operational capacity
 claims. There is no broker, database cluster, microservice topology, plugin
-framework, or production provider adapter.
+framework, or operationally qualified provider service.
 
 ## Quick start
 
@@ -72,6 +75,22 @@ The example configuration keeps real-provider connections disabled and resolves
 capture storage through the platform data directory. Repeating the same fixture
 capture in one directory fails explicitly as a duplicate and does not overwrite
 the immutable first record.
+
+[`config/seedlink.example.toml`](config/seedlink.example.toml) contains a
+disabled, credential-free development profile. A provider connection still
+fails closed unless the operator deliberately enables it, explicitly permits
+local raw retention, supplies a non-empty permission basis, and uses a capture
+directory outside the Git worktree. A bounded run is then:
+
+```text
+cargo run -p eewctl -- --config path/to/operator-config.toml --json provider capture --frames 1
+cargo run -p eewctl -- --config path/to/operator-config.toml --json provider verify
+```
+
+The daemon uses the same path continuously and drains accepted persistence work
+on Ctrl-C. Plaintext remains visibly unauthenticated; configured TLS never
+falls back to plaintext. Captured provider bytes retain their own terms and
+must not be committed or redistributed without permission.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:
@@ -125,8 +144,9 @@ cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -t
 These exercise only the bounded audit framing/INFO parser, FDSN channel-text
 metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
 envelope/manifest readers, and exact StationXML admission boundary. They do not
-connect to a provider, parse live waveform samples, accept external capture, or
-authorize production ingestion.
+connect to a provider or authorize production ingestion. Live provider tests
+are separate, explicit operator actions; the deterministic default suite uses
+only local mock sessions and synthetic waveforms.
 
 ## License, contributions, and publication state
 
@@ -146,5 +166,6 @@ no contributor license agreement is currently used.
 Cargo packages remain non-publishable while the reviewed public-source export,
 complete dependency notices/SBOM, provider-rights decisions, and release legal
 review are unfinished. Selecting a source-code license does not authorize a
-public alert service, provider capture, data redistribution, or any scientific
-or operational claim.
+public alert service, provider-data redistribution, or any scientific or
+operational claim. Provider capture additionally requires the explicit local
+retention controls described above.

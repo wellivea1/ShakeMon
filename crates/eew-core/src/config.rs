@@ -1,12 +1,18 @@
 use std::{
     env, fs,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use serde::Deserialize;
 use thiserror::Error;
 
 use eew_capture::MAX_CAPTURE_PAYLOAD_BYTES;
+use eew_domain::{EndpointId, ProviderId, SourceIdentity};
+use eew_ingest::{
+    FrameLimits, ReconnectPolicy, SeedLinkEndpoint, SeedLinkProtocol, SeedLinkSessionConfig,
+    SeedLinkStationKey, SeedLinkStationSubscription, SeedLinkTransportSecurity,
+};
 
 const CONFIG_SCHEMA_VERSION: u16 = 1;
 
@@ -50,6 +56,50 @@ enum DataDirectoryConfig {
 #[serde(deny_unknown_fields)]
 struct ProviderConfig {
     enabled: bool,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    live_raw_retention_permitted: bool,
+    #[serde(default)]
+    retention_basis: Option<String>,
+    #[serde(default)]
+    seedlink: Option<SeedLinkProviderConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SeedLinkProtocolConfig {
+    V3,
+    V4,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SeedLinkSecurityConfig {
+    Tls,
+    Plaintext,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedLinkProviderConfig {
+    host: String,
+    port: u16,
+    protocol: SeedLinkProtocolConfig,
+    security: SeedLinkSecurityConfig,
+    network: String,
+    station: String,
+    selectors: Vec<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+    connection_timeout_ms: u64,
+    negotiation_timeout_ms: u64,
+    frame_timeout_ms: u64,
+    max_v4_payload_bytes: usize,
+    max_frame_bytes: usize,
+    reconnect_initial_ms: u64,
+    reconnect_maximum_ms: u64,
+    reconnect_maximum_attempts: u32,
 }
 
 /// Explicit environment needed to resolve and validate paths deterministically.
@@ -85,6 +135,82 @@ pub struct ValidatedConfig {
     max_payload_bytes: usize,
     queued_payload_capacity_bytes: usize,
     capture_directory: PathBuf,
+    provider: ValidatedProvider,
+}
+
+/// A disabled provider or one fully validated SeedLink capture profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ValidatedProvider {
+    /// No external network connection is authorized.
+    Disabled,
+    /// A complete SeedLink profile whose live raw retention was explicitly permitted.
+    SeedLink(Box<ValidatedSeedLinkProvider>),
+}
+
+impl ValidatedProvider {
+    /// Returns whether this configuration authorizes an external provider connection.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        matches!(self, Self::SeedLink(_))
+    }
+
+    /// Returns the SeedLink profile when enabled.
+    #[must_use]
+    pub fn seedlink(&self) -> Option<&ValidatedSeedLinkProvider> {
+        match self {
+            Self::Disabled => None,
+            Self::SeedLink(profile) => Some(profile.as_ref()),
+        }
+    }
+}
+
+/// Validated identity, session, and retry policy for one live SeedLink source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedSeedLinkProvider {
+    provider_id: ProviderId,
+    endpoint_id: EndpointId,
+    source_identity: SourceIdentity,
+    station_key: SeedLinkStationKey,
+    session: SeedLinkSessionConfig,
+    reconnect: ReconnectPolicy,
+}
+
+impl ValidatedSeedLinkProvider {
+    /// Stable configured provider identity.
+    #[must_use]
+    pub const fn provider_id(&self) -> &ProviderId {
+        &self.provider_id
+    }
+
+    /// Exact protocol/security/host/port endpoint identity.
+    #[must_use]
+    pub const fn endpoint_id(&self) -> &EndpointId {
+        &self.endpoint_id
+    }
+
+    /// Exact configured subscription identity used before waveform decoding.
+    #[must_use]
+    pub const fn source_identity(&self) -> &SourceIdentity {
+        &self.source_identity
+    }
+
+    /// Single configured station context used for v3 sequence accounting.
+    #[must_use]
+    pub const fn station_key(&self) -> &SeedLinkStationKey {
+        &self.station_key
+    }
+
+    /// Fully bounded transport session configuration.
+    #[must_use]
+    pub const fn session(&self) -> &SeedLinkSessionConfig {
+        &self.session
+    }
+
+    /// Finite reconnect policy.
+    #[must_use]
+    pub const fn reconnect(&self) -> ReconnectPolicy {
+        self.reconnect
+    }
 }
 
 impl ValidatedConfig {
@@ -145,12 +271,7 @@ impl ValidatedConfig {
                 ),
             ));
         }
-        if raw.provider.enabled {
-            return Err(ConfigError::field(
-                "provider.enabled",
-                "must remain false; this milestone has no authorized real-provider adapter",
-            ));
-        }
+        let provider = validate_provider(raw.provider, raw.capture.max_payload_bytes)?;
         let capture_directory = match raw.capture.data_directory {
             DataDirectoryConfig::PlatformData { relative } => {
                 validate_relative_path("capture.data_directory.relative", &relative)?;
@@ -184,6 +305,7 @@ impl ValidatedConfig {
             max_payload_bytes: raw.capture.max_payload_bytes,
             queued_payload_capacity_bytes,
             capture_directory,
+            provider,
         })
     }
 
@@ -211,6 +333,12 @@ impl ValidatedConfig {
         &self.capture_directory
     }
 
+    /// Returns the fail-closed external provider mode.
+    #[must_use]
+    pub const fn provider(&self) -> &ValidatedProvider {
+        &self.provider
+    }
+
     /// Applies an explicit command-line capture directory through the same
     /// repository-containment checks as TOML configuration.
     pub fn with_capture_directory_override(
@@ -235,6 +363,139 @@ impl ValidatedConfig {
         self.capture_directory = resolved;
         Ok(self)
     }
+}
+
+fn validate_provider(
+    raw: ProviderConfig,
+    capture_max_payload_bytes: usize,
+) -> Result<ValidatedProvider, ConfigError> {
+    let enabled = raw.enabled;
+    if !enabled
+        && raw.id.is_none()
+        && raw.seedlink.is_none()
+        && !raw.live_raw_retention_permitted
+        && raw.retention_basis.is_none()
+    {
+        return Ok(ValidatedProvider::Disabled);
+    }
+    if enabled {
+        if !raw.live_raw_retention_permitted {
+            return Err(ConfigError::field(
+                "provider.live_raw_retention_permitted",
+                "must be true before a live provider connection may persist raw bytes",
+            ));
+        }
+        let basis = raw.retention_basis.as_deref().ok_or_else(|| {
+            ConfigError::field(
+                "provider.retention_basis",
+                "is required when live raw retention is permitted",
+            )
+        })?;
+        if basis.is_empty()
+            || basis.len() > 1_024
+            || basis.trim() != basis
+            || !basis
+                .bytes()
+                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        {
+            return Err(ConfigError::field(
+                "provider.retention_basis",
+                "must contain 1 to 1024 printable ASCII bytes without edge whitespace",
+            ));
+        }
+    } else if raw.live_raw_retention_permitted || raw.retention_basis.is_some() {
+        return Err(ConfigError::field(
+            "provider.live_raw_retention_permitted",
+            "permission and its basis must remain absent while provider.enabled is false",
+        ));
+    }
+    let provider_id = ProviderId::new(raw.id.ok_or_else(|| {
+        ConfigError::field("provider.id", "is required when the provider is enabled")
+    })?)
+    .map_err(|error| ConfigError::field("provider.id", error.to_string()))?;
+    let raw = raw.seedlink.ok_or_else(|| {
+        ConfigError::field(
+            "provider.seedlink",
+            "a complete SeedLink profile is required when the provider is enabled",
+        )
+    })?;
+    let protocol = match raw.protocol {
+        SeedLinkProtocolConfig::V3 => SeedLinkProtocol::V3,
+        SeedLinkProtocolConfig::V4 => SeedLinkProtocol::V4,
+    };
+    let security = match raw.security {
+        SeedLinkSecurityConfig::Tls => SeedLinkTransportSecurity::Tls,
+        SeedLinkSecurityConfig::Plaintext => SeedLinkTransportSecurity::Plaintext,
+    };
+    let endpoint = SeedLinkEndpoint::new(raw.host, raw.port, security)
+        .map_err(|error| ConfigError::field("provider.seedlink", error.to_string()))?;
+    let station_key = SeedLinkStationKey::new(raw.network, raw.station)
+        .map_err(|error| ConfigError::field("provider.seedlink", error.to_string()))?;
+    let subscription = SeedLinkStationSubscription::new(station_key.clone(), raw.selectors)
+        .map_err(|error| ConfigError::field("provider.seedlink", error.to_string()))?;
+    let frame_limits = FrameLimits::new(
+        raw.max_v4_payload_bytes,
+        raw.max_frame_bytes,
+        Duration::from_millis(raw.frame_timeout_ms),
+    )
+    .map_err(|error| ConfigError::field("provider.seedlink", error.to_string()))?;
+    if frame_limits.max_frame_bytes() > capture_max_payload_bytes {
+        return Err(ConfigError::field(
+            "capture.max_payload_bytes",
+            format!(
+                "must be at least provider.seedlink.max_frame_bytes ({})",
+                frame_limits.max_frame_bytes()
+            ),
+        ));
+    }
+    let session = SeedLinkSessionConfig::new(
+        endpoint,
+        protocol,
+        vec![subscription],
+        raw.user_agent,
+        Duration::from_millis(raw.connection_timeout_ms),
+        Duration::from_millis(raw.negotiation_timeout_ms),
+        frame_limits,
+    )
+    .map_err(|error| ConfigError::field("provider.seedlink", error.to_string()))?;
+    let reconnect = ReconnectPolicy::new(
+        Duration::from_millis(raw.reconnect_initial_ms),
+        Duration::from_millis(raw.reconnect_maximum_ms),
+        raw.reconnect_maximum_attempts,
+    )
+    .map_err(|error| ConfigError::field("provider.seedlink", error.to_string()))?;
+    let protocol_label = session.protocol().as_str();
+    let security_label = match session.endpoint().security() {
+        SeedLinkTransportSecurity::Tls => "tls",
+        SeedLinkTransportSecurity::Plaintext => "plaintext",
+    };
+    let endpoint_id = EndpointId::new(format!(
+        "seedlink{protocol_label}+{security_label}://{}:{}",
+        session.endpoint().host(),
+        session.endpoint().port()
+    ))
+    .map_err(|error| ConfigError::field("provider.seedlink", error.to_string()))?;
+    let selectors = session.subscriptions()[0].selectors().join(",");
+    let source = format!(
+        "SEEDLINK:{}_{}:{selectors}",
+        station_key.network(),
+        station_key.station()
+    );
+    let source_identity = SourceIdentity::new(source.clone(), source)
+        .map_err(|error| ConfigError::field("provider.seedlink.selectors", error.to_string()))?;
+    let profile = ValidatedSeedLinkProvider {
+        provider_id,
+        endpoint_id,
+        source_identity,
+        station_key,
+        session,
+        reconnect,
+    };
+    Ok(if enabled {
+        ValidatedProvider::SeedLink(Box::new(profile))
+    } else {
+        ValidatedProvider::Disabled
+    })
 }
 
 /// Strict configuration loading and validation failures.
@@ -496,7 +757,8 @@ mod tests {
     }
 
     #[test]
-    fn provider_enablement_is_field_specific() -> Result<(), Box<dyn std::error::Error>> {
+    fn provider_enablement_requires_explicit_raw_retention_permission()
+    -> Result<(), Box<dyn std::error::Error>> {
         let raw: AppConfig = toml::from_str(
             r#"
                 schema_version = 1
@@ -512,8 +774,63 @@ mod tests {
             "#,
         )?;
         let error = ValidatedConfig::validate(raw, &context())
-            .expect_err("real provider must remain disabled");
-        assert!(error.to_string().contains("provider.enabled"));
+            .expect_err("live retention must fail closed without permission");
+        assert!(
+            error
+                .to_string()
+                .contains("provider.live_raw_retention_permitted")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_permitted_seedlink_profile_is_validated() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let raw: AppConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                [runtime]
+                channel_capacity = 8
+                [capture]
+                max_payload_bytes = 2048
+                [capture.data_directory]
+                kind = "platform_data"
+                relative = "experimental-eew/capture"
+                [provider]
+                enabled = true
+                id = "epos-france"
+                live_raw_retention_permitted = true
+                retention_basis = "operator attests private experimental retention is permitted"
+                [provider.seedlink]
+                host = "rtserve.test"
+                port = 18000
+                protocol = "v4"
+                security = "tls"
+                network = "FR"
+                station = "ABJF"
+                selectors = ["00_HH?.D"]
+                user_agent = "experimental-eew/0.1"
+                connection_timeout_ms = 2000
+                negotiation_timeout_ms = 2000
+                frame_timeout_ms = 2000
+                max_v4_payload_bytes = 1024
+                max_frame_bytes = 1296
+                reconnect_initial_ms = 100
+                reconnect_maximum_ms = 1000
+                reconnect_maximum_attempts = 3
+            "#,
+        )?;
+        let validated = ValidatedConfig::validate(raw, &context())?;
+        let profile = validated
+            .provider()
+            .seedlink()
+            .ok_or("validated provider unexpectedly disabled")?;
+        assert_eq!(profile.provider_id().as_str(), "epos-france");
+        assert_eq!(
+            profile.endpoint_id().as_str(),
+            "seedlink4+tls://rtserve.test:18000"
+        );
+        assert_eq!(profile.station_key().station(), "ABJF");
         Ok(())
     }
 

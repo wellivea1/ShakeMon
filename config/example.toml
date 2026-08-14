@@ -1,5 +1,5 @@
-# Strict configuration for the synthetic groundwork milestone.
-# No credentials or real-provider endpoints belong in this file.
+# Strict provider-disabled configuration for local synthetic groundwork.
+# Live raw retention requires a separate explicit permitted profile.
 schema_version = 1
 
 [runtime]
@@ -16,5 +16,5 @@ kind = "platform_data"
 relative = "experimental-eew/groundwork-capture"
 
 [provider]
-# Enabling this is rejected: this milestone has no authorized provider adapter.
+# No endpoint is present, so this configuration can never connect externally.
 enabled = false

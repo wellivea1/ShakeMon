@@ -118,16 +118,16 @@ impl SourceIdentity {
     }
 }
 
-/// A non-zero record sequence within one transport session.
+/// An exact record sequence within one transport session.
+///
+/// Zero is valid because transport protocols such as SeedLink use it for
+/// rollover and explicit sequence-reset observations.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct RecordSequence(u64);
 
 impl RecordSequence {
-    /// Validates a transport sequence number.
-    pub fn new(value: u64) -> Result<Self, DomainError> {
-        if value == 0 {
-            return Err(DomainError::InvalidSequence);
-        }
+    /// Constructs an exact unsigned transport sequence number.
+    pub const fn new(value: u64) -> Result<Self, DomainError> {
         Ok(Self(value))
     }
 
@@ -270,8 +270,8 @@ mod tests {
     }
 
     #[test]
-    fn sequence_is_non_zero() {
-        assert!(RecordSequence::new(0).is_err());
+    fn sequence_preserves_zero_and_positive_values() {
+        assert_eq!(RecordSequence::new(0).map(RecordSequence::get), Ok(0));
         assert_eq!(RecordSequence::new(1).map(RecordSequence::get), Ok(1));
     }
 

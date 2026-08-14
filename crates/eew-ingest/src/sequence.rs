@@ -37,6 +37,11 @@ pub enum SequenceDisposition {
         previous: u64,
         current: u64,
     },
+    /// The peer restarted its sequence at zero outside the v3 rollover boundary.
+    Reset {
+        previous: u64,
+        current: u64,
+    },
 }
 
 /// Bounded deterministic sequence state for one provider endpoint/protocol.
@@ -98,6 +103,11 @@ impl SequenceTracker {
             self.highest_by_station
                 .insert(station_id.to_owned(), current);
             return Ok(SequenceDisposition::LegacyV3Wrap { previous, current });
+        }
+        if current == 0 {
+            self.highest_by_station
+                .insert(station_id.to_owned(), current);
+            return Ok(SequenceDisposition::Reset { previous, current });
         }
         if current < previous {
             return Ok(SequenceDisposition::Reordered {
@@ -198,6 +208,30 @@ mod tests {
             SequenceDisposition::LegacyV3Wrap {
                 previous: 0x00ff_ffff,
                 current: 0
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_rollover_zero_is_an_explicit_reset() -> Result<(), SequenceError> {
+        let mut tracker = SequenceTracker::new(SeedLinkProtocol::V3, 1)?;
+        assert_eq!(
+            tracker.observe("FR_ABJF", 10)?,
+            SequenceDisposition::First { current: 10 }
+        );
+        assert_eq!(
+            tracker.observe("FR_ABJF", 0)?,
+            SequenceDisposition::Reset {
+                previous: 10,
+                current: 0
+            }
+        );
+        assert_eq!(
+            tracker.observe("FR_ABJF", 1)?,
+            SequenceDisposition::Contiguous {
+                previous: 0,
+                current: 1
             }
         );
         Ok(())

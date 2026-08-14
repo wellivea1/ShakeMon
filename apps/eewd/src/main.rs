@@ -11,7 +11,8 @@ use clap::Parser;
 use eew_capture::FilesystemCaptureStorage;
 use eew_core::{
     ConfigValidationContext, GroundworkPipeline, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
-    ValidatedConfig, build_groundwork_runtime, find_repository_root,
+    SeedLinkCaptureLimit, SystemClock, ValidatedConfig, build_groundwork_runtime,
+    find_repository_root, run_seedlink_capture,
 };
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -97,21 +98,76 @@ async fn run(cli: Cli) -> Result<()> {
     tracing::info!(
         component = "eewd",
         release_stage = RELEASE_STAGE_ID,
-        mode = if cli.dry_run { "dry_run" } else { "idle" },
+        mode = if cli.dry_run {
+            "dry_run"
+        } else if config.provider().is_enabled() {
+            "seedlink_capture"
+        } else {
+            "idle"
+        },
         experimental = true,
-        provider_connections_enabled = false,
+        provider_connections_enabled = config.provider().is_enabled(),
         warning_capability = false,
         queue_capacity = config.channel_capacity(),
-        "groundwork pipeline started; no earthquake detector or warning service exists"
+        "bounded experimental pipeline started; no earthquake detector or warning service exists"
     );
 
-    if !cli.dry_run {
+    let run_result = if cli.dry_run {
+        Ok(())
+    } else if let Some(profile) = config.provider().seedlink() {
+        let client = pipeline.client();
+        let clock = SystemClock::new();
+        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
+        let acquisition = run_seedlink_capture(
+            profile,
+            &client,
+            &clock,
+            SeedLinkCaptureLimit::continuous(),
+            shutdown_receiver,
+            |event| match serde_json::to_string(event) {
+                Ok(event_json) => tracing::info!(
+                    component = "seedlink_capture",
+                    event_json,
+                    "SeedLink capture state changed"
+                ),
+                Err(error) => tracing::error!(
+                    component = "seedlink_capture",
+                    error_category = "event_serialization",
+                    error = %error,
+                    "could not serialize SeedLink capture event"
+                ),
+            },
+        );
+        tokio::pin!(acquisition);
+        let result = tokio::select! {
+            result = &mut acquisition => result,
+            signal = tokio::signal::ctrl_c() => {
+                signal.context("wait for shutdown signal")?;
+                let _previous_shutdown = shutdown_sender.send_replace(true);
+                acquisition.as_mut().await
+            }
+        };
+        result
+            .map(|summary| {
+                tracing::info!(
+                    component = "seedlink_capture",
+                    captured_frames = summary.captured_frames,
+                    skipped_overlaps = summary.skipped_overlaps,
+                    reconnects_scheduled = summary.reconnects_scheduled,
+                    termination = ?summary.termination,
+                    "SeedLink acquisition stopped"
+                );
+            })
+            .map_err(anyhow::Error::from)
+    } else {
         tokio::signal::ctrl_c()
             .await
-            .context("wait for shutdown signal")?;
-    }
+            .context("wait for shutdown signal")
+    };
 
-    let health = pipeline.shutdown().await?;
+    let shutdown_result = pipeline.shutdown().await;
+    run_result?;
+    let health = shutdown_result?;
     tracing::info!(
         component = "eewd",
         release_stage = RELEASE_STAGE_ID,

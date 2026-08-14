@@ -129,7 +129,7 @@ impl ReconnectSchedule {
         }
     }
 
-    /// A fully negotiated session resets the consecutive-failure budget.
+    /// A session that durably captured a frame resets the consecutive-failure budget.
     pub fn record_success(&mut self) {
         self.attempts = 0;
     }

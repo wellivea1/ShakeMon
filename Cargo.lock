@@ -360,6 +360,8 @@ version = "0.1.0"
 dependencies = [
  "eew-capture",
  "eew-domain",
+ "eew-ingest",
+ "miniseed-rs",
  "proptest",
  "serde",
  "serde_json",
@@ -409,11 +411,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "eew-capture",
  "eew-core",
  "eew-domain",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -424,6 +428,7 @@ dependencies = [
  "clap",
  "eew-capture",
  "eew-core",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
