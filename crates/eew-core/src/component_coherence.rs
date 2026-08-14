@@ -1493,10 +1493,12 @@ mod tests {
                 )
             })
             .collect::<VecDeque<_>>();
-        assert!(matches!(
-            calculate_correlations(&tiny)?,
-            Calculation::Available(_)
-        ));
+        let Calculation::Available(tiny_metrics) = calculate_correlations(&tiny)? else {
+            return Err("orthogonal tiny-amplitude correlations unavailable".into());
+        };
+        for pair in tiny_metrics.pairs {
+            assert!(pair.centered_zero_lag_correlation.abs() <= 5.0e-15);
+        }
         Ok(())
     }
 
