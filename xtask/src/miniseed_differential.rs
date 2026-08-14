@@ -1222,6 +1222,14 @@ fn compare_accepted(
             "extra_headers",
             admitted.extra_headers() == extra_headers.as_deref(),
         )?;
+    } else {
+        compare_v2_quality(
+            case_id,
+            admitted,
+            *flags,
+            *publication_version,
+            extra_headers.as_deref(),
+        )?;
     }
 
     let official_next = end_time_unix_nanos
@@ -1232,6 +1240,85 @@ fn compare_accepted(
         "expected_next_sample_time",
         admitted.expected_next_sample_time_utc().unix_nanos() == official_next,
     )?;
+    Ok(())
+}
+
+fn compare_v2_quality(
+    case_id: &str,
+    admitted: &AdmittedMiniSeedRecord,
+    official_flags: u8,
+    official_publication_version: u8,
+    official_extra_headers: Option<&str>,
+) -> Result<(), TaskError> {
+    let quality = admitted.timing_quality();
+    let expected_flags = (quality.activity_flags & 0x01)
+        | if quality.data_quality_flags & 0x80 == 0 {
+            0
+        } else {
+            0x02
+        }
+        | if quality.io_clock_flags & 0x20 == 0 {
+            0
+        } else {
+            0x04
+        };
+    require_match(case_id, "v2_mapped_flags", expected_flags == official_flags)?;
+
+    let expected_publication_version = match admitted.data_quality_indicator() {
+        Some('R') => 1,
+        Some('D') => 2,
+        Some('Q') => 3,
+        Some('M') => 4,
+        _ => 0,
+    };
+    require_match(
+        case_id,
+        "v2_mapped_publication_version",
+        expected_publication_version == official_publication_version,
+    )?;
+
+    let extra_text = official_extra_headers.ok_or_else(|| {
+        differential(format!(
+            "official libmseed omitted v2 quality headers for {case_id}"
+        ))
+    })?;
+    let extra: Value = serde_json::from_str(extra_text).map_err(|error| {
+        differential(format!(
+            "parse official v2 quality headers for {case_id}: {error}"
+        ))
+    })?;
+    let observed_quality = extra.pointer("/FDSN/Time/Quality").and_then(Value::as_u64);
+    let expected_quality = quality.timing_quality_percent.map(u64::from);
+    require_match(
+        case_id,
+        "v2_timing_quality_percent",
+        observed_quality == expected_quality,
+    )?;
+
+    let correction_bytes: [u8; 4] = admitted
+        .raw_record()
+        .get(40..44)
+        .ok_or_else(|| differential(format!("v2 time correction is missing for {case_id}")))?
+        .try_into()
+        .map_err(|_| differential(format!("v2 time correction is truncated for {case_id}")))?;
+    let correction_units = i32::from_be_bytes(correction_bytes);
+    let observed_correction = extra
+        .pointer("/FDSN/Time/Correction")
+        .and_then(Value::as_f64);
+    if correction_units == 0 {
+        require_match(
+            case_id,
+            "v2_fixed_time_correction",
+            observed_correction.is_none(),
+        )?;
+    } else {
+        let expected_correction = f64::from(correction_units) / 10_000.0;
+        require_match(
+            case_id,
+            "v2_fixed_time_correction",
+            observed_correction.map(f64::to_bits) == Some(expected_correction.to_bits()),
+        )?;
+    }
     Ok(())
 }
 
