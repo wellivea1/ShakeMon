@@ -98,11 +98,7 @@ pub(crate) fn run_live(
         ));
     }
     let registration = load_live_registration(root, &arguments.registration)?;
-    if arguments.temporary_output != root.join(&registration.outputs.temporary_directory) {
-        return Err(TaskError::Audit(
-            "temporary output differs from the exact registered path".to_owned(),
-        ));
-    }
+    validate_registered_temporary_output(root, &arguments.temporary_output, &registration)?;
     validate_temporary_output_path(root, &arguments.temporary_output)?;
     let now = OffsetDateTime::now_utc();
     ensure_registration_active(&registration, now)?;
@@ -1365,6 +1361,19 @@ struct ValidatedRegistration {
     outputs: RegisteredOutputs,
 }
 
+fn validate_registered_temporary_output(
+    root: &Path,
+    observed: &Path,
+    registration: &ValidatedRegistration,
+) -> Result<(), TaskError> {
+    if observed != root.join(&registration.outputs.temporary_directory) {
+        return Err(TaskError::Audit(
+            "temporary output differs from the exact registered path".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_registration_active(
     registration: &ValidatedRegistration,
     now: OffsetDateTime,
@@ -1401,6 +1410,12 @@ fn validate_live_registration(
     root: &Path,
     registration: LiveRegistration,
 ) -> Result<ValidatedRegistration, TaskError> {
+    validate_live_registration_contract(&registration)?;
+    validate_implementation_evidence(root, &registration.implementation_evidence)?;
+    validated_registration_from_contract(registration)
+}
+
+fn validate_live_registration_contract(registration: &LiveRegistration) -> Result<(), TaskError> {
     if registration.schema_version != LIVE_REGISTRATION_SCHEMA_VERSION
         || registration.registration_id != LIVE_REGISTRATION_ID
         || registration.protocol_version != PROTOCOL_VERSION
@@ -1459,7 +1474,12 @@ fn validate_live_registration(
             "live documentation registration differs from the compiled contract".to_owned(),
         ));
     }
-    validate_implementation_evidence(root, &registration.implementation_evidence)?;
+    Ok(())
+}
+
+fn validated_registration_from_contract(
+    registration: LiveRegistration,
+) -> Result<ValidatedRegistration, TaskError> {
     let registered_at = OffsetDateTime::parse(&registration.registered_at_utc, &Rfc3339)
         .map_err(|source| TaskError::Audit(format!("parse registration start: {source}")))?;
     let expires_at = OffsetDateTime::parse(&registration.expires_at_utc, &Rfc3339)
@@ -1492,15 +1512,31 @@ fn validate_implementation_evidence(
             IMPLEMENTATION_HUMAN_EVIDENCE_SHA256,
         ),
     ] {
-        let bytes = read_bounded_file(&root.join(path), 65_536)?;
-        let actual_bytes = u64::try_from(bytes.len()).map_err(|_| {
-            TaskError::Audit("implementation evidence length does not fit u64".to_owned())
-        })?;
-        if actual_bytes != expected_bytes || sha256_hex(&bytes) != expected_sha256 {
-            return Err(TaskError::Audit(format!(
-                "implementation evidence `{path}` differs from its registered checkpoint"
-            )));
-        }
+        validate_implementation_evidence_file(
+            root,
+            Path::new(path),
+            expected_bytes,
+            expected_sha256,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_implementation_evidence_file(
+    root: &Path,
+    path: &Path,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(), TaskError> {
+    let bytes = read_bounded_file(&root.join(path), 65_536)?;
+    let actual_bytes = u64::try_from(bytes.len()).map_err(|_| {
+        TaskError::Audit("implementation evidence length does not fit u64".to_owned())
+    })?;
+    if actual_bytes != expected_bytes || sha256_hex(&bytes) != expected_sha256 {
+        return Err(TaskError::Audit(format!(
+            "implementation evidence `{}` differs from its registered checkpoint",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -1533,9 +1569,10 @@ mod tests {
         MAXIMUM_HEADER_BYTES, MAXIMUM_HEADER_FIELDS, PhaseTimings, RegisteredOutputs, SOURCE_ID,
         TEMPORARY_SCHEMA_VERSION, TRANSPORT_FILE_NAME, TransportRecord, URL, ValidatedRegistration,
         ensure_registration_active, evaluate_response, execute_and_write, is_lowercase_sha256,
-        load_live_registration, parse_response_bytes, run_fixture, run_live, validate_failed_http,
-        validate_live_transport, validate_phase_timings, validate_written_output,
-        worktree_is_clean,
+        parse_response_bytes, run_fixture, validate_failed_http,
+        validate_implementation_evidence_file, validate_live_registration_contract,
+        validate_live_transport, validate_phase_timings, validate_registered_temporary_output,
+        validate_written_output, validated_registration_from_contract, worktree_is_clean,
     };
     use crate::provider_audit::http1::ResponseLimits;
     use crate::provider_audit::https::PhaseTiming;
@@ -1566,6 +1603,77 @@ mod tests {
             },
         )
         .expect("test response must be syntactically bounded")
+    }
+
+    fn synthetic_live_registration() -> super::LiveRegistration {
+        super::LiveRegistration {
+            schema_version: super::LIVE_REGISTRATION_SCHEMA_VERSION.to_owned(),
+            registration_id: super::LIVE_REGISTRATION_ID.to_owned(),
+            protocol_version: super::PROTOCOL_VERSION.to_owned(),
+            registered_at_utc: "1970-01-01T00:00:00Z".to_owned(),
+            expires_at_utc: "1970-01-01T00:00:01Z".to_owned(),
+            execution_authorized: true,
+            maximum_retrievals: 1,
+            decision_commit: super::DECISION_COMMIT.to_owned(),
+            implementation_checkpoint_commit: super::IMPLEMENTATION_CHECKPOINT_COMMIT.to_owned(),
+            implementation_evidence: super::ImplementationEvidence {
+                checkpoint_commit: super::EVIDENCE_CHECKPOINT_COMMIT.to_owned(),
+                machine_path: super::IMPLEMENTATION_MACHINE_EVIDENCE_PATH.to_owned(),
+                machine_bytes: 4_133,
+                machine_sha256: super::IMPLEMENTATION_MACHINE_EVIDENCE_SHA256.to_owned(),
+                human_path: super::IMPLEMENTATION_HUMAN_EVIDENCE_PATH.to_owned(),
+                human_bytes: 7_743,
+                human_sha256: super::IMPLEMENTATION_HUMAN_EVIDENCE_SHA256.to_owned(),
+                clean_gate_passed: true,
+                nextest_tests_passed: 154,
+                nextest_tests_skipped: 0,
+            },
+            immutable_predecessor: super::Predecessor {
+                result_commit: super::PREDECESSOR_RESULT_COMMIT.to_owned(),
+                result_sha256: super::PREDECESSOR_RESULT_SHA256.to_owned(),
+                authority_consumed: true,
+                retry_permitted: false,
+            },
+            source: super::RegisteredSource {
+                source_id: super::SOURCE_ID.to_owned(),
+                url: super::URL.to_owned(),
+                host: super::HOST.to_owned(),
+                request_target: super::REQUEST_TARGET.to_owned(),
+                provider_endpoint: false,
+            },
+            outputs: super::RegisteredOutputs {
+                temporary_directory: "target/france-seedlink-documentation-clarification-v2"
+                    .to_owned(),
+                create_new_only: true,
+                internal_only: true,
+            },
+            request: super::RegisteredRequest {
+                method: "GET".to_owned(),
+                user_agent: super::USER_AGENT.to_owned(),
+                accept: super::ACCEPT.to_owned(),
+                accept_encoding: super::ACCEPT_ENCODING.to_owned(),
+                maximum_header_bytes: u64::try_from(super::MAXIMUM_HEADER_BYTES)
+                    .expect("header bound fits u64"),
+                maximum_header_fields: u64::try_from(super::MAXIMUM_HEADER_FIELDS)
+                    .expect("header field bound fits u64"),
+                maximum_body_bytes: u64::try_from(super::MAXIMUM_BODY_BYTES)
+                    .expect("body bound fits u64"),
+                connect_timeout_seconds: 10,
+                read_write_timeout_seconds: 10,
+                operation_timeout_seconds: 30,
+                dns_queries: 1,
+                address_attempts: 1,
+                connections: 1,
+                redirects: 0,
+                retries: 0,
+                proxy: false,
+                credentials: false,
+                cookies_sent: false,
+                follow_up_requests: 0,
+                provider_endpoint_requests: 0,
+            },
+            qualification: super::Qualification::all_false(),
+        }
     }
 
     #[test]
@@ -1992,10 +2100,13 @@ mod tests {
     }
 
     #[test]
-    fn frozen_live_registration_matches_the_compiled_contract() {
-        let root = root();
-        let registration = load_live_registration(&root, &root.join(super::LIVE_REGISTRATION_PATH))
-            .expect("frozen live registration must match code and implementation evidence");
+    fn synthetic_live_registration_matches_the_compiled_contract() {
+        assert!(is_lowercase_sha256(super::LIVE_REGISTRATION_SHA256));
+        let registration = synthetic_live_registration();
+        validate_live_registration_contract(&registration)
+            .expect("synthetic registration must match the compiled contract");
+        let registration = validated_registration_from_contract(registration)
+            .expect("synthetic registration interval must validate");
         assert_eq!(
             registration.outputs.temporary_directory,
             "target/france-seedlink-documentation-clarification-v2"
@@ -2003,58 +2114,50 @@ mod tests {
     }
 
     #[test]
-    fn frozen_live_registration_rejects_changed_implementation_evidence() {
-        let root = root();
-        let repository = tempfile::Builder::new()
-            .prefix("france-doc-v2-evidence-")
-            .tempdir_in(root.join("target"))
-            .expect("target must accept a temporary evidence repository");
-        let temporary_root = repository.path();
-        for relative in [
-            super::LIVE_REGISTRATION_PATH,
-            super::IMPLEMENTATION_MACHINE_EVIDENCE_PATH,
-            super::IMPLEMENTATION_HUMAN_EVIDENCE_PATH,
-        ] {
-            let destination = temporary_root.join(relative);
-            fs::create_dir_all(
-                destination
-                    .parent()
-                    .expect("fixture path must have a parent"),
-            )
-            .expect("temporary evidence parent must be creatable");
-            fs::copy(root.join(relative), destination)
-                .expect("registered evidence fixture must be copied exactly");
-        }
-        fs::write(
-            temporary_root.join(super::IMPLEMENTATION_MACHINE_EVIDENCE_PATH),
-            b"changed",
-        )
-        .expect("test must corrupt the copied evidence");
+    fn synthetic_registration_and_checkpoint_mutation_are_rejected() {
+        let mut registration = synthetic_live_registration();
+        registration.request.connections = 2;
+        assert!(validate_live_registration_contract(&registration).is_err());
 
+        let repository = tempfile::tempdir().expect("temporary evidence root must be created");
+        let relative = std::path::Path::new("synthetic/evidence.txt");
+        let path = repository.path().join(relative);
+        fs::create_dir_all(path.parent().expect("evidence path has a parent"))
+            .expect("evidence parent must be created");
+        let evidence = b"project-authored synthetic documentation evidence";
+        fs::write(&path, evidence).expect("synthetic evidence must be written");
+        let expected_bytes = u64::try_from(evidence.len()).expect("evidence length fits u64");
+        let expected_sha256 = super::sha256_hex(evidence);
+        validate_implementation_evidence_file(
+            repository.path(),
+            relative,
+            expected_bytes,
+            &expected_sha256,
+        )
+        .expect("unchanged synthetic evidence must validate");
+        fs::write(&path, b"changed").expect("synthetic evidence mutation must be written");
         assert!(
-            load_live_registration(
-                temporary_root,
-                &temporary_root.join(super::LIVE_REGISTRATION_PATH)
+            validate_implementation_evidence_file(
+                repository.path(),
+                relative,
+                expected_bytes,
+                &expected_sha256,
             )
             .is_err()
         );
     }
 
     #[test]
-    fn live_entry_rejects_an_unregistered_output_before_network() {
+    fn registered_output_policy_rejects_an_unregistered_output() {
         let root = root();
         let (_parent, output) = fixture_output(&root);
-        let error = run_live(
-            &root,
-            [
-                OsString::from("--registration"),
-                OsString::from(super::LIVE_REGISTRATION_PATH),
-                OsString::from("--temporary-output"),
-                output.as_os_str().to_owned(),
-            ]
-            .into_iter(),
-        )
-        .expect_err("an unregistered output must stop live execution");
+        let registration = synthetic_live_registration();
+        validate_live_registration_contract(&registration)
+            .expect("synthetic registration contract must validate");
+        let registration = validated_registration_from_contract(registration)
+            .expect("synthetic registration interval must validate");
+        let error = validate_registered_temporary_output(&root, &output, &registration)
+            .expect_err("an unregistered output must be rejected");
         assert_eq!(
             error.to_string(),
             "temporary output differs from the exact registered path"

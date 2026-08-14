@@ -599,6 +599,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+fn sha256_canonical_lf_text(bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'\r' && bytes.get(cursor + 1) == Some(&b'\n') {
+            digest.update(b"\n");
+            cursor += 2;
+        } else {
+            digest.update([bytes[cursor]]);
+            cursor += 1;
+        }
+    }
+    hex::encode(digest.finalize())
+}
+
 fn differential(message: impl Into<String>) -> TaskError {
     TaskError::Differential(message.into())
 }
@@ -690,7 +705,7 @@ fn observe(
         schema: SNAPSHOT_SCHEMA.to_owned(),
         corpus_id: CORPUS_ID.to_owned(),
         manifest_sha256: sha256_hex(&manifest_bytes),
-        oracle_source_sha256: sha256_hex(&oracle_source),
+        oracle_source_sha256: sha256_canonical_lf_text(&oracle_source),
         library_name: LIBMSEED_NAME.to_owned(),
         library_version: LIBMSEED_VERSION.to_owned(),
         library_tag: LIBMSEED_TAG.to_owned(),
@@ -848,7 +863,7 @@ fn validate_snapshot(
         ));
     }
     let source = read_bounded(&root.join(ORACLE_SOURCE_RELATIVE), 1024 * 1024)?;
-    if snapshot.oracle_source_sha256 != sha256_hex(&source) {
+    if snapshot.oracle_source_sha256 != sha256_canonical_lf_text(&source) {
         return Err(differential(
             "official observation snapshot does not match the tracked oracle source",
         ));
@@ -1410,7 +1425,19 @@ fn print_verdict(
 mod tests {
     use std::ffi::OsString;
 
-    use super::{LIBMSEED_COMMIT, Relation, case_definitions, parse_external_options, sha256_hex};
+    use super::{
+        LIBMSEED_COMMIT, Relation, case_definitions, parse_external_options,
+        sha256_canonical_lf_text, sha256_hex,
+    };
+
+    #[test]
+    fn oracle_source_hash_is_checkout_line_ending_independent() {
+        let lf = b"first line\nsecond line\n";
+        let crlf = b"first line\r\nsecond line\r\n";
+        assert_eq!(sha256_canonical_lf_text(lf), sha256_hex(lf));
+        assert_eq!(sha256_canonical_lf_text(crlf), sha256_hex(lf));
+        assert_ne!(sha256_hex(crlf), sha256_hex(lf));
+    }
 
     #[test]
     fn generated_case_ids_and_bytes_are_unique() -> Result<(), crate::TaskError> {
