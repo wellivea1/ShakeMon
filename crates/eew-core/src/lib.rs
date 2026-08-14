@@ -4,6 +4,7 @@
 //! capability exists in this crate.
 
 mod acquisition;
+mod causal_filter;
 mod clock;
 mod components;
 mod config;
@@ -19,6 +20,17 @@ mod waveform_health;
 pub use acquisition::{
     AcquisitionError, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary,
     SeedLinkCaptureTermination, WaveformObservation, run_seedlink_capture,
+};
+pub use causal_filter::{
+    BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,
+    CausalPassbandAnalyzer, CausalPassbandAvailability, CausalPassbandBasis, CausalPassbandChannel,
+    CausalPassbandChannelSummary, CausalPassbandComponentWindow,
+    CausalPassbandComponentWindowSummary, CausalPassbandConfig, CausalPassbandDesign,
+    CausalPassbandError, CausalPassbandFrequencyResponse, CausalPassbandSamples,
+    CausalPassbandStatistics, MAX_FILTER_CUTOFF_HZ, MAX_FILTER_SAMPLES_PER_RECORD,
+    MAX_FILTER_WARMUP_NANOS, PASSBAND_LOOKAHEAD_SAMPLES, PASSBAND_SECTION_ORDER,
+    PASSBAND_TOTAL_ORDER, PassbandContinuity, PassbandResetReason, PassbandUnavailableReason,
+    PassbandValidity, SecondOrderSectionCoefficients,
 };
 pub use clock::{Clock, ClockError, ClockReading, ManualClock, SystemClock};
 pub use components::{

@@ -1,0 +1,1995 @@
+//! Stable bounded causal passband filtering over typed sensitivity-scaled samples.
+//!
+//! This boundary applies two explicit second-order Butterworth sections in
+//! high-pass then low-pass order using direct-form II transposed state. It has
+//! zero lookahead, preserves original records, and never claims instrument-
+//! response removal. Cutoffs and warmup are caller supplied and versioned.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use eew_domain::{ContentHash, EndpointId, ProviderId};
+use eew_ingest::DEFAULT_MAX_MINISEED_SAMPLES;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::{
+    AssembledComponentWindow, ComponentRecordSummary, HealthAssessedComponentWindowSummary,
+    HealthUseRecommendation, InstrumentSensitivityBasis, MetadataContinuity, NonPhysicalReason,
+    NormalizedWaveformRecord, PhysicalSampleState, PhysicalUnit, RateContinuity, SampleContinuity,
+    SessionContinuity, WaveformHealthLevel,
+};
+
+pub const CAUSAL_PASSBAND_FILTER_IDENTITY: &str = "eew-core/causal-butterworth-passband/1";
+pub const CAUSAL_PASSBAND_REFERENCE_IDENTITY: &str = "scipy.signal.butter+sosfilt+sosfreqz/1.18.0";
+pub const BUTTERWORTH_Q: f64 = core::f64::consts::FRAC_1_SQRT_2;
+pub const PASSBAND_SECTION_ORDER: usize = 2;
+pub const PASSBAND_TOTAL_ORDER: usize = 4;
+pub const PASSBAND_LOOKAHEAD_SAMPLES: usize = 0;
+pub const MAX_FILTER_CUTOFF_HZ: f64 = 1_000_000.0;
+pub const MAX_FILTER_WARMUP_NANOS: u64 = 86_400_000_000_000;
+pub const MAX_FILTER_SAMPLES_PER_RECORD: usize = 16_777_216;
+
+/// Explicit caller-owned filter and resource configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CausalPassbandConfig {
+    high_pass_hz: f64,
+    low_pass_hz: f64,
+    warmup_duration_nanos: u64,
+    max_tracked_streams: usize,
+    max_samples_per_record: usize,
+}
+
+impl CausalPassbandConfig {
+    pub fn new(
+        high_pass_hz: f64,
+        low_pass_hz: f64,
+        warmup_duration_nanos: u64,
+        max_tracked_streams: usize,
+        max_samples_per_record: usize,
+    ) -> Result<Self, CausalPassbandError> {
+        if !high_pass_hz.is_finite()
+            || !(f64::MIN_POSITIVE..=MAX_FILTER_CUTOFF_HZ).contains(&high_pass_hz)
+        {
+            return Err(CausalPassbandError::InvalidConfig {
+                reason: "high-pass cutoff must be finite, positive, and at most 1 MHz",
+            });
+        }
+        if !low_pass_hz.is_finite()
+            || !(f64::MIN_POSITIVE..=MAX_FILTER_CUTOFF_HZ).contains(&low_pass_hz)
+        {
+            return Err(CausalPassbandError::InvalidConfig {
+                reason: "low-pass cutoff must be finite, positive, and at most 1 MHz",
+            });
+        }
+        if high_pass_hz >= low_pass_hz {
+            return Err(CausalPassbandError::InvalidConfig {
+                reason: "high-pass cutoff must be below low-pass cutoff",
+            });
+        }
+        if !(1_000_000..=MAX_FILTER_WARMUP_NANOS).contains(&warmup_duration_nanos) {
+            return Err(CausalPassbandError::InvalidConfig {
+                reason: "warmup duration must be between 1 ms and 24 h",
+            });
+        }
+        if !(1..=300_000).contains(&max_tracked_streams) {
+            return Err(CausalPassbandError::InvalidConfig {
+                reason: "tracked-stream capacity must be between 1 and 300,000",
+            });
+        }
+        if !(1..=MAX_FILTER_SAMPLES_PER_RECORD).contains(&max_samples_per_record) {
+            return Err(CausalPassbandError::InvalidConfig {
+                reason: "per-record sample capacity must be between 1 and 16,777,216",
+            });
+        }
+        Ok(Self {
+            high_pass_hz,
+            low_pass_hz,
+            warmup_duration_nanos,
+            max_tracked_streams,
+            max_samples_per_record,
+        })
+    }
+
+    /// A bounded reference configuration for callers that explicitly select
+    /// their cutoffs and warmup.
+    pub fn bounded(
+        high_pass_hz: f64,
+        low_pass_hz: f64,
+        warmup_duration_nanos: u64,
+    ) -> Result<Self, CausalPassbandError> {
+        Self::new(
+            high_pass_hz,
+            low_pass_hz,
+            warmup_duration_nanos,
+            3_072,
+            DEFAULT_MAX_MINISEED_SAMPLES,
+        )
+    }
+
+    #[must_use]
+    pub const fn high_pass_hz(self) -> f64 {
+        self.high_pass_hz
+    }
+
+    #[must_use]
+    pub const fn low_pass_hz(self) -> f64 {
+        self.low_pass_hz
+    }
+
+    #[must_use]
+    pub const fn warmup_duration_nanos(self) -> u64 {
+        self.warmup_duration_nanos
+    }
+
+    #[must_use]
+    pub const fn max_tracked_streams(self) -> usize {
+        self.max_tracked_streams
+    }
+
+    #[must_use]
+    pub const fn max_samples_per_record(self) -> usize {
+        self.max_samples_per_record
+    }
+}
+
+/// One normalized second-order-section row in SciPy SOS order.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct SecondOrderSectionCoefficients {
+    pub b0: f64,
+    pub b1: f64,
+    pub b2: f64,
+    pub a0: f64,
+    pub a1: f64,
+    pub a2: f64,
+}
+
+impl SecondOrderSectionCoefficients {
+    #[must_use]
+    pub const fn as_sos_row(self) -> [f64; 6] {
+        [self.b0, self.b1, self.b2, self.a0, self.a1, self.a2]
+    }
+
+    fn is_finite(self) -> bool {
+        self.as_sos_row().into_iter().all(f64::is_finite)
+    }
+
+    fn is_stable(self) -> bool {
+        self.a0.to_bits() == 1.0_f64.to_bits()
+            && self.a2.abs() < 1.0
+            && 1.0 + self.a1 + self.a2 > 0.0
+            && 1.0 - self.a1 + self.a2 > 0.0
+    }
+}
+
+/// Exact two-section design derived for one admitted sample rate.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CausalPassbandDesign {
+    pub sample_rate_hz: f64,
+    pub high_pass_hz: f64,
+    pub low_pass_hz: f64,
+    pub q: f64,
+    pub order_per_section: usize,
+    pub total_order: usize,
+    pub high_pass: SecondOrderSectionCoefficients,
+    pub low_pass: SecondOrderSectionCoefficients,
+    pub section_order: [&'static str; 2],
+    pub direct_form: &'static str,
+    pub stable: bool,
+    pub lookahead_samples: usize,
+    pub constant_group_delay_samples: Option<usize>,
+}
+
+impl CausalPassbandDesign {
+    pub fn for_sample_rate(
+        config: CausalPassbandConfig,
+        sample_rate_hz: f64,
+    ) -> Result<Self, PassbandUnavailableReason> {
+        if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+            return Err(PassbandUnavailableReason::InvalidSampleRate {
+                observed_hz: sample_rate_hz,
+            });
+        }
+        let nyquist_hz = sample_rate_hz / 2.0;
+        if config.low_pass_hz >= nyquist_hz {
+            return Err(PassbandUnavailableReason::LowPassAtOrAboveNyquist {
+                low_pass_hz: config.low_pass_hz,
+                sample_rate_hz,
+                nyquist_hz,
+            });
+        }
+        let high_pass = design_section(config.high_pass_hz, sample_rate_hz, true)?;
+        let low_pass = design_section(config.low_pass_hz, sample_rate_hz, false)?;
+        let stable = high_pass.is_stable() && low_pass.is_stable();
+        if !stable {
+            return Err(PassbandUnavailableReason::UnstableDerivedCoefficients);
+        }
+        Ok(Self {
+            sample_rate_hz,
+            high_pass_hz: config.high_pass_hz,
+            low_pass_hz: config.low_pass_hz,
+            q: BUTTERWORTH_Q,
+            order_per_section: PASSBAND_SECTION_ORDER,
+            total_order: PASSBAND_TOTAL_ORDER,
+            high_pass,
+            low_pass,
+            section_order: ["high_pass", "low_pass"],
+            direct_form: "direct_form_ii_transposed",
+            stable,
+            lookahead_samples: PASSBAND_LOOKAHEAD_SAMPLES,
+            constant_group_delay_samples: None,
+        })
+    }
+
+    pub fn response_at(
+        self,
+        frequency_hz: f64,
+    ) -> Result<CausalPassbandFrequencyResponse, CausalPassbandError> {
+        if !frequency_hz.is_finite()
+            || frequency_hz < 0.0
+            || frequency_hz > self.sample_rate_hz / 2.0
+        {
+            return Err(CausalPassbandError::InvalidFrequencyResponseQuery {
+                frequency_hz,
+                sample_rate_hz: self.sample_rate_hz,
+            });
+        }
+        let omega = 2.0 * core::f64::consts::PI * frequency_hz / self.sample_rate_hz;
+        let z1 = Complex::new(omega.cos(), -omega.sin());
+        let z2 = z1.multiply(z1);
+        let high = section_response(self.high_pass, z1, z2)?;
+        let low = section_response(self.low_pass, z1, z2)?;
+        let response = high.multiply(low);
+        Ok(CausalPassbandFrequencyResponse {
+            frequency_hz,
+            magnitude: response.magnitude(),
+            phase_radians: response.imaginary.atan2(response.real),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CausalPassbandFrequencyResponse {
+    pub frequency_hz: f64,
+    pub magnitude: f64,
+    pub phase_radians: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Complex {
+    real: f64,
+    imaginary: f64,
+}
+
+impl Complex {
+    const fn new(real: f64, imaginary: f64) -> Self {
+        Self { real, imaginary }
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self::new(self.real + other.real, self.imaginary + other.imaginary)
+    }
+
+    fn multiply(self, other: Self) -> Self {
+        Self::new(
+            self.real * other.real - self.imaginary * other.imaginary,
+            self.real * other.imaginary + self.imaginary * other.real,
+        )
+    }
+
+    fn scale(self, value: f64) -> Self {
+        Self::new(self.real * value, self.imaginary * value)
+    }
+
+    fn divide(self, denominator: Self) -> Option<Self> {
+        let norm =
+            denominator.real * denominator.real + denominator.imaginary * denominator.imaginary;
+        if !norm.is_finite() || norm.to_bits() == 0.0_f64.to_bits() {
+            return None;
+        }
+        Some(Self::new(
+            (self.real * denominator.real + self.imaginary * denominator.imaginary) / norm,
+            (self.imaginary * denominator.real - self.real * denominator.imaginary) / norm,
+        ))
+    }
+
+    fn magnitude(self) -> f64 {
+        self.real.hypot(self.imaginary)
+    }
+}
+
+fn design_section(
+    cutoff_hz: f64,
+    sample_rate_hz: f64,
+    high_pass: bool,
+) -> Result<SecondOrderSectionCoefficients, PassbandUnavailableReason> {
+    let omega = 2.0 * core::f64::consts::PI * cutoff_hz / sample_rate_hz;
+    let sine = omega.sin();
+    let cosine = omega.cos();
+    let alpha = sine / (2.0 * BUTTERWORTH_Q);
+    let a0 = 1.0 + alpha;
+    let inverse_a0 = 1.0 / a0;
+    let (b0, b1, b2) = if high_pass {
+        let base = (1.0 + cosine) / 2.0;
+        (base, -(1.0 + cosine), base)
+    } else {
+        let base = (1.0 - cosine) / 2.0;
+        (base, 1.0 - cosine, base)
+    };
+    let coefficients = SecondOrderSectionCoefficients {
+        b0: b0 * inverse_a0,
+        b1: b1 * inverse_a0,
+        b2: b2 * inverse_a0,
+        a0: 1.0,
+        a1: -2.0 * cosine * inverse_a0,
+        a2: (1.0 - alpha) * inverse_a0,
+    };
+    if !coefficients.is_finite() {
+        return Err(PassbandUnavailableReason::NonFiniteDerivedCoefficients);
+    }
+    Ok(coefficients)
+}
+
+fn section_response(
+    coefficients: SecondOrderSectionCoefficients,
+    z1: Complex,
+    z2: Complex,
+) -> Result<Complex, CausalPassbandError> {
+    let numerator = Complex::new(coefficients.b0, 0.0)
+        .add(z1.scale(coefficients.b1))
+        .add(z2.scale(coefficients.b2));
+    let denominator = Complex::new(coefficients.a0, 0.0)
+        .add(z1.scale(coefficients.a1))
+        .add(z2.scale(coefficients.a2));
+    numerator
+        .divide(denominator)
+        .filter(|value| value.real.is_finite() && value.imaginary.is_finite())
+        .ok_or(CausalPassbandError::NonFiniteFrequencyResponse)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum PassbandUnavailableReason {
+    PhysicalInputUnavailable {
+        detail: NonPhysicalReason,
+    },
+    InvalidSampleRate {
+        observed_hz: f64,
+    },
+    LowPassAtOrAboveNyquist {
+        low_pass_hz: f64,
+        sample_rate_hz: f64,
+        nyquist_hz: f64,
+    },
+    NonFiniteDerivedCoefficients,
+    UnstableDerivedCoefficients,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum PassbandResetReason {
+    AssemblerFirstObservation,
+    FilterStateMissing,
+    Gap { duration_nanos: u64 },
+    Overlap { duration_nanos: u64 },
+    ConflictingDuplicateSource,
+    MetadataEpochChanged,
+    MetadataSnapshotChanged,
+    SampleRateChanged,
+    ExactCoefficientRateChanged,
+    TransportSessionChanged,
+    PhysicalInputUnavailable,
+    PassbandUnavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PassbandContinuity {
+    FirstObserved,
+    Continuous,
+    Reset { reasons: Vec<PassbandResetReason> },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PassbandValidity {
+    pub required_warmup_samples: usize,
+    pub samples_before_record: usize,
+    pub samples_after_record: usize,
+    pub valid_from_sample_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CausalPassbandBasis {
+    pub method_identity: &'static str,
+    pub independent_reference_identity: &'static str,
+    pub config: CausalPassbandConfig,
+    pub design: CausalPassbandDesign,
+    pub input_basis: InstrumentSensitivityBasis,
+    pub metadata_epoch_sha256: ContentHash,
+    pub response_sha256: Option<ContentHash>,
+    pub response_removed: bool,
+    pub causal: bool,
+    pub lookahead_samples: usize,
+    pub constant_group_delay_samples: Option<usize>,
+    pub phase_semantics: &'static str,
+    pub initialization: &'static str,
+}
+
+/// Derived values are retained separately from every unchanged source record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CausalPassbandSamples {
+    unit: PhysicalUnit,
+    values: Vec<f64>,
+    basis: CausalPassbandBasis,
+}
+
+impl CausalPassbandSamples {
+    #[must_use]
+    pub const fn unit(&self) -> PhysicalUnit {
+        self.unit
+    }
+
+    #[must_use]
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
+
+    #[must_use]
+    pub const fn basis(&self) -> &CausalPassbandBasis {
+        &self.basis
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CausalPassbandAvailability {
+    Available { unit: PhysicalUnit },
+    Unavailable { reason: PassbandUnavailableReason },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CausalPassbandChannelSummary {
+    pub schema_version: &'static str,
+    pub filter_identity: &'static str,
+    pub capture_record_id: String,
+    pub canonical_source: String,
+    pub continuity: PassbandContinuity,
+    pub health_level: WaveformHealthLevel,
+    pub detection_recommendation: HealthUseRecommendation,
+    pub amplitude_recommendation: HealthUseRecommendation,
+    pub availability: CausalPassbandAvailability,
+    pub design: Option<CausalPassbandDesign>,
+    pub validity: Option<PassbandValidity>,
+    pub input_sample_count: usize,
+    pub output_sample_count: usize,
+    pub input_physical_value_sha256: Option<ContentHash>,
+    pub output_value_sha256: Option<ContentHash>,
+    pub original_record_retained: bool,
+    pub filtered_values_retained: bool,
+    pub sample_values_displayed: bool,
+    pub response_removed: bool,
+    pub experimental: bool,
+    pub warning_capability: bool,
+    pub qualification: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CausalPassbandChannel {
+    summary: CausalPassbandChannelSummary,
+    filtered: Option<CausalPassbandSamples>,
+}
+
+impl CausalPassbandChannel {
+    #[must_use]
+    pub const fn summary(&self) -> &CausalPassbandChannelSummary {
+        &self.summary
+    }
+
+    #[must_use]
+    pub const fn filtered(&self) -> Option<&CausalPassbandSamples> {
+        self.filtered.as_ref()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CausalPassbandComponentWindowSummary {
+    pub schema_version: &'static str,
+    pub filter_identity: &'static str,
+    pub config: CausalPassbandConfig,
+    pub health_assessed_window: HealthAssessedComponentWindowSummary,
+    pub channels: Vec<CausalPassbandChannelSummary>,
+    pub available_channels: usize,
+    pub unavailable_channels: usize,
+    pub channels_without_valid_samples: usize,
+    pub channels_with_valid_samples: usize,
+    pub original_records_retained: bool,
+    pub filtered_values_retained: bool,
+    pub sample_values_displayed: bool,
+    pub response_removed: bool,
+    pub experimental: bool,
+    pub warning_capability: bool,
+    pub qualification: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CausalPassbandComponentWindow {
+    channels: Vec<CausalPassbandChannel>,
+    summary: CausalPassbandComponentWindowSummary,
+}
+
+impl CausalPassbandComponentWindow {
+    #[must_use]
+    pub fn channels(&self) -> &[CausalPassbandChannel] {
+        &self.channels
+    }
+
+    #[must_use]
+    pub const fn summary(&self) -> &CausalPassbandComponentWindowSummary {
+        &self.summary
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CausalPassbandStatistics {
+    pub schema_version: &'static str,
+    pub input_windows: u64,
+    pub input_records: u64,
+    pub available_records: u64,
+    pub unavailable_records: u64,
+    pub records_without_valid_samples: u64,
+    pub records_with_valid_samples: u64,
+    pub state_resets: u64,
+    pub explicit_resets: u64,
+    pub overload_rejections: u64,
+    pub filtered_samples: u64,
+    pub tracked_streams: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Counters {
+    input_windows: u64,
+    input_records: u64,
+    available_records: u64,
+    unavailable_records: u64,
+    records_without_valid_samples: u64,
+    records_with_valid_samples: u64,
+    state_resets: u64,
+    explicit_resets: u64,
+    overload_rejections: u64,
+    filtered_samples: u64,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct StreamKey {
+    provider: ProviderId,
+    endpoint: EndpointId,
+    canonical_source: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SectionState {
+    s1: f64,
+    s2: f64,
+}
+
+impl SectionState {
+    fn run(&mut self, coefficients: SecondOrderSectionCoefficients, input: f64) -> f64 {
+        let output = self.s1 + coefficients.b0 * input;
+        self.s1 = self.s2 + coefficients.b1 * input - coefficients.a1 * output;
+        self.s2 = coefficients.b2 * input - coefficients.a2 * output;
+        output
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StreamFilterState {
+    design: CausalPassbandDesign,
+    high_pass: SectionState,
+    low_pass: SectionState,
+    processed_samples: usize,
+}
+
+impl StreamFilterState {
+    fn new(design: CausalPassbandDesign) -> Self {
+        Self {
+            design,
+            high_pass: SectionState::default(),
+            low_pass: SectionState::default(),
+            processed_samples: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum CausalPassbandError {
+    #[error("invalid causal passband configuration: {reason}")]
+    InvalidConfig { reason: &'static str },
+    #[error("component, health, and retained-record summaries disagree")]
+    WindowSummaryMismatch,
+    #[error("tracked causal-filter stream capacity {capacity} is full")]
+    TrackedStreamCapacityExceeded { capacity: usize },
+    #[error("record has {actual} samples; causal-filter maximum is {maximum}")]
+    SampleCapacityExceeded { actual: usize, maximum: usize },
+    #[error("non-finite causal-filter input at sample {sample_index}")]
+    NonFiniteInput { sample_index: usize },
+    #[error("non-finite causal-filter {stage} output at sample {sample_index}")]
+    NonFiniteOutput {
+        stage: &'static str,
+        sample_index: usize,
+    },
+    #[error("causal-filter sample arithmetic overflow")]
+    SampleArithmeticOverflow,
+    #[error("causal-filter time arithmetic overflow")]
+    TimeArithmeticOverflow,
+    #[error("causal-filter statistics counter overflow")]
+    CounterOverflow,
+    #[error("invalid frequency-response query {frequency_hz} Hz for {sample_rate_hz} Hz sampling")]
+    InvalidFrequencyResponseQuery {
+        frequency_hz: f64,
+        sample_rate_hz: f64,
+    },
+    #[error("non-finite causal-filter frequency response")]
+    NonFiniteFrequencyResponse,
+}
+
+/// Bounded per-stream causal passband state.
+#[derive(Clone, Debug)]
+pub struct CausalPassbandAnalyzer {
+    config: CausalPassbandConfig,
+    streams: BTreeMap<StreamKey, StreamFilterState>,
+    counters: Counters,
+}
+
+impl CausalPassbandAnalyzer {
+    #[must_use]
+    pub fn new(config: CausalPassbandConfig) -> Self {
+        Self {
+            config,
+            streams: BTreeMap::new(),
+            counters: Counters::default(),
+        }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> CausalPassbandConfig {
+        self.config
+    }
+
+    /// Filters one health-assessed component window atomically. The source
+    /// window is borrowed, so every original record remains caller-owned even
+    /// when processing fails.
+    pub fn process_window(
+        &mut self,
+        window: &AssembledComponentWindow,
+        health: &HealthAssessedComponentWindowSummary,
+    ) -> Result<CausalPassbandComponentWindow, CausalPassbandError> {
+        let mut prior_states = BTreeMap::new();
+        for record in window.records() {
+            let key = stream_key(record);
+            prior_states
+                .entry(key.clone())
+                .or_insert_with(|| self.streams.get(&key).cloned());
+        }
+        let prior_counters = self.counters.clone();
+        match self.process_window_inner(window, health) {
+            Ok(processed) => Ok(processed),
+            Err(error) => {
+                for (key, state) in prior_states {
+                    if let Some(state) = state {
+                        self.streams.insert(key, state);
+                    } else {
+                        self.streams.remove(&key);
+                    }
+                }
+                self.counters = prior_counters;
+                if matches!(
+                    error,
+                    CausalPassbandError::TrackedStreamCapacityExceeded { .. }
+                        | CausalPassbandError::SampleCapacityExceeded { .. }
+                ) {
+                    bump(&mut self.counters.overload_rejections)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Clears every causal filter delay and warmup counter.
+    pub fn reset(&mut self) -> Result<(), CausalPassbandError> {
+        let next = self
+            .counters
+            .explicit_resets
+            .checked_add(1)
+            .ok_or(CausalPassbandError::CounterOverflow)?;
+        self.streams.clear();
+        self.counters.explicit_resets = next;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn statistics(&self) -> CausalPassbandStatistics {
+        CausalPassbandStatistics {
+            schema_version: "eew.causal-passband.statistics/1",
+            input_windows: self.counters.input_windows,
+            input_records: self.counters.input_records,
+            available_records: self.counters.available_records,
+            unavailable_records: self.counters.unavailable_records,
+            records_without_valid_samples: self.counters.records_without_valid_samples,
+            records_with_valid_samples: self.counters.records_with_valid_samples,
+            state_resets: self.counters.state_resets,
+            explicit_resets: self.counters.explicit_resets,
+            overload_rejections: self.counters.overload_rejections,
+            filtered_samples: self.counters.filtered_samples,
+            tracked_streams: self.streams.len(),
+        }
+    }
+
+    fn process_window_inner(
+        &mut self,
+        window: &AssembledComponentWindow,
+        health: &HealthAssessedComponentWindowSummary,
+    ) -> Result<CausalPassbandComponentWindow, CausalPassbandError> {
+        if window.summary() != &health.component_window
+            || window.records().len() != window.summary().components.len()
+            || window.records().len() != health.channels.len()
+        {
+            return Err(CausalPassbandError::WindowSummaryMismatch);
+        }
+        let mut channels = Vec::with_capacity(window.records().len());
+        for ((record, component), channel_health) in window
+            .records()
+            .iter()
+            .zip(&window.summary().components)
+            .zip(&health.channels)
+        {
+            if component.normalization.capture_record_id != record.capture().record_id
+                || channel_health.capture_record_id != record.capture().record_id
+                || component.normalization.canonical_source != canonical_source(record)
+                || channel_health.canonical_source != canonical_source(record)
+            {
+                return Err(CausalPassbandError::WindowSummaryMismatch);
+            }
+            channels.push(self.process_record(record, component, channel_health)?);
+        }
+        let available_channels = channels
+            .iter()
+            .filter(|channel| channel.filtered.is_some())
+            .count();
+        let unavailable_channels = channels.len().saturating_sub(available_channels);
+        let channels_without_valid_samples = channels
+            .iter()
+            .filter(|channel| {
+                channel
+                    .summary
+                    .validity
+                    .as_ref()
+                    .is_some_and(|validity| validity.valid_from_sample_index.is_none())
+            })
+            .count();
+        let channels_with_valid_samples = channels
+            .iter()
+            .filter(|channel| {
+                channel
+                    .summary
+                    .validity
+                    .as_ref()
+                    .is_some_and(|validity| validity.valid_from_sample_index.is_some())
+            })
+            .count();
+        let channel_summaries = channels
+            .iter()
+            .map(|channel| channel.summary.clone())
+            .collect();
+        bump(&mut self.counters.input_windows)?;
+        let summary = CausalPassbandComponentWindowSummary {
+            schema_version: "eew.causal-passband-component-window.summary/1",
+            filter_identity: CAUSAL_PASSBAND_FILTER_IDENTITY,
+            config: self.config,
+            health_assessed_window: health.clone(),
+            channels: channel_summaries,
+            available_channels,
+            unavailable_channels,
+            channels_without_valid_samples,
+            channels_with_valid_samples,
+            original_records_retained: true,
+            filtered_values_retained: available_channels > 0,
+            sample_values_displayed: false,
+            response_removed: false,
+            experimental: true,
+            warning_capability: false,
+            qualification: "causal passband filtering of sensitivity-scaled samples only; not instrument-response removal, physical accuracy, scientific calibration, or operational qualification",
+        };
+        Ok(CausalPassbandComponentWindow { channels, summary })
+    }
+
+    fn process_record(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        component: &ComponentRecordSummary,
+        health: &crate::ChannelWaveformHealthSummary,
+    ) -> Result<CausalPassbandChannel, CausalPassbandError> {
+        let key = stream_key(record);
+        let sample_rate_hz = record.admitted_miniseed().effective_sample_rate_hz();
+        let had_state = self.streams.contains_key(&key);
+        let (mut continuity, reset_existing) =
+            filter_continuity(component, self.streams.get(&key), sample_rate_hz);
+
+        let physical = match record.physical() {
+            PhysicalSampleState::Available(samples) => samples,
+            PhysicalSampleState::Unavailable { reason } => {
+                if had_state {
+                    self.streams.remove(&key);
+                    continuity = append_reset_reason(
+                        continuity,
+                        PassbandResetReason::PhysicalInputUnavailable,
+                    );
+                    bump(&mut self.counters.state_resets)?;
+                }
+                bump(&mut self.counters.input_records)?;
+                bump(&mut self.counters.unavailable_records)?;
+                return Ok(unavailable_channel(
+                    record,
+                    health,
+                    continuity,
+                    PassbandUnavailableReason::PhysicalInputUnavailable {
+                        detail: reason.clone(),
+                    },
+                    None,
+                    None,
+                ));
+            }
+        };
+
+        let sample_count = physical.values().len();
+        if sample_count > self.config.max_samples_per_record {
+            return Err(CausalPassbandError::SampleCapacityExceeded {
+                actual: sample_count,
+                maximum: self.config.max_samples_per_record,
+            });
+        }
+        let input_hash = physical_value_hash(
+            b"eew-causal-passband-input-sample-bits-v1\0",
+            physical.unit(),
+            physical.values(),
+            None,
+        );
+        let design = match CausalPassbandDesign::for_sample_rate(self.config, sample_rate_hz) {
+            Ok(design) => design,
+            Err(reason) => {
+                if had_state {
+                    self.streams.remove(&key);
+                    continuity =
+                        append_reset_reason(continuity, PassbandResetReason::PassbandUnavailable);
+                    bump(&mut self.counters.state_resets)?;
+                }
+                bump(&mut self.counters.input_records)?;
+                bump(&mut self.counters.unavailable_records)?;
+                return Ok(unavailable_channel(
+                    record,
+                    health,
+                    continuity,
+                    reason,
+                    Some(input_hash),
+                    None,
+                ));
+            }
+        };
+
+        if !had_state && self.streams.len() >= self.config.max_tracked_streams {
+            return Err(CausalPassbandError::TrackedStreamCapacityExceeded {
+                capacity: self.config.max_tracked_streams,
+            });
+        }
+        if reset_existing {
+            self.streams
+                .insert(key.clone(), StreamFilterState::new(design));
+            bump(&mut self.counters.state_resets)?;
+        } else if !had_state {
+            self.streams
+                .insert(key.clone(), StreamFilterState::new(design));
+        }
+        let state = self
+            .streams
+            .get_mut(&key)
+            .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
+        if state.design != design {
+            return Err(CausalPassbandError::WindowSummaryMismatch);
+        }
+        let samples_before_record = state.processed_samples;
+        let mut output = Vec::with_capacity(sample_count);
+        for (sample_index, input) in physical.values().iter().copied().enumerate() {
+            if !input.is_finite() {
+                return Err(CausalPassbandError::NonFiniteInput { sample_index });
+            }
+            let high = state.high_pass.run(design.high_pass, input);
+            if !high.is_finite() {
+                return Err(CausalPassbandError::NonFiniteOutput {
+                    stage: "high_pass",
+                    sample_index,
+                });
+            }
+            let filtered = state.low_pass.run(design.low_pass, high);
+            if !filtered.is_finite() {
+                return Err(CausalPassbandError::NonFiniteOutput {
+                    stage: "low_pass",
+                    sample_index,
+                });
+            }
+            output.push(filtered);
+        }
+        state.processed_samples = state
+            .processed_samples
+            .checked_add(sample_count)
+            .ok_or(CausalPassbandError::SampleArithmeticOverflow)?;
+        let samples_after_record = state.processed_samples;
+        let required_warmup_samples =
+            duration_samples(self.config.warmup_duration_nanos, sample_rate_hz)?;
+        let valid_from_sample_index =
+            valid_from_sample_index(required_warmup_samples, samples_before_record, sample_count);
+        let validity = PassbandValidity {
+            required_warmup_samples,
+            samples_before_record,
+            samples_after_record,
+            valid_from_sample_index,
+        };
+        let output_hash = physical_value_hash(
+            b"eew-causal-passband-output-sample-bits-v1\0",
+            physical.unit(),
+            &output,
+            Some(design),
+        );
+        let basis = CausalPassbandBasis {
+            method_identity: CAUSAL_PASSBAND_FILTER_IDENTITY,
+            independent_reference_identity: CAUSAL_PASSBAND_REFERENCE_IDENTITY,
+            config: self.config,
+            design,
+            input_basis: physical.basis().clone(),
+            metadata_epoch_sha256: record.metadata().epoch().epoch_sha256(),
+            response_sha256: record.metadata().epoch().response_sha256(),
+            response_removed: false,
+            causal: true,
+            lookahead_samples: PASSBAND_LOOKAHEAD_SAMPLES,
+            constant_group_delay_samples: None,
+            phase_semantics: "frequency_dependent_causal_iir",
+            initialization: "zero_state_after_visible_reset",
+        };
+        let filtered = CausalPassbandSamples {
+            unit: physical.unit(),
+            values: output,
+            basis,
+        };
+        bump(&mut self.counters.input_records)?;
+        bump(&mut self.counters.available_records)?;
+        if valid_from_sample_index.is_some() {
+            bump(&mut self.counters.records_with_valid_samples)?;
+        } else {
+            bump(&mut self.counters.records_without_valid_samples)?;
+        }
+        bump_by(
+            &mut self.counters.filtered_samples,
+            u64::try_from(sample_count)
+                .map_err(|_| CausalPassbandError::SampleArithmeticOverflow)?,
+        )?;
+        let summary = CausalPassbandChannelSummary {
+            schema_version: "eew.causal-passband-channel.summary/1",
+            filter_identity: CAUSAL_PASSBAND_FILTER_IDENTITY,
+            capture_record_id: record.capture().record_id.clone(),
+            canonical_source: canonical_source(record).to_owned(),
+            continuity,
+            health_level: health.level,
+            detection_recommendation: health.detection_recommendation,
+            amplitude_recommendation: health.amplitude_recommendation,
+            availability: CausalPassbandAvailability::Available {
+                unit: physical.unit(),
+            },
+            design: Some(design),
+            validity: Some(validity),
+            input_sample_count: sample_count,
+            output_sample_count: filtered.values.len(),
+            input_physical_value_sha256: Some(input_hash),
+            output_value_sha256: Some(output_hash),
+            original_record_retained: true,
+            filtered_values_retained: true,
+            sample_values_displayed: false,
+            response_removed: false,
+            experimental: true,
+            warning_capability: false,
+            qualification: "causal Butterworth passband over scalar sensitivity samples; full response is not removed",
+        };
+        Ok(CausalPassbandChannel {
+            summary,
+            filtered: Some(filtered),
+        })
+    }
+}
+
+fn unavailable_channel(
+    record: &NormalizedWaveformRecord,
+    health: &crate::ChannelWaveformHealthSummary,
+    continuity: PassbandContinuity,
+    reason: PassbandUnavailableReason,
+    input_hash: Option<ContentHash>,
+    design: Option<CausalPassbandDesign>,
+) -> CausalPassbandChannel {
+    CausalPassbandChannel {
+        summary: CausalPassbandChannelSummary {
+            schema_version: "eew.causal-passband-channel.summary/1",
+            filter_identity: CAUSAL_PASSBAND_FILTER_IDENTITY,
+            capture_record_id: record.capture().record_id.clone(),
+            canonical_source: canonical_source(record).to_owned(),
+            continuity,
+            health_level: health.level,
+            detection_recommendation: health.detection_recommendation,
+            amplitude_recommendation: health.amplitude_recommendation,
+            availability: CausalPassbandAvailability::Unavailable { reason },
+            design,
+            validity: None,
+            input_sample_count: record.original_samples().len(),
+            output_sample_count: 0,
+            input_physical_value_sha256: input_hash,
+            output_value_sha256: None,
+            original_record_retained: true,
+            filtered_values_retained: false,
+            sample_values_displayed: false,
+            response_removed: false,
+            experimental: true,
+            warning_capability: false,
+            qualification: "causal passband unavailable; original record retained without fallback",
+        },
+        filtered: None,
+    }
+}
+
+fn stream_key(record: &NormalizedWaveformRecord) -> StreamKey {
+    let identity = record.raw_transport().identity();
+    StreamKey {
+        provider: identity.provider().clone(),
+        endpoint: identity.endpoint().clone(),
+        canonical_source: canonical_source(record).to_owned(),
+    }
+}
+
+fn canonical_source(record: &NormalizedWaveformRecord) -> &str {
+    record.admitted_miniseed().source().source().canonical()
+}
+
+fn filter_continuity(
+    component: &ComponentRecordSummary,
+    state: Option<&StreamFilterState>,
+    current_rate_hz: f64,
+) -> (PassbandContinuity, bool) {
+    let Some(previous) = state else {
+        let first = matches!(component.sample_continuity, SampleContinuity::FirstObserved)
+            && matches!(
+                component.metadata_continuity,
+                MetadataContinuity::FirstObserved
+            )
+            && matches!(component.rate_continuity, RateContinuity::FirstObserved)
+            && matches!(
+                component.session_continuity,
+                SessionContinuity::FirstObserved
+            );
+        return if first {
+            (PassbandContinuity::FirstObserved, false)
+        } else {
+            (
+                PassbandContinuity::Reset {
+                    reasons: vec![PassbandResetReason::FilterStateMissing],
+                },
+                false,
+            )
+        };
+    };
+    let mut reasons = Vec::new();
+    match component.sample_continuity {
+        SampleContinuity::FirstObserved => {
+            reasons.push(PassbandResetReason::AssemblerFirstObservation);
+        }
+        SampleContinuity::Contiguous => {}
+        SampleContinuity::Gap { duration_nanos } => {
+            reasons.push(PassbandResetReason::Gap { duration_nanos });
+        }
+        SampleContinuity::Overlap { duration_nanos } => {
+            reasons.push(PassbandResetReason::Overlap { duration_nanos });
+        }
+        SampleContinuity::ConflictingDuplicateSource => {
+            reasons.push(PassbandResetReason::ConflictingDuplicateSource);
+        }
+    }
+    match component.metadata_continuity {
+        MetadataContinuity::FirstObserved => {
+            reasons.push(PassbandResetReason::AssemblerFirstObservation);
+        }
+        MetadataContinuity::Unchanged => {}
+        MetadataContinuity::EpochChanged { .. } => {
+            reasons.push(PassbandResetReason::MetadataEpochChanged);
+        }
+        MetadataContinuity::SnapshotChanged { .. } => {
+            reasons.push(PassbandResetReason::MetadataSnapshotChanged);
+        }
+    }
+    match component.rate_continuity {
+        RateContinuity::FirstObserved => {
+            reasons.push(PassbandResetReason::AssemblerFirstObservation);
+        }
+        RateContinuity::Unchanged => {}
+        RateContinuity::Changed { .. } => {
+            reasons.push(PassbandResetReason::SampleRateChanged);
+        }
+    }
+    if previous.design.sample_rate_hz.to_bits() != current_rate_hz.to_bits() {
+        reasons.push(PassbandResetReason::ExactCoefficientRateChanged);
+    }
+    match component.session_continuity {
+        SessionContinuity::FirstObserved => {
+            reasons.push(PassbandResetReason::AssemblerFirstObservation);
+        }
+        SessionContinuity::Unchanged => {}
+        SessionContinuity::Changed { .. } => {
+            reasons.push(PassbandResetReason::TransportSessionChanged);
+        }
+    }
+    reasons.sort_by_key(reset_reason_order);
+    reasons.dedup();
+    if reasons.is_empty() {
+        (PassbandContinuity::Continuous, false)
+    } else {
+        (PassbandContinuity::Reset { reasons }, true)
+    }
+}
+
+fn append_reset_reason(
+    continuity: PassbandContinuity,
+    reason: PassbandResetReason,
+) -> PassbandContinuity {
+    match continuity {
+        PassbandContinuity::Reset { mut reasons } => {
+            reasons.push(reason);
+            reasons.sort_by_key(reset_reason_order);
+            reasons.dedup();
+            PassbandContinuity::Reset { reasons }
+        }
+        PassbandContinuity::FirstObserved | PassbandContinuity::Continuous => {
+            PassbandContinuity::Reset {
+                reasons: vec![reason],
+            }
+        }
+    }
+}
+
+fn reset_reason_order(reason: &PassbandResetReason) -> u8 {
+    match reason {
+        PassbandResetReason::AssemblerFirstObservation => 0,
+        PassbandResetReason::FilterStateMissing => 1,
+        PassbandResetReason::Gap { .. } => 2,
+        PassbandResetReason::Overlap { .. } => 3,
+        PassbandResetReason::ConflictingDuplicateSource => 4,
+        PassbandResetReason::MetadataEpochChanged => 5,
+        PassbandResetReason::MetadataSnapshotChanged => 6,
+        PassbandResetReason::SampleRateChanged => 7,
+        PassbandResetReason::ExactCoefficientRateChanged => 8,
+        PassbandResetReason::TransportSessionChanged => 9,
+        PassbandResetReason::PhysicalInputUnavailable => 10,
+        PassbandResetReason::PassbandUnavailable => 11,
+    }
+}
+
+fn duration_samples(
+    duration_nanos: u64,
+    sample_rate_hz: f64,
+) -> Result<usize, CausalPassbandError> {
+    let samples = Duration::from_nanos(duration_nanos).as_secs_f64() * sample_rate_hz;
+    if !samples.is_finite() || samples < 0.0 {
+        return Err(CausalPassbandError::TimeArithmeticOverflow);
+    }
+    format!("{:.0}", samples.ceil())
+        .parse::<usize>()
+        .map_err(|_| CausalPassbandError::TimeArithmeticOverflow)
+}
+
+fn valid_from_sample_index(
+    required_warmup_samples: usize,
+    samples_before_record: usize,
+    record_samples: usize,
+) -> Option<usize> {
+    if samples_before_record >= required_warmup_samples {
+        return (record_samples > 0).then_some(0);
+    }
+    let remaining = required_warmup_samples - samples_before_record;
+    (remaining < record_samples).then_some(remaining)
+}
+
+fn physical_value_hash(
+    domain: &[u8],
+    unit: PhysicalUnit,
+    values: &[f64],
+    design: Option<CausalPassbandDesign>,
+) -> ContentHash {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(unit.stationxml_symbol().as_bytes());
+    hasher.update([0]);
+    if let Some(design) = design {
+        hasher.update(design.sample_rate_hz.to_bits().to_be_bytes());
+        hasher.update(design.high_pass_hz.to_bits().to_be_bytes());
+        hasher.update(design.low_pass_hz.to_bits().to_be_bytes());
+    }
+    for value in values {
+        hasher.update(value.to_bits().to_be_bytes());
+    }
+    ContentHash::from_bytes(hasher.finalize().into())
+}
+
+fn bump(value: &mut u64) -> Result<(), CausalPassbandError> {
+    bump_by(value, 1)
+}
+
+fn bump_by(value: &mut u64, amount: u64) -> Result<(), CausalPassbandError> {
+    *value = value
+        .checked_add(amount)
+        .ok_or(CausalPassbandError::CounterOverflow)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use eew_capture::CaptureReceipt;
+    use eew_domain::{
+        EvidenceClass, MonotonicTimestamp, RawRecordMetadata, RecordIdentity, RecordSequence,
+        ServerReceiptTimestamp, SourceIdentity, TransportSessionId, UtcTimestamp,
+    };
+    use eew_ingest::{
+        MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance, admit_miniseed,
+        admit_stationxml,
+    };
+    use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+    use serde::Deserialize;
+
+    use super::*;
+    use crate::{
+        ComponentAssembler, ComponentAssemblyConfig, WaveformHealthAnalyzer,
+        normalization::normalize_admitted_waveform,
+    };
+
+    const SCIPY_REFERENCE: &str =
+        include_str!("../../../tests/fixtures/scipy-causal-passband/v1/reference.json");
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceCorpus {
+        schema: String,
+        reference: ReferenceIdentity,
+        configuration: ReferenceConfiguration,
+        sos: Vec<[f64; 6]>,
+        input: Vec<f64>,
+        output: Vec<f64>,
+        split: ReferenceSplit,
+        frequency_response: Vec<ReferenceFrequencyResponse>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceIdentity {
+        implementation: String,
+        scipy_version: String,
+        numpy_version: String,
+        generator: String,
+        input_definition: String,
+        initial_state: String,
+        section_order: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceConfiguration {
+        sample_rate_hz: f64,
+        high_pass_hz: f64,
+        low_pass_hz: f64,
+        order_per_section: usize,
+        q: f64,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceSplit {
+        index: usize,
+        first_final_state: Vec<[f64; 2]>,
+        second_final_state: Vec<[f64; 2]>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferenceFrequencyResponse {
+        frequency_hz: f64,
+        magnitude: f64,
+        phase_radians: f64,
+    }
+
+    enum TestSamples {
+        Integer(Vec<i32>),
+        Float64(Vec<f64>),
+    }
+
+    fn assert_close(actual: f64, expected: f64, tolerance: f64) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "actual {actual:.17e}, expected {expected:.17e}, tolerance {tolerance:.3e}"
+        );
+    }
+
+    fn test_config(
+        maximum_streams: usize,
+        maximum_samples: usize,
+        warmup_nanos: u64,
+    ) -> Result<CausalPassbandConfig, CausalPassbandError> {
+        CausalPassbandConfig::new(0.5, 20.0, warmup_nanos, maximum_streams, maximum_samples)
+    }
+
+    fn channel_xml(channel: &str, sample_rate_hz: f64, calibrated: bool) -> String {
+        let (azimuth, dip) = match channel {
+            "HHZ" => (0.0, -90.0),
+            "HHN" => (0.0, 0.0),
+            "HHE" => (90.0, 0.0),
+            _ => (0.0, 0.0),
+        };
+        let response = if calibrated {
+            r#"<Response><InstrumentSensitivity><Value>1</Value><Frequency>1</Frequency>
+    <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity></Response>"#
+        } else {
+            ""
+        };
+        format!(
+            r#"<Channel code="{channel}" locationCode="00" startDate="2026-08-14T01:02:03Z">
+  <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip>
+  <SampleRate>{sample_rate_hz}</SampleRate>{response}
+</Channel>"#
+        )
+    }
+
+    fn snapshot(
+        station: &str,
+        channels: &[(&str, f64)],
+        calibrated: bool,
+    ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        let channels = channels
+            .iter()
+            .map(|(channel, rate)| channel_xml(channel, *rate, calibrated))
+            .collect::<Vec<_>>()
+            .join("");
+        let document = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>causal-filter-fixture</Source><Created>2026-08-14T02:00:00Z</Created>
+  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2020-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>Fixture</Name></Site>{channels}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+        );
+        let calibration = if calibrated { "calibrated" } else { "missing" };
+        let provenance = StationXmlSnapshotProvenance::new(
+            ProviderId::new("metadata-provider")?,
+            EndpointId::new("metadata-endpoint")?,
+            TransportSessionId::new(format!("metadata-{station}-{calibration}"))?,
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+            format!("https://metadata.invalid/{station}-{calibration}.xml"),
+        )?;
+        Ok(admit_stationxml(
+            document.as_bytes(),
+            provenance,
+            StationXmlLimits::default(),
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normalized_record(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        station: &str,
+        channel: &str,
+        nanosecond: u32,
+        sample_rate_hz: f64,
+        samples: TestSamples,
+        sequence: u64,
+        session: &str,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        let record = MseedRecord::new_v3()
+            .with_nslc("XF", station, "00", channel)
+            .with_start_time(NanoTime {
+                year: 2026,
+                day: 226,
+                hour: 1,
+                minute: 2,
+                second: 3,
+                nanosecond,
+            })
+            .with_sample_rate(sample_rate_hz);
+        let record = match samples {
+            TestSamples::Integer(values) => record
+                .with_encoding(EncodingFormat::Int32)
+                .with_samples(Samples::Int(values)),
+            TestSamples::Float64(values) => record
+                .with_encoding(EncodingFormat::Float64)
+                .with_samples(Samples::Double(values)),
+        };
+        let bytes = encode(&record)?;
+        let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
+        let subscription = format!("SEEDLINK:XF_{station}:00HH?.D");
+        let raw_transport = RawRecordMetadata::new(
+            RecordIdentity::new(
+                ProviderId::new("waveform-provider")?,
+                EndpointId::new("waveform-endpoint")?,
+                TransportSessionId::new(session)?,
+                SourceIdentity::new(&subscription, &subscription)?,
+                RecordSequence::new(sequence)?,
+            ),
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                1_786_669_324_000_000_000 + i64::try_from(sequence)?,
+            )?),
+            MonotonicTimestamp::from_nanos(sequence),
+            EvidenceClass::SyntheticFaultInjection,
+        );
+        let receipt = CaptureReceipt {
+            result_schema_version: "eew.capture.result/1",
+            evidence_class: "synthetic_fault_injection",
+            record_id: format!("{sequence:064x}"),
+            chunk_id: format!("{:064x}", sequence + 10_000),
+            payload_sha256: format!("{:064x}", sequence + 20_000),
+            manifest_sha256: format!("{:064x}", sequence + 30_000),
+            chunk_file: format!("{sequence}.eewc"),
+            manifest_file: format!("{sequence}.eewm.json"),
+            payload_size_bytes: u64::try_from(bytes.len())?,
+        };
+        Ok(normalize_admitted_waveform(
+            admitted,
+            raw_transport,
+            receipt,
+            &[metadata],
+        )?)
+    }
+
+    fn assembler(reorder_window_nanos: u64) -> Result<ComponentAssembler, Box<dyn Error>> {
+        Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
+            reorder_window_nanos,
+            24,
+            16,
+            48,
+            128,
+        )?))
+    }
+
+    fn emit_one(
+        assembler: &mut ComponentAssembler,
+        record: &NormalizedWaveformRecord,
+        clock_nanos: u64,
+    ) -> Result<AssembledComponentWindow, Box<dyn Error>> {
+        let mut emitted = assembler
+            .ingest(record, MonotonicTimestamp::from_nanos(clock_nanos))?
+            .into_emitted();
+        assert_eq!(emitted.len(), 1);
+        Ok(emitted.remove(0))
+    }
+
+    fn health_for(
+        health: &mut WaveformHealthAnalyzer,
+        window: &AssembledComponentWindow,
+    ) -> Result<HealthAssessedComponentWindowSummary, Box<dyn Error>> {
+        Ok(health.assess_window(window)?)
+    }
+
+    fn physical_values(record: &NormalizedWaveformRecord) -> Result<&[f64], Box<dyn Error>> {
+        match record.physical() {
+            PhysicalSampleState::Available(samples) => Ok(samples.values()),
+            PhysicalSampleState::Unavailable { .. } => Err("missing physical values".into()),
+        }
+    }
+
+    fn pattern(count: usize, offset: i32) -> Vec<i32> {
+        const VALUES: [i32; 8] = [0, 3, 7, 4, -2, -6, -3, 2];
+        (0..count)
+            .map(|index| VALUES[index % VALUES.len()] + offset)
+            .collect()
+    }
+
+    fn process_reference(
+        design: CausalPassbandDesign,
+        input: &[f64],
+    ) -> (Vec<f64>, [SectionState; 2]) {
+        let mut high = SectionState::default();
+        let mut low = SectionState::default();
+        let mut output = Vec::with_capacity(input.len());
+        for value in input {
+            let high_value = high.run(design.high_pass, *value);
+            output.push(low.run(design.low_pass, high_value));
+        }
+        (output, [high, low])
+    }
+
+    fn design_for_test(
+        config: CausalPassbandConfig,
+        sample_rate_hz: f64,
+    ) -> Result<CausalPassbandDesign, Box<dyn Error>> {
+        CausalPassbandDesign::for_sample_rate(config, sample_rate_hz)
+            .map_err(|reason| format!("filter design unexpectedly unavailable: {reason:?}").into())
+    }
+
+    #[test]
+    fn coefficients_streaming_state_and_response_match_scipy_1_18() -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        assert_eq!(reference.schema, "eew.scipy-causal-passband-reference/1");
+        assert_eq!(
+            reference.reference.implementation,
+            "scipy.signal.butter+sosfilt+sosfreqz"
+        );
+        assert_eq!(reference.reference.scipy_version, "1.18.0");
+        assert_eq!(reference.reference.numpy_version, "2.5.2");
+        assert_eq!(reference.reference.generator, "generate_reference.py/1");
+        assert_eq!(
+            reference.reference.input_definition,
+            "three_tones+impulse+step/1"
+        );
+        assert_eq!(reference.reference.initial_state, "zeros");
+        assert_eq!(
+            reference.reference.section_order,
+            vec!["highpass".to_owned(), "lowpass".to_owned()]
+        );
+        let config = CausalPassbandConfig::bounded(
+            reference.configuration.high_pass_hz,
+            reference.configuration.low_pass_hz,
+            1_000_000_000,
+        )?;
+        let design = design_for_test(config, reference.configuration.sample_rate_hz)?;
+        assert_eq!(
+            reference.configuration.order_per_section,
+            PASSBAND_SECTION_ORDER
+        );
+        assert_close(reference.configuration.q, BUTTERWORTH_Q, 1.0e-16);
+        assert!(design.stable);
+        assert_eq!(design.lookahead_samples, 0);
+        assert_eq!(design.constant_group_delay_samples, None);
+        let mut coefficient_max_abs_error = 0.0_f64;
+        for (actual, expected) in [design.high_pass, design.low_pass]
+            .into_iter()
+            .zip(&reference.sos)
+        {
+            for (actual, expected) in actual.as_sos_row().into_iter().zip(expected) {
+                coefficient_max_abs_error =
+                    coefficient_max_abs_error.max((actual - *expected).abs());
+            }
+        }
+        assert_close(coefficient_max_abs_error, 0.0, 5.0e-15);
+
+        let (output, final_state) = process_reference(design, &reference.input);
+        assert_eq!(output.len(), reference.output.len());
+        let output_max_abs_error = output
+            .iter()
+            .zip(&reference.output)
+            .map(|(actual, expected)| (*actual - *expected).abs())
+            .fold(0.0_f64, f64::max);
+        assert_close(output_max_abs_error, 0.0, 2.0e-14);
+        let mut state_max_abs_error = 0.0_f64;
+        for (actual, expected) in final_state.iter().zip(&reference.split.second_final_state) {
+            state_max_abs_error = state_max_abs_error
+                .max((actual.s1 - expected[0]).abs())
+                .max((actual.s2 - expected[1]).abs());
+        }
+        let (_, first_state) = process_reference(design, &reference.input[..reference.split.index]);
+        for (actual, expected) in first_state.iter().zip(&reference.split.first_final_state) {
+            state_max_abs_error = state_max_abs_error
+                .max((actual.s1 - expected[0]).abs())
+                .max((actual.s2 - expected[1]).abs());
+        }
+        assert_close(state_max_abs_error, 0.0, 2.0e-14);
+        let mut response_magnitude_max_abs_error = 0.0_f64;
+        let mut response_phase_max_abs_error = 0.0_f64;
+        for expected in reference.frequency_response {
+            let actual = design.response_at(expected.frequency_hz)?;
+            response_magnitude_max_abs_error =
+                response_magnitude_max_abs_error.max((actual.magnitude - expected.magnitude).abs());
+            response_phase_max_abs_error = response_phase_max_abs_error
+                .max((actual.phase_radians - expected.phase_radians).abs());
+        }
+        assert_close(response_magnitude_max_abs_error, 0.0, 5.0e-13);
+        assert_close(response_phase_max_abs_error, 0.0, 5.0e-13);
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_nyquist_and_frequency_queries_fail_closed() -> Result<(), Box<dyn Error>> {
+        assert!(matches!(
+            CausalPassbandConfig::bounded(f64::NAN, 20.0, 1_000_000),
+            Err(CausalPassbandError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            CausalPassbandConfig::bounded(20.0, 20.0, 1_000_000),
+            Err(CausalPassbandError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            CausalPassbandConfig::bounded(0.5, 20.0, 0),
+            Err(CausalPassbandError::InvalidConfig { .. })
+        ));
+        assert!(matches!(
+            CausalPassbandConfig::new(0.5, 20.0, 1_000_000, 0, 1),
+            Err(CausalPassbandError::InvalidConfig { .. })
+        ));
+        let config = test_config(8, 128, 100_000_000)?;
+        assert!(matches!(
+            CausalPassbandDesign::for_sample_rate(config, 40.0),
+            Err(PassbandUnavailableReason::LowPassAtOrAboveNyquist { .. })
+        ));
+        let design = design_for_test(config, 100.0)?;
+        assert!(matches!(
+            design.response_at(50.1),
+            Err(CausalPassbandError::InvalidFrequencyResponseQuery { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn zero_lookahead_and_record_split_are_exact() -> Result<(), Box<dyn Error>> {
+        let design = design_for_test(test_config(8, 128, 100_000_000)?, 100.0)?;
+        let mut input = vec![0.0; 48];
+        input[17] = 1.0;
+        let (whole, _) = process_reference(design, &input);
+        assert!(whole[..17].iter().all(|value| value.to_bits() == 0));
+
+        let mut high = SectionState::default();
+        let mut low = SectionState::default();
+        let mut split = Vec::new();
+        for chunk in [&input[..23], &input[23..]] {
+            for value in chunk {
+                split.push(low.run(design.low_pass, high.run(design.high_pass, *value)));
+            }
+        }
+        assert_eq!(whole, split);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_records_carry_filter_state_and_explicit_warmup() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("CARRY", &[("HHZ", 100.0)], true)?;
+        let first = normalized_record(
+            &metadata,
+            "CARRY",
+            "HHZ",
+            0,
+            100.0,
+            TestSamples::Integer(pattern(20, 0)),
+            1,
+            "session-a",
+        )?;
+        let second = normalized_record(
+            &metadata,
+            "CARRY",
+            "HHZ",
+            200_000_000,
+            100.0,
+            TestSamples::Integer(pattern(20, 1)),
+            2,
+            "session-a",
+        )?;
+        let mut components = assembler(0)?;
+        let mut health = WaveformHealthAnalyzer::new(Default::default());
+        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 300_000_000)?);
+
+        let first_window = emit_one(&mut components, &first, 1)?;
+        let first_health = health_for(&mut health, &first_window)?;
+        let first_filtered = filter.process_window(&first_window, &first_health)?;
+        let first_summary = first_filtered.channels()[0].summary();
+        assert_eq!(first_summary.continuity, PassbandContinuity::FirstObserved);
+        assert_eq!(
+            first_summary.validity,
+            Some(PassbandValidity {
+                required_warmup_samples: 30,
+                samples_before_record: 0,
+                samples_after_record: 20,
+                valid_from_sample_index: None,
+            })
+        );
+
+        let second_window = emit_one(&mut components, &second, 2)?;
+        let second_health = health_for(&mut health, &second_window)?;
+        let second_filtered = filter.process_window(&second_window, &second_health)?;
+        let second_summary = second_filtered.channels()[0].summary();
+        assert_eq!(second_summary.continuity, PassbandContinuity::Continuous);
+        assert_eq!(
+            second_summary.validity,
+            Some(PassbandValidity {
+                required_warmup_samples: 30,
+                samples_before_record: 20,
+                samples_after_record: 40,
+                valid_from_sample_index: Some(10),
+            })
+        );
+        let design = second_summary.design.ok_or("missing design")?;
+        let inputs = physical_values(&first)?
+            .iter()
+            .chain(physical_values(&second)?)
+            .copied()
+            .collect::<Vec<_>>();
+        let (expected, _) = process_reference(design, &inputs);
+        let actual = first_filtered.channels()[0]
+            .filtered()
+            .ok_or("missing first filtered values")?
+            .values()
+            .iter()
+            .chain(
+                second_filtered.channels()[0]
+                    .filtered()
+                    .ok_or("missing second filtered values")?
+                    .values(),
+            )
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert!(
+            !second_filtered.channels()[0]
+                .filtered()
+                .ok_or("missing filtered values")?
+                .basis()
+                .response_removed
+        );
+        assert_eq!(filter.statistics().filtered_samples, 40);
+        filter.reset()?;
+        assert_eq!(filter.statistics().tracked_streams, 0);
+        assert_eq!(filter.statistics().explicit_resets, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn gap_discards_state_and_restarts_zero_state_warmup() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("GAPF", &[("HHZ", 100.0)], true)?;
+        let first = normalized_record(
+            &metadata,
+            "GAPF",
+            "HHZ",
+            0,
+            100.0,
+            TestSamples::Integer(pattern(20, 0)),
+            10,
+            "session-a",
+        )?;
+        let after_gap = normalized_record(
+            &metadata,
+            "GAPF",
+            "HHZ",
+            300_000_000,
+            100.0,
+            TestSamples::Integer(pattern(20, 4)),
+            11,
+            "session-a",
+        )?;
+        let mut components = assembler(0)?;
+        let mut health = WaveformHealthAnalyzer::new(Default::default());
+        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 100_000_000)?);
+        let first_window = emit_one(&mut components, &first, 10)?;
+        let first_health = health_for(&mut health, &first_window)?;
+        let _ = filter.process_window(&first_window, &first_health)?;
+
+        let gap_window = emit_one(&mut components, &after_gap, 11)?;
+        let gap_health = health_for(&mut health, &gap_window)?;
+        let filtered = filter.process_window(&gap_window, &gap_health)?;
+        assert_eq!(
+            filtered.channels()[0].summary().continuity,
+            PassbandContinuity::Reset {
+                reasons: vec![PassbandResetReason::Gap {
+                    duration_nanos: 100_000_000,
+                }],
+            }
+        );
+        let validity = filtered.channels()[0]
+            .summary()
+            .validity
+            .as_ref()
+            .ok_or("missing validity")?;
+        assert_eq!(validity.samples_before_record, 0);
+        let input = physical_values(&after_gap)?;
+        let design = filtered.channels()[0]
+            .summary()
+            .design
+            .ok_or("missing design")?;
+        let (expected, _) = process_reference(design, input);
+        assert_eq!(
+            filtered.channels()[0]
+                .filtered()
+                .ok_or("missing filtered values")?
+                .values(),
+            expected
+        );
+        assert_eq!(filter.statistics().state_resets, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_physical_input_clears_state_without_scalar_fallback()
+    -> Result<(), Box<dyn Error>> {
+        let good_metadata = snapshot("NOCAL", &[("HHZ", 100.0)], true)?;
+        let bad_metadata = snapshot("NOCAL", &[("HHZ", 100.0)], false)?;
+        let records = [
+            normalized_record(
+                &good_metadata,
+                "NOCAL",
+                "HHZ",
+                0,
+                100.0,
+                TestSamples::Integer(pattern(20, 0)),
+                20,
+                "session-a",
+            )?,
+            normalized_record(
+                &bad_metadata,
+                "NOCAL",
+                "HHZ",
+                200_000_000,
+                100.0,
+                TestSamples::Integer(pattern(20, 0)),
+                21,
+                "session-a",
+            )?,
+            normalized_record(
+                &good_metadata,
+                "NOCAL",
+                "HHZ",
+                400_000_000,
+                100.0,
+                TestSamples::Integer(pattern(20, 0)),
+                22,
+                "session-a",
+            )?,
+        ];
+        let mut components = assembler(0)?;
+        let mut health = WaveformHealthAnalyzer::new(Default::default());
+        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 100_000_000)?);
+        let first_window = emit_one(&mut components, &records[0], 20)?;
+        let first_health = health_for(&mut health, &first_window)?;
+        let _ = filter.process_window(&first_window, &first_health)?;
+        assert_eq!(filter.statistics().tracked_streams, 1);
+
+        let bad_window = emit_one(&mut components, &records[1], 21)?;
+        let bad_health = health_for(&mut health, &bad_window)?;
+        let bad = filter.process_window(&bad_window, &bad_health)?;
+        assert!(matches!(
+            bad.channels()[0].summary().availability,
+            CausalPassbandAvailability::Unavailable {
+                reason: PassbandUnavailableReason::PhysicalInputUnavailable { .. }
+            }
+        ));
+        assert!(bad.channels()[0].filtered().is_none());
+        assert_eq!(bad.summary().available_channels, 0);
+        assert_eq!(bad.summary().unavailable_channels, 1);
+        assert!(!bad.summary().filtered_values_retained);
+        assert_eq!(filter.statistics().tracked_streams, 0);
+
+        let recovered_window = emit_one(&mut components, &records[2], 22)?;
+        let recovered_health = health_for(&mut health, &recovered_window)?;
+        let recovered = filter.process_window(&recovered_window, &recovered_health)?;
+        let PassbandContinuity::Reset { reasons } = &recovered.channels()[0].summary().continuity
+        else {
+            return Err("expected reset after unavailable physical input".into());
+        };
+        assert!(reasons.contains(&PassbandResetReason::FilterStateMissing));
+        assert_eq!(
+            recovered.channels()[0]
+                .summary()
+                .validity
+                .as_ref()
+                .ok_or("missing validity")?
+                .samples_before_record,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_window_is_value_free_and_capacity_failure_is_atomic() -> Result<(), Box<dyn Error>>
+    {
+        let metadata = snapshot(
+            "GROUPF",
+            &[("HHZ", 100.0), ("HHN", 100.0), ("HHE", 100.0)],
+            true,
+        )?;
+        let records = ["HHZ", "HHN", "HHE"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                normalized_record(
+                    &metadata,
+                    "GROUPF",
+                    channel,
+                    0,
+                    100.0,
+                    TestSamples::Integer(pattern(20, i32::try_from(index)?)),
+                    30 + u64::try_from(index)?,
+                    "session-a",
+                )
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let originals = records
+            .iter()
+            .map(|record| record.original_samples().clone())
+            .collect::<Vec<_>>();
+        let mut components = assembler(10)?;
+        for (index, record) in records.iter().enumerate() {
+            assert!(
+                components
+                    .ingest(
+                        record,
+                        MonotonicTimestamp::from_nanos(100 + u64::try_from(index)?),
+                    )?
+                    .emitted()
+                    .is_empty()
+            );
+        }
+        let mut windows = components.advance_to(MonotonicTimestamp::from_nanos(110))?;
+        assert_eq!(windows.len(), 1);
+        let window = windows.remove(0);
+        let mut health = WaveformHealthAnalyzer::new(Default::default());
+        let health_summary = health_for(&mut health, &window)?;
+
+        let mut bounded = CausalPassbandAnalyzer::new(test_config(2, 128, 100_000_000)?);
+        assert_eq!(
+            bounded.process_window(&window, &health_summary),
+            Err(CausalPassbandError::TrackedStreamCapacityExceeded { capacity: 2 })
+        );
+        assert_eq!(bounded.statistics().tracked_streams, 0);
+        assert_eq!(bounded.statistics().input_records, 0);
+        assert_eq!(bounded.statistics().overload_rejections, 1);
+
+        let mut filter = CausalPassbandAnalyzer::new(test_config(3, 128, 100_000_000)?);
+        let filtered = filter.process_window(&window, &health_summary)?;
+        assert_eq!(filtered.channels().len(), 3);
+        assert_eq!(filtered.summary().available_channels, 3);
+        let first = serde_json::to_vec(filtered.summary())?;
+        let second = serde_json::to_vec(filtered.summary())?;
+        assert_eq!(first, second);
+        let text = String::from_utf8(first)?;
+        assert!(!text.contains("\"values\":"));
+        assert!(text.contains("\"response_removed\":false"));
+        for (record, original) in records.iter().zip(originals) {
+            assert_eq!(record.original_samples(), &original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_overflow_rolls_back_stream_and_counters() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("OVERF", &[("HHZ", 100.0)], true)?;
+        let record = normalized_record(
+            &metadata,
+            "OVERF",
+            "HHZ",
+            0,
+            100.0,
+            TestSamples::Float64(vec![f64::MAX, f64::MAX, f64::MAX]),
+            40,
+            "session-a",
+        )?;
+        let mut components = assembler(0)?;
+        let window = emit_one(&mut components, &record, 40)?;
+        let mut health = WaveformHealthAnalyzer::new(Default::default());
+        let health_summary = health_for(&mut health, &window)?;
+        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 100_000_000)?);
+        assert!(matches!(
+            filter.process_window(&window, &health_summary),
+            Err(CausalPassbandError::NonFiniteOutput { .. })
+        ));
+        assert_eq!(
+            filter.statistics(),
+            CausalPassbandStatistics {
+                schema_version: "eew.causal-passband.statistics/1",
+                input_windows: 0,
+                input_records: 0,
+                available_records: 0,
+                unavailable_records: 0,
+                records_without_valid_samples: 0,
+                records_with_valid_samples: 0,
+                state_resets: 0,
+                explicit_resets: 0,
+                overload_rejections: 0,
+                filtered_samples: 0,
+                tracked_streams: 0,
+            }
+        );
+        Ok(())
+    }
+}

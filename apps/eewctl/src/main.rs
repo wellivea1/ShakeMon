@@ -15,11 +15,12 @@ use eew_capture::{
     verify_capture_directory_bounded,
 };
 use eew_core::{
-    ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyStatistics,
-    ComponentInputObservation, ConfigValidationContext, GroundworkPipeline,
-    HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary, RELEASE_STAGE_ID,
-    RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
-    ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
+    CausalPassbandAnalyzer, CausalPassbandComponentWindowSummary, CausalPassbandConfig,
+    CausalPassbandStatistics, ComponentAssembler, ComponentAssemblyConfig,
+    ComponentAssemblyStatistics, ComponentInputObservation, ConfigValidationContext,
+    GroundworkPipeline, HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary,
+    RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions,
+    ReplayResult, ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
     SeedLinkCaptureSummary, SystemClock, ValidatedConfig, WaveformHealthAnalyzer,
     WaveformHealthConfig, WaveformHealthStatistics, WaveformNormalizationSummary,
     build_groundwork_runtime, find_repository_root, normalize_verified_seedlink_capture,
@@ -199,6 +200,24 @@ enum WaveformCommand {
         /// Maximum normalized records retained pending a component deadline.
         #[arg(long, default_value_t = 4_096)]
         max_pending_records: usize,
+        /// Explicit high-pass cutoff in hertz; requires both other filter options.
+        #[arg(
+            long,
+            requires_all = ["filter_low_pass_hz", "filter_warmup_millis"]
+        )]
+        filter_high_pass_hz: Option<f64>,
+        /// Explicit low-pass cutoff in hertz; requires both other filter options.
+        #[arg(
+            long,
+            requires_all = ["filter_high_pass_hz", "filter_warmup_millis"]
+        )]
+        filter_low_pass_hz: Option<f64>,
+        /// Explicit post-reset filter warmup in milliseconds; requires both cutoffs.
+        #[arg(
+            long,
+            requires_all = ["filter_high_pass_hz", "filter_low_pass_hz"]
+        )]
+        filter_warmup_millis: Option<u64>,
     },
 }
 
@@ -332,11 +351,16 @@ struct ComponentAssemblyOutput {
     processing_clock_origin_utc: UtcTimestamp,
     assembler_config: ComponentAssemblyConfig,
     health_config: WaveformHealthConfig,
+    filter_config: Option<CausalPassbandConfig>,
     input_observations: Vec<ComponentInputObservation>,
     windows: Vec<HealthAssessedComponentWindowSummary>,
+    filtered_windows: Vec<CausalPassbandComponentWindowSummary>,
     statistics: ComponentAssemblyStatistics,
     health_statistics: WaveformHealthStatistics,
+    filter_statistics: Option<CausalPassbandStatistics>,
     raw_samples_displayed: bool,
+    derived_sample_values_displayed: bool,
+    response_removed: bool,
     warning_capability: bool,
     qualification: &'static str,
 }
@@ -701,11 +725,19 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     max_records,
                     max_span_seconds,
                     max_pending_records,
+                    filter_high_pass_hz,
+                    filter_low_pass_hz,
+                    filter_warmup_millis,
                 },
         } => {
             if !(1..=1_000_000).contains(max_records) {
                 anyhow::bail!("--max-records must be between 1 and 1,000,000");
             }
+            let filter_config = causal_passband_config(
+                *filter_high_pass_hz,
+                *filter_low_pass_hz,
+                *filter_warmup_millis,
+            )?;
             let config = ValidatedConfig::load(&cli.config, &context)?;
             let config = apply_override(config, capture_dir.as_deref(), &context)?;
             let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
@@ -787,8 +819,10 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let mut assembler = ComponentAssembler::new(assembler_config);
             let health_config = WaveformHealthConfig::default();
             let mut health = WaveformHealthAnalyzer::new(health_config);
+            let mut filter = filter_config.map(CausalPassbandAnalyzer::new);
             let mut observations = Vec::with_capacity(verified.len());
             let mut windows = Vec::new();
+            let mut filtered_windows = Vec::new();
             for capture in &verified {
                 let normalized = normalize_verified_seedlink_capture(
                     capture,
@@ -806,31 +840,66 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     .ingest(&normalized, MonotonicTimestamp::from_nanos(observed_nanos))?;
                 observations.push(result.observation().clone());
                 for window in result.into_emitted() {
-                    windows.push(health.assess_window(&window)?);
+                    let health_summary = health.assess_window(&window)?;
+                    if let Some(filter) = filter.as_mut() {
+                        filtered_windows.push(
+                            filter
+                                .process_window(&window, &health_summary)?
+                                .summary()
+                                .clone(),
+                        );
+                    }
+                    windows.push(health_summary);
                 }
             }
             for window in assembler.finish()? {
-                windows.push(health.assess_window(&window)?);
+                let health_summary = health.assess_window(&window)?;
+                if let Some(filter) = filter.as_mut() {
+                    filtered_windows.push(
+                        filter
+                            .process_window(&window, &health_summary)?
+                            .summary()
+                            .clone(),
+                    );
+                }
+                windows.push(health_summary);
             }
+            let filter_statistics = filter.as_ref().map(CausalPassbandAnalyzer::statistics);
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/2",
+                schema_version: "eewctl.waveform.assemble/3",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
                 processing_clock_origin_utc: UtcTimestamp::from_unix_nanos(first_arrival)?,
                 assembler_config,
                 health_config,
+                filter_config,
                 input_observations: observations,
                 windows,
+                filtered_windows,
                 statistics: assembler.statistics(),
                 health_statistics: health.statistics(),
+                filter_statistics,
                 raw_samples_displayed: false,
+                derived_sample_values_displayed: false,
+                response_removed: false,
                 warning_capability: false,
-                qualification: "bounded component assembly and causal digital-health observations only; not response removal, calibrated scientific weighting, scientific accuracy, or operational qualification",
+                qualification: "bounded component assembly, causal digital-health observations, and optional explicit causal passband filtering only; not response removal, calibrated scientific weighting, scientific accuracy, or operational qualification",
             };
             write_output(cli.json, &output, || {
+                let filter_status = output.filter_statistics.as_ref().map_or_else(
+                    || "causal passband not requested".to_owned(),
+                    |statistics| {
+                        format!(
+                            "causal passband {} available, {} unavailable, {} without valid post-warmup samples; response removed: no",
+                            statistics.available_records,
+                            statistics.unavailable_records,
+                            statistics.records_without_valid_samples,
+                        )
+                    },
+                );
                 format!(
-                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; raw values not displayed; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; assembled and health-assessed {} verified normalized record(s) into {} component window(s): {} base eligible, {} base degraded, {} base ineligible; channel health {} healthy, {} unknown, {} degraded, {} ineligible; {filter_status}; sample values not displayed; warning capability: none",
                     output.statistics.input_records,
                     output.statistics.emitted_windows,
                     output.statistics.eligible_windows,
@@ -1185,6 +1254,29 @@ fn apply_override(
     }
 }
 
+fn causal_passband_config(
+    high_pass_hz: Option<f64>,
+    low_pass_hz: Option<f64>,
+    warmup_millis: Option<u64>,
+) -> Result<Option<CausalPassbandConfig>> {
+    match (high_pass_hz, low_pass_hz, warmup_millis) {
+        (None, None, None) => Ok(None),
+        (Some(high_pass_hz), Some(low_pass_hz), Some(warmup_millis)) => {
+            let warmup_nanos = warmup_millis
+                .checked_mul(1_000_000)
+                .context("convert causal-filter warmup milliseconds to nanoseconds")?;
+            Ok(Some(CausalPassbandConfig::bounded(
+                high_pass_hz,
+                low_pass_hz,
+                warmup_nanos,
+            )?))
+        }
+        _ => anyhow::bail!(
+            "--filter-high-pass-hz, --filter-low-pass-hz, and --filter-warmup-millis must be supplied together"
+        ),
+    }
+}
+
 fn human_doctor(report: &eew_core::DoctorReport) -> String {
     let mut output = format!(
         "{RELEASE_STAGE_LABEL}; doctor: {} (local software groundwork only; no warning capability)",
@@ -1303,6 +1395,40 @@ mod tests {
             "snapshot.xml",
         ]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn assembly_filter_requires_an_explicit_complete_configuration() -> Result<()> {
+        let incomplete = Cli::try_parse_from([
+            "eewctl",
+            "waveform",
+            "assemble",
+            "--seedlink-protocol",
+            "v4",
+            "--stationxml",
+            "snapshot.xml",
+            "--metadata-provider-id",
+            "metadata-provider",
+            "--metadata-endpoint-id",
+            "metadata-endpoint",
+            "--metadata-session-id",
+            "metadata-session",
+            "--metadata-retrieved-utc-nanos",
+            "1786672800000000000",
+            "--metadata-source-url",
+            "https://metadata.invalid/snapshot.xml",
+            "--filter-high-pass-hz",
+            "0.5",
+        ]);
+        assert!(incomplete.is_err());
+        assert!(causal_passband_config(Some(0.5), None, Some(100)).is_err());
+        assert!(causal_passband_config(None, None, None)?.is_none());
+        let config = causal_passband_config(Some(0.5), Some(20.0), Some(100))?
+            .context("complete filter configuration was not created")?;
+        assert_eq!(config.high_pass_hz(), 0.5);
+        assert_eq!(config.low_pass_hz(), 20.0);
+        assert_eq!(config.warmup_duration_nanos(), 100_000_000);
+        Ok(())
     }
 
     fn seedlink_v4_frame(sequence: u64, payload: &[u8]) -> Result<Vec<u8>> {
@@ -1537,6 +1663,9 @@ enabled = false
                     max_records: 3,
                     max_span_seconds: 1,
                     max_pending_records: 3,
+                    filter_high_pass_hz: Some(0.5),
+                    filter_low_pass_hz: Some(20.0),
+                    filter_warmup_millis: Some(100),
                 },
             },
         };

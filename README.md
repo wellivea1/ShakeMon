@@ -5,8 +5,9 @@ and explicitly configured live raw-transport capture paths, and bounded
 SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
 immutable-capture replay, a canonical input ledger, an exact typed
 waveform-to-metadata normalization seam, and bounded three-component assembly
-with explicit continuity and eligibility states for an experimental
-open-source earthquake early warning research program.
+with explicit continuity, eligibility, causal digital-health, and optional
+causal passband states for an experimental open-source earthquake early
+warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
 estimator, ground-motion model, alert policy, public feed, or user interface.
@@ -28,6 +29,8 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> exact StationXML epoch join with original digital samples preserved
 -> SI-typed sensitivity-scaled samples or an explicit non-physical reason
 -> bounded component wait, orientation geometry, continuity, and eligibility
+-> causal digital-health assessment
+-> optional explicitly configured causal passband filter with visible warmup
 -> versioned events and JSON result
 -> verified deterministic original-time, accelerated, or stepped replay
 -> canonical input ledger referencing capture hashes without raw payload bytes
@@ -47,7 +50,7 @@ availability, or operational qualification.
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   deterministic replay ordering/pacing, canonical input-ledger version 1,
   exact waveform/metadata joining, typed sensitivity scaling, local doctor
-  checks, and health state.
+  checks, causal digital-health state, and bounded causal passband state.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
   SeedLink connection/reconnect primitives, and indexes bounded exact
@@ -58,8 +61,9 @@ availability, or operational qualification.
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced
   StationXML snapshot, assembles bounded component windows from verified
-  captures, runs bounded capture replay, and independently verifies canonical
-  ledgers.
+  captures, optionally filters sensitivity-scaled physical samples under an
+  explicit passband, runs bounded capture replay, and independently verifies
+  canonical ledgers.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
 - `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
@@ -182,7 +186,10 @@ cargo run -p eewctl -- --json waveform assemble \
   --reorder-window-millis 250 \
   --max-records 10000 \
   --max-span-seconds 3600 \
-  --max-pending-records 4096
+  --max-pending-records 4096 \
+  --filter-high-pass-hz 0.5 \
+  --filter-low-pass-hz 20 \
+  --filter-warmup-millis 1000
 ```
 
 The command sorts independently verified captures by exact arrival UTC,
@@ -201,7 +208,7 @@ ineligible windows with structured reasons. Missing components never block an
 unrelated station. Pending records, tracked groups/streams, recent duplicate
 IDs, input count, and capture span are bounded.
 
-Assembly output schema version 2 also applies bounded causal digital-health
+Assembly output schema version 3 also applies bounded causal digital-health
 checks without changing the retained records. For miniSEED 2 it exposes the
 datalogger's amplifier-saturation, digitizer-clipping, spike, and questionable-
 time flags; miniSEED 3 reports those legacy flags as unavailable. Integer
@@ -223,10 +230,36 @@ These are classifiable digital diagnostics, not proof that a sensor is healthy.
 Encoding-rail contact does not reveal an undocumented lower instrument rail,
 the causal spike check is not the noncausal daily MUSTANG metric, and the noise
 baseline is neither response-corrected nor a regional noise model. Scalar
-sensitivity is still not response removal; component coherence, causal filters,
-resampling, calibrated station weights, detection, and warning capability do
-not yet exist. CLI summaries include aggregate counts and ratios but never raw
-or converted sample values.
+sensitivity is still not response removal.
+
+The three filter arguments are optional as a group and have no silent defaults:
+supplying any one requires all three. When selected, the production core applies
+one second-order Butterworth high-pass section followed by one second-order
+Butterworth low-pass section using direct-form II transposed state and zero
+lookahead. Cutoffs, per-sample-rate coefficients, a versioned method identity,
+the sensitivity/epoch/response basis, and a caller-selected post-reset warmup
+are retained. Filter state crosses only supported contiguous records; gaps,
+overlaps, metadata or sample-rate changes, transport-session changes,
+unavailable physical input, unsupported Nyquist geometry, and explicit reset
+discard state visibly. Output phase is frequency-dependent; no constant group
+delay is claimed.
+
+The committed project-authored synthetic differential fixture compares the
+100 Hz, 0.5-20 Hz design, streaming state, 64 output samples, and selected
+frequency responses with SciPy 1.18.0 and NumPy 2.5.2. Those tools are offline
+references, not runtime dependencies or fallbacks. The maximum observed
+absolute differences for the committed fixture are 2.23e-16 for coefficients,
+9.33e-15 for output samples, 9.77e-15 for state, 1.20e-13 for response
+magnitude, and 3.16e-14 radians for phase. This is synthetic/component evidence
+only, not passband suitability, calibrated response correction, or scientific
+accuracy.
+
+CLI output retains filtered values only inside the in-process typed result and
+serializes hashes, states, counts, units, provenance, and aggregate statistics,
+never raw, converted, or filtered sample values. Every summary says
+`response_removed: false`. Full response correction, resampling, orientation
+rotation, component coherence, calibrated station weights, detection, and
+warning capability do not yet exist.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:
