@@ -2,7 +2,8 @@
 
 This repository contains a Rust implementation foundation, auditable synthetic
 and explicitly configured live raw-transport capture paths, and bounded
-SeedLink, miniSEED, and StationXML admission boundaries for an experimental
+SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
+immutable-capture replay and a canonical input ledger for an experimental
 open-source earthquake early warning research program.
 
 There is no earthquake detector, phase picker, associator, source or magnitude
@@ -23,6 +24,8 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> read-back byte verification
 -> strict post-capture waveform admission and per-stream data age
 -> versioned events and JSON result
+-> verified deterministic original-time, accelerated, or stepped replay
+-> canonical input ledger referencing capture hashes without raw payload bytes
 ```
 
 Its results are synthetic/fault-injection or component-only evidence. They
@@ -37,6 +40,7 @@ availability, or operational qualification.
   writes, manifests, hashes, and read-back verification.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
+  deterministic replay ordering/pacing, canonical input-ledger version 1,
   local doctor checks, and health state.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
@@ -45,7 +49,8 @@ availability, or operational qualification.
 - `apps/eewd` continuously runs the configured SeedLink capture path when
   explicitly enabled, and retains a no-connect dry-run mode.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
-  verification, and can capture a bounded number of configured provider frames.
+  verification, can capture a bounded number of configured provider frames,
+  runs bounded capture replay, and independently verifies canonical ledgers.
 - `xtask` provides cross-platform formatting, lint, test, documentation,
   dependency-policy, and CI commands.
 - `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
@@ -91,6 +96,37 @@ The daemon uses the same path continuously and drains accepted persistence work
 on Ctrl-C. Plaintext remains visibly unauthenticated; configured TLS never
 falls back to plaintext. Captured provider bytes retain their own terms and
 must not be committed or redistributed without permission.
+
+Replay always verifies every immutable manifest, envelope, and payload hash
+before delivery. It orders records by the versioned UTC-plus-identity contract,
+keeps original UTC and monotonic receipt clocks separate from virtual time, and
+never embeds raw payload bytes in the canonical ledger. For example:
+
+```text
+cargo run -p eewctl -- --json replay run --capture-dir path/to/capture --mode accelerated --speedup 1000 --ledger-output path/to/separate-ledger.json
+cargo run -p eewctl -- --json replay run --capture-dir path/to/capture --mode accelerated --speedup 1000 --fault-plan path/to/registered-fault-plan.json --ledger-output path/to/separate-fault-ledger.json
+cargo run -p eewctl -- --json replay verify --capture-dir path/to/capture --ledger path/to/separate-ledger.json
+```
+
+`--mode original-time` preserves captured UTC inter-arrival offsets.
+`--mode step` requires one Enter keypress per canonical replay decision.
+Strict fault-plan version 1 supports registered delay, reorder, duplicate, loss,
+payload-byte corruption, clock offset, stream outage, byte-range replacement,
+and concurrent synthetic-record operations. The plan is capped at 1 MiB and
+10,000 unique operations; duplicate expansion and total decisions also have
+compiled hard limits. Each applied operation and its parameter hash is retained
+in the ledger. Faulted payloads exist only in replay memory, and the immutable
+captures are verified again unchanged by the test suite. Byte-range replacement
+is a transport fault surrogate, not calibrated waveform clipping or saturation
+detection.
+
+Replay limits default to 10,000 records and one captured hour and are capped by
+compiled hard maxima. Ledger output is atomic and no-clobber and is rejected
+inside the raw capture directory. The verify command independently reopens every capture,
+regenerates the complete replay without wall-time sleeping, and requires exact
+canonical ledger bytes; it never prints payload bytes. A replay ledger is
+deterministic input evidence, not an earthquake decision, warning, latency
+benchmark, or operational qualification.
 
 After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
 `actionlint`, run the complete stable local gate with:

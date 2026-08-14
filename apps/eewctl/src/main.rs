@@ -4,16 +4,20 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use eew_capture::{CaptureReceipt, FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{
     ConfigValidationContext, GroundworkPipeline, ManualClock, RELEASE_STAGE_ID,
-    RELEASE_STAGE_LABEL, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary,
-    SystemClock, ValidatedConfig, build_groundwork_runtime, find_repository_root, run_doctor,
+    RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
+    ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
+    SeedLinkCaptureSummary, SystemClock, ValidatedConfig, build_groundwork_runtime,
+    find_repository_root, plan_capture_replay, read_replay_fault_plan_file, run_doctor,
     run_fixture_capture, run_fixture_verify, run_seedlink_capture,
+    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
 };
 use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use serde::Serialize;
@@ -61,6 +65,11 @@ enum Command {
         #[command(subcommand)]
         command: ProviderCommand,
     },
+    /// Replay verified immutable captures into a canonical input ledger.
+    Replay {
+        #[command(subcommand)]
+        command: ReplayCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -99,6 +108,50 @@ enum ProviderCommand {
         #[arg(long)]
         capture_dir: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReplayCommand {
+    /// Execute a verified capture replay and optionally persist its canonical ledger.
+    Run {
+        /// Override the configured capture directory.
+        #[arg(long)]
+        capture_dir: Option<PathBuf>,
+        /// Pacing mode. Step mode requires one Enter keypress per decision.
+        #[arg(long, value_enum, default_value_t = ReplayCliMode::Accelerated)]
+        mode: ReplayCliMode,
+        /// Integer divisor for captured timing in accelerated mode.
+        #[arg(long, default_value_t = 1_000)]
+        speedup: u32,
+        /// Maximum verified records admitted into this replay.
+        #[arg(long, default_value_t = 10_000)]
+        max_records: usize,
+        /// Maximum captured UTC span admitted, in whole seconds.
+        #[arg(long, default_value_t = 3_600)]
+        max_span_seconds: u64,
+        /// Strict registered deterministic fault-plan JSON.
+        #[arg(long)]
+        fault_plan: Option<PathBuf>,
+        /// Atomically write compact canonical ledger JSON without replacing a file.
+        #[arg(long)]
+        ledger_output: Option<PathBuf>,
+    },
+    /// Regenerate a persisted ledger from immutable captures and require exact bytes.
+    Verify {
+        /// Compact canonical ledger JSON written by replay run.
+        #[arg(long)]
+        ledger: PathBuf,
+        /// Override the configured immutable capture directory.
+        #[arg(long)]
+        capture_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ReplayCliMode {
+    OriginalTime,
+    Accelerated,
+    Step,
 }
 
 #[derive(Serialize)]
@@ -150,6 +203,36 @@ struct ProviderVerifiedCapture {
     arrival_monotonic_nanos: u64,
     capture: CaptureReceipt,
     exact_payload_bytes_verified: bool,
+}
+
+#[derive(Serialize)]
+struct ReplayExecutionOutput {
+    schema_version: &'static str,
+    release_stage: &'static str,
+    delivered_records: u64,
+    delivered_payload_bytes: u64,
+    dropped_decisions: u64,
+    ledger_output: Option<String>,
+    replay: ReplayResult,
+    warning_capability: bool,
+    qualification: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReplayLedgerVerificationOutput {
+    schema_version: &'static str,
+    release_stage: &'static str,
+    status: &'static str,
+    ledger_sha256: String,
+    canonical_ledger_size_bytes: u64,
+    replay_id: String,
+    input_record_count: u64,
+    decision_count: u64,
+    fault_plan_sha256: Option<String>,
+    mode: ReplayMode,
+    exact_capture_replay_verified: bool,
+    warning_capability: bool,
+    qualification: &'static str,
 }
 
 #[derive(Serialize)]
@@ -403,7 +486,277 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             })?;
             Ok(CommandStatus::Success)
         }
+        Command::Replay {
+            command:
+                ReplayCommand::Run {
+                    capture_dir,
+                    mode,
+                    speedup,
+                    max_records,
+                    max_span_seconds,
+                    fault_plan,
+                    ledger_output,
+                },
+        } => {
+            let config = ValidatedConfig::load(&cli.config, &context)?;
+            let config = apply_override(config, capture_dir.as_deref(), &context)?;
+            if !config.capture_directory().is_dir() {
+                anyhow::bail!(
+                    "replay capture directory does not exist or is not a directory: {}",
+                    config.capture_directory().display()
+                );
+            }
+            let replay_mode = match mode {
+                ReplayCliMode::OriginalTime => ReplayMode::OriginalTime,
+                ReplayCliMode::Accelerated => ReplayMode::accelerated(*speedup)?,
+                ReplayCliMode::Step => ReplayMode::Step,
+            };
+            let max_capture_span_nanos = max_span_seconds
+                .checked_mul(1_000_000_000)
+                .context("convert replay maximum span seconds to nanoseconds")?;
+            let limits = ReplayLimits::new(*max_records, max_capture_span_nanos)?;
+            let options = if let Some(fault_plan_path) = fault_plan {
+                ReplayOptions::with_fault_plan(
+                    replay_mode,
+                    limits,
+                    read_replay_fault_plan_file(fault_plan_path)?,
+                )?
+            } else {
+                ReplayOptions::new(replay_mode, limits)?
+            };
+            let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
+            let schedule = plan_capture_replay(&storage, options)?;
+            let (replay, delivered_records, delivered_payload_bytes, dropped_decisions) =
+                execute_capture_replay(schedule).await?;
+            let ledger_output = resolve_ledger_output(
+                ledger_output.as_deref(),
+                &current_directory,
+                config.capture_directory(),
+            )?;
+            if let Some(path) = ledger_output.as_deref() {
+                write_canonical_input_ledger_file(path, &replay)?;
+            }
+            let output = ReplayExecutionOutput {
+                schema_version: "eewctl.replay.run/1",
+                release_stage: RELEASE_STAGE_ID,
+                delivered_records,
+                delivered_payload_bytes,
+                dropped_decisions,
+                ledger_output: ledger_output
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+                replay,
+                warning_capability: false,
+                qualification: "deterministic input replay only; not scientific or operational qualification",
+            };
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; applied {} canonical replay decision(s): {} delivered, {} dropped; canonical ledger {}; warning capability: none",
+                    output.replay.ledger.decision_count,
+                    output.delivered_records,
+                    output.dropped_decisions,
+                    output.replay.ledger_sha256
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
+        Command::Replay {
+            command:
+                ReplayCommand::Verify {
+                    ledger,
+                    capture_dir,
+                },
+        } => {
+            let config = ValidatedConfig::load(&cli.config, &context)?;
+            let config = apply_override(config, capture_dir.as_deref(), &context)?;
+            if !config.capture_directory().is_dir() {
+                anyhow::bail!(
+                    "replay capture directory does not exist or is not a directory: {}",
+                    config.capture_directory().display()
+                );
+            }
+            let storage = FilesystemCaptureStorage::new(config.capture_directory())?;
+            let result = verify_canonical_input_ledger_file_against_capture(ledger, &storage)?;
+            let output = ReplayLedgerVerificationOutput {
+                schema_version: "eewctl.replay.verify/1",
+                release_stage: RELEASE_STAGE_ID,
+                status: "ok",
+                ledger_sha256: result.ledger_sha256,
+                canonical_ledger_size_bytes: result.canonical_ledger_size_bytes,
+                replay_id: result.ledger.replay_id,
+                input_record_count: result.ledger.input_record_count,
+                decision_count: result.ledger.decision_count,
+                fault_plan_sha256: result.ledger.fault_plan_sha256,
+                mode: result.ledger.mode,
+                exact_capture_replay_verified: true,
+                warning_capability: false,
+                qualification: "canonical input-ledger and immutable-capture replay integrity only; not scientific or operational qualification",
+            };
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; regenerated canonical replay ledger {} from {} exact immutable capture(s) with {} decision(s); warning capability: none",
+                    output.ledger_sha256, output.input_record_count, output.decision_count
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
     }
+}
+
+async fn execute_capture_replay(schedule: ReplaySchedule) -> Result<(ReplayResult, u64, u64, u64)> {
+    let mode = schedule.mode().clone();
+    let total_decisions = schedule.decision_count();
+    let mut session = ReplaySession::new(schedule);
+    let mut delivered_records = 0_u64;
+    let mut delivered_payload_bytes = 0_u64;
+    let mut dropped_decisions = 0_u64;
+    match mode {
+        ReplayMode::Step => {
+            while !session.is_complete() {
+                let next = total_decisions
+                    .checked_sub(session.remaining())
+                    .and_then(|value| value.checked_add(1))
+                    .context("compute next replay step")?;
+                wait_for_step_permit(next, total_decisions).await?;
+                let emission = session
+                    .step()?
+                    .context("step replay ended before every decision was applied")?;
+                account_replay_emission(
+                    &emission,
+                    &mut delivered_records,
+                    &mut delivered_payload_bytes,
+                    &mut dropped_decisions,
+                )?;
+            }
+        }
+        ReplayMode::OriginalTime | ReplayMode::Accelerated { .. } => {
+            let origin = tokio::time::Instant::now();
+            while !session.is_complete() {
+                let offset = session
+                    .next_scheduled_offset_nanos()
+                    .context("timed replay has no next scheduled offset")?;
+                let deadline = origin
+                    .checked_add(Duration::from_nanos(offset))
+                    .context("timed replay deadline overflowed")?;
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
+                    signal = tokio::signal::ctrl_c() => {
+                        signal.context("wait for replay shutdown signal")?;
+                        anyhow::bail!(
+                            "replay cancelled with {} canonical decision(s) pending; no complete canonical ledger was finalized",
+                            session.remaining()
+                        );
+                    }
+                }
+                for emission in session.advance_to(offset)? {
+                    account_replay_emission(
+                        &emission,
+                        &mut delivered_records,
+                        &mut delivered_payload_bytes,
+                        &mut dropped_decisions,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok((
+        session.finish()?,
+        delivered_records,
+        delivered_payload_bytes,
+        dropped_decisions,
+    ))
+}
+
+fn account_replay_emission(
+    emission: &eew_core::ReplayEmission,
+    delivered_records: &mut u64,
+    delivered_payload_bytes: &mut u64,
+    dropped_decisions: &mut u64,
+) -> Result<()> {
+    let record = match (emission.decision().action, emission.record()) {
+        (ReplayAction::Deliver, Some(record)) => record,
+        (ReplayAction::Drop, None) => {
+            *dropped_decisions = dropped_decisions
+                .checked_add(1)
+                .context("replay dropped-decision count overflowed")?;
+            return Ok(());
+        }
+        _ => anyhow::bail!("replay action and emitted payload presence disagree"),
+    };
+    *delivered_records = delivered_records
+        .checked_add(1)
+        .context("replay delivered-record count overflowed")?;
+    let payload_bytes = u64::try_from(record.payload().len())
+        .context("replay payload length does not fit an unsigned 64-bit count")?;
+    *delivered_payload_bytes = delivered_payload_bytes
+        .checked_add(payload_bytes)
+        .context("replay delivered-byte count overflowed")?;
+    Ok(())
+}
+
+async fn wait_for_step_permit(next: usize, total: usize) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut standard_error = io::stderr().lock();
+        writeln!(
+            standard_error,
+            "replay step {next}/{total}: press Enter to apply one canonical replay decision"
+        )?;
+        standard_error.flush()?;
+        let mut line = String::new();
+        let bytes_read = io::stdin().read_line(&mut line)?;
+        if bytes_read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "step permit input closed before replay completed",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .context("join replay step-permit reader")??;
+    Ok(())
+}
+
+fn resolve_ledger_output(
+    requested: Option<&Path>,
+    current_directory: &Path,
+    capture_directory: &Path,
+) -> Result<Option<PathBuf>> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    let file_name = requested
+        .file_name()
+        .context("canonical ledger output must name a file")?;
+    let parent = requested
+        .parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        current_directory.join(parent)
+    };
+    let parent = std::fs::canonicalize(&parent).with_context(|| {
+        format!(
+            "canonicalize existing canonical-ledger output parent {}",
+            parent.display()
+        )
+    })?;
+    let resolved = parent.join(file_name);
+    let capture_directory = std::fs::canonicalize(capture_directory).with_context(|| {
+        format!(
+            "canonicalize replay capture directory {}",
+            capture_directory.display()
+        )
+    })?;
+    if resolved.starts_with(&capture_directory) {
+        anyhow::bail!(
+            "canonical decision ledger must remain separate from raw capture storage: {}",
+            resolved.display()
+        );
+    }
+    Ok(Some(resolved))
 }
 
 fn apply_override(

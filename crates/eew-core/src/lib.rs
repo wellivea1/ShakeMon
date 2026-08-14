@@ -10,6 +10,7 @@ mod doctor;
 mod fixture;
 mod health;
 mod pipeline;
+mod replay;
 mod runtime;
 
 pub use acquisition::{
@@ -29,6 +30,18 @@ pub use fixture::{
 };
 pub use health::{GroundworkHealth, HealthStatus};
 pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
+pub use replay::{
+    CANONICAL_INPUT_LEDGER_SCHEMA, CanonicalInputDecision, CanonicalInputLedger,
+    MAX_CANONICAL_LEDGER_BYTES, MAX_REPLAY_DECISIONS, MAX_REPLAY_DUPLICATE_COPIES,
+    MAX_REPLAY_FAULT_PLAN_BYTES, MAX_REPLAY_FAULTS, MAX_REPLAY_RECORDS, MAX_REPLAY_SPAN_NANOS,
+    MAX_REPLAY_SPEEDUP, REPLAY_FAULT_PLAN_SCHEMA, REPLAY_INPUT_ADAPTER, REPLAY_ORDERING_VERSION,
+    REPLAY_PACING_VERSION, REPLAY_RESULT_SCHEMA, ReplayAction, ReplayCaptureReference,
+    ReplayEmission, ReplayError, ReplayFault, ReplayFaultPlan, ReplayLimits, ReplayMode,
+    ReplayOptions, ReplayRecordIdentity, ReplayResult, ReplaySchedule, ReplaySession,
+    plan_capture_replay, read_canonical_input_ledger, read_replay_fault_plan,
+    read_replay_fault_plan_file, verify_canonical_input_ledger, verify_canonical_input_ledger_file,
+    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
+};
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 
 /// Stable machine-readable identifier for the currently authorized release stage.
