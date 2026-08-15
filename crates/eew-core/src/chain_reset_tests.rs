@@ -7,17 +7,33 @@
 //! first post-discontinuity output a detector sees, and a per-stage test cannot
 //! observe that.
 //!
-//! Three reset causes are covered, and they are genuinely different conditions.
-//! A gap loses time; an overlap repeats it; a metadata epoch change keeps time
-//! continuous but replaces the instrument model. The assembler distinguishes the
-//! first two by comparing the incoming record's start against the previous end,
-//! and the third by comparing metadata content hashes. Every downstream stage
-//! maps each to its own reset reason.
+//! Four reset causes are covered, and they are genuinely different conditions:
 //!
-//! The epoch case has the worst failure mode of the three. A missed gap produces
-//! a visible discontinuity; a missed epoch change produces samples that are
-//! finite, ordinary-looking, and wrong by the sensitivity ratio. It is therefore
-//! tested on values, not only on continuity.
+//! - a **gap** loses time;
+//! - an **overlap** repeats it;
+//! - a **metadata epoch change** keeps time continuous but replaces the
+//!   instrument model;
+//! - a **transport session change** alters neither time nor instrument — only
+//!   provenance.
+//!
+//! The assembler distinguishes the first two by comparing the incoming record's
+//! start against the previous end, the third by metadata content hashes, and the
+//! fourth by session identity. Every downstream stage maps each to its own reset
+//! reason.
+//!
+//! The epoch case has the worst failure mode. A missed gap produces a visible
+//! discontinuity; a missed epoch change produces samples that are finite,
+//! ordinary-looking, and wrong by the sensitivity ratio. It is therefore tested
+//! on values, not only on continuity.
+//!
+//! The session case is the most frequent. It fires on every reconnect, and the
+//! project resets on it even though a resumed stream can be perfectly contiguous
+//! — a fail-safe choice, since a new connection carries no guarantee that
+//! nothing was lost or duplicated at the boundary. The cost is a warmup
+//! transient in the detector's input at every reconnect, which is worth knowing
+//! before detector thresholds are tuned. The test asserts both that the reset
+//! occurs and that it carries *no* timing reason, since the sample grid is
+//! intact across the boundary.
 //!
 //! Properties, applied to the discontinuity classes except where noted:
 //!
@@ -889,6 +905,174 @@ fn a_changed_epoch_applies_the_new_sensitivity_and_not_the_old() -> Result<(), B
              sensitivity; the superseded instrument model was carried across the \
              epoch boundary"
         );
+    }
+    Ok(())
+}
+
+/// Spans delivered under the first transport session.
+const SESSION_FIRST_SPANS: [(usize, usize); 2] = [(0, 100), (100, 100)];
+/// Spans delivered under the second session, contiguous in time with the first.
+const SESSION_SECOND_SPANS: [(usize, usize); 2] = [(200, 100), (300, 100)];
+
+/// Records spanning a transport session change with no break in the sample grid.
+///
+/// This is what a reconnect-and-resume produces: the provider hands back a
+/// stream that continues exactly where the previous connection stopped, under a
+/// new session identity.
+fn session_change_records(
+    metadata: &AdmittedStationXmlSnapshot,
+) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+    let waveform = source_waveform(500);
+    let mut records = records_at_spans(
+        metadata,
+        "CHN01",
+        &waveform,
+        &SESSION_FIRST_SPANS,
+        "session-a",
+        1,
+    )?;
+    records.extend(records_at_spans(
+        metadata,
+        "CHN01",
+        &waveform,
+        &SESSION_SECOND_SPANS,
+        "session-b",
+        500,
+    )?);
+    Ok(records)
+}
+
+#[test]
+fn a_session_change_resets_on_provenance_alone_with_the_time_grid_intact()
+-> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let records = session_change_records(&metadata)?;
+    let (continuity, output) = run_chain_with_continuity(&records)?;
+
+    assert_chain_is_productive(&output, CHANNELS.len());
+    assert!(
+        continuity.len() >= 4,
+        "expected four windows, got {}",
+        continuity.len()
+    );
+
+    // Premise: the second window shares the first window's session, so a reset
+    // at the third is attributable to the session identity alone.
+    assert!(
+        matches!(continuity[1].health, HealthContinuity::Continuous),
+        "second window was not continuous: {:?}",
+        continuity[1].health
+    );
+
+    let after_session = &continuity[2];
+    let reasons = match &after_session.correction {
+        ResponseCorrectionContinuity::Reset { reasons } => Some(reasons),
+        _ => None,
+    };
+    assert!(
+        reasons.is_some_and(|reasons| {
+            reasons.contains(&ResponseCorrectionResetReason::TransportSessionChanged)
+        }),
+        "response correction did not reset with TransportSessionChanged: {:?}",
+        after_session.correction
+    );
+
+    // The records are contiguous across the session boundary, so no timing
+    // reason may appear. A spurious gap or overlap here would mean the session
+    // change had corrupted the time accounting rather than only the provenance.
+    let timing_reason = reasons.and_then(|reasons| {
+        reasons
+            .iter()
+            .find(|reason| {
+                matches!(
+                    reason,
+                    ResponseCorrectionResetReason::Gap { .. }
+                        | ResponseCorrectionResetReason::Overlap { .. }
+                )
+            })
+            .cloned()
+    });
+    assert!(
+        timing_reason.is_none(),
+        "a session change produced a spurious timing reason {timing_reason:?}; \
+         the sample grid was contiguous across the boundary"
+    );
+    Ok(())
+}
+
+#[test]
+fn output_after_a_session_change_matches_a_fresh_stream() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(500);
+
+    let crossing = session_change_records(&metadata)?;
+    let (_, crossing_output) = run_chain_with_continuity(&crossing)?;
+    assert_chain_is_productive(&crossing_output, CHANNELS.len());
+
+    let fresh = records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &SESSION_SECOND_SPANS,
+        "session-b",
+        500,
+    )?;
+    let (_, fresh_output) = run_chain_with_continuity(&fresh)?;
+    assert_chain_is_productive(&fresh_output, CHANNELS.len());
+
+    // Control: the identical spans delivered under one unbroken session. State
+    // carries there, so its tail must differ from the fresh stream. Without this
+    // the equality below would not distinguish a session reset from a chain that
+    // simply never carries state.
+    let single_session = records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &[
+            SESSION_FIRST_SPANS[0],
+            SESSION_FIRST_SPANS[1],
+            SESSION_SECOND_SPANS[0],
+            SESSION_SECOND_SPANS[1],
+        ],
+        "session-a",
+        900,
+    )?;
+    let (_, control_output) = run_chain_with_continuity(&single_session)?;
+    assert_chain_is_productive(&control_output, CHANNELS.len());
+
+    let mut control_differs = false;
+    for (source, fresh_values) in &fresh_output {
+        let combined = &control_output[source];
+        let tail = &combined[combined.len() - fresh_values.len()..];
+        if tail
+            .iter()
+            .zip(fresh_values.iter())
+            .any(|(carried, fresh)| (carried - fresh).abs() > f64::EPSILON * 16.0)
+        {
+            control_differs = true;
+            break;
+        }
+    }
+    assert!(
+        control_differs,
+        "an unbroken session produced the same tail as a fresh stream; the \
+         session comparison below cannot demonstrate that a reset occurred"
+    );
+
+    for (source, fresh_values) in &fresh_output {
+        let combined = &crossing_output[source];
+        assert!(
+            combined.len() > fresh_values.len(),
+            "{source}: crossing run should contain pre-change output as well as the tail"
+        );
+        let tail = &combined[combined.len() - fresh_values.len()..];
+        for (index, (actual, expected)) in tail.iter().zip(fresh_values.iter()).enumerate() {
+            assert!(
+                (actual - expected).abs() <= f64::EPSILON * 16.0,
+                "{source}: post-session sample {index} carried state across the \
+                 session change: {actual:.17e} against a fresh stream's {expected:.17e}"
+            );
+        }
     }
     Ok(())
 }
