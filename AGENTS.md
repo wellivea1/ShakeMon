@@ -42,6 +42,12 @@ Before changing code, read:
 - `internal/planning/05-licensing-and-governance.md`;
 - `internal/planning/06-risks-and-open-questions.md`;
 - `internal/planning/07-experimental-ideas.md` when relevant;
+- `internal/planning/08-detection-and-phase-picking-evidence-plan.md` before
+  detector or picker implementation;
+- `internal/planning/09-validation-datasets-and-corpus-plan.md` before corpus,
+  model-training, threshold, or protected-test work;
+- `internal/planning/10-independent-streaming-dsp-review-plan.md` before the
+  protected detector/picker comparison;
 - accepted ADRs;
 - the latest benchmark, regression, incident, and prospective-scorecard reports.
 

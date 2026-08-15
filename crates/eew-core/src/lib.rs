@@ -6,6 +6,8 @@
 mod acquisition;
 mod causal_filter;
 mod causal_resampling;
+#[cfg(test)]
+mod chain_invariance_tests;
 mod clock;
 mod component_coherence;
 mod components;
