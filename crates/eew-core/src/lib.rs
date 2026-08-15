@@ -8,6 +8,8 @@ mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
 mod chain_invariance_tests;
+#[cfg(test)]
+mod chain_reset_tests;
 mod clock;
 mod component_coherence;
 mod components;

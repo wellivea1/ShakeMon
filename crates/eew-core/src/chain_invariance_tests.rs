@@ -49,7 +49,7 @@ use crate::{
 
 const SAMPLE_RATE_HZ: f64 = 100.0;
 const SAMPLE_PERIOD_NANOS: u64 = 10_000_000;
-const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
+pub(crate) const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
 
 /// One channel's complete chain output, keyed by canonical source identity.
 ///
@@ -57,14 +57,14 @@ const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
 /// difference in how many windows a packetization produces does not by itself
 /// register as a difference. Only the resulting sample sequence and its length
 /// are compared.
-type ChainOutput = BTreeMap<String, Vec<f64>>;
+pub(crate) type ChainOutput = BTreeMap<String, Vec<f64>>;
 
 /// A deterministic waveform with a quiet lead-in and one impulsive onset.
 ///
 /// The onset matters: a filter state defect is far more visible across a
 /// transient than across stationary noise, and the onset is the feature a
 /// detector is being built to find.
-fn source_waveform(sample_count: usize) -> Vec<i32> {
+pub(crate) fn source_waveform(sample_count: usize) -> Vec<i32> {
     let onset = sample_count / 3;
     (0..sample_count)
         .map(|index| {
@@ -124,7 +124,7 @@ fn channel_xml(channel: &str) -> String {
     )
 }
 
-fn snapshot(station: &str) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+pub(crate) fn snapshot(station: &str) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
     let channels = CHANNELS.map(channel_xml).join("");
     let document = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -174,7 +174,7 @@ fn start_time(sample_index: usize) -> Result<NanoTime, Box<dyn Error>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn normalized_record(
+pub(crate) fn normalized_record(
     metadata: &AdmittedStationXmlSnapshot,
     station: &str,
     channel: &str,
@@ -272,11 +272,11 @@ fn records_for_plan(
 /// warmup here would let a warmup difference mask or mimic a state-continuity
 /// defect, which is the property these tests exist to detect. The floor is 1 ms,
 /// a tenth of one sample at 100 Hz.
-fn filter_config() -> Result<CausalPassbandConfig, Box<dyn Error>> {
+pub(crate) fn filter_config() -> Result<CausalPassbandConfig, Box<dyn Error>> {
     Ok(CausalPassbandConfig::new(0.5, 20.0, 1_000_000, 64, 4_096)?)
 }
 
-fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
+pub(crate) fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
     Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
         250_000_000,
         64,
@@ -321,7 +321,7 @@ fn run_chain(records: &[NormalizedWaveformRecord]) -> Result<ChainOutput, Box<dy
     Ok(output)
 }
 
-fn assert_chain_outputs_match(left: &ChainOutput, right: &ChainOutput, context: &str) {
+pub(crate) fn assert_chain_outputs_match(left: &ChainOutput, right: &ChainOutput, context: &str) {
     assert_eq!(
         left.keys().collect::<Vec<_>>(),
         right.keys().collect::<Vec<_>>(),
@@ -349,7 +349,7 @@ fn assert_chain_outputs_match(left: &ChainOutput, right: &ChainOutput, context: 
 
 /// The chain must produce output. A silently empty result would let every
 /// invariance assertion below pass vacuously.
-fn assert_chain_is_productive(output: &ChainOutput, expected_sources: usize) {
+pub(crate) fn assert_chain_is_productive(output: &ChainOutput, expected_sources: usize) {
     assert_eq!(
         output.len(),
         expected_sources,
