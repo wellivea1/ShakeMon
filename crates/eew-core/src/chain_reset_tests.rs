@@ -7,12 +7,19 @@
 //! first post-discontinuity output a detector sees, and a per-stage test cannot
 //! observe that.
 //!
-//! Two discontinuity classes are covered, and they are genuinely different
-//! conditions. A gap loses time; an overlap repeats it. The assembler
-//! distinguishes them by comparing the incoming record's start against the
-//! previous end, and every downstream stage maps each to its own reset reason.
+//! Three reset causes are covered, and they are genuinely different conditions.
+//! A gap loses time; an overlap repeats it; a metadata epoch change keeps time
+//! continuous but replaces the instrument model. The assembler distinguishes the
+//! first two by comparing the incoming record's start against the previous end,
+//! and the third by comparing metadata content hashes. Every downstream stage
+//! maps each to its own reset reason.
 //!
-//! Properties, applied to both classes except where noted:
+//! The epoch case has the worst failure mode of the three. A missed gap produces
+//! a visible discontinuity; a missed epoch change produces samples that are
+//! finite, ordinary-looking, and wrong by the sensitivity ratio. It is therefore
+//! tested on values, not only on continuity.
+//!
+//! Properties, applied to the discontinuity classes except where noted:
 //!
 //! 1. the discontinuity resets every composed stage, with an explicit reason;
 //! 2. post-discontinuity output equals what a stream starting at that point
@@ -32,13 +39,18 @@
 
 use std::{collections::BTreeMap, error::Error};
 
-use eew_domain::MonotonicTimestamp;
-use eew_ingest::AdmittedStationXmlSnapshot;
+use eew_domain::{
+    EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
+    UtcTimestamp,
+};
+use eew_ingest::{
+    AdmittedStationXmlSnapshot, StationXmlLimits, StationXmlSnapshotProvenance, admit_stationxml,
+};
 
 use crate::{
     CausalResamplingAnalyzer, CausalResamplingConfig, CausalResponseCorrectionAnalyzer,
     HealthContinuity, NormalizedWaveformRecord, ResamplingContinuity, ResponseCorrectionContinuity,
-    WaveformHealthAnalyzer, WaveformHealthConfig,
+    ResponseCorrectionResetReason, WaveformHealthAnalyzer, WaveformHealthConfig,
     chain_invariance_tests::{
         CHANNELS, ChainOutput, assembler, assert_chain_is_productive, assert_chain_outputs_match,
         filter_config, normalized_record, snapshot, source_waveform,
@@ -591,5 +603,292 @@ fn an_overlap_in_one_station_does_not_disturb_another() -> Result<(), Box<dyn Er
         &mixed_second_station,
         "station CHN02 alongside an overlapped CHN01",
     );
+    Ok(())
+}
+
+/// One channel epoch with an explicit validity window and total sensitivity.
+///
+/// Stage gains are kept consistent with the reported total: stage one is fixed
+/// at 2 and stage two carries the remainder, so a changed sensitivity is a
+/// coherent instrument change rather than a contradiction the admission
+/// boundary would reject for an unrelated reason.
+fn epoch_xml(channel: &str, start: &str, end: Option<&str>, sensitivity: f64) -> String {
+    let (azimuth, dip) = match channel {
+        "HHZ" => (0.0, -90.0),
+        "HHN" => (0.0, 0.0),
+        "HHE" => (90.0, 0.0),
+        _ => (0.0, 0.0),
+    };
+    let end_attribute = end.map_or_else(String::new, |value| format!(r#" endDate="{value}""#));
+    let second_stage_gain = sensitivity / 2.0;
+    format!(
+        r#"<Channel code="{channel}" locationCode="00" startDate="{start}"{end_attribute}>
+  <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip>
+  <SampleRate>100</SampleRate>
+  <Response>
+    <InstrumentSensitivity><Value>{sensitivity}</Value><Frequency>10</Frequency>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+    </InstrumentSensitivity>
+    <Stage number="1"><PolesZeros>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1.0007860909905932</NormalizationFactor>
+      <NormalizationFrequency>10</NormalizationFrequency>
+      <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Pole number="2"><Real>-8.884</Real><Imaginary>-8.887</Imaginary></Pole>
+      <Pole number="3"><Real>-8.884</Real><Imaginary>8.887</Imaginary></Pole>
+    </PolesZeros><StageGain><Value>2</Value><Frequency>10</Frequency></StageGain></Stage>
+    <Stage number="2"><PolesZeros>
+      <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency>
+    </PolesZeros><StageGain><Value>{second_stage_gain}</Value><Frequency>10</Frequency></StageGain></Stage>
+  </Response>
+</Channel>"#
+    )
+}
+
+fn admit_document(
+    document: &str,
+    session: &str,
+) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let provenance = StationXmlSnapshotProvenance::new(
+        ProviderId::new("chain-metadata-provider")?,
+        EndpointId::new("chain-metadata-endpoint")?,
+        TransportSessionId::new(session)?,
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+        "https://example.invalid/stationxml",
+    )?;
+    Ok(admit_stationxml(
+        document.as_bytes(),
+        provenance,
+        StationXmlLimits::default(),
+    )?)
+}
+
+fn document_for(channels: String, station: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>chain-metadata</Source>
+  <Created>2026-08-14T00:00:00Z</Created>
+  <Network code="XF" startDate="2026-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2026-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>ChainMetadata</Name></Site>{channels}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+    )
+}
+
+/// The wall-clock instant where the second epoch begins.
+///
+/// [`crate::chain_invariance_tests`] places sample 0 at 01:02:03 on a 100 Hz
+/// grid, so sample index 200 is exactly 01:02:05.
+const EPOCH_BOUNDARY: &str = "2026-08-14T01:02:05Z";
+const FIRST_EPOCH_SENSITIVITY: f64 = 2000.0;
+const SECOND_EPOCH_SENSITIVITY: f64 = 4000.0;
+
+/// Two epochs per channel, differing only in total sensitivity.
+fn two_epoch_snapshot(station: &str) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let channels = CHANNELS
+        .iter()
+        .map(|channel| {
+            format!(
+                "{}{}",
+                epoch_xml(
+                    channel,
+                    "2026-08-14T01:02:03Z",
+                    Some(EPOCH_BOUNDARY),
+                    FIRST_EPOCH_SENSITIVITY
+                ),
+                epoch_xml(channel, EPOCH_BOUNDARY, None, SECOND_EPOCH_SENSITIVITY)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    admit_document(&document_for(channels, station), "two-epoch-session")
+}
+
+/// One open-ended epoch at the given sensitivity, covering the whole test span.
+fn single_epoch_snapshot(
+    station: &str,
+    sensitivity: f64,
+) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let channels = CHANNELS
+        .iter()
+        .map(|channel| epoch_xml(channel, "2026-08-14T01:02:03Z", None, sensitivity))
+        .collect::<Vec<_>>()
+        .join("");
+    admit_document(&document_for(channels, station), "single-epoch-session")
+}
+
+/// Spans crossing the epoch boundary at sample index 200.
+const EPOCH_SPANS: [(usize, usize); 4] = [(0, 100), (100, 100), (200, 100), (300, 100)];
+/// The post-boundary spans alone.
+const EPOCH_TAIL_SPANS: [(usize, usize); 2] = [(200, 100), (300, 100)];
+
+#[test]
+fn a_metadata_epoch_change_resets_every_composed_stage() -> Result<(), Box<dyn Error>> {
+    let metadata = two_epoch_snapshot("CHN01")?;
+    let waveform = source_waveform(500);
+    let records = records_at_spans(&metadata, "CHN01", &waveform, &EPOCH_SPANS, "session-a", 1)?;
+    let (continuity, output) = run_chain_with_continuity(&records)?;
+
+    assert_chain_is_productive(&output, CHANNELS.len());
+    assert!(
+        continuity.len() >= 4,
+        "expected four windows, got {}",
+        continuity.len()
+    );
+
+    // Premise: the records are contiguous in time, so any reset at window two is
+    // attributable to the metadata epoch rather than to a gap or overlap.
+    assert!(
+        matches!(continuity[1].health, HealthContinuity::Continuous),
+        "second window was not continuous: {:?}",
+        continuity[1].health
+    );
+
+    // Window three is the first to fall in the second epoch. Response correction
+    // is the stage that matters most: it holds the instrument model, and a stage
+    // that silently continued would apply the previous epoch's sensitivity to
+    // the new epoch's counts.
+    let after_epoch = &continuity[2];
+    // Assert the reason, not merely that something reset. A reset attributed to
+    // a gap, a rate change, or a session change would satisfy `Reset { .. }`
+    // while meaning the epoch transition itself went unnoticed.
+    let correction_reasons = match &after_epoch.correction {
+        ResponseCorrectionContinuity::Reset { reasons } => Some(reasons),
+        _ => None,
+    };
+    assert!(
+        correction_reasons.is_some_and(|reasons| {
+            reasons.contains(&ResponseCorrectionResetReason::MetadataEpochChanged)
+        }),
+        "response correction did not reset with MetadataEpochChanged: {:?}",
+        after_epoch.correction
+    );
+    assert!(
+        matches!(after_epoch.health, HealthContinuity::Reset { .. }),
+        "health did not reset at the epoch change: {:?}",
+        after_epoch.health
+    );
+    assert!(
+        matches!(after_epoch.resampling, ResamplingContinuity::Reset { .. }),
+        "resampling did not reset at the epoch change: {:?}",
+        after_epoch.resampling
+    );
+
+    // Recovery: the window after the transition is continuous again.
+    let recovered = continuity
+        .get(3)
+        .ok_or("expected a fourth window after the epoch change")?;
+    assert!(
+        matches!(recovered.health, HealthContinuity::Continuous),
+        "health stayed reset after the epoch change: {:?}",
+        recovered.health
+    );
+    Ok(())
+}
+
+#[test]
+fn a_changed_epoch_applies_the_new_sensitivity_and_not_the_old() -> Result<(), Box<dyn Error>> {
+    let waveform = source_waveform(500);
+
+    // The stream that crosses the boundary.
+    let crossing_metadata = two_epoch_snapshot("CHN01")?;
+    let crossing = records_at_spans(
+        &crossing_metadata,
+        "CHN01",
+        &waveform,
+        &EPOCH_SPANS,
+        "session-a",
+        1,
+    )?;
+    let (_, crossing_output) = run_chain_with_continuity(&crossing)?;
+    assert_chain_is_productive(&crossing_output, CHANNELS.len());
+
+    // What the post-boundary samples should look like: the same counts under a
+    // stream that only ever knew the second epoch's sensitivity.
+    let new_metadata = single_epoch_snapshot("CHN01", SECOND_EPOCH_SENSITIVITY)?;
+    let under_new = records_at_spans(
+        &new_metadata,
+        "CHN01",
+        &waveform,
+        &EPOCH_TAIL_SPANS,
+        "session-b",
+        500,
+    )?;
+    let (_, new_output) = run_chain_with_continuity(&under_new)?;
+    assert_chain_is_productive(&new_output, CHANNELS.len());
+
+    // What they would look like if the stale epoch were carried across the
+    // boundary. This is the failure this test exists to catch: the values stay
+    // finite, ordinary, and plausible, and are wrong by the sensitivity ratio.
+    let stale_metadata = single_epoch_snapshot("CHN01", FIRST_EPOCH_SENSITIVITY)?;
+    let under_stale = records_at_spans(
+        &stale_metadata,
+        "CHN01",
+        &waveform,
+        &EPOCH_TAIL_SPANS,
+        "session-c",
+        900,
+    )?;
+    let (_, stale_output) = run_chain_with_continuity(&under_stale)?;
+    assert_chain_is_productive(&stale_output, CHANNELS.len());
+
+    // Premise: the two sensitivities must actually produce different physical
+    // values, or neither comparison below distinguishes anything.
+    let mut sensitivities_differ = false;
+    for (source, new_values) in &new_output {
+        let stale_values = &stale_output[source];
+        if new_values
+            .iter()
+            .zip(stale_values.iter())
+            .any(|(new, stale)| (new - stale).abs() > f64::EPSILON * 16.0)
+        {
+            sensitivities_differ = true;
+            break;
+        }
+    }
+    assert!(
+        sensitivities_differ,
+        "the two epoch sensitivities produced identical physical values; this \
+         test cannot distinguish a correct epoch switch from a stale one"
+    );
+
+    for (source, new_values) in &new_output {
+        let combined = &crossing_output[source];
+        assert!(
+            combined.len() > new_values.len(),
+            "{source}: crossing run should contain pre-boundary output as well as the tail"
+        );
+        let tail = &combined[combined.len() - new_values.len()..];
+        let stale_values = &stale_output[source];
+
+        for (index, (actual, expected)) in tail.iter().zip(new_values.iter()).enumerate() {
+            assert!(
+                (actual - expected).abs() <= f64::EPSILON * 16.0,
+                "{source}: post-boundary sample {index} does not match the new epoch: \
+                 {actual:.17e} against {expected:.17e}"
+            );
+        }
+
+        // And explicitly not the stale model, so a failure names the defect.
+        let matches_stale = tail
+            .iter()
+            .zip(stale_values.iter())
+            .all(|(actual, stale)| (actual - stale).abs() <= f64::EPSILON * 16.0);
+        assert!(
+            !matches_stale,
+            "{source}: post-boundary output matches the previous epoch's \
+             sensitivity; the superseded instrument model was carried across the \
+             epoch boundary"
+        );
+    }
     Ok(())
 }
