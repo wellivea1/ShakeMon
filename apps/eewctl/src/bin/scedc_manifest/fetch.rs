@@ -8,7 +8,7 @@
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -113,11 +113,14 @@ struct FetchOutputs {
 }
 
 /// Fetch every exact metadata listing implied by `request_path`, reconcile the
-/// responses, and atomically promote one new output directory.
+/// responses, and promote one new output directory by rename.
 ///
-/// The directory is created only after all network and reconciliation work
-/// succeeds. A write failure removes the directory that this function created,
-/// so a partial output is never presented as a completed observation.
+/// All network and reconciliation work completes before anything is written.
+/// Contents are then assembled in a sibling staging directory and promoted with
+/// a single rename, so the final path either does not exist or is complete.
+/// Writing into the final path directly would leave a partial directory
+/// indistinguishable from a finished observation if the process died mid-write,
+/// which no error-path cleanup can prevent.
 pub(crate) fn fetch_listings_to_directory(
     request_path: &Path,
     output_directory: &Path,
@@ -125,25 +128,50 @@ pub(crate) fn fetch_listings_to_directory(
 ) -> Result<Vec<u8>> {
     validate_output_directory(output_directory)?;
     let outputs = fetch_outputs(request_path, retain_listing_bodies)?;
+    let staging = staging_directory(output_directory)?;
 
-    fs::create_dir(output_directory).with_context(|| {
-        format!(
-            "create immutable fetch output directory {}",
-            output_directory.display()
-        )
-    })?;
-    let write_result = write_outputs(output_directory, &outputs);
-    if let Err(error) = write_result {
-        let cleanup = fs::remove_dir_all(output_directory);
-        return match cleanup {
-            Ok(()) => Err(error),
-            Err(cleanup_error) => Err(error.context(format!(
-                "also failed to remove partial output directory {}: {cleanup_error}",
+    fs::create_dir(&staging)
+        .with_context(|| format!("create fetch staging directory {}", staging.display()))?;
+    if let Err(error) = write_outputs(&staging, &outputs) {
+        return Err(discard_staging(&staging, error));
+    }
+    // `rename` onto a path that must not already exist is the promotion step.
+    // `validate_output_directory` already required absence, and a late collision
+    // surfaces here rather than merging into someone else's directory.
+    if let Err(error) = fs::rename(&staging, output_directory) {
+        return Err(discard_staging(
+            &staging,
+            anyhow::Error::new(error).context(format!(
+                "promote fetch staging directory to {}",
                 output_directory.display()
-            ))),
-        };
+            )),
+        ));
     }
     Ok(outputs.fetch_report)
+}
+
+/// A staging path beside the final directory, so promotion is a same-filesystem
+/// rename rather than a cross-device copy.
+fn staging_directory(output_directory: &Path) -> Result<PathBuf> {
+    let file_name = output_directory
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("output directory name must be valid UTF-8")?;
+    let parent = match output_directory.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Ok(parent.join(format!(".{file_name}.partial-{}", std::process::id())))
+}
+
+fn discard_staging(staging: &Path, error: anyhow::Error) -> anyhow::Error {
+    match fs::remove_dir_all(staging) {
+        Ok(()) => error,
+        Err(cleanup_error) => error.context(format!(
+            "also failed to remove staging directory {}: {cleanup_error}",
+            staging.display()
+        )),
+    }
 }
 
 fn fetch_outputs(request_path: &Path, retain_listing_bodies: bool) -> Result<FetchOutputs> {
@@ -175,7 +203,7 @@ fn fetch_outputs(request_path: &Path, retain_listing_bodies: bool) -> Result<Fet
         plan.listing_request_count
     );
 
-    let observed_at_utc = utc_now_rfc3339().context("format listing observation time")?;
+    let observed_at_utc = utc_now_rfc3339();
     let page_bodies = fetched
         .iter()
         .map(|item| item.body.clone())
@@ -459,9 +487,18 @@ fn build_fetch_report(
     let plaintext_fallback = fetched
         .iter()
         .any(|item| item.report.transport.plaintext_fallback);
-    ensure!(redirects_followed == 0, "redirect evidence must remain zero");
-    ensure!(retries == 0, "the bounded listing client does not permit retries");
-    ensure!(!proxy_used, "the bounded listing client does not permit proxies");
+    ensure!(
+        redirects_followed == 0,
+        "redirect evidence must remain zero"
+    );
+    ensure!(
+        retries == 0,
+        "the bounded listing client does not permit retries"
+    );
+    ensure!(
+        !proxy_used,
+        "the bounded listing client does not permit proxies"
+    );
     ensure!(
         !plaintext_fallback,
         "the bounded listing client does not permit plaintext fallback"
@@ -522,10 +559,71 @@ mod tests {
     use eew_ingest::{BoundedHttpBodyFraming, BoundedHttpsResponse};
 
     use super::{
-        ListingHttpRequest, encode_query_component, listing_http_request,
-        validate_listing_response,
+        ListingHttpRequest, encode_query_component, listing_http_request, validate_listing_response,
     };
     use crate::scedc_manifest::availability::{ListingPurpose, ListingRequest};
+
+    /// The timestamp this command generates must be accepted by the reconciler
+    /// it hands the timestamp to.
+    ///
+    /// These live in different crates, so nothing but this test binds the
+    /// producer's format to the consumer's contract. When they disagreed,
+    /// `fetch-listings` completed every network request and then failed at
+    /// reconciliation, on every run.
+    #[test]
+    fn the_generated_observation_time_is_accepted_by_the_reconciler() -> Result<(), Box<dyn Error>>
+    {
+        let observed_at_utc = eew_ingest::utc_now_rfc3339();
+        assert_eq!(
+            observed_at_utc.len(),
+            20,
+            "observation time must be second-precision: {observed_at_utc}"
+        );
+        assert!(
+            !observed_at_utc.contains('.'),
+            "fractional seconds are rejected downstream: {observed_at_utc}"
+        );
+
+        let request = serde_json::from_slice::<crate::scedc_manifest::model::PlanRequest>(
+            include_bytes!("../../../../../config/scedc-smoke-plan.example.json"),
+        )?;
+        let plan = crate::scedc_manifest::availability::plan_listings(&request)?;
+        let pages = plan
+            .requests
+            .iter()
+            .map(|listing| {
+                let entries = listing
+                    .expected_keys
+                    .iter()
+                    .map(|key| {
+                        format!(
+                            "  <Contents><Key>{key}</Key><ETag>&quot;e&quot;</ETag>\
+                         <Size>1024</Size></Contents>\n"
+                        )
+                    })
+                    .collect::<String>();
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                     <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n\
+                     \x20 <Name>scedc-pds</Name>\n\
+                     \x20 <Prefix>{}</Prefix>\n\
+                     \x20 <IsTruncated>false</IsTruncated>\n\
+                     {entries}</ListBucketResult>\n",
+                    listing.prefix
+                )
+                .into_bytes()
+            })
+            .collect::<Vec<_>>();
+
+        let report = crate::scedc_manifest::availability::build_snapshot_report(
+            &request,
+            &pages,
+            &observed_at_utc,
+        )?;
+        assert_eq!(report.observed_at_utc, observed_at_utc);
+        assert!(report.transfer_ready);
+        Ok(())
+    }
 
     fn request() -> ListingRequest {
         ListingRequest {
@@ -599,7 +697,9 @@ mod tests {
         let listing = request();
         let valid = response(listing_xml(&listing.prefix));
         assert_eq!(
-            validate_listing_response(&listing, &valid)?.prefix.as_deref(),
+            validate_listing_response(&listing, &valid)?
+                .prefix
+                .as_deref(),
             Some(listing.prefix.as_str())
         );
 

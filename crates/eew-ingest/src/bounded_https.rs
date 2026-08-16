@@ -29,7 +29,7 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 
 const HTTPS_PORT: u16 = 443;
 const HTTP_1_1_ALPN: &[u8] = b"http/1.1";
@@ -305,6 +305,11 @@ pub enum BoundedHttpsClientBuildError {
 pub struct BoundedHttpsClient {
     tls_config: Arc<ClientConfig>,
     monotonic_origin: Instant,
+    /// Test-only substitute for name resolution, so the real TLS, request, and
+    /// response path can be exercised against a controlled loopback server.
+    /// Compiled out of production builds.
+    #[cfg(test)]
+    endpoint_override: Option<SocketAddr>,
 }
 
 impl fmt::Debug for BoundedHttpsClient {
@@ -322,14 +327,10 @@ impl BoundedHttpsClient {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|source| {
-                BoundedHttpsClientBuildError::ProtocolVersions(source.to_string())
-            })?;
+            .map_err(|source| BoundedHttpsClientBuildError::ProtocolVersions(source.to_string()))?;
         let mut config = builder
             .with_platform_verifier()
-            .map_err(|source| {
-                BoundedHttpsClientBuildError::PlatformVerifier(source.to_string())
-            })?
+            .map_err(|source| BoundedHttpsClientBuildError::PlatformVerifier(source.to_string()))?
             .with_no_client_auth();
         config.alpn_protocols = vec![HTTP_1_1_ALPN.to_vec()];
         config.resumption = Resumption::disabled();
@@ -339,7 +340,36 @@ impl BoundedHttpsClient {
         Ok(Self {
             tls_config: Arc::new(config),
             monotonic_origin: Instant::now(),
+            #[cfg(test)]
+            endpoint_override: None,
         })
+    }
+
+    /// Builds a client against a caller-supplied TLS configuration that reaches
+    /// exactly one loopback endpoint instead of resolving the request host.
+    #[cfg(test)]
+    fn for_test(tls_config: Arc<ClientConfig>, endpoint: SocketAddr) -> Self {
+        Self {
+            tls_config,
+            monotonic_origin: Instant::now(),
+            endpoint_override: Some(endpoint),
+        }
+    }
+
+    fn resolve_addresses(&self, host: &str, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
+        #[cfg(test)]
+        if let Some(endpoint) = self.endpoint_override {
+            return Ok(vec![endpoint]);
+        }
+        resolve_with_timeout(host, timeout)
+    }
+
+    fn expected_port(&self) -> u16 {
+        #[cfg(test)]
+        if let Some(endpoint) = self.endpoint_override {
+            return endpoint.port();
+        }
+        HTTPS_PORT
     }
 
     /// Returns process-monotonic nanoseconds in the same domain used by request
@@ -379,10 +409,12 @@ impl BoundedHttpsClient {
             "dns_timeout",
         )?;
         evidence.dns_queries = 1;
-        let resolved = resolve_with_timeout(&request.host, dns_timeout);
+        let resolved = self.resolve_addresses(&request.host, dns_timeout);
         let dns_completed = self.monotonic_ns();
-        evidence.phases.dns =
-            Some(BoundedHttpsPhaseTiming::measured(dns_started, dns_completed));
+        evidence.phases.dns = Some(BoundedHttpsPhaseTiming::measured(
+            dns_started,
+            dns_completed,
+        ));
         let resolved = resolved.map_err(|source| {
             BoundedHttpsFailure::new(
                 "dns",
@@ -399,7 +431,7 @@ impl BoundedHttpsClient {
                 "exact HTTPS host resolved to no addresses",
             )
         })?;
-        if selected.port() != HTTPS_PORT {
+        if selected.port() != self.expected_port() {
             return Err(BoundedHttpsFailure::new(
                 "dns",
                 "dns_wrong_port",
@@ -454,8 +486,8 @@ impl BoundedHttpsClient {
             request_deadline_ns: request.limits.request_deadline_ns,
             total_deadline_ns: request.limits.total_deadline_ns,
         };
-        let mut connection =
-            ClientConnection::new(Arc::clone(&self.tls_config), server_name).map_err(|source| {
+        let mut connection = ClientConnection::new(Arc::clone(&self.tls_config), server_name)
+            .map_err(|source| {
                 BoundedHttpsFailure::new(
                     "tls_handshake",
                     "tls_client_initialization_failed",
@@ -570,6 +602,17 @@ fn validate_request(request: &BoundedHttpsRequest) -> Result<(), BoundedHttpsFai
             "URL or origin-form target is not safe HTTPS request text",
         ));
     }
+    // The recorded URL is evidence of what was requested, and the host plus
+    // origin-form target are what actually go on the wire. Binding them here
+    // means evidence cannot name one origin while another is contacted, without
+    // relying on every caller to construct the two consistently.
+    if request.url != format!("https://{}{}", request.host, request.request_target) {
+        return Err(BoundedHttpsFailure::new(
+            "request",
+            "url_target_mismatch",
+            "URL does not equal https:// plus the exact host and origin-form target",
+        ));
+    }
     for (name, value) in [
         ("user-agent", request.user_agent.as_str()),
         ("accept", request.accept.as_str()),
@@ -634,9 +677,9 @@ fn resolve_with_timeout(host: &str, timeout: Duration) -> io::Result<Vec<SocketA
             io::ErrorKind::TimedOut,
             "DNS resolution exceeded its monotonic budget",
         )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
-            "DNS helper ended without a result",
-        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("DNS helper ended without a result"))
+        }
     }
 }
 
@@ -655,8 +698,24 @@ pub fn sha256_lower_hex(bytes: &[u8]) -> String {
 }
 
 /// Formats the current UTC observation boundary as RFC 3339.
-pub fn utc_now_rfc3339() -> Result<String, time::error::Format> {
-    OffsetDateTime::now_utc().format(&Rfc3339)
+/// Current UTC instant as `YYYY-MM-DDTHH:MM:SSZ`.
+///
+/// Second precision is deliberate. Observation records carry whole-second UTC
+/// timestamps, and the well-known RFC 3339 formatter emits a fractional-second
+/// component whenever the nanosecond field is non-zero, which those records
+/// reject.
+#[must_use]
+pub fn utc_now_rfc3339() -> String {
+    let now = OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    )
 }
 
 fn record_tls_evidence(
@@ -743,11 +802,7 @@ fn remaining_duration(
         )
     })?;
     let total_remaining = total_deadline_ns.checked_sub(now_ns).ok_or_else(|| {
-        BoundedHttpsFailure::new(
-            "deadline",
-            category,
-            "total monotonic deadline was reached",
-        )
+        BoundedHttpsFailure::new("deadline", category, "total monotonic deadline was reached")
     })?;
     let remaining = phase_limit_ns.map_or(request_remaining.min(total_remaining), |phase| {
         phase.min(request_remaining).min(total_remaining)
@@ -994,7 +1049,10 @@ fn parse_head(head: &[u8], maximum_header_fields: usize) -> Result<ParsedHead, H
     })?;
     let mut lines = text.split("\r\n");
     let status_line = lines.next().ok_or_else(|| {
-        HttpFailure::new("missing_status_line", "HTTP response omitted its status line")
+        HttpFailure::new(
+            "missing_status_line",
+            "HTTP response omitted its status line",
+        )
     })?;
     let status = parse_status_line(status_line)?;
     let mut headers = Vec::new();
@@ -1157,12 +1215,9 @@ fn parse_content_length(value: &str) -> Result<u64, HttpFailure> {
             "Content-Length must contain decimal digits",
         ));
     }
-    value.parse::<u64>().map_err(|_| {
-        HttpFailure::new(
-            "invalid_content_length",
-            "Content-Length does not fit u64",
-        )
-    })
+    value
+        .parse::<u64>()
+        .map_err(|_| HttpFailure::new("invalid_content_length", "Content-Length does not fit u64"))
 }
 
 fn select_framing(metadata: &ParsedHead) -> Result<BoundedHttpBodyFraming, HttpFailure> {
@@ -1375,10 +1430,7 @@ fn read_crlf_line(reader: &mut impl Read, maximum_bytes: usize) -> Result<String
         if bytes.ends_with(b"\r\n") {
             bytes.truncate(bytes.len().saturating_sub(2));
             return String::from_utf8(bytes).map_err(|_| {
-                HttpFailure::new(
-                    "invalid_response_line",
-                    "HTTP response line is not UTF-8",
-                )
+                HttpFailure::new("invalid_response_line", "HTTP response line is not UTF-8")
             });
         }
     }
@@ -1426,9 +1478,7 @@ fn map_http_io(category: &'static str, source: io::Error) -> HttpFailure {
     HttpFailure::new(category, source.to_string())
 }
 
-fn validate_phase_order(
-    phases: &BoundedHttpsPhaseTimings,
-) -> Result<(), BoundedHttpsFailure> {
+fn validate_phase_order(phases: &BoundedHttpsPhaseTimings) -> Result<(), BoundedHttpsFailure> {
     let ordered = [
         phases.dns.as_ref(),
         phases.tcp_connect.as_ref(),
@@ -1476,13 +1526,16 @@ fn validate_phase_order(
 }
 
 #[cfg(test)]
+mod tls_round_trip_tests;
+
+#[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use super::{
-        BoundedHttpBodyFraming, BoundedHttpsEvidence, BoundedHttpsLimits,
-        BoundedHttpsPhaseTiming, BoundedHttpsPhaseTimings, BoundedHttpsRequest, CountingReader,
-        HttpResponseLimits, lower_hex, read_response,
+        BoundedHttpBodyFraming, BoundedHttpsEvidence, BoundedHttpsLimits, BoundedHttpsPhaseTiming,
+        BoundedHttpsPhaseTimings, BoundedHttpsRequest, CountingReader, HttpResponseLimits,
+        lower_hex, read_response,
     };
 
     fn request() -> BoundedHttpsRequest {
@@ -1545,7 +1598,8 @@ mod tests {
 
     #[test]
     fn ambiguous_framing_and_oversized_body_fail() {
-        let ambiguous = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let ambiguous =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         let mut cursor = Cursor::new(ambiguous);
         let mut reader = CountingReader {
             inner: &mut cursor,
@@ -1621,7 +1675,9 @@ mod tests {
                 response_body: Some(phase(5, 6)),
             },
         };
-        evidence.validate(&request()).expect("valid evidence must pass");
+        evidence
+            .validate(&request())
+            .expect("valid evidence must pass");
         evidence.retries = 1;
         assert!(evidence.validate(&request()).is_err());
         evidence.retries = 0;
