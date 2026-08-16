@@ -1,8 +1,8 @@
-//! Acquire-only planning for the bounded SCEDC Gate A corpus.
+//! Acquire-only planning and bounded metadata observation for the SCEDC Gate A corpus.
 //!
-//! This binary performs no provider or AWS network access. It converts a strict
-//! request into exact SCEDC S3 object identities and verifies deterministic
-//! manifests before a separate acquisition implementation is allowed to run.
+//! Offline commands build and verify exact S3 object identities. `fetch-listings`
+//! is the only network-enabled command: it performs authenticated, rate-limited,
+//! metadata-only S3 listings and never requests an SCEDC object body.
 
 mod scedc_manifest;
 
@@ -16,14 +16,15 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use scedc_manifest::{
-    listings_from_path, plan_from_path, snapshot_from_paths, verify_from_path, write_create_new,
+    fetch_listings_to_directory, listings_from_path, plan_from_path, snapshot_from_paths,
+    verify_from_path, write_create_new,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "eew-scedc-manifest",
     version,
-    about = "Build or verify a bounded SCEDC corpus manifest; performs no network access"
+    about = "Build, observe, or verify a bounded SCEDC corpus manifest"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -51,6 +52,21 @@ enum Command {
         /// When omitted, JSON is written to stdout.
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Fetch the exact bounded S3 listing plan over authenticated HTTPS.
+    ///
+    /// This command retrieves listing XML metadata only. It never requests
+    /// waveform, StationXML, catalog, phase, or other SCEDC object bodies.
+    FetchListings {
+        /// Strict request JSON, without an availability snapshot.
+        #[arg(long)]
+        request: PathBuf,
+        /// Create this new directory after all listings and reconciliation pass.
+        #[arg(long)]
+        output_directory: PathBuf,
+        /// Retain exact listing XML responses in the private output directory.
+        #[arg(long, default_value_t = false)]
+        retain_listing_bodies: bool,
     },
     /// Reconcile captured S3 listing responses into an availability snapshot.
     ///
@@ -108,6 +124,15 @@ fn run() -> Result<()> {
             } else {
                 io::stdout().lock().write_all(&bytes)?;
             }
+        }
+        Command::FetchListings {
+            request,
+            output_directory,
+            retain_listing_bodies,
+        } => {
+            let report =
+                fetch_listings_to_directory(&request, &output_directory, retain_listing_bodies)?;
+            io::stdout().lock().write_all(&report)?;
         }
         Command::Snapshot {
             request,

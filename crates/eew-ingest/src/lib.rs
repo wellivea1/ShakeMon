@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bounded_https;
 mod error;
 mod frame;
 mod mseed;
@@ -12,6 +13,12 @@ mod sequence;
 mod stationxml;
 mod transport;
 
+pub use bounded_https::{
+    BoundedHttpBodyFraming, BoundedHttpsAttempt, BoundedHttpsClient,
+    BoundedHttpsClientBuildError, BoundedHttpsEvidence, BoundedHttpsFailure,
+    BoundedHttpsLimits, BoundedHttpsPhaseTiming, BoundedHttpsPhaseTimings,
+    BoundedHttpsRequest, BoundedHttpsResponse, sha256_lower_hex, utc_now_rfc3339,
+};
 pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError, StationXmlError};
 pub use frame::{
     DEFAULT_MAX_SEEDLINK_FRAME_BYTES, DEFAULT_MAX_V4_PAYLOAD_BYTES, ExactSeedLinkFrame,
