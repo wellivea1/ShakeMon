@@ -31,10 +31,10 @@ pub(crate) fn build_manifest(mut request: PlanRequest) -> Result<Manifest> {
     for station in &mut request.stations {
         validate_station(station)?;
         station.channels.sort();
-        let identity = format!("CI.{}.{}", station.station, station.location);
         ensure!(
-            station_identities.insert(identity.clone()),
-            "duplicate station/location selection {identity}"
+            station_identities.insert(station.station.clone()),
+            "duplicate station selection {:?}; schema v1 permits one location/channel family per station",
+            station.station
         );
     }
 
