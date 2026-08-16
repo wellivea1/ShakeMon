@@ -1107,3 +1107,235 @@ fn polarity_inversion_negates_canonical_output_and_preserves_the_grid() -> Resul
     );
     Ok(())
 }
+
+/// Run records through one pipeline, then continue on a second cold instance.
+///
+/// No state persistence exists, so a restart is a cold start by construction.
+/// The documented behavior is that the new instance begins from zero state.
+fn run_product_with_restart(
+    before: &[NormalizedWaveformRecord],
+    after: &[NormalizedWaveformRecord],
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let clock = manual_clock()?;
+    let mut frames = Vec::new();
+
+    let mut first = DetectorInputPipeline::new(pipeline_config()?);
+    for record in before {
+        frames.extend(first.ingest(record, &clock)?.into_frames());
+        clock.advance(DurationNanos::from_nanos(1))?;
+    }
+    frames.extend(first.finish(&clock)?);
+    assert!(!first.is_poisoned(), "pre-restart pipeline poisoned");
+
+    // The restart. Nothing is carried across; the previous instance is dropped.
+    let mut second = DetectorInputPipeline::new(pipeline_config()?);
+    for record in after {
+        frames.extend(second.ingest(record, &clock)?.into_frames());
+        clock.advance(DurationNanos::from_nanos(1))?;
+    }
+    frames.extend(second.finish(&clock)?);
+    assert!(!second.is_poisoned(), "post-restart pipeline poisoned");
+    Ok(frames)
+}
+
+#[test]
+fn a_cold_restart_resumes_from_zero_state_and_does_not_silently_continue()
+-> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let first_half: [(usize, usize); 2] = [(0, 100), (100, 100)];
+    let second_half: [(usize, usize); 2] = [(200, 100), (300, 100)];
+
+    let before = records_at_spans(&metadata, "CHN01", &waveform, &first_half, "session-a", 1)?;
+    let after = records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &second_half,
+        "session-a",
+        500,
+    )?;
+
+    // The second half delivered to a pipeline that never saw the first.
+    let fresh_run = canonical_run(&run_product(&after)?, "CHN01")?;
+
+    // The same second half delivered to a new instance after a restart.
+    let restart_frames = run_product_with_restart(&before, &after)?;
+    let restart_run = canonical_run(&restart_frames, "CHN01")?;
+
+    // Control: one uninterrupted pipeline over the whole stream. Its tail must
+    // differ from the fresh run, because state legitimately carries across a
+    // continuous boundary. Without this the equality below would not
+    // distinguish a genuine cold start from a chain that never carries state.
+    let mut whole = before.clone();
+    whole.extend(after.iter().cloned());
+    let continuous_run = canonical_run(&run_product(&whole)?, "CHN01")?;
+
+    let tail_len = fresh_run.values.len();
+    assert!(
+        continuous_run.values.len() > tail_len,
+        "premise: the continuous run should contain both halves"
+    );
+    let continuous_tail = &continuous_run.values[continuous_run.values.len() - tail_len..];
+    assert!(
+        continuous_tail
+            .iter()
+            .zip(fresh_run.values.iter())
+            .any(|(carried, fresh)| (carried.z_up - fresh.z_up).abs() > f64::EPSILON * 16.0),
+        "an uninterrupted run produced the same tail as a fresh start; the \
+         restart comparison below cannot demonstrate that state was discarded"
+    );
+
+    // A cold restart must reproduce the fresh stream exactly. Anything else
+    // would mean state survived a boundary across which nothing was persisted.
+    let restart_tail = &restart_run.values[restart_run.values.len() - tail_len..];
+    assert_vectors_match(
+        restart_tail,
+        &fresh_run.values,
+        "output after a cold pipeline restart",
+    );
+    Ok(())
+}
+
+/// StationXML where each channel's azimuth and dip are supplied explicitly.
+///
+/// The shared fixtures derive geometry from the channel code, which makes it
+/// impossible to tell whether the orientation solve reads metadata or trusts the
+/// name. This builder decouples the two.
+fn snapshot_with_geometry(
+    station: &str,
+    channels: &[(&str, f64, f64)],
+) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let body = channels
+        .iter()
+        .map(|(channel, azimuth, dip)| {
+            format!(
+                r#"<Channel code="{channel}" locationCode="00" startDate="2026-08-14T01:02:03Z">
+  <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip>
+  <SampleRate>100</SampleRate>
+  <Response>
+    <InstrumentSensitivity><Value>2000</Value><Frequency>10</Frequency>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+    </InstrumentSensitivity>
+    <Stage number="1"><PolesZeros>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1.0007860909905932</NormalizationFactor>
+      <NormalizationFrequency>10</NormalizationFrequency>
+      <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Pole number="2"><Real>-8.884</Real><Imaginary>-8.887</Imaginary></Pole>
+      <Pole number="3"><Real>-8.884</Real><Imaginary>8.887</Imaginary></Pole>
+    </PolesZeros><StageGain><Value>2</Value><Frequency>10</Frequency></StageGain></Stage>
+    <Stage number="2"><PolesZeros>
+      <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency>
+    </PolesZeros><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>
+  </Response>
+</Channel>"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>chain-permutation</Source>
+  <Created>2026-08-14T00:00:00Z</Created>
+  <Network code="XF" startDate="2026-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2026-01-01T00:00:00Z">
+      <Latitude>48</Latitude><Longitude>2</Longitude><Elevation>100</Elevation>
+      <Site><Name>ChainPermutation</Name></Site>{body}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+    );
+    crate::chain_reset_tests::admit_test_document(&document, "permutation-session")
+}
+
+/// Records where each channel carries its own distinct sample series.
+fn records_per_component(
+    metadata: &AdmittedStationXmlSnapshot,
+    station: &str,
+    components: &[(&str, &[i32])],
+    spans: &[(usize, usize)],
+    session: &str,
+    first_sequence: u64,
+) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+    let mut records = Vec::new();
+    let mut sequence = first_sequence;
+    for (first_sample_index, length) in spans {
+        let end = *first_sample_index + *length;
+        for (channel, series) in components {
+            records.push(normalized_record(
+                metadata,
+                station,
+                channel,
+                *first_sample_index,
+                &series[*first_sample_index..end],
+                sequence,
+                session,
+            )?);
+            sequence = sequence.checked_add(1).ok_or("sequence overflow")?;
+        }
+    }
+    Ok(records)
+}
+
+#[test]
+fn canonical_orientation_follows_metadata_geometry_not_the_channel_code()
+-> Result<(), Box<dyn Error>> {
+    let spans: [(usize, usize); 2] = [(0, 100), (100, 100)];
+
+    // Three genuinely distinct component series. Identical series would make the
+    // permutation below undetectable regardless of how orientation is solved.
+    let base = source_waveform(600);
+    let vertical: Vec<i32> = base[0..200].to_vec();
+    let north: Vec<i32> = base[200..400].iter().map(|value| value / 2).collect();
+    let east: Vec<i32> = base[400..600].iter().map(|value| -value / 3).collect();
+    assert_ne!(vertical, north, "premise: component series must differ");
+    assert_ne!(north, east, "premise: component series must differ");
+
+    // Conventional layout: the Z code carries the vertical and is dipped -90.
+    let conventional = snapshot_with_geometry(
+        "CHN01",
+        &[("HHZ", 0.0, -90.0), ("HHN", 0.0, 0.0), ("HHE", 90.0, 0.0)],
+    )?;
+    let conventional_records = records_per_component(
+        &conventional,
+        "CHN01",
+        &[("HHZ", &vertical), ("HHN", &north), ("HHE", &east)],
+        &spans,
+        "session-a",
+        1,
+    )?;
+
+    // Permuted layout: the Z and N codes swap both their geometry and the series
+    // they carry, so the physical ground motion is unchanged. Only the labelling
+    // moved. A solve that assumed "the code ending in Z is vertical" would now
+    // rotate the wrong axis.
+    let permuted = snapshot_with_geometry(
+        "CHN01",
+        &[("HHZ", 0.0, 0.0), ("HHN", 0.0, -90.0), ("HHE", 90.0, 0.0)],
+    )?;
+    let permuted_records = records_per_component(
+        &permuted,
+        "CHN01",
+        &[("HHZ", &north), ("HHN", &vertical), ("HHE", &east)],
+        &spans,
+        "session-b",
+        500,
+    )?;
+
+    let conventional_run = canonical_run(&run_product(&conventional_records)?, "CHN01")?;
+    let permuted_run = canonical_run(&run_product(&permuted_records)?, "CHN01")?;
+
+    assert_vectors_match(
+        &conventional_run.values,
+        &permuted_run.values,
+        "canonical orientation under a metadata-consistent component permutation",
+    );
+    Ok(())
+}

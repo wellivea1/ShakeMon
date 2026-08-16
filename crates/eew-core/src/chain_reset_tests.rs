@@ -666,7 +666,7 @@ fn epoch_xml(channel: &str, start: &str, end: Option<&str>, sensitivity: f64) ->
     )
 }
 
-fn admit_document(
+pub(crate) fn admit_test_document(
     document: &str,
     session: &str,
 ) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
@@ -726,7 +726,7 @@ fn two_epoch_snapshot(station: &str) -> Result<AdmittedStationXmlSnapshot, Box<d
         })
         .collect::<Vec<_>>()
         .join("");
-    admit_document(&document_for(channels, station), "two-epoch-session")
+    admit_test_document(&document_for(channels, station), "two-epoch-session")
 }
 
 /// One open-ended epoch at the given sensitivity, covering the whole test span.
@@ -739,7 +739,7 @@ pub(crate) fn single_epoch_snapshot(
         .map(|channel| epoch_xml(channel, "2026-08-14T01:02:03Z", None, sensitivity))
         .collect::<Vec<_>>()
         .join("");
-    admit_document(&document_for(channels, station), "single-epoch-session")
+    admit_test_document(&document_for(channels, station), "single-epoch-session")
 }
 
 /// Spans crossing the epoch boundary at sample index 200.
