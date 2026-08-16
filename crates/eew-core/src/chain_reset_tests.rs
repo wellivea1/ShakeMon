@@ -705,7 +705,7 @@ fn document_for(channels: String, station: &str) -> String {
 /// [`crate::chain_invariance_tests`] places sample 0 at 01:02:03 on a 100 Hz
 /// grid, so sample index 200 is exactly 01:02:05.
 const EPOCH_BOUNDARY: &str = "2026-08-14T01:02:05Z";
-const FIRST_EPOCH_SENSITIVITY: f64 = 2000.0;
+pub(crate) const FIRST_EPOCH_SENSITIVITY: f64 = 2000.0;
 const SECOND_EPOCH_SENSITIVITY: f64 = 4000.0;
 
 /// Two epochs per channel, differing only in total sensitivity.
@@ -730,7 +730,7 @@ fn two_epoch_snapshot(station: &str) -> Result<AdmittedStationXmlSnapshot, Box<d
 }
 
 /// One open-ended epoch at the given sensitivity, covering the whole test span.
-fn single_epoch_snapshot(
+pub(crate) fn single_epoch_snapshot(
     station: &str,
     sensitivity: f64,
 ) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {

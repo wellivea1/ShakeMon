@@ -991,3 +991,119 @@ fn a_returning_component_restores_canonical_output() -> Result<(), Box<dyn Error
     );
     Ok(())
 }
+
+#[test]
+fn consistent_count_and_sensitivity_scaling_preserves_physical_output() -> Result<(), Box<dyn Error>>
+{
+    use crate::chain_reset_tests::{FIRST_EPOCH_SENSITIVITY, single_epoch_snapshot};
+
+    let plan: &[usize] = &[100, 100, 100, 100];
+    let waveform = source_waveform(400);
+    let scaled: Vec<i32> = waveform
+        .iter()
+        .map(|value| {
+            value
+                .checked_mul(2)
+                .expect("scaled counts must not overflow")
+        })
+        .collect();
+
+    let base_metadata = single_epoch_snapshot("CHN01", FIRST_EPOCH_SENSITIVITY)?;
+    let scaled_metadata = single_epoch_snapshot("CHN01", FIRST_EPOCH_SENSITIVITY * 2.0)?;
+
+    let base = records_for_plan(&base_metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+    let doubled = records_for_plan(&scaled_metadata, "CHN01", &scaled, plan, "session-b", 500)?;
+
+    let base_run = canonical_run(&run_product(&base)?, "CHN01")?;
+    let doubled_run = canonical_run(&run_product(&doubled)?, "CHN01")?;
+
+    // Premise: the raw counts genuinely differ, so equality below reflects the
+    // sensitivity path cancelling the scale rather than the inputs being equal.
+    assert_ne!(
+        waveform, scaled,
+        "premise vacuous: the scaled counts equal the baseline counts"
+    );
+
+    // Doubling counts and sensitivity together is the same ground motion
+    // recorded by a twice-as-sensitive instrument. The physical output must be
+    // unchanged; if it scales, the sensitivity path is not being applied.
+    assert_runs_match(
+        &base_run,
+        &doubled_run,
+        "counts and sensitivity scaled together",
+    );
+    Ok(())
+}
+
+#[test]
+fn polarity_inversion_negates_canonical_output_and_preserves_the_grid() -> Result<(), Box<dyn Error>>
+{
+    let metadata = snapshot("CHN01")?;
+    let plan: &[usize] = &[100, 100, 100, 100];
+    let waveform = source_waveform(400);
+    let inverted: Vec<i32> = waveform
+        .iter()
+        .map(|value| value.checked_neg().expect("counts must be negatable"))
+        .collect();
+
+    let base = records_for_plan(&metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+    let flipped = records_for_plan(&metadata, "CHN01", &inverted, plan, "session-b", 500)?;
+
+    let base_run = canonical_run(&run_product(&base)?, "CHN01")?;
+    let flipped_run = canonical_run(&run_product(&flipped)?, "CHN01")?;
+
+    assert_eq!(
+        base_run.values.len(),
+        flipped_run.values.len(),
+        "polarity inversion changed the canonical sample count"
+    );
+    assert!(
+        base_run.values.iter().any(|vector| vector.z_up.abs() > 0.0),
+        "premise vacuous: the baseline canonical output is entirely zero"
+    );
+
+    // The chain from counts through orientation is linear, so inverting the
+    // input must invert every canonical axis exactly. A sign error anywhere in
+    // response correction, resampling, or the orientation solve would break this
+    // while leaving amplitudes plausible — and first-motion polarity is a real
+    // downstream consumer of the sign.
+    for (index, (base_vector, flipped_vector)) in base_run
+        .values
+        .iter()
+        .zip(flipped_run.values.iter())
+        .enumerate()
+    {
+        for (axis, base_value, flipped_value) in [
+            ("z_up", base_vector.z_up, flipped_vector.z_up),
+            ("north", base_vector.north, flipped_vector.north),
+            ("east", base_vector.east, flipped_vector.east),
+        ] {
+            assert!(
+                (base_value + flipped_value).abs() <= f64::EPSILON * 16.0,
+                "vector {index} axis {axis} is not the exact negation: \
+                 {base_value:.17e} against {flipped_value:.17e}"
+            );
+        }
+    }
+
+    // Polarity is a sign property only. The time grid, units, rate, and delay
+    // describe when and in what the samples are expressed, and must not move.
+    assert_eq!(
+        base_run.first_output_start_utc, flipped_run.first_output_start_utc,
+        "polarity inversion moved the output start"
+    );
+    assert_eq!(
+        base_run.last_output_end_exclusive_utc, flipped_run.last_output_end_exclusive_utc,
+        "polarity inversion moved the output end"
+    );
+    assert_eq!(base_run.unit, flipped_run.unit);
+    assert_eq!(
+        base_run.target_sample_rate_hz,
+        flipped_run.target_sample_rate_hz
+    );
+    assert_eq!(
+        base_run.signal_group_delay_nanos,
+        flipped_run.signal_group_delay_nanos
+    );
+    Ok(())
+}
