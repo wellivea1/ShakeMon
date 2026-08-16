@@ -69,7 +69,9 @@ fn run() -> Result<()> {
             }
         }
         Command::Verify { manifest } => {
-            io::stdout().lock().write_all(&verify_from_path(&manifest)?)?;
+            io::stdout()
+                .lock()
+                .write_all(&verify_from_path(&manifest)?)?;
         }
     }
     Ok(())
