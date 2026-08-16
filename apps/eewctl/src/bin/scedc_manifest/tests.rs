@@ -75,12 +75,7 @@ fn builds_a_bounded_unresolved_smoke_manifest() -> Result<(), Box<dyn Error>> {
     assert_eq!(manifest.limits.max_transient_retries, 3);
     assert!(!manifest.projection.transfer_ready);
     assert_eq!(manifest.objects[0].key, "FDSNstationXML/CI/CI_GSC.xml");
-    assert!(
-        manifest
-            .objects
-            .iter()
-            .all(|object| object.network == "CI")
-    );
+    assert!(manifest.objects.iter().all(|object| object.network == "CI"));
     Ok(())
 }
 
@@ -163,8 +158,7 @@ fn build_is_order_independent_and_rejects_invalid_selection() -> Result<(), Box<
     assert!(error.to_string().contains("unique"));
 
     let mut non_enz = smoke_request()?;
-    non_enz.stations[0].channels =
-        vec!["HH1".to_owned(), "HH2".to_owned(), "HHZ".to_owned()];
+    non_enz.stations[0].channels = vec!["HH1".to_owned(), "HH2".to_owned(), "HHZ".to_owned()];
     let error = require_error(build_manifest(non_enz), "non-ENZ triad must fail")?;
     assert!(error.to_string().contains("E/N/Z"));
 
@@ -185,8 +179,17 @@ fn output_is_create_new_and_object_kinds_are_bounded() -> Result<(), Box<dyn Err
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("manifest.json");
     write_create_new(&path, b"first\n")?;
-    let error = require_error(write_create_new(&path, b"second\n"), "replacement must fail")?;
-    assert!(error.to_string().contains("already exists"));
+    let error = require_error(
+        write_create_new(&path, b"second\n"),
+        "replacement must fail",
+    )?;
+    // The typed rejection lives in the source chain. `to_string()` on an
+    // anyhow error yields only the outermost context, so assert on the
+    // alternate form that renders the whole chain.
+    assert!(
+        format!("{error:#}").contains("already exists"),
+        "create-new rejection did not report an existing object: {error:#}"
+    );
     assert_eq!(fs::read(&path)?, b"first\n");
     assert_eq!(read_bounded(&path, 64, "test")?, b"first\n");
 

@@ -19,7 +19,10 @@ pub(crate) fn build_manifest(mut request: PlanRequest) -> Result<Manifest> {
     );
     validate_plan_id(&request.plan_id)?;
     validate_calendar_date(&request.access_date)?;
-    ensure!(!request.stations.is_empty(), "at least one station is required");
+    ensure!(
+        !request.stations.is_empty(),
+        "at least one station is required"
+    );
     ensure!(!request.days.is_empty(), "at least one UTC day is required");
 
     request.stations.sort_by(|left, right| {
@@ -78,12 +81,7 @@ pub(crate) fn build_manifest(mut request: PlanRequest) -> Result<Manifest> {
             for channel in &station.channels {
                 objects.push(planned_object(
                     ObjectKind::ContinuousWaveform,
-                    continuous_waveform_key(
-                        &station.station,
-                        &station.location,
-                        channel,
-                        *day,
-                    ),
+                    continuous_waveform_key(&station.station, &station.location, channel, *day),
                     Some(station),
                     Some(channel.as_str()),
                     Some(*day),
@@ -230,10 +228,7 @@ fn normalize_availability(
     let mut keys = BTreeSet::new();
     for object in &availability.objects {
         ensure!(!object.key.is_empty(), "availability key must not be empty");
-        ensure!(
-            object.size_bytes > 0,
-            "availability size must be positive"
-        );
+        ensure!(object.size_bytes > 0, "availability size must be positive");
         ensure!(
             keys.insert(object.key.clone()),
             "duplicate availability key {:?}",
@@ -283,8 +278,7 @@ fn validate_station(station: &StationSelection) -> Result<()> {
     validate_seed_code(&station.station, 1, 5, "station")?;
     ensure!(
         station.location.is_empty()
-            || (station.location.len() == 2
-                && station.location.bytes().all(is_seed_code_byte)),
+            || (station.location.len() == 2 && station.location.bytes().all(is_seed_code_byte)),
         "location must be empty or exactly two uppercase ASCII letters/digits"
     );
     ensure!(
@@ -317,7 +311,7 @@ fn validate_station(station: &StationSelection) -> Result<()> {
         "three-component channels must share one two-character family"
     );
     ensure!(
-        suffixes == BTreeSet::from([b'E', b'N', b'Z']),
+        suffixes == BTreeSet::from(*b"ENZ"),
         "initial manifest supports exact E/N/Z channel triads only"
     );
     Ok(())
@@ -330,9 +324,7 @@ fn validate_plan_id(value: &str) -> Result<()> {
     );
     ensure!(
         value.bytes().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(byte, b'-' | b'_')
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
         }),
         "plan_id may contain only lowercase ASCII letters, digits, hyphen, and underscore"
     );
@@ -445,10 +437,7 @@ fn validate_calendar_date(value: &str) -> Result<()> {
     let year = parts.next().context("access_date missing year")?;
     let month = parts.next().context("access_date missing month")?;
     let day = parts.next().context("access_date missing day")?;
-    ensure!(
-        parts.next().is_none(),
-        "access_date must use YYYY-MM-DD"
-    );
+    ensure!(parts.next().is_none(), "access_date must use YYYY-MM-DD");
     ensure!(
         year.len() == 4 && month.len() == 2 && day.len() == 2,
         "access_date must use YYYY-MM-DD"
