@@ -7,9 +7,7 @@
 
 use std::error::Error;
 
-use eew_domain::{
-    DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp,
-};
+use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use eew_ingest::AdmittedStationXmlSnapshot;
 
 use crate::{
@@ -49,9 +47,7 @@ fn pipeline_config() -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
 
 fn manual_clock() -> Result<ManualClock, Box<dyn Error>> {
     Ok(ManualClock::new(
-        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
-            1_786_669_324_000_000_000,
-        )?),
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_669_324_000_000_000)?),
         MonotonicTimestamp::from_nanos(0),
     ))
 }
@@ -132,7 +128,10 @@ fn run_product(
         clock.advance(DurationNanos::from_nanos(1))?;
     }
     frames.extend(pipeline.finish(&clock)?);
-    assert!(!pipeline.is_poisoned(), "product path unexpectedly poisoned");
+    assert!(
+        !pipeline.is_poisoned(),
+        "product path unexpectedly poisoned"
+    );
     Ok(frames)
 }
 
@@ -237,11 +236,7 @@ fn canonical_run(
     })
 }
 
-fn assert_vectors_match(
-    left: &[CanonicalZneVector],
-    right: &[CanonicalZneVector],
-    context: &str,
-) {
+fn assert_vectors_match(left: &[CanonicalZneVector], right: &[CanonicalZneVector], context: &str) {
     assert_eq!(
         left.len(),
         right.len(),
@@ -276,8 +271,7 @@ fn assert_runs_match(left: &CanonicalRun, right: &CanonicalRun, context: &str) {
         "{context}: target rate differs"
     );
     assert_eq!(
-        left.signal_group_delay_target_samples,
-        right.signal_group_delay_target_samples,
+        left.signal_group_delay_target_samples, right.signal_group_delay_target_samples,
         "{context}: target-sample delay differs"
     );
     assert_eq!(
@@ -296,9 +290,11 @@ fn all_channels_have_gap_reset(frame: &DetectorInputFrame) -> bool {
     let correction = &resampling.correction_window;
     let health = &correction.health_assessed_window;
 
-    let component_gap = health.component_window.components.iter().all(|component| {
-        matches!(&component.sample_continuity, SampleContinuity::Gap { .. })
-    });
+    let component_gap = health
+        .component_window
+        .components
+        .iter()
+        .all(|component| matches!(&component.sample_continuity, SampleContinuity::Gap { .. }));
     let health_gap = health.channels.iter().all(|channel| {
         matches!(
             &channel.continuity,
@@ -352,8 +348,10 @@ fn all_channels_have_session_reset_without_timing_fault(frame: &DetectorInputFra
     let health = &correction.health_assessed_window;
 
     let session_changed = health.component_window.components.iter().all(|component| {
-        matches!(&component.session_continuity, SessionContinuity::Changed { .. })
-            && matches!(&component.sample_continuity, SampleContinuity::Contiguous)
+        matches!(
+            &component.session_continuity,
+            SessionContinuity::Changed { .. }
+        ) && matches!(&component.sample_continuity, SampleContinuity::Contiguous)
     });
     let health_reset = health.channels.iter().all(|channel| {
         matches!(
@@ -477,8 +475,8 @@ fn unrelated_station_interleaving_does_not_change_product_output() -> Result<(),
 }
 
 #[test]
-fn delayed_component_delivery_within_the_reorder_bound_is_invariant(
-) -> Result<(), Box<dyn Error>> {
+fn delayed_component_delivery_within_the_reorder_bound_is_invariant() -> Result<(), Box<dyn Error>>
+{
     let metadata = snapshot("CHN01")?;
     let waveform = source_waveform(400);
     let plan: &[usize] = &[100, 100, 100, 100];
@@ -515,8 +513,8 @@ fn delayed_component_delivery_within_the_reorder_bound_is_invariant(
 }
 
 #[test]
-fn gap_reset_is_visible_on_every_product_stage_and_matches_fresh_state(
-) -> Result<(), Box<dyn Error>> {
+fn gap_reset_is_visible_on_every_product_stage_and_matches_fresh_state()
+-> Result<(), Box<dyn Error>> {
     const GAP_SPANS: [(usize, usize); 4] = [(0, 100), (100, 100), (300, 100), (400, 100)];
     const TAIL_SPANS: [(usize, usize); 2] = [(300, 100), (400, 100)];
     const CONTROL_SPANS: [(usize, usize); 4] = [(100, 100), (200, 100), (300, 100), (400, 100)];
@@ -620,7 +618,9 @@ fn transport_session_reset_is_provenance_only_and_explicit() -> Result<(), Box<d
         "expected at least four product frames, got {}",
         station_frames.len()
     );
-    assert!(all_channels_have_session_reset_without_timing_fault(station_frames[2]));
+    assert!(all_channels_have_session_reset_without_timing_fault(
+        station_frames[2]
+    ));
     Ok(())
 }
 
@@ -630,15 +630,7 @@ fn timing_breakdown_separates_accumulation_from_processing() -> Result<(), Box<d
     let waveform = source_waveform(100);
     let clock = manual_clock()?;
     let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
-    let record = normalized_record(
-        &metadata,
-        "CHN01",
-        "HHZ",
-        0,
-        &waveform,
-        1,
-        "session-a",
-    )?;
+    let record = normalized_record(&metadata, "CHN01", "HHZ", 0, &waveform, 1, "session-a")?;
 
     assert!(pipeline.ingest(&record, &clock)?.frames().is_empty());
     clock.advance(DurationNanos::from_nanos(250_000_000))?;
