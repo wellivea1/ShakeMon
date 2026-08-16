@@ -169,7 +169,8 @@ fn build_is_order_independent_and_rejects_invalid_selection() -> Result<(), Box<
     assert!(error.to_string().contains("E/N/Z"));
 
     let mut duplicate_station = smoke_request()?;
-    duplicate_station.stations[1].station = duplicate_station.stations[0].station.clone();
+    let duplicate_code = duplicate_station.stations[0].station.clone();
+    duplicate_station.stations[1].station = duplicate_code;
     duplicate_station.stations[1].location = "10".to_owned();
     let error = require_error(
         build_manifest(duplicate_station),
