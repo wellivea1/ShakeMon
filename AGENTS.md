@@ -30,26 +30,24 @@ The following standing lanes may continue across iteration boundaries because st
 
 Do not start a future scientific feature merely because the current iteration is difficult or blocked.
 
-Before changing code, read:
+Before changing code, read the minimum orientation set:
 
 - `README.md`;
 - this file;
 - `internal/STATUS.md`, if present;
-- `internal/planning/01-direction-and-architecture.md`;
-- `internal/planning/02-evaluation-goals.md`;
-- `internal/planning/03-iterative-build-plan.md`;
-- `internal/planning/04-technical-references.md`;
-- `internal/planning/05-licensing-and-governance.md`;
-- `internal/planning/06-risks-and-open-questions.md`;
-- `internal/planning/07-experimental-ideas.md` when relevant;
-- `internal/planning/08-detection-and-phase-picking-evidence-plan.md` before
-  detector or picker implementation;
-- `internal/planning/09-validation-datasets-and-corpus-plan.md` before corpus,
-  model-training, threshold, or protected-test work;
-- `internal/planning/10-independent-streaming-dsp-review-plan.md` before the
-  protected detector/picker comparison;
-- accepted ADRs;
-- the latest benchmark, regression, incident, and prospective-scorecard reports.
+- `internal/planning/00-planning-map.md`;
+- `internal/implementation/software-completion-matrix.md`.
+
+Then follow the task-specific reading set in the planning map. Read only the
+ADRs, scientific plans, policies, and evidence needed for the boundary being
+changed. Do not reread the entire internal library before routine work, and do
+not treat accumulated prose volume as evidence of implementation progress.
+
+Before detector or picker work, the planning map requires documents 08-11 and
+the relevant DSP/corpus decisions. Before changing capture, replay, protocols,
+licensing, publishing, or security boundaries, read the corresponding accepted
+ADRs and policies. Consult the latest benchmark, regression, incident, or
+prospective report only when its lineage is relevant to the change.
 
 The `internal/` tree is canonical project record material and is deliberately
 excluded from future public source archives. Do not duplicate it into a generated
