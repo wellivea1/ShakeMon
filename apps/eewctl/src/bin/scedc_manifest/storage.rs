@@ -34,7 +34,7 @@ pub(crate) fn write_create_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|value| value.to_str())
         .context("output file name must be valid UTF-8")?;
-    let storage = FilesystemCaptureStorage::new(&parent)
+    let storage = FilesystemCaptureStorage::new(parent.as_path())
         .with_context(|| format!("open immutable output root {}", parent.display()))?;
     storage
         .write_immutable(file_name, bytes)
