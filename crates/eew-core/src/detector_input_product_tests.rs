@@ -1,0 +1,681 @@
+//! Product-path composition tests for the detector-input boundary.
+//!
+//! Earlier whole-chain tests deliberately constructed the DSP stages by hand.
+//! These tests exercise the product-owned `DetectorInputPipeline` so a future
+//! runtime cannot silently diverge from the chain that receives Gate A evidence.
+//! They remain class-5 synthetic engineering evidence and do not close Gate A.
+
+use std::{collections::BTreeMap, error::Error};
+
+use eew_domain::{
+    DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp,
+};
+use eew_ingest::AdmittedStationXmlSnapshot;
+
+use crate::{
+    CanonicalOrientationConfig, CanonicalZneVector, CausalResamplingConfig,
+    ComponentAssemblyConfig, ComponentCoherenceConfig, ComponentCoherenceContinuity,
+    DetectorInputFrame, DetectorInputPipeline, DetectorInputPipelineConfig,
+    DetectorInputTimingError, HealthContinuity, HealthResetReason, ManualClock,
+    NormalizedWaveformRecord, PhysicalUnit, ResamplingContinuity, ResamplingResetReason,
+    ResponseCorrectionContinuity, ResponseCorrectionResetReason, SampleContinuity,
+    SessionContinuity, WaveformHealthConfig,
+    chain_invariance_tests::{
+        CHANNELS, filter_config, normalized_record, snapshot, source_waveform,
+    },
+};
+
+#[derive(Clone, Debug)]
+struct CanonicalRun {
+    values: Vec<CanonicalZneVector>,
+    first_output_start_utc: UtcTimestamp,
+    last_output_end_exclusive_utc: UtcTimestamp,
+    unit: PhysicalUnit,
+    target_sample_rate_hz: u32,
+    signal_group_delay_target_samples: usize,
+    signal_group_delay_nanos: u64,
+}
+
+fn pipeline_config() -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
+    Ok(DetectorInputPipelineConfig::new(
+        ComponentAssemblyConfig::new(250_000_000, 64, 32, 128, 512)?,
+        WaveformHealthConfig::default(),
+        filter_config()?,
+        CausalResamplingConfig::new(50, 64, 32, 4_096, 4_096)?,
+        CanonicalOrientationConfig::bounded(),
+        ComponentCoherenceConfig::new(2, 32, 32, 4_096)?,
+    ))
+}
+
+fn manual_clock() -> Result<ManualClock, Box<dyn Error>> {
+    Ok(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            1_786_669_324_000_000_000,
+        )?),
+        MonotonicTimestamp::from_nanos(0),
+    ))
+}
+
+fn records_for_plan(
+    metadata: &AdmittedStationXmlSnapshot,
+    station: &str,
+    waveform: &[i32],
+    plan: &[usize],
+    session: &str,
+    first_sequence: u64,
+) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+    assert_eq!(
+        plan.iter().sum::<usize>(),
+        waveform.len(),
+        "packetization plan must cover the waveform exactly"
+    );
+    let mut records = Vec::new();
+    let mut sequence = first_sequence;
+    let mut first_sample_index = 0usize;
+    for length in plan {
+        let end = first_sample_index + *length;
+        let slice = &waveform[first_sample_index..end];
+        for channel in CHANNELS {
+            records.push(normalized_record(
+                metadata,
+                station,
+                channel,
+                first_sample_index,
+                slice,
+                sequence,
+                session,
+            )?);
+            sequence = sequence.checked_add(1).ok_or("sequence overflow")?;
+        }
+        first_sample_index = end;
+    }
+    Ok(records)
+}
+
+fn records_at_spans(
+    metadata: &AdmittedStationXmlSnapshot,
+    station: &str,
+    waveform: &[i32],
+    spans: &[(usize, usize)],
+    session: &str,
+    first_sequence: u64,
+) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+    let mut records = Vec::new();
+    let mut sequence = first_sequence;
+    for (first_sample_index, length) in spans {
+        let end = *first_sample_index + *length;
+        let slice = &waveform[*first_sample_index..end];
+        for channel in CHANNELS {
+            records.push(normalized_record(
+                metadata,
+                station,
+                channel,
+                *first_sample_index,
+                slice,
+                sequence,
+                session,
+            )?);
+            sequence = sequence.checked_add(1).ok_or("sequence overflow")?;
+        }
+    }
+    Ok(records)
+}
+
+fn run_product(
+    records: &[NormalizedWaveformRecord],
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let clock = manual_clock()?;
+    let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
+    let mut frames = Vec::new();
+    for record in records {
+        frames.extend(pipeline.ingest(record, &clock)?.into_frames());
+        clock.advance(DurationNanos::from_nanos(1))?;
+    }
+    frames.extend(pipeline.finish(&clock)?);
+    assert!(!pipeline.is_poisoned(), "product path unexpectedly poisoned");
+    Ok(frames)
+}
+
+fn station_frames<'a>(
+    frames: &'a [DetectorInputFrame],
+    station: &str,
+) -> Vec<&'a DetectorInputFrame> {
+    frames
+        .iter()
+        .filter(|frame| frame.component_window().summary().group.station() == station)
+        .collect()
+}
+
+fn canonical_run(
+    frames: &[DetectorInputFrame],
+    station: &str,
+) -> Result<CanonicalRun, Box<dyn Error>> {
+    let station_frames = station_frames(frames, station);
+    let mut values = Vec::new();
+    let mut first_output_start_utc = None;
+    let mut last_output_end_exclusive_utc = None;
+    let mut unit = None;
+    let mut target_sample_rate_hz = None;
+    let mut signal_group_delay_target_samples = None;
+    let mut signal_group_delay_nanos = None;
+    let mut available_frames = 0usize;
+
+    for frame in station_frames {
+        let timing = frame.timing_breakdown()?;
+        assert_eq!(
+            timing.pre_processing_wait_nanos + timing.processing_duration_nanos,
+            timing.arrival_to_output_nanos,
+            "timing intervals must be disjoint and recomposable"
+        );
+        assert!(!frame.summary().warning_capability);
+        assert!(frame.summary().causal);
+        assert!(frame.summary().original_records_retained);
+        assert!(!frame.summary().sample_values_displayed);
+
+        let Some(canonical) = frame.canonical() else {
+            continue;
+        };
+        available_frames += 1;
+        let start = canonical
+            .output_start_utc()
+            .ok_or("available canonical frame had no output start")?;
+        let end = canonical
+            .output_end_exclusive_utc()
+            .ok_or("available canonical frame had no output end")?;
+        first_output_start_utc.get_or_insert(start);
+        last_output_end_exclusive_utc = Some(end);
+
+        let basis = canonical.basis();
+        if let Some(expected) = unit {
+            assert_eq!(
+                expected,
+                canonical.unit(),
+                "unit changed within one station run"
+            );
+        } else {
+            unit = Some(canonical.unit());
+        }
+        if let Some(expected) = target_sample_rate_hz {
+            assert_eq!(expected, basis.target_sample_rate_hz);
+        } else {
+            target_sample_rate_hz = Some(basis.target_sample_rate_hz);
+        }
+        if let Some(expected) = signal_group_delay_target_samples {
+            assert_eq!(expected, basis.signal_group_delay_target_samples);
+        } else {
+            signal_group_delay_target_samples = Some(basis.signal_group_delay_target_samples);
+        }
+        if let Some(expected) = signal_group_delay_nanos {
+            assert_eq!(expected, basis.signal_group_delay_nanos);
+        } else {
+            signal_group_delay_nanos = Some(basis.signal_group_delay_nanos);
+        }
+        assert!(basis.response_removed);
+        assert!(basis.passband_limited);
+        assert!(basis.causal);
+        values.extend_from_slice(canonical.values());
+    }
+
+    assert!(
+        available_frames > 0,
+        "station {station} emitted no available frame"
+    );
+    assert!(
+        !values.is_empty(),
+        "station {station} emitted no canonical samples"
+    );
+    Ok(CanonicalRun {
+        values,
+        first_output_start_utc: first_output_start_utc.ok_or("missing first output start")?,
+        last_output_end_exclusive_utc: last_output_end_exclusive_utc
+            .ok_or("missing last output end")?,
+        unit: unit.ok_or("missing canonical unit")?,
+        target_sample_rate_hz: target_sample_rate_hz.ok_or("missing target rate")?,
+        signal_group_delay_target_samples: signal_group_delay_target_samples
+            .ok_or("missing target-sample group delay")?,
+        signal_group_delay_nanos: signal_group_delay_nanos.ok_or("missing group delay")?,
+    })
+}
+
+fn assert_vectors_match(
+    left: &[CanonicalZneVector],
+    right: &[CanonicalZneVector],
+    context: &str,
+) {
+    assert_eq!(
+        left.len(),
+        right.len(),
+        "{context}: canonical vector count differs"
+    );
+    for (index, (left, right)) in left.iter().zip(right).enumerate() {
+        for (axis, left_value, right_value) in [
+            ("z_up", left.z_up, right.z_up),
+            ("north", left.north, right.north),
+            ("east", left.east, right.east),
+        ] {
+            assert!(
+                (left_value - right_value).abs() <= f64::EPSILON * 16.0,
+                "{context}: vector {index} axis {axis} differs: {left_value:.17e} versus {right_value:.17e}"
+            );
+        }
+    }
+}
+
+fn assert_runs_match(left: &CanonicalRun, right: &CanonicalRun, context: &str) {
+    assert_eq!(
+        left.first_output_start_utc, right.first_output_start_utc,
+        "{context}: first output start differs"
+    );
+    assert_eq!(
+        left.last_output_end_exclusive_utc, right.last_output_end_exclusive_utc,
+        "{context}: last output end differs"
+    );
+    assert_eq!(left.unit, right.unit, "{context}: physical unit differs");
+    assert_eq!(
+        left.target_sample_rate_hz, right.target_sample_rate_hz,
+        "{context}: target rate differs"
+    );
+    assert_eq!(
+        left.signal_group_delay_target_samples,
+        right.signal_group_delay_target_samples,
+        "{context}: target-sample delay differs"
+    );
+    assert_eq!(
+        left.signal_group_delay_nanos, right.signal_group_delay_nanos,
+        "{context}: nanosecond delay differs"
+    );
+    assert_vectors_match(&left.values, &right.values, context);
+}
+
+fn all_channels_have_gap_reset(frame: &DetectorInputFrame) -> bool {
+    let resampling = &frame
+        .summary()
+        .component_coherence
+        .orientation_window
+        .resampling_window;
+    let correction = &resampling.correction_window;
+    let health = &correction.health_assessed_window;
+
+    let component_gap = health.component_window.components.iter().all(|component| {
+        matches!(&component.sample_continuity, SampleContinuity::Gap { .. })
+    });
+    let health_gap = health.channels.iter().all(|channel| {
+        matches!(
+            &channel.continuity,
+            HealthContinuity::Reset { reasons }
+                if reasons.iter().any(|reason| matches!(reason, HealthResetReason::Gap { .. }))
+        )
+    });
+    let correction_gap = correction.channels.iter().all(|channel| {
+        matches!(
+            &channel.continuity,
+            ResponseCorrectionContinuity::Reset { reasons }
+                if reasons.iter().any(|reason| matches!(reason, ResponseCorrectionResetReason::Gap { .. }))
+        )
+    });
+    let resampling_gap = resampling.channels.iter().all(|channel| {
+        matches!(
+            &channel.continuity,
+            ResamplingContinuity::Reset { reasons }
+                if reasons.iter().any(|reason| matches!(
+                    reason,
+                    ResamplingResetReason::InputCorrectionReset { reasons }
+                        if reasons.iter().any(|reason| matches!(reason, ResponseCorrectionResetReason::Gap { .. }))
+                ))
+        )
+    });
+    let coherence_reset = matches!(
+        &frame.summary().component_coherence.continuity,
+        ComponentCoherenceContinuity::Reset { .. }
+    );
+
+    component_gap
+        && health_gap
+        && correction_gap
+        && resampling_gap
+        && coherence_reset
+        && frame
+            .summary()
+            .component_coherence
+            .orientation_window
+            .upstream_reset_channels
+            == CHANNELS.len()
+}
+
+fn all_channels_have_session_reset_without_timing_fault(frame: &DetectorInputFrame) -> bool {
+    let resampling = &frame
+        .summary()
+        .component_coherence
+        .orientation_window
+        .resampling_window;
+    let correction = &resampling.correction_window;
+    let health = &correction.health_assessed_window;
+
+    let session_changed = health.component_window.components.iter().all(|component| {
+        matches!(&component.session_continuity, SessionContinuity::Changed { .. })
+            && matches!(&component.sample_continuity, SampleContinuity::Contiguous)
+    });
+    let health_reset = health.channels.iter().all(|channel| {
+        matches!(
+            &channel.continuity,
+            HealthContinuity::Reset { reasons }
+                if reasons.iter().any(|reason| matches!(reason, HealthResetReason::TransportSessionChanged))
+                    && !reasons.iter().any(|reason| matches!(
+                        reason,
+                        HealthResetReason::Gap { .. } | HealthResetReason::Overlap { .. }
+                    ))
+        )
+    });
+    let correction_reset = correction.channels.iter().all(|channel| {
+        matches!(
+            &channel.continuity,
+            ResponseCorrectionContinuity::Reset { reasons }
+                if reasons.iter().any(|reason| matches!(reason, ResponseCorrectionResetReason::TransportSessionChanged))
+                    && !reasons.iter().any(|reason| matches!(
+                        reason,
+                        ResponseCorrectionResetReason::Gap { .. }
+                            | ResponseCorrectionResetReason::Overlap { .. }
+                    ))
+        )
+    });
+    let resampling_reset = resampling.channels.iter().all(|channel| {
+        matches!(
+            &channel.continuity,
+            ResamplingContinuity::Reset { reasons }
+                if reasons.iter().any(|reason| matches!(
+                    reason,
+                    ResamplingResetReason::InputCorrectionReset { reasons }
+                        if reasons.iter().any(|reason| matches!(
+                            reason,
+                            ResponseCorrectionResetReason::TransportSessionChanged
+                        ))
+                ))
+        )
+    });
+
+    session_changed
+        && health_reset
+        && correction_reset
+        && resampling_reset
+        && matches!(
+            &frame.summary().component_coherence.continuity,
+            ComponentCoherenceContinuity::Reset { .. }
+        )
+}
+
+#[test]
+fn product_path_is_packetization_invariant_in_values_and_time_grid() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let plans: [&[usize]; 4] = [
+        &[400],
+        &[200, 200],
+        &[100, 100, 100, 100],
+        &[40, 60, 100, 100, 100],
+    ];
+
+    let mut baseline = None;
+    for plan in plans {
+        let records = records_for_plan(&metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+        let frames = run_product(&records)?;
+        let run = canonical_run(&frames, "CHN01")?;
+        match &baseline {
+            None => baseline = Some(run),
+            Some(expected) => assert_runs_match(
+                expected,
+                &run,
+                &format!("product packetization {plan:?} against [400]"),
+            ),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unrelated_station_interleaving_does_not_change_product_output() -> Result<(), Box<dyn Error>> {
+    let metadata_one = snapshot("CHN01")?;
+    let metadata_two = snapshot("CHN02")?;
+    let waveform = source_waveform(300);
+    let plan: &[usize] = &[100, 100, 100];
+
+    let alone = records_for_plan(&metadata_one, "CHN01", &waveform, plan, "session-a", 1)?;
+    let isolated_frames = run_product(&alone)?;
+    let isolated = canonical_run(&isolated_frames, "CHN01")?;
+
+    let other_waveform: Vec<i32> = waveform.iter().map(|value| -value).collect();
+    let other = records_for_plan(
+        &metadata_two,
+        "CHN02",
+        &other_waveform,
+        plan,
+        "session-b",
+        1_000,
+    )?;
+    let mut interleaved = Vec::with_capacity(alone.len() + other.len());
+    for (first, second) in alone.iter().zip(other.iter()) {
+        interleaved.push(first.clone());
+        interleaved.push(second.clone());
+    }
+
+    let mixed_frames = run_product(&interleaved)?;
+    let mixed_one = canonical_run(&mixed_frames, "CHN01")?;
+    let mixed_two = canonical_run(&mixed_frames, "CHN02")?;
+    assert!(
+        mixed_one
+            .values
+            .iter()
+            .zip(&mixed_two.values)
+            .any(|(first, second)| (first.z_up - second.z_up).abs() > 1.0),
+        "the station-isolation premise was vacuous"
+    );
+    assert_runs_match(
+        &isolated,
+        &mixed_one,
+        "CHN01 under interleaved CHN02 traffic",
+    );
+    Ok(())
+}
+
+#[test]
+fn delayed_component_delivery_within_the_reorder_bound_is_invariant(
+) -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let plan: &[usize] = &[100, 100, 100, 100];
+    let grouped = records_for_plan(&metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+    let grouped_frames = run_product(&grouped)?;
+    let grouped_run = canonical_run(&grouped_frames, "CHN01")?;
+
+    let mut delayed = Vec::with_capacity(grouped.len());
+    for channel_index in [0usize, 2, 1] {
+        for span_index in 0..plan.len() {
+            delayed.push(grouped[span_index * CHANNELS.len() + channel_index].clone());
+        }
+    }
+    assert_ne!(
+        delayed
+            .iter()
+            .map(|record| record.admitted_miniseed().source().channel())
+            .collect::<Vec<_>>(),
+        grouped
+            .iter()
+            .map(|record| record.admitted_miniseed().source().channel())
+            .collect::<Vec<_>>(),
+        "component-delivery premise was vacuous"
+    );
+
+    let delayed_frames = run_product(&delayed)?;
+    let delayed_run = canonical_run(&delayed_frames, "CHN01")?;
+    assert_runs_match(
+        &grouped_run,
+        &delayed_run,
+        "component delivery order within the bounded reorder window",
+    );
+    Ok(())
+}
+
+#[test]
+fn gap_reset_is_visible_on_every_product_stage_and_matches_fresh_state(
+) -> Result<(), Box<dyn Error>> {
+    const GAP_SPANS: [(usize, usize); 4] = [(0, 100), (100, 100), (300, 100), (400, 100)];
+    const TAIL_SPANS: [(usize, usize); 2] = [(300, 100), (400, 100)];
+    const CONTROL_SPANS: [(usize, usize); 4] = [(100, 100), (200, 100), (300, 100), (400, 100)];
+
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(500);
+    let gap_frames = run_product(&records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &GAP_SPANS,
+        "session-a",
+        1,
+    )?)?;
+    let gap_station_frames = station_frames(&gap_frames, "CHN01");
+    assert!(
+        gap_station_frames.len() >= 4,
+        "expected at least four product frames, got {}",
+        gap_station_frames.len()
+    );
+    assert!(all_channels_have_gap_reset(gap_station_frames[2]));
+
+    let fresh_frames = run_product(&records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &TAIL_SPANS,
+        "session-fresh",
+        1_000,
+    )?)?;
+    let control_frames = run_product(&records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &CONTROL_SPANS,
+        "session-control",
+        2_000,
+    )?)?;
+
+    let gap_tail = canonical_run(
+        &gap_station_frames[2..]
+            .iter()
+            .map(|frame| (*frame).clone())
+            .collect::<Vec<_>>(),
+        "CHN01",
+    )?;
+    let fresh = canonical_run(&fresh_frames, "CHN01")?;
+    let control_station_frames = station_frames(&control_frames, "CHN01");
+    let control_tail = canonical_run(
+        &control_station_frames[2..]
+            .iter()
+            .map(|frame| (*frame).clone())
+            .collect::<Vec<_>>(),
+        "CHN01",
+    )?;
+
+    assert_runs_match(&gap_tail, &fresh, "post-gap output against fresh state");
+    assert_eq!(
+        gap_tail.values.len(),
+        control_tail.values.len(),
+        "contiguous control and reset tail must cover the same canonical grid"
+    );
+    assert!(
+        gap_tail
+            .values
+            .iter()
+            .zip(&control_tail.values)
+            .any(|(reset, continuous)| (reset.z_up - continuous.z_up).abs() > f64::EPSILON * 16.0),
+        "contiguous control matched reset output; reset-equivalence premise was vacuous"
+    );
+    Ok(())
+}
+
+#[test]
+fn transport_session_reset_is_provenance_only_and_explicit() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let mut records = records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &[(0, 100), (100, 100)],
+        "session-a",
+        1,
+    )?;
+    records.extend(records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &[(200, 100), (300, 100)],
+        "session-b",
+        1_000,
+    )?);
+
+    let frames = run_product(&records)?;
+    let station_frames = station_frames(&frames, "CHN01");
+    assert!(
+        station_frames.len() >= 4,
+        "expected at least four product frames, got {}",
+        station_frames.len()
+    );
+    assert!(all_channels_have_session_reset_without_timing_fault(station_frames[2]));
+    Ok(())
+}
+
+#[test]
+fn timing_breakdown_separates_accumulation_from_processing() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(100);
+    let clock = manual_clock()?;
+    let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
+    let record = normalized_record(
+        &metadata,
+        "CHN01",
+        "HHZ",
+        0,
+        &waveform,
+        1,
+        "session-a",
+    )?;
+
+    assert!(pipeline.ingest(&record, &clock)?.frames().is_empty());
+    clock.advance(DurationNanos::from_nanos(250_000_000))?;
+    let frames = pipeline.advance(&clock)?;
+    assert_eq!(frames.len(), 1);
+    let timing = frames[0].timing_breakdown()?;
+    assert_eq!(timing.pre_processing_wait_nanos, 250_000_000);
+    assert_eq!(timing.processing_duration_nanos, 0);
+    assert_eq!(timing.arrival_to_output_nanos, 250_000_000);
+
+    let mut nonzero_processing = frames[0].summary().clone();
+    nonzero_processing.processing_completed_at_monotonic =
+        MonotonicTimestamp::from_nanos(250_000_007);
+    nonzero_processing.processing_completed_at_utc = UtcTimestamp::from_unix_nanos(
+        nonzero_processing
+            .processing_completed_at_utc
+            .unix_nanos()
+            .checked_add(7)
+            .ok_or("UTC test timestamp overflow")?,
+    )?;
+    nonzero_processing.processing_duration_nanos = 7;
+    nonzero_processing.observation_wait_nanos = 250_000_007;
+    let nonzero_timing = nonzero_processing.timing_breakdown()?;
+    assert_eq!(nonzero_timing.pre_processing_wait_nanos, 250_000_000);
+    assert_eq!(nonzero_timing.processing_duration_nanos, 7);
+    assert_eq!(nonzero_timing.arrival_to_output_nanos, 250_000_007);
+
+    let mut inconsistent_arrival = frames[0].summary().clone();
+    inconsistent_arrival.observation_wait_nanos = 249_999_999;
+    assert!(matches!(
+        inconsistent_arrival.timing_breakdown(),
+        Err(DetectorInputTimingError::ArrivalToOutputMismatch { .. })
+    ));
+
+    let mut inconsistent_processing = frames[0].summary().clone();
+    inconsistent_processing.processing_duration_nanos = 1;
+    assert!(matches!(
+        inconsistent_processing.timing_breakdown(),
+        Err(DetectorInputTimingError::ProcessingDurationMismatch { .. })
+    ));
+    Ok(())
+}

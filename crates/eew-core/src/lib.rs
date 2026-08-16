@@ -15,6 +15,9 @@ mod component_coherence;
 mod components;
 mod config;
 mod detector_input;
+#[cfg(test)]
+mod detector_input_product_tests;
+mod detector_input_timing;
 mod doctor;
 mod fixture;
 mod health;
@@ -90,6 +93,10 @@ pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
     DetectorInputIngestResult, DetectorInputPipeline, DetectorInputPipelineConfig,
     DetectorInputPipelineError, DetectorInputPipelineStatistics,
+};
+pub use detector_input_timing::{
+    DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,
+    DetectorInputTimingError,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use fixture::{
