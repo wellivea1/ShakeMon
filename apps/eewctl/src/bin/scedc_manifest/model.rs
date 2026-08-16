@@ -19,6 +19,9 @@ impl PlanStage {
                 max_waveform_objects: 12,
                 max_total_objects: 25,
                 max_transfer_bytes: 2 * GIB,
+                max_concurrent_s3_gets: 4,
+                max_new_s3_requests_per_second: 2,
+                max_transient_retries: 3,
             },
             Self::GateADevelopment => StageLimits {
                 max_stations: 8,
@@ -27,6 +30,9 @@ impl PlanStage {
                 max_waveform_objects: 720,
                 max_total_objects: 1_000,
                 max_transfer_bytes: 40 * GIB,
+                max_concurrent_s3_gets: 4,
+                max_new_s3_requests_per_second: 2,
+                max_transient_retries: 3,
             },
         }
     }
@@ -47,6 +53,9 @@ pub(crate) struct StageLimits {
     pub(crate) max_waveform_objects: usize,
     pub(crate) max_total_objects: usize,
     pub(crate) max_transfer_bytes: u64,
+    pub(crate) max_concurrent_s3_gets: usize,
+    pub(crate) max_new_s3_requests_per_second: u32,
+    pub(crate) max_transient_retries: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
