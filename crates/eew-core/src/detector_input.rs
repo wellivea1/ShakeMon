@@ -106,8 +106,22 @@ pub struct DetectorInputFrameSummary {
     pub processing_started_at_monotonic: MonotonicTimestamp,
     pub processing_completed_at_utc: UtcTimestamp,
     pub processing_completed_at_monotonic: MonotonicTimestamp,
+    /// Compute time for this ingest call: completion minus start on the
+    /// injected monotonic clock. Excludes any time spent waiting for input.
     pub processing_duration_nanos: u64,
     pub first_observed_at_monotonic: MonotonicTimestamp,
+    /// Elapsed monotonic time from the window's first observation to processing
+    /// completion.
+    ///
+    /// This **includes** [`Self::processing_duration_nanos`]; the two are nested,
+    /// not disjoint. Subtract to obtain the accumulation time alone. A consumer
+    /// that adds them double-counts the compute interval.
+    ///
+    /// `planning/08` section 8.2 requires arrival-to-output delay, observation
+    /// wait, and compute latency to be reported as separate metrics. This field
+    /// currently measures arrival-to-output delay for the composed chain. The
+    /// separate decomposition that section requires is not yet emitted, and this
+    /// field should not be reported under that heading without it.
     pub observation_wait_nanos: u64,
     pub component_coherence: ComponentCoherenceWindowSummary,
     pub resampled_component_values_retained: bool,
@@ -484,12 +498,10 @@ impl DetectorInputPipeline {
             .monotonic
             .nanos()
             .checked_sub(started.monotonic.nanos())
-            .ok_or(
-                DetectorInputPipelineError::ProcessingClockMovedBackwards {
-                    previous_nanos: started.monotonic.nanos(),
-                    current_nanos: completed.monotonic.nanos(),
-                },
-            )?;
+            .ok_or(DetectorInputPipelineError::ProcessingClockMovedBackwards {
+                previous_nanos: started.monotonic.nanos(),
+                current_nanos: completed.monotonic.nanos(),
+            })?;
         self.last_processing_completion = Some(completed.monotonic);
 
         let mut frames = Vec::with_capacity(processed.len());
@@ -554,8 +566,8 @@ impl DetectorInputPipeline {
             });
         }
 
-        let emitted = u64::try_from(frames.len())
-            .map_err(|_| DetectorInputPipelineError::CounterOverflow)?;
+        let emitted =
+            u64::try_from(frames.len()).map_err(|_| DetectorInputPipelineError::CounterOverflow)?;
         self.counters.emitted_frames = self
             .counters
             .emitted_frames
@@ -592,13 +604,9 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use eew_domain::{
-        DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp,
-    };
+    use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 
-    use super::{
-        DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
-    };
+    use super::{DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError};
     use crate::{
         CANONICAL_ORIENTATION_IDENTITY, COMPONENT_COHERENCE_IDENTITY, CanonicalOrientationConfig,
         CanonicalZneSamples, CausalResamplingConfig, Clock, ClockError, ClockReading,
@@ -623,9 +631,7 @@ mod tests {
 
     fn manual_clock() -> Result<ManualClock, Box<dyn Error>> {
         Ok(ManualClock::new(
-            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
-                1_786_669_324_000_000_000,
-            )?),
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_669_324_000_000_000)?),
             MonotonicTimestamp::from_nanos(0),
         ))
     }
@@ -736,7 +742,9 @@ mod tests {
         assert_eq!(frame.resampling().channels().len(), CHANNELS.len());
         assert_eq!(
             frame.output_start_utc(),
-            frame.canonical().and_then(CanonicalZneSamples::output_start_utc)
+            frame
+                .canonical()
+                .and_then(CanonicalZneSamples::output_start_utc)
         );
         assert_eq!(
             frame.output_end_exclusive_utc(),
@@ -803,15 +811,7 @@ mod tests {
         let waveform = source_waveform(100);
         let clock = manual_clock()?;
         let mut pipeline = DetectorInputPipeline::new(config(4_096)?);
-        let record = normalized_record(
-            &metadata,
-            "CHN01",
-            "HHZ",
-            0,
-            &waveform,
-            1,
-            "session-a",
-        )?;
+        let record = normalized_record(&metadata, "CHN01", "HHZ", 0, &waveform, 1, "session-a")?;
 
         let result = pipeline.ingest(&record, &clock)?;
         assert!(result.frames().is_empty());
@@ -902,15 +902,7 @@ mod tests {
         let waveform = source_waveform(100);
         let clock = ScriptedClock::new(vec![reading(10)?, reading(9)?]);
         let mut pipeline = DetectorInputPipeline::new(config(4_096)?);
-        let record = normalized_record(
-            &metadata,
-            "CHN01",
-            "HHZ",
-            0,
-            &waveform,
-            1,
-            "session-a",
-        )?;
+        let record = normalized_record(&metadata, "CHN01", "HHZ", 0, &waveform, 1, "session-a")?;
 
         let error = pipeline
             .ingest(&record, &clock)
@@ -930,15 +922,7 @@ mod tests {
         let waveform = source_waveform(100);
         let clock = ScriptedClock::new(vec![reading(10)?]);
         let mut pipeline = DetectorInputPipeline::new(config(4_096)?);
-        let record = normalized_record(
-            &metadata,
-            "CHN01",
-            "HHZ",
-            0,
-            &waveform,
-            1,
-            "session-a",
-        )?;
+        let record = normalized_record(&metadata, "CHN01", "HHZ", 0, &waveform, 1, "session-a")?;
 
         let error = pipeline
             .ingest(&record, &clock)
