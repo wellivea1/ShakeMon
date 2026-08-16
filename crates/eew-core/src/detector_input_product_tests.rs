@@ -559,7 +559,8 @@ fn gap_reset_is_visible_on_every_product_stage_and_matches_fresh_state(
     let gap_tail = canonical_run(
         &gap_station_frames[2..]
             .iter()
-            .map(|frame| (*frame).clone())
+            .copied()
+            .cloned()
             .collect::<Vec<_>>(),
         "CHN01",
     )?;
@@ -568,7 +569,8 @@ fn gap_reset_is_visible_on_every_product_stage_and_matches_fresh_state(
     let control_tail = canonical_run(
         &control_station_frames[2..]
             .iter()
-            .map(|frame| (*frame).clone())
+            .copied()
+            .cloned()
             .collect::<Vec<_>>(),
         "CHN01",
     )?;
