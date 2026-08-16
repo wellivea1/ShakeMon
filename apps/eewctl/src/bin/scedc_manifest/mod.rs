@@ -1,6 +1,7 @@
-//! Strict, deterministic SCEDC corpus planning without network access.
+//! Strict, deterministic SCEDC corpus planning and bounded listing observation.
 
 mod availability;
+mod fetch;
 mod model;
 mod planner;
 mod storage;
@@ -19,14 +20,16 @@ use model::{Manifest, PlanRequest, VerificationOutput};
 use planner::build_manifest;
 use storage::read_bounded;
 
+pub(crate) use fetch::fetch_listings_to_directory;
 pub(crate) use storage::write_create_new;
 
 pub(crate) const REQUEST_SCHEMA: &str = "eew.scedc-corpus-plan.request/1";
 pub(crate) const MANIFEST_SCHEMA: &str = "eew.scedc-corpus-plan.manifest/1";
 pub(crate) const LISTING_SCHEMA: &str = "eew.scedc-corpus-plan.listings/1";
 pub(crate) const SNAPSHOT_SCHEMA: &str = "eew.scedc-corpus-plan.snapshot/1";
+pub(crate) const FETCH_REPORT_SCHEMA: &str = "eew.scedc-corpus-plan.fetch-report/1";
 const VERIFY_SCHEMA: &str = "eew.scedc-corpus-plan.verify/1";
-const MAX_REQUEST_BYTES: u64 = 1_048_576;
+pub(crate) const MAX_REQUEST_BYTES: u64 = 1_048_576;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1_048_576;
 pub(crate) const SCEDC_BUCKET: &str = "scedc-pds";
 pub(crate) const SCEDC_REGION: &str = "us-west-2";
