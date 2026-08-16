@@ -70,6 +70,9 @@ fn builds_a_bounded_unresolved_smoke_manifest() -> Result<(), Box<dyn Error>> {
     assert_eq!(manifest.projection.catalog_object_count, 1);
     assert_eq!(manifest.projection.total_object_count, 15);
     assert_eq!(manifest.projection.unresolved_object_count, 15);
+    assert_eq!(manifest.limits.max_concurrent_s3_gets, 4);
+    assert_eq!(manifest.limits.max_new_s3_requests_per_second, 2);
+    assert_eq!(manifest.limits.max_transient_retries, 3);
     assert!(!manifest.projection.transfer_ready);
     assert_eq!(manifest.objects[0].key, "FDSNstationXML/CI/CI_GSC.xml");
     assert!(
@@ -164,6 +167,15 @@ fn build_is_order_independent_and_rejects_invalid_selection() -> Result<(), Box<
         vec!["HH1".to_owned(), "HH2".to_owned(), "HHZ".to_owned()];
     let error = require_error(build_manifest(non_enz), "non-ENZ triad must fail")?;
     assert!(error.to_string().contains("E/N/Z"));
+
+    let mut duplicate_station = smoke_request()?;
+    duplicate_station.stations[1].station = duplicate_station.stations[0].station.clone();
+    duplicate_station.stations[1].location = "10".to_owned();
+    let error = require_error(
+        build_manifest(duplicate_station),
+        "one station selected through multiple locations must fail in schema v1",
+    )?;
+    assert!(error.to_string().contains("one location/channel family"));
     Ok(())
 }
 
