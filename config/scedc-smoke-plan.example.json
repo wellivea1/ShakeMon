@@ -13,7 +13,7 @@
     },
     {
       "station": "PASC",
-      "location": "01",
+      "location": "00",
       "channels": ["HHE", "HHN", "HHZ"],
       "split_role": "development",
       "rationale": "Urban broadband path and metadata-epoch join exercise for the first bounded Gate A smoke review."

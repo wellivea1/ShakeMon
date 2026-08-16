@@ -15,7 +15,9 @@ use std::{
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use scedc_manifest::{plan_from_path, verify_from_path, write_create_new};
+use scedc_manifest::{
+    listings_from_path, plan_from_path, snapshot_from_paths, verify_from_path, write_create_new,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -39,6 +41,37 @@ enum Command {
         /// When omitted, JSON is written to stdout.
         #[arg(long)]
         output: Option<PathBuf>,
+    },
+    /// Emit the bounded S3 listing requests a plan implies, without issuing them.
+    Listings {
+        /// Strict request JSON.
+        #[arg(long)]
+        request: PathBuf,
+        /// Create this listing-plan path without replacing an existing file.
+        /// When omitted, JSON is written to stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Reconcile captured S3 listing responses into an availability snapshot.
+    ///
+    /// Consumes listing bodies captured elsewhere; issues no request itself.
+    Snapshot {
+        /// Strict request JSON, without an availability snapshot.
+        #[arg(long)]
+        request: PathBuf,
+        /// Captured `ListObjectsV2` XML response. Repeat for each listing.
+        #[arg(long = "listing", required = true)]
+        listings: Vec<PathBuf>,
+        /// When the listings were observed, as `YYYY-MM-DDTHH:MM:SSZ`.
+        #[arg(long)]
+        observed_at: String,
+        /// Create this reconciliation-report path without replacing a file.
+        /// When omitted, the report is written to stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Also write the resolved request, ready for `plan`.
+        #[arg(long)]
+        request_output: Option<PathBuf>,
     },
     /// Rebuild a manifest from its embedded request and require exact equality.
     Verify {
@@ -66,6 +99,31 @@ fn run() -> Result<()> {
                 write_create_new(&output, &bytes)?;
             } else {
                 io::stdout().lock().write_all(&bytes)?;
+            }
+        }
+        Command::Listings { request, output } => {
+            let bytes = listings_from_path(&request)?;
+            if let Some(output) = output {
+                write_create_new(&output, &bytes)?;
+            } else {
+                io::stdout().lock().write_all(&bytes)?;
+            }
+        }
+        Command::Snapshot {
+            request,
+            listings,
+            observed_at,
+            output,
+            request_output,
+        } => {
+            let (report, resolved) = snapshot_from_paths(&request, &listings, &observed_at)?;
+            if let Some(request_output) = request_output {
+                write_create_new(&request_output, &resolved)?;
+            }
+            if let Some(output) = output {
+                write_create_new(&output, &report)?;
+            } else {
+                io::stdout().lock().write_all(&report)?;
             }
         }
         Command::Verify { manifest } => {

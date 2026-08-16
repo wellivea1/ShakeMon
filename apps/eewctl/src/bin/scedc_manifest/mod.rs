@@ -1,9 +1,12 @@
 //! Strict, deterministic SCEDC corpus planning without network access.
 
+mod availability;
 mod model;
 mod planner;
 mod storage;
 
+#[cfg(test)]
+mod availability_tests;
 #[cfg(test)]
 mod tests;
 
@@ -11,6 +14,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
+use availability::{MAX_LISTING_RESPONSE_BYTES, build_snapshot_report, plan_listings};
 use model::{Manifest, PlanRequest, VerificationOutput};
 use planner::build_manifest;
 use storage::read_bounded;
@@ -19,6 +23,8 @@ pub(crate) use storage::write_create_new;
 
 pub(crate) const REQUEST_SCHEMA: &str = "eew.scedc-corpus-plan.request/1";
 pub(crate) const MANIFEST_SCHEMA: &str = "eew.scedc-corpus-plan.manifest/1";
+pub(crate) const LISTING_SCHEMA: &str = "eew.scedc-corpus-plan.listings/1";
+pub(crate) const SNAPSHOT_SCHEMA: &str = "eew.scedc-corpus-plan.snapshot/1";
 const VERIFY_SCHEMA: &str = "eew.scedc-corpus-plan.verify/1";
 const MAX_REQUEST_BYTES: u64 = 1_048_576;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1_048_576;
@@ -38,6 +44,47 @@ pub(crate) fn plan_from_path(path: &Path) -> Result<Vec<u8>> {
     serialize_pretty(&build_manifest(request)?)
 }
 
+/// Emit the exact bounded set of S3 listing requests a plan implies.
+///
+/// This is the mechanical review ADR-0031 §4 asks for: it states precisely what
+/// will be asked of the archive, and how much of the stage's remote-operation
+/// budget that consumes, before anything is asked.
+pub(crate) fn listings_from_path(path: &Path) -> Result<Vec<u8>> {
+    let bytes = read_bounded(path, MAX_REQUEST_BYTES, "plan request")?;
+    let request = serde_json::from_slice::<PlanRequest>(&bytes)
+        .with_context(|| format!("parse strict plan request {}", path.display()))?;
+    serialize_pretty(&plan_listings(&request)?)
+}
+
+/// Reconcile captured S3 listing responses against a plan.
+///
+/// Returns the accounting report and, separately, the plan request that now
+/// carries the observed snapshot and is ready for `plan`.
+pub(crate) fn snapshot_from_paths(
+    request_path: &Path,
+    listing_paths: &[std::path::PathBuf],
+    observed_at_utc: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(
+        !listing_paths.is_empty(),
+        "at least one --listing path is required"
+    );
+    let bytes = read_bounded(request_path, MAX_REQUEST_BYTES, "plan request")?;
+    let request = serde_json::from_slice::<PlanRequest>(&bytes)
+        .with_context(|| format!("parse strict plan request {}", request_path.display()))?;
+
+    let maximum = u64::try_from(MAX_LISTING_RESPONSE_BYTES)
+        .context("listing response bound does not fit u64")?;
+    let pages = listing_paths
+        .iter()
+        .map(|path| read_bounded(path, maximum, "listing response"))
+        .collect::<Result<Vec<_>>>()?;
+
+    let report = build_snapshot_report(&request, &pages, observed_at_utc)?;
+    let resolved = serialize_pretty(&report.request)?;
+    Ok((serialize_pretty(&report)?, resolved))
+}
+
 pub(crate) fn verify_from_path(path: &Path) -> Result<Vec<u8>> {
     let bytes = read_bounded(path, MAX_MANIFEST_BYTES, "manifest")?;
     let observed = serde_json::from_slice::<Manifest>(&bytes)
@@ -54,7 +101,7 @@ pub(crate) fn verify_from_path(path: &Path) -> Result<Vec<u8>> {
         object_count: observed.projection.total_object_count,
         unresolved_object_count: observed.projection.unresolved_object_count,
         transfer_ready: observed.projection.transfer_ready,
-        network_access_performed: false,
+        network_access_performed: observed.network_access_performed,
         warning_capability: false,
         qualification: "manifest identity and budget verification only; no data access or scientific qualification",
     })
