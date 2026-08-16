@@ -173,7 +173,7 @@ fn output_is_create_new_and_object_kinds_are_bounded() -> Result<(), Box<dyn Err
     let path = directory.path().join("manifest.json");
     write_create_new(&path, b"first\n")?;
     let error = require_error(write_create_new(&path, b"second\n"), "replacement must fail")?;
-    assert!(error.to_string().contains("without replacement"));
+    assert!(error.to_string().contains("already exists"));
     assert_eq!(fs::read(&path)?, b"first\n");
     assert_eq!(read_bounded(&path, 64, "test")?, b"first\n");
 
