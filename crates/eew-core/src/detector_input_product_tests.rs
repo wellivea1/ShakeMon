@@ -5,7 +5,7 @@
 //! runtime cannot silently diverge from the chain that receives Gate A evidence.
 //! They remain class-5 synthetic engineering evidence and do not close Gate A.
 
-use std::{collections::BTreeMap, error::Error};
+use std::error::Error;
 
 use eew_domain::{
     DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp,
