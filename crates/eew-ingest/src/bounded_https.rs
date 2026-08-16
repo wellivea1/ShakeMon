@@ -224,6 +224,17 @@ impl BoundedHttpsEvidence {
                 "recorded ALPN is not HTTP/1.1",
             ));
         }
+        if self
+            .tls_protocol
+            .as_deref()
+            .is_some_and(|protocol| !matches!(protocol, "TLSv1_2" | "TLSv1_3"))
+        {
+            return Err(BoundedHttpsFailure::new(
+                "evidence",
+                "tls_protocol",
+                "TLS protocol is outside TLS 1.2/1.3",
+            ));
+        }
         if let Some(hash) = &self.peer_certificate_sha256
             && (hash.len() != 64
                 || !hash
@@ -234,6 +245,19 @@ impl BoundedHttpsEvidence {
                 "evidence",
                 "peer_certificate_sha256",
                 "leaf-certificate hash is not lowercase SHA-256",
+            ));
+        }
+        if (self.dns_queries == 1) != self.phases.dns.is_some()
+            || (self.address_attempts == 1) != self.phases.tcp_connect.is_some()
+            || (self.connections_opened == 1) != self.phases.tls_handshake.is_some()
+            || self.phases.request_write.is_some() != self.tls_protocol.is_some()
+            || (self.phases.response_header.is_some() && self.phases.request_write.is_none())
+            || (self.phases.response_body.is_some() && self.phases.response_header.is_none())
+        {
+            return Err(BoundedHttpsFailure::new(
+                "evidence",
+                "phase_presence",
+                "transport phases do not match DNS, connection, or TLS evidence",
             ));
         }
         validate_phase_order(&self.phases)
@@ -941,8 +965,9 @@ fn read_head(
         }
         let remaining = maximum_header_bytes.saturating_sub(bytes.len());
         let mut buffer = [0_u8; READ_BUFFER_BYTES];
+        let read_capacity = remaining.min(buffer.len());
         let count = reader
-            .read(&mut buffer[..remaining.min(buffer.len())])
+            .read(&mut buffer[..read_capacity])
             .map_err(|source| map_http_io("response_header_io", source))?;
         if count == 0 {
             return Err(HttpFailure::new(
@@ -1210,8 +1235,9 @@ fn read_content_length(
     while body.len() < declared {
         let remaining = declared.saturating_sub(body.len());
         let mut buffer = [0_u8; READ_BUFFER_BYTES];
+        let read_capacity = remaining.min(buffer.len());
         let count = reader
-            .read(&mut buffer[..remaining.min(buffer.len())])
+            .read(&mut buffer[..read_capacity])
             .map_err(|source| map_http_io("response_body_io", source))?;
         if count == 0 {
             return Err(HttpFailure::new(
@@ -1455,8 +1481,8 @@ mod tests {
 
     use super::{
         BoundedHttpBodyFraming, BoundedHttpsEvidence, BoundedHttpsLimits,
-        BoundedHttpsPhaseTiming, BoundedHttpsPhaseTimings, BoundedHttpsRequest,
-        CountingReader, HttpResponseLimits, lower_hex, read_response,
+        BoundedHttpsPhaseTiming, BoundedHttpsPhaseTimings, BoundedHttpsRequest, CountingReader,
+        HttpResponseLimits, lower_hex, read_response,
     };
 
     fn request() -> BoundedHttpsRequest {
