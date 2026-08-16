@@ -812,3 +812,182 @@ fn a_late_record_leaves_no_trace_on_composed_output() -> Result<(), Box<dyn Erro
     );
     Ok(())
 }
+
+/// Run the product path and force every pending window to finalize.
+///
+/// Component loss only becomes observable once a window closes at its deadline
+/// with fewer components than expected, so these tests must push the deadline
+/// rather than relying on the final flush alone.
+fn run_product_finalized(
+    records: &[NormalizedWaveformRecord],
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let clock = manual_clock()?;
+    let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
+    let mut frames = Vec::new();
+    for record in records {
+        frames.extend(pipeline.ingest(record, &clock)?.into_frames());
+        clock.advance(DurationNanos::from_nanos(1))?;
+    }
+    clock.advance(DurationNanos::from_nanos(500_000_000))?;
+    frames.extend(pipeline.advance(&clock)?);
+    frames.extend(pipeline.finish(&clock)?);
+    assert!(
+        !pipeline.is_poisoned(),
+        "component loss is a data condition and must not poison the pipeline"
+    );
+    Ok(frames)
+}
+
+/// Drop every record for one channel within one span.
+fn without_channel_in_span(
+    records: &[NormalizedWaveformRecord],
+    dropped_channel: &str,
+    dropped_span_index: usize,
+) -> Vec<NormalizedWaveformRecord> {
+    records
+        .iter()
+        .enumerate()
+        .filter(|(index, record)| {
+            let span_index = index / CHANNELS.len();
+            let channel = record.admitted_miniseed().source().channel();
+            !(span_index == dropped_span_index && channel == dropped_channel)
+        })
+        .map(|(_, record)| record.clone())
+        .collect()
+}
+
+#[test]
+fn losing_one_component_withholds_canonical_output_without_fabricating_an_axis()
+-> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let plan: &[usize] = &[100, 100, 100, 100];
+    let complete = records_for_plan(&metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+
+    let complete_frames = run_product_finalized(&complete)?;
+    let complete_available = station_frames(&complete_frames, "CHN01")
+        .iter()
+        .filter(|frame| frame.canonical().is_some())
+        .count();
+    assert_eq!(
+        complete_available,
+        plan.len(),
+        "premise: every window should be available when all components arrive"
+    );
+
+    // Drop the east horizontal for the third span only.
+    let degraded = without_channel_in_span(&complete, "HHE", 2);
+    assert_eq!(
+        degraded.len(),
+        complete.len() - 1,
+        "premise vacuous: no record was dropped"
+    );
+
+    let degraded_frames = run_product_finalized(&degraded)?;
+    let degraded_station = station_frames(&degraded_frames, "CHN01");
+    let available: Vec<_> = degraded_station
+        .iter()
+        .filter(|frame| frame.canonical().is_some())
+        .collect();
+
+    // The window missing a horizontal must withhold canonical output entirely.
+    // Withholding is the guarantee that matters: a fabricated zero axis would
+    // still produce a well-formed vector, and a detector consuming it could not
+    // tell the difference.
+    assert_eq!(
+        available.len(),
+        plan.len() - 1,
+        "expected exactly one window to withhold canonical output"
+    );
+
+    let withheld: Vec<_> = degraded_station
+        .iter()
+        .filter(|frame| frame.canonical().is_none())
+        .collect();
+    assert_eq!(withheld.len(), 1, "expected exactly one withheld window");
+    let reason = &withheld[0]
+        .summary()
+        .component_coherence
+        .orientation_window
+        .availability;
+    assert!(
+        matches!(
+            reason,
+            crate::CanonicalOrientationAvailability::Unavailable { .. }
+        ),
+        "the degraded window did not report an explicit unavailable reason: {reason:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn component_loss_does_not_disturb_the_surviving_windows() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let plan: &[usize] = &[100, 100, 100, 100];
+    let complete = records_for_plan(&metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+    let degraded = without_channel_in_span(&complete, "HHE", 2);
+
+    let complete_frames = run_product_finalized(&complete)?;
+    let degraded_frames = run_product_finalized(&degraded)?;
+
+    // The first two windows precede the loss. Their canonical output must be
+    // identical, so the loss is contained rather than corrupting earlier state.
+    let complete_station = station_frames(&complete_frames, "CHN01");
+    let degraded_station = station_frames(&degraded_frames, "CHN01");
+
+    let mut compared = 0usize;
+    for (complete_frame, degraded_frame) in complete_station.iter().zip(degraded_station.iter()) {
+        let (Some(expected), Some(actual)) =
+            (complete_frame.canonical(), degraded_frame.canonical())
+        else {
+            break;
+        };
+        assert_vectors_match(
+            expected.values(),
+            actual.values(),
+            "windows preceding a component loss",
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= 2,
+        "premise vacuous: fewer than two windows preceded the loss, compared {compared}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_returning_component_restores_canonical_output() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let plan: &[usize] = &[100, 100, 100, 100];
+    let complete = records_for_plan(&metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+    let degraded = without_channel_in_span(&complete, "HHE", 2);
+
+    let frames = run_product_finalized(&degraded)?;
+    let station = station_frames(&frames, "CHN01");
+
+    // Availability must recover after the component returns rather than latching
+    // off for the rest of the stream.
+    let availability: Vec<bool> = station
+        .iter()
+        .map(|frame| frame.canonical().is_some())
+        .collect();
+    assert!(
+        availability.len() >= 4,
+        "expected four windows, got {}",
+        availability.len()
+    );
+    assert!(
+        availability.iter().any(|available| !available),
+        "premise vacuous: no window withheld output, so recovery is untestable"
+    );
+    assert!(
+        *availability
+            .last()
+            .ok_or("no windows emitted for the station")?,
+        "canonical output did not recover after the component returned: {availability:?}"
+    );
+    Ok(())
+}
