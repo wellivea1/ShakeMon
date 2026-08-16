@@ -96,12 +96,10 @@ impl DetectorInputFrameSummary {
             )?;
         let derived_processing_duration_nanos = processing_completed_nanos
             .checked_sub(processing_started_nanos)
-            .ok_or(
-                DetectorInputTimingError::ProcessingCompletedBeforeStart {
-                    processing_started_nanos,
-                    processing_completed_nanos,
-                },
-            )?;
+            .ok_or(DetectorInputTimingError::ProcessingCompletedBeforeStart {
+                processing_started_nanos,
+                processing_completed_nanos,
+            })?;
         if derived_processing_duration_nanos != self.processing_duration_nanos {
             return Err(DetectorInputTimingError::ProcessingDurationMismatch {
                 recorded_nanos: self.processing_duration_nanos,
