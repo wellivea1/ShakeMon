@@ -1,0 +1,23 @@
+{
+  "schema_version": "eew.scedc-corpus-plan.request/1",
+  "plan_id": "ci-gate-a-smoke-2017-010-011-v1",
+  "stage": "smoke",
+  "access_date": "2026-08-16",
+  "stations": [
+    {
+      "station": "GSC",
+      "location": "",
+      "channels": ["HNE", "HNN", "HNZ"],
+      "split_role": "development",
+      "rationale": "Strong-motion path and a contrasting site for the first bounded Gate A smoke review."
+    },
+    {
+      "station": "PASC",
+      "location": "01",
+      "channels": ["HHE", "HHN", "HHZ"],
+      "split_role": "development",
+      "rationale": "Urban broadband path and metadata-epoch join exercise for the first bounded Gate A smoke review."
+    }
+  ],
+  "days": ["2017-010", "2017-011"]
+}
