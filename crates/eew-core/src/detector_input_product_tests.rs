@@ -13,11 +13,11 @@ use eew_ingest::AdmittedStationXmlSnapshot;
 use crate::{
     CanonicalOrientationConfig, CanonicalZneVector, CausalResamplingConfig,
     ComponentAssemblyConfig, ComponentCoherenceConfig, ComponentCoherenceContinuity,
-    DetectorInputFrame, DetectorInputPipeline, DetectorInputPipelineConfig,
-    DetectorInputTimingError, HealthContinuity, HealthResetReason, ManualClock,
-    NormalizedWaveformRecord, PhysicalUnit, ResamplingContinuity, ResamplingResetReason,
-    ResponseCorrectionContinuity, ResponseCorrectionResetReason, SampleContinuity,
-    SessionContinuity, WaveformHealthConfig,
+    ComponentInputDisposition, DetectorInputFrame, DetectorInputPipeline,
+    DetectorInputPipelineConfig, DetectorInputTimingError, HealthContinuity, HealthResetReason,
+    ManualClock, NormalizedWaveformRecord, PhysicalUnit, ResamplingContinuity,
+    ResamplingResetReason, ResponseCorrectionContinuity, ResponseCorrectionResetReason,
+    SampleContinuity, SessionContinuity, WaveformHealthConfig,
     chain_invariance_tests::{
         CHANNELS, filter_config, normalized_record, snapshot, source_waveform,
     },
@@ -671,5 +671,144 @@ fn timing_breakdown_separates_accumulation_from_processing() -> Result<(), Box<d
         inconsistent_processing.timing_breakdown(),
         Err(DetectorInputTimingError::ProcessingDurationMismatch { .. })
     ));
+    Ok(())
+}
+
+/// Run the product path, also returning every ingest disposition and whether the
+/// pipeline ended poisoned.
+///
+/// Soft rejections are reported as a disposition rather than an error, so a test
+/// that only inspected `Result` would not see them at all.
+struct ObservedProductRun {
+    frames: Vec<DetectorInputFrame>,
+    dispositions: Vec<ComponentInputDisposition>,
+    poisoned: bool,
+}
+
+fn run_product_observing(
+    records: &[NormalizedWaveformRecord],
+) -> Result<ObservedProductRun, Box<dyn Error>> {
+    let clock = manual_clock()?;
+    let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
+    let mut frames = Vec::new();
+    let mut dispositions = Vec::new();
+    for record in records {
+        let result = pipeline.ingest(record, &clock)?;
+        dispositions.push(result.observation().disposition.clone());
+        frames.extend(result.into_frames());
+        clock.advance(DurationNanos::from_nanos(1))?;
+    }
+    frames.extend(pipeline.finish(&clock)?);
+    let poisoned = pipeline.is_poisoned();
+    Ok(ObservedProductRun {
+        frames,
+        dispositions,
+        poisoned,
+    })
+}
+
+#[test]
+fn a_duplicate_record_leaves_no_trace_on_composed_output() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let plan: &[usize] = &[100, 100, 100, 100];
+
+    let clean = records_for_plan(&metadata, "CHN01", &waveform, plan, "session-a", 1)?;
+    let clean_run = canonical_run(&run_product(&clean)?, "CHN01")?;
+
+    // Re-deliver the first record after its component group is already pending.
+    let mut with_duplicate = clean.clone();
+    with_duplicate.insert(CHANNELS.len(), clean[0].clone());
+
+    let observed = run_product_observing(&with_duplicate)?;
+
+    assert!(
+        !observed.poisoned,
+        "a duplicate is a soft rejection and must not poison the pipeline"
+    );
+    assert!(
+        observed
+            .dispositions
+            .iter()
+            .any(|disposition| matches!(disposition, ComponentInputDisposition::Duplicate)),
+        "premise vacuous: no record was rejected as a duplicate"
+    );
+
+    // Doc 10 section 6.8: a rejected input must not partially update hidden
+    // state. The composed output therefore has to be identical to the stream in
+    // which the duplicate never arrived.
+    let duplicate_run = canonical_run(&observed.frames, "CHN01")?;
+    assert_runs_match(
+        &clean_run,
+        &duplicate_run,
+        "a duplicate record delivered mid-stream",
+    );
+    Ok(())
+}
+
+#[test]
+fn a_late_record_leaves_no_trace_on_composed_output() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+
+    // Deliver spans 0, 1 and 3, leaving span 2 outstanding. Span 2 is then a
+    // genuinely unseen interval rather than a repeat, so when it arrives after
+    // the deadline it is late rather than duplicate.
+    let delivered: [(usize, usize); 3] = [(0, 100), (100, 100), (300, 100)];
+    let outstanding: [(usize, usize); 1] = [(200, 100)];
+
+    let present = records_at_spans(&metadata, "CHN01", &waveform, &delivered, "session-a", 1)?;
+    let late_records = records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &outstanding,
+        "session-a",
+        900,
+    )?;
+
+    let finalize = |extra: Option<&[NormalizedWaveformRecord]>| -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+        let clock = manual_clock()?;
+        let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
+        let mut frames = Vec::new();
+        for record in &present {
+            frames.extend(pipeline.ingest(record, &clock)?.into_frames());
+            clock.advance(DurationNanos::from_nanos(1))?;
+        }
+        clock.advance(DurationNanos::from_nanos(500_000_000))?;
+        frames.extend(pipeline.advance(&clock)?);
+        if let Some(extra) = extra {
+            for record in extra {
+                let result = pipeline.ingest(record, &clock)?;
+                assert!(
+                    matches!(
+                        result.observation().disposition,
+                        ComponentInputDisposition::Late { .. }
+                    ),
+                    "premise vacuous: the outstanding record was not classified Late, it was {:?}",
+                    result.observation().disposition
+                );
+                frames.extend(result.into_frames());
+            }
+        }
+        frames.extend(pipeline.finish(&clock)?);
+        assert!(
+            !pipeline.is_poisoned(),
+            "a late record is a soft rejection and must not poison the pipeline"
+        );
+        Ok(frames)
+    };
+
+    let baseline_run = canonical_run(&finalize(None)?, "CHN01")?;
+    let late_run = canonical_run(&finalize(Some(&late_records))?, "CHN01")?;
+
+    // Doc 10 section 6.8: a rejected input must not partially update hidden
+    // state. A record arriving after its window finalized is dropped, and the
+    // composed output must be identical to the run in which it never arrived.
+    assert_runs_match(
+        &baseline_run,
+        &late_run,
+        "a late record delivered after its window finalized",
+    );
     Ok(())
 }
