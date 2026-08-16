@@ -417,6 +417,7 @@ dependencies = [
  "eew-domain",
  "eew-ingest",
  "miniseed-rs",
+ "quick-xml",
  "serde",
  "serde_json",
  "tempfile",

@@ -195,15 +195,32 @@ pub(crate) fn build_manifest(mut request: PlanRequest) -> Result<Manifest> {
         },
         objects,
         request,
-        acquisition_mode: "acquire_only_manifest_no_network".to_owned(),
-        network_access_performed: false,
+        // Sizes and ETags can only come from an S3 listing, so a manifest that
+        // carries them is network-derived even though this planner opens no
+        // socket itself. Reporting `false` here once a snapshot exists would
+        // misdescribe how the byte budget was established.
+        acquisition_mode: if availability.is_some() {
+            "acquire_only_manifest_from_metadata_listings".to_owned()
+        } else {
+            "acquire_only_manifest_no_network".to_owned()
+        },
+        network_access_performed: availability.is_some(),
         raw_payloads_retained: false,
         warning_capability: false,
-        qualification: concat!(
-            "bounded corpus planning only; availability, data integrity, DSP correctness, ",
-            "and scientific performance remain unverified"
-        )
-        .to_owned(),
+        qualification: if availability.is_some() {
+            concat!(
+                "bounded corpus planning with observed object existence and sizes; no payload ",
+                "retrieved, and data integrity, DSP correctness, and scientific performance ",
+                "remain unverified"
+            )
+            .to_owned()
+        } else {
+            concat!(
+                "bounded corpus planning only; availability, data integrity, DSP correctness, ",
+                "and scientific performance remain unverified"
+            )
+            .to_owned()
+        },
     })
 }
 
@@ -369,11 +386,27 @@ pub(crate) fn continuous_waveform_key(
     )
 }
 
-fn stationxml_key(station: &str) -> String {
+/// The narrowest S3 prefix that still covers every continuous object this
+/// project plans for one station on one UTC day.
+///
+/// The network code leads the object name, so carrying `CI` in the prefix is
+/// what keeps a day listing from returning another operator's data; the archive
+/// holds `AZ` under the same day directory and sorts it ahead of `CI`.
+pub(crate) fn continuous_station_day_prefix(station: &str, day: OrdinalDay) -> String {
+    format!(
+        "continuous_waveforms/{:04}/{:04}_{:03}/CI{}",
+        day.year,
+        day.year,
+        day.ordinal,
+        pad_seed_field(station, 5)
+    )
+}
+
+pub(crate) fn stationxml_key(station: &str) -> String {
     format!("FDSNstationXML/CI/CI_{station}.xml")
 }
 
-fn year_catalog_key(year: i32) -> String {
+pub(crate) fn year_catalog_key(year: i32) -> String {
     format!("earthquake_catalogs/SCEC_DC/{year:04}.catalog")
 }
 
