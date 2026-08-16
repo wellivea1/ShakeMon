@@ -1,10 +1,11 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    path::Path,
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+use eew_capture::{CaptureStorage, FilesystemCaptureStorage};
 
 pub(crate) fn read_bounded(path: &Path, maximum: u64, label: &str) -> Result<Vec<u8>> {
     let metadata = fs::metadata(path)
@@ -24,26 +25,25 @@ pub(crate) fn read_bounded(path: &Path, maximum: u64, label: &str) -> Result<Vec
 }
 
 pub(crate) fn write_create_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure!(
-            parent.as_os_str().is_empty() || parent.is_dir(),
-            "output parent does not exist or is not a directory"
-        );
+    let parent = output_parent(path);
+    ensure!(
+        parent.is_dir(),
+        "output parent does not exist or is not a directory"
+    );
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .context("output file name must be valid UTF-8")?;
+    let storage = FilesystemCaptureStorage::new(&parent)
+        .with_context(|| format!("open immutable output root {}", parent.display()))?;
+    storage
+        .write_immutable(file_name, bytes)
+        .with_context(|| format!("write immutable manifest {}", path.display()))
+}
+
+fn output_parent(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| {
-            format!(
-                "create manifest without replacement at {}",
-                path.display()
-            )
-        })?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _remove_result = fs::remove_file(path);
-        return Err(error).with_context(|| format!("write manifest {}", path.display()));
-    }
-    Ok(())
 }
