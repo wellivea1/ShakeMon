@@ -14,6 +14,7 @@ mod clock;
 mod component_coherence;
 mod components;
 mod config;
+mod detector_input;
 mod doctor;
 mod fixture;
 mod health;
@@ -84,6 +85,11 @@ pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
     MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, ValidatedProvider, ValidatedSeedLinkProvider,
     find_repository_root,
+};
+pub use detector_input::{
+    DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
+    DetectorInputIngestResult, DetectorInputPipeline, DetectorInputPipelineConfig,
+    DetectorInputPipelineError, DetectorInputPipelineStatistics,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use fixture::{
