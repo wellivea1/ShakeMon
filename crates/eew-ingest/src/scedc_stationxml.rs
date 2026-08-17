@@ -103,7 +103,8 @@ pub fn admit_scedc_stationxml(
         .into());
     }
 
-    let (decoder_input, omitted_channel_type_elements) = project_channel_types(document)?;
+    let (decoder_input, omitted_channel_type_elements) =
+        project_channel_types(document, limits)?;
     if decoder_input.len() > limits.config().max_document_bytes {
         return Err(ScedcStationXmlError::Projection {
             reason: "decoder projection exceeds the configured document bound".to_owned(),
@@ -128,13 +129,18 @@ fn content_hash(bytes: &[u8]) -> ContentHash {
 }
 
 /// Omits only direct children named `Type` whose direct parent is `Channel`.
-fn project_channel_types(document: &[u8]) -> Result<(Vec<u8>, usize), ScedcStationXmlError> {
+fn project_channel_types(
+    document: &[u8],
+    limits: StationXmlLimits,
+) -> Result<(Vec<u8>, usize), ScedcStationXmlError> {
     let mut reader = Reader::from_reader(document);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Vec::with_capacity(document.len()));
     let mut stack: Vec<Vec<u8>> = Vec::new();
     let mut omitted_depth: Option<usize> = None;
     let mut omitted_count = 0_usize;
+    let mut element_count = 0_usize;
+    let config = limits.config();
 
     loop {
         let event = reader
@@ -142,6 +148,19 @@ fn project_channel_types(document: &[u8]) -> Result<(Vec<u8>, usize), ScedcStati
             .map_err(|source| projection_error(format!("read XML event: {source}")))?;
         match event {
             Event::Start(start) => {
+                element_count = element_count
+                    .checked_add(1)
+                    .ok_or_else(|| projection_error("XML element counter overflow"))?;
+                if element_count > config.max_elements {
+                    return Err(projection_error("XML element count exceeds the configured bound"));
+                }
+                let next_depth = stack
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| projection_error("XML depth counter overflow"))?;
+                if next_depth > config.max_depth {
+                    return Err(projection_error("XML depth exceeds the configured bound"));
+                }
                 let local = start.local_name().as_ref().to_vec();
                 if omitted_depth.is_some() {
                     return Err(projection_error(
@@ -163,6 +182,19 @@ fn project_channel_types(document: &[u8]) -> Result<(Vec<u8>, usize), ScedcStati
                 }
             }
             Event::Empty(empty) => {
+                element_count = element_count
+                    .checked_add(1)
+                    .ok_or_else(|| projection_error("XML element counter overflow"))?;
+                if element_count > config.max_elements {
+                    return Err(projection_error("XML element count exceeds the configured bound"));
+                }
+                let next_depth = stack
+                    .len()
+                    .checked_add(1)
+                    .ok_or_else(|| projection_error("XML depth counter overflow"))?;
+                if next_depth > config.max_depth {
+                    return Err(projection_error("XML depth exceeds the configured bound"));
+                }
                 if omitted_depth.is_some() {
                     return Err(projection_error(
                         "direct Channel/Type contains nested markup rather than simple text",
@@ -248,7 +280,8 @@ mod tests {
 <Elevation>1</Elevation><Depth>0</Depth><Azimuth>0</Azimuth><Dip>-90</Dip>
 <Type>CONTINUOUS</Type><Type>GEOPHYSICAL</Type><SampleRate>100</SampleRate>
 <Sensor><Type>STS-2</Type></Sensor></Channel></Station></Network></FDSNStationXML>"#;
-        let (projected, omitted) = project_channel_types(document)?;
+        let (projected, omitted) =
+            project_channel_types(document, crate::StationXmlLimits::default())?;
         let projected = String::from_utf8(projected)?;
         assert_eq!(omitted, 2);
         assert!(!projected.contains("<Type>CONTINUOUS</Type>"));
@@ -264,15 +297,18 @@ mod tests {
     #[test]
     fn nested_markup_in_direct_channel_type_is_rejected() {
         let document = br#"<FDSNStationXML><Channel><Type><Name>x</Name></Type></Channel></FDSNStationXML>"#;
-        assert!(project_channel_types(document).is_err());
+        assert!(
+            project_channel_types(document, crate::StationXmlLimits::default()).is_err()
+        );
     }
 
     #[test]
     fn non_channel_type_elements_are_not_removed() -> Result<(), Box<dyn std::error::Error>> {
         let document = br#"<FDSNStationXML><Sensor><Type>x</Type></Sensor></FDSNStationXML>"#;
-        let (projected, omitted) = project_channel_types(document)?;
+        let (projected, omitted) =
+            project_channel_types(document, crate::StationXmlLimits::default())?;
         assert_eq!(omitted, 0);
-        assert_eq!(projected, document);
+        assert_eq!(projected.as_slice(), document);
         Ok(())
     }
 }
