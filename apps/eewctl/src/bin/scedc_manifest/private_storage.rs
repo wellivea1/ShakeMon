@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 /// Validates and canonicalizes an existing private payload directory.
 pub(crate) fn validate_private_payload_directory(path: &Path) -> Result<PathBuf> {
@@ -20,8 +20,7 @@ pub(crate) fn validate_private_payload_directory(path: &Path) -> Result<PathBuf>
     );
 
     if let Some(repository) = nearest_git_worktree(&canonical) {
-        ensure!(
-            false,
+        bail!(
             "refusing to store source-dependent payloads inside Git worktree {}",
             repository.display()
         );
