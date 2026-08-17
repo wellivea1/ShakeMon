@@ -976,7 +976,7 @@ impl ComponentAssembler {
         let rate = record.admitted_miniseed().effective_sample_rate_hz();
         let session = record.raw_transport().identity().session().clone();
         let relations = if let Some(previous) = self.stream_state.get(&key) {
-            let sample = compare_sample_times(previous.end_exclusive_utc, start)?;
+            let sample = compare_sample_times(previous.end_exclusive_utc, start, rate)?;
             let metadata = if previous.metadata_snapshot_sha256 != snapshot {
                 MetadataContinuity::SnapshotChanged {
                     previous: previous.metadata_snapshot_sha256.to_hex(),
@@ -1040,13 +1040,47 @@ fn canonical_source(record: &NormalizedWaveformRecord) -> &str {
     record.admitted_miniseed().source().source().canonical()
 }
 
+/// Largest timing difference that still describes contiguous samples.
+///
+/// Half a sample interval is the point at which the next record's samples would
+/// land on a different position of the sample grid. Below it, the records are
+/// contiguous to within the resolution the format can represent.
+///
+/// This tolerance is not cosmetic. miniSEED 2 stores the start-time fraction in
+/// units of 100 microseconds, so consecutive record start times are quantized
+/// and a run of exactly contiguous records still reports alternating
+/// sub-microsecond gaps and overlaps. Measured on real SCEDC data, one
+/// `CI.GSC..HNE` channel-day produced 1,478 gaps and 1,478 overlaps averaging
+/// 1,443 ns — 0.014% of one 10 ms sample — alongside a single genuine 2.3 s
+/// outage. Across the two-station two-day smoke corpus that is 50,629 apparent
+/// discontinuities, 24,182 of them on channel-days whose sample coverage is
+/// exactly complete. Treating those as real forced a filter reset roughly every
+/// 29 seconds of continuous recording.
+fn contiguity_tolerance_nanos(sample_rate_hz: f64) -> Result<u64, ComponentAssemblyError> {
+    let half_interval_nanos = 500_000_000.0_f64 / sample_rate_hz;
+    if !half_interval_nanos.is_finite() || half_interval_nanos < 0.0 {
+        return Err(ComponentAssemblyError::TimeArithmeticOverflow);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the value is finite and non-negative, and truncation only tightens the tolerance"
+    )]
+    let tolerance = half_interval_nanos as u64;
+    Ok(tolerance)
+}
+
 fn compare_sample_times(
     previous_end: UtcTimestamp,
     current_start: UtcTimestamp,
+    sample_rate_hz: f64,
 ) -> Result<SampleContinuity, ComponentAssemblyError> {
     let previous = previous_end.unix_nanos();
     let current = current_start.unix_nanos();
-    if current == previous {
+    let delta = current
+        .checked_sub(previous)
+        .ok_or(ComponentAssemblyError::TimeArithmeticOverflow)?;
+    if delta.unsigned_abs() <= contiguity_tolerance_nanos(sample_rate_hz)? {
         return Ok(SampleContinuity::Contiguous);
     }
     if current > previous {
@@ -1382,6 +1416,84 @@ fn same_position(
         && first.longitude_degrees().to_bits() == second.longitude_degrees().to_bits()
         && first.elevation_meters().to_bits() == second.elevation_meters().to_bits()
         && first.depth_meters().to_bits() == second.depth_meters().to_bits()
+}
+
+#[cfg(test)]
+mod continuity_tolerance_tests {
+    use eew_domain::UtcTimestamp;
+
+    use super::{SampleContinuity, compare_sample_times};
+
+    const RATE_HZ: f64 = 100.0;
+    const SAMPLE_NANOS: i64 = 10_000_000;
+
+    fn classify(delta_nanos: i64) -> SampleContinuity {
+        let base = 1_484_006_400_000_000_000_i64;
+        let previous = UtcTimestamp::from_unix_nanos(base).expect("base timestamp is valid");
+        let current =
+            UtcTimestamp::from_unix_nanos(base + delta_nanos).expect("offset timestamp is valid");
+        compare_sample_times(previous, current, RATE_HZ).expect("classification must succeed")
+    }
+
+    /// The measured artifact on real SCEDC data: miniSEED 2 quantizes record
+    /// start times, so exactly contiguous records report alternating
+    /// sub-microsecond gaps and overlaps. Classifying those as discontinuities
+    /// reset the causal filter roughly every 29 seconds of perfect recording.
+    #[test]
+    fn sub_sample_timing_quantization_is_contiguous() {
+        for delta in [0, 1_443, -1_443, 100_000, -100_000] {
+            assert_eq!(
+                classify(delta),
+                SampleContinuity::Contiguous,
+                "delta {delta} ns is far below one {SAMPLE_NANOS} ns sample"
+            );
+        }
+        // The boundary is half a sample interval.
+        assert_eq!(classify(SAMPLE_NANOS / 2), SampleContinuity::Contiguous);
+        assert_eq!(classify(-SAMPLE_NANOS / 2), SampleContinuity::Contiguous);
+    }
+
+    /// A real outage must still be reported. The smallest genuine gap observed
+    /// in the smoke corpus was 1.79 s, four orders of magnitude above this.
+    #[test]
+    fn a_real_gap_or_overlap_is_still_reported() {
+        let just_over = SAMPLE_NANOS / 2 + 1;
+        assert!(matches!(classify(just_over), SampleContinuity::Gap { .. }));
+        assert!(matches!(
+            classify(-just_over),
+            SampleContinuity::Overlap { .. }
+        ));
+        assert_eq!(
+            classify(2_300_000_000),
+            SampleContinuity::Gap {
+                duration_nanos: 2_300_000_000
+            }
+        );
+        assert_eq!(
+            classify(-1_790_000_000),
+            SampleContinuity::Overlap {
+                duration_nanos: 1_790_000_000
+            }
+        );
+    }
+
+    /// The tolerance follows the sample rate rather than being a fixed constant.
+    #[test]
+    fn the_tolerance_scales_with_the_sample_rate() {
+        let base = 1_484_006_400_000_000_000_i64;
+        let previous = UtcTimestamp::from_unix_nanos(base).expect("base timestamp is valid");
+        // 2 ms is contiguous at 100 Hz (10 ms samples) but a gap at 1000 Hz.
+        let current =
+            UtcTimestamp::from_unix_nanos(base + 2_000_000).expect("offset timestamp is valid");
+        assert_eq!(
+            compare_sample_times(previous, current, 100.0).expect("100 Hz must classify"),
+            SampleContinuity::Contiguous
+        );
+        assert!(matches!(
+            compare_sample_times(previous, current, 1_000.0).expect("1 kHz must classify"),
+            SampleContinuity::Gap { .. }
+        ));
+    }
 }
 
 #[cfg(test)]
