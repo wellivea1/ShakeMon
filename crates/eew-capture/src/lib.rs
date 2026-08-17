@@ -18,4 +18,4 @@ pub use manifest::{
     VerifiedCapture, verify_capture_directory, verify_capture_directory_bounded,
     verify_manifest_bytes, verify_manifest_file,
 };
-pub use storage::{CaptureStorage, FilesystemCaptureStorage};
+pub use storage::{CaptureStorage, FilesystemCaptureStorage, ImmutableObjectWriter};

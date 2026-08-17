@@ -1,7 +1,9 @@
 //! Strict, deterministic SCEDC corpus planning and bounded listing observation.
 
+mod acquire;
 mod availability;
 mod fetch;
+mod inventory;
 mod model;
 mod planner;
 mod storage;
@@ -20,7 +22,10 @@ use model::{Manifest, PlanRequest, VerificationOutput};
 use planner::build_manifest;
 use storage::read_bounded;
 
+pub(crate) use acquire::acquire_from_manifest;
 pub(crate) use fetch::fetch_listings_to_directory;
+pub(crate) use inventory::inventory_object;
+pub(crate) use model::ObjectKind as ObjectKindArg;
 pub(crate) use storage::write_create_new;
 
 pub(crate) const REQUEST_SCHEMA: &str = "eew.scedc-corpus-plan.request/1";
@@ -28,6 +33,8 @@ pub(crate) const MANIFEST_SCHEMA: &str = "eew.scedc-corpus-plan.manifest/1";
 pub(crate) const LISTING_SCHEMA: &str = "eew.scedc-corpus-plan.listings/1";
 pub(crate) const SNAPSHOT_SCHEMA: &str = "eew.scedc-corpus-plan.snapshot/1";
 pub(crate) const FETCH_REPORT_SCHEMA: &str = "eew.scedc-corpus-plan.fetch-report/1";
+pub(crate) const INVENTORY_SCHEMA: &str = "eew.scedc-corpus-plan.object-inventory/1";
+pub(crate) const ACQUISITION_RECEIPT_SCHEMA: &str = "eew.scedc-corpus-plan.acquisition-receipt/1";
 const VERIFY_SCHEMA: &str = "eew.scedc-corpus-plan.verify/1";
 pub(crate) const MAX_REQUEST_BYTES: u64 = 1_048_576;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1_048_576;
@@ -110,7 +117,7 @@ pub(crate) fn verify_from_path(path: &Path) -> Result<Vec<u8>> {
     })
 }
 
-fn serialize_pretty<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+pub(crate) fn serialize_pretty<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
     Ok(bytes)

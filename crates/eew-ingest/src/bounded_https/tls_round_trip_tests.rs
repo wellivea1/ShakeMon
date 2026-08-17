@@ -27,7 +27,8 @@ use rustls::{
 };
 
 use super::{
-    BoundedHttpsClient, BoundedHttpsLimits, BoundedHttpsRequest, HTTP_1_1_ALPN, encode_request,
+    BoundedHttpBodyFraming, BoundedHttpsBodySink, BoundedHttpsClient, BoundedHttpsLimits,
+    BoundedHttpsRequest, BoundedHttpsSinkError, HTTP_1_1_ALPN, encode_request, sha256_lower_hex,
 };
 
 const TEST_HOST: &str = "listing.test";
@@ -371,4 +372,238 @@ fn a_url_that_disagrees_with_the_host_and_target_is_refused_before_connecting() 
     // Nothing may reach the network once the identity contract is broken.
     assert_eq!(attempt.evidence.dns_queries, 0);
     assert_eq!(attempt.evidence.connections_opened, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming body acquisition
+// ---------------------------------------------------------------------------
+
+/// Records every run of bytes the transport delivers.
+#[derive(Debug, Default)]
+struct RecordingSink {
+    bytes: Vec<u8>,
+    writes: usize,
+}
+
+impl BoundedHttpsBodySink for RecordingSink {
+    fn write_body(&mut self, bytes: &[u8]) -> Result<(), BoundedHttpsSinkError> {
+        assert!(
+            !bytes.is_empty(),
+            "a sink must never receive an empty write"
+        );
+        self.bytes.extend_from_slice(bytes);
+        self.writes = self.writes.saturating_add(1);
+        Ok(())
+    }
+}
+
+/// Fails once it has accepted more than `fail_after` bytes.
+#[derive(Debug)]
+struct FailingSink {
+    accepted: usize,
+    fail_after: usize,
+}
+
+impl BoundedHttpsBodySink for FailingSink {
+    fn write_body(&mut self, bytes: &[u8]) -> Result<(), BoundedHttpsSinkError> {
+        if self.accepted >= self.fail_after {
+            return Err(BoundedHttpsSinkError::new("injected sink failure"));
+        }
+        self.accepted = self.accepted.saturating_add(bytes.len());
+        Ok(())
+    }
+}
+
+/// A body large enough to require several transport reads.
+fn large_body() -> Vec<u8> {
+    (0..20_000_u32)
+        .map(|index| u8::try_from(index % 251).unwrap_or(0))
+        .collect()
+}
+
+fn content_length_response_with(body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+fn stream_against(
+    response: Vec<u8>,
+    expected_body_bytes: Option<u64>,
+    sink: &mut impl BoundedHttpsBodySink,
+) -> super::BoundedHttpsStreamAttempt {
+    let identity = test_identity(TEST_HOST, LeafValidity::Valid);
+    let config = client_config(Some(identity.root.clone()));
+    let server = spawn_tls_server(server_config(identity), response);
+    let request = test_request();
+    let mut client = BoundedHttpsClient::for_test(config, server.endpoint);
+    let attempt = client.execute_streaming(&request, expected_body_bytes, sink);
+    let _server_outcome = server.thread.join().expect("server thread must not panic");
+    attempt
+}
+
+#[test]
+fn a_streamed_content_length_body_reaches_the_sink_across_multiple_reads() {
+    let body = large_body();
+    let mut sink = RecordingSink::default();
+    let attempt = stream_against(
+        content_length_response_with(&body),
+        Some(u64::try_from(body.len()).expect("test body length fits u64")),
+        &mut sink,
+    );
+
+    let outcome = attempt
+        .result
+        .expect("a bounded streamed body must succeed");
+    assert_eq!(outcome.status, 200);
+    assert_eq!(outcome.body_bytes_written, 20_000);
+    assert_eq!(outcome.declared_content_length, Some(20_000));
+    assert_eq!(
+        outcome.framing,
+        BoundedHttpBodyFraming::ContentLength(20_000)
+    );
+    // The payload was delivered incrementally, not buffered and handed over once.
+    assert!(
+        sink.writes > 1,
+        "a 20 kB body should require several reads, saw {}",
+        sink.writes
+    );
+    assert_eq!(sink.bytes, body);
+    assert_eq!(outcome.body_sha256, sha256_lower_hex(&body));
+}
+
+#[test]
+fn a_streamed_chunked_body_reaches_the_sink_without_framing_bytes() {
+    let mut response =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend_from_slice(b"5\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n0\r\n\r\n");
+    let mut sink = RecordingSink::default();
+    let attempt = stream_against(response, Some(11), &mut sink);
+
+    let outcome = attempt
+        .result
+        .expect("a chunked streamed body must succeed");
+    assert_eq!(outcome.framing, BoundedHttpBodyFraming::Chunked);
+    assert_eq!(outcome.body_bytes_written, 11);
+    // Only decoded bytes: no chunk sizes, CRLFs, or terminator.
+    assert_eq!(sink.bytes, b"hello world");
+    assert_eq!(outcome.body_sha256, sha256_lower_hex(b"hello world"));
+}
+
+#[test]
+fn a_streamed_connection_close_body_is_delivered_within_its_bound() {
+    let response =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\npayload"
+            .to_vec();
+    let mut sink = RecordingSink::default();
+    let attempt = stream_against(response, Some(7), &mut sink);
+
+    let outcome = attempt
+        .result
+        .expect("a connection-close streamed body must succeed");
+    assert_eq!(outcome.framing, BoundedHttpBodyFraming::ConnectionClose);
+    assert_eq!(sink.bytes, b"payload");
+    assert_eq!(outcome.body_bytes_written, 7);
+}
+
+#[test]
+fn a_sink_failure_after_a_partial_write_fails_the_transfer() {
+    let body = large_body();
+    let mut sink = FailingSink {
+        accepted: 0,
+        fail_after: 8_192,
+    };
+    let attempt = stream_against(content_length_response_with(&body), None, &mut sink);
+
+    let failure = attempt
+        .result
+        .expect_err("a sink failure must fail the transfer");
+    assert_eq!(failure.stage, "http_response");
+    assert_eq!(failure.category, "sink_write_failed");
+    assert!(
+        failure.detail.contains("injected sink failure"),
+        "{}",
+        failure.detail
+    );
+}
+
+#[test]
+fn a_truncated_body_fails_rather_than_reporting_a_short_object() {
+    // Declares 20,000 bytes and then closes after 100.
+    let mut response =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 20000\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend_from_slice(&large_body()[..100]);
+    let mut sink = RecordingSink::default();
+    let attempt = stream_against(response, Some(20_000), &mut sink);
+
+    let failure = attempt
+        .result
+        .expect_err("a truncated body must not succeed");
+    assert_eq!(failure.category, "truncated_response_body");
+}
+
+#[test]
+fn a_body_longer_than_its_declared_length_is_rejected() {
+    let mut response =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend_from_slice(b"hello world");
+    let mut sink = RecordingSink::default();
+    let attempt = stream_against(response, None, &mut sink);
+
+    let failure = attempt
+        .result
+        .expect_err("a body exceeding Content-Length must be rejected");
+    assert_eq!(failure.category, "content_length_mismatch");
+}
+
+/// The manifest size check, applied where a mismatch can still be refused.
+#[test]
+fn an_expected_size_mismatch_is_rejected_even_when_framing_is_valid() {
+    let body = large_body();
+    let mut sink = RecordingSink::default();
+    let attempt = stream_against(content_length_response_with(&body), Some(19_999), &mut sink);
+
+    let failure = attempt
+        .result
+        .expect_err("a size differing from the manifest must be refused");
+    assert_eq!(failure.stage, "http_response");
+    assert_eq!(failure.category, "expected_size_mismatch");
+    assert!(failure.detail.contains("19999"), "{}", failure.detail);
+}
+
+/// The buffered API must keep behaving exactly as before the refactor, since
+/// both paths now share one body reader.
+#[test]
+fn the_buffered_api_returns_the_same_bytes_as_the_streaming_api() {
+    let body = large_body();
+
+    let identity = test_identity(TEST_HOST, LeafValidity::Valid);
+    let config = client_config(Some(identity.root.clone()));
+    let server = spawn_tls_server(server_config(identity), content_length_response_with(&body));
+    let request = test_request();
+    let mut buffered_client = BoundedHttpsClient::for_test(config, server.endpoint);
+    let buffered = buffered_client
+        .execute(&request)
+        .result
+        .expect("buffered read must succeed");
+    let _buffered_server = server.thread.join().expect("server thread must not panic");
+
+    let mut sink = RecordingSink::default();
+    let streamed = stream_against(content_length_response_with(&body), None, &mut sink)
+        .result
+        .expect("streamed read must succeed");
+
+    assert_eq!(buffered.body, sink.bytes);
+    assert_eq!(buffered.status, streamed.status);
+    assert_eq!(buffered.framing, streamed.framing);
+    assert_eq!(
+        buffered.declared_content_length,
+        streamed.declared_content_length
+    );
+    assert_eq!(buffered.header_fields, streamed.header_fields);
+    assert_eq!(sha256_lower_hex(&buffered.body), streamed.body_sha256);
 }
