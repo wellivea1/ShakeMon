@@ -36,8 +36,9 @@ impl AcquireKind {
 }
 
 use scedc_manifest::{
-    acquire_from_manifest, admit_metadata, fetch_listings_to_directory, inventory_object,
-    listings_from_path, plan_from_path, snapshot_from_paths, verify_from_path, write_create_new,
+    acquire_from_manifest, admit_metadata, fetch_listings_to_directory, intersect_catalog,
+    inventory_object, listings_from_path, plan_from_path, snapshot_from_paths, verify_from_path,
+    write_create_new,
 };
 
 #[derive(Debug, Parser)]
@@ -154,6 +155,24 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Screen the annual catalog against an acquired station-day window.
+    Catalog {
+        /// Acquired annual catalog object.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Window start, as `YYYY-MM-DDTHH:MM:SSZ`.
+        #[arg(long)]
+        window_start: String,
+        /// Window end (exclusive), as `YYYY-MM-DDTHH:MM:SSZ`.
+        #[arg(long)]
+        window_end: String,
+        /// Ignore events beyond this epicentral distance.
+        #[arg(long, default_value_t = 200.0)]
+        max_distance_km: f64,
+        /// Create this report path without replacing a file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Rebuild a manifest from its embedded request and require exact equality.
     Verify {
         /// Manifest JSON produced by this tool.
@@ -249,6 +268,20 @@ fn run() -> Result<()> {
             output,
         } => {
             let bytes = admit_metadata(&stationxml, &waveforms)?;
+            if let Some(output) = output {
+                write_create_new(&output, &bytes)?;
+            } else {
+                io::stdout().lock().write_all(&bytes)?;
+            }
+        }
+        Command::Catalog {
+            catalog,
+            window_start,
+            window_end,
+            max_distance_km,
+            output,
+        } => {
+            let bytes = intersect_catalog(&catalog, &window_start, &window_end, max_distance_km)?;
             if let Some(output) = output {
                 write_create_new(&output, &bytes)?;
             } else {

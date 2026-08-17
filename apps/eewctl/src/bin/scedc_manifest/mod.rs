@@ -2,6 +2,7 @@
 
 mod acquire;
 mod availability;
+mod catalog;
 mod fetch;
 mod inventory;
 mod metadata;
@@ -24,6 +25,7 @@ use planner::build_manifest;
 use storage::read_bounded;
 
 pub(crate) use acquire::acquire_from_manifest;
+pub(crate) use catalog::intersect_catalog;
 pub(crate) use fetch::fetch_listings_to_directory;
 pub(crate) use inventory::inventory_object;
 pub(crate) use metadata::admit_metadata;
@@ -36,6 +38,7 @@ pub(crate) const LISTING_SCHEMA: &str = "eew.scedc-corpus-plan.listings/1";
 pub(crate) const SNAPSHOT_SCHEMA: &str = "eew.scedc-corpus-plan.snapshot/1";
 pub(crate) const FETCH_REPORT_SCHEMA: &str = "eew.scedc-corpus-plan.fetch-report/1";
 pub(crate) const INVENTORY_SCHEMA: &str = "eew.scedc-corpus-plan.object-inventory/1";
+pub(crate) const CATALOG_SCHEMA: &str = "eew.scedc-corpus-plan.catalog-intersection/1";
 pub(crate) const METADATA_SCHEMA: &str = "eew.scedc-corpus-plan.metadata-admission/1";
 pub(crate) const ACQUISITION_RECEIPT_SCHEMA: &str = "eew.scedc-corpus-plan.acquisition-receipt/1";
 const VERIFY_SCHEMA: &str = "eew.scedc-corpus-plan.verify/1";
