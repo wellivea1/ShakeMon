@@ -139,6 +139,7 @@ fn project_channel_types(
     let mut stack: Vec<Vec<u8>> = Vec::new();
     let mut omitted_depth: Option<usize> = None;
     let mut omitted_count = 0_usize;
+    let mut omitted_value = Vec::new();
     let mut element_count = 0_usize;
     let config = limits.config();
 
@@ -174,6 +175,7 @@ fn project_channel_types(
                     omitted_count = omitted_count.checked_add(1).ok_or_else(|| {
                         projection_error("omitted Channel/Type counter overflow")
                     })?;
+                    omitted_value.clear();
                     omitted_depth = Some(stack.len());
                 } else {
                     writer
@@ -204,9 +206,9 @@ fn project_channel_types(
                 let direct_channel_type = local.as_ref() == b"Type"
                     && stack.last().is_some_and(|parent| parent.as_slice() == b"Channel");
                 if direct_channel_type {
-                    omitted_count = omitted_count.checked_add(1).ok_or_else(|| {
-                        projection_error("omitted Channel/Type counter overflow")
-                    })?;
+                    return Err(projection_error(
+                        "direct Channel/Type is empty rather than an allowed classification",
+                    ));
                 } else {
                     writer
                         .write_event(Event::Empty(empty.into_owned()))
@@ -223,6 +225,8 @@ fn project_channel_types(
                     return Err(projection_error("XML element stack is not properly nested"));
                 }
                 if omitted_depth == Some(depth) {
+                    validate_channel_type(&omitted_value)?;
+                    omitted_value.clear();
                     omitted_depth = None;
                 } else {
                     if omitted_depth.is_some() {
@@ -235,7 +239,13 @@ fn project_channel_types(
                         .map_err(|source| projection_error(format!("write XML event: {source}")))?;
                 }
             }
-            Event::Text(_) | Event::CData(_) | Event::Comment(_) if omitted_depth.is_some() => {}
+            Event::Text(text) if omitted_depth.is_some() => {
+                omitted_value.extend_from_slice(text.as_ref());
+            }
+            Event::CData(text) if omitted_depth.is_some() => {
+                omitted_value.extend_from_slice(text.as_ref());
+            }
+            Event::Comment(_) if omitted_depth.is_some() => {}
             Event::Eof => {
                 if omitted_depth.is_some() || !stack.is_empty() {
                     return Err(projection_error("XML document ended with open elements"));
@@ -256,6 +266,32 @@ fn project_channel_types(
     }
 
     Ok((writer.into_inner(), omitted_count))
+}
+
+fn validate_channel_type(value: &[u8]) -> Result<(), ScedcStationXmlError> {
+    if value.contains(&b'&') {
+        return Err(projection_error(
+            "direct Channel/Type uses an entity rather than a literal classification",
+        ));
+    }
+    let value = std::str::from_utf8(value)
+        .map_err(|_| projection_error("direct Channel/Type is not UTF-8"))?
+        .trim();
+    if !matches!(
+        value,
+        "TRIGGERED"
+            | "CONTINUOUS"
+            | "HEALTH"
+            | "GEOPHYSICAL"
+            | "WEATHER"
+            | "FLAG"
+            | "SYNTHESIZED"
+    ) {
+        return Err(projection_error(format!(
+            "direct Channel/Type classification {value:?} is outside the FDSN vocabulary"
+        )));
+    }
+    Ok(())
 }
 
 fn projection_error(reason: impl Into<String>) -> ScedcStationXmlError {
@@ -297,6 +333,14 @@ mod tests {
     #[test]
     fn nested_markup_in_direct_channel_type_is_rejected() {
         let document = br#"<FDSNStationXML><Channel><Type><Name>x</Name></Type></Channel></FDSNStationXML>"#;
+        assert!(
+            project_channel_types(document, crate::StationXmlLimits::default()).is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_direct_channel_type_is_not_silently_discarded() {
+        let document = br#"<FDSNStationXML><Channel><Type>NOT-A-TYPE</Type></Channel></FDSNStationXML>"#;
         assert!(
             project_channel_types(document, crate::StationXmlLimits::default()).is_err()
         );
