@@ -23,7 +23,19 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::StationXmlError;
 
 const STATIONXML_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1";
-const STATIONXML_SCHEMA_VERSION: &str = "1.2";
+/// FDSN StationXML schema versions this project admits.
+///
+/// 1.2 is the current schema, but 1.1 remains the version most operators
+/// publish: every SCEDC `FDSNstationXML/CI` document observed on 2026-08-17
+/// declares `schemaVersion="1.1"`. Accepting only 1.2 rejected the real
+/// metadata for every station in the corpus, which made response correction,
+/// units, and orientation unreachable on real records.
+///
+/// The two schemas share the Network/Station/Channel/Response structure this
+/// project reads. Fields 1.2 adds are not required here, and every field that
+/// is required is validated on the parsed document rather than assumed from the
+/// declared version.
+const SUPPORTED_STATIONXML_SCHEMA_VERSIONS: [&str; 2] = ["1.1", "1.2"];
 const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/1";
 /// Stable schema for the project-owned response model retained after parsing.
 pub const ADMITTED_INSTRUMENT_RESPONSE_SCHEMA: &str = "eew.stationxml.instrument-response/1";
@@ -758,6 +770,8 @@ impl AdmittedStationXmlSnapshot {
 #[derive(Debug)]
 struct Preflight {
     counts: StationXmlCounts,
+    /// The schema version the document actually declared.
+    schema_version: &'static str,
 }
 
 #[derive(Debug)]
@@ -777,7 +791,13 @@ pub fn admit_stationxml(
     let preflight = preflight_document(document, limits)?;
     let inventory = guarded_decode(|| Fdsn::read_from_bytes(document))?;
     crosscheck_counts(&inventory, preflight.counts)?;
-    build_snapshot(document, provenance, inventory, preflight.counts)
+    build_snapshot(
+        document,
+        provenance,
+        inventory,
+        preflight.counts,
+        preflight.schema_version,
+    )
 }
 
 fn preflight_document(
@@ -816,6 +836,7 @@ fn preflight_document(
     let mut buffer = Vec::new();
     let mut depth = 0_usize;
     let mut root_seen = false;
+    let mut schema_version: Option<&'static str> = None;
     let mut root_closed = false;
     let mut declaration_seen = false;
     let mut timestamp = None::<TimestampCapture>;
@@ -834,7 +855,7 @@ fn preflight_document(
                 validate_element(&start, &reader, depth, root_seen)?;
                 validate_attributes(&start, &reader)?;
                 if !root_seen {
-                    validate_root(&start, &reader)?;
+                    schema_version = Some(validate_root(&start, &reader)?);
                     root_seen = true;
                 } else {
                     reject_namespace_redeclaration(&start)?;
@@ -865,7 +886,7 @@ fn preflight_document(
                 validate_element(&start, &reader, depth, root_seen)?;
                 validate_attributes(&start, &reader)?;
                 if !root_seen {
-                    validate_root(&start, &reader)?;
+                    schema_version = Some(validate_root(&start, &reader)?);
                     root_seen = true;
                     root_closed = true;
                 } else {
@@ -996,7 +1017,13 @@ fn preflight_document(
     if timestamp.is_some() {
         return Err(invalid_xml("timestamp element was not closed"));
     }
-    Ok(Preflight { counts })
+    let schema_version = schema_version.ok_or(StationXmlError::InvalidRoot {
+        reason: "one complete FDSNStationXML root is required",
+    })?;
+    Ok(Preflight {
+        counts,
+        schema_version,
+    })
 }
 
 fn validate_element(
@@ -1024,7 +1051,10 @@ fn validate_element(
     Ok(())
 }
 
-fn validate_root(root: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<(), StationXmlError> {
+fn validate_root(
+    root: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+) -> Result<&'static str, StationXmlError> {
     if root.name().as_ref() != b"FDSNStationXML" {
         return Err(StationXmlError::InvalidRoot {
             reason: "root name must be exactly FDSNStationXML",
@@ -1059,11 +1089,13 @@ fn validate_root(root: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<(), St
             reason: "default namespace must be the FDSN StationXML namespace",
         });
     }
-    if schema_version.as_deref() != Some(STATIONXML_SCHEMA_VERSION) {
+    let Some(admitted_schema_version) =
+        schema_version.as_deref().and_then(supported_schema_version)
+    else {
         return Err(StationXmlError::InvalidRoot {
-            reason: "schemaVersion must be exactly 1.2",
+            reason: "schemaVersion must be exactly 1.1 or 1.2",
         });
-    }
+    };
     if xsi_namespace
         .as_deref()
         .is_some_and(|value| value != "http://www.w3.org/2001/XMLSchema-instance")
@@ -1088,7 +1120,7 @@ fn validate_root(root: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<(), St
             });
         }
     }
-    Ok(())
+    Ok(admitted_schema_version)
 }
 
 fn reject_namespace_redeclaration(element: &BytesStart<'_>) -> Result<(), StationXmlError> {
@@ -1389,6 +1421,7 @@ fn build_snapshot(
     provenance: StationXmlSnapshotProvenance,
     inventory: Inventory,
     counts: StationXmlCounts,
+    schema_version: &'static str,
 ) -> Result<AdmittedStationXmlSnapshot, StationXmlError> {
     validate_document_label("Source", &inventory.source)?;
     if let Some(sender) = &inventory.sender {
@@ -1449,7 +1482,7 @@ fn build_snapshot(
         raw_sha256,
         provenance,
         namespace: STATIONXML_NAMESPACE,
-        schema_version: STATIONXML_SCHEMA_VERSION,
+        schema_version,
         document_source: inventory.source,
         document_sender: inventory.sender,
         document_created_utc: created,
@@ -2217,6 +2250,13 @@ fn validate_source_url(value: &str) -> Result<(), StationXmlError> {
     Ok(())
 }
 
+/// Maps a declared schema version onto the exact supported constant.
+fn supported_schema_version(declared: &str) -> Option<&'static str> {
+    SUPPORTED_STATIONXML_SCHEMA_VERSIONS
+        .into_iter()
+        .find(|supported| *supported == declared)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -2722,7 +2762,10 @@ mod tests {
                 "https://example.invalid/station",
             ),
             String::from_utf8_lossy(&valid)
-                .replace("schemaVersion=\"1.2\"", "schemaVersion=\"1.1\""),
+                .replace("schemaVersion=\"1.2\"", "schemaVersion=\"1.0\""),
+            String::from_utf8_lossy(&valid)
+                .replace("schemaVersion=\"1.2\"", "schemaVersion=\"2.0\""),
+            String::from_utf8_lossy(&valid).replace("schemaVersion=\"1.2\"", "schemaVersion=\"\""),
             String::from_utf8_lossy(&valid).replace(
                 "schemaVersion=\"1.2\"",
                 "schemaVersion=\"1.2\" surprise=\"true\"",
@@ -2733,6 +2776,29 @@ mod tests {
                 Err(StationXmlError::InvalidRoot { .. })
             ));
         }
+    }
+
+    /// 1.1 is the version operators actually publish. Every SCEDC
+    /// `FDSNstationXML/CI` document observed on 2026-08-17 declared 1.1, so
+    /// admitting only 1.2 rejected the real metadata for every station in the
+    /// corpus and left response correction, units, and orientation unreachable
+    /// on real records.
+    #[test]
+    fn both_supported_schema_versions_are_admitted_and_recorded() -> Result<(), Box<dyn Error>> {
+        let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let admitted_1_2 = admit(&valid)?;
+        assert_eq!(admitted_1_2.schema_version(), "1.2");
+
+        let as_1_1 = String::from_utf8_lossy(&valid)
+            .replace("schemaVersion=\"1.2\"", "schemaVersion=\"1.1\"");
+        let admitted_1_1 = admit(as_1_1.as_bytes())?;
+        // The snapshot must report what the document declared, not a constant.
+        assert_eq!(admitted_1_1.schema_version(), "1.1");
+        assert_eq!(
+            admitted_1_1.catalog().epochs().len(),
+            admitted_1_2.catalog().epochs().len()
+        );
+        Ok(())
     }
 
     #[test]

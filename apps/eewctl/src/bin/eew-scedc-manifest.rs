@@ -36,8 +36,8 @@ impl AcquireKind {
 }
 
 use scedc_manifest::{
-    acquire_from_manifest, fetch_listings_to_directory, inventory_object, listings_from_path,
-    plan_from_path, snapshot_from_paths, verify_from_path, write_create_new,
+    acquire_from_manifest, admit_metadata, fetch_listings_to_directory, inventory_object,
+    listings_from_path, plan_from_path, snapshot_from_paths, verify_from_path, write_create_new,
 };
 
 #[derive(Debug, Parser)]
@@ -142,6 +142,18 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Admit a StationXML object and resolve acquired waveforms to epochs.
+    Metadata {
+        /// Acquired StationXML object.
+        #[arg(long)]
+        stationxml: PathBuf,
+        /// Acquired waveform object to join. Repeat for each channel.
+        #[arg(long = "waveform")]
+        waveforms: Vec<PathBuf>,
+        /// Create this report path without replacing a file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Rebuild a manifest from its embedded request and require exact equality.
     Verify {
         /// Manifest JSON produced by this tool.
@@ -225,6 +237,18 @@ fn run() -> Result<()> {
         }
         Command::Inventory { object, output } => {
             let bytes = inventory_object(&object)?;
+            if let Some(output) = output {
+                write_create_new(&output, &bytes)?;
+            } else {
+                io::stdout().lock().write_all(&bytes)?;
+            }
+        }
+        Command::Metadata {
+            stationxml,
+            waveforms,
+            output,
+        } => {
+            let bytes = admit_metadata(&stationxml, &waveforms)?;
             if let Some(output) = output {
                 write_create_new(&output, &bytes)?;
             } else {
