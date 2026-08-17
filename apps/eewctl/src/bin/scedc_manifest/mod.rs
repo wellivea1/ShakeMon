@@ -8,6 +8,7 @@ mod inventory;
 mod metadata;
 mod model;
 mod planner;
+mod private_storage;
 mod storage;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub(crate) use fetch::fetch_listings_to_directory;
 pub(crate) use inventory::inventory_object;
 pub(crate) use metadata::admit_metadata;
 pub(crate) use model::ObjectKind as ObjectKindArg;
+pub(crate) use private_storage::validate_private_payload_directory;
 pub(crate) use storage::write_create_new;
 
 pub(crate) const REQUEST_SCHEMA: &str = "eew.scedc-corpus-plan.request/1";
