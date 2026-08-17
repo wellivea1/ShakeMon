@@ -2,8 +2,8 @@
 //!
 //! Offline commands build and verify exact S3 object identities. `fetch-listings`
 //! performs authenticated, rate-limited metadata-only S3 listings. `acquire` is
-//! the only command that requests object payloads, and it accepts destinations
-//! only after canonical verification that they are outside every Git worktree.
+//! the only command that requests object payloads, and the acquisition module
+//! itself proves that the canonical destination is outside every Git worktree.
 
 mod scedc_manifest;
 
@@ -38,8 +38,8 @@ impl AcquireKind {
 
 use scedc_manifest::{
     acquire_from_manifest, admit_metadata, fetch_listings_to_directory, intersect_catalog,
-    inventory_object, listings_from_path, plan_from_path, snapshot_from_paths,
-    validate_private_payload_directory, verify_from_path, write_create_new,
+    inventory_object, listings_from_path, plan_from_path, snapshot_from_paths, verify_from_path,
+    write_create_new,
 };
 
 #[derive(Debug, Parser)]
@@ -243,7 +243,6 @@ fn run() -> Result<()> {
             max_objects,
             kind,
         } => {
-            let object_directory = validate_private_payload_directory(&object_directory)?;
             let receipt = acquire_from_manifest(
                 &manifest,
                 &object_directory,
