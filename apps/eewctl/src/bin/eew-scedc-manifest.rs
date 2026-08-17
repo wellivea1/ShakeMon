@@ -1,8 +1,9 @@
-//! Acquire-only planning and bounded metadata observation for the SCEDC Gate A corpus.
+//! Acquire-only planning, bounded metadata observation, and private SCEDC corpus retrieval.
 //!
 //! Offline commands build and verify exact S3 object identities. `fetch-listings`
-//! is the only network-enabled command: it performs authenticated, rate-limited,
-//! metadata-only S3 listings and never requests an SCEDC object body.
+//! performs authenticated, rate-limited metadata-only S3 listings. `acquire` is
+//! the only command that requests object payloads, and it accepts destinations
+//! only after canonical verification that they are outside every Git worktree.
 
 mod scedc_manifest;
 
@@ -37,15 +38,15 @@ impl AcquireKind {
 
 use scedc_manifest::{
     acquire_from_manifest, admit_metadata, fetch_listings_to_directory, intersect_catalog,
-    inventory_object, listings_from_path, plan_from_path, snapshot_from_paths, verify_from_path,
-    write_create_new,
+    inventory_object, listings_from_path, plan_from_path, snapshot_from_paths,
+    validate_private_payload_directory, verify_from_path, write_create_new,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "eew-scedc-manifest",
     version,
-    about = "Build, observe, or verify a bounded SCEDC corpus manifest"
+    about = "Build, observe, acquire, or verify a bounded SCEDC corpus manifest"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -118,8 +119,8 @@ enum Command {
         /// Transfer-ready manifest produced by `plan`.
         #[arg(long)]
         manifest: PathBuf,
-        /// Existing private directory to hold payloads. Keep this outside the
-        /// repository; payloads are not redistributable.
+        /// Existing private directory to hold payloads. It must be outside every
+        /// Git worktree; source payloads are not redistributable.
         #[arg(long)]
         object_directory: PathBuf,
         /// Create this acquisition-receipt path without replacing a file.
@@ -143,7 +144,7 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Admit a StationXML object and resolve acquired waveforms to epochs.
+    /// Admit an SCEDC StationXML object and resolve acquired waveforms to epochs.
     Metadata {
         /// Acquired StationXML object.
         #[arg(long)]
@@ -242,6 +243,7 @@ fn run() -> Result<()> {
             max_objects,
             kind,
         } => {
+            let object_directory = validate_private_payload_directory(&object_directory)?;
             let receipt = acquire_from_manifest(
                 &manifest,
                 &object_directory,
