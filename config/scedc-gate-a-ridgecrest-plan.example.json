@@ -1,0 +1,23 @@
+{
+  "schema_version": "eew.scedc-corpus-plan.request/1",
+  "plan_id": "ci-gate-a-ridgecrest-2019-185-187-v1",
+  "stage": "smoke",
+  "access_date": "2026-08-17",
+  "stations": [
+    {
+      "station": "GSC",
+      "location": "",
+      "channels": ["HNE", "HNN", "HNZ"],
+      "split_role": "development",
+      "rationale": "Strong-motion development exposure near the 2019 Ridgecrest M6.4 and M7.1 sequence; object existence and exact epochs must be confirmed by the bounded listing path before retrieval."
+    },
+    {
+      "station": "PASC",
+      "location": "00",
+      "channels": ["HHE", "HHN", "HHZ"],
+      "split_role": "development",
+      "rationale": "Broadband development exposure at greater distance for the 2019 Ridgecrest M6.4 and M7.1 sequence; this is development data, not a protected model-selection block."
+    }
+  ],
+  "days": ["2019-185", "2019-187"]
+}
