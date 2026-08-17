@@ -14,9 +14,10 @@ mod stationxml;
 mod transport;
 
 pub use bounded_https::{
-    BoundedHttpBodyFraming, BoundedHttpsAttempt, BoundedHttpsClient, BoundedHttpsClientBuildError,
-    BoundedHttpsEvidence, BoundedHttpsFailure, BoundedHttpsLimits, BoundedHttpsPhaseTiming,
-    BoundedHttpsPhaseTimings, BoundedHttpsRequest, BoundedHttpsResponse, sha256_lower_hex,
+    BoundedHttpBodyFraming, BoundedHttpsAttempt, BoundedHttpsBodySink, BoundedHttpsClient,
+    BoundedHttpsClientBuildError, BoundedHttpsEvidence, BoundedHttpsFailure, BoundedHttpsLimits,
+    BoundedHttpsPhaseTiming, BoundedHttpsPhaseTimings, BoundedHttpsRequest, BoundedHttpsResponse,
+    BoundedHttpsSinkError, BoundedHttpsStreamAttempt, BoundedHttpsStreamOutcome, sha256_lower_hex,
     utc_now_rfc3339,
 };
 pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError, StationXmlError};
@@ -29,6 +30,7 @@ pub use mseed::{
     AdmittedMiniSeedRecord, DEFAULT_MAX_MINISEED_RECORD_BYTES, DEFAULT_MAX_MINISEED_SAMPLES,
     MiniSeedByteOrder, MiniSeedEncoding, MiniSeedLimits, MiniSeedSamples, MiniSeedTimingQuality,
     MiniSeedVersion, WaveformSourceIdentity, admit_miniseed, admit_seedlink_waveform,
+    declared_record_length,
 };
 pub use sequence::{SequenceDisposition, SequenceTracker};
 pub use stationxml::{

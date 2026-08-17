@@ -89,6 +89,66 @@ pub struct BoundedHttpsResponse {
     pub body: Vec<u8>,
 }
 
+/// Failure reported by a caller-owned body sink.
+#[derive(Debug, Error)]
+#[error("{detail}")]
+pub struct BoundedHttpsSinkError {
+    detail: String,
+}
+
+impl BoundedHttpsSinkError {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+}
+
+/// A caller-owned destination for a streamed response body.
+///
+/// Implementations receive only decoded body bytes. Response headers, chunk
+/// size lines, chunk terminators, and trailers are consumed by the transport
+/// and never reach a sink.
+///
+/// A sink is not told that the body finished. Completion is the caller's
+/// decision after the streaming call returns success, which is what keeps a
+/// truncated or failed transfer from ever being promoted.
+pub trait BoundedHttpsBodySink {
+    /// Accepts the next run of decoded body bytes. Never called with an empty
+    /// slice, so a sink may treat every call as real progress.
+    fn write_body(&mut self, bytes: &[u8]) -> Result<(), BoundedHttpsSinkError>;
+}
+
+/// Result of a streamed response whose body was handed to a sink.
+///
+/// The body itself is deliberately absent; only its measured properties are
+/// retained, so an object of any size costs the same memory here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundedHttpsStreamOutcome {
+    pub status: u16,
+    pub http_version: &'static str,
+    pub framing: BoundedHttpBodyFraming,
+    pub media_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub location_header_present: bool,
+    pub authentication_challenge_present: bool,
+    pub set_cookie_present: bool,
+    pub set_cookie_names: Vec<String>,
+    pub upgrade_present: bool,
+    pub declared_content_length: Option<u64>,
+    pub header_bytes: usize,
+    pub header_fields: usize,
+    pub body_bytes_written: u64,
+    pub body_sha256: String,
+}
+
+/// Evidence and outcome of one streamed request.
+#[derive(Debug)]
+pub struct BoundedHttpsStreamAttempt {
+    pub evidence: BoundedHttpsEvidence,
+    pub result: Result<BoundedHttpsStreamOutcome, BoundedHttpsFailure>,
+}
+
 /// One measured monotonic transport phase.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -379,18 +439,67 @@ impl BoundedHttpsClient {
         u64::try_from(self.monotonic_origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Executes exactly one direct HTTPS request.
+    /// Executes exactly one direct HTTPS request, buffering the whole body.
+    ///
+    /// Appropriate for bounded metadata. Use [`Self::execute_streaming`] for
+    /// object bodies; raising `maximum_body_bytes` to fit an archive object
+    /// would buffer it entirely in memory.
     pub fn execute(&mut self, request: &BoundedHttpsRequest) -> BoundedHttpsAttempt {
         let mut evidence = BoundedHttpsEvidence::initial(request);
-        let result = self.execute_inner(request, &mut evidence);
+        let mut writer = BufferedBodyWriter::default();
+        let result = self
+            .execute_inner(request, &mut evidence, &mut writer)
+            .map(|head| head.into_buffered_response(writer.body));
         BoundedHttpsAttempt { evidence, result }
+    }
+
+    /// Executes exactly one direct HTTPS request, streaming the body to `sink`.
+    ///
+    /// The body is never held in memory in full. The sink receives only decoded
+    /// body bytes, and is never told the transfer finished — the caller decides
+    /// that from the returned result, so a truncated or failed transfer cannot
+    /// be promoted.
+    ///
+    /// When `expected_body_bytes` is supplied, the transfer fails unless exactly
+    /// that many bytes were delivered. This is the manifest-size check, applied
+    /// where a mismatch can still be rejected.
+    ///
+    /// This blocks; do not call it on a Tokio executor thread.
+    pub fn execute_streaming<S: BoundedHttpsBodySink>(
+        &mut self,
+        request: &BoundedHttpsRequest,
+        expected_body_bytes: Option<u64>,
+        sink: &mut S,
+    ) -> BoundedHttpsStreamAttempt {
+        let mut evidence = BoundedHttpsEvidence::initial(request);
+        let mut writer = SinkBodyWriter::new(sink);
+        let result = self
+            .execute_inner(request, &mut evidence, &mut writer)
+            .and_then(|head| {
+                if let Some(expected) = expected_body_bytes
+                    && head.body_bytes != expected
+                {
+                    return Err(BoundedHttpsFailure::new(
+                        "http_response",
+                        "expected_size_mismatch",
+                        format!(
+                            "expected exactly {expected} body bytes but received {}",
+                            head.body_bytes
+                        ),
+                    ));
+                }
+                let digest = writer.digest.clone().finalize();
+                Ok(head.into_stream_outcome(lower_hex(&digest)))
+            });
+        BoundedHttpsStreamAttempt { evidence, result }
     }
 
     fn execute_inner(
         &mut self,
         request: &BoundedHttpsRequest,
         evidence: &mut BoundedHttpsEvidence,
-    ) -> Result<BoundedHttpsResponse, BoundedHttpsFailure> {
+        writer: &mut impl BodyWriter,
+    ) -> Result<ResponseHead, BoundedHttpsFailure> {
         validate_request(request)?;
         let server_name = ServerName::try_from(request.host.clone()).map_err(|source| {
             BoundedHttpsFailure::new(
@@ -538,13 +647,14 @@ impl BoundedHttpsClient {
 
         let response_started = self.monotonic_ns();
         let mut counting_reader = CountingReader::new(&mut stream, self.monotonic_origin);
-        let response = read_response(
+        let response = read_response_into(
             &mut counting_reader,
             HttpResponseLimits {
                 maximum_header_bytes: request.limits.maximum_header_bytes,
                 maximum_header_fields: request.limits.maximum_header_fields,
                 maximum_body_bytes: request.limits.maximum_body_bytes,
             },
+            writer,
         );
         evidence.http_bytes_received = counting_reader.bytes_read();
         let response_completed = self.monotonic_ns();
@@ -951,10 +1061,28 @@ struct ParsedHead {
     upgrade_present: bool,
 }
 
-fn read_response<R: Read>(
+/// Everything a response carries except its body bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ResponseHead {
+    status: u16,
+    framing: BoundedHttpBodyFraming,
+    media_type: Option<String>,
+    content_encoding: Option<String>,
+    location_header_present: bool,
+    authentication_challenge_present: bool,
+    set_cookie_names: Vec<String>,
+    upgrade_present: bool,
+    declared_content_length: Option<u64>,
+    header_bytes: usize,
+    header_fields: usize,
+    body_bytes: u64,
+}
+
+fn read_response_into<R: Read>(
     reader: &mut CountingReader<'_, R>,
     limits: HttpResponseLimits,
-) -> Result<BoundedHttpsResponse, HttpFailure> {
+    writer: &mut impl BodyWriter,
+) -> Result<ResponseHead, HttpFailure> {
     if limits.maximum_header_bytes < 4
         || limits.maximum_header_fields == 0
         || limits.maximum_body_bytes == 0
@@ -968,29 +1096,84 @@ fn read_response<R: Read>(
     reader.mark_header_complete();
     let metadata = parse_head(&head, limits.maximum_header_fields)?;
     let framing = select_framing(&metadata)?;
-    let body = read_body(reader, initial_body, &framing, limits.maximum_body_bytes)?;
-    if metadata.status == 204 && !body.is_empty() {
+    let body_bytes = read_body(
+        reader,
+        initial_body,
+        &framing,
+        limits.maximum_body_bytes,
+        writer,
+    )?;
+    if metadata.status == 204 && body_bytes != 0 {
         return Err(HttpFailure::new(
             "body_on_no_content",
             "HTTP 204 response carried body bytes",
         ));
     }
-    Ok(BoundedHttpsResponse {
+    Ok(ResponseHead {
         status: metadata.status,
-        http_version: "HTTP/1.1",
         framing,
         media_type: metadata.media_type,
         content_encoding: metadata.content_encoding,
         location_header_present: metadata.location_header_present,
         authentication_challenge_present: metadata.authentication_challenge_present,
-        set_cookie_present: !metadata.set_cookie_names.is_empty(),
         set_cookie_names: metadata.set_cookie_names,
         upgrade_present: metadata.upgrade_present,
         declared_content_length: metadata.content_length,
         header_bytes: head.len(),
         header_fields: metadata.header_fields,
-        body,
+        body_bytes,
     })
+}
+
+#[cfg(test)]
+fn read_response<R: Read>(
+    reader: &mut CountingReader<'_, R>,
+    limits: HttpResponseLimits,
+) -> Result<BoundedHttpsResponse, HttpFailure> {
+    let mut writer = BufferedBodyWriter::default();
+    let head = read_response_into(reader, limits, &mut writer)?;
+    Ok(head.into_buffered_response(writer.body))
+}
+
+impl ResponseHead {
+    fn into_buffered_response(self, body: Vec<u8>) -> BoundedHttpsResponse {
+        BoundedHttpsResponse {
+            status: self.status,
+            http_version: "HTTP/1.1",
+            framing: self.framing,
+            media_type: self.media_type,
+            content_encoding: self.content_encoding,
+            location_header_present: self.location_header_present,
+            authentication_challenge_present: self.authentication_challenge_present,
+            set_cookie_present: !self.set_cookie_names.is_empty(),
+            set_cookie_names: self.set_cookie_names,
+            upgrade_present: self.upgrade_present,
+            declared_content_length: self.declared_content_length,
+            header_bytes: self.header_bytes,
+            header_fields: self.header_fields,
+            body,
+        }
+    }
+
+    fn into_stream_outcome(self, body_sha256: String) -> BoundedHttpsStreamOutcome {
+        BoundedHttpsStreamOutcome {
+            status: self.status,
+            http_version: "HTTP/1.1",
+            framing: self.framing,
+            media_type: self.media_type,
+            content_encoding: self.content_encoding,
+            location_header_present: self.location_header_present,
+            authentication_challenge_present: self.authentication_challenge_present,
+            set_cookie_present: !self.set_cookie_names.is_empty(),
+            set_cookie_names: self.set_cookie_names,
+            upgrade_present: self.upgrade_present,
+            declared_content_length: self.declared_content_length,
+            header_bytes: self.header_bytes,
+            header_fields: self.header_fields,
+            body_bytes_written: self.body_bytes,
+            body_sha256,
+        }
+    }
 }
 
 fn read_head(
@@ -1246,29 +1429,93 @@ fn select_framing(metadata: &ParsedHead) -> Result<BoundedHttpBodyFraming, HttpF
     ))
 }
 
+/// Destination for decoded body bytes inside the transport.
+///
+/// Both the buffered and streamed paths read the body through this, so framing,
+/// bounds, and truncation handling exist once rather than in two copies that
+/// could drift apart.
+trait BodyWriter {
+    fn accept(&mut self, bytes: &[u8]) -> Result<(), HttpFailure>;
+}
+
+/// Collects the body in memory for the buffered API.
+#[derive(Debug, Default)]
+struct BufferedBodyWriter {
+    body: Vec<u8>,
+}
+
+impl BodyWriter for BufferedBodyWriter {
+    fn accept(&mut self, bytes: &[u8]) -> Result<(), HttpFailure> {
+        self.body.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Hands the body to a caller-owned sink while hashing and counting it.
+struct SinkBodyWriter<'a, S> {
+    sink: &'a mut S,
+    digest: Sha256,
+    bytes_written: u64,
+}
+
+impl<'a, S> SinkBodyWriter<'a, S> {
+    fn new(sink: &'a mut S) -> Self {
+        Self {
+            sink,
+            digest: Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+}
+
+impl<S: BoundedHttpsBodySink> BodyWriter for SinkBodyWriter<'_, S> {
+    fn accept(&mut self, bytes: &[u8]) -> Result<(), HttpFailure> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let count = u64::try_from(bytes.len()).map_err(|_| {
+            HttpFailure::new("response_size_overflow", "body chunk size does not fit u64")
+        })?;
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(count)
+            .ok_or_else(|| HttpFailure::new("response_size_overflow", "body size overflow"))?;
+        self.digest.update(bytes);
+        self.sink
+            .write_body(bytes)
+            .map_err(|source| HttpFailure::new("sink_write_failed", source.to_string()))
+    }
+}
+
 fn read_body(
     reader: &mut impl Read,
     initial: Vec<u8>,
     framing: &BoundedHttpBodyFraming,
     maximum_body_bytes: usize,
-) -> Result<Vec<u8>, HttpFailure> {
-    match framing {
+    writer: &mut impl BodyWriter,
+) -> Result<u64, HttpFailure> {
+    let written = match framing {
         BoundedHttpBodyFraming::ContentLength(length) => {
-            read_content_length(reader, initial, *length, maximum_body_bytes)
+            read_content_length(reader, initial, *length, maximum_body_bytes, writer)
         }
-        BoundedHttpBodyFraming::Chunked => read_chunked(reader, initial, maximum_body_bytes),
+        BoundedHttpBodyFraming::Chunked => {
+            read_chunked(reader, initial, maximum_body_bytes, writer)
+        }
         BoundedHttpBodyFraming::ConnectionClose => {
-            read_connection_close(reader, initial, maximum_body_bytes)
+            read_connection_close(reader, initial, maximum_body_bytes, writer)
         }
-    }
+    }?;
+    u64::try_from(written)
+        .map_err(|_| HttpFailure::new("response_size_overflow", "body size does not fit u64"))
 }
 
 fn read_content_length(
     reader: &mut impl Read,
-    mut body: Vec<u8>,
+    initial: Vec<u8>,
     declared: u64,
     maximum_body_bytes: usize,
-) -> Result<Vec<u8>, HttpFailure> {
+    writer: &mut impl BodyWriter,
+) -> Result<usize, HttpFailure> {
     let declared = usize::try_from(declared).map_err(|_| {
         HttpFailure::new(
             "response_too_large",
@@ -1281,14 +1528,16 @@ fn read_content_length(
             "Content-Length exceeds the body limit",
         ));
     }
-    if body.len() > declared {
+    if initial.len() > declared {
         return Err(HttpFailure::new(
             "content_length_mismatch",
             "bytes received with the header exceed Content-Length",
         ));
     }
-    while body.len() < declared {
-        let remaining = declared.saturating_sub(body.len());
+    let mut written = initial.len();
+    writer.accept(&initial)?;
+    while written < declared {
+        let remaining = declared.saturating_sub(written);
         let mut buffer = [0_u8; READ_BUFFER_BYTES];
         let read_capacity = remaining.min(buffer.len());
         let count = reader
@@ -1300,32 +1549,35 @@ fn read_content_length(
                 "connection ended before Content-Length bytes arrived",
             ));
         }
-        body.extend_from_slice(&buffer[..count]);
+        writer.accept(&buffer[..count])?;
+        written = written.saturating_add(count);
     }
-    Ok(body)
+    Ok(written)
 }
 
 fn read_connection_close(
     reader: &mut impl Read,
-    mut body: Vec<u8>,
+    initial: Vec<u8>,
     maximum_body_bytes: usize,
-) -> Result<Vec<u8>, HttpFailure> {
-    if body.len() > maximum_body_bytes {
+    writer: &mut impl BodyWriter,
+) -> Result<usize, HttpFailure> {
+    if initial.len() > maximum_body_bytes {
         return Err(HttpFailure::new(
             "response_too_large",
             "response body exceeds its byte limit",
         ));
     }
+    let mut written = initial.len();
+    writer.accept(&initial)?;
     let mut buffer = [0_u8; READ_BUFFER_BYTES];
     loop {
         let count = reader
             .read(&mut buffer)
             .map_err(|source| map_http_io("response_body_io", source))?;
         if count == 0 {
-            return Ok(body);
+            return Ok(written);
         }
-        let next_len = body
-            .len()
+        let next_len = written
             .checked_add(count)
             .ok_or_else(|| HttpFailure::new("response_size_overflow", "body size overflow"))?;
         if next_len > maximum_body_bytes {
@@ -1334,7 +1586,8 @@ fn read_connection_close(
                 "response body exceeds its byte limit",
             ));
         }
-        body.extend_from_slice(&buffer[..count]);
+        writer.accept(&buffer[..count])?;
+        written = next_len;
     }
 }
 
@@ -1342,9 +1595,10 @@ fn read_chunked(
     reader: &mut impl Read,
     initial: Vec<u8>,
     maximum_body_bytes: usize,
-) -> Result<Vec<u8>, HttpFailure> {
+    writer: &mut impl BodyWriter,
+) -> Result<usize, HttpFailure> {
     let mut prefixed = PrefixReader::new(initial, reader);
-    let mut body = Vec::new();
+    let mut written = 0_usize;
     loop {
         let line = read_crlf_line(&mut prefixed, MAXIMUM_CHUNK_LINE_BYTES)?;
         let size_text = line.split(';').next().unwrap_or_default().trim();
@@ -1358,10 +1612,9 @@ fn read_chunked(
             .map_err(|_| HttpFailure::new("invalid_chunk_size", "chunk size overflow"))?;
         if size == 0 {
             read_trailers(&mut prefixed)?;
-            return Ok(body);
+            return Ok(written);
         }
-        let next_len = body
-            .len()
+        let next_len = written
             .checked_add(size)
             .ok_or_else(|| HttpFailure::new("response_size_overflow", "body size overflow"))?;
         if next_len > maximum_body_bytes {
@@ -1370,11 +1623,19 @@ fn read_chunked(
                 "chunked response exceeds its byte limit",
             ));
         }
-        let start = body.len();
-        body.resize(next_len, 0);
-        prefixed
-            .read_exact(&mut body[start..])
-            .map_err(|source| map_http_io("response_body_io", source))?;
+        // Read the chunk in bounded pieces rather than materializing it, so a
+        // declared chunk size cannot force an allocation of its own size.
+        let mut remaining = size;
+        while remaining > 0 {
+            let mut buffer = [0_u8; READ_BUFFER_BYTES];
+            let take = remaining.min(buffer.len());
+            prefixed
+                .read_exact(&mut buffer[..take])
+                .map_err(|source| map_http_io("response_body_io", source))?;
+            writer.accept(&buffer[..take])?;
+            remaining = remaining.saturating_sub(take);
+        }
+        written = next_len;
         let mut terminator = [0_u8; 2];
         prefixed
             .read_exact(&mut terminator)

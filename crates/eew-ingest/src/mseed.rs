@@ -359,6 +359,55 @@ struct Preflight {
     extra_headers: Option<String>,
 }
 
+/// Reads the record length that a candidate record declares for itself.
+///
+/// [`admit_miniseed`] requires a slice holding exactly one record and rejects
+/// trailing bytes, so a caller walking a multi-record file must learn each
+/// record's length before slicing it. This reads only the header fields that
+/// carry the length — Blockette 1000 for version 2, the variable-length header
+/// fields for version 3 — and performs no decoding.
+///
+/// `bytes` may extend beyond the first record. The returned length is what the
+/// record claims; it is not evidence that many bytes are present or valid.
+pub fn declared_record_length(bytes: &[u8]) -> Result<usize, MiniSeedError> {
+    if bytes.is_empty() {
+        return Err(MiniSeedError::Empty);
+    }
+    if bytes.get(..3) == Some(b"MS\x03") {
+        require_length(bytes, V3_HEADER_BYTES)?;
+        let sid_length = usize::from(bytes[33]);
+        let extra_length = usize::from(read_u16_le(bytes, 34)?);
+        let data_length = usize::try_from(read_u32_le(bytes, 36)?)
+            .map_err(|_| invalid_field("data_length", "value is not representable"))?;
+        if sid_length == 0 {
+            return Err(invalid_field("source_identifier", "value is empty"));
+        }
+        return V3_HEADER_BYTES
+            .checked_add(sid_length)
+            .and_then(|value| value.checked_add(extra_length))
+            .and_then(|value| value.checked_add(data_length))
+            .ok_or_else(|| invalid_field("record_length", "length arithmetic overflowed"));
+    }
+
+    require_length(bytes, V2_HEADER_BYTES)?;
+    if !bytes[..6].iter().all(u8::is_ascii_digit)
+        || !matches!(bytes[6], b'D' | b'R' | b'Q' | b'M')
+        || bytes[7] != b' '
+    {
+        return Err(MiniSeedError::UnrecognizedFormat);
+    }
+    let blockette_count = usize::from(bytes[39]);
+    let data_offset = usize::from(read_u16_be(bytes, 44)?);
+    let first_blockette = usize::from(read_u16_be(bytes, 46)?);
+    if !(V2_HEADER_BYTES..=bytes.len()).contains(&data_offset) {
+        return Err(invalid_field(
+            "data_offset",
+            "value is outside the available bytes",
+        ));
+    }
+    Ok(walk_v2_blockettes(bytes, first_blockette, blockette_count, data_offset)?.record_length)
+}
+
 /// Strictly preflights one complete waveform record, guards the reviewed
 /// decoder against panics, and cross-checks every field used downstream.
 pub fn admit_miniseed(

@@ -13,11 +13,31 @@ use std::{
 };
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use scedc_manifest::ObjectKindArg;
+
+/// Product kinds a caller may restrict acquisition to.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AcquireKind {
+    ContinuousWaveform,
+    Stationxml,
+    YearCatalog,
+}
+
+impl AcquireKind {
+    fn into_object_kind(self) -> ObjectKindArg {
+        match self {
+            Self::ContinuousWaveform => ObjectKindArg::ContinuousWaveform,
+            Self::Stationxml => ObjectKindArg::StationXml,
+            Self::YearCatalog => ObjectKindArg::YearCatalog,
+        }
+    }
+}
 
 use scedc_manifest::{
-    fetch_listings_to_directory, listings_from_path, plan_from_path, snapshot_from_paths,
-    verify_from_path, write_create_new,
+    acquire_from_manifest, fetch_listings_to_directory, inventory_object, listings_from_path,
+    plan_from_path, snapshot_from_paths, verify_from_path, write_create_new,
 };
 
 #[derive(Debug, Parser)]
@@ -89,6 +109,39 @@ enum Command {
         #[arg(long)]
         request_output: Option<PathBuf>,
     },
+    /// Retrieve exact SCEDC object bodies named by a resolved manifest.
+    ///
+    /// This is the only command that requests object payloads. Every identity
+    /// comes from the manifest; none is constructed here.
+    Acquire {
+        /// Transfer-ready manifest produced by `plan`.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Existing private directory to hold payloads. Keep this outside the
+        /// repository; payloads are not redistributable.
+        #[arg(long)]
+        object_directory: PathBuf,
+        /// Create this acquisition-receipt path without replacing a file.
+        /// When omitted, the receipt is written to stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Stop after this many manifest objects.
+        #[arg(long)]
+        max_objects: Option<usize>,
+        /// Restrict acquisition to one product kind.
+        #[arg(long, value_enum)]
+        kind: Option<AcquireKind>,
+    },
+    /// Admit every miniSEED record in one acquired object and report continuity.
+    Inventory {
+        /// Acquired miniSEED object.
+        #[arg(long)]
+        object: PathBuf,
+        /// Create this inventory path without replacing a file.
+        /// When omitted, JSON is written to stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Rebuild a manifest from its embedded request and require exact equality.
     Verify {
         /// Manifest JSON produced by this tool.
@@ -149,6 +202,33 @@ fn run() -> Result<()> {
                 write_create_new(&output, &report)?;
             } else {
                 io::stdout().lock().write_all(&report)?;
+            }
+        }
+        Command::Acquire {
+            manifest,
+            object_directory,
+            output,
+            max_objects,
+            kind,
+        } => {
+            let receipt = acquire_from_manifest(
+                &manifest,
+                &object_directory,
+                max_objects,
+                kind.map(AcquireKind::into_object_kind),
+            )?;
+            if let Some(output) = output {
+                write_create_new(&output, &receipt)?;
+            } else {
+                io::stdout().lock().write_all(&receipt)?;
+            }
+        }
+        Command::Inventory { object, output } => {
+            let bytes = inventory_object(&object)?;
+            if let Some(output) = output {
+                write_create_new(&output, &bytes)?;
+            } else {
+                io::stdout().lock().write_all(&bytes)?;
             }
         }
         Command::Verify { manifest } => {
