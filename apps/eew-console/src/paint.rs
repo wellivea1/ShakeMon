@@ -1,0 +1,198 @@
+//! Translating a [`Scene`] into egui painter calls.
+//!
+//! This is the second backend for the scene model. The first is the software
+//! rasterizer in `eew-viz`, which the tests use. Both consume the same command
+//! list, so they can differ only in fidelity — never in what is drawn, in what
+//! order, or in which colour.
+//!
+//! Nothing here decides anything. Every colour, width, dash, and ordering
+//! arrives already determined by `eew_viz::map`, which is what keeps the
+//! rendered map and the tested scene the same picture.
+
+use eew_viz::{
+    color::Rgb,
+    raster::{Command, Point, Scene},
+};
+use egui::{Color32, Painter, Pos2, Rect, Stroke};
+
+/// Converts a token colour into an egui colour at full opacity.
+const fn solid(colour: Rgb) -> Color32 {
+    Color32::from_rgb(colour.r, colour.g, colour.b)
+}
+
+/// Converts a token colour into an egui colour at a given opacity.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the alpha is clamped to [0, 1] and scaled, so the value lies in \
+              [0, 255] before conversion"
+)]
+fn translucent(colour: Rgb, alpha: f32) -> Color32 {
+    let byte = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(colour.r, colour.g, colour.b, byte)
+}
+
+fn position(point: Point) -> Pos2 {
+    Pos2::new(point.x, point.y)
+}
+
+/// Paints an entire scene, in command order.
+pub fn paint_scene(painter: &Painter, scene: &Scene) {
+    for command in scene.commands() {
+        paint_command(painter, command);
+    }
+}
+
+fn paint_command(painter: &Painter, command: &Command) {
+    match command {
+        Command::FilledRect {
+            x,
+            y,
+            width,
+            height,
+            colour,
+            alpha,
+        } => {
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(*x, *y), egui::vec2(*width, *height)),
+                0.0,
+                translucent(*colour, *alpha),
+            );
+        }
+        Command::Hatch {
+            x,
+            y,
+            width,
+            height,
+            colour,
+            alpha,
+            pitch,
+            rising,
+        } => {
+            paint_hatch(
+                painter, *x, *y, *width, *height, *colour, *alpha, *pitch, *rising,
+            );
+        }
+        Command::Polyline {
+            points,
+            colour,
+            width,
+            dash,
+        } => {
+            paint_polyline(painter, points, *colour, *width, *dash);
+        }
+        Command::Disc {
+            centre,
+            radius,
+            colour,
+        } => {
+            painter.circle_filled(position(*centre), *radius, solid(*colour));
+        }
+    }
+}
+
+/// Paints diagonal hatching clipped to a rectangle.
+///
+/// The lines follow the same 45-degree families the rasterizer uses, so a
+/// stale cell and an extrapolated cell stay distinguishable in both backends.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the rasterizer primitive so the two backends stay comparable"
+)]
+fn paint_hatch(
+    painter: &Painter,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    colour: Rgb,
+    alpha: f32,
+    pitch: f32,
+    rising: bool,
+) {
+    if pitch <= 0.0 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let clip = Rect::from_min_size(Pos2::new(x, y), egui::vec2(width, height));
+    let painter = painter.with_clip_rect(clip);
+    let stroke = Stroke::new(1.0_f32, translucent(colour, alpha));
+
+    // Sweep the diagonal offset across the rectangle's full extent.
+    let span = width + height;
+    let mut offset = 0.0_f32;
+    while offset <= span {
+        let (start, end) = if rising {
+            (
+                Pos2::new(x + offset - height, y + height),
+                Pos2::new(x + offset, y),
+            )
+        } else {
+            (
+                Pos2::new(x + offset - height, y),
+                Pos2::new(x + offset, y + height),
+            )
+        };
+        painter.line_segment([start, end], stroke);
+        offset += pitch;
+    }
+}
+
+/// Paints a stroked polyline, honouring a dash pattern when present.
+fn paint_polyline(
+    painter: &Painter,
+    points: &[Point],
+    colour: Rgb,
+    width: f32,
+    dash: Option<[f32; 2]>,
+) {
+    if points.len() < 2 || width <= 0.0 {
+        return;
+    }
+    let stroke = Stroke::new(width, solid(colour));
+
+    let Some([on, off]) = dash else {
+        for pair in points.windows(2) {
+            painter.line_segment([position(pair[0]), position(pair[1])], stroke);
+        }
+        return;
+    };
+
+    let period = on + off;
+    if period <= 0.0 {
+        return;
+    }
+    // Walk each segment, emitting only the "on" spans. Distance carries across
+    // vertices so the pattern stays continuous around a corner.
+    let mut travelled = 0.0_f32;
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let length = (end.x - start.x).hypot(end.y - start.y);
+        if length <= 0.0 {
+            continue;
+        }
+        let mut walked = 0.0_f32;
+        while walked < length {
+            let phase = (travelled + walked).rem_euclid(period);
+            let remaining = if phase < on {
+                on - phase
+            } else {
+                period - phase
+            };
+            let step = remaining.min(length - walked).max(0.01);
+            if phase < on {
+                let a = lerp_point(start, end, walked / length);
+                let b = lerp_point(start, end, ((walked + step) / length).min(1.0));
+                painter.line_segment([position(a), position(b)], stroke);
+            }
+            walked += step;
+        }
+        travelled += length;
+    }
+}
+
+fn lerp_point(start: Point, end: Point, t: f32) -> Point {
+    Point::new(
+        start.x + (end.x - start.x) * t,
+        start.y + (end.y - start.y) * t,
+    )
+}
