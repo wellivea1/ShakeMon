@@ -9,7 +9,6 @@ mod bounded_https;
 mod error;
 mod frame;
 mod mseed;
-mod scedc_stationxml;
 mod sequence;
 mod stationxml;
 mod transport;
@@ -32,10 +31,6 @@ pub use mseed::{
     MiniSeedByteOrder, MiniSeedEncoding, MiniSeedLimits, MiniSeedSamples, MiniSeedTimingQuality,
     MiniSeedVersion, WaveformSourceIdentity, admit_miniseed, admit_seedlink_waveform,
     declared_record_length,
-};
-pub use scedc_stationxml::{
-    SCEDC_STATIONXML_COMPATIBILITY_IDENTITY, ScedcStationXmlError, ScedcStationXmlSnapshot,
-    admit_scedc_stationxml,
 };
 pub use sequence::{SequenceDisposition, SequenceTracker};
 pub use stationxml::{
