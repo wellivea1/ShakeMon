@@ -17,13 +17,15 @@ use eew_products::{
     rupture::{FaultPatch, RectangularFault},
 };
 use eew_viz::{
+    inspect::{Hold, Inspection, Subject, probe},
+    layers::{Layer, LayerSet},
     layout::Rect,
     map::{
-        FieldOptions, Projection, push_arrival_band, push_arrival_front, push_ground_motion_grid,
-        push_rupture, push_stations,
+        FieldOptions, Projection, ScaleBar, push_arrival_band, push_arrival_front, push_graticule,
+        push_ground_motion_grid, push_pin, push_rupture, push_scale_bar, push_stations,
     },
     ramp::Measure,
-    raster::Scene,
+    raster::{Point, Scene},
     tokens::neutral,
 };
 
@@ -47,10 +49,33 @@ fn pixels(value: f32) -> u32 {
 pub const DURATION_S: f64 = 40.0;
 
 /// Grid resolution along each axis.
-const CELLS: u32 = 24;
+const CELLS: u32 = 30;
+
+/// Half-extent of the displayed region, in degrees.
+///
+/// Widened from the original 0.55 after looking at the rendered map: over a
+/// 120 km box a single M 6.6 keeps every cell in the top third of the fixed
+/// display domain, so the field painted as one flat orange sheet. The domain is
+/// fixed by specification and auto-scaling is prohibited, so the fix belongs to
+/// the scenario: show enough ground for the attenuation to be visible.
+const HALF_EXTENT_DEG: f64 = 1.5;
+
+/// Centre of the displayed region.
+const CENTRE_LAT_DEG: f64 = 35.80;
+/// Centre of the displayed region.
+const CENTRE_LON_DEG: f64 = -117.60;
 
 /// Human-readable identity of the bundled scenario.
 pub const NAME: &str = "Bundled finite-fault demo";
+
+/// Where the pointer is looking, and whether that look is held.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Focus {
+    /// Position in map coordinates.
+    pub point: Point,
+    /// Transient or held.
+    pub hold: Hold,
+}
 
 /// The materialized scenario.
 pub struct Bundled {
@@ -60,6 +85,7 @@ pub struct Bundled {
     s_field: ArrivalField,
     motion: GroundMotionGrid,
     stations: Vec<StationObservation>,
+    hypocenter: Option<GeoPoint>,
 }
 
 impl Bundled {
@@ -74,11 +100,11 @@ impl Bundled {
 
     fn try_build() -> Option<Self> {
         let grid = Grid::new(
-            "bundled-demo-24x24",
-            35.20,
-            36.30,
-            -118.20,
-            -117.10,
+            "bundled-demo-30x30",
+            CENTRE_LAT_DEG - HALF_EXTENT_DEG,
+            CENTRE_LAT_DEG + HALF_EXTENT_DEG,
+            CENTRE_LON_DEG - HALF_EXTENT_DEG,
+            CENTRE_LON_DEG + HALF_EXTENT_DEG,
             CELLS,
             CELLS,
         )
@@ -127,6 +153,7 @@ impl Bundled {
             s_field,
             motion,
             stations,
+            hypocenter: Some(hypocenter),
         })
     }
 
@@ -142,15 +169,95 @@ impl Bundled {
             s_field: blank_field(&grid, Phase::S),
             motion: blank_motion(&grid),
             stations: Vec::new(),
+            hypocenter: None,
         }
+    }
+
+    /// The grid every product in this scenario is defined on.
+    pub const fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    /// The fault discretization.
+    pub fn patches(&self) -> &[FaultPatch] {
+        &self.patches
+    }
+
+    /// Station observations.
+    pub fn stations(&self) -> &[StationObservation] {
+        &self.stations
+    }
+
+    /// The dominant ground-motion product.
+    pub const fn motion(&self) -> &GroundMotionGrid {
+        &self.motion
+    }
+
+    /// The hypocentre, when the scenario has a source.
+    pub const fn hypocenter(&self) -> Option<&GeoPoint> {
+        self.hypocenter.as_ref()
+    }
+
+    /// The kind the map paints.
+    pub const fn dominant(&self) -> ProductKind {
+        self.motion.product_kind
+    }
+
+    /// Every ground-motion product this scenario actually produced.
+    ///
+    /// One, at present. The list exists so the comparison table reads the
+    /// scenario rather than a constant, and gains rows the moment the pipeline
+    /// produces a second kind.
+    pub fn motions(&self) -> Vec<&GroundMotionGrid> {
+        vec![&self.motion]
+    }
+
+    /// Both arrival fields, in display order.
+    pub fn arrival_fields(&self) -> Vec<&ArrivalField> {
+        vec![&self.p_field, &self.s_field]
+    }
+
+    /// The projection used for a viewport.
+    pub fn projection(&self, viewport: Rect) -> Projection {
+        Projection::for_grid(&self.grid, viewport)
+    }
+
+    /// Inspects a point on the map, or reports that it is off the grid.
+    pub fn inspect(&self, viewport: Rect, clock_s: f64, focus: Focus) -> Option<Inspection> {
+        let arrivals = self.arrival_fields();
+        let motions = self.motions();
+        let subject = Subject {
+            grid: &self.grid,
+            arrivals: &arrivals,
+            motions: &motions,
+            dominant: self.dominant(),
+            stations: &self.stations,
+            hypocenter: self.hypocenter.as_ref(),
+            patches: &self.patches,
+            clock_s,
+            scenario: NAME,
+        };
+        probe(
+            &subject,
+            &self.projection(viewport),
+            focus.point,
+            focus.hold,
+        )
     }
 
     /// Builds the scene for one replay instant.
     ///
-    /// Layer order is the specification's: field, then uncertainty bands, then
-    /// rupture, then fronts, then stations. Observed values sit above every
-    /// modelled surface.
-    pub fn scene(&self, viewport: Rect, clock_s: f64, measure: Measure) -> Scene {
+    /// Layer order is the specification's: graticule, field, then uncertainty
+    /// bands, then rupture, then fronts, then stations. Observed values sit
+    /// above every modelled surface.
+    pub fn scene(
+        &self,
+        viewport: Rect,
+        clock_s: f64,
+        measure: Measure,
+        layers: &LayerSet,
+        pinned: Option<(u32, u32)>,
+    ) -> Scene {
         let mut scene = Scene::new(
             pixels(viewport.width),
             pixels(viewport.height),
@@ -158,22 +265,66 @@ impl Bundled {
         );
         let projection = Projection::for_grid(&self.grid, viewport);
 
-        push_ground_motion_grid(
-            &mut scene,
-            &projection,
-            &self.motion,
-            measure,
-            &FieldOptions::default(),
-        );
-        for field in [&self.s_field, &self.p_field] {
-            push_arrival_band(&mut scene, &projection, field, clock_s);
+        if layers.is_on(Layer::Field) {
+            push_ground_motion_grid(
+                &mut scene,
+                &projection,
+                &self.motion,
+                measure,
+                &FieldOptions {
+                    // The overlays are the field's own qualifications, so they
+                    // are switched with the same control that asked for the
+                    // field rather than living somewhere else.
+                    show_extrapolation: layers.is_on(Layer::Extrapolation),
+                    show_age: layers.is_on(Layer::Age),
+                    ..FieldOptions::default()
+                },
+            );
         }
-        push_rupture(&mut scene, &projection, &self.patches, clock_s);
-        for field in [&self.p_field, &self.s_field] {
-            push_arrival_front(&mut scene, &projection, field, clock_s);
+        // The graticule draws over the field, not under it. Under an opaque
+        // field it was invisible, which made a reference frame that referenced
+        // nothing; over it, the lines are plainly furniture and no reader will
+        // mistake a hairline for a cell value.
+        if layers.is_on(Layer::Graticule) {
+            push_graticule(&mut scene, &projection, &self.grid);
         }
-        push_stations(&mut scene, &projection, &self.stations, Some(measure));
+        if layers.is_on(Layer::Bands) {
+            for field in [&self.s_field, &self.p_field] {
+                push_arrival_band(&mut scene, &projection, field, clock_s);
+            }
+        }
+        if layers.is_on(Layer::Rupture) {
+            push_rupture(&mut scene, &projection, &self.patches, clock_s);
+        }
+        for (layer, field) in [
+            (Layer::PFront, &self.p_field),
+            (Layer::SFront, &self.s_field),
+        ] {
+            if layers.is_on(layer) {
+                push_arrival_front(&mut scene, &projection, field, clock_s);
+            }
+        }
+        if layers.is_on(Layer::Stations) {
+            push_stations(&mut scene, &projection, &self.stations, Some(measure));
+        }
+        // The pin is drawn last and unconditionally: it marks what the reader
+        // chose, and hiding it behind a layer toggle would let the inspector
+        // report a cell with nothing on the map pointing at it.
+        if let Some((row, column)) = pinned {
+            push_pin(&mut scene, &projection, &self.grid, row, column);
+        }
+        if layers.is_on(Layer::Graticule) {
+            // Last, and in a corner: the bar states the map's scale and must
+            // never be the thing a data mark happens to cover.
+            push_scale_bar(&mut scene, &projection, &self.grid);
+        }
         scene
+    }
+
+    /// The scale bar the map draws, so the caller can label it.
+    pub fn scale_bar(&self, viewport: Rect) -> Option<ScaleBar> {
+        let mut discard = Scene::new(1, 1, neutral::CANVAS);
+        push_scale_bar(&mut discard, &self.projection(viewport), &self.grid)
     }
 }
 
@@ -221,6 +372,29 @@ fn blank_motion(grid: &Grid) -> GroundMotionGrid {
     }
 }
 
+/// Distance within which the synthetic network is treated as supporting a cell.
+///
+/// Scaled with the displayed region: on a wider map a fixed 68 km would put
+/// every visible cell beyond support, and an entirely hatched field states
+/// nothing that a caption could not.
+const SUPPORTED_WITHIN_KM: f64 = 110.0;
+/// Distance beyond which contributing data is treated as stale.
+const STALE_BEYOND_KM: f64 = 135.0;
+/// Distance beyond which no cell reports a value at all.
+const MISSING_BEYOND_KM: f64 = 165.0;
+
+/// Bearing of the synthetic network's coverage gap, degrees from north.
+const GAP_BEARING_DEG: f64 = 118.0;
+/// Half-width of that gap, in degrees of bearing.
+const GAP_HALF_WIDTH_DEG: f64 = 13.0;
+
+/// The thresholds must be ordered, or a cell could be missing while still
+/// counted as supported.
+const _: () = {
+    assert!(SUPPORTED_WITHIN_KM < STALE_BEYOND_KM);
+    assert!(STALE_BEYOND_KM < MISSING_BEYOND_KM);
+};
+
 /// A source-prediction field from the project-authored synthetic relation.
 ///
 /// The relation is deliberately synthetic and carries no regional validity,
@@ -233,7 +407,7 @@ fn motion_grid(grid: &Grid, hypocenter: &GeoPoint) -> Option<GroundMotionGrid> {
     let mut quality = Vec::with_capacity(count);
     let mut support = Vec::with_capacity(count);
 
-    for (index, site) in grid.cell_centers().ok()?.iter().enumerate() {
+    for site in &grid.cell_centers().ok()? {
         let distance = eew_products::geometry::great_circle_km(hypocenter, site);
         // ln(PGA) = a + b*M - c*ln(d + h) - d*dist, matching the offline
         // reference package's synthetic relation.
@@ -245,15 +419,25 @@ fn motion_grid(grid: &Grid, hypocenter: &GeoPoint) -> Option<GroundMotionGrid> {
         // than only in tests.
         // Thresholds sit near the edge of the region so the qualified cells
         // form a legible margin rather than swallowing the field.
-        let far = distance > 88.0;
-        quality.push(if far && index % 5 == 0 {
-            CellQuality::Missing
+        // A coherent wedge with no coverage, rather than every fifth cell.
+        // The modular version drew a regular lattice of unpainted squares that
+        // read as a rendering fault; a real gap in a network is a region.
+        let bearing = eew_viz::inspect::initial_bearing_deg(hypocenter, site);
+        let in_gap = (bearing - GAP_BEARING_DEG).abs() <= GAP_HALF_WIDTH_DEG;
+        quality.push(
+            if distance > MISSING_BEYOND_KM || (in_gap && distance > SUPPORTED_WITHIN_KM) {
+                CellQuality::Missing
+            } else {
+                CellQuality::Ok
+            },
+        );
+        extrapolated.push(distance > SUPPORTED_WITHIN_KM);
+        ages.push(if distance > STALE_BEYOND_KM {
+            14.0
         } else {
-            CellQuality::Ok
+            1.5
         });
-        extrapolated.push(distance > 68.0);
-        ages.push(if distance > 80.0 { 14.0 } else { 1.5 });
-        support.push(u32::from(distance <= 68.0));
+        support.push(u32::from(distance <= SUPPORTED_WITHIN_KM));
     }
 
     Some(GroundMotionGrid {

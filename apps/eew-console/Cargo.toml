@@ -36,5 +36,12 @@ wgpu = { version = "27.0.1", default-features = false, features = [
   "wgsl",
 ] }
 
+# The bundled faces are text fonts, not icon fonts. A caption using a glyph
+# neither face carries renders as a replacement box, which is how the transport
+# bar shipped a row of question marks. `glyph_coverage` reads the same font
+# files the binary embeds and proves every character the UI prints resolves.
+[dev-dependencies]
+ttf-parser = "0.25"
+
 [lints]
 workspace = true

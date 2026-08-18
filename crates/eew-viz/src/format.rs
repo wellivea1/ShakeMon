@@ -173,6 +173,49 @@ pub fn distance_km(value: Option<f64>) -> String {
     }
 }
 
+/// A whole-degree coordinate with a hemisphere letter, for graticule labels.
+///
+/// Distinct from [`coordinate`], which reports a position to four decimals
+/// because a cell centre is a specific place. A graticule line is a round
+/// number by construction, and printing `-119.0000` there spends five
+/// characters restating that.
+#[must_use]
+pub fn graticule_label(degrees: f64, axis: Axis) -> String {
+    if !degrees.is_finite() {
+        return UNAVAILABLE.to_owned();
+    }
+    let hemisphere = axis.hemisphere(degrees);
+    let magnitude = degrees.abs();
+    // The graticule steps in halves of a degree, so one decimal is exactly
+    // enough and never rounds two adjacent lines to the same label.
+    if (magnitude - magnitude.round()).abs() < 0.05 {
+        format!("{:.0}\u{b0}{hemisphere}", magnitude.round())
+    } else {
+        format!("{magnitude:.1}\u{b0}{hemisphere}")
+    }
+}
+
+/// Which axis a coordinate lies on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    /// North-south.
+    Latitude,
+    /// East-west.
+    Longitude,
+}
+
+impl Axis {
+    /// The hemisphere letter for a signed degree value on this axis.
+    #[must_use]
+    pub const fn hemisphere(self, degrees: f64) -> char {
+        match self {
+            Self::Latitude if degrees < 0.0 => 'S',
+            Self::Latitude => 'N',
+            Self::Longitude if degrees < 0.0 => 'W',
+            Self::Longitude => 'E',
+        }
+    }
+}
 /// Truncates a hash for display, keeping the first eight hex characters.
 ///
 /// The full value stays available behind an expand affordance; this is only

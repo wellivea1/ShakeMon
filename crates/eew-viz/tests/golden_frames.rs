@@ -585,21 +585,50 @@ fn the_two_fronts_remain_distinct_without_colour() -> Fallible<()> {
     let p = render_one("P")?;
     let s = render_one("S")?;
 
-    let painted = |frame: &Frame| -> usize {
-        (0..frame.height())
-            .flat_map(|y| (0..frame.width()).map(move |x| (x, y)))
-            .filter(|(x, y)| frame.pixel(*x, *y) != Some(neutral::CANVAS))
-            .count()
+    // Measured on the *stroke*, in grayscale, as run lengths.
+    //
+    // This test previously compared total painted pixels, and it passed for the
+    // whole time the P front was broken: casing pixels count as painted, so a
+    // solid front chopped into pieces by its neighbours' casing still painted
+    // about as many pixels as before. What a reader without colour actually
+    // uses is the structure of the line — long unbroken strokes versus short
+    // ones — so that is what is measured.
+    let longest_stroke_run = |frame: &Frame| -> usize {
+        let mut longest = 0_usize;
+        for y in 0..frame.height() {
+            let mut run = 0_usize;
+            for x in 0..frame.width() {
+                // Fully desaturated, so only lightness remains. The casing is
+                // canvas-dark and the stroke is bright; the threshold sits
+                // between them and near neither.
+                let bright = frame
+                    .pixel(x, y)
+                    .is_some_and(|pixel| eew_viz::color::lightness(pixel.desaturate(1.0)) > 40.0);
+                if bright {
+                    run += 1;
+                    longest = longest.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        longest
     };
 
-    let p_painted = painted(&p);
-    let s_painted = painted(&s);
-    assert!(p_painted > 0 && s_painted > 0, "both fronts must draw");
+    let p_run = longest_stroke_run(&p);
+    let s_run = longest_stroke_run(&s);
+    assert!(p_run > 0 && s_run > 0, "both fronts must draw a stroke");
     assert!(
-        s_painted < p_painted,
-        "the dashed S front should paint fewer pixels than the solid P front: \
-         S {s_painted}, P {p_painted}"
+        p_run >= s_run * 2,
+        "in grayscale the solid P front must read as a longer unbroken stroke          than the dashed S front: P {p_run} px, S {s_run} px"
     );
+    // And the dash must remain a dash: an S run as long as the frame would mean
+    // the pattern had been dropped.
+    assert!(
+        s_run < 24,
+        "the S front's longest unbroken run is {s_run} px, which is not a dash"
+    );
+
     Ok(())
 }
 

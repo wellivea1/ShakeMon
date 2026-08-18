@@ -1,44 +1,48 @@
 //! Native console shell for experimental EEW replay and analysis.
 //!
 //! This is the application frame described by `planning/14` section 3.1: the
-//! persistent claim boundary, the app bar, the three-column body, and the
-//! transport bar, painted with the tokens and rhythm from `eew-viz`.
+//! persistent claim boundary, the app bar, the navigation rail, the body, and
+//! the transport bar, painted with the tokens and rhythm from `eew-viz`.
 //!
-//! Only the frame exists so far. Every panel states what it will hold rather
-//! than showing placeholder data, because a console that displays invented
-//! numbers is worse than one that admits it has none yet.
+//! The frame decides where things sit. What they say is decided in `eew-viz`,
+//! which has no window and can therefore be tested exhaustively: the legend
+//! comes from `legend::legend`, the inspector from `inspect::probe`, the
+//! keyboard from `keymap::BINDINGS`. A panel here that invented a value would
+//! be a panel that no test could reach.
 
 #![forbid(unsafe_code)]
 
+mod glyphs;
 mod paint;
+mod panels;
 mod scenario;
+mod theme;
+mod views;
 
 use eew_viz::{
     DISCLAIMER,
+    inspect::{Hold, Inspection},
+    keymap::{Action, BINDINGS},
+    layers::{Layer, LayerSet},
     layout::{Rect as VizRect, chrome, rhythm},
+    legend::{self, Surface},
     ramp::Measure,
+    raster::Point,
     tokens::{neutral, status},
 };
-use egui::{Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle};
-
-/// Converts an `eew-viz` colour token into an egui colour.
-///
-/// The console never defines a colour of its own; every value on screen comes
-/// from the token module, which is what keeps the legend and the map from
-/// drifting apart.
-const fn paint(colour: eew_viz::color::Rgb) -> Color32 {
-    Color32::from_rgb(colour.r, colour.g, colour.b)
-}
+use egui::{CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle};
+use theme::{Tone, chip, paint};
+use views::View;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+            .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([
-                chrome::MAP_MIN_W + chrome::RAIL_COLLAPSED_W,
+                chrome::MAP_MIN_W + chrome::RAIL_COLLAPSED_W + NAV_RAIL_W,
                 chrome::MAP_MIN_H + chrome::DISCLAIMER_H + chrome::APP_BAR_H + chrome::TIMELINE_H,
             ])
-            .with_title("EEW Console — experimental replay"),
+            .with_title("EEW Console \u{2014} experimental replay"),
         ..Default::default()
     };
     eframe::run_native(
@@ -51,6 +55,21 @@ fn main() -> eframe::Result<()> {
         }),
     )
 }
+
+/// Width of the destination rail.
+const NAV_RAIL_W: f32 = 62.0;
+
+/// Default height of the layer and legend tabs above the inspector.
+///
+/// Draggable, because neither list fits one fixed height: the layer control is
+/// nine rows and the full legend is longer still, and which of the two the
+/// reader needs open depends on what they are doing.
+const TAB_PANE_H: f32 = 320.0;
+/// Smallest useful height for that pane.
+const TAB_PANE_MIN_H: f32 = 120.0;
+
+/// Width kept clear at the map's top right for the product identity chip.
+const IDENTITY_CHIP_RESERVE: f32 = 380.0;
 
 /// Installs the bundled typefaces from `planning/14` section 4.
 ///
@@ -95,12 +114,15 @@ fn apply_theme(ctx: &egui::Context) {
     style.text_styles = [
         (
             TextStyle::Small,
-            FontId::new(11.0, FontFamily::Proportional),
+            FontId::new(theme::SMALL_PT, FontFamily::Proportional),
         ),
-        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+        (
+            TextStyle::Body,
+            FontId::new(theme::BODY_PT, FontFamily::Proportional),
+        ),
         (
             TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(theme::BODY_PT, FontFamily::Proportional),
         ),
         (
             TextStyle::Heading,
@@ -108,7 +130,7 @@ fn apply_theme(ctx: &egui::Context) {
         ),
         (
             TextStyle::Monospace,
-            FontId::new(12.0, FontFamily::Monospace),
+            FontId::new(theme::MONO_PT, FontFamily::Monospace),
         ),
     ]
     .into();
@@ -142,6 +164,9 @@ fn apply_theme(ctx: &egui::Context) {
     // Separators are hairlines, not borders.
     visuals.widgets.noninteractive.bg_stroke =
         Stroke::new(rhythm::HAIRLINE, paint(neutral::HAIRLINE));
+    // Section 9: focus must be visible wherever it can land.
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, paint(neutral::BORDER_STRONG));
+    visuals.widgets.active.bg_stroke = Stroke::new(2.0_f32, paint(neutral::ACCENT));
 
     style.spacing.item_spacing = egui::vec2(rhythm::CONTROL_GAP, rhythm::CONTROL_GAP);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -149,9 +174,17 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+/// Which side pane is showing above the inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideTab {
+    /// What the map draws.
+    Layers,
+    /// What the marks mean.
+    Legend,
+}
+
 /// Console state.
 struct Console {
-    inspector_visible: bool,
     /// The bundled deterministic scenario. Built once: it is a fixture, not a
     /// live product stream.
     scenario: scenario::Bundled,
@@ -159,49 +192,167 @@ struct Console {
     clock_s: f64,
     /// Whether the replay clock is advancing.
     playing: bool,
+    /// Which destination the rail has selected.
+    view: View,
+    /// Which side pane is showing.
+    tab: SideTab,
+    /// Whether the inspector column is shown.
+    inspector_visible: bool,
+    /// Whether the shortcut overlay is open.
+    shortcuts_visible: bool,
+    /// Which layers are drawn.
+    layers: LayerSet,
+    /// The measure the field is painted on.
+    measure: Measure,
+    /// The held target: its grid coordinates and the point that chose it.
+    pinned: Option<(u32, u32, Point)>,
+    /// The transient target under the pointer.
+    hovered: Option<Point>,
+    /// The map viewport from the last frame, used to convert pointer positions.
+    map_viewport: VizRect,
 }
 
 impl Default for Console {
     fn default() -> Self {
         Self {
-            inspector_visible: true,
             scenario: scenario::Bundled::build(),
             clock_s: 0.0,
             playing: false,
+            view: View::Map,
+            tab: SideTab::Layers,
+            inspector_visible: true,
+            shortcuts_visible: false,
+            layers: LayerSet::default(),
+            measure: Measure::Pga,
+            pinned: None,
+            hovered: None,
+            map_viewport: VizRect::new(0.0, 0.0, 1.0, 1.0),
         }
     }
 }
 
-/// A section header: quiet, uppercase, tracked. It labels; it does not shout.
-fn section_header(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(rhythm::SECTION_GAP - rhythm::CONTROL_GAP);
-    ui.label(
-        RichText::new(text.to_uppercase())
-            .size(11.0)
-            .color(paint(neutral::TEXT_TERTIARY)),
-    );
-    ui.add_space(rhythm::LABEL_GAP);
+impl Console {
+    /// The surface the field is painting, for the legend and identity chip.
+    const fn surface(&self) -> Surface {
+        Surface::Field(self.measure)
+    }
+
+    /// Builds the current inspection, preferring a held target over a hover.
+    fn inspection(&self) -> Option<Inspection> {
+        let focus = match (self.pinned, self.hovered) {
+            (Some((_, _, point)), _) => scenario::Focus {
+                point,
+                hold: Hold::Pinned,
+            },
+            (None, Some(point)) => scenario::Focus {
+                point,
+                hold: Hold::Hovering,
+            },
+            (None, None) => return None,
+        };
+        self.scenario
+            .inspect(self.map_viewport, self.clock_s, focus)
+    }
+
+    fn step(&mut self, delta: f64) {
+        self.playing = false;
+        self.clock_s = (self.clock_s + delta).clamp(0.0, scenario::DURATION_S);
+    }
+
+    /// Applies one action.
+    ///
+    /// Every branch is reachable from `BINDINGS`, and the exhaustive match is
+    /// what keeps a new action from being added without a way to trigger it.
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::PlayPause => {
+                // Restarting from the end rewinds explicitly, so the clock
+                // never appears to jump backwards on its own.
+                if !self.playing && self.clock_s >= scenario::DURATION_S {
+                    self.clock_s = 0.0;
+                }
+                self.playing = !self.playing;
+            }
+            Action::StepBackSmall => self.step(-0.1),
+            Action::StepForwardSmall => self.step(0.1),
+            Action::StepBackLarge => self.step(-1.0),
+            Action::StepForwardLarge => self.step(1.0),
+            Action::JumpStart => {
+                self.playing = false;
+                self.clock_s = 0.0;
+            }
+            Action::JumpEnd => {
+                self.playing = false;
+                self.clock_s = scenario::DURATION_S;
+            }
+            Action::ToggleP => self.layers.toggle(Layer::PFront),
+            Action::ToggleS => self.layers.toggle(Layer::SFront),
+            Action::ToggleRupture => self.layers.toggle(Layer::Rupture),
+            Action::ToggleBands => self.layers.toggle(Layer::Bands),
+            Action::ToggleStations => self.layers.toggle(Layer::Stations),
+            Action::CycleMeasure => {
+                self.measure = match self.measure {
+                    Measure::Pga => Measure::Pgv,
+                    Measure::Pgv => Measure::Pga,
+                };
+            }
+            Action::ToggleLegend => {
+                self.tab = match self.tab {
+                    SideTab::Layers => SideTab::Legend,
+                    SideTab::Legend => SideTab::Layers,
+                };
+            }
+            Action::ToggleInspector => self.inspector_visible = !self.inspector_visible,
+            Action::ClearPin => self.pinned = None,
+            Action::ToggleShortcuts => self.shortcuts_visible = !self.shortcuts_visible,
+        }
+    }
+
+    /// Translates key presses into actions using the table the overlay renders.
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let pressed: Vec<Action> = ctx.input(|input| {
+            BINDINGS
+                .iter()
+                .filter(|binding| {
+                    let Some((key, shift)) = parse_binding(binding.keys) else {
+                        return false;
+                    };
+                    input.modifiers.shift == shift && input.key_pressed(key)
+                })
+                .map(|binding| binding.action)
+                .collect()
+        });
+        for action in pressed {
+            self.apply(action);
+        }
+    }
 }
 
-/// A row stating a capability that does not exist yet.
+/// Parses a binding's printed keys into an egui key and its shift state.
 ///
-/// Written as an explicit state rather than a blank space, so the console
-/// reports honestly what it can and cannot currently show.
-fn pending_row(ui: &mut egui::Ui, name: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(name).color(paint(neutral::TEXT_SECONDARY)));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new("not implemented")
-                    .size(11.0)
-                    .color(paint(neutral::TEXT_TERTIARY)),
-            );
-        });
-    });
+/// Returning `None` for an unparsed binding leaves that key inert rather than
+/// silently bound to something else.
+fn parse_binding(keys: &str) -> Option<(egui::Key, bool)> {
+    let (name, shift) = keys
+        .strip_prefix("Shift+")
+        .map_or((keys, false), |rest| (rest, true));
+    let key = match name {
+        "Space" => egui::Key::Space,
+        "\u{2190}" => egui::Key::ArrowLeft,
+        "\u{2192}" => egui::Key::ArrowRight,
+        "Home" => egui::Key::Home,
+        "End" => egui::Key::End,
+        "Esc" => egui::Key::Escape,
+        "F1" => egui::Key::F1,
+        single => egui::Key::from_name(single)?,
+    };
+    Some((key, shift))
 }
 
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_keys(ctx);
+
         if self.playing {
             // Rendering advances the clock; it never advances a product.
             let step = f64::from(ctx.input(|input| input.stable_dt)).min(0.1);
@@ -214,7 +365,20 @@ impl eframe::App for Console {
             ctx.request_repaint();
         }
 
-        // Section 8.5: always visible, never dismissable.
+        self.disclaimer(ctx);
+        self.app_bar(ctx);
+        self.transport(ctx);
+        self.nav_rail(ctx);
+        self.status_rail(ctx);
+        self.side_column(ctx);
+        self.body(ctx);
+        self.shortcut_overlay(ctx);
+    }
+}
+
+impl Console {
+    /// Section 8.5: always visible, never dismissable.
+    fn disclaimer(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("disclaimer")
             .exact_height(chrome::DISCLAIMER_H)
             .frame(
@@ -226,12 +390,14 @@ impl eframe::App for Console {
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         RichText::new(DISCLAIMER)
-                            .size(11.0)
+                            .size(theme::SMALL_PT)
                             .color(paint(status::WARN)),
                     );
                 });
             });
+    }
 
+    fn app_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("app_bar")
             .exact_height(chrome::APP_BAR_H)
             .frame(
@@ -242,16 +408,26 @@ impl eframe::App for Console {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new(scenario::NAME).strong());
+                    ui.add_space(rhythm::SECTION_GAP);
+                    ui.label(
+                        RichText::new(eew_viz::format::replay_clock(self.clock_s))
+                            .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                            .color(paint(neutral::TEXT_SECONDARY)),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("REPLAY")
-                                .size(11.0)
-                                .color(paint(status::INFO)),
-                        );
+                        if ui.button(glyphs::KEYS).clicked() {
+                            self.shortcuts_visible = !self.shortcuts_visible;
+                        }
+                        // A live-mode badge would be fail-coloured and cannot
+                        // exist until live mode does.
+                        chip(ui, "no warning capability", Tone::Fail);
+                        chip(ui, "replay", Tone::Info);
                     });
                 });
             });
+    }
 
+    fn transport(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("timeline")
             .exact_height(chrome::TIMELINE_H)
             .frame(
@@ -260,29 +436,32 @@ impl eframe::App for Console {
                     .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
             )
             .show(ctx, |ui| {
+                let panel_width = ui.available_width();
                 ui.horizontal(|ui| {
-                    if ui.button("Reset").clicked() {
-                        self.clock_s = 0.0;
-                        self.playing = false;
-                    }
-                    let label = if self.playing { "Pause" } else { "Play" };
-                    if ui.button(label).clicked() {
-                        // Restarting from the end rewinds explicitly, so the
-                        // clock never appears to jump backwards on its own.
-                        if !self.playing && self.clock_s >= scenario::DURATION_S {
-                            self.clock_s = 0.0;
-                        }
-                        self.playing = !self.playing;
-                    }
-                    for (caption, delta) in [
-                        ("-1 s", -1.0),
-                        ("-0.1 s", -0.1),
-                        ("+0.1 s", 0.1),
-                        ("+1 s", 1.0),
+                    for (caption, action) in [
+                        (glyphs::RESET, Action::JumpStart),
+                        (glyphs::BACK_LARGE, Action::StepBackLarge),
+                        (glyphs::BACK_SMALL, Action::StepBackSmall),
                     ] {
                         if ui.button(caption).clicked() {
-                            self.playing = false;
-                            self.clock_s = (self.clock_s + delta).clamp(0.0, scenario::DURATION_S);
+                            self.apply(action);
+                        }
+                    }
+                    let label = if self.playing {
+                        glyphs::PAUSE
+                    } else {
+                        glyphs::PLAY
+                    };
+                    if ui.button(label).clicked() {
+                        self.apply(Action::PlayPause);
+                    }
+                    for (caption, action) in [
+                        (glyphs::FORWARD_SMALL, Action::StepForwardSmall),
+                        (glyphs::FORWARD_LARGE, Action::StepForwardLarge),
+                        (glyphs::END, Action::JumpEnd),
+                    ] {
+                        if ui.button(caption).clicked() {
+                            self.apply(action);
                         }
                     }
 
@@ -291,10 +470,25 @@ impl eframe::App for Console {
                         RichText::new(eew_viz::format::replay_clock(self.clock_s))
                             .font(FontId::new(22.0, FontFamily::Monospace)),
                     );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("of {:.0} s", scenario::DURATION_S))
+                                .size(theme::SMALL_PT)
+                                .color(paint(neutral::TEXT_TERTIARY)),
+                        );
+                    });
                 });
 
                 ui.add_space(rhythm::LABEL_GAP);
-                // Scrubbing pauses playback; releasing does not resume it.
+                // Scrubbing pauses playback; releasing does not resume it. The
+                // track spans the bar: a scrubber a fifth of the width cannot
+                // be aimed at a second of a forty-second replay.
+                // The track spans the bar. `available_width` here is what is
+                // left inside the current row, which was a few pixels, so the
+                // slider collapsed to its handle; the panel's own width is the
+                // number that was wanted.
+                let track = (panel_width - rhythm::SECTION_GAP).max(120.0);
+                ui.spacing_mut().slider_width = track;
                 let scrubber = ui.add(
                     egui::Slider::new(&mut self.clock_s, 0.0..=scenario::DURATION_S)
                         .show_value(false),
@@ -309,11 +503,28 @@ impl eframe::App for Console {
                          source prediction from a project-authored synthetic relation \
                          \u{b7} development-unqualified",
                     )
-                    .size(11.0)
+                    .size(theme::SMALL_PT)
                     .color(paint(neutral::TEXT_TERTIARY)),
                 );
             });
+    }
 
+    fn nav_rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("nav_rail")
+            .exact_width(NAV_RAIL_W)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(paint(neutral::CANVAS))
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                views::nav_rail(ui, &mut self.view);
+            });
+    }
+
+    fn status_rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("status_rail")
             .default_width(chrome::RAIL_W)
             .min_width(chrome::RAIL_MIN_W)
@@ -324,59 +535,225 @@ impl eframe::App for Console {
                     .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
             )
             .show(ctx, |ui| {
-                section_header(ui, "Pipeline");
-                for stage in [
-                    "Acquisition",
-                    "Admission",
-                    "Continuity",
-                    "DSP",
-                    "Detection",
-                    "Association",
-                    "Products",
-                ] {
-                    pending_row(ui, stage);
-                }
-                section_header(ui, "Events");
-                ui.label(
-                    RichText::new("No event hypotheses")
-                        .size(12.0)
-                        .color(paint(neutral::TEXT_TERTIARY)),
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("status_rail_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        panels::status_rail(ui, &self.scenario, self.clock_s);
+                    });
             });
+    }
 
-        if self.inspector_visible {
-            egui::SidePanel::right("inspector")
-                .default_width(chrome::INSPECTOR_W)
-                .min_width(chrome::INSPECTOR_MIN_W)
-                .resizable(true)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(paint(neutral::SURFACE_1))
-                        .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
-                )
-                .show(ctx, |ui| {
-                    section_header(ui, "Target");
-                    ui.label(
-                        RichText::new("Hover the map to inspect a cell")
-                            .size(12.0)
-                            .color(paint(neutral::TEXT_TERTIARY)),
-                    );
-                });
+    fn side_column(&mut self, ctx: &egui::Context) {
+        if !self.inspector_visible {
+            return;
         }
+        egui::SidePanel::right("inspector")
+            .default_width(chrome::INSPECTOR_W)
+            .min_width(chrome::INSPECTOR_MIN_W)
+            .resizable(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(paint(neutral::SURFACE_1))
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                // Tabs above, inspector below. The inspector stays visible
+                // while the reader changes layers: hiding it behind a tab
+                // would make hovering the map show nothing.
+                egui::TopBottomPanel::top("side_tabs")
+                    .default_height(TAB_PANE_H)
+                    .min_height(TAB_PANE_MIN_H)
+                    .resizable(true)
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(paint(neutral::SURFACE_1))
+                            .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
+                    )
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (tab, caption) in
+                                [(SideTab::Layers, "Layers"), (SideTab::Legend, "Legend")]
+                            {
+                                let selected = self.tab == tab;
+                                if ui.selectable_label(selected, caption).clicked() {
+                                    self.tab = tab;
+                                }
+                            }
+                        });
+                        theme::rule(ui);
+                        egui::ScrollArea::vertical()
+                            .id_salt("side_tab_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.tab {
+                                SideTab::Layers => {
+                                    panels::layers(ui, &mut self.layers, self.scenario.dominant());
+                                }
+                                SideTab::Legend => {
+                                    let legend = legend::legend(
+                                        self.surface(),
+                                        self.scenario.dominant(),
+                                        &self.layers,
+                                    );
+                                    panels::legend(ui, &legend);
+                                }
+                            });
+                    });
 
-        // The map sits on canvas, one elevation level below the panels.
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(paint(neutral::SURFACE_1))
+                            .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
+                    )
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("inspector_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let inspection = self.inspection();
+                                panels::inspector(ui, inspection.as_ref(), self.measure);
+                            });
+                    });
+            });
+    }
+
+    fn body(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
-            .show(ctx, |ui| {
-                let available = ui.available_rect_before_wrap();
-                let viewport = VizRect::new(
-                    available.min.x,
-                    available.min.y,
-                    available.width(),
-                    available.height(),
-                );
-                let scene = self.scenario.scene(viewport, self.clock_s, Measure::Pga);
-                paint::paint_scene(ui.painter(), &scene);
+            .show(ctx, |ui| match self.view {
+                View::Map => self.map(ui),
+                View::Products => self.padded_scroll(ui, "products", |console, ui| {
+                    views::products(
+                        ui,
+                        &console.scenario,
+                        console.clock_s,
+                        console.measure,
+                        &console.layers,
+                    );
+                }),
+                View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
+                    views::stations(ui, &console.scenario, console.clock_s);
+                }),
+                View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
+                    views::provenance(ui, &console.scenario);
+                }),
             });
+    }
+
+    fn padded_scroll(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        contents: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET + 4))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(id.to_owned())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| contents(self, ui));
+            });
+    }
+
+    fn map(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_rect_before_wrap();
+        self.map_viewport = VizRect::new(
+            available.min.x,
+            available.min.y,
+            available.width(),
+            available.height(),
+        );
+
+        let response = ui.allocate_rect(available, egui::Sense::click());
+        self.hovered = response
+            .hover_pos()
+            .map(|position| Point::new(position.x, position.y));
+        if let (true, Some(point)) = (response.clicked(), self.hovered) {
+            let projection = self.scenario.projection(self.map_viewport);
+            // A click off the grid clears the pin rather than holding a cell
+            // the reader did not choose.
+            self.pinned = projection
+                .cell_at(self.scenario.grid(), point)
+                .map(|(row, column)| (row, column, point));
+        }
+
+        let scene = self.scenario.scene(
+            self.map_viewport,
+            self.clock_s,
+            self.measure,
+            &self.layers,
+            self.pinned.map(|(row, column, _)| (row, column)),
+        );
+        paint::paint_scene(ui.painter(), &scene);
+
+        // Map chrome sits above the scene: identity top-right, watermark and
+        // hidden-layer notice bottom-left.
+        let inset = rhythm::PANEL_PADDING;
+        let chrome_rect = egui::Rect::from_min_max(
+            egui::pos2(available.left() + inset, available.top() + inset),
+            egui::pos2(available.right() - inset, available.bottom() - inset),
+        );
+        // Graticule and scale labels first: they belong to the frame, and a
+        // chip drawn over them should win.
+        if self.layers.is_on(Layer::Graticule) {
+            let painter = ui.painter_at(available);
+            let projection = self.scenario.projection(self.map_viewport);
+            // Labels sit against the fitted content, not the panel edge. The
+            // projection letterboxes to keep one scale on both axes, so the
+            // viewport's edge is not where the data stops.
+            let content = projection.content();
+            let data_rect = egui::Rect::from_min_size(
+                egui::pos2(content.x, content.y),
+                egui::vec2(content.width, content.height),
+            );
+            panels::graticule_labels(
+                &painter,
+                &projection,
+                self.scenario.grid(),
+                data_rect,
+                IDENTITY_CHIP_RESERVE,
+            );
+            if let Some(bar) = self.scenario.scale_bar(self.map_viewport) {
+                panels::scale_label(&painter, &bar);
+            }
+        }
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                panels::identity_chip(ui, self.scenario.motion(), self.measure, self.surface());
+            });
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                panels::watermark(ui);
+                panels::map_footnote(ui, &self.layers);
+            });
+        });
+    }
+
+    fn shortcut_overlay(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_visible {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Keyboard")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(paint(neutral::SURFACE_3))
+                    .stroke(Stroke::new(rhythm::HAIRLINE, paint(neutral::BORDER_STRONG)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET + 4)),
+            )
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                panels::shortcuts(ui);
+            });
+        self.shortcuts_visible = open;
     }
 }

@@ -12,7 +12,11 @@
 
 pub mod color;
 pub mod format;
+pub mod inspect;
+pub mod keymap;
+pub mod layers;
 pub mod layout;
+pub mod legend;
 pub mod map;
 pub mod ramp;
 pub mod raster;

@@ -1023,6 +1023,7 @@ dependencies = [
  "eew-viz",
  "eframe",
  "egui",
+ "ttf-parser",
  "wgpu",
 ]
 
