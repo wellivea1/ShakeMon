@@ -75,6 +75,30 @@ impl Grid {
         })
     }
 
+    /// Southern bound in degrees.
+    #[must_use]
+    pub const fn min_latitude_deg(&self) -> f64 {
+        self.min_latitude_deg
+    }
+
+    /// Northern bound in degrees.
+    #[must_use]
+    pub const fn max_latitude_deg(&self) -> f64 {
+        self.max_latitude_deg
+    }
+
+    /// Western bound in degrees.
+    #[must_use]
+    pub const fn min_longitude_deg(&self) -> f64 {
+        self.min_longitude_deg
+    }
+
+    /// Eastern bound in degrees.
+    #[must_use]
+    pub const fn max_longitude_deg(&self) -> f64 {
+        self.max_longitude_deg
+    }
+
     /// Number of rows.
     #[must_use]
     pub const fn rows(&self) -> u32 {

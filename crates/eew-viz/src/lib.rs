@@ -13,6 +13,7 @@
 pub mod color;
 pub mod format;
 pub mod layout;
+pub mod map;
 pub mod ramp;
 pub mod raster;
 pub mod tokens;
