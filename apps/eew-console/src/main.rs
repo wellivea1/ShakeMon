@@ -10,9 +10,13 @@
 
 #![forbid(unsafe_code)]
 
+mod paint;
+mod scenario;
+
 use eew_viz::{
     DISCLAIMER,
-    layout::{chrome, rhythm},
+    layout::{Rect as VizRect, chrome, rhythm},
+    ramp::Measure,
     tokens::{neutral, status},
 };
 use egui::{Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle};
@@ -108,16 +112,25 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-/// Console state. Replay wiring arrives with the product stream.
+/// Console state.
 struct Console {
     inspector_visible: bool,
+    /// The bundled deterministic scenario. Built once: it is a fixture, not a
+    /// live product stream.
+    scenario: scenario::Bundled,
+    /// Replay position in seconds.
+    clock_s: f64,
+    /// Whether the replay clock is advancing.
+    playing: bool,
 }
 
 impl Default for Console {
     fn default() -> Self {
-        // Both side panels start expanded, matching `PanelState::default`.
         Self {
             inspector_visible: true,
+            scenario: scenario::Bundled::build(),
+            clock_s: 0.0,
+            playing: false,
         }
     }
 }
@@ -152,6 +165,18 @@ fn pending_row(ui: &mut egui::Ui, name: &str) {
 
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.playing {
+            // Rendering advances the clock; it never advances a product.
+            let step = f64::from(ctx.input(|input| input.stable_dt)).min(0.1);
+            self.clock_s = (self.clock_s + step).min(scenario::DURATION_S);
+            if self.clock_s >= scenario::DURATION_S {
+                // Replay stops at the end. A silent restart would read as new
+                // activity.
+                self.playing = false;
+            }
+            ctx.request_repaint();
+        }
+
         // Section 8.5: always visible, never dismissable.
         egui::TopBottomPanel::top("disclaimer")
             .exact_height(chrome::DISCLAIMER_H)
@@ -179,7 +204,7 @@ impl eframe::App for Console {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("No scenario loaded").strong());
+                    ui.label(RichText::new(scenario::NAME).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new("REPLAY")
@@ -198,15 +223,57 @@ impl eframe::App for Console {
                     .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
             )
             .show(ctx, |ui| {
-                section_header(ui, "Transport");
-                ui.label(
-                    RichText::new(eew_viz::format::replay_clock(0.0))
-                        .font(FontId::new(22.0, FontFamily::Monospace)),
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").clicked() {
+                        self.clock_s = 0.0;
+                        self.playing = false;
+                    }
+                    let label = if self.playing { "Pause" } else { "Play" };
+                    if ui.button(label).clicked() {
+                        // Restarting from the end rewinds explicitly, so the
+                        // clock never appears to jump backwards on its own.
+                        if !self.playing && self.clock_s >= scenario::DURATION_S {
+                            self.clock_s = 0.0;
+                        }
+                        self.playing = !self.playing;
+                    }
+                    for (caption, delta) in [
+                        ("-1 s", -1.0),
+                        ("-0.1 s", -0.1),
+                        ("+0.1 s", 0.1),
+                        ("+1 s", 1.0),
+                    ] {
+                        if ui.button(caption).clicked() {
+                            self.playing = false;
+                            self.clock_s = (self.clock_s + delta).clamp(0.0, scenario::DURATION_S);
+                        }
+                    }
+
+                    ui.add_space(rhythm::SECTION_GAP);
+                    ui.label(
+                        RichText::new(eew_viz::format::replay_clock(self.clock_s))
+                            .font(FontId::new(22.0, FontFamily::Monospace)),
+                    );
+                });
+
+                ui.add_space(rhythm::LABEL_GAP);
+                // Scrubbing pauses playback; releasing does not resume it.
+                let scrubber = ui.add(
+                    egui::Slider::new(&mut self.clock_s, 0.0..=scenario::DURATION_S)
+                        .show_value(false),
                 );
+                if scrubber.dragged() {
+                    self.playing = false;
+                }
+
                 ui.label(
-                    RichText::new("Transport and scrubber arrive with the replay clock")
-                        .size(11.0)
-                        .color(paint(neutral::TEXT_TERTIARY)),
+                    RichText::new(
+                        "Bundled deterministic scenario \u{b7} \
+                         source prediction from a project-authored synthetic relation \
+                         \u{b7} development-unqualified",
+                    )
+                    .size(11.0)
+                    .color(paint(neutral::TEXT_TERTIARY)),
                 );
             });
 
@@ -264,11 +331,15 @@ impl eframe::App for Console {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
             .show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new("Map renderer pending").color(paint(neutral::TEXT_TERTIARY)),
-                    );
-                });
+                let available = ui.available_rect_before_wrap();
+                let viewport = VizRect::new(
+                    available.min.x,
+                    available.min.y,
+                    available.width(),
+                    available.height(),
+                );
+                let scene = self.scenario.scene(viewport, self.clock_s, Measure::Pga);
+                paint::paint_scene(ui.painter(), &scene);
             });
     }
 }

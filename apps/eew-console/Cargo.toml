@@ -18,6 +18,7 @@ eframe = { version = "0.33", default-features = false, features = [
   "wgpu",
   "x11",
 ] }
+eew-products.workspace = true
 eew-viz.workspace = true
 egui = { version = "0.33", default-features = false }
 
