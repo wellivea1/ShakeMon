@@ -211,6 +211,40 @@ pub struct StationXmlCounts {
     pub elements: usize,
 }
 
+/// Why a channel present in the document is not admitted to the
+/// detector-input epoch catalog.
+///
+/// A channel that fails eligibility is still counted in the document totals.
+/// Dropping it from the counts as well would make a document look smaller than
+/// it is and hide how much of a network is unusable.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelExclusionReason {
+    /// The declared types contain no waveform type.
+    ExcludedNonWaveformType,
+    /// Azimuth or dip is absent, so the channel cannot be oriented.
+    ExcludedMissingOrientation,
+    /// The sample rate is absent.
+    ExcludedMissingSampleRate,
+    /// The channel epoch bounds are absent or unusable.
+    ExcludedMissingEpoch,
+    /// The response is present but invalid.
+    ExcludedInvalidResponse,
+    /// The response units are outside the supported family.
+    ExcludedUnsupportedUnits,
+    /// The channel identity is ambiguous or malformed.
+    ExcludedAmbiguousIdentity,
+}
+
+/// One channel retained in the document counts but kept out of the catalog.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ExcludedChannel {
+    /// Provider-visible channel label.
+    pub label: String,
+    /// Why the channel was excluded.
+    pub reason: ChannelExclusionReason,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StationXmlSupportIssue {
@@ -713,6 +747,7 @@ pub struct AdmittedStationXmlSnapshot {
     document_created_utc: UtcTimestamp,
     counts: StationXmlCounts,
     catalog: ChannelEpochCatalog,
+    excluded_channels: Vec<ExcludedChannel>,
 }
 
 impl AdmittedStationXmlSnapshot {
@@ -754,6 +789,15 @@ impl AdmittedStationXmlSnapshot {
     #[must_use]
     pub const fn document_created_utc(&self) -> UtcTimestamp {
         self.document_created_utc
+    }
+
+    /// Channels present in the document but kept out of the epoch catalog.
+    ///
+    /// These remain in [`Self::counts`], so the document totals still describe
+    /// the provider document rather than the admitted subset.
+    #[must_use]
+    pub fn excluded_channels(&self) -> &[ExcludedChannel] {
+        &self.excluded_channels
     }
 
     #[must_use]
@@ -1427,9 +1471,12 @@ fn build_snapshot(
     if let Some(sender) = &inventory.sender {
         validate_document_label("Sender", sender)?;
     }
-    let created = required_decoded_timestamp(inventory.created.as_ref(), "Created")?;
+    // `Created` is when the provider generated the document, not instrument
+    // history, so it keeps the strict modern range.
+    let created = required_document_timestamp(inventory.created.as_ref(), "Created")?;
     let raw_sha256 = content_hash(document);
     let mut epochs = Vec::with_capacity(counts.channels);
+    let mut excluded: Vec<ExcludedChannel> = Vec::new();
 
     for network in &inventory.networks {
         validate_code("network code", &network.code, 1, 8)?;
@@ -1453,6 +1500,17 @@ fn build_snapshot(
                 "station epoch",
             )?;
             for channel in &station.channels {
+                validate_channel_coordinates(channel)?;
+                if let Some(reason) = channel_eligibility(channel) {
+                    excluded.push(ExcludedChannel {
+                        label: format!(
+                            "{}.{}.{}.{}",
+                            network.code, station.code, channel.location_code, channel.code
+                        ),
+                        reason,
+                    });
+                    continue;
+                }
                 epochs.push(build_channel_epoch(
                     &network.code,
                     &station.code,
@@ -1488,6 +1546,7 @@ fn build_snapshot(
         document_created_utc: created,
         counts,
         catalog: ChannelEpochCatalog { epochs },
+        excluded_channels: excluded,
     })
 }
 
@@ -1503,6 +1562,20 @@ fn validate_document_label(field: &'static str, value: &str) -> Result<(), Stati
         });
     }
     Ok(())
+}
+
+/// Decodes a document-level timestamp under the strict modern range.
+fn required_document_timestamp(
+    value: Option<&chrono::DateTime<chrono::Utc>>,
+    field: &'static str,
+) -> Result<UtcTimestamp, StationXmlError> {
+    let decoded = required_decoded_timestamp(value, field)?;
+    UtcTimestamp::from_unix_nanos(decoded.unix_nanos()).map_err(|_| {
+        StationXmlError::InvalidMetadata {
+            field,
+            reason: "document timestamp is outside the supported 1970 through 2100 UTC range",
+        }
+    })
 }
 
 fn required_decoded_timestamp(
@@ -1535,9 +1608,13 @@ fn decoded_timestamp(
             field,
             reason: "timestamp cannot be represented as Unix nanoseconds",
         })?;
-    UtcTimestamp::from_unix_nanos(nanos).map_err(|_| StationXmlError::InvalidMetadata {
-        field,
-        reason: "timestamp is outside the supported 1970 through 2100 UTC range",
+    // Instrument history predates the Unix epoch, so metadata epochs use the
+    // wider validated range. Waveform sample times keep the modern bound.
+    UtcTimestamp::from_metadata_epoch_unix_nanos(nanos).map_err(|_| {
+        StationXmlError::InvalidMetadata {
+            field,
+            reason: "timestamp is outside the supported 1900 through 2100 UTC range",
+        }
     })
 }
 
@@ -1609,9 +1686,22 @@ fn build_channel_epoch(
         longitude_degrees: channel.longitude,
         elevation_meters: channel.elevation,
         depth_meters: channel.depth,
-        azimuth_degrees: channel.azimuth,
-        dip_degrees: channel.dip,
-        sample_rate_hz: channel.sample_rate,
+        // Eligibility has already established that these are present; a
+        // channel missing any of them never reaches this function.
+        azimuth_degrees: channel.azimuth.ok_or(StationXmlError::InvalidMetadata {
+            field: "channel azimuth",
+            reason: "ineligible channel reached epoch construction",
+        })?,
+        dip_degrees: channel.dip.ok_or(StationXmlError::InvalidMetadata {
+            field: "channel dip",
+            reason: "ineligible channel reached epoch construction",
+        })?,
+        sample_rate_hz: channel
+            .sample_rate
+            .ok_or(StationXmlError::InvalidMetadata {
+                field: "channel sample rate",
+                reason: "ineligible channel reached epoch construction",
+            })?,
         sensitivity_value: response.sensitivity_value,
         sensitivity_frequency_hz: response.sensitivity_frequency_hz,
         input_units: response.input_units,
@@ -1668,13 +1758,60 @@ fn validate_channel_coordinates(channel: &Channel) -> Result<(), StationXmlError
     validate_range("channel longitude", channel.longitude, -180.0, 180.0)?;
     validate_finite("channel elevation", channel.elevation)?;
     validate_range("channel depth", channel.depth, 0.0, 100_000.0)?;
-    validate_range("channel azimuth", channel.azimuth, 0.0, 360.0)?;
-    validate_range("channel dip", channel.dip, -90.0, 90.0)?;
-    validate_range(
-        "channel sample rate",
-        channel.sample_rate,
-        f64::MIN_POSITIVE,
-        1_000_000.0,
+    // Orientation and sample rate are deliberately not required here. FDSN
+    // permits their absence, so a channel lacking them is a valid document
+    // element that is ineligible for waveform processing, not a malformed
+    // document. Eligibility is decided by `channel_eligibility`.
+    if let Some(azimuth) = channel.azimuth {
+        validate_range("channel azimuth", azimuth, 0.0, 360.0)?;
+    }
+    if let Some(dip) = channel.dip {
+        validate_range("channel dip", dip, -90.0, 90.0)?;
+    }
+    if let Some(rate) = channel.sample_rate {
+        // Zero is a legitimate declared rate for a state-of-health channel, so
+        // it is validated as in-range here and excluded by eligibility rather
+        // than rejecting the whole provider document.
+        validate_range("channel sample rate", rate, 0.0, 1_000_000.0)?;
+    }
+    Ok(())
+}
+
+/// Decides whether a channel may enter the detector-input epoch catalog.
+///
+/// Returning a reason rather than a boolean keeps the exclusion inspectable:
+/// a network that is 20% state-of-health channels should look that way in the
+/// evidence, not simply produce a smaller catalog.
+fn channel_eligibility(channel: &Channel) -> Option<ChannelExclusionReason> {
+    if channel.azimuth.is_none() || channel.dip.is_none() {
+        return Some(ChannelExclusionReason::ExcludedMissingOrientation);
+    }
+    if channel.sample_rate.is_none_or(|rate| rate <= 0.0) {
+        return Some(ChannelExclusionReason::ExcludedMissingSampleRate);
+    }
+    if !channel.channel_types.is_empty()
+        && !channel
+            .channel_types
+            .iter()
+            .any(|value| is_waveform_channel_type(value))
+    {
+        return Some(ChannelExclusionReason::ExcludedNonWaveformType);
+    }
+    None
+}
+
+/// FDSN channel types that denote recorded ground motion.
+///
+/// `HEALTH`, `WEATHER`, `FLAG`, `SYNTHESIZED`, `INPUT`, `EXPERIMENTAL`,
+/// `MAINTENANCE`, and `BEAM` are deliberately absent: none of them is a record
+/// of ground motion at the station.
+///
+/// A document that declares no type at all is not excluded on that basis: the
+/// element is optional, and absence is not evidence of a non-waveform channel.
+fn is_waveform_channel_type(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_uppercase().as_str(),
+        "CONTINUOUS" | "TRIGGERED" | "GEOPHYSICAL"
     )
 }
 
@@ -2144,16 +2281,24 @@ fn validate_response_stage(stage: &ResponseStage) -> Result<(), StationXmlError>
             0.0,
             1_000_000.0,
         )?;
-        let mut identifiers = BTreeSet::new();
-        for value in poles_zeros.zeros.iter().chain(&poles_zeros.poles) {
-            if !identifiers.insert(value.number) {
-                return Err(StationXmlError::InvalidMetadata {
-                    field: "pole/zero number",
-                    reason: "pole and zero identifiers must be unique within a stage",
-                });
+        // FDSN numbers Zero and Pole elements in separate sequences, so a
+        // stage with zeros 0..2 and poles 0..4 is valid and common. Pooling
+        // both into one identifier set rejected real provider documents.
+        for (field, values) in [
+            ("zero number", &poles_zeros.zeros),
+            ("pole number", &poles_zeros.poles),
+        ] {
+            let mut identifiers = BTreeSet::new();
+            for value in values {
+                if !identifiers.insert(value.number) {
+                    return Err(StationXmlError::InvalidMetadata {
+                        field,
+                        reason: "identifiers must be unique within their own sequence",
+                    });
+                }
+                validate_finite("pole/zero real component", value.real)?;
+                validate_finite("pole/zero imaginary component", value.imaginary)?;
             }
-            validate_finite("pole/zero real component", value.real)?;
-            validate_finite("pole/zero imaginary component", value.imaginary)?;
         }
     }
     if let Some(coefficients) = &stage.coefficients {
@@ -2901,8 +3046,14 @@ mod tests {
             })
         ));
 
-        let duplicate_pole_zero =
-            COMPLETE_RESPONSE.replace("<Pole number=\"1\">", "<Pole number=\"0\">");
+        // Duplicates within one sequence remain invalid. A pole numbered the
+        // same as a zero is NOT a duplicate: FDSN numbers the two sequences
+        // independently, so the fixture must repeat a pole number instead.
+        let duplicate_pole_zero = COMPLETE_RESPONSE.replace(
+            "<Pole number=\"1\"><Real>-1</Real><Imaginary>0</Imaginary></Pole>",
+            "<Pole number=\"1\"><Real>-1</Real><Imaginary>0</Imaginary></Pole>
+                   <Pole number=\"1\"><Real>-2</Real><Imaginary>0</Imaginary></Pole>",
+        );
         assert!(matches!(
             admit(&document(&channel(
                 "2024-01-01T00:00:00Z",
@@ -2910,7 +3061,7 @@ mod tests {
                 &duplicate_pole_zero,
             ))),
             Err(StationXmlError::InvalidMetadata {
-                field: "pole/zero number",
+                field: "pole number",
                 ..
             })
         ));
@@ -3064,7 +3215,7 @@ mod tests {
             (
                 channel("2024-01-01T00:00:00Z", None, SENSITIVITY).replace(
                     "<SampleRate>100.0</SampleRate>",
-                    "<SampleRate>0</SampleRate>",
+                    "<SampleRate>2000000</SampleRate>",
                 ),
                 "channel sample rate",
             ),
@@ -3078,6 +3229,39 @@ mod tests {
                 }) if actual == field
             ));
         }
+    }
+
+    /// A zero sample rate is a valid FDSN declaration for a state-of-health
+    /// channel. It must exclude the channel from the detector-input catalog
+    /// without rejecting the provider document, and the channel must remain in
+    /// the document counts.
+    #[test]
+    fn a_zero_sample_rate_excludes_the_channel_without_rejecting_the_document() {
+        let channel = channel("2024-01-01T00:00:00Z", None, SENSITIVITY).replace(
+            "<SampleRate>100.0</SampleRate>",
+            "<SampleRate>0</SampleRate>",
+        );
+        let snapshot = admit(&document(&channel)).expect("document must still admit");
+        assert_eq!(snapshot.catalog().epochs().len(), 0);
+        assert_eq!(snapshot.counts().channels, 1);
+        assert_eq!(
+            snapshot.excluded_channels()[0].reason,
+            ChannelExclusionReason::ExcludedMissingSampleRate
+        );
+    }
+
+    /// FDSN permits an absent azimuth. The channel is ineligible, not invalid.
+    #[test]
+    fn an_absent_azimuth_excludes_the_channel_without_rejecting_the_document() {
+        let channel = channel("2024-01-01T00:00:00Z", None, SENSITIVITY)
+            .replace("<Azimuth>0.0</Azimuth>", "");
+        let snapshot = admit(&document(&channel)).expect("document must still admit");
+        assert_eq!(snapshot.catalog().epochs().len(), 0);
+        assert_eq!(snapshot.counts().channels, 1);
+        assert_eq!(
+            snapshot.excluded_channels()[0].reason,
+            ChannelExclusionReason::ExcludedMissingOrientation
+        );
     }
 
     #[test]

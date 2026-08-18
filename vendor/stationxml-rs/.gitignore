@@ -1,0 +1,26 @@
+# Rust
+/target
+Cargo.lock
+
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv
+
+# Test vectors (regenerate locally)
+pyscripts/test_vectors/
+
+# Environment
+.env
+.env.*
+
+# Editor / IDE
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

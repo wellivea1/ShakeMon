@@ -795,8 +795,6 @@ dependencies = [
 [[package]]
 name = "stationxml-rs"
 version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "349e141ebaf9ec84521dd4c10489911310780ff822efbb8d3e2e083de1dca342"
 dependencies = [
  "chrono",
  "quick-xml",
