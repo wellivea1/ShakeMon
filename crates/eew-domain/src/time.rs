@@ -4,6 +4,16 @@ use crate::DomainError;
 
 const MAX_SUPPORTED_UTC_NANOS: i64 = 4_102_444_800_000_000_000;
 
+/// 1900-01-01T00:00:00Z in Unix-epoch nanoseconds.
+///
+/// Station metadata legitimately predates the Unix epoch: real FDSN documents
+/// carry network and station epochs from the early twentieth century. The
+/// Southern California network `CI` declares `startDate="1926-01-01"`, and
+/// station `GSC` declares `1961-11-07`. A 1970 floor is an epoch-arithmetic
+/// assumption, not a physical one, and applying it to instrument history
+/// rejects valid provider documents.
+const MIN_SUPPORTED_METADATA_UTC_NANOS: i64 = -2_208_988_800_000_000_000;
+
 /// An external UTC/event timestamp represented as Unix-epoch nanoseconds.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct UtcTimestamp(i64);
@@ -15,6 +25,23 @@ impl UtcTimestamp {
             return Err(DomainError::InvalidUtcTimestamp {
                 value,
                 reason: "supported range is 1970-01-01 through 2100-01-01",
+            });
+        }
+        Ok(Self(value))
+    }
+
+    /// Validates a metadata epoch timestamp from 1900-01-01 through 2100-01-01.
+    ///
+    /// This is deliberately separate from [`Self::from_unix_nanos`]. Sample
+    /// times must stay inside the modern range, because a pre-1970 sample time
+    /// indicates a decoding fault rather than history. Only instrument-history
+    /// bounds may reach back further, so the wider range is opt-in at the call
+    /// site rather than granted to every timestamp in the system.
+    pub fn from_metadata_epoch_unix_nanos(value: i64) -> Result<Self, DomainError> {
+        if !(MIN_SUPPORTED_METADATA_UTC_NANOS..=MAX_SUPPORTED_UTC_NANOS).contains(&value) {
+            return Err(DomainError::InvalidUtcTimestamp {
+                value,
+                reason: "supported metadata epoch range is 1900-01-01 through 2100-01-01",
             });
         }
         Ok(Self(value))

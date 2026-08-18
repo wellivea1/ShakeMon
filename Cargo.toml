@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["fuzz"]
+exclude = ["fuzz", "vendor/stationxml-rs"]
 members = [
   "apps/eewctl",
   "apps/eewd",
@@ -39,7 +39,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 seedlink-rs-protocol = "=0.4.0"
-stationxml-rs = "=0.2.4"
+# Vendored under vendor/stationxml-rs to correct FDSN cardinality and
+# optionality defects in upstream 0.2.4. See vendor/stationxml-rs/PATCHES.md.
+stationxml-rs = { version = "=0.2.4", path = "vendor/stationxml-rs" }
 tempfile = "3.20"
 thiserror = "2.0"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }

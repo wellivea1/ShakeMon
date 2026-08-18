@@ -1,5 +1,11 @@
 include = ["**/*.toml"]
-exclude = ["Cargo.lock", "target/**"]
+exclude = [
+  # Vendored third-party manifests keep upstream formatting; reformatting
+  # them would add noise to a patch that is deliberately minimal.
+  "vendor/**",
+  "Cargo.lock",
+  "target/**",
+]
 
 [formatting]
 align_comments = false
