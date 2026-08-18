@@ -1086,10 +1086,14 @@ fn filter_continuity(
             reasons.push(PassbandResetReason::AssemblerFirstObservation);
         }
         SampleContinuity::Contiguous => {}
-        SampleContinuity::Gap { duration_nanos } => {
+        // A residual the two records cannot even express is not a
+        // discontinuity, so it does not reset the passband. The measured
+        // residual is retained on the continuity observation itself.
+        SampleContinuity::ContiguousWithinPrecision { .. } => {}
+        SampleContinuity::Gap { duration_nanos, .. } => {
             reasons.push(PassbandResetReason::Gap { duration_nanos });
         }
-        SampleContinuity::Overlap { duration_nanos } => {
+        SampleContinuity::Overlap { duration_nanos, .. } => {
             reasons.push(PassbandResetReason::Overlap { duration_nanos });
         }
         SampleContinuity::ConflictingDuplicateSource => {
