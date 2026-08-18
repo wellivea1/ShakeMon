@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use eew_capture::ImmutableObjectWriter;
 use eew_ingest::{
     BoundedHttpsBodySink, BoundedHttpsClient, BoundedHttpsEvidence, BoundedHttpsLimits,
@@ -225,8 +225,9 @@ pub(crate) fn acquire_from_manifest(
                 records.push(acquired);
             }
             Err(error) => {
+                let stop = is_stop_condition(&error);
                 let detail = format!("{error:#}");
-                if is_stop_condition(&detail) {
+                if stop {
                     stop_reason = Some(format!("provider stop condition: {detail}"));
                 }
                 records.push(failed_record(object, relative, expected, detail));
@@ -272,9 +273,43 @@ fn count_status(records: &[AcquiredObject], status: AcquisitionStatus) -> usize 
         .count()
 }
 
+/// A response status the provider used to object to the request.
+///
+/// This is carried as a typed value rather than recovered from a formatted
+/// message. Deciding provider policy by substring would let an unrelated error
+/// that merely mentions a number change whether the run stops.
+#[derive(Debug)]
+pub(crate) struct ProviderStatusError {
+    key: String,
+    status: u16,
+}
+
+impl std::fmt::Display for ProviderStatusError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "acquire {} returned HTTP {}",
+            self.key, self.status
+        )
+    }
+}
+
+impl std::error::Error for ProviderStatusError {}
+
 /// A provider objection must stop the run rather than be retried.
-fn is_stop_condition(detail: &str) -> bool {
-    detail.contains("HTTP 403") || detail.contains("HTTP 429") || detail.contains("HTTP 503")
+///
+/// 403 withdraws authorization, 429 asks for a lower rate, and 503 says the
+/// service is unavailable. Continuing through any of them would keep asking a
+/// provider that has already declined.
+const fn is_stop_status(status: u16) -> bool {
+    matches!(status, 403 | 429 | 503)
+}
+
+/// Whether an acquisition error is a typed provider stop condition.
+fn is_stop_condition(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ProviderStatusError>()
+        .is_some_and(|status| is_stop_status(status.status))
 }
 
 /// Map each object key to a private path, one directory per product kind.
@@ -479,7 +514,11 @@ impl ScedcObjectClient {
 
         // Response policy is checked before anything is promoted.
         if outcome.status != 200 {
-            bail!("acquire {} returned HTTP {}", object.key, outcome.status);
+            return Err(ProviderStatusError {
+                key: object.key.clone(),
+                status: outcome.status,
+            }
+            .into());
         }
         ensure!(
             !outcome.location_header_present,
@@ -685,5 +724,62 @@ mod tests {
 
     fn basename(key: &str) -> &str {
         key.rsplit('/').next().unwrap_or(key)
+    }
+}
+
+#[cfg(test)]
+mod stop_condition_tests {
+    use super::{ProviderStatusError, is_stop_condition, is_stop_status};
+
+    fn error(status: u16) -> anyhow::Error {
+        ProviderStatusError {
+            key: "continuous_waveforms/2017/x.ms".to_owned(),
+            status,
+        }
+        .into()
+    }
+
+    #[test]
+    fn provider_objections_stop_the_run() {
+        for status in [403, 429, 503] {
+            assert!(is_stop_status(status));
+            assert!(is_stop_condition(&error(status)));
+        }
+    }
+
+    #[test]
+    fn other_statuses_do_not_stop_the_run() {
+        for status in [200, 301, 404, 500, 504] {
+            assert!(!is_stop_status(status));
+            assert!(!is_stop_condition(&error(status)));
+        }
+    }
+
+    /// The decision must come from the status, not from the message text. An
+    /// unrelated failure that merely mentions a number must not halt the run.
+    #[test]
+    fn an_untyped_error_mentioning_a_status_does_not_stop_the_run() {
+        let impostor = anyhow::anyhow!("checksum mismatch after HTTP 403 retry budget exhausted");
+        assert!(!is_stop_condition(&impostor));
+    }
+
+    /// A typed stop condition must survive the context added on its way up.
+    #[test]
+    fn context_does_not_hide_the_typed_status() {
+        let wrapped = anyhow::Error::from(ProviderStatusError {
+            key: "k".to_owned(),
+            status: 429,
+        })
+        .context("acquire object")
+        .context("run manifest");
+        assert!(is_stop_condition(&wrapped));
+    }
+
+    #[test]
+    fn the_message_still_names_the_key_and_status() {
+        assert_eq!(
+            error(503).to_string(),
+            "acquire continuous_waveforms/2017/x.ms returned HTTP 503"
+        );
     }
 }
