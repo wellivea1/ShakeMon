@@ -133,6 +133,14 @@ enum Command {
         /// Restrict acquisition to one product kind.
         #[arg(long, value_enum)]
         kind: Option<AcquireKind>,
+        /// Acquisition receipt from an earlier run of this same manifest.
+        ///
+        /// Required to reuse a payload that is already on disk. Without it a
+        /// present file is neither reused nor overwritten: size and a freshly
+        /// computed hash prove a file is consistent with itself, not that it is
+        /// the object the manifest authorized.
+        #[arg(long)]
+        prior_receipt: Option<PathBuf>,
     },
     /// Admit every miniSEED record in one acquired object and report continuity.
     Inventory {
@@ -242,12 +250,14 @@ fn run() -> Result<()> {
             output,
             max_objects,
             kind,
+            prior_receipt,
         } => {
             let receipt = acquire_from_manifest(
                 &manifest,
                 &object_directory,
                 max_objects,
                 kind.map(AcquireKind::into_object_kind),
+                prior_receipt.as_deref(),
             )?;
             if let Some(output) = output {
                 write_create_new(&output, &receipt)?;

@@ -9,10 +9,13 @@ mod metadata;
 mod model;
 mod planner;
 mod private_storage;
+mod resume;
 mod storage;
 
 #[cfg(test)]
 mod availability_tests;
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 mod tests;
 
@@ -62,9 +65,16 @@ pub(crate) fn acquire_from_manifest(
     object_directory: &Path,
     maximum_objects: Option<usize>,
     only_kind: Option<model::ObjectKind>,
+    prior_receipt: Option<&Path>,
 ) -> Result<Vec<u8>> {
     let canonical = private_storage::validate_private_payload_directory(object_directory)?;
-    acquire_from_manifest_unchecked(manifest_path, &canonical, maximum_objects, only_kind)
+    acquire_from_manifest_unchecked(
+        manifest_path,
+        &canonical,
+        maximum_objects,
+        only_kind,
+        prior_receipt,
+    )
 }
 
 pub(crate) fn plan_from_path(path: &Path) -> Result<Vec<u8>> {
