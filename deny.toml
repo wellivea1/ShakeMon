@@ -9,7 +9,16 @@ targets = [
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+  # RUSTSEC-2026-0192: `ttf-parser` is unmaintained. This is an informational
+  # advisory, not a known vulnerability. It reaches the tree through epaint's
+  # font handling in the native console stack (ADR-0032) and cannot be removed
+  # without dropping text rendering. Upstream egui is expected to migrate to
+  # `skrifa`. Revisit on every egui upgrade, and drop this entry as soon as the
+  # advisory clears; escalate immediately if it is ever reclassified as a
+  # vulnerability.
+  "RUSTSEC-2026-0192",
+]
 yanked = "deny"
 
 [licenses]
@@ -18,16 +27,29 @@ confidence-threshold = 0.93
 allow = [
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
+  # Boost. OSI-approved, FSF-listed GPL-compatible, no binary attribution
+  # requirement. Structural to the native console stack: eframe hard-wires the
+  # egui-winit `clipboard` feature, which pulls clipboard-win and error-code on
+  # Windows. Admitted under ADR-0032 with maintainer authorization.
+  "BSL-1.0",
   "BSD-3-Clause",
   "GPL-3.0-only",
   "ISC",
   "MIT",
   "Unicode-3.0",
+  # Permissive, OSI-approved, GPL-compatible. Reaches the tree through
+  # hashbrown -> foldhash inside naga. Admitted under ADR-0032.
+  "Zlib",
 ]
 exceptions = [
   # libfuzzer-sys vendors LLVM libFuzzer under NCSA and is linked only into the
   # non-publishable sanitizer target. Keep this narrower than a global allowance.
   { allow = ["NCSA"], crate = "libfuzzer-sys@0.4.13" },
+  # hexf-parse is a hexadecimal float-literal parser used by naga while
+  # compiling shaders. CC0-1.0 is a public-domain dedication that explicitly
+  # does not grant patent rights, so it is scoped to this one crate rather than
+  # allowed globally. Admitted under ADR-0032 with maintainer authorization.
+  { allow = ["CC0-1.0"], crate = "hexf-parse" },
 ]
 
 [licenses.private]

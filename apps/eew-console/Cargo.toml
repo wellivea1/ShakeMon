@@ -1,0 +1,25 @@
+[package]
+name = "eew-console"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Native console for experimental EEW replay and analysis"
+
+[dependencies]
+# `default_fonts` is deliberately off: planning/14 section 4 bundles Inter and
+# JetBrains Mono, so pulling epaint_default_fonts would add an unused font set
+# under Ubuntu-font-1.0. `glow` is off because wgpu is the selected backend
+# (ADR-0032). `accesskit` is kept on: planning/14 section 10 requires it.
+eframe = { version = "0.33", default-features = false, features = [
+  "accesskit",
+  "wayland",
+  "wgpu",
+  "x11",
+] }
+eew-viz.workspace = true
+egui = { version = "0.33", default-features = false }
+
+[lints]
+workspace = true
