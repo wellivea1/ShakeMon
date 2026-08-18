@@ -1,15 +1,11 @@
-//! Real StationXML admission and metadata-epoch resolution.
+//! Real SCEDC StationXML admission and metadata-epoch resolution.
 //!
-//! Admits an acquired StationXML object through the production path and, when
-//! waveform objects are supplied, checks that every admitted record resolves to
-//! exactly one applicable channel epoch.
-//!
-//! The exactness matters. `ChannelEpochCatalog::resolve` returns the first
-//! epoch whose span contains the sample time, so overlapping epochs would be
-//! silently disambiguated by document order rather than rejected. This counts
-//! matches instead of taking the first, so ambiguity is reported as ambiguity.
+//! Exact provider bytes are passed unchanged through the ordinary bounded
+//! StationXML admission path. This module does not rewrite provider metadata to
+//! accommodate a decoder. A decoder-model mismatch therefore fails explicitly
+//! until the dependency model is corrected.
 
-use std::path::Path;
+use std::{path::Path, time::UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use eew_domain::{
@@ -26,9 +22,6 @@ use super::{METADATA_SCHEMA, storage::read_bounded};
 const MAX_STATIONXML_BYTES: u64 = 128 * 1_048_576;
 const MAX_WAVEFORM_BYTES: u64 = 128 * 1_048_576;
 const MAX_RECORDS_PER_OBJECT: usize = 2_000_000;
-
-/// The retrieval identity of an archive object. The document was acquired from
-/// the SCEDC public bucket, not from a live provider session.
 const ARCHIVE_PROVIDER: &str = "scedc-aws-open-data";
 const ARCHIVE_ENDPOINT: &str = "scedc-pds-s3-us-west-2";
 
@@ -53,12 +46,8 @@ pub(crate) struct WaveformEpochJoin {
     pub(crate) object: String,
     pub(crate) canonical_source: String,
     pub(crate) record_count: usize,
-    /// Records whose start time falls inside exactly one epoch.
     pub(crate) uniquely_resolved_records: usize,
-    /// Records matching no epoch at all.
     pub(crate) unresolved_records: usize,
-    /// Records matching more than one epoch. Any non-zero value is a defect:
-    /// the chain would silently take whichever epoch appears first.
     pub(crate) ambiguous_records: usize,
     pub(crate) distinct_epochs_used: usize,
     pub(crate) first_record_start_utc_nanos: Option<i64>,
@@ -72,6 +61,9 @@ pub(crate) struct MetadataReport {
     pub(crate) stationxml_object: String,
     pub(crate) stationxml_bytes: u64,
     pub(crate) stationxml_sha256: String,
+    pub(crate) parser_identity: &'static str,
+    pub(crate) source_document_rewritten: bool,
+    pub(crate) provenance_time_basis: &'static str,
     pub(crate) document_source: String,
     pub(crate) document_created_utc_nanos: i64,
     pub(crate) epoch_count: usize,
@@ -84,7 +76,9 @@ pub(crate) struct MetadataReport {
     pub(crate) qualification: &'static str,
 }
 
-/// Admit a StationXML object and optionally join it to acquired waveforms.
+/// Admit an exact SCEDC StationXML object and optionally join it to acquired
+/// waveforms. Provider bytes are never projected, patched, or normalized before
+/// admission.
 pub(crate) fn admit_metadata(
     stationxml: &Path,
     waveforms: &[std::path::PathBuf],
@@ -95,25 +89,32 @@ pub(crate) fn admit_metadata(
         .file_name()
         .and_then(|value| value.to_str())
         .context("StationXML path has no file name")?;
+    let observed_at = local_file_observation_time(stationxml)?;
 
     let provenance = StationXmlSnapshotProvenance::new(
         ProviderId::new(ARCHIVE_PROVIDER)?,
         EndpointId::new(ARCHIVE_ENDPOINT)?,
         TransportSessionId::new(format!("archive-object-{file_name}"))?,
-        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(document_receipt_nanos(
-            &document,
-        )?)?),
+        ServerReceiptTimestamp::new(observed_at),
         format!("https://scedc-pds.s3.us-west-2.amazonaws.com/FDSNstationXML/CI/{file_name}"),
     )?;
     let snapshot = admit_stationxml(&document, provenance, StationXmlLimits::default())
-        .with_context(|| format!("admit StationXML {}", stationxml.display()))?;
+        .with_context(|| {
+            format!(
+                "admit exact SCEDC StationXML {}; provider bytes were not rewritten",
+                stationxml.display()
+            )
+        })?;
+    ensure!(
+        snapshot.raw_sha256().to_hex() == stationxml_sha256,
+        "StationXML admission changed the authoritative source hash"
+    );
 
     let epochs = summarize_epochs(&snapshot);
-    let mut joins = Vec::new();
-    for waveform in waveforms {
-        joins.push(join_waveform(&snapshot, waveform)?);
-    }
-
+    let joins = waveforms
+        .iter()
+        .map(|waveform| join_waveform(&snapshot, waveform))
+        .collect::<Result<Vec<_>>>()?;
     let distinct_sources = epochs
         .iter()
         .map(|epoch| epoch.canonical_source.clone())
@@ -127,6 +128,9 @@ pub(crate) fn admit_metadata(
         stationxml_object: stationxml.display().to_string().replace('\\', "/"),
         stationxml_bytes: u64::try_from(document.len()).unwrap_or(u64::MAX),
         stationxml_sha256,
+        parser_identity: snapshot.provenance().parser_identity(),
+        source_document_rewritten: false,
+        provenance_time_basis: "local_file_modified_time_not_provider_receipt",
         document_source: snapshot.document_source().to_owned(),
         document_created_utc_nanos: snapshot.document_created_utc().unix_nanos(),
         epoch_count: epochs.len(),
@@ -140,20 +144,25 @@ pub(crate) fn admit_metadata(
         total_ambiguous_records: total_ambiguous,
         total_unresolved_records: total_unresolved,
         qualification: concat!(
-            "metadata admission and epoch resolution only; response correctness, ",
-            "DSP output, detector accuracy, and warning capability remain unverified"
+            "exact-source StationXML admission and epoch resolution only; provider metadata is ",
+            "not rewritten, and response correctness, DSP output, detector accuracy, and warning ",
+            "capability remain unverified"
         ),
     };
     super::serialize_pretty(&report)
 }
 
-/// StationXML carries no retrieval timestamp of its own, so the document's own
-/// creation time stands in as the receipt instant rather than a fabricated one.
-fn document_receipt_nanos(document: &[u8]) -> Result<i64> {
-    let _ = document;
-    // A fixed, clearly archive-derived instant. This is provenance for an
-    // archive object, not evidence of a live provider session.
-    Ok(1_786_672_800_000_000_000)
+fn local_file_observation_time(path: &Path) -> Result<UtcTimestamp> {
+    let modified = std::fs::metadata(path)
+        .with_context(|| format!("read StationXML metadata {}", path.display()))?
+        .modified()
+        .context("StationXML file modification time is unavailable")?;
+    let duration = modified
+        .duration_since(UNIX_EPOCH)
+        .context("StationXML file modification time predates the Unix epoch")?;
+    let nanos = i64::try_from(duration.as_nanos())
+        .context("StationXML file modification time exceeds supported UTC range")?;
+    UtcTimestamp::from_unix_nanos(nanos).context("validate StationXML file modification time")
 }
 
 fn summarize_epochs(snapshot: &AdmittedStationXmlSnapshot) -> Vec<EpochSummary> {
@@ -191,7 +200,6 @@ fn join_waveform(
     let bytes = read_bounded(waveform, MAX_WAVEFORM_BYTES, "miniSEED object")?;
     let limits = MiniSeedLimits::default();
     let catalog = snapshot.catalog();
-
     let mut canonical = String::new();
     let mut record_count = 0_usize;
     let mut unique = 0_usize;
@@ -203,46 +211,52 @@ fn join_waveform(
     let mut rate_matches: Option<bool> = None;
     let mut offset = 0_usize;
 
-    while offset < bytes.len() && record_count < MAX_RECORDS_PER_OBJECT {
+    while offset < bytes.len() {
+        ensure!(
+            record_count < MAX_RECORDS_PER_OBJECT,
+            "waveform object exceeds the record-count bound"
+        );
         let remaining = &bytes[offset..];
-        let Ok(declared) = declared_record_length(remaining) else {
-            break;
-        };
-        if declared == 0 || declared > remaining.len() {
-            break;
+        let declared = declared_record_length(remaining)
+            .with_context(|| format!("read miniSEED record length at byte {offset}"))?;
+        ensure!(
+            declared > 0 && declared <= remaining.len(),
+            "miniSEED record at byte {offset} has invalid declared length {declared}"
+        );
+        let record = admit_miniseed(&remaining[..declared], limits)
+            .with_context(|| format!("admit miniSEED record at byte {offset}"))?;
+        let source = record.source().source().canonical().to_owned();
+        if canonical.is_empty() {
+            canonical = source.clone();
         }
-        if let Ok(record) = admit_miniseed(&remaining[..declared], limits) {
-            let source = record.source().source().canonical().to_owned();
-            if canonical.is_empty() {
-                canonical = source.clone();
-            }
-            let start = record.start_time_utc();
-            first_start.get_or_insert(start.unix_nanos());
-            last_start = Some(start.unix_nanos());
+        ensure!(
+            canonical == source,
+            "waveform object contains multiple source identities"
+        );
+        let start = record.start_time_utc();
+        first_start.get_or_insert(start.unix_nanos());
+        last_start = Some(start.unix_nanos());
 
-            // Count matches rather than taking the first, so overlapping epochs
-            // are reported instead of silently disambiguated by document order.
-            let matches = catalog
-                .epochs_for_source(&source)
-                .iter()
-                .filter(|epoch| {
-                    epoch.start_utc() <= start && epoch.end_utc().is_none_or(|end| start < end)
-                })
-                .collect::<Vec<_>>();
-            match matches.len() {
-                0 => unresolved = unresolved.saturating_add(1),
-                1 => {
-                    unique = unique.saturating_add(1);
-                    let epoch = matches[0];
-                    used_epochs.insert(epoch.epoch_sha256().to_hex());
-                    let agrees =
-                        (epoch.sample_rate_hz() - record.effective_sample_rate_hz()).abs() < 1e-6;
-                    rate_matches = Some(rate_matches.unwrap_or(true) && agrees);
-                }
-                _ => ambiguous = ambiguous.saturating_add(1),
+        let matches = catalog
+            .epochs_for_source(&source)
+            .iter()
+            .filter(|epoch| {
+                epoch.start_utc() <= start && epoch.end_utc().is_none_or(|end| start < end)
+            })
+            .collect::<Vec<_>>();
+        match matches.len() {
+            0 => unresolved = unresolved.saturating_add(1),
+            1 => {
+                unique = unique.saturating_add(1);
+                let epoch = matches[0];
+                used_epochs.insert(epoch.epoch_sha256().to_hex());
+                let agrees =
+                    (epoch.sample_rate_hz() - record.effective_sample_rate_hz()).abs() < 1e-6;
+                rate_matches = Some(rate_matches.unwrap_or(true) && agrees);
             }
-            record_count = record_count.saturating_add(1);
+            _ => ambiguous = ambiguous.saturating_add(1),
         }
+        record_count = record_count.saturating_add(1);
         offset = offset
             .checked_add(declared)
             .context("record offset overflow")?;
@@ -269,4 +283,27 @@ fn join_waveform(
         last_record_start_utc_nanos: last_start,
         resolved_sample_rate_matches_records: rate_matches,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, time::SystemTime};
+
+    use tempfile::TempDir;
+
+    use super::local_file_observation_time;
+
+    #[test]
+    fn provenance_time_is_derived_from_the_file_instead_of_a_fixed_literal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("metadata.xml");
+        fs::write(&path, b"x")?;
+        let observed = local_file_observation_time(&path)?;
+        let current = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        assert!(i128::from(observed.unix_nanos()) <= i128::try_from(current)?);
+        Ok(())
+    }
 }

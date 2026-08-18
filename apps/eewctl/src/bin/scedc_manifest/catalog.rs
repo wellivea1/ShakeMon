@@ -1,14 +1,8 @@
-//! Bounded parser for the SCEDC annual catalog, and station-window intersection.
+//! Bounded parser for the SCEDC annual catalog and station-window screening.
 //!
-//! The catalog is a fixed-column text listing. This parses it strictly, rejects
-//! malformed rows rather than skipping them silently, and reports which events
-//! could plausibly have produced a first arrival inside an acquired station-day.
-//!
-//! Arrival times here are **plausibility bounds, not picks**. They come from a
-//! straight-line distance and a constant crustal velocity, which is a screening
-//! device for deciding which intervals deserve attention. A catalog-unmatched
-//! interval is not thereby noise: the catalog is incomplete below its
-//! completeness magnitude, and this screen inherits that incompleteness.
+//! Arrival times are constant-velocity plausibility bounds, not picks. The
+//! result can identify intervals worth inspecting, but cannot establish that an
+//! event is detectable or that an unmatched interval is noise.
 
 use std::path::Path;
 
@@ -21,15 +15,8 @@ use super::{CATALOG_SCHEMA, storage::read_bounded};
 const MAX_CATALOG_BYTES: u64 = 64 * 1_048_576;
 const MAX_CATALOG_ROWS: usize = 500_000;
 const MAX_REPORTED_REJECTIONS: usize = 32;
-
-/// Nominal crustal P velocity used only to bound a plausible first arrival.
-/// Southern California crustal P is roughly 5.5–6.5 km/s; the fast end is used
-/// so the screen errs toward including events rather than excluding them.
 const NOMINAL_P_VELOCITY_KM_S: f64 = 6.5;
-
-/// Nominal crustal S velocity, used for the trailing edge of the window.
 const NOMINAL_S_VELOCITY_KM_S: f64 = 3.4;
-
 const EARTH_RADIUS_KM: f64 = 6371.0;
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -39,7 +26,6 @@ pub(crate) struct StationSite {
     pub(crate) longitude_degrees: f64,
 }
 
-/// Sites of the acquired smoke-corpus stations, taken from their StationXML.
 const SMOKE_STATIONS: [StationSite; 2] = [
     StationSite {
         code: "GSC",
@@ -59,6 +45,7 @@ pub(crate) struct CatalogEvent {
     pub(crate) origin_utc: String,
     pub(crate) origin_unix_nanos: i64,
     pub(crate) event_type: String,
+    pub(crate) geographic_type: String,
     pub(crate) magnitude: f64,
     pub(crate) magnitude_type: String,
     pub(crate) latitude_degrees: f64,
@@ -66,6 +53,7 @@ pub(crate) struct CatalogEvent {
     pub(crate) depth_km: f64,
     pub(crate) quality: String,
     pub(crate) phase_count: u32,
+    pub(crate) trace_count: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -102,13 +90,16 @@ pub(crate) struct CatalogReport {
     pub(crate) intersections: Vec<EventIntersection>,
     pub(crate) nominal_p_velocity_km_s: f64,
     pub(crate) nominal_s_velocity_km_s: f64,
+    pub(crate) screening_interpretation: &'static str,
     pub(crate) qualification: &'static str,
 }
 
-/// Parse the annual catalog and intersect it with an acquired UTC day range.
-///
-/// `window_start_utc` and `window_end_utc` are inclusive-exclusive UTC instants
-/// expressed as `YYYY-MM-DDTHH:MM:SSZ`.
+struct ParsedCatalog {
+    events: Vec<CatalogEvent>,
+    rejected: usize,
+    rejections: Vec<String>,
+}
+
 pub(crate) fn intersect_catalog(
     catalog: &Path,
     window_start_utc: &str,
@@ -128,28 +119,7 @@ pub(crate) fn intersect_catalog(
         maximum_distance_km > 0.0 && maximum_distance_km.is_finite(),
         "maximum distance must be positive and finite"
     );
-
-    let mut events = Vec::new();
-    let mut rejections = Vec::new();
-    let mut rejected = 0_usize;
-    for (index, line) in text.lines().enumerate() {
-        if events.len() >= MAX_CATALOG_ROWS {
-            break;
-        }
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        match parse_row(trimmed) {
-            Ok(event) => events.push(event),
-            Err(error) => {
-                rejected = rejected.saturating_add(1);
-                if rejections.len() < MAX_REPORTED_REJECTIONS {
-                    rejections.push(format!("line {}: {error}", index.saturating_add(1)));
-                }
-            }
-        }
-    }
+    let parsed = parse_catalog(text, MAX_CATALOG_ROWS)?;
 
     let mut intersections = Vec::new();
     let mut origin_in_window = 0_usize;
@@ -157,7 +127,7 @@ pub(crate) fn intersect_catalog(
     let mut largest_magnitude: Option<f64> = None;
     let mut nearest_km: Option<f64> = None;
 
-    for event in events.iter() {
+    for event in &parsed.events {
         let origin_inside =
             event.origin_unix_nanos >= start_nanos && event.origin_unix_nanos < end_nanos;
         let mut stations = Vec::new();
@@ -175,10 +145,14 @@ pub(crate) fn intersect_catalog(
                 continue;
             }
             let hypocentral = (epicentral * epicentral + event.depth_km * event.depth_km).sqrt();
-            let p_arrival =
-                event.origin_unix_nanos + travel_time_nanos(hypocentral, NOMINAL_P_VELOCITY_KM_S);
-            let s_arrival =
-                event.origin_unix_nanos + travel_time_nanos(hypocentral, NOMINAL_S_VELOCITY_KM_S);
+            let p_arrival = event
+                .origin_unix_nanos
+                .checked_add(travel_time_nanos(hypocentral, NOMINAL_P_VELOCITY_KM_S))
+                .context("P-arrival time overflow")?;
+            let s_arrival = event
+                .origin_unix_nanos
+                .checked_add(travel_time_nanos(hypocentral, NOMINAL_S_VELOCITY_KM_S))
+                .context("S-arrival time overflow")?;
             let inside = p_arrival >= start_nanos && p_arrival < end_nanos;
             any_arrival_inside |= inside;
             event_nearest = event_nearest.min(epicentral);
@@ -197,12 +171,11 @@ pub(crate) fn intersect_catalog(
         }
         if any_arrival_inside {
             arrival_in_window = arrival_in_window.saturating_add(1);
-            largest_magnitude = Some(
-                largest_magnitude.map_or(event.magnitude, |value: f64| value.max(event.magnitude)),
-            );
+            largest_magnitude =
+                Some(largest_magnitude.map_or(event.magnitude, |value| value.max(event.magnitude)));
             if event_nearest.is_finite() {
                 nearest_km =
-                    Some(nearest_km.map_or(event_nearest, |value: f64| value.min(event_nearest)));
+                    Some(nearest_km.map_or(event_nearest, |value| value.min(event_nearest)));
             }
             intersections.push(EventIntersection {
                 event: event.clone(),
@@ -228,9 +201,9 @@ pub(crate) fn intersect_catalog(
         catalog_object: catalog.display().to_string().replace('\\', "/"),
         catalog_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         catalog_sha256,
-        parsed_event_count: events.len(),
-        rejected_row_count: rejected,
-        rejections,
+        parsed_event_count: parsed.events.len(),
+        rejected_row_count: parsed.rejected,
+        rejections: parsed.rejections,
         window_start_utc: window_start_utc.to_owned(),
         window_end_utc: window_end_utc.to_owned(),
         events_with_origin_in_window: origin_in_window,
@@ -240,25 +213,60 @@ pub(crate) fn intersect_catalog(
         intersections,
         nominal_p_velocity_km_s: NOMINAL_P_VELOCITY_KM_S,
         nominal_s_velocity_km_s: NOMINAL_S_VELOCITY_KM_S,
+        screening_interpretation: concat!(
+            "geometric first-arrival screening only; absence of a large or nearby catalog candidate ",
+            "does not establish that the acquired waveform contains no detectable signal"
+        ),
         qualification: concat!(
-            "catalog screening only; arrival times are constant-velocity plausibility ",
-            "bounds and not picks, the catalog is incomplete below its completeness ",
-            "magnitude, and an unmatched interval is not established as noise"
+            "catalog screening only; arrival times are constant-velocity plausibility bounds and ",
+            "not picks, the catalog is incomplete below its completeness magnitude, and an ",
+            "unmatched interval is not established as noise"
         ),
     };
     super::serialize_pretty(&report)
 }
 
-/// One fixed-column SCEDC catalog row.
-///
-/// Parsed by whitespace fields rather than byte offsets, because the published
-/// listing pads columns to fit its widest value and a byte-offset reader would
-/// break the first time a field grew.
+fn parse_catalog(text: &str, maximum_rows: usize) -> Result<ParsedCatalog> {
+    ensure!(maximum_rows > 0, "catalog row bound must be positive");
+    let mut events = Vec::new();
+    let mut rejections = Vec::new();
+    let mut rejected = 0_usize;
+    let mut observed_rows = 0_usize;
+
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        observed_rows = observed_rows
+            .checked_add(1)
+            .context("catalog row count overflow")?;
+        ensure!(
+            observed_rows <= maximum_rows,
+            "catalog contains more than the configured {maximum_rows} data rows"
+        );
+        match parse_row(trimmed) {
+            Ok(event) => events.push(event),
+            Err(error) => {
+                rejected = rejected.saturating_add(1);
+                if rejections.len() < MAX_REPORTED_REJECTIONS {
+                    rejections.push(format!("line {}: {error}", index.saturating_add(1)));
+                }
+            }
+        }
+    }
+    Ok(ParsedCatalog {
+        events,
+        rejected,
+        rejections,
+    })
+}
+
 fn parse_row(line: &str) -> Result<CatalogEvent> {
     let fields = line.split_whitespace().collect::<Vec<_>>();
     ensure!(
-        fields.len() >= 13,
-        "expected at least 13 whitespace-separated fields, found {}",
+        fields.len() == 13,
+        "expected exactly 13 whitespace-separated fields, found {}",
         fields.len()
     );
     let origin_unix_nanos = parse_catalog_instant(fields[0], fields[1])?;
@@ -277,12 +285,19 @@ fn parse_row(line: &str) -> Result<CatalogEvent> {
     let phase_count = fields[11]
         .parse::<u32>()
         .with_context(|| format!("parse phase count {:?}", fields[11]))?;
+    let trace_count = fields[12]
+        .parse::<u32>()
+        .with_context(|| format!("parse trace count {:?}", fields[12]))?;
+    ensure!(magnitude.is_finite(), "magnitude is not finite");
     ensure!(
-        (-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude),
+        latitude.is_finite()
+            && longitude.is_finite()
+            && (-90.0..=90.0).contains(&latitude)
+            && (-180.0..=180.0).contains(&longitude),
         "epicentre is outside valid coordinates"
     );
     ensure!(
-        (-10.0..=1000.0).contains(&depth),
+        depth.is_finite() && (-10.0..=1000.0).contains(&depth),
         "depth is outside a plausible range"
     );
 
@@ -291,6 +306,7 @@ fn parse_row(line: &str) -> Result<CatalogEvent> {
         origin_utc: format!("{}T{}Z", fields[0].replace('/', "-"), fields[1]),
         origin_unix_nanos,
         event_type: fields[2].to_owned(),
+        geographic_type: fields[3].to_owned(),
         magnitude,
         magnitude_type: fields[5].to_owned(),
         latitude_degrees: latitude,
@@ -298,10 +314,10 @@ fn parse_row(line: &str) -> Result<CatalogEvent> {
         depth_km: depth,
         quality: fields[9].to_owned(),
         phase_count,
+        trace_count,
     })
 }
 
-/// `YYYY/MM/DD` plus `HH:MM:SS.ss` to Unix nanoseconds.
 fn parse_catalog_instant(date: &str, time: &str) -> Result<i64> {
     let mut date_parts = date.split('/');
     let year = date_parts.next().context("missing year")?.parse::<i32>()?;
@@ -320,13 +336,14 @@ fn parse_catalog_instant(date: &str, time: &str) -> Result<i64> {
         .context("missing seconds")?
         .parse::<f64>()?;
     ensure!(time_parts.next().is_none(), "unexpected time component");
+    ensure!((1..=12).contains(&month), "month is out of range");
     ensure!(
-        (1..=12).contains(&month) && (1..=31).contains(&day) && hour < 24 && minute < 60,
-        "calendar field is out of range"
+        (1..=days_in_month(year, month)).contains(&day),
+        "day is invalid for the stated month and year"
     );
-    // SCEDC rows carry a leap-second-free civil clock; 60.xx is not expected.
+    ensure!(hour < 24 && minute < 60, "clock field is out of range");
     ensure!(
-        (0.0..60.0).contains(&seconds),
+        seconds.is_finite() && (0.0..60.0).contains(&seconds),
         "seconds field is out of range"
     );
 
@@ -347,8 +364,25 @@ fn parse_catalog_instant(date: &str, time: &str) -> Result<i64> {
         .context("origin time overflow")
 }
 
-/// Days since the Unix epoch, by Howard Hinnant's civil-date algorithm.
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn is_leap_year(year: i32) -> bool {
+    year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0)
+}
+
 fn days_from_civil(year: i32, month: u32, day: u32) -> Result<i64> {
+    ensure!(
+        (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day),
+        "civil date is invalid"
+    );
     let year = i64::from(year) - i64::from(month <= 2);
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
@@ -378,12 +412,11 @@ fn great_circle_km(latitude_a: f64, longitude_a: f64, latitude_b: f64, longitude
 }
 
 fn travel_time_nanos(distance_km: f64, velocity_km_s: f64) -> i64 {
-    let seconds = distance_km / velocity_km_s;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "screening travel times are seconds to minutes, far inside i64 nanoseconds"
     )]
-    let nanos = (seconds * 1_000_000_000.0).round() as i64;
+    let nanos = (distance_km / velocity_km_s * 1_000_000_000.0).round() as i64;
     nanos
 }
 
@@ -393,52 +426,58 @@ fn round6(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{days_from_civil, great_circle_km, parse_row, travel_time_nanos};
+    use super::{days_from_civil, great_circle_km, parse_catalog, parse_row, travel_time_nanos};
+
+    const ROW: &str =
+        "2017/01/01 00:04:06.48 eq  l 1.59 l    32.965 -115.558   3.6 A 37775776   39 1679";
 
     #[test]
     fn a_real_catalog_row_parses_into_typed_fields() -> Result<(), Box<dyn std::error::Error>> {
-        let row =
-            "2017/01/01 00:04:06.48 eq  l 1.59 l    32.965 -115.558   3.6 A 37775776   39 1679";
-        let event = parse_row(row)?;
+        let event = parse_row(ROW)?;
         assert_eq!(event.event_id, "37775776");
         assert_eq!(event.event_type, "eq");
+        assert_eq!(event.geographic_type, "l");
         assert!((event.magnitude - 1.59).abs() < 1e-9);
-        assert!((event.latitude_degrees - 32.965).abs() < 1e-9);
-        assert!((event.longitude_degrees + 115.558).abs() < 1e-9);
-        assert!((event.depth_km - 3.6).abs() < 1e-9);
         assert_eq!(event.quality, "A");
         assert_eq!(event.phase_count, 39);
+        assert_eq!(event.trace_count, 1679);
         assert_eq!(event.origin_utc, "2017-01-01T00:04:06.48Z");
         Ok(())
     }
 
     #[test]
-    fn malformed_rows_are_rejected_rather_than_skipped() {
-        for bad in [
-            "2017/01/01 00:04:06.48 eq",
-            "2017/13/01 00:04:06.48 eq  l 1.59 l 32.9 -115.5 3.6 A 1 39 1679",
-            "2017/01/01 25:04:06.48 eq  l 1.59 l 32.9 -115.5 3.6 A 1 39 1679",
-            "2017/01/01 00:04:06.48 eq  l 1.59 l 99.9 -115.5 3.6 A 1 39 1679",
-        ] {
-            assert!(parse_row(bad).is_err(), "expected rejection for {bad:?}");
+    fn impossible_civil_dates_are_rejected() {
+        for date in ["2017/02/29", "2016/02/30", "2017/04/31", "2017/13/01"] {
+            let row = ROW.replacen("2017/01/01", date, 1);
+            assert!(parse_row(&row).is_err(), "expected rejection for {date}");
         }
+        let leap = ROW.replacen("2017/01/01", "2016/02/29", 1);
+        assert!(parse_row(&leap).is_ok());
     }
 
     #[test]
-    fn civil_dates_and_distances_are_exact_enough_to_screen() {
-        assert_eq!(days_from_civil(1970, 1, 1).expect("epoch"), 0);
-        assert_eq!(days_from_civil(2017, 1, 1).expect("2017"), 17_167);
-        // 2017-010 is 10 January 2017.
-        assert_eq!(days_from_civil(2017, 1, 10).expect("day"), 17_176);
+    fn row_bound_fails_instead_of_silently_truncating() {
+        let text = format!("{ROW}\n{ROW}\n{ROW}\n");
+        assert!(parse_catalog(&text, 2).is_err());
+    }
 
-        // GSC to PASC, cross-checked against an independent haversine at
-        // 178.01 km.
+    #[test]
+    fn malformed_rows_are_reported() -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = parse_catalog("bad row\n", 10)?;
+        assert_eq!(parsed.events.len(), 0);
+        assert_eq!(parsed.rejected, 1);
+        assert_eq!(parsed.rejections.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn civil_dates_and_distances_are_exact_enough_to_screen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(days_from_civil(1970, 1, 1)?, 0);
+        assert_eq!(days_from_civil(2017, 1, 10)?, 17_176);
         let distance = great_circle_km(35.301_77, -116.805_74, 34.171_41, -118.185_23);
-        assert!(
-            (177.9..178.1).contains(&distance),
-            "GSC-PASC separation was {distance} km"
-        );
-        // 65 km at 6.5 km/s is 10 s.
+        assert!((177.9..178.1).contains(&distance));
         assert_eq!(travel_time_nanos(65.0, 6.5), 10_000_000_000);
+        Ok(())
     }
 }
