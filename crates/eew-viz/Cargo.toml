@@ -10,5 +10,8 @@ description = "Rendering primitives and design-token laws for the native EEW con
 [dependencies]
 eew-products.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

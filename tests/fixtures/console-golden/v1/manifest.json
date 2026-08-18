@@ -1,0 +1,56 @@
+{
+  "comparison": {
+    "also_requires_exact_digest_equality": true,
+    "max_channel_delta_limit": 3,
+    "mean_delta_e_limit": 1.0,
+    "note": "The mean alone is insufficient: widening a station marker by one pixel yields a mean CIE76 difference of about 0.75, inside the limit, while the per-channel maximum reaches 234."
+  },
+  "encoding": "binary PPM (P6), 8-bit RGB, no compression",
+  "frame_height": 200,
+  "frame_width": 320,
+  "frames": {
+    "all-t01.0.ppm": {
+      "bytes": 192015,
+      "sha256": "66561df5c40a714158ab2ea9e76c59ef814525eacc5adacb380df903b738bb90"
+    },
+    "all-t03.0.ppm": {
+      "bytes": 192015,
+      "sha256": "69bff9c9c50981c260e16140f70dcfb086e2f451f8bd89967dbcf7854f9a7a13"
+    },
+    "all-t05.0.ppm": {
+      "bytes": 192015,
+      "sha256": "bb77e9b95efe781df8040300306cbbd043b9559784153e25cad12f723d92307c"
+    },
+    "all-t07.5-desaturated.ppm": {
+      "bytes": 192015,
+      "sha256": "c8b40236b969f67210c9088cf8b089762ddafaa52babcb95d0a81e0fff80f96d"
+    },
+    "all-t07.5.ppm": {
+      "bytes": 192015,
+      "sha256": "40a808753611978209dfd23353d6780dfe3f1657070593720b234f2f9e4e1346"
+    },
+    "all-t20.0.ppm": {
+      "bytes": 192015,
+      "sha256": "1c27b860883ae60f936b08ed963200d278a3e25b866660ffe5bbc769fff996c1"
+    },
+    "field-only-t07.5.ppm": {
+      "bytes": 192015,
+      "sha256": "2adcb48571c878dd6f851fbb08649da0839ef512988a09baa48a5d2268635bd9"
+    },
+    "fronts-only-t07.5.ppm": {
+      "bytes": 192015,
+      "sha256": "2ffaee62c9ec7bd46c51624f3232fa45dfba6ccbf7be6a3f949a5b4cc0c70efa"
+    },
+    "observation-updated-t07.5.ppm": {
+      "bytes": 192015,
+      "sha256": "fa098cb279828353bfa8f0f7ba6f7e547df4792a934f240188aca00c975c0115"
+    }
+  },
+  "interpretation": "deterministic renderings of a project-authored synthetic scenario; establishes display regression only",
+  "produced_by": "crates/eew-viz/tests/golden_frames.rs",
+  "provider_data": false,
+  "regeneration_command": "UPDATE_GOLDEN_FRAMES=1 cargo test -p eew-viz --test golden_frames",
+  "schema_version": "eew-console-golden-corpus-v1",
+  "source_vector": "tests/fixtures/eew-reference-vector/v1/scenario.json",
+  "source_vector_canonical_sha256": "9faaecccc71eae7a4ed06fb97a20c3e2563fd53a3cabc155f40880b15adb8b66"
+}
