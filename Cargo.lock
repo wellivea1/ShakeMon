@@ -407,6 +407,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eew-products"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "eewctl"
 version = "0.1.0"
 dependencies = [

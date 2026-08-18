@@ -1,0 +1,12 @@
+{
+  "schema_version": "eew-reference-vector-corpus-v1",
+  "scenario_id": "eew.reference.scenario.finite-fault-demo/1",
+  "produced_by": "research/eew-reference (eew-reference 0.1.0)",
+  "canonical_sha256": "9faaecccc71eae7a4ed06fb97a20c3e2563fd53a3cabc155f40880b15adb8b66",
+  "file_sha256": "aba7e2a27e1552c8749f68fd91de34a949040d9aa38fa07966cb6150f5f19b06",
+  "file_bytes": 266277,
+  "regeneration_command": "uv run eew-reference-scenario --output build/scenario.json",
+  "purpose": "frozen cross-language contract fixture for crates/eew-products",
+  "provider_data": false,
+  "interpretation": "project-authored synthetic scenario; establishes contract and engineering behavior only"
+}
