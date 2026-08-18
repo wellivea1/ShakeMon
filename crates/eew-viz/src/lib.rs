@@ -14,6 +14,7 @@ pub mod color;
 pub mod format;
 pub mod layout;
 pub mod ramp;
+pub mod raster;
 pub mod tokens;
 
 /// The claim boundary shown on every user-facing surface.
