@@ -1,0 +1,689 @@
+//! The console's panels, `planning/14` sections 6.4, 8.1, 8.2, and 9.
+//!
+//! Each panel here renders a model built in `eew-viz` — the legend from
+//! `legend::legend`, the inspector from `inspect::probe`, the shortcut overlay
+//! from `keymap::BINDINGS`. Nothing in this file decides what is true; it
+//! decides where things sit. That split is what lets the rules be tested
+//! headlessly while the pixels are reviewed on a display.
+
+use crate::{
+    scenario,
+    theme::{self, Tone, chip, field, field_coloured, note, paint, rule, section, swatch},
+};
+use eew_products::{
+    grid::Grid,
+    ground_motion::{CellQuality, GroundMotionGrid, ProductKind},
+};
+use eew_viz::{
+    format,
+    inspect::{CellValue, Inspection, ProductRow, StationRow, compass},
+    keymap::{Group, bindings_in},
+    layers::{Basis, Layer, LayerSet},
+    layout::rhythm,
+    legend::{Legend, Surface},
+    map::{Projection, SCALE_TICK_PX, ScaleBar, graticule_lines},
+    ramp::Measure,
+    tokens::{neutral, status},
+};
+use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
+
+/// Renders the layer control, section 6.4.
+///
+/// Each row carries the layer's basis under its name. That subtitle is the
+/// reason this is a list of rows rather than a strip of checkboxes: a control
+/// that says only "P-wave field" invites the reader to treat a modelled curve
+/// and a measured value as the same class of claim, and the two are not.
+pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: ProductKind) {
+    for layer in Layer::all() {
+        let mut on = set.is_on(layer);
+        let basis = if layer == Layer::Field {
+            Basis::for_product(dominant)
+        } else {
+            layer.basis()
+        };
+
+        let response = ui
+            .horizontal(|ui| {
+                // The hue the layer paints, as a leading mark, so the row and
+                // the map agree before the reader reaches the legend.
+                let (mark, _) = ui.allocate_exact_size(egui::vec2(3.0, 26.0), egui::Sense::hover());
+                if let Some(hue) = layer.hue() {
+                    ui.painter().rect_filled(
+                        mark,
+                        0.0,
+                        theme::translucent(hue.colour(), if on { 1.0 } else { 0.35 }),
+                    );
+                }
+                ui.add_space(rhythm::LABEL_GAP);
+
+                let toggled = ui.checkbox(&mut on, "").changed();
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new(layer.label())
+                            .size(theme::BODY_PT)
+                            .color(paint(if on {
+                                neutral::TEXT_PRIMARY
+                            } else {
+                                neutral::TEXT_DISABLED
+                            })),
+                    );
+                    note(ui, basis.label());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(key) = layer.shortcut() {
+                        note(ui, &key.to_string());
+                    }
+                });
+                toggled
+            })
+            .inner;
+
+        if response {
+            set.set(layer, on);
+        }
+        ui.add_space(2.0);
+    }
+}
+
+/// Renders the generated legend, section 6.4.
+pub fn legend(ui: &mut Ui, legend: &Legend) {
+    if legend.sections.is_empty() {
+        note(ui, "No layers are drawn.");
+        return;
+    }
+    for entry in &legend.sections {
+        section(ui, &entry.title);
+        note(ui, entry.basis.label());
+        if let Some(domain) = &entry.domain {
+            note(
+                ui,
+                &format!(
+                    "{} to {} {}{}",
+                    trim_number(domain.low),
+                    trim_number(domain.high),
+                    domain.units,
+                    if domain.logarithmic {
+                        " \u{b7} logarithmic, fixed"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        ui.add_space(rhythm::LABEL_GAP);
+        for key in &entry.entries {
+            // A ramp is a scale the reader measures against, so it spans the
+            // panel with its endpoints beneath it. At swatch width its
+            // thirty-two stops were one pixel each and it read as a smear.
+            if matches!(key.swatch, eew_viz::legend::Swatch::Ramp { .. }) {
+                theme::wide_ramp(ui, &key.swatch, entry.domain.as_ref());
+                ui.label(
+                    RichText::new(&key.label)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_PRIMARY)),
+                );
+                if let Some(text) = &key.note {
+                    note(ui, text);
+                }
+                ui.add_space(rhythm::LABEL_GAP);
+                continue;
+            }
+            ui.horizontal(|ui| {
+                swatch(ui, &key.swatch);
+                ui.add_space(rhythm::CONTROL_GAP);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        RichText::new(&key.label)
+                            .size(theme::SMALL_PT)
+                            .color(paint(neutral::TEXT_PRIMARY)),
+                    );
+                    if let Some(text) = &key.note {
+                        note(ui, text);
+                    }
+                });
+            });
+            ui.add_space(2.0);
+        }
+    }
+}
+
+/// Formats a domain endpoint without trailing zeros.
+fn trim_number(value: f64) -> String {
+    if (value - value.round()).abs() < 1e-9 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Renders the inspector, section 8.2.
+///
+/// Reading order follows section 2.8 exactly: where, then what state, then
+/// what value, then how uncertain, then where it came from.
+pub fn inspector(ui: &mut Ui, inspection: Option<&Inspection>, surface: Measure) {
+    let Some(inspection) = inspection else {
+        section(ui, "Target");
+        note(ui, "Point at the map to inspect a cell.");
+        note(ui, "Click to hold it. Esc releases.");
+        return;
+    };
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("TARGET")
+                .size(theme::SMALL_PT)
+                .color(paint(neutral::TEXT_TERTIARY)),
+        );
+        note(ui, inspection.hold.label());
+    });
+    ui.add_space(rhythm::LABEL_GAP);
+
+    let target = &inspection.target;
+    field(
+        ui,
+        "Latitude",
+        &format::coordinate(target.location.latitude_deg()),
+    );
+    field(
+        ui,
+        "Longitude",
+        &format::coordinate(target.location.longitude_deg()),
+    );
+    field(ui, "Cell", &target.cell_id());
+    match (target.distance_km, target.azimuth_deg) {
+        (Some(distance), Some(azimuth)) => {
+            field(ui, "From source", &format::distance_km(Some(distance)));
+            field(
+                ui,
+                "Azimuth",
+                &format!("{azimuth:.0}\u{b0} {}", compass(azimuth)),
+            );
+        }
+        _ => field(ui, "From source", format::UNAVAILABLE),
+    }
+
+    section(ui, "Arrivals");
+    if inspection.arrivals.is_empty() {
+        note(ui, "No arrival field covers this cell.");
+    }
+    for row in &inspection.arrivals {
+        let phase = row.phase.label();
+        let arrived = row.state == format::Arrival::Arrived;
+        field_coloured(
+            ui,
+            phase,
+            &row.state.render(phase),
+            if arrived {
+                neutral::TEXT_SECONDARY
+            } else {
+                neutral::TEXT_PRIMARY
+            },
+        );
+        let window = format!(
+            "{:.2}\u{2013}{:.2} s \u{b7} width {:.2} s",
+            row.earliest_s,
+            row.latest_s,
+            row.interval_s()
+        );
+        note(ui, &window);
+        match &row.controlling_patch {
+            Some(patch) => note(ui, &format!("controlling patch {patch}")),
+            None => note(ui, "no controlling patch recorded"),
+        }
+        if row.extrapolated {
+            ui.horizontal(|ui| chip(ui, "extrapolated", Tone::Warn));
+        }
+        ui.add_space(rhythm::LABEL_GAP);
+    }
+
+    section(ui, "Products at this cell");
+    note(
+        ui,
+        "Every kind is listed. An empty row means that kind produced nothing.",
+    );
+    ui.add_space(rhythm::LABEL_GAP);
+    for row in &inspection.products {
+        product_row(ui, row);
+    }
+
+    if let Some(station) = &inspection.station {
+        section(ui, "Station");
+        station_detail(ui, station, surface);
+    }
+
+    section(ui, "Provenance");
+    ui.horizontal(|ui| {
+        chip(ui, &inspection.qualification.replace('_', " "), Tone::Warn);
+    });
+    ui.add_space(rhythm::LABEL_GAP);
+    for entry in &inspection.provenance {
+        field(ui, &entry.name, &entry.value);
+        if let Some(full) = &entry.full {
+            note(ui, full);
+        }
+    }
+}
+
+fn product_row(ui: &mut Ui, row: &ProductRow) {
+    let title = row.kind.label().replace('_', " ");
+    let Some(present) = row.availability.present() else {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_DISABLED)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    chip(ui, "not produced", Tone::Quiet);
+                });
+            });
+        });
+        ui.add_space(2.0);
+        return;
+    };
+
+    let frame = egui::Frame::NONE
+        .fill(paint(if present.dominant {
+            neutral::SELECTION_BG
+        } else {
+            neutral::SURFACE_2
+        }))
+        .stroke(egui::Stroke::new(
+            rhythm::HAIRLINE,
+            paint(if present.dominant {
+                neutral::ACCENT
+            } else {
+                neutral::HAIRLINE
+            }),
+        ))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::same(8));
+
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(title)
+                    .size(theme::SMALL_PT)
+                    .color(paint(neutral::TEXT_PRIMARY)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if present.review_only {
+                    chip(ui, "review only", Tone::Fail);
+                }
+                if present.dominant {
+                    chip(ui, "on map", Tone::Info);
+                }
+            });
+        });
+        ui.add_space(rhythm::LABEL_GAP);
+
+        match present.value {
+            CellValue::Reported { value, sigma_ln } => {
+                field(
+                    ui,
+                    &present.measure,
+                    &format!("{value:.2} {}", present.units),
+                );
+                field(ui, "sigma ln", &format!("{sigma_ln:.2}"));
+            }
+            CellValue::Withheld { quality } => {
+                field_coloured(
+                    ui,
+                    &present.measure,
+                    format::UNAVAILABLE,
+                    neutral::TEXT_TERTIARY,
+                );
+                note(ui, &format!("withheld \u{2014} {}", quality_word(quality)));
+            }
+        }
+        field(ui, "Support", &present.support_count.to_string());
+        field(ui, "Age", &format::age(present.age_s));
+        ui.horizontal(|ui| {
+            if present.extrapolated {
+                chip(ui, "extrapolated", Tone::Warn);
+            }
+            if present.support_count == 0 {
+                chip(ui, "no support", Tone::Warn);
+            }
+        });
+        note(ui, &present.product_id);
+    });
+    ui.add_space(2.0);
+}
+
+const fn quality_word(quality: CellQuality) -> &'static str {
+    match quality {
+        CellQuality::Ok => "reported",
+        CellQuality::Missing => "no value at this cell",
+        CellQuality::Unsupported => "outside the model's supported region",
+    }
+}
+
+fn station_detail(ui: &mut Ui, station: &StationRow, surface: Measure) {
+    field(ui, "Station", &station.station_id);
+    field(
+        ui,
+        &station.measure,
+        &format!("{:.2} {}", station.value, station.units),
+    );
+    field(ui, "sigma ln", &format!("{:.2}", station.sigma_ln));
+    field(ui, "Age", &format::age(station.age_s));
+    field(
+        ui,
+        "From cell",
+        &format::distance_km(Some(station.distance_km)),
+    );
+    note(ui, &station.component);
+    ui.horizontal(|ui| {
+        chip(
+            ui,
+            &station.quality,
+            if station.quality == "ok" {
+                Tone::Ok
+            } else {
+                Tone::Warn
+            },
+        );
+        if station.clipped {
+            chip(ui, "clipped", Tone::Fail);
+        }
+        // Section 6.3: a station only shares the field's colour scale when it
+        // reports the same measure, so the panel states which case this is.
+        if !measure_matches(&station.measure, surface) {
+            chip(ui, "different measure", Tone::Warn);
+        }
+    });
+    note(ui, &station.observation_id);
+}
+
+fn measure_matches(label: &str, measure: Measure) -> bool {
+    let expected = match measure {
+        Measure::Pga => "PGA",
+        Measure::Pgv => "PGV",
+    };
+    label.eq_ignore_ascii_case(expected)
+}
+
+/// Renders the status rail, section 8.1.
+pub fn status_rail(ui: &mut Ui, bundled: &scenario::Bundled, clock_s: f64) {
+    section(ui, "Pipeline");
+    for stage in [
+        "Acquisition",
+        "Admission",
+        "Continuity",
+        "DSP",
+        "Detection",
+        "Association",
+        "Products",
+    ] {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(stage)
+                    .size(theme::SMALL_PT)
+                    .color(paint(neutral::TEXT_SECONDARY)),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                note(ui, "not implemented");
+            });
+        });
+    }
+
+    section(ui, "Events");
+    note(ui, "No event hypotheses. The detector is not built.");
+
+    section(ui, "Scenario");
+    field(ui, "Name", scenario::NAME);
+    field(ui, "Clock", &format::replay_clock(clock_s));
+    field(
+        ui,
+        "Cells",
+        &format!(
+            "{}\u{d7}{}",
+            bundled.grid().rows(),
+            bundled.grid().columns()
+        ),
+    );
+    field(ui, "Patches", &bundled.patches().len().to_string());
+    field(ui, "Stations", &bundled.stations().len().to_string());
+    match bundled.hypocenter() {
+        Some(source) => {
+            field(ui, "Hypocentre", &format::coordinate(source.latitude_deg()));
+            field(ui, "", &format::coordinate(source.longitude_deg()));
+            field(ui, "Depth", &format::distance_km(Some(source.depth_km())));
+        }
+        None => field(ui, "Hypocentre", format::UNAVAILABLE),
+    }
+
+    section(ui, "Dominant product");
+    let motion = bundled.motion();
+    field(ui, "Kind", &motion.product_kind.label().replace('_', " "));
+    field(ui, "Measure", &motion.measure);
+    field(ui, "Model", &motion.model_id);
+    ui.horizontal(|ui| {
+        chip(ui, &motion.qualification.replace('_', " "), Tone::Warn);
+    });
+    note(
+        ui,
+        "A project-authored synthetic relation with no regional validity.",
+    );
+}
+
+/// Renders the shortcut overlay, section 9.
+///
+/// Built from `keymap::BINDINGS`, which is also what the dispatcher matches
+/// on, so a key shown here is a key that works.
+pub fn shortcuts(ui: &mut Ui) {
+    for group in Group::all() {
+        section(ui, group.label());
+        for binding in bindings_in(group) {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    egui::vec2(72.0, ui.spacing().interact_size.y),
+                    egui::Label::new(
+                        RichText::new(binding.keys)
+                            .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                            .color(paint(neutral::ACCENT)),
+                    ),
+                );
+                ui.label(
+                    RichText::new(binding.description)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_SECONDARY)),
+                );
+            });
+        }
+    }
+}
+
+/// The product identity chip drawn over the map's top-right corner, section 6.4.
+///
+/// Persistent, so the dominant surface is never ambiguous.
+pub fn identity_chip(ui: &mut Ui, motion: &GroundMotionGrid, measure: Measure, surface: Surface) {
+    let scale = match surface {
+        Surface::Field(_) => measure.units(),
+        Surface::Intensity => "MMI",
+    };
+    egui::Frame::NONE
+        .fill(paint(neutral::SURFACE_2))
+        .stroke(egui::Stroke::new(
+            rhythm::HAIRLINE,
+            paint(neutral::BORDER_STRONG),
+        ))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(motion.product_kind.label().replace('_', " ").to_uppercase())
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_PRIMARY)),
+                );
+                note(ui, "\u{b7}");
+                ui.label(
+                    RichText::new(format!("{} {scale}", motion.measure))
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_SECONDARY)),
+                );
+                note(ui, "\u{b7}");
+                chip(ui, &motion.qualification.replace('_', " "), Tone::Warn);
+            });
+        });
+}
+
+/// The persistent corner watermark, section 6.4.
+///
+/// Backed rather than bare: `text-tertiary` over a hot field falls under every
+/// contrast floor in section 5.1, and a claim boundary that cannot be read is
+/// not a claim boundary.
+pub fn watermark(ui: &mut Ui) {
+    egui::Frame::NONE
+        .fill(theme::translucent(neutral::CANVAS, 0.72))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("EXPERIMENTAL")
+                    .size(10.0)
+                    .color(paint(neutral::TEXT_SECONDARY)),
+            );
+        });
+}
+
+/// Labels the scale bar the scene drew, section 6.4.
+///
+/// The bar's geometry is in the scene so golden frames cover it; only the
+/// number is added here, positioned from what the renderer reported rather
+/// than from a second calculation of the same thing.
+pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
+    let text = if bar.length_km >= 1.0 {
+        format!("{:.0} km", bar.length_km)
+    } else {
+        format!("{:.1} km", bar.length_km)
+    };
+    let anchor = egui::pos2(
+        bar.left + bar.pixels / 2.0,
+        bar.baseline - SCALE_TICK_PX - 2.0,
+    );
+    let galley = painter.layout_no_wrap(
+        text,
+        FontId::new(10.0, FontFamily::Monospace),
+        paint(neutral::TEXT_PRIMARY),
+    );
+    let box_rect = egui::Rect::from_center_size(
+        egui::pos2(anchor.x, anchor.y - galley.size().y / 2.0),
+        galley.size() + egui::vec2(6.0, 2.0),
+    );
+    painter.rect_filled(
+        box_rect,
+        egui::CornerRadius::same(2),
+        theme::translucent(neutral::CANVAS, 0.72),
+    );
+    painter.galley(
+        egui::pos2(
+            box_rect.center().x - galley.size().x / 2.0,
+            box_rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        paint(neutral::TEXT_PRIMARY),
+    );
+}
+
+/// Labels the graticule at the map's edges, section 6.4.
+///
+/// The lines come from `map::graticule_lines`, the same list the scene draws
+/// from, so a label can never name a parallel the map did not draw.
+///
+/// `reserved_right` is the width kept clear at the top right for the product
+/// identity chip.
+pub fn graticule_labels(
+    painter: &egui::Painter,
+    projection: &Projection,
+    grid: &Grid,
+    viewport: egui::Rect,
+    reserved_right: f32,
+) {
+    let (parallels, meridians) = graticule_lines(grid);
+    let font = FontId::new(10.0, FontFamily::Monospace);
+
+    for latitude in parallels {
+        let point = projection.project(latitude, grid.min_longitude_deg());
+        if point.y < viewport.top() + 8.0 || point.y > viewport.bottom() - 8.0 {
+            continue;
+        }
+        edge_label(
+            painter,
+            egui::pos2(viewport.left() + 4.0, point.y),
+            egui::Align2::LEFT_CENTER,
+            &format::graticule_label(latitude, format::Axis::Latitude),
+            font.clone(),
+        );
+    }
+    for longitude in meridians {
+        let point = projection.project(grid.min_latitude_deg(), longitude);
+        // Skipped rather than drawn behind the chip: a label half-covered by an
+        // opaque panel reads as clutter, and the graticule line itself still
+        // shows where the meridian runs.
+        if point.x < viewport.left() + 24.0 || point.x > viewport.right() - reserved_right {
+            continue;
+        }
+        edge_label(
+            painter,
+            egui::pos2(point.x, viewport.top() + 4.0),
+            egui::Align2::CENTER_TOP,
+            &format::graticule_label(longitude, format::Axis::Longitude),
+            font.clone(),
+        );
+    }
+}
+
+fn edge_label(
+    painter: &egui::Painter,
+    position: egui::Pos2,
+    align: egui::Align2,
+    text: &str,
+    font: FontId,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, paint(neutral::TEXT_SECONDARY));
+    let rect = align.anchor_size(position, galley.size() + egui::vec2(5.0, 1.0));
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(2),
+        theme::translucent(neutral::CANVAS, 0.72),
+    );
+    painter.galley(
+        egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        paint(neutral::TEXT_SECONDARY),
+    );
+}
+
+/// A one-line summary of what the map is currently claiming.
+pub fn map_footnote(ui: &mut Ui, layers: &LayerSet) {
+    let hidden: Vec<&str> = Layer::all()
+        .into_iter()
+        .filter(|layer| !layers.is_on(*layer))
+        .map(Layer::label)
+        .collect();
+    if hidden.is_empty() {
+        return;
+    }
+    // Section 2.5 applies to the controls too: a reader who has switched a
+    // layer off must be able to see that the map is now incomplete, or the
+    // absence reads as the data's absence.
+    ui.label(
+        RichText::new(format!("Hidden: {}", hidden.join(", ")))
+            .size(10.0)
+            .color(paint(status::WARN)),
+    );
+}
+
+/// A horizontal rule, re-exported so views need only import this module.
+pub fn separator(ui: &mut Ui) {
+    rule(ui);
+}

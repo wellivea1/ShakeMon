@@ -89,7 +89,14 @@ pub mod map {
     /// P phase: fronts, bands, labels.
     pub const PHASE_P: Rgb = hex!(0x41C6F2);
     /// S phase: fronts, bands, labels.
-    pub const PHASE_S: Rgb = hex!(0xFFB454);
+    ///
+    /// Violet, not the amber this started as. The amber measured 3.05 delta-E
+    /// from the field ramp at t = 0.88 — indistinguishable — so an S front
+    /// crossing a strongly shaken region kept its dash but lost its identity as
+    /// a colour. The field ramp is a warm monotonic-lightness family by
+    /// construction (section 5.4), which is what makes a cool hue permanently
+    /// safe here rather than safe by coincidence.
+    pub const PHASE_S: Rgb = hex!(0xB287FF);
     /// Rupture patches.
     pub const RUPTURE: Rgb = hex!(0xF0454F);
     /// Hypocentre marker and pin brackets.
@@ -165,7 +172,7 @@ mod tests {
         assert_eq!(neutral::CANVAS.to_hex(), "#0C0F14");
         assert_eq!(neutral::TEXT_PRIMARY.to_hex(), "#E9EDF2");
         assert_eq!(map::PHASE_P.to_hex(), "#41C6F2");
-        assert_eq!(map::PHASE_S.to_hex(), "#FFB454");
+        assert_eq!(map::PHASE_S.to_hex(), "#B287FF");
         assert_eq!(map::RUPTURE.to_hex(), "#F0454F");
         assert_eq!(status::WARN.to_hex(), "#E3BE6A");
     }
@@ -256,6 +263,65 @@ mod tests {
             }
         }
     }
+
+    /// Section 5.3, the rule the amber S front violated: a budgeted hue has to
+    /// be distinguishable from the *field ramp* too, not only from the other
+    /// budgeted hues. The ramp is not in the budget, but it covers most of the
+    /// map, and a mark the same colour as the surface underneath it identifies
+    /// nothing.
+    ///
+    /// Two thresholds, because two classes of mark are at stake. A stroke is
+    /// two pixels wide and its identity *is* its colour, so it must clear the
+    /// ramp outright. A cased area mark carries a dark boundary on every side
+    /// and is placed by geometry the ramp never produces, so it needs only to
+    /// avoid being the same colour.
+    #[test]
+    fn budgeted_hues_clear_the_field_ramp() {
+        for hue in MapHue::all() {
+            let closest = (0..=200)
+                .map(|step| {
+                    delta_e76(
+                        hue.colour(),
+                        crate::ramp::field_colour(f64::from(step) / 200.0),
+                    )
+                })
+                .fold(f64::MAX, f64::min);
+            let floor = match hue {
+                // Drawn as area, cased on all sides, on the fault trace.
+                MapHue::Rupture => AREA_HUE_RAMP_FLOOR,
+                MapHue::PhaseP | MapHue::PhaseS | MapHue::Marker => STROKE_HUE_RAMP_FLOOR,
+            };
+            assert!(
+                closest >= floor,
+                "{hue:?} comes within {closest:.2} delta-E of the field ramp, floor {floor}"
+            );
+        }
+    }
+
+    /// The same rule against the stepped intensity classes, which are the other
+    /// surface a dominant product can paint.
+    #[test]
+    fn budgeted_hues_clear_the_intensity_classes() {
+        for hue in MapHue::all() {
+            let closest = crate::ramp::mmi_legend()
+                .into_iter()
+                .map(|(_, colour)| delta_e76(hue.colour(), colour))
+                .fold(f64::MAX, f64::min);
+            let floor = match hue {
+                MapHue::Rupture => AREA_HUE_RAMP_FLOOR,
+                MapHue::PhaseP | MapHue::PhaseS | MapHue::Marker => STROKE_HUE_RAMP_FLOOR,
+            };
+            assert!(
+                closest >= floor,
+                "{hue:?} comes within {closest:.2} delta-E of an intensity class, floor {floor}"
+            );
+        }
+    }
+
+    /// Minimum separation between a stroked mark's hue and any surface colour.
+    const STROKE_HUE_RAMP_FLOOR: f64 = 25.0;
+    /// Minimum separation for a cased area mark, which geometry also identifies.
+    const AREA_HUE_RAMP_FLOOR: f64 = 10.0;
 
     /// Every phase hue must be legible against its own casing.
     #[test]

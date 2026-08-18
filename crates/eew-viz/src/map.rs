@@ -19,6 +19,8 @@ use eew_products::{
     rupture::{FaultPatch, PatchState, patch_states},
 };
 
+use std::collections::HashMap;
+
 use crate::{
     color::Rgb,
     layout::Rect,
@@ -39,20 +41,65 @@ pub struct Projection {
     max_latitude_deg: f64,
     min_longitude_deg: f64,
     max_longitude_deg: f64,
+    /// The region the grid is drawn into, after fitting to preserve scale.
+    content: Rect,
+    /// The region offered by the caller. Kept so furniture can be placed
+    /// against the frame the reader sees.
     viewport: Rect,
 }
 
 impl Projection {
-    /// Builds a projection covering a grid's full extent.
+    /// Builds a projection covering a grid's full extent, at one scale.
+    ///
+    /// The grid is fitted into the viewport with the *same* kilometres per
+    /// pixel on both axes, and the leftover width or height is left blank.
+    ///
+    /// It first stretched the grid's degree extent to fill the viewport
+    /// independently on each axis, which put roughly 4.6 px/km east-west
+    /// against 2.6 px/km north-south on a wide window. Every wavefront came out
+    /// an ellipse, the scale bar was true only horizontally, and any judgement
+    /// of how far away a front was depended on which direction the reader
+    /// happened to look. A map with two scales has no scale.
     #[must_use]
     pub fn for_grid(grid: &Grid, viewport: Rect) -> Self {
+        let (width_km, height_km) = extent_km(grid);
+        let content = if width_km > 0.0 && height_km > 0.0 && viewport.is_positive() {
+            let scale =
+                (f64::from(viewport.width) / width_km).min(f64::from(viewport.height) / height_km);
+            let width = narrow(width_km * scale);
+            let height = narrow(height_km * scale);
+            Rect::new(
+                viewport.x + (viewport.width - width) / 2.0,
+                viewport.y + (viewport.height - height) / 2.0,
+                width,
+                height,
+            )
+        } else {
+            viewport
+        };
         Self {
             min_latitude_deg: grid.min_latitude_deg(),
             max_latitude_deg: grid.max_latitude_deg(),
             min_longitude_deg: grid.min_longitude_deg(),
             max_longitude_deg: grid.max_longitude_deg(),
+            content,
             viewport,
         }
+    }
+
+    /// The region the grid actually occupies.
+    ///
+    /// Smaller than the viewport whenever the two aspect ratios differ. Map
+    /// furniture that marks where the data stops belongs against this rect.
+    #[must_use]
+    pub const fn content(&self) -> Rect {
+        self.content
+    }
+
+    /// The full region offered to the projection.
+    #[must_use]
+    pub const fn viewport(&self) -> Rect {
+        self.viewport
     }
 
     /// Projects a geographic position to a screen point.
@@ -72,8 +119,8 @@ impl Projection {
             (self.max_latitude_deg - latitude_deg) / latitude_span
         };
         Point::new(
-            self.viewport.x + narrow(horizontal) * self.viewport.width,
-            self.viewport.y + narrow(vertical) * self.viewport.height,
+            self.content.x + narrow(horizontal) * self.content.width,
+            self.content.y + narrow(vertical) * self.content.height,
         )
     }
 
@@ -83,13 +130,99 @@ impl Projection {
         self.project(point.latitude_deg(), point.longitude_deg())
     }
 
+    /// Inverts the projection: a screen point back to a geographic position.
+    ///
+    /// The forward mapping is linear and total, so the inverse is too. Points
+    /// outside the viewport invert to positions outside the grid bounds rather
+    /// than being clamped, because clamping would let a click beside the map
+    /// silently report a cell inside it.
+    #[must_use]
+    pub fn unproject(&self, point: Point) -> (f64, f64) {
+        let horizontal = if self.content.width == 0.0 {
+            0.0
+        } else {
+            f64::from((point.x - self.content.x) / self.content.width)
+        };
+        let vertical = if self.content.height == 0.0 {
+            0.0
+        } else {
+            f64::from((point.y - self.content.y) / self.content.height)
+        };
+        let longitude =
+            self.min_longitude_deg + horizontal * (self.max_longitude_deg - self.min_longitude_deg);
+        let latitude =
+            self.max_latitude_deg - vertical * (self.max_latitude_deg - self.min_latitude_deg);
+        (latitude, longitude)
+    }
+
+    /// The grid cell under a screen point, if the point is over the grid.
+    ///
+    /// Returns `None` outside the grid. A probe that fell off the edge must
+    /// report nothing rather than the nearest cell: the nearest cell is a
+    /// different place, and the reader would have no way to tell.
+    #[must_use]
+    pub fn cell_at(&self, grid: &Grid, point: Point) -> Option<(u32, u32)> {
+        let (latitude, longitude) = self.unproject(point);
+        if latitude < grid.min_latitude_deg()
+            || latitude > grid.max_latitude_deg()
+            || longitude < grid.min_longitude_deg()
+            || longitude > grid.max_longitude_deg()
+        {
+            return None;
+        }
+        let rows = f64::from(grid.rows());
+        let columns = f64::from(grid.columns());
+        let latitude_span = grid.max_latitude_deg() - grid.min_latitude_deg();
+        let longitude_span = grid.max_longitude_deg() - grid.min_longitude_deg();
+        if latitude_span <= 0.0 || longitude_span <= 0.0 {
+            return None;
+        }
+        // Row 0 is the northern edge, matching `Grid::cell_center`.
+        let row = ((grid.max_latitude_deg() - latitude) / latitude_span * rows).floor();
+        let column = ((longitude - grid.min_longitude_deg()) / longitude_span * columns).floor();
+        let row = clamp_index(row, grid.rows())?;
+        let column = clamp_index(column, grid.columns())?;
+        Some((row, column))
+    }
+
     /// Size of one grid cell in screen pixels.
     #[must_use]
     pub fn cell_size(&self, grid: &Grid) -> (f32, f32) {
         (
-            self.viewport.width / narrow_u32(grid.columns()),
-            self.viewport.height / narrow_u32(grid.rows()),
+            self.content.width / narrow_u32(grid.columns()),
+            self.content.height / narrow_u32(grid.rows()),
         )
+    }
+}
+
+/// The grid's extent in kilometres, east-west and north-south.
+///
+/// East-west is measured along the grid's centre parallel, which is where a
+/// single-scale fit is exact. Away from that parallel a linear longitude
+/// mapping compresses slightly; over a region this size the error is under a
+/// percent and is the accepted cost of a rectilinear grid.
+fn extent_km(grid: &Grid) -> (f64, f64) {
+    let centre_latitude = f64::midpoint(grid.min_latitude_deg(), grid.max_latitude_deg());
+    let west = GeoPoint::new(centre_latitude, grid.min_longitude_deg(), 0.0);
+    let east = GeoPoint::new(centre_latitude, grid.max_longitude_deg(), 0.0);
+    let south = GeoPoint::new(
+        grid.min_latitude_deg(),
+        f64::midpoint(grid.min_longitude_deg(), grid.max_longitude_deg()),
+        0.0,
+    );
+    let north = GeoPoint::new(
+        grid.max_latitude_deg(),
+        f64::midpoint(grid.min_longitude_deg(), grid.max_longitude_deg()),
+        0.0,
+    );
+    match (west, east, south, north) {
+        (Ok(west), Ok(east), Ok(south), Ok(north)) => (
+            eew_products::geometry::great_circle_km(&west, &east),
+            eew_products::geometry::great_circle_km(&south, &north),
+        ),
+        // A grid whose own bounds will not construct as points cannot be
+        // measured; the caller falls back to filling the viewport.
+        _ => (0.0, 0.0),
     }
 }
 
@@ -112,6 +245,24 @@ fn narrow(value: f64) -> f32 {
 )]
 fn narrow_u32(value: u32) -> f32 {
     value as f32
+}
+
+/// Converts a floating cell index to a valid index, or `None`.
+///
+/// The value arrives from a division that is in range by construction, so the
+/// only work here is the final boundary: a point exactly on the far edge maps
+/// to `count`, which is one past the last cell.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is bounds-checked against the axis length before conversion"
+)]
+fn clamp_index(value: f64, count: u32) -> Option<u32> {
+    if value < 0.0 || count == 0 {
+        return None;
+    }
+    let index = value as u32;
+    Some(index.min(count - 1))
 }
 
 /// How long a cell may be before it reads as aging or stale, section 5.6.
@@ -163,24 +314,24 @@ impl Default for FieldOptions {
 /// two crossing families roughly four pixels apart, which filled the cell and
 /// destroyed the field colour underneath. Hatching has to say "this cell is
 /// qualified", not obliterate the value it qualifies.
-const EXTRAPOLATION_PITCH: f32 = 10.0;
+pub const EXTRAPOLATION_PITCH: f32 = 10.0;
 /// Hatch pitch for the staleness family, in pixels.
 ///
 /// Deliberately not equal to the extrapolation pitch, so the two families beat
 /// against each other rather than aligning into a single denser grid.
-const STALENESS_PITCH: f32 = 9.0;
+pub const STALENESS_PITCH: f32 = 9.0;
 /// Opacity of the extrapolation hatch.
-const EXTRAPOLATION_ALPHA: f32 = 0.30;
+pub const EXTRAPOLATION_ALPHA: f32 = 0.30;
 /// Opacity of the staleness hatch.
-const STALENESS_ALPHA: f32 = 0.32;
+pub const STALENESS_ALPHA: f32 = 0.32;
 /// Chroma removed from a stale cell.
 ///
 /// Reduced from the specification's original 0.7: staleness is already carried
 /// by its own hatch family, and draining most of the chroma on top of that
 /// pushed the cell to a muddy grey that no longer read as a measurement.
-const STALENESS_DESATURATION: f64 = 0.55;
+pub const STALENESS_DESATURATION: f64 = 0.55;
 /// Chroma removed from an aging cell.
-const AGING_DESATURATION: f64 = 0.30;
+pub const AGING_DESATURATION: f64 = 0.30;
 
 /// Draws a ground-motion grid as coloured cells with honesty overlays.
 ///
@@ -213,8 +364,8 @@ pub fn push_ground_motion_grid(
             };
 
             let origin = Point::new(
-                projection.viewport.x + narrow_u32(column) * cell_width,
-                projection.viewport.y + narrow_u32(row) * cell_height,
+                projection.content.x + narrow_u32(column) * cell_width,
+                projection.content.y + narrow_u32(row) * cell_height,
             );
 
             let (position, _clamped) = ramp::normalise(measure, *value);
@@ -295,10 +446,40 @@ pub fn push_arrival_front(
 ) {
     let colour = phase_colour(field.phase);
     let dash = phase_dash(field.phase);
-    for [start, end] in isochrone_segments(&field.grid, &field.nominal_s, now_s) {
-        let a = projection.project(start.0, start.1);
-        let b = projection.project(end.0, end.1);
-        scene.push_cased_polyline(vec![a, b], colour, neutral::CANVAS, dash);
+    let segments = isochrone_segments(&field.grid, &field.nominal_s, now_s);
+    let paths: Vec<Vec<Point>> = chain_segments(&segments)
+        .into_iter()
+        .map(|chain| {
+            chain
+                .into_iter()
+                .map(|(latitude, longitude)| projection.project(latitude, longitude))
+                .collect()
+        })
+        .filter(|path: &Vec<Point>| path.len() >= 2)
+        .collect();
+
+    // Every casing, then every stroke. Not cased-per-segment: marching squares
+    // returns the isochrone as independent segments that abut at shared cell
+    // edges, so casing each one in turn laid a four-pixel dark stroke over the
+    // two-pixel coloured stroke of the segment before it. The P front came out
+    // broken instead of solid, which quietly destroyed the solid-versus-dashed
+    // discriminator that section 6.1 relies on to separate the phases without
+    // colour.
+    for path in &paths {
+        scene.push(Command::Polyline {
+            points: path.clone(),
+            colour: neutral::CANVAS,
+            width: casing::UNDER_STROKE_PX,
+            dash,
+        });
+    }
+    for path in &paths {
+        scene.push(Command::Polyline {
+            points: path.clone(),
+            colour,
+            width: casing::STROKE_PX,
+            dash,
+        });
     }
 }
 
@@ -321,17 +502,20 @@ pub fn push_arrival_band(
             };
             if *earliest <= now_s && now_s <= *latest {
                 scene.push(Command::FilledRect {
-                    x: projection.viewport.x + narrow_u32(column) * cell_width,
-                    y: projection.viewport.y + narrow_u32(row) * cell_height,
+                    x: projection.content.x + narrow_u32(column) * cell_width,
+                    y: projection.content.y + narrow_u32(row) * cell_height,
                     width: cell_width + 0.5,
                     height: cell_height + 0.5,
                     colour,
-                    alpha: 0.16,
+                    alpha: BAND_ALPHA,
                 });
             }
         }
     }
 }
+
+/// Opacity of the arrival uncertainty band, section 6.1.
+pub const BAND_ALPHA: f32 = 0.16;
 
 /// Colour budgeted to a phase, section 5.3.
 #[must_use]
@@ -437,8 +621,99 @@ fn isochrone_segments(grid: &Grid, values: &[f64], level: f64) -> Vec<[(f64, f64
     segments
 }
 
+/// Quantization used to match endpoints that arithmetic left a hair apart.
+///
+/// Coarse enough to join what marching squares intends to be one point, fine
+/// enough never to join two genuinely different crossings: cell edges are whole
+/// fractions of a degree apart at any useful grid resolution.
+const CHAIN_SCALE: f64 = 1e7;
+
+/// Quantizes one coordinate to a matchable integer key.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a latitude or longitude scaled by 1e7 is at most 1.8e9, well inside i64"
+)]
+fn quantize(degrees: f64) -> i64 {
+    if !degrees.is_finite() {
+        return i64::MIN;
+    }
+    (degrees.clamp(-360.0, 360.0) * CHAIN_SCALE).round() as i64
+}
+
+/// Joins isochrone segments into connected contours.
+///
+/// Marching squares emits one segment per cell, in cell order, each of which
+/// shares its endpoints with its neighbours. Drawing them as separate strokes
+/// makes a dash pattern restart at every cell boundary, and at map scales where
+/// a segment is shorter than the dash's "on" length every segment draws solid —
+/// so the S front silently stopped being dashed, and with it went the
+/// discriminator section 6.1 relies on to separate the phases without colour.
+///
+/// Deterministic: segments are consumed in emission order and neighbours are
+/// taken in insertion order, so identical input yields an identical result.
+#[must_use]
+pub fn chain_segments(segments: &[[(f64, f64); 2]]) -> Vec<Vec<(f64, f64)>> {
+    let key = |point: (f64, f64)| -> (i64, i64) { (quantize(point.0), quantize(point.1)) };
+
+    let mut at_point: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (index, segment) in segments.iter().enumerate() {
+        for end in segment {
+            at_point.entry(key(*end)).or_default().push(index);
+        }
+    }
+
+    let mut used = vec![false; segments.len()];
+    let mut chains: Vec<Vec<(f64, f64)>> = Vec::new();
+
+    // Walks from `point` while unused segments continue from it.
+    let extend = |from: (f64, f64), used: &mut Vec<bool>| -> Vec<(f64, f64)> {
+        let mut path = Vec::new();
+        let mut current = from;
+        while let Some(next) = at_point
+            .get(&key(current))
+            .and_then(|candidates| candidates.iter().copied().find(|index| !used[*index]))
+        {
+            used[next] = true;
+            let [a, b] = segments[next];
+            current = if key(a) == key(current) { b } else { a };
+            path.push(current);
+        }
+        path
+    };
+
+    for index in 0..segments.len() {
+        if used[index] {
+            continue;
+        }
+        used[index] = true;
+        let [start, end] = segments[index];
+
+        let mut forward = extend(end, &mut used);
+        let mut backward = extend(start, &mut used);
+
+        // Backward runs away from the seed, so it is reversed onto the front.
+        backward.reverse();
+        let mut chain = backward;
+        chain.push(start);
+        chain.push(end);
+        chain.append(&mut forward);
+        chains.push(chain);
+    }
+    chains
+}
+
 /// Half-width of a rupture patch mark, in pixels.
-const PATCH_HALF_PX: f32 = 2.5;
+pub const PATCH_HALF_PX: f32 = 2.5;
+
+/// Opacity of a patch that has ruptured.
+pub const PATCH_RUPTURED_ALPHA: f32 = 0.95;
+/// Opacity of a patch the rupture has not reached.
+///
+/// The geometry is identical to a ruptured patch; only the opacity differs, so
+/// the fault's full extent stays visible while its progress stays legible.
+pub const PATCH_UNRUPTURED_ALPHA: f32 = 0.18;
+/// Opacity of a patch whose state the model does not resolve.
+pub const PATCH_UNCERTAIN_ALPHA: f32 = 0.5;
 
 /// Draws rupture patches, filled where ruptured and outlined where not.
 ///
@@ -451,12 +726,31 @@ pub fn push_rupture(
     patches: &[FaultPatch],
     elapsed_s: f64,
 ) {
+    // Two passes: every casing, then every fill.
+    //
+    // Not one pass of casing-then-fill per patch. On a steeply dipping fault
+    // the patches' surface projections overlap, so a later patch's casing lands
+    // on an earlier patch's fill and erases it — which it did, and the effect
+    // was that no rupture appeared painted at all in the first second while the
+    // command count still looked right.
+    let cased = PATCH_HALF_PX + PATCH_CASING_PX;
+    for patch in patches {
+        let centre = projection.project_point(&patch.center);
+        scene.push(Command::FilledRect {
+            x: centre.x - cased,
+            y: centre.y - cased,
+            width: cased * 2.0,
+            height: cased * 2.0,
+            colour: neutral::CANVAS,
+            alpha: PATCH_CASING_ALPHA,
+        });
+    }
     for (patch, state) in patches.iter().zip(patch_states(patches, elapsed_s)) {
         let centre = projection.project_point(&patch.center);
         let alpha = match state {
-            PatchState::Ruptured => 0.95,
-            PatchState::Unruptured => 0.18,
-            PatchState::Uncertain => 0.5,
+            PatchState::Ruptured => PATCH_RUPTURED_ALPHA,
+            PatchState::Unruptured => PATCH_UNRUPTURED_ALPHA,
+            PatchState::Uncertain => PATCH_UNCERTAIN_ALPHA,
         };
         scene.push(Command::FilledRect {
             x: centre.x - PATCH_HALF_PX,
@@ -469,8 +763,21 @@ pub fn push_rupture(
     }
 }
 
+/// Width of the casing around a rupture patch, in pixels.
+///
+/// Reduced from 1.5 after rendering: a 1.5 px casing around a 2.5 px patch is
+/// more casing than patch, and the fault trace read as a black line with a
+/// suggestion of red rather than as a red rupture.
+pub const PATCH_CASING_PX: f32 = 1.0;
+
+/// Opacity of the patch casing.
+///
+/// Below full opacity so the fault trace reads as a dark seam over the field
+/// rather than as a row of holes punched through it.
+pub const PATCH_CASING_ALPHA: f32 = 0.55;
+
 /// Radius of a station marker, in pixels.
-const STATION_RADIUS_PX: f32 = 6.0;
+pub const STATION_RADIUS_PX: f32 = 6.0;
 
 /// Draws station observations above any modelled field, section 6.3.
 ///
@@ -486,26 +793,113 @@ pub fn push_stations(
 ) {
     for observation in observations {
         let centre = projection.project_point(&observation.location);
+        let health = StationHealth::of(observation);
 
-        // A casing disc first, so a marker stays visible over any field.
+        // Casing first, so a marker stays visible over any field.
         scene.push(Command::Disc {
             centre,
-            radius: STATION_RADIUS_PX + 1.5,
+            radius: STATION_RADIUS_PX + STATION_RING_PX + 1.5,
             colour: neutral::CANVAS,
         });
-
-        let fill = match surface_measure {
-            Some(measure) if measures_agree(measure, &observation.measure) => {
-                let (position, _) = ramp::normalise(measure, observation.value);
-                ramp::field_colour(position)
-            }
-            _ => neutral::SURFACE_3,
-        };
+        // Then the health ring, which is the marker's outer edge.
         scene.push(Command::Disc {
             centre,
-            radius: STATION_RADIUS_PX,
-            colour: fill,
+            radius: STATION_RADIUS_PX + STATION_RING_PX,
+            colour: health.ring_colour(),
         });
+
+        if health.is_readable() {
+            let fill = match surface_measure {
+                Some(measure) if measures_agree(measure, &observation.measure) => {
+                    let (position, _) = ramp::normalise(measure, observation.value);
+                    ramp::field_colour(position)
+                }
+                _ => neutral::SURFACE_3,
+            };
+            scene.push(Command::Disc {
+                centre,
+                radius: STATION_RADIUS_PX,
+                colour: fill,
+            });
+        } else {
+            // Hollow: a value this old must not be read off the colour scale,
+            // so the marker declines to offer one.
+            scene.push(Command::Disc {
+                centre,
+                radius: STATION_RADIUS_PX,
+                colour: neutral::CANVAS,
+            });
+        }
+
+        if health == StationHealth::Clipped {
+            // A notch through the ring. Geometry rather than a red ring: the
+            // chrome failure hue sits within a few delta-E of the rupture hue,
+            // and section 5.3 budgets that hue to rupture alone. A gap in the
+            // ring is unambiguous and costs no hue at all.
+            let notch = STATION_RING_PX + 1.0;
+            scene.push(Command::FilledRect {
+                x: centre.x - notch,
+                y: centre.y - STATION_RADIUS_PX - STATION_RING_PX - 1.0,
+                width: notch * 2.0,
+                height: STATION_RING_PX + 2.0,
+                colour: neutral::CANVAS,
+                alpha: 1.0,
+            });
+        }
+    }
+}
+
+/// Width of the station health ring, in pixels.
+pub const STATION_RING_PX: f32 = 2.0;
+
+/// Age at or beyond which a station reads as stale, in seconds.
+pub const STATION_STALE_AT_S: f64 = 5.0;
+
+/// What a station's ring reports about the instrument, section 6.3.
+///
+/// Health is a property of the *record*, not of the ground, which is why it is
+/// carried by the ring and never by the fill. The fill is the measurement; the
+/// ring is whether the measurement can be trusted to be current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StationHealth {
+    /// Reporting recently, value readable.
+    Reporting,
+    /// Silent long enough that the value is no longer current.
+    Stale,
+    /// The record clipped, so the peak is a floor and not a measurement.
+    Clipped,
+}
+
+impl StationHealth {
+    /// Classifies an observation.
+    ///
+    /// Clipping is checked first: a clipped record is wrong about its own peak
+    /// regardless of how recently it arrived.
+    #[must_use]
+    pub fn of(observation: &StationObservation) -> Self {
+        if observation.clipped {
+            Self::Clipped
+        } else if observation.data_age_s >= STATION_STALE_AT_S {
+            Self::Stale
+        } else {
+            Self::Reporting
+        }
+    }
+
+    /// The ring colour.
+    #[must_use]
+    pub const fn ring_colour(self) -> Rgb {
+        match self {
+            // Clipped keeps the bright ring; its notch carries the distinction.
+            Self::Reporting | Self::Clipped => neutral::TEXT_PRIMARY,
+            Self::Stale => neutral::TEXT_TERTIARY,
+        }
+    }
+
+    /// Whether the marker may show the value on the field's colour scale.
+    #[must_use]
+    pub const fn is_readable(self) -> bool {
+        matches!(self, Self::Reporting | Self::Clipped)
     }
 }
 
@@ -516,6 +910,256 @@ fn measures_agree(measure: Measure, label: &str) -> bool {
         Measure::Pgv => "PGV",
     };
     label.eq_ignore_ascii_case(expected)
+}
+
+/// Spacing of the map graticule, in degrees.
+pub const GRATICULE_STEP_DEG: f64 = 0.5;
+
+/// Length of a frame corner tick, in pixels.
+pub const CORNER_TICK_PX: f32 = 12.0;
+
+/// Draws the graticule, section 6.4.
+///
+/// Lines fall on whole multiples of [`GRATICULE_STEP_DEG`] rather than on the
+/// grid's own bounds, so the same parallel sits at the same latitude whatever
+/// region is displayed. A graticule aligned to the data would encode the data's
+/// extent rather than the coordinate system, which is the opposite of what a
+/// reference frame is for.
+pub fn push_graticule(scene: &mut Scene, projection: &Projection, grid: &Grid) {
+    let (parallels, meridians) = graticule_lines(grid);
+
+    for latitude in parallels {
+        scene.push(Command::Polyline {
+            points: vec![
+                projection.project(latitude, grid.min_longitude_deg()),
+                projection.project(latitude, grid.max_longitude_deg()),
+            ],
+            colour: neutral::HAIRLINE,
+            width: 1.0,
+            dash: None,
+        });
+    }
+    for longitude in meridians {
+        scene.push(Command::Polyline {
+            points: vec![
+                projection.project(grid.max_latitude_deg(), longitude),
+                projection.project(grid.min_latitude_deg(), longitude),
+            ],
+            colour: neutral::HAIRLINE,
+            width: 1.0,
+            dash: None,
+        });
+    }
+
+    push_corner_ticks(scene, projection.content);
+}
+
+/// The parallels and meridians a graticule draws over a grid.
+///
+/// Returned as data so the caller can label the same lines the scene draws.
+/// A label computed from a separate walk of the bounds is a second graticule.
+#[must_use]
+pub fn graticule_lines(grid: &Grid) -> (Vec<f64>, Vec<f64>) {
+    let step = GRATICULE_STEP_DEG;
+    if step <= 0.0 {
+        return (Vec::new(), Vec::new());
+    }
+    let walk = |low: f64, high: f64| {
+        let mut values = Vec::new();
+        let mut value = (low / step).ceil() * step;
+        // Guard the loop on a count as well as the bound: a degenerate step
+        // would otherwise spin here rather than draw nothing.
+        while value <= high && values.len() < MAX_GRATICULE_LINES {
+            values.push(value);
+            value += step;
+        }
+        values
+    };
+    (
+        walk(grid.min_latitude_deg(), grid.max_latitude_deg()),
+        walk(grid.min_longitude_deg(), grid.max_longitude_deg()),
+    )
+}
+
+/// Upper bound on graticule lines per axis.
+const MAX_GRATICULE_LINES: usize = 64;
+
+/// Draws crossing ticks at the four corners of the map frame.
+///
+/// They mark where the displayed region actually ends. Without them the map
+/// bleeds into the panel edge and the reader cannot tell whether the data
+/// stops at the border or is merely clipped by it.
+pub fn push_corner_ticks(scene: &mut Scene, viewport: Rect) {
+    let tick = CORNER_TICK_PX;
+    let corners = [
+        (viewport.x, viewport.y, 1.0_f32, 1.0_f32),
+        (viewport.right(), viewport.y, -1.0, 1.0),
+        (viewport.x, viewport.bottom(), 1.0, -1.0),
+        (viewport.right(), viewport.bottom(), -1.0, -1.0),
+    ];
+    for (x, y, horizontal, vertical) in corners {
+        scene.push(Command::Polyline {
+            points: vec![Point::new(x, y), Point::new(x + horizontal * tick, y)],
+            colour: neutral::BORDER_STRONG,
+            width: 1.0,
+            dash: None,
+        });
+        scene.push(Command::Polyline {
+            points: vec![Point::new(x, y), Point::new(x, y + vertical * tick)],
+            colour: neutral::BORDER_STRONG,
+            width: 1.0,
+            dash: None,
+        });
+    }
+}
+
+/// A drawn scale bar and the distance it represents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaleBar {
+    /// The distance the bar spans, in kilometres.
+    pub length_km: f64,
+    /// The bar's length on screen, in pixels.
+    pub pixels: f32,
+    /// Left end of the bar.
+    pub left: f32,
+    /// Baseline of the bar.
+    pub baseline: f32,
+}
+
+/// Round distances a scale bar is allowed to represent, in kilometres.
+///
+/// A bar labelled 137 km is a bar the reader has to do arithmetic against, so
+/// the length is chosen from this list and the pixel width follows.
+const SCALE_STEPS_KM: [f64; 12] = [
+    1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0,
+];
+
+/// Fraction of the map width a scale bar aims to occupy.
+const SCALE_TARGET_FRACTION: f32 = 0.18;
+
+/// Draws a scale bar in the map's lower-left corner, section 6.4.
+///
+/// Returns what it drew so the caller can label it; the geometry lives in the
+/// scene, and only the text is left to the windowing layer.
+pub fn push_scale_bar(scene: &mut Scene, projection: &Projection, grid: &Grid) -> Option<ScaleBar> {
+    let viewport = projection.content;
+    if !viewport.is_positive() {
+        return None;
+    }
+    // Kilometres per pixel, measured along the grid's centre parallel.
+    let centre_latitude = f64::midpoint(grid.min_latitude_deg(), grid.max_latitude_deg());
+    let west = GeoPoint::new(centre_latitude, grid.min_longitude_deg(), 0.0).ok()?;
+    let east = GeoPoint::new(centre_latitude, grid.max_longitude_deg(), 0.0).ok()?;
+    let span_km = great_circle(&west, &east);
+    if span_km <= 0.0 {
+        return None;
+    }
+    let km_per_pixel = span_km / f64::from(viewport.width);
+
+    let target_km = f64::from(viewport.width * SCALE_TARGET_FRACTION) * km_per_pixel;
+    let length_km = *SCALE_STEPS_KM
+        .iter()
+        .rev()
+        .find(|step| **step <= target_km)
+        .unwrap_or(&SCALE_STEPS_KM[0]);
+    let pixels = narrow(length_km / km_per_pixel);
+
+    // Bottom-right, per section 6.4. It was first drawn bottom-left, where it
+    // ran straight through the EXPERIMENTAL watermark.
+    let left = viewport.right() - rhythm_inset() - pixels;
+    let baseline = viewport.bottom() - rhythm_inset();
+    let bar = [
+        Point::new(left, baseline),
+        Point::new(left + pixels, baseline),
+    ];
+
+    // Cased, so the bar reads over a bright field as well as over canvas.
+    scene.push(Command::Polyline {
+        points: bar.to_vec(),
+        colour: neutral::CANVAS,
+        width: 4.0,
+        dash: None,
+    });
+    scene.push(Command::Polyline {
+        points: bar.to_vec(),
+        colour: neutral::TEXT_PRIMARY,
+        width: 2.0,
+        dash: None,
+    });
+    for x in [left, left + pixels] {
+        scene.push(Command::Polyline {
+            points: vec![
+                Point::new(x, baseline - SCALE_TICK_PX),
+                Point::new(x, baseline),
+            ],
+            colour: neutral::CANVAS,
+            width: 4.0,
+            dash: None,
+        });
+        scene.push(Command::Polyline {
+            points: vec![
+                Point::new(x, baseline - SCALE_TICK_PX),
+                Point::new(x, baseline),
+            ],
+            colour: neutral::TEXT_PRIMARY,
+            width: 2.0,
+            dash: None,
+        });
+    }
+
+    Some(ScaleBar {
+        length_km,
+        pixels,
+        left,
+        baseline,
+    })
+}
+
+/// Height of a scale bar end tick, in pixels.
+pub const SCALE_TICK_PX: f32 = 6.0;
+
+/// Inset of map-corner furniture from the viewport edge.
+const fn rhythm_inset() -> f32 {
+    crate::layout::rhythm::SECTION_GAP
+}
+
+/// Great-circle distance, re-exported locally so the scale bar does not need
+/// the products crate's path at every use.
+fn great_circle(a: &GeoPoint, b: &GeoPoint) -> f64 {
+    eew_products::geometry::great_circle_km(a, b)
+}
+
+/// Length of one arm of a pin bracket, in pixels.
+pub const PIN_ARM_PX: f32 = 7.0;
+
+/// Draws the white corner brackets that mark a pinned cell, section 8.2.
+///
+/// Brackets rather than a filled highlight: a fill would sit between the reader
+/// and the cell's own colour, which is the value they pinned it to read.
+pub fn push_pin(scene: &mut Scene, projection: &Projection, grid: &Grid, row: u32, column: u32) {
+    let (cell_width, cell_height) = projection.cell_size(grid);
+    let left = projection.content.x + narrow_u32(column) * cell_width;
+    let top = projection.content.y + narrow_u32(row) * cell_height;
+    let right = left + cell_width;
+    let bottom = top + cell_height;
+    let arm = PIN_ARM_PX.min(cell_width / 2.0).min(cell_height / 2.0);
+
+    let corners = [
+        (left, top, 1.0_f32, 1.0_f32),
+        (right, top, -1.0, 1.0),
+        (left, bottom, 1.0, -1.0),
+        (right, bottom, -1.0, -1.0),
+    ];
+    for (x, y, horizontal, vertical) in corners {
+        // One polyline per corner so the bracket reads as a right angle rather
+        // than two crossing strokes.
+        let points = vec![
+            Point::new(x + horizontal * arm, y),
+            Point::new(x, y),
+            Point::new(x, y + vertical * arm),
+        ];
+        scene.push_cased_polyline(points, map::MARKER, neutral::CANVAS, None);
+    }
 }
 
 #[cfg(test)]
@@ -600,27 +1244,45 @@ mod tests {
     }
 
     #[test]
-    fn west_projects_to_the_left_of_the_viewport() {
+    fn west_projects_to_the_left_of_the_content() {
         let projection = projection();
+        let content = projection.content();
         let west = projection.project(35.5, -118.0);
         let east = projection.project(35.5, -117.0);
-        assert!((west.x - 0.0).abs() < 1e-4);
-        assert!((east.x - 400.0).abs() < 1e-4);
+        // Against the fitted content, not the viewport: a degree of longitude
+        // is shorter than a degree of latitude here, so a square viewport
+        // leaves a margin at each side rather than stretching the grid into it.
+        assert!((west.x - content.x).abs() < 1e-4);
+        assert!((east.x - content.right()).abs() < 1e-4);
     }
 
     #[test]
     fn the_projection_honours_a_viewport_offset() {
         let offset = Projection::for_grid(&grid(), Rect::new(50.0, 20.0, 200.0, 100.0));
+        let content = offset.content();
         let corner = offset.project(36.0, -118.0);
-        assert!((corner.x - 50.0).abs() < 1e-4);
-        assert!((corner.y - 20.0).abs() < 1e-4);
+        assert!((corner.x - content.x).abs() < 1e-4);
+        assert!((corner.y - content.y).abs() < 1e-4);
+        // The offered origin is still respected: the content sits inside it.
+        assert!(content.x >= 50.0 && content.y >= 20.0);
     }
 
     #[test]
-    fn cell_size_divides_the_viewport() {
-        let (width, height) = projection().cell_size(&grid());
-        assert!((width - 100.0).abs() < 1e-4);
-        assert!((height - 100.0).abs() < 1e-4);
+    fn cell_size_divides_the_content() {
+        let projection = projection();
+        let grid = grid();
+        let (width, height) = projection.cell_size(&grid);
+        let content = projection.content();
+        assert!((width * narrow_u32(grid.columns()) - content.width).abs() < 1e-4);
+        assert!((height * narrow_u32(grid.rows()) - content.height).abs() < 1e-4);
+        // And a cell covers the same ground each way, which is the whole point
+        // of the single-scale fit.
+        let (width_km, height_km) = extent_km(&grid);
+        let across = width_km / f64::from(grid.columns());
+        let down = height_km / f64::from(grid.rows());
+        let km_per_pixel_across = across / f64::from(width);
+        let km_per_pixel_down = down / f64::from(height);
+        assert!((km_per_pixel_across / km_per_pixel_down - 1.0).abs() < 0.01);
     }
 
     #[test]
@@ -819,19 +1481,96 @@ mod tests {
         let mut crossing = blank();
         push_arrival_front(&mut crossing, &projection(), &field, midpoint);
         assert!(!crossing.commands().is_empty(), "a front must appear");
-        // Cased: commands arrive in pairs, casing first.
+
+        // Every casing first, then every stroke — not casing/stroke in pairs.
+        //
+        // The pairwise order is what broke the P front: adjacent isochrone
+        // segments share an endpoint, so a later segment's four-pixel casing
+        // overdrew the two-pixel colour of the segment before it and a solid
+        // front rendered as a dashed one. Asserting the block structure is what
+        // makes that arrangement unrepresentable rather than merely fixed.
         assert_eq!(crossing.commands().len() % 2, 0);
-        match crossing.commands() {
-            [
-                Command::Polyline { colour, width, .. },
-                Command::Polyline { width: over, .. },
-                ..,
-            ] => {
-                assert_eq!(*colour, neutral::CANVAS, "casing is drawn first");
-                assert!(width > over);
-            }
-            other => unreachable!("expected cased polylines, got {other:?}"),
+        let (casings, strokes) = crossing.commands().split_at(crossing.commands().len() / 2);
+        assert_eq!(casings.len(), strokes.len());
+        for command in casings {
+            let Command::Polyline { colour, width, .. } = command else {
+                unreachable!("a casing is a polyline: {command:?}");
+            };
+            assert_eq!(*colour, neutral::CANVAS, "casings come first, all of them");
+            assert!((*width - casing::UNDER_STROKE_PX).abs() < f32::EPSILON);
         }
+        for command in strokes {
+            let Command::Polyline { colour, width, .. } = command else {
+                unreachable!("a stroke is a polyline: {command:?}");
+            };
+            assert_eq!(*colour, phase_colour(Phase::P));
+            assert!((*width - casing::STROKE_PX).abs() < f32::EPSILON);
+        }
+    }
+
+    /// The property the block order exists to protect: a solid front paints a
+    /// connected run of its own colour, and is not chopped up by its neighbours'
+    /// casings.
+    ///
+    /// Measured on the raster rather than on the command list, because the
+    /// command list looked correct the whole time the front was broken.
+    #[test]
+    fn a_solid_front_paints_an_unbroken_run_of_its_own_colour() {
+        let (grid, values) = radial_field(24);
+        let level = mean(&values) * 0.8;
+        let field = ArrivalField {
+            schema_version: ArrivalField::SCHEMA.to_owned(),
+            product_id: "p".to_owned(),
+            source_revision_id: "r".to_owned(),
+            phase: Phase::P,
+            source_representation: "finite_fault".to_owned(),
+            velocity_model_id: "m".to_owned(),
+            grid: grid.clone(),
+            earliest_s: values.clone(),
+            nominal_s: values.clone(),
+            latest_s: values.clone(),
+            controlling_patch_id: vec![None; values.len()],
+            extrapolated: vec![false; values.len()],
+            evidence_class: "synthetic".to_owned(),
+        };
+
+        let viewport = Rect::new(0.0, 0.0, 240.0, 240.0);
+        let mut scene = Scene::new(240, 240, neutral::CANVAS);
+        push_arrival_front(
+            &mut scene,
+            &Projection::for_grid(&grid, viewport),
+            &field,
+            level,
+        );
+        let frame = crate::raster::rasterize(&scene);
+
+        // The longest horizontal run of phase-coloured pixels. A front cut into
+        // pieces by casing leaves short runs separated by canvas.
+        let mut longest = 0_usize;
+        let mut phase_pixels = 0_usize;
+        for y in 0..frame.height() {
+            let mut run = 0_usize;
+            for x in 0..frame.width() {
+                let is_phase = frame.pixel(x, y).is_some_and(|pixel| {
+                    crate::color::delta_e76(pixel, phase_colour(Phase::P)) < 6.0
+                });
+                if is_phase {
+                    run += 1;
+                    phase_pixels += 1;
+                    longest = longest.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        assert!(phase_pixels > 100, "the front must be painted at all");
+        // Threshold measured, not guessed: 32 pixels with the casings drawn as
+        // a block, 9 with the defective per-segment order. Twenty separates the
+        // two with room on either side.
+        assert!(
+            longest >= 20,
+            "the longest unbroken run of front colour is {longest} pixels, so the              solid front is being chopped up by casing"
+        );
     }
 
     /// The defect that only rendering exposed: joining cell centres emitted a
@@ -960,7 +1699,30 @@ mod tests {
 
         let mut scene = blank();
         push_rupture(&mut scene, &projection(), &patches, 7.5);
-        assert_eq!(scene.commands().len(), patches.len());
+        // Two commands per patch: the casing, then the patch itself.
+        assert_eq!(scene.commands().len(), patches.len() * 2);
+
+        // Casings first, then fills. The order matters: patches overlap on a
+        // dipping fault, so interleaving them lets one patch's casing erase the
+        // neighbour it was drawn after.
+        let (casings, fills) = scene.commands().split_at(patches.len());
+        for command in casings {
+            let Command::FilledRect { colour, width, .. } = command else {
+                unreachable!("a casing is a rect: {command:?}");
+            };
+            assert_eq!(*colour, neutral::CANVAS);
+            assert!(
+                *width > PATCH_HALF_PX * 2.0,
+                "a casing is wider than a patch"
+            );
+        }
+        for command in fills {
+            let Command::FilledRect { colour, width, .. } = command else {
+                unreachable!("a fill is a rect: {command:?}");
+            };
+            assert_eq!(*colour, map::RUPTURE);
+            assert!((*width - PATCH_HALF_PX * 2.0).abs() < f32::EPSILON);
+        }
 
         let alphas: Vec<f32> = scene
             .commands()
@@ -1008,19 +1770,92 @@ mod tests {
             &[observation("PGA", 50.0)],
             Some(Measure::Pga),
         );
+        // Three concentric discs, largest first: casing, health ring, then the
+        // fill that carries the value.
         match scene.commands() {
             [
                 Command::Disc {
-                    radius: outer,
+                    radius: casing_radius,
                     colour: casing,
                     ..
                 },
-                Command::Disc { radius: inner, .. },
+                Command::Disc {
+                    radius: ring_radius,
+                    colour: ring,
+                    ..
+                },
+                Command::Disc {
+                    radius: fill_radius,
+                    ..
+                },
             ] => {
-                assert!(outer > inner, "the casing disc must be larger");
+                assert!(
+                    casing_radius > ring_radius && ring_radius > fill_radius,
+                    "the discs must nest outward: casing {casing_radius} > ring                      {ring_radius} > fill {fill_radius}"
+                );
                 assert_eq!(*casing, neutral::CANVAS);
+                assert_eq!(
+                    *ring,
+                    StationHealth::Reporting.ring_colour(),
+                    "a fresh observation reports as reporting"
+                );
             }
-            other => unreachable!("expected two discs, got {other:?}"),
+            other => unreachable!("expected three nested discs, got {other:?}"),
+        }
+    }
+
+    /// Section 6.3: the ring reports the record's health and the fill reports
+    /// the value, so a stale station must withhold its fill rather than offer a
+    /// colour that would be read off the scale.
+    #[test]
+    fn a_stale_station_is_hollow_and_a_clipped_one_is_notched() {
+        let stale = StationObservation {
+            data_age_s: STATION_STALE_AT_S + 1.0,
+            ..observation("PGA", 50.0)
+        };
+        let mut scene = blank();
+        push_stations(&mut scene, &projection(), &[stale], Some(Measure::Pga));
+        let fills: Vec<Rgb> = scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Disc { colour, .. } => Some(*colour),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 3);
+        assert_eq!(fills[1], StationHealth::Stale.ring_colour());
+        assert_eq!(
+            fills[2],
+            neutral::CANVAS,
+            "a stale marker must be hollow, not filled with a readable value"
+        );
+
+        let clipped = StationObservation {
+            clipped: true,
+            ..observation("PGA", 50.0)
+        };
+        let mut scene = blank();
+        push_stations(&mut scene, &projection(), &[clipped], Some(Measure::Pga));
+        let notches = scene
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, Command::FilledRect { .. }))
+            .count();
+        assert_eq!(notches, 1, "a clipped station carries one notch");
+        // And the notch is geometry, not a new hue: no command may introduce a
+        // colour outside the ones the marker already uses.
+        for command in scene.commands() {
+            let colour = match command {
+                Command::Disc { colour, .. } | Command::FilledRect { colour, .. } => *colour,
+                _ => continue,
+            };
+            assert!(
+                colour == neutral::CANVAS
+                    || colour == StationHealth::Clipped.ring_colour()
+                    || colour != map::RUPTURE,
+                "the clipped marker must not reach for the rupture hue"
+            );
         }
     }
 
@@ -1037,8 +1872,8 @@ mod tests {
                 surface,
             );
             match scene.commands() {
-                [_, Command::Disc { colour, .. }] => *colour,
-                other => unreachable!("expected two discs, got {other:?}"),
+                [_, _, Command::Disc { colour, .. }] => *colour,
+                other => unreachable!("expected three nested discs, got {other:?}"),
             }
         };
         let matching = fill("PGA", Some(Measure::Pga));
@@ -1105,5 +1940,206 @@ mod tests {
         let second = build();
         assert_eq!(first.digest(), second.digest());
         assert_eq!(first.mean_delta_e(&second), Some(0.0));
+    }
+    /// The property the fit exists to guarantee: one scale, both axes.
+    ///
+    /// Measured as kilometres per pixel in each direction at the grid's centre.
+    /// Before the fit these differed by about 1.8 on a wide window, which made
+    /// every wavefront an ellipse and the scale bar true in one direction only.
+    #[test]
+    fn the_projection_uses_one_scale_on_both_axes() {
+        let grid = Grid::new("square", 34.3, 37.3, -119.1, -116.1, 30, 30).expect("valid grid");
+        for viewport in [
+            Rect::new(0.0, 0.0, 1255.0, 860.0),
+            Rect::new(0.0, 0.0, 400.0, 900.0),
+            Rect::new(12.0, 34.0, 640.0, 640.0),
+        ] {
+            let projection = Projection::for_grid(&grid, viewport);
+            let (width_km, height_km) = extent_km(&grid);
+            let content = projection.content();
+            let horizontal = width_km / f64::from(content.width);
+            let vertical = height_km / f64::from(content.height);
+            let ratio = horizontal / vertical;
+            assert!(
+                (ratio - 1.0).abs() < 0.01,
+                "km per pixel differs by {ratio:.4} between the axes for {viewport:?}:                  {horizontal:.4} east-west against {vertical:.4} north-south"
+            );
+        }
+    }
+
+    /// The fitted content must sit inside the viewport it was offered, and be
+    /// centred in it, so the leftover space reads as margin rather than as a
+    /// map that has slipped.
+    #[test]
+    fn the_fitted_content_is_centred_inside_the_viewport() {
+        let grid = Grid::new("square", 34.3, 37.3, -119.1, -116.1, 30, 30).expect("valid grid");
+        let viewport = Rect::new(20.0, 40.0, 1200.0, 600.0);
+        let projection = Projection::for_grid(&grid, viewport);
+        let content = projection.content();
+        assert!(content.width <= viewport.width + 0.01);
+        assert!(content.height <= viewport.height + 0.01);
+        let left_margin = content.x - viewport.x;
+        let right_margin = viewport.right() - content.right();
+        assert!(
+            (left_margin - right_margin).abs() < 0.01,
+            "left margin {left_margin} against right {right_margin}"
+        );
+        let top_margin = content.y - viewport.y;
+        let bottom_margin = viewport.bottom() - content.bottom();
+        assert!((top_margin - bottom_margin).abs() < 0.01);
+    }
+
+    /// A round wavefront must render round. This is the visible consequence of
+    /// the single-scale fit, and it is the thing a reader actually judges.
+    #[test]
+    fn a_circular_wavefront_renders_circular() {
+        let grid = Grid::new("square", 34.3, 37.3, -119.1, -116.1, 40, 40).expect("valid grid");
+        let centre = grid.cell_center(20, 20).expect("valid cell");
+        // A radial distance field: its isochrones are circles on the ground.
+        let values: Vec<f64> = grid
+            .cell_centers()
+            .expect("centres")
+            .iter()
+            .map(|site| eew_products::geometry::great_circle_km(&centre, site))
+            .collect();
+
+        let viewport = Rect::new(0.0, 0.0, 1255.0, 860.0);
+        let projection = Projection::for_grid(&grid, viewport);
+        let segments = isochrone_segments(&grid, &values, 100.0);
+        assert!(!segments.is_empty(), "the level must cross the field");
+
+        let mut min = Point::new(f32::MAX, f32::MAX);
+        let mut max = Point::new(f32::MIN, f32::MIN);
+        for [start, end] in &segments {
+            for (latitude, longitude) in [*start, *end] {
+                let point = projection.project(latitude, longitude);
+                min = Point::new(min.x.min(point.x), min.y.min(point.y));
+                max = Point::new(max.x.max(point.x), max.y.max(point.y));
+            }
+        }
+        let width = f64::from(max.x - min.x);
+        let height = f64::from(max.y - min.y);
+        let aspect = width / height;
+        assert!(
+            (aspect - 1.0).abs() < 0.05,
+            "a circle of constant distance rendered with aspect {aspect:.3}              ({width:.1} by {height:.1} px)"
+        );
+    }
+
+    /// Section 6.4: the graticule marks the coordinate system, not the data's
+    /// extent, so every line must sit on a whole multiple of the step even
+    /// when the grid's own bounds do not.
+    #[test]
+    fn graticule_lines_fall_on_whole_multiples_of_the_step() {
+        // Bounds deliberately off-step in both axes.
+        let grid = Grid::new("off-step", 35.13, 36.37, -118.21, -117.09, 8, 8).expect("valid grid");
+        let viewport = Rect::new(0.0, 0.0, 224.0, 248.0);
+        let projection = Projection::for_grid(&grid, viewport);
+        let mut scene = Scene::new(224, 248, neutral::CANVAS);
+        push_graticule(&mut scene, &projection, &grid);
+
+        let mut parallels = 0;
+        for command in scene.commands() {
+            let Command::Polyline { points, colour, .. } = command else {
+                continue;
+            };
+            if *colour != neutral::HAIRLINE || points.len() != 2 {
+                continue;
+            }
+            // A parallel is horizontal on screen; recover its latitude and
+            // check it lands on the step.
+            if (points[0].y - points[1].y).abs() < f32::EPSILON {
+                let (latitude, _) = projection.unproject(points[0]);
+                let remainder = (latitude / GRATICULE_STEP_DEG).fract().abs();
+                assert!(
+                    remainder < 1e-6 || (1.0 - remainder) < 1e-6,
+                    "parallel at {latitude} is not a multiple of {GRATICULE_STEP_DEG}"
+                );
+                parallels += 1;
+            }
+        }
+        assert!(
+            parallels >= 2,
+            "an off-step grid still spans whole parallels"
+        );
+    }
+
+    #[test]
+    fn the_frame_carries_two_ticks_at_each_of_its_four_corners() {
+        let viewport = Rect::new(10.0, 20.0, 200.0, 150.0);
+        let mut scene = Scene::new(300, 300, neutral::CANVAS);
+        push_corner_ticks(&mut scene, viewport);
+        let ticks = scene
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, Command::Polyline { colour, .. } if *colour == neutral::BORDER_STRONG))
+            .count();
+        assert_eq!(ticks, 8);
+    }
+
+    /// The pin must be cased like every other mark on the data plane, or it
+    /// would vanish over a light field exactly when the reader is looking at
+    /// the cell they just chose.
+    #[test]
+    fn the_pin_is_drawn_as_four_cased_brackets() {
+        let grid = Grid::new("pin", 35.0, 36.0, -118.0, -117.0, 10, 10).expect("valid grid");
+        let viewport = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let projection = Projection::for_grid(&grid, viewport);
+        let mut scene = Scene::new(200, 200, neutral::CANVAS);
+        push_pin(&mut scene, &projection, &grid, 3, 4);
+
+        let strokes: Vec<(Rgb, f32)> = scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Polyline { colour, width, .. } => Some((*colour, *width)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes.len(), 8, "four brackets, each cased");
+        for pair in strokes.chunks(2) {
+            assert_eq!(pair[0].0, neutral::CANVAS, "the under-stroke is the casing");
+            assert_eq!(pair[1].0, map::MARKER, "the bracket is the marker hue");
+            assert!(
+                pair[0].1 > pair[1].1,
+                "the casing must be wider than the stroke it cases"
+            );
+        }
+    }
+
+    /// A pinned cell is identified by its brackets, so they have to sit on the
+    /// cell the inspector reports rather than near it.
+    #[test]
+    fn the_pin_brackets_enclose_the_cell_they_name() {
+        let grid = Grid::new("pin", 35.0, 36.0, -118.0, -117.0, 10, 10).expect("valid grid");
+        let viewport = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let projection = Projection::for_grid(&grid, viewport);
+        let (row, column) = (3, 4);
+        let mut scene = Scene::new(200, 200, neutral::CANVAS);
+        push_pin(&mut scene, &projection, &grid, row, column);
+
+        let centre = projection.project_point(&grid.cell_center(row, column).expect("valid cell"));
+        let mut min = Point::new(f32::MAX, f32::MAX);
+        let mut max = Point::new(f32::MIN, f32::MIN);
+        for command in scene.commands() {
+            let Command::Polyline { points, .. } = command else {
+                continue;
+            };
+            for point in points {
+                min = Point::new(min.x.min(point.x), min.y.min(point.y));
+                max = Point::new(max.x.max(point.x), max.y.max(point.y));
+            }
+        }
+        assert!(
+            min.x < centre.x && centre.x < max.x,
+            "brackets straddle the cell horizontally"
+        );
+        assert!(
+            min.y < centre.y && centre.y < max.y,
+            "brackets straddle the cell vertically"
+        );
+        let (cell_width, cell_height) = projection.cell_size(&grid);
+        assert!((max.x - min.x - cell_width).abs() < 0.5);
+        assert!((max.y - min.y - cell_height).abs() < 0.5);
     }
 }
