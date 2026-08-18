@@ -1,9 +1,9 @@
 //! Real SCEDC StationXML admission and metadata-epoch resolution.
 //!
-//! Exact provider bytes remain authoritative. SCEDC compatibility admission
-//! records a deterministic decoder-only projection when repeated direct
-//! `Channel/Type` elements would otherwise trigger a known third-party decoder
-//! limitation. Waveform joins still use the ordinary project-owned epoch model.
+//! Exact provider bytes are passed unchanged through the ordinary bounded
+//! StationXML admission path. This module does not rewrite provider metadata to
+//! accommodate a decoder. A decoder-model mismatch therefore fails explicitly
+//! until the dependency model is corrected.
 
 use std::{path::Path, time::UNIX_EPOCH};
 
@@ -13,7 +13,7 @@ use eew_domain::{
 };
 use eew_ingest::{
     AdmittedStationXmlSnapshot, MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance,
-    admit_miniseed, admit_scedc_stationxml, declared_record_length, sha256_lower_hex,
+    admit_miniseed, admit_stationxml, declared_record_length, sha256_lower_hex,
 };
 use serde::Serialize;
 
@@ -61,9 +61,8 @@ pub(crate) struct MetadataReport {
     pub(crate) stationxml_object: String,
     pub(crate) stationxml_bytes: u64,
     pub(crate) stationxml_sha256: String,
-    pub(crate) compatibility_identity: &'static str,
-    pub(crate) decoder_input_sha256: String,
-    pub(crate) omitted_channel_type_elements: usize,
+    pub(crate) parser_identity: &'static str,
+    pub(crate) source_document_rewritten: bool,
     pub(crate) provenance_time_basis: &'static str,
     pub(crate) document_source: String,
     pub(crate) document_created_utc_nanos: i64,
@@ -77,7 +76,9 @@ pub(crate) struct MetadataReport {
     pub(crate) qualification: &'static str,
 }
 
-/// Admit an SCEDC StationXML object and optionally join it to acquired waveforms.
+/// Admit an exact SCEDC StationXML object and optionally join it to acquired
+/// waveforms. Provider bytes are never projected, patched, or normalized before
+/// admission.
 pub(crate) fn admit_metadata(
     stationxml: &Path,
     waveforms: &[std::path::PathBuf],
@@ -97,18 +98,22 @@ pub(crate) fn admit_metadata(
         ServerReceiptTimestamp::new(observed_at),
         format!("https://scedc-pds.s3.us-west-2.amazonaws.com/FDSNstationXML/CI/{file_name}"),
     )?;
-    let compatible = admit_scedc_stationxml(&document, provenance, StationXmlLimits::default())
-        .with_context(|| format!("admit SCEDC StationXML {}", stationxml.display()))?;
+    let snapshot = admit_stationxml(&document, provenance, StationXmlLimits::default())
+        .with_context(|| {
+            format!(
+                "admit exact SCEDC StationXML {}; provider bytes were not rewritten",
+                stationxml.display()
+            )
+        })?;
     ensure!(
-        compatible.original_sha256().to_hex() == stationxml_sha256,
-        "SCEDC compatibility admission changed the authoritative source hash"
+        snapshot.raw_sha256().to_hex() == stationxml_sha256,
+        "StationXML admission changed the authoritative source hash"
     );
-    let snapshot = compatible.admitted();
 
-    let epochs = summarize_epochs(snapshot);
+    let epochs = summarize_epochs(&snapshot);
     let joins = waveforms
         .iter()
-        .map(|waveform| join_waveform(snapshot, waveform))
+        .map(|waveform| join_waveform(&snapshot, waveform))
         .collect::<Result<Vec<_>>>()?;
     let distinct_sources = epochs
         .iter()
@@ -123,9 +128,8 @@ pub(crate) fn admit_metadata(
         stationxml_object: stationxml.display().to_string().replace('\\', "/"),
         stationxml_bytes: u64::try_from(document.len()).unwrap_or(u64::MAX),
         stationxml_sha256,
-        compatibility_identity: compatible.compatibility_identity(),
-        decoder_input_sha256: compatible.decoder_input_sha256().to_hex(),
-        omitted_channel_type_elements: compatible.omitted_channel_type_elements(),
+        parser_identity: snapshot.provenance().parser_identity(),
+        source_document_rewritten: false,
         provenance_time_basis: "local_file_modified_time_not_provider_receipt",
         document_source: snapshot.document_source().to_owned(),
         document_created_utc_nanos: snapshot.document_created_utc().unix_nanos(),
@@ -140,9 +144,9 @@ pub(crate) fn admit_metadata(
         total_ambiguous_records: total_ambiguous,
         total_unresolved_records: total_unresolved,
         qualification: concat!(
-            "SCEDC metadata compatibility admission and epoch resolution only; exact source bytes ",
-            "remain authoritative, and response correctness, DSP output, detector accuracy, and ",
-            "warning capability remain unverified"
+            "exact-source StationXML admission and epoch resolution only; provider metadata is ",
+            "not rewritten, and response correctness, DSP output, detector accuracy, and warning ",
+            "capability remain unverified"
         ),
     };
     super::serialize_pretty(&report)
