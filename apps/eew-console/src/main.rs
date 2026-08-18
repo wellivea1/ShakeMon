@@ -45,10 +45,47 @@ fn main() -> eframe::Result<()> {
         "eew-console",
         options,
         Box::new(|cc| {
+            install_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
             Ok(Box::new(Console::default()))
         }),
     )
+}
+
+/// Installs the bundled typefaces from `planning/14` section 4.
+///
+/// Both faces are bundled rather than taken from the system, so the console
+/// looks the same on every machine and the numeric columns keep their tabular
+/// figures. `default_fonts` is deliberately off in `Cargo.toml`: without this
+/// function egui would have no font at all and every label would render blank,
+/// which is exactly what happened before the console was first run on a
+/// display.
+fn install_fonts(ctx: &egui::Context) {
+    use std::sync::Arc;
+
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts.font_data.insert(
+        "inter".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/Inter-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "jetbrains-mono".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/JetBrainsMono-Regular.ttf"
+        ))),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Proportional, vec!["inter".to_owned()]);
+    fonts.families.insert(
+        FontFamily::Monospace,
+        // Inter is the fallback so a glyph missing from the mono face still
+        // renders something rather than a blank.
+        vec!["jetbrains-mono".to_owned(), "inter".to_owned()],
+    );
+    ctx.set_fonts(fonts);
 }
 
 /// Applies the Console palette and rhythm from `planning/14`.

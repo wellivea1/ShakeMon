@@ -157,9 +157,30 @@ impl Default for FieldOptions {
 }
 
 /// Hatch pitch for the extrapolation family, in pixels.
-const EXTRAPOLATION_PITCH: f32 = 6.0;
+///
+/// Chosen after rendering rather than on paper. At the specification's original
+/// 6 and 5 pixel pitches, a cell that was both extrapolated and stale carried
+/// two crossing families roughly four pixels apart, which filled the cell and
+/// destroyed the field colour underneath. Hatching has to say "this cell is
+/// qualified", not obliterate the value it qualifies.
+const EXTRAPOLATION_PITCH: f32 = 10.0;
 /// Hatch pitch for the staleness family, in pixels.
-const STALENESS_PITCH: f32 = 5.0;
+///
+/// Deliberately not equal to the extrapolation pitch, so the two families beat
+/// against each other rather than aligning into a single denser grid.
+const STALENESS_PITCH: f32 = 9.0;
+/// Opacity of the extrapolation hatch.
+const EXTRAPOLATION_ALPHA: f32 = 0.30;
+/// Opacity of the staleness hatch.
+const STALENESS_ALPHA: f32 = 0.32;
+/// Chroma removed from a stale cell.
+///
+/// Reduced from the specification's original 0.7: staleness is already carried
+/// by its own hatch family, and draining most of the chroma on top of that
+/// pushed the cell to a muddy grey that no longer read as a measurement.
+const STALENESS_DESATURATION: f64 = 0.55;
+/// Chroma removed from an aging cell.
+const AGING_DESATURATION: f64 = 0.30;
 
 /// Draws a ground-motion grid as coloured cells with honesty overlays.
 ///
@@ -203,9 +224,9 @@ pub fn push_ground_motion_grid(
             let stale = options.show_age && age >= options.ages.stale_at_s;
             let aging = options.show_age && !stale && age >= options.ages.fresh_below_s;
             if stale {
-                colour = colour.desaturate(0.7);
+                colour = colour.desaturate(STALENESS_DESATURATION);
             } else if aging {
-                colour = colour.desaturate(0.45);
+                colour = colour.desaturate(AGING_DESATURATION);
             }
 
             scene.push(Command::FilledRect {
@@ -225,7 +246,7 @@ pub fn push_ground_motion_grid(
                     width,
                     height,
                     colour: neutral::CANVAS,
-                    alpha: 0.45,
+                    alpha: EXTRAPOLATION_ALPHA,
                     pitch: EXTRAPOLATION_PITCH,
                     rising: true,
                 });
@@ -240,7 +261,7 @@ pub fn push_ground_motion_grid(
                     width,
                     height,
                     colour: neutral::CANVAS,
-                    alpha: 0.5,
+                    alpha: STALENESS_ALPHA,
                     pitch: STALENESS_PITCH,
                     rising: false,
                 });
@@ -334,47 +355,82 @@ pub const fn phase_dash(phase: Phase) -> Option<[f32; 2]> {
     }
 }
 
-/// Cell-edge crossings where a scalar field equals `level`.
+/// Contour segments where a scalar field equals `level`, by marching squares.
 ///
-/// Returns segments joining the midpoints of crossed edges, in
-/// `((lat, lon), (lat, lon))` pairs. This is a marching-squares edge walk
-/// rather than a full contour trace: segments are independent, which is all a
-/// stroked front needs and avoids inventing connectivity the field does not
-/// state.
+/// Returns segments as `((lat, lon), (lat, lon))` pairs.
+///
+/// Each crossing point is interpolated along the edge between two cell
+/// centres, and the two crossings inside one cell block are joined. Connecting
+/// cell centres directly instead would emit a perpendicular stub per crossing,
+/// which renders as a broken staircase rather than a front — a defect that
+/// only became visible once the console was run on a display.
+///
+/// Interpolating the position also lets the front advance smoothly with the
+/// replay clock instead of snapping from one cell centre to the next. That is
+/// still rendering: the field revision it reads is fixed.
 fn isochrone_segments(grid: &Grid, values: &[f64], level: f64) -> Vec<[(f64, f64); 2]> {
     let mut segments = Vec::new();
     let columns = grid.columns() as usize;
+    if grid.rows() < 2 || grid.columns() < 2 {
+        return segments;
+    }
 
-    let crosses = |a: f64, b: f64| (a - level) * (b - level) < 0.0;
-    let centre = |row: u32, column: u32| -> Option<(f64, f64)> {
-        grid.cell_center(row, column)
-            .ok()
-            .map(|point| (point.latitude_deg(), point.longitude_deg()))
+    let node = |row: u32, column: u32| -> Option<((f64, f64), f64)> {
+        let index = (row as usize) * columns + (column as usize);
+        let centre = grid.cell_center(row, column).ok()?;
+        let value = *values.get(index)?;
+        Some(((centre.latitude_deg(), centre.longitude_deg()), value))
     };
 
-    for row in 0..grid.rows() {
-        for column in 0..grid.columns() {
-            let index = (row as usize) * columns + (column as usize);
-            let Some(here) = values.get(index) else {
+    // Linear interpolation of the crossing point along one edge.
+    let crossing = |a: ((f64, f64), f64), b: ((f64, f64), f64)| -> Option<(f64, f64)> {
+        let (position_a, value_a) = a;
+        let (position_b, value_b) = b;
+        if (value_a - level) * (value_b - level) >= 0.0 {
+            return None;
+        }
+        let span = value_b - value_a;
+        if span == 0.0 {
+            return None;
+        }
+        let t = (level - value_a) / span;
+        Some((
+            position_a.0 + (position_b.0 - position_a.0) * t,
+            position_a.1 + (position_b.1 - position_a.1) * t,
+        ))
+    };
+
+    for row in 0..grid.rows() - 1 {
+        for column in 0..grid.columns() - 1 {
+            let (Some(top_left), Some(top_right), Some(bottom_right), Some(bottom_left)) = (
+                node(row, column),
+                node(row, column + 1),
+                node(row + 1, column + 1),
+                node(row + 1, column),
+            ) else {
                 continue;
             };
 
-            // Horizontal crossing, to the cell on the right.
-            if column + 1 < grid.columns()
-                && let Some(right) = values.get(index + 1)
-                && crosses(*here, *right)
-                && let (Some(a), Some(b)) = (centre(row, column), centre(row, column + 1))
-            {
-                segments.push([a, b]);
-            }
+            // Edges in ring order, so consecutive crossings are adjacent.
+            let found: Vec<(f64, f64)> = [
+                crossing(top_left, top_right),
+                crossing(top_right, bottom_right),
+                crossing(bottom_right, bottom_left),
+                crossing(bottom_left, top_left),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
 
-            // Vertical crossing, to the cell below.
-            if row + 1 < grid.rows()
-                && let Some(below) = values.get(index + columns)
-                && crosses(*here, *below)
-                && let (Some(a), Some(b)) = (centre(row, column), centre(row + 1, column))
-            {
-                segments.push([a, b]);
+            match found.len() {
+                2 => segments.push([found[0], found[1]]),
+                // A saddle: two branches pass through the block. Pairing them
+                // in ring order keeps both branches continuous.
+                4 => {
+                    segments.push([found[0], found[1]]);
+                    segments.push([found[2], found[3]]);
+                }
+                _ => {}
             }
         }
     }
@@ -473,6 +529,21 @@ mod tests {
 
     fn grid() -> Grid {
         Grid::new("test", 35.0, 36.0, -118.0, -117.0, 4, 4).expect("valid grid")
+    }
+
+    /// A radial field on a grid fine enough for contour topology to be
+    /// meaningful. On a coarse grid nearly every segment touches the boundary,
+    /// so connectivity says more about the grid than about the algorithm.
+    fn radial_field(side: u32) -> (Grid, Vec<f64>) {
+        let grid = Grid::new("fine", 35.0, 36.0, -118.0, -117.0, side, side).expect("valid grid");
+        let centre = GeoPoint::new(35.5, -117.5, 0.0).expect("centre");
+        let values = grid
+            .cell_centers()
+            .expect("centres")
+            .iter()
+            .map(|point| eew_products::geometry::great_circle_km(&centre, point))
+            .collect();
+        (grid, values)
     }
 
     /// Mean of a surface, used to pick a clock the front actually crosses.
@@ -761,6 +832,89 @@ mod tests {
             }
             other => unreachable!("expected cased polylines, got {other:?}"),
         }
+    }
+
+    /// The defect that only rendering exposed: joining cell centres emitted a
+    /// perpendicular stub per crossing, so the front read as a broken
+    /// staircase. A real contour is continuous, so almost every endpoint is
+    /// shared with a neighbouring segment.
+    #[test]
+    fn a_front_is_continuous_rather_than_a_row_of_stubs() {
+        let (grid, values) = radial_field(24);
+        let level = mean(&values) * 0.8;
+        let segments = isochrone_segments(&grid, &values, level);
+        assert!(
+            segments.len() > 4,
+            "expected a real contour, got {segments:?}"
+        );
+
+        let close =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        let endpoints: Vec<(f64, f64)> = segments
+            .iter()
+            .flat_map(|pair| [pair[0], pair[1]])
+            .collect();
+
+        let shared = endpoints
+            .iter()
+            .filter(|point| {
+                endpoints
+                    .iter()
+                    .filter(|other| close(**point, **other))
+                    .count()
+                    >= 2
+            })
+            .count();
+        let count = u32::try_from(endpoints.len()).expect("test contours are small");
+        let joined = u32::try_from(shared).expect("test contours are small");
+        let fraction = f64::from(joined) / f64::from(count);
+        assert!(
+            fraction > 0.75,
+            "only {:.0}% of endpoints join another segment; the contour is broken",
+            fraction * 100.0
+        );
+    }
+
+    /// Crossings are interpolated along an edge, so a front advances smoothly
+    /// with the clock instead of snapping between cell centres.
+    #[test]
+    fn crossings_are_interpolated_rather_than_snapped_to_cell_centres() {
+        let (grid, values) = radial_field(24);
+        let level = mean(&values) * 0.8;
+        let segments = isochrone_segments(&grid, &values, level);
+
+        let centres: Vec<(f64, f64)> = grid
+            .cell_centers()
+            .expect("centres")
+            .iter()
+            .map(|point| (point.latitude_deg(), point.longitude_deg()))
+            .collect();
+
+        let on_a_centre = segments
+            .iter()
+            .flat_map(|pair| [pair[0], pair[1]])
+            .filter(|point| {
+                centres.iter().any(|centre| {
+                    (centre.0 - point.0).abs() < 1e-12 && (centre.1 - point.1).abs() < 1e-12
+                })
+            })
+            .count();
+        assert_eq!(
+            on_a_centre, 0,
+            "crossings must lie between centres, not on them"
+        );
+    }
+
+    /// A front that moves with the clock must actually move.
+    #[test]
+    fn the_front_advances_as_the_clock_advances() {
+        let (grid, values) = radial_field(24);
+        let early = mean(&values) * 0.7;
+        let late = mean(&values) * 1.1;
+        let first = isochrone_segments(&grid, &values, early);
+        let second = isochrone_segments(&grid, &values, late);
+        assert!(!first.is_empty() && !second.is_empty());
+        assert_ne!(first, second, "the contour must move with the level");
     }
 
     #[test]

@@ -18,6 +18,11 @@ ignore = [
   # advisory clears; escalate immediately if it is ever reclassified as a
   # vulnerability.
   "RUSTSEC-2026-0192",
+  # RUSTSEC-2024-0436: `paste` is unmaintained. Informational rather than a
+  # vulnerability. It is a build-time proc macro reached through the wgpu
+  # graphics backends, so it contributes no code to the shipped binary.
+  # Revisit on every wgpu upgrade; escalate if it is ever reclassified.
+  "RUSTSEC-2024-0436",
 ]
 yanked = "deny"
 
