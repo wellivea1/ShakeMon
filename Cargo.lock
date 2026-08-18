@@ -1019,6 +1019,7 @@ dependencies = [
 name = "eew-console"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "eew-products",
  "eew-viz",
  "eframe",

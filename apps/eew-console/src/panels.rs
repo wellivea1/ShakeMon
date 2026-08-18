@@ -7,7 +7,7 @@
 //! headlessly while the pixels are reviewed on a display.
 
 use crate::{
-    scenario,
+    glyphs, scenario,
     theme::{self, Tone, chip, field, field_coloured, note, paint, rule, section, swatch},
 };
 use eew_products::{
@@ -17,7 +17,7 @@ use eew_products::{
 use eew_viz::{
     format,
     inspect::{CellValue, Inspection, ProductRow, StationRow, compass},
-    keymap::{Group, bindings_in},
+    keymap::{Action, Group, bindings_in},
     layers::{Basis, Layer, LayerSet},
     layout::rhythm,
     legend::{Legend, Surface},
@@ -56,7 +56,20 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: ProductKind) {
                 }
                 ui.add_space(rhythm::LABEL_GAP);
 
-                let toggled = ui.checkbox(&mut on, "").changed();
+                // The box carries the layer's name even though the name is
+                // also drawn beside it. An empty label here made every one of
+                // these announce as "checkbox" with nothing to identify it,
+                // which is the same defect as a map with no legend.
+                let box_response = ui.checkbox(&mut on, "");
+                box_response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Checkbox,
+                        true,
+                        on,
+                        format!("{} \u{2014} {}", layer.label(), basis.label()),
+                    )
+                });
+                let toggled = box_response.changed();
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
@@ -406,6 +419,116 @@ fn measure_matches(label: &str, measure: Measure) -> bool {
     };
     label.eq_ignore_ascii_case(expected)
 }
+
+/// What the transport row is showing and what the reader did to it.
+pub struct Transport<'a> {
+    /// The replay position, which the scrubber writes to directly.
+    pub clock_s: &'a mut f64,
+    /// Whether the clock is advancing, which decides the play caption.
+    pub playing: bool,
+    /// Length of the replay.
+    pub duration_s: f64,
+    /// A one-line statement of what the replay is, shown beneath the scrubber.
+    pub caption: &'a str,
+}
+
+/// What one frame of the transport row reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportEvent {
+    /// The action a button requested.
+    pub action: Option<Action>,
+    /// Whether the scrubber was dragged this frame.
+    pub scrubbed: bool,
+}
+
+/// Renders the transport row and scrubber, section 7.
+///
+/// A free function rather than a method on the console so a test can drive it
+/// without a window: section 10 requires the chrome to be reachable by
+/// assistive technology, and that claim is only worth making if it is asserted.
+pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
+    let mut event = TransportEvent::default();
+    // Read before any row is opened; inside a horizontal layout this reports
+    // what is left in that row rather than the panel's width.
+    let panel_width = ui.available_width();
+
+    ui.horizontal(|ui| {
+        for (caption, action) in [
+            (glyphs::RESET, Action::JumpStart),
+            (glyphs::BACK_LARGE, Action::StepBackLarge),
+            (glyphs::BACK_SMALL, Action::StepBackSmall),
+        ] {
+            if ui.button(caption).clicked() {
+                event.action = Some(action);
+            }
+        }
+        let caption = if state.playing {
+            glyphs::PAUSE
+        } else {
+            glyphs::PLAY
+        };
+        if ui.button(caption).clicked() {
+            event.action = Some(Action::PlayPause);
+        }
+        for (caption, action) in [
+            (glyphs::FORWARD_SMALL, Action::StepForwardSmall),
+            (glyphs::FORWARD_LARGE, Action::StepForwardLarge),
+            (glyphs::END, Action::JumpEnd),
+        ] {
+            if ui.button(caption).clicked() {
+                event.action = Some(action);
+            }
+        }
+
+        ui.add_space(rhythm::SECTION_GAP);
+        ui.label(
+            RichText::new(format::replay_clock(*state.clock_s))
+                .font(FontId::new(HERO_CLOCK_PT, FontFamily::Monospace)),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("of {:.0} s", state.duration_s))
+                    .size(theme::SMALL_PT)
+                    .color(paint(neutral::TEXT_TERTIARY)),
+            );
+        });
+    });
+
+    ui.add_space(rhythm::LABEL_GAP);
+    // The track spans the bar: a scrubber a fifth of the width cannot be aimed
+    // at one second of a forty-second replay.
+    ui.spacing_mut().slider_width = (panel_width - rhythm::SECTION_GAP).max(MIN_TRACK_W);
+    let scrubber =
+        ui.add(egui::Slider::new(state.clock_s, 0.0..=state.duration_s).show_value(false));
+    // Named on the node rather than on screen. `Slider::text` would give the
+    // scrubber an accessible name by *drawing* a caption beside it, which
+    // overflowed the bar; the hero clock above already states the position, so
+    // the caption is redundant visually and required only for a reader who
+    // cannot see it.
+    scrubber.widget_info(|| {
+        egui::WidgetInfo::slider(
+            true,
+            *state.clock_s,
+            format!(
+                "replay position, seconds after origin, of {:.0}",
+                state.duration_s
+            ),
+        )
+    });
+    event.scrubbed = scrubber.dragged();
+
+    ui.label(
+        RichText::new(state.caption)
+            .size(theme::SMALL_PT)
+            .color(paint(neutral::TEXT_TERTIARY)),
+    );
+    event
+}
+
+/// Size of the hero clock readout, section 4.
+const HERO_CLOCK_PT: f32 = 22.0;
+/// Smallest scrubber track that can still be aimed.
+const MIN_TRACK_W: f32 = 120.0;
 
 /// Renders the status rail, section 8.1.
 pub fn status_rail(ui: &mut Ui, bundled: &scenario::Bundled, clock_s: f64) {

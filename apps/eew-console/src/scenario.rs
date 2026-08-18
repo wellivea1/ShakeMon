@@ -21,8 +21,9 @@ use eew_viz::{
     layers::{Layer, LayerSet},
     layout::Rect,
     map::{
-        FieldOptions, Projection, ScaleBar, push_arrival_band, push_arrival_front, push_graticule,
-        push_ground_motion_grid, push_pin, push_rupture, push_scale_bar, push_stations,
+        FieldOptions, Projection, STATION_STALE_AT_S, ScaleBar, push_arrival_band,
+        push_arrival_front, push_graticule, push_ground_motion_grid, push_pin, push_rupture,
+        push_scale_bar, push_stations,
     },
     ramp::Measure,
     raster::{Point, Scene},
@@ -461,37 +462,128 @@ fn motion_grid(grid: &Grid, hypocenter: &GeoPoint) -> Option<GroundMotionGrid> {
     })
 }
 
-/// Six stations across two providers, matching the reference vector layout.
+/// One synthetic station.
+struct Site {
+    /// Station code.
+    name: &'static str,
+    /// Latitude in degrees.
+    latitude: f64,
+    /// Longitude in degrees.
+    longitude: f64,
+    /// Multiplier applied to the modelled value, standing in for site response.
+    factor: f64,
+    /// Age of the observation in seconds.
+    age_s: f64,
+    /// Whether the record clipped.
+    clipped: bool,
+}
+
+/// Eight synthetic stations, including the fault states the renderer draws.
+///
+/// The first six match the reference vector's layout. The last two exist because
+/// the station health encodings of `planning/14` §6.3 were implemented and then
+/// never exercised: the renderer knew how to draw a clipped marker and a silent
+/// one, and the bundled scenario contained neither, so campaign §21's "observe
+/// packet/station faults" could not be checked by looking. A drawn state that no
+/// fixture reaches is a state nobody has seen.
 fn stations(grid: &Grid) -> Option<Vec<StationObservation>> {
-    const SITES: [(&str, f64, f64, f64, f64); 6] = [
-        ("SYN01", 35.90, -117.75, 1.45, 1.2),
-        ("SYN02", 35.70, -117.40, 0.72, 1.8),
-        ("SYN03", 35.55, -117.85, 1.10, 2.4),
-        ("SYN04", 36.05, -117.35, 0.88, 3.1),
-        ("SYN05", 35.35, -117.55, 1.62, 1.5),
-        ("SYN06", 36.20, -117.95, 0.65, 9.6),
+    const SITES: [Site; 8] = [
+        Site {
+            name: "SYN01",
+            latitude: 35.90,
+            longitude: -117.75,
+            factor: 1.45,
+            age_s: 1.2,
+            clipped: false,
+        },
+        Site {
+            name: "SYN02",
+            latitude: 35.70,
+            longitude: -117.40,
+            factor: 0.72,
+            age_s: 1.8,
+            clipped: false,
+        },
+        Site {
+            name: "SYN03",
+            latitude: 35.55,
+            longitude: -117.85,
+            factor: 1.10,
+            age_s: 2.4,
+            clipped: false,
+        },
+        Site {
+            name: "SYN04",
+            latitude: 36.05,
+            longitude: -117.35,
+            factor: 0.88,
+            age_s: 3.1,
+            clipped: false,
+        },
+        Site {
+            name: "SYN05",
+            latitude: 35.35,
+            longitude: -117.55,
+            factor: 1.62,
+            age_s: 1.5,
+            clipped: false,
+        },
+        Site {
+            name: "SYN06",
+            latitude: 36.20,
+            longitude: -117.95,
+            factor: 0.65,
+            age_s: 9.6,
+            clipped: false,
+        },
+        // Close in and saturated: its peak is a floor, not a measurement.
+        Site {
+            name: "SYN07",
+            latitude: 35.72,
+            longitude: -117.52,
+            factor: 2.40,
+            age_s: 0.9,
+            clipped: true,
+        },
+        // Silent for most of a minute. Its ring goes hollow and it offers no
+        // value to read off the scale.
+        Site {
+            name: "SYN08",
+            latitude: 34.95,
+            longitude: -118.40,
+            factor: 1.05,
+            age_s: 42.0,
+            clipped: false,
+        },
     ];
-    let hypocenter = GeoPoint::new(35.77, -117.60, 8.0).ok()?;
+    let hypocenter = GeoPoint::new(CENTRE_LAT_DEG - 0.03, CENTRE_LON_DEG, 8.0).ok()?;
     let _ = grid;
 
     let mut observations = Vec::with_capacity(SITES.len());
-    for (name, latitude, longitude, factor, age) in SITES {
-        let location = GeoPoint::new(latitude, longitude, 0.0).ok()?;
+    for site in SITES {
+        let location = GeoPoint::new(site.latitude, site.longitude, 0.0).ok()?;
         let distance = eew_products::geometry::great_circle_km(&hypocenter, &location);
         let ln_pga = 2.20 + 1.10 * 6.6 - 1.30 * (distance + 8.0).ln() - 0.0035 * distance;
         observations.push(StationObservation {
-            observation_id: format!("obs-{name}"),
-            station_id: name.to_owned(),
+            observation_id: format!("obs-{}", site.name),
+            station_id: site.name.to_owned(),
             location,
             measure: "PGA".to_owned(),
             units: "cm/s^2".to_owned(),
             component: "geometric_mean_horizontal".to_owned(),
-            value: ln_pga.exp() * factor,
+            value: ln_pga.exp() * site.factor,
             sigma_ln: 0.35,
             causality: Causality::Causal,
-            data_age_s: age,
-            clipped: false,
-            quality: if age < 5.0 { "ok" } else { "stale" }.to_owned(),
+            data_age_s: site.age_s,
+            clipped: site.clipped,
+            // The provider's own word. `clipped` is a separate flag because a
+            // clipped record is wrong about its peak however fresh it is.
+            quality: if site.age_s < STATION_STALE_AT_S {
+                "ok"
+            } else {
+                "stale"
+            }
+            .to_owned(),
         });
     }
     Some(observations)

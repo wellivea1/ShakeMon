@@ -153,26 +153,57 @@ impl Tone {
             Self::Quiet => (neutral::TEXT_SECONDARY, neutral::SURFACE_2),
         }
     }
+
+    /// The word a reader who cannot see the colour needs instead.
+    ///
+    /// A chip's tone is carried by its colour, and colour alone is not an
+    /// encoding (§2.4). The word goes into the chip's accessible name so the
+    /// distinction survives for a screen reader exactly as the dash carries the
+    /// phase distinction for a reader without colour.
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warning",
+            Self::Fail => "failure",
+            Self::Info => "notice",
+            Self::Quiet => "state",
+        }
+    }
 }
 
 /// A small uppercase state chip.
+///
+/// Chips carry the console's qualifications — `development unqualified`,
+/// `no warning capability`, `review only`, `extrapolated`, `not produced` — and
+/// they are painted rather than built from a widget, which means they emit no
+/// accessibility node of their own. Every one of them was invisible to
+/// assistive technology until this function declared one: the states a reader
+/// must not miss were exactly the states a screen reader could not reach.
 pub fn chip(ui: &mut Ui, text: &str, tone: Tone) {
     let (foreground, background) = tone.colours();
-    let text = RichText::new(text.to_uppercase())
-        .size(10.0)
-        .color(paint(foreground));
     let galley = ui.painter().layout_no_wrap(
-        text.text().to_owned(),
-        FontId::new(10.0, FontFamily::Proportional),
+        text.to_uppercase(),
+        FontId::new(CHIP_PT, FontFamily::Proportional),
         paint(foreground),
     );
     let padding = egui::vec2(6.0, 3.0);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + padding * 2.0, egui::Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(galley.size() + padding * 2.0, egui::Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            format!("{}: {text}", tone.word()),
+        )
+    });
     ui.painter()
         .rect_filled(rect, CornerRadius::same(2), paint(background));
     ui.painter()
         .galley(rect.min + padding, galley, paint(foreground));
 }
+
+/// Chip text size.
+const CHIP_PT: f32 = 10.0;
 
 /// Runs `contents` inside a bordered group box one elevation above the panel.
 pub fn card<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
