@@ -179,6 +179,100 @@ impl WaveformSourceIdentity {
     }
 }
 
+/// What determines the timestamp resolution a record can express.
+///
+/// This is a property of the wire format, not of the clock that produced the
+/// data. It bounds how far two adjacent records may disagree purely because of
+/// how their times were written down.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimingPrecisionBasis {
+    /// miniSEED 2 BTIME only, which resolves to 0.0001 s.
+    MiniSeed2FixedHeader,
+    /// miniSEED 2 with Blockette 1001, refining to one microsecond.
+    MiniSeed2Blockette1001,
+    /// miniSEED 3, which carries a nanosecond field.
+    MiniSeed3Nanosecond,
+}
+
+impl TimingPrecisionBasis {
+    /// The smallest time difference this basis can represent, in nanoseconds.
+    #[must_use]
+    pub const fn quantum_nanos(self) -> u64 {
+        match self {
+            Self::MiniSeed2FixedHeader => 100_000,
+            Self::MiniSeed2Blockette1001 => 1_000,
+            Self::MiniSeed3Nanosecond => 1,
+        }
+    }
+}
+
+/// The representational timing precision of one admitted record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct TimingPrecision {
+    basis: TimingPrecisionBasis,
+    quantum_nanos: u64,
+    duration_rounding_nanos: u64,
+}
+
+impl TimingPrecision {
+    /// Nanosecond rounding applied when the record end time is computed.
+    ///
+    /// The end time is `start + samples / rate` evaluated in integer
+    /// nanoseconds, so it carries at most one nanosecond of rounding. A sample
+    /// rate that is not exactly representable would add more, but a changed or
+    /// inexact rate is caught separately by the rate-continuity check rather
+    /// than being absorbed into a timing allowance.
+    pub const DURATION_ROUNDING_NANOS: u64 = 1;
+
+    /// Builds a precision descriptor for a basis.
+    ///
+    /// Public so that continuity logic in dependent crates can be tested
+    /// against each wire format without constructing a full record.
+    #[must_use]
+    pub const fn for_basis(basis: TimingPrecisionBasis) -> Self {
+        Self::new(basis)
+    }
+
+    #[must_use]
+    const fn new(basis: TimingPrecisionBasis) -> Self {
+        Self {
+            basis,
+            quantum_nanos: basis.quantum_nanos(),
+            duration_rounding_nanos: Self::DURATION_ROUNDING_NANOS,
+        }
+    }
+
+    /// What determines this record's resolution.
+    #[must_use]
+    pub const fn basis(self) -> TimingPrecisionBasis {
+        self.basis
+    }
+
+    /// Smallest representable time difference, in nanoseconds.
+    #[must_use]
+    pub const fn quantum_nanos(self) -> u64 {
+        self.quantum_nanos
+    }
+
+    /// Rounding carried by the computed end time, in nanoseconds.
+    #[must_use]
+    pub const fn duration_rounding_nanos(self) -> u64 {
+        self.duration_rounding_nanos
+    }
+
+    /// Largest boundary residual two adjacent records may show purely from how
+    /// their times are represented.
+    ///
+    /// This is deliberately **not** a fraction of the sample interval. A
+    /// fraction scales with rate, so the same rule would allow 5 ms at 100 Hz
+    /// and 500 ms at 1 Hz, hiding real data loss at low rates.
+    #[must_use]
+    pub const fn allowed_boundary_residual_nanos(self, next: Self) -> u64 {
+        self.quantum_nanos + next.quantum_nanos + self.duration_rounding_nanos
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct MiniSeedTimingQuality {
     pub activity_flags: u8,
@@ -240,6 +334,22 @@ impl AdmittedMiniSeedRecord {
     #[must_use]
     pub const fn parser_identity(&self) -> &'static str {
         self.parser_identity
+    }
+
+    /// The representational timing precision this record carries.
+    #[must_use]
+    pub const fn timing_precision(&self) -> TimingPrecision {
+        let basis = match self.version {
+            MiniSeedVersion::V3 => TimingPrecisionBasis::MiniSeed3Nanosecond,
+            MiniSeedVersion::V2 => {
+                if self.timing_quality.blockette_1001_frame_count.is_some() {
+                    TimingPrecisionBasis::MiniSeed2Blockette1001
+                } else {
+                    TimingPrecisionBasis::MiniSeed2FixedHeader
+                }
+            }
+        };
+        TimingPrecision::new(basis)
     }
 
     #[must_use]

@@ -1356,10 +1356,13 @@ fn correction_continuity(
             reasons.push(ResponseCorrectionResetReason::AssemblerFirstObservation);
         }
         SampleContinuity::Contiguous => {}
-        SampleContinuity::Gap { duration_nanos } => {
+        // Representational jitter is not a discontinuity, so the response
+        // correction state is preserved across the boundary.
+        SampleContinuity::ContiguousWithinPrecision { .. } => {}
+        SampleContinuity::Gap { duration_nanos, .. } => {
             reasons.push(ResponseCorrectionResetReason::Gap { duration_nanos });
         }
-        SampleContinuity::Overlap { duration_nanos } => {
+        SampleContinuity::Overlap { duration_nanos, .. } => {
             reasons.push(ResponseCorrectionResetReason::Overlap { duration_nanos });
         }
         SampleContinuity::ConflictingDuplicateSource => {

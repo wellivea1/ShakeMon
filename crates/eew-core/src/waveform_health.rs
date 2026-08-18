@@ -875,10 +875,13 @@ fn continuity(
             reasons.push(HealthResetReason::AssemblerFirstObservation);
         }
         SampleContinuity::Contiguous => {}
-        SampleContinuity::Gap { duration_nanos } => {
+        // Within representable precision the stream is continuous, so the
+        // health window is not reset. The residual stays in evidence.
+        SampleContinuity::ContiguousWithinPrecision { .. } => {}
+        SampleContinuity::Gap { duration_nanos, .. } => {
             reasons.push(HealthResetReason::Gap { duration_nanos });
         }
-        SampleContinuity::Overlap { duration_nanos } => {
+        SampleContinuity::Overlap { duration_nanos, .. } => {
             reasons.push(HealthResetReason::Overlap { duration_nanos });
         }
         SampleContinuity::ConflictingDuplicateSource => {

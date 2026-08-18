@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use eew_domain::{
     ContentHash, EndpointId, MonotonicTimestamp, ProviderId, TransportSessionId, UtcTimestamp,
 };
+use eew_ingest::{TimingPrecision, TimingPrecisionBasis};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -230,6 +231,7 @@ struct ChannelStreamKey {
 #[derive(Clone, Debug)]
 struct StreamContinuityState {
     end_exclusive_utc: UtcTimestamp,
+    timing_precision: TimingPrecision,
     metadata_snapshot_sha256: ContentHash,
     metadata_epoch_sha256: ContentHash,
     sample_rate_hz: f64,
@@ -278,9 +280,27 @@ pub enum ComponentOrientationClass {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SampleContinuity {
     FirstObserved,
+    /// The boundary is exact to the nanosecond.
     Contiguous,
-    Gap { duration_nanos: u64 },
-    Overlap { duration_nanos: u64 },
+    /// The boundary differs, but by no more than the two records can express.
+    ///
+    /// The raw signed residual is retained alongside the allowance and the
+    /// precision lineage that produced it, so reclassifying a delta as
+    /// representational jitter never discards the measurement.
+    ContiguousWithinPrecision {
+        residual_nanos: i64,
+        allowed_nanos: u64,
+        previous_basis: TimingPrecisionBasis,
+        current_basis: TimingPrecisionBasis,
+    },
+    Gap {
+        duration_nanos: u64,
+        allowed_nanos: u64,
+    },
+    Overlap {
+        duration_nanos: u64,
+        allowed_nanos: u64,
+    },
     ConflictingDuplicateSource,
 }
 
@@ -974,9 +994,15 @@ impl ComponentAssembler {
         let snapshot = record.metadata().snapshot().raw_sha256();
         let epoch = record.metadata().epoch().epoch_sha256();
         let rate = record.admitted_miniseed().effective_sample_rate_hz();
+        let precision = record.admitted_miniseed().timing_precision();
         let session = record.raw_transport().identity().session().clone();
         let relations = if let Some(previous) = self.stream_state.get(&key) {
-            let sample = compare_sample_times(previous.end_exclusive_utc, start)?;
+            let sample = compare_sample_times(
+                previous.end_exclusive_utc,
+                start,
+                previous.timing_precision,
+                precision,
+            )?;
             let metadata = if previous.metadata_snapshot_sha256 != snapshot {
                 MetadataContinuity::SnapshotChanged {
                     previous: previous.metadata_snapshot_sha256.to_hex(),
@@ -1025,6 +1051,7 @@ impl ComponentAssembler {
                 key,
                 StreamContinuityState {
                     end_exclusive_utc: end,
+                    timing_precision: precision,
                     metadata_snapshot_sha256: snapshot,
                     metadata_epoch_sha256: epoch,
                     sample_rate_hz: rate,
@@ -1040,31 +1067,50 @@ fn canonical_source(record: &NormalizedWaveformRecord) -> &str {
     record.admitted_miniseed().source().source().canonical()
 }
 
+/// Classifies a record boundary against what the two records can represent.
+///
+/// The allowance is derived from the miniSEED timestamp quantum of each record
+/// plus the rounding in the computed end time. It is deliberately **not** a
+/// fraction of the sample interval: a fraction scales with rate, so one rule
+/// would permit 5 ms at 100 Hz and 500 ms at 1 Hz, concealing real data loss
+/// on low-rate streams while looking strict on fast ones.
 fn compare_sample_times(
     previous_end: UtcTimestamp,
     current_start: UtcTimestamp,
+    previous_precision: TimingPrecision,
+    current_precision: TimingPrecision,
 ) -> Result<SampleContinuity, ComponentAssemblyError> {
     let previous = previous_end.unix_nanos();
     let current = current_start.unix_nanos();
     if current == previous {
         return Ok(SampleContinuity::Contiguous);
     }
-    if current > previous {
-        let duration_nanos = u64::try_from(
-            current
-                .checked_sub(previous)
-                .ok_or(ComponentAssemblyError::TimeArithmeticOverflow)?,
-        )
-        .map_err(|_| ComponentAssemblyError::TimeArithmeticOverflow)?;
-        Ok(SampleContinuity::Gap { duration_nanos })
+
+    let allowed_nanos = previous_precision.allowed_boundary_residual_nanos(current_precision);
+    let residual_nanos = current
+        .checked_sub(previous)
+        .ok_or(ComponentAssemblyError::TimeArithmeticOverflow)?;
+    let magnitude = residual_nanos.unsigned_abs();
+
+    if magnitude <= allowed_nanos {
+        return Ok(SampleContinuity::ContiguousWithinPrecision {
+            residual_nanos,
+            allowed_nanos,
+            previous_basis: previous_precision.basis(),
+            current_basis: current_precision.basis(),
+        });
+    }
+
+    if residual_nanos > 0 {
+        Ok(SampleContinuity::Gap {
+            duration_nanos: magnitude,
+            allowed_nanos,
+        })
     } else {
-        let duration_nanos = u64::try_from(
-            previous
-                .checked_sub(current)
-                .ok_or(ComponentAssemblyError::TimeArithmeticOverflow)?,
-        )
-        .map_err(|_| ComponentAssemblyError::TimeArithmeticOverflow)?;
-        Ok(SampleContinuity::Overlap { duration_nanos })
+        Ok(SampleContinuity::Overlap {
+            duration_nanos: magnitude,
+            allowed_nanos,
+        })
     }
 }
 
@@ -1281,21 +1327,23 @@ fn evaluate_continuity(
     for component in components {
         let source = component.normalization.canonical_source.clone();
         match component.sample_continuity {
-            SampleContinuity::Gap { duration_nanos } => {
+            SampleContinuity::Gap { duration_nanos, .. } => {
                 reasons.push(ComponentQualityReason::GapBeforeRecord {
                     canonical_source: source.clone(),
                     duration_nanos,
                 });
                 *degraded = true;
             }
-            SampleContinuity::Overlap { duration_nanos } => {
+            SampleContinuity::Overlap { duration_nanos, .. } => {
                 reasons.push(ComponentQualityReason::OverlapBeforeRecord {
                     canonical_source: source.clone(),
                     duration_nanos,
                 });
                 *degraded = true;
             }
-            SampleContinuity::FirstObserved
+            // Within representable precision the stream is not degraded.
+            SampleContinuity::ContiguousWithinPrecision { .. }
+            | SampleContinuity::FirstObserved
             | SampleContinuity::Contiguous
             | SampleContinuity::ConflictingDuplicateSource => {}
         }
@@ -2130,5 +2178,161 @@ mod tests {
         assert!(ComponentAssemblyConfig::new(250, 3, 0, 3, 1).is_err());
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 2, 1).is_err());
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 3, 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod precision_continuity_tests {
+    use eew_ingest::{TimingPrecision, TimingPrecisionBasis};
+
+    use super::{SampleContinuity, compare_sample_times};
+    use eew_domain::UtcTimestamp;
+
+    const BASE_NANOS: i64 = 1_700_000_000_000_000_000;
+
+    fn precision(basis: TimingPrecisionBasis) -> TimingPrecision {
+        // Reconstructed through the public admitted-record path in integration
+        // use; here the basis is exercised directly.
+        TimingPrecision::for_basis(basis)
+    }
+
+    fn classify(offset_nanos: i64, basis: TimingPrecisionBasis) -> SampleContinuity {
+        let previous = UtcTimestamp::from_unix_nanos(BASE_NANOS).expect("base time");
+        let current =
+            UtcTimestamp::from_unix_nanos(BASE_NANOS + offset_nanos).expect("offset time");
+        compare_sample_times(previous, current, precision(basis), precision(basis))
+            .expect("comparison must not overflow")
+    }
+
+    #[test]
+    fn quanta_follow_the_wire_format() {
+        assert_eq!(
+            TimingPrecisionBasis::MiniSeed2FixedHeader.quantum_nanos(),
+            100_000
+        );
+        assert_eq!(
+            TimingPrecisionBasis::MiniSeed2Blockette1001.quantum_nanos(),
+            1_000
+        );
+        assert_eq!(TimingPrecisionBasis::MiniSeed3Nanosecond.quantum_nanos(), 1);
+    }
+
+    #[test]
+    fn an_exact_boundary_is_contiguous() {
+        assert_eq!(
+            classify(0, TimingPrecisionBasis::MiniSeed2Blockette1001),
+            SampleContinuity::Contiguous
+        );
+    }
+
+    /// The observed SCEDC residual is about 1.4 microseconds. With Blockette
+    /// 1001 the allowance is 2001 ns, so it is representational jitter.
+    #[test]
+    fn the_observed_scedc_residual_is_within_microsecond_precision() {
+        let result = classify(1_400, TimingPrecisionBasis::MiniSeed2Blockette1001);
+        assert!(matches!(
+            result,
+            SampleContinuity::ContiguousWithinPrecision {
+                residual_nanos: 1_400,
+                allowed_nanos: 2_001,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn boundaries_immediately_below_and_above_the_bound_are_classified_apart() {
+        for basis in [
+            TimingPrecisionBasis::MiniSeed2FixedHeader,
+            TimingPrecisionBasis::MiniSeed2Blockette1001,
+            TimingPrecisionBasis::MiniSeed3Nanosecond,
+        ] {
+            let allowed =
+                i64::try_from(precision(basis).allowed_boundary_residual_nanos(precision(basis)))
+                    .expect("allowance fits i64");
+
+            assert!(matches!(
+                classify(allowed, basis),
+                SampleContinuity::ContiguousWithinPrecision { .. }
+            ));
+            assert!(matches!(
+                classify(-allowed, basis),
+                SampleContinuity::ContiguousWithinPrecision { .. }
+            ));
+            assert!(matches!(
+                classify(allowed + 1, basis),
+                SampleContinuity::Gap { .. }
+            ));
+            assert!(matches!(
+                classify(-(allowed + 1), basis),
+                SampleContinuity::Overlap { .. }
+            ));
+        }
+    }
+
+    /// The defect that motivated this work: a 5 ms delta at 100 Hz is less than
+    /// half a sample and was therefore concealed by the fraction-of-sample rule.
+    #[test]
+    fn a_millisecond_fault_at_100_hz_is_not_hidden() {
+        let five_ms = 5_000_000;
+        for basis in [
+            TimingPrecisionBasis::MiniSeed2FixedHeader,
+            TimingPrecisionBasis::MiniSeed2Blockette1001,
+            TimingPrecisionBasis::MiniSeed3Nanosecond,
+        ] {
+            assert!(matches!(
+                classify(five_ms, basis),
+                SampleContinuity::Gap { .. }
+            ));
+        }
+    }
+
+    /// At 1 Hz a half-sample rule would have permitted 500 ms. The allowance
+    /// here does not depend on rate at all.
+    #[test]
+    fn a_half_second_fault_on_a_low_rate_stream_is_not_hidden() {
+        assert!(matches!(
+            classify(500_000_000, TimingPrecisionBasis::MiniSeed2FixedHeader),
+            SampleContinuity::Gap { .. }
+        ));
+        assert!(matches!(
+            classify(-500_000_000, TimingPrecisionBasis::MiniSeed2FixedHeader),
+            SampleContinuity::Overlap { .. }
+        ));
+    }
+
+    /// A record pair without Blockette 1001 cannot express a microsecond, so a
+    /// 1.4 microsecond residual is jitter there too, but a coarse record paired
+    /// with a fine one must use the coarser allowance.
+    #[test]
+    fn mixed_precision_uses_the_sum_of_both_quanta() {
+        let coarse = precision(TimingPrecisionBasis::MiniSeed2FixedHeader);
+        let fine = precision(TimingPrecisionBasis::MiniSeed3Nanosecond);
+        assert_eq!(coarse.allowed_boundary_residual_nanos(fine), 100_002);
+        assert_eq!(fine.allowed_boundary_residual_nanos(coarse), 100_002);
+    }
+
+    #[test]
+    fn the_classification_retains_the_raw_signed_residual_and_lineage() {
+        assert_eq!(
+            classify(-900, TimingPrecisionBasis::MiniSeed2Blockette1001),
+            SampleContinuity::ContiguousWithinPrecision {
+                residual_nanos: -900,
+                allowed_nanos: 2_001,
+                previous_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
+                current_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
+            }
+        );
+    }
+
+    #[test]
+    fn a_gap_reports_the_allowance_it_exceeded() {
+        assert_eq!(
+            classify(5_000_000, TimingPrecisionBasis::MiniSeed2Blockette1001),
+            SampleContinuity::Gap {
+                duration_nanos: 5_000_000,
+                allowed_nanos: 2_001,
+            }
+        );
     }
 }
