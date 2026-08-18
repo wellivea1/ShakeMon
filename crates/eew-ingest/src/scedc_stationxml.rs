@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    AdmittedStationXmlSnapshot, StationXmlError, StationXmlLimits,
-    StationXmlSnapshotProvenance, admit_stationxml,
+    AdmittedStationXmlSnapshot, StationXmlError, StationXmlLimits, StationXmlSnapshotProvenance,
+    admit_stationxml,
 };
 
 /// Stable identity of the narrow SCEDC decoder compatibility projection.
@@ -103,8 +103,7 @@ pub fn admit_scedc_stationxml(
         .into());
     }
 
-    let (decoder_input, omitted_channel_type_elements) =
-        project_channel_types(document, limits)?;
+    let (decoder_input, omitted_channel_type_elements) = project_channel_types(document, limits)?;
     if decoder_input.len() > limits.config().max_document_bytes {
         return Err(ScedcStationXmlError::Projection {
             reason: "decoder projection exceeds the configured document bound".to_owned(),
@@ -153,7 +152,9 @@ fn project_channel_types(
                     .checked_add(1)
                     .ok_or_else(|| projection_error("XML element counter overflow"))?;
                 if element_count > config.max_elements {
-                    return Err(projection_error("XML element count exceeds the configured bound"));
+                    return Err(projection_error(
+                        "XML element count exceeds the configured bound",
+                    ));
                 }
                 let next_depth = stack
                     .len()
@@ -169,12 +170,14 @@ fn project_channel_types(
                     ));
                 }
                 let direct_channel_type = local.as_slice() == b"Type"
-                    && stack.last().is_some_and(|parent| parent.as_slice() == b"Channel");
+                    && stack
+                        .last()
+                        .is_some_and(|parent| parent.as_slice() == b"Channel");
                 stack.push(local);
                 if direct_channel_type {
-                    omitted_count = omitted_count.checked_add(1).ok_or_else(|| {
-                        projection_error("omitted Channel/Type counter overflow")
-                    })?;
+                    omitted_count = omitted_count
+                        .checked_add(1)
+                        .ok_or_else(|| projection_error("omitted Channel/Type counter overflow"))?;
                     omitted_value.clear();
                     omitted_depth = Some(stack.len());
                 } else {
@@ -188,7 +191,9 @@ fn project_channel_types(
                     .checked_add(1)
                     .ok_or_else(|| projection_error("XML element counter overflow"))?;
                 if element_count > config.max_elements {
-                    return Err(projection_error("XML element count exceeds the configured bound"));
+                    return Err(projection_error(
+                        "XML element count exceeds the configured bound",
+                    ));
                 }
                 let next_depth = stack
                     .len()
@@ -204,7 +209,9 @@ fn project_channel_types(
                 }
                 let local = empty.local_name();
                 let direct_channel_type = local.as_ref() == b"Type"
-                    && stack.last().is_some_and(|parent| parent.as_slice() == b"Channel");
+                    && stack
+                        .last()
+                        .is_some_and(|parent| parent.as_slice() == b"Channel");
                 if direct_channel_type {
                     return Err(projection_error(
                         "direct Channel/Type is empty rather than an allowed classification",
@@ -279,13 +286,7 @@ fn validate_channel_type(value: &[u8]) -> Result<(), ScedcStationXmlError> {
         .trim();
     if !matches!(
         value,
-        "TRIGGERED"
-            | "CONTINUOUS"
-            | "HEALTH"
-            | "GEOPHYSICAL"
-            | "WEATHER"
-            | "FLAG"
-            | "SYNTHESIZED"
+        "TRIGGERED" | "CONTINUOUS" | "HEALTH" | "GEOPHYSICAL" | "WEATHER" | "FLAG" | "SYNTHESIZED"
     ) {
         return Err(projection_error(format!(
             "direct Channel/Type classification {value:?} is outside the FDSN vocabulary"
@@ -332,18 +333,16 @@ mod tests {
 
     #[test]
     fn nested_markup_in_direct_channel_type_is_rejected() {
-        let document = br#"<FDSNStationXML><Channel><Type><Name>x</Name></Type></Channel></FDSNStationXML>"#;
-        assert!(
-            project_channel_types(document, crate::StationXmlLimits::default()).is_err()
-        );
+        let document =
+            br#"<FDSNStationXML><Channel><Type><Name>x</Name></Type></Channel></FDSNStationXML>"#;
+        assert!(project_channel_types(document, crate::StationXmlLimits::default()).is_err());
     }
 
     #[test]
     fn invalid_direct_channel_type_is_not_silently_discarded() {
-        let document = br#"<FDSNStationXML><Channel><Type>NOT-A-TYPE</Type></Channel></FDSNStationXML>"#;
-        assert!(
-            project_channel_types(document, crate::StationXmlLimits::default()).is_err()
-        );
+        let document =
+            br#"<FDSNStationXML><Channel><Type>NOT-A-TYPE</Type></Channel></FDSNStationXML>"#;
+        assert!(project_channel_types(document, crate::StationXmlLimits::default()).is_err());
     }
 
     #[test]

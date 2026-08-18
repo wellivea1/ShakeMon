@@ -5,10 +5,7 @@
 //! `Channel/Type` elements would otherwise trigger a known third-party decoder
 //! limitation. Waveform joins still use the ordinary project-owned epoch model.
 
-use std::{
-    path::Path,
-    time::UNIX_EPOCH,
-};
+use std::{path::Path, time::UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use eew_domain::{
@@ -228,7 +225,10 @@ fn join_waveform(
         if canonical.is_empty() {
             canonical = source.clone();
         }
-        ensure!(canonical == source, "waveform object contains multiple source identities");
+        ensure!(
+            canonical == source,
+            "waveform object contains multiple source identities"
+        );
         let start = record.start_time_utc();
         first_start.get_or_insert(start.unix_nanos());
         last_start = Some(start.unix_nanos());
@@ -253,9 +253,15 @@ fn join_waveform(
             _ => ambiguous = ambiguous.saturating_add(1),
         }
         record_count = record_count.saturating_add(1);
-        offset = offset.checked_add(declared).context("record offset overflow")?;
+        offset = offset
+            .checked_add(declared)
+            .context("record offset overflow")?;
     }
-    ensure!(record_count > 0, "no record admitted from {}", waveform.display());
+    ensure!(
+        record_count > 0,
+        "no record admitted from {}",
+        waveform.display()
+    );
 
     Ok(WaveformEpochJoin {
         object: waveform

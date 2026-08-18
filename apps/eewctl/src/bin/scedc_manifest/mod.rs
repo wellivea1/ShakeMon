@@ -64,12 +64,7 @@ pub(crate) fn acquire_from_manifest(
     only_kind: Option<model::ObjectKind>,
 ) -> Result<Vec<u8>> {
     let canonical = private_storage::validate_private_payload_directory(object_directory)?;
-    acquire_from_manifest_unchecked(
-        manifest_path,
-        &canonical,
-        maximum_objects,
-        only_kind,
-    )
+    acquire_from_manifest_unchecked(manifest_path, &canonical, maximum_objects, only_kind)
 }
 
 pub(crate) fn plan_from_path(path: &Path) -> Result<Vec<u8>> {

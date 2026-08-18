@@ -111,7 +111,10 @@ pub(crate) fn intersect_catalog(
     let text = std::str::from_utf8(&bytes).context("catalog is not UTF-8")?;
     let start_nanos = parse_utc_second(window_start_utc)?;
     let end_nanos = parse_utc_second(window_end_utc)?;
-    ensure!(end_nanos > start_nanos, "window end must follow window start");
+    ensure!(
+        end_nanos > start_nanos,
+        "window end must follow window start"
+    );
     ensure!(
         maximum_distance_km > 0.0 && maximum_distance_km.is_finite(),
         "maximum distance must be positive and finite"
@@ -168,11 +171,11 @@ pub(crate) fn intersect_catalog(
         }
         if any_arrival_inside {
             arrival_in_window = arrival_in_window.saturating_add(1);
-            largest_magnitude = Some(
-                largest_magnitude.map_or(event.magnitude, |value| value.max(event.magnitude)),
-            );
+            largest_magnitude =
+                Some(largest_magnitude.map_or(event.magnitude, |value| value.max(event.magnitude)));
             if event_nearest.is_finite() {
-                nearest_km = Some(nearest_km.map_or(event_nearest, |value| value.min(event_nearest)));
+                nearest_km =
+                    Some(nearest_km.map_or(event_nearest, |value| value.min(event_nearest)));
             }
             intersections.push(EventIntersection {
                 event: event.clone(),
@@ -186,7 +189,11 @@ pub(crate) fn intersect_catalog(
             .event
             .magnitude
             .total_cmp(&left.event.magnitude)
-            .then_with(|| left.event.origin_unix_nanos.cmp(&right.event.origin_unix_nanos))
+            .then_with(|| {
+                left.event
+                    .origin_unix_nanos
+                    .cmp(&right.event.origin_unix_nanos)
+            })
     });
 
     let report = CatalogReport {
@@ -320,8 +327,14 @@ fn parse_catalog_instant(date: &str, time: &str) -> Result<i64> {
 
     let mut time_parts = time.split(':');
     let hour = time_parts.next().context("missing hour")?.parse::<u32>()?;
-    let minute = time_parts.next().context("missing minute")?.parse::<u32>()?;
-    let seconds = time_parts.next().context("missing seconds")?.parse::<f64>()?;
+    let minute = time_parts
+        .next()
+        .context("missing minute")?
+        .parse::<u32>()?;
+    let seconds = time_parts
+        .next()
+        .context("missing seconds")?
+        .parse::<f64>()?;
     ensure!(time_parts.next().is_none(), "unexpected time component");
     ensure!((1..=12).contains(&month), "month is out of range");
     ensure!(
