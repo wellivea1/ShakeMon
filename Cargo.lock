@@ -1092,6 +1092,7 @@ name = "eew-viz"
 version = "0.1.0"
 dependencies = [
  "eew-products",
+ "serde_json",
 ]
 
 [[package]]

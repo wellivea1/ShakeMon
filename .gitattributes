@@ -6,6 +6,11 @@
 *.yml text eol=lf
 *.yaml text eol=lf
 *.bin binary
+# A binary PPM opens with an ASCII header, so the `text=auto` heuristic can
+# take it for text and rewrite its line endings on checkout, corrupting every
+# golden frame. Fonts are marked for the same reason, belt and braces.
+*.ppm binary
+*.ttf binary
 *.json text eol=lf
 /.gitattributes text eol=lf
 /.gitignore text eol=lf
@@ -17,6 +22,7 @@
 /tests/fixtures/france-fdsn-metadata/** binary
 /tests/fixtures/provider-audit/** binary
 /fuzz/corpus/** binary
+/tests/fixtures/console-golden/** binary
 
 # The future public source archive is created with `git archive`. The internal
 # project record is no longer tracked here at all; see the separate private
