@@ -21,6 +21,20 @@ eframe = { version = "0.33", default-features = false, features = [
 eew-products.workspace = true
 eew-viz.workspace = true
 egui = { version = "0.33", default-features = false }
+# eframe's `wgpu` feature selects the renderer but not a graphics backend, and
+# `default-features = false` drops the backend set eframe would otherwise pull
+# through `egui-wgpu/default`. Without one of these, wgpu panics at startup
+# with "no backend feature that is implemented for the target platform was
+# enabled". Declared explicitly for the four targets in `deny.toml`: dx12 and
+# vulkan on Windows, vulkan and gles on Linux, metal on macOS.
+wgpu = { version = "27.0.1", default-features = false, features = [
+  "dx12",
+  "gles",
+  "metal",
+  "std",
+  "vulkan",
+  "wgsl",
+] }
 
 [lints]
 workspace = true

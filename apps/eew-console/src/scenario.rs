@@ -243,15 +243,17 @@ fn motion_grid(grid: &Grid, hypocenter: &GeoPoint) -> Option<GroundMotionGrid> {
         // A far corner is left unmeasured, and a band beyond it goes stale, so
         // the honesty encodings are visible in the bundled scenario rather
         // than only in tests.
-        let far = distance > 70.0;
-        quality.push(if far && index % 7 == 0 {
+        // Thresholds sit near the edge of the region so the qualified cells
+        // form a legible margin rather than swallowing the field.
+        let far = distance > 88.0;
+        quality.push(if far && index % 5 == 0 {
             CellQuality::Missing
         } else {
             CellQuality::Ok
         });
-        extrapolated.push(distance > 55.0);
-        ages.push(if distance > 62.0 { 14.0 } else { 1.5 });
-        support.push(u32::from(distance <= 55.0));
+        extrapolated.push(distance > 68.0);
+        ages.push(if distance > 80.0 { 14.0 } else { 1.5 });
+        support.push(u32::from(distance <= 68.0));
     }
 
     Some(GroundMotionGrid {
