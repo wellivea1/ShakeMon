@@ -1062,6 +1062,9 @@ dependencies = [
 [[package]]
 name = "eew-viz"
 version = "0.1.0"
+dependencies = [
+ "eew-products",
+]
 
 [[package]]
 name = "eewctl"
