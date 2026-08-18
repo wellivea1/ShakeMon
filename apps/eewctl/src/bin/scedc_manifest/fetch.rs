@@ -638,6 +638,7 @@ mod tests {
 
     fn response(body: Vec<u8>) -> BoundedHttpsResponse {
         BoundedHttpsResponse {
+            entity_tag: None,
             status: 200,
             http_version: "HTTP/1.1",
             framing: BoundedHttpBodyFraming::ContentLength(

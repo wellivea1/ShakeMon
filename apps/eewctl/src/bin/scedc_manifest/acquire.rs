@@ -10,8 +10,7 @@
 //! it can be shared while the payloads stay private.
 
 use std::{
-    fs::{self, File},
-    io::Read,
+    fs,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -20,17 +19,25 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_capture::ImmutableObjectWriter;
 use eew_ingest::{
-    BoundedHttpsBodySink, BoundedHttpsClient, BoundedHttpsEvidence, BoundedHttpsLimits,
-    BoundedHttpsRequest, BoundedHttpsSinkError, sha256_lower_hex, utc_now_rfc3339,
+    BoundedHttpsBodySink, BoundedHttpsClient, BoundedHttpsEvidence, BoundedHttpsFailureClass,
+    BoundedHttpsLimits, BoundedHttpsRequest, BoundedHttpsSinkError, EntityTag, EntityTagAgreement,
+    sha256_lower_hex, utc_now_rfc3339,
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use super::{
     ACQUISITION_RECEIPT_SCHEMA, MAX_MANIFEST_BYTES, SCEDC_BUCKET, SCEDC_REGION,
     model::{Manifest, ObjectKind, PlannedObject},
+    resume::{self, ResumeEvidence, TrustedReceipt, VerifiedPayload},
     storage::read_bounded,
 };
+
+/// Identity of the tool that writes a receipt.
+///
+/// A prior receipt is only trusted when it names this exact string: a receipt
+/// written by a different version may have meant something different by the
+/// same field names, and resume decisions are made from those fields.
+pub(crate) const ACQUISITION_TOOL: &str = concat!("eew-scedc-manifest/", env!("CARGO_PKG_VERSION"));
 
 const S3_HOST: &str = "scedc-pds.s3.us-west-2.amazonaws.com";
 const USER_AGENT: &str = "seismic-code-scedc-corpus/0.1";
@@ -49,8 +56,6 @@ const MINIMUM_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 /// Hard per-object ceiling, far above any object this corpus plans, so an
 /// incorrectly specified manifest cannot start an unbounded transfer.
 const MAX_OBJECT_BYTES: usize = 256 * 1_048_576;
-
-const READ_VERIFY_BUFFER_BYTES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +84,14 @@ pub(crate) struct AcquiredObject {
     pub(crate) received_size_bytes: Option<u64>,
     pub(crate) content_sha256: Option<String>,
     pub(crate) listing_etag: Option<String>,
+    /// The entity tag the object response carried, verbatim and opaque.
+    pub(crate) response_etag: Option<String>,
+    /// What comparing the listed and served tags established. `None` when no
+    /// request was made, which is different from a request that produced no
+    /// tag — the enum's own variants cover that case.
+    pub(crate) etag_agreement: Option<EntityTagAgreement>,
+    /// What a reuse decision rested on, when the payload was already present.
+    pub(crate) resume_evidence: Option<ResumeEvidence>,
     pub(crate) storage_relative_path: String,
     pub(crate) source_terms_id: String,
     pub(crate) evidence_population: String,
@@ -94,6 +107,8 @@ pub(crate) struct AcquisitionReceipt {
     pub(crate) schema_version: &'static str,
     pub(crate) plan_id: String,
     pub(crate) manifest_sha256: String,
+    /// SHA-256 of the prior receipt that authorized every reuse in this run.
+    pub(crate) prior_receipt_sha256: Option<String>,
     pub(crate) bucket: String,
     pub(crate) region: String,
     pub(crate) host: &'static str,
@@ -135,6 +150,7 @@ pub(crate) fn acquire_from_manifest(
     object_directory: &Path,
     maximum_objects: Option<usize>,
     only_kind: Option<ObjectKind>,
+    prior_receipt: Option<&Path>,
 ) -> Result<Vec<u8>> {
     let manifest_bytes = read_bounded(manifest_path, MAX_MANIFEST_BYTES, "manifest")?;
     let manifest_sha256 = sha256_lower_hex(&manifest_bytes);
@@ -155,6 +171,13 @@ pub(crate) fn acquire_from_manifest(
         !object_directory.starts_with(std::env::current_dir()?.join(".git")),
         "refusing to write payloads inside the repository"
     );
+
+    // Loaded before anything is inspected on disk. A receipt that does not
+    // speak about this manifest is an error at the point it is offered, not a
+    // surprise partway through a run.
+    let trusted = prior_receipt
+        .map(|path| TrustedReceipt::load(path, &manifest_sha256, ACQUISITION_TOOL))
+        .transpose()?;
 
     let selected = manifest
         .objects
@@ -180,6 +203,7 @@ pub(crate) fn acquire_from_manifest(
     let mut transferred_bytes = 0_u64;
     let mut http_request_count = 0_usize;
     let mut stop_reason: Option<String> = None;
+    let mut consecutive_path_failures = 0_u8;
 
     for (object, relative) in selected.iter().zip(placements.iter()) {
         if let Some(reason) = &stop_reason {
@@ -190,7 +214,13 @@ pub(crate) fn acquire_from_manifest(
             .size_bytes
             .context("transfer-ready manifest object has no measured size")?;
 
-        if let Some(existing) = verify_existing(object_directory, relative, expected)? {
+        if let Some(existing) = resume::verify_existing(
+            object_directory,
+            relative,
+            expected,
+            object,
+            trusted.as_ref(),
+        )? {
             records.push(existing_record(object, relative, expected, existing));
             continue;
         }
@@ -222,13 +252,23 @@ pub(crate) fn acquire_from_manifest(
         ) {
             Ok(acquired) => {
                 transferred_bytes = projected;
+                consecutive_path_failures = 0;
                 records.push(acquired);
             }
             Err(error) => {
-                let stop = is_stop_condition(&error);
                 let detail = format!("{error:#}");
-                if stop {
+                if is_stop_condition(&error) {
                     stop_reason = Some(format!("provider stop condition: {detail}"));
+                } else if let Some(class) = path_failure_class(&error) {
+                    consecutive_path_failures = consecutive_path_failures.saturating_add(1);
+                    if consecutive_path_failures >= MAX_CONSECUTIVE_PATH_FAILURES {
+                        stop_reason = Some(format!(
+                            "{consecutive_path_failures} consecutive {class:?} transport                              failures; the path to the provider is unavailable: {detail}"
+                        ));
+                    }
+                } else {
+                    // A protocol or local failure is about this object alone.
+                    consecutive_path_failures = 0;
                 }
                 records.push(failed_record(object, relative, expected, detail));
             }
@@ -239,10 +279,13 @@ pub(crate) fn acquire_from_manifest(
         schema_version: ACQUISITION_RECEIPT_SCHEMA,
         plan_id: manifest.plan_id.clone(),
         manifest_sha256,
+        prior_receipt_sha256: trusted
+            .as_ref()
+            .map(|receipt| receipt.receipt_sha256().to_owned()),
         bucket: SCEDC_BUCKET.to_owned(),
         region: SCEDC_REGION.to_owned(),
         host: S3_HOST,
-        acquisition_tool: concat!("eew-scedc-manifest/", env!("CARGO_PKG_VERSION")),
+        acquisition_tool: ACQUISITION_TOOL,
         started_at_utc,
         completed_at_utc: utc_now_rfc3339(),
         requested_object_count: records.len(),
@@ -296,6 +339,49 @@ impl std::fmt::Display for ProviderStatusError {
 
 impl std::error::Error for ProviderStatusError {}
 
+/// A transport-level failure, carried with its class rather than flattened.
+///
+/// The class comes from the transport, which owns the vocabulary. Deciding
+/// policy here by matching the category text would put the transport's
+/// spelling into the acquisition loop, where nothing would notice it drifting.
+#[derive(Debug)]
+struct TransportFailureError {
+    key: String,
+    stage: &'static str,
+    category: &'static str,
+    class: BoundedHttpsFailureClass,
+    detail: String,
+}
+
+impl std::fmt::Display for TransportFailureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "acquire {} failed at {} ({}): {}",
+            self.key, self.stage, self.category, self.detail
+        )
+    }
+}
+
+impl std::error::Error for TransportFailureError {}
+
+/// Consecutive path failures tolerated before the run stops.
+///
+/// One reset or timeout is bad luck and the next object may well succeed. A
+/// third in a row means the path is gone, and continuing would keep asking a
+/// provider that is not answering — which is the behaviour a rate policy exists
+/// to prevent, arrived at from the other direction.
+const MAX_CONSECUTIVE_PATH_FAILURES: u8 = 3;
+
+/// Whether an error is a transport failure about the path rather than the
+/// object.
+fn path_failure_class(error: &anyhow::Error) -> Option<BoundedHttpsFailureClass> {
+    error
+        .downcast_ref::<TransportFailureError>()
+        .map(|failure| failure.class)
+        .filter(|class| class.is_path_failure())
+}
+
 /// A provider objection must stop the run rather than be retried.
 ///
 /// 403 withdraws authorization, 429 asks for a lower rate, and 503 says the
@@ -348,71 +434,6 @@ const fn kind_directory(kind: ObjectKind) -> &'static str {
         ObjectKind::StationXml => "stationxml",
         ObjectKind::YearCatalog => "catalogs",
     }
-}
-
-struct ExistingObject {
-    size_bytes: u64,
-    content_sha256: String,
-}
-
-/// Re-verify an object that is already present instead of refetching it.
-///
-/// A present file whose size differs from the manifest is an error, not an
-/// invitation to overwrite: the local copy may be an earlier revision that
-/// something else already depends on.
-fn verify_existing(root: &Path, relative: &Path, expected: u64) -> Result<Option<ExistingObject>> {
-    let path = root.join(relative);
-    let metadata = match fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(source).with_context(|| format!("inspect existing {}", path.display()));
-        }
-    };
-    ensure!(
-        metadata.is_file(),
-        "existing corpus path is not a regular file: {}",
-        path.display()
-    );
-    ensure!(
-        metadata.len() == expected,
-        "existing object {} is {} bytes but the manifest measured {expected}; refusing to replace it",
-        path.display(),
-        metadata.len()
-    );
-
-    let mut file =
-        File::open(&path).with_context(|| format!("open existing {}", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; READ_VERIFY_BUFFER_BYTES];
-    let mut total = 0_u64;
-    loop {
-        let count = file
-            .read(&mut buffer)
-            .with_context(|| format!("read existing {}", path.display()))?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-        total = total.saturating_add(u64::try_from(count).unwrap_or(0));
-    }
-    ensure!(
-        total == expected,
-        "existing object {} changed size while being verified",
-        path.display()
-    );
-    Ok(Some(ExistingObject {
-        size_bytes: total,
-        content_sha256: hex_digest(digest),
-    }))
-}
-
-fn hex_digest(digest: Sha256) -> String {
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 struct ScedcObjectClient {
@@ -502,14 +523,12 @@ impl ScedcObjectClient {
             anyhow::anyhow!("validate HTTPS evidence for {}: {error}", object.key)
         })?;
         let transport = attempt.evidence;
-        let outcome = attempt.result.map_err(|failure| {
-            anyhow::anyhow!(
-                "acquire {} failed at {} ({}): {}",
-                object.key,
-                failure.stage,
-                failure.category,
-                failure.detail
-            )
+        let outcome = attempt.result.map_err(|failure| TransportFailureError {
+            key: object.key.clone(),
+            stage: failure.stage,
+            category: failure.category,
+            class: failure.class(),
+            detail: failure.detail,
         })?;
 
         // Response policy is checked before anything is promoted.
@@ -547,6 +566,28 @@ impl ScedcObjectClient {
             outcome.body_bytes_written
         );
 
+        // Entity-tag agreement is established *before* promotion. A body that
+        // contradicts the listing must never become a corpus payload: the
+        // manifest's identity and measured size describe the listed object, and
+        // if the origin served a different one those descriptions no longer
+        // apply to what is on the wire.
+        // The manifest stores the listing's opaque value without delimiters,
+        // because the listing parser trims them (`availability.rs`). Parsing it
+        // as a header would fail and the comparison would silently never
+        // happen, so it is rebuilt from the opaque form instead.
+        let listed = object.etag.as_deref().and_then(EntityTag::from_opaque);
+        let served = outcome.entity_tag.clone();
+        let agreement = EntityTagAgreement::compare(listed.as_ref(), served.as_ref());
+        ensure!(
+            !agreement.contradicts_listing(),
+            "object {} was listed with entity tag {} but served {}; the listed              object changed between listing and retrieval, so this body is not              the object the manifest authorized",
+            object.key,
+            object.etag.as_deref().unwrap_or("<none>"),
+            served
+                .as_ref()
+                .map_or("<none>", eew_ingest::EntityTag::as_str)
+        );
+
         let _promoted = sink.writer.promote()?;
         Ok(AcquiredObject {
             key: object.key.clone(),
@@ -561,7 +602,10 @@ impl ScedcObjectClient {
             received_size_bytes: Some(outcome.body_bytes_written),
             content_sha256: Some(outcome.body_sha256),
             listing_etag: object.etag.clone(),
-            storage_relative_path: relative.display().to_string().replace('\\', "/"),
+            response_etag: served.map(|tag| tag.as_str().to_owned()),
+            etag_agreement: Some(agreement),
+            resume_evidence: None,
+            storage_relative_path: resume::display_path(relative),
             source_terms_id: object.source_terms_id.clone(),
             evidence_population: object.evidence_population.clone(),
             storage_namespace: object.storage_namespace.clone(),
@@ -606,7 +650,10 @@ fn base_record(
         received_size_bytes: None,
         content_sha256: None,
         listing_etag: object.etag.clone(),
-        storage_relative_path: relative.display().to_string().replace('\\', "/"),
+        response_etag: None,
+        etag_agreement: None,
+        resume_evidence: None,
+        storage_relative_path: resume::display_path(relative),
         source_terms_id: object.source_terms_id.clone(),
         evidence_population: object.evidence_population.clone(),
         storage_namespace: object.storage_namespace.clone(),
@@ -621,7 +668,7 @@ fn existing_record(
     object: &PlannedObject,
     relative: &Path,
     expected: u64,
-    existing: ExistingObject,
+    existing: VerifiedPayload,
 ) -> AcquiredObject {
     let mut record = base_record(
         object,
@@ -631,6 +678,7 @@ fn existing_record(
     );
     record.received_size_bytes = Some(existing.size_bytes);
     record.content_sha256 = Some(existing.content_sha256);
+    record.resume_evidence = Some(existing.evidence);
     record
 }
 
@@ -729,7 +777,12 @@ mod tests {
 
 #[cfg(test)]
 mod stop_condition_tests {
-    use super::{ProviderStatusError, is_stop_condition, is_stop_status};
+    use eew_ingest::{EntityTag, EntityTagAgreement};
+
+    use super::{
+        ProviderStatusError, TransportFailureError, is_stop_condition, is_stop_status,
+        path_failure_class,
+    };
 
     fn error(status: u16) -> anyhow::Error {
         ProviderStatusError {
@@ -753,6 +806,120 @@ mod stop_condition_tests {
             assert!(!is_stop_status(status));
             assert!(!is_stop_condition(&error(status)));
         }
+    }
+
+    /// The manifest holds a listing tag with its delimiters already stripped
+    /// (`availability.rs` trims them), and the object response carries a full
+    /// header. The two must still compare, or the check never fires on real
+    /// data — it reads the stored value as unparsable, concludes the listing
+    /// carried no tag, and lets a changed object through.
+    #[test]
+    fn a_stored_listing_tag_compares_against_a_served_header() {
+        let stored_by_the_listing_parser = "\"9faaeccc\"".trim_matches('"').to_owned();
+        assert_eq!(stored_by_the_listing_parser, "9faaeccc");
+
+        let listed = EntityTag::from_opaque(&stored_by_the_listing_parser)
+            .expect("the manifest's stored form must be usable");
+        let served = EntityTag::parse("\"9faaeccc\"").expect("a served header");
+        let agreement = EntityTagAgreement::compare(Some(&listed), Some(&served));
+
+        assert!(agreement.confirms_listing());
+        assert!(!agreement.contradicts_listing());
+    }
+
+    /// And the case the check exists for: the object changed between listing
+    /// and retrieval.
+    #[test]
+    fn a_changed_object_contradicts_its_listing() {
+        let listed = EntityTag::from_opaque("9faaeccc").expect("stored form");
+        let served = EntityTag::parse("\"a2b1c0d9\"").expect("a served header");
+        let agreement = EntityTagAgreement::compare(Some(&listed), Some(&served));
+
+        assert!(agreement.contradicts_listing());
+        assert_eq!(agreement, EntityTagAgreement::Mismatch);
+    }
+
+    /// Absence must not promote to agreement, and must not block promotion
+    /// either: the body's own SHA-256 and measured size still bind it to the
+    /// manifest, and an origin that sends no validator has told us nothing
+    /// rather than told us something bad.
+    #[test]
+    fn a_missing_tag_neither_confirms_nor_blocks() {
+        let served = EntityTag::parse("\"9faaeccc\"").expect("a served header");
+        for agreement in [
+            EntityTagAgreement::compare(None, Some(&served)),
+            EntityTagAgreement::compare(Some(&served), None),
+            EntityTagAgreement::compare(None, None),
+        ] {
+            assert!(
+                !agreement.confirms_listing(),
+                "{agreement:?} confirms nothing"
+            );
+            assert!(
+                !agreement.contradicts_listing(),
+                "{agreement:?} must not block promotion"
+            );
+        }
+    }
+
+    fn transport_error(category: &'static str) -> anyhow::Error {
+        TransportFailureError {
+            key: "continuous_waveforms/2017/x.ms".to_owned(),
+            stage: "response",
+            category,
+            class: eew_ingest::BoundedHttpsFailure::new_for_test(category).class(),
+            detail: "detail".to_owned(),
+        }
+        .into()
+    }
+
+    /// The categories the issue names: repeated reset and timeout must be
+    /// recognised as path failures without anyone reading the message.
+    #[test]
+    fn transport_failures_are_classified_without_reading_their_text() {
+        for category in [
+            "truncated_response_body",
+            "tcp_connect_failed",
+            "response_timeout",
+            "tls_handshake_timeout",
+        ] {
+            assert!(
+                path_failure_class(&transport_error(category)).is_some(),
+                "{category} should be a path failure"
+            );
+        }
+        for category in ["invalid_chunk_size", "sink_write_failed", "evidence"] {
+            assert!(
+                path_failure_class(&transport_error(category)).is_none(),
+                "{category} is about one object, not the path"
+            );
+        }
+    }
+
+    /// The classification must survive the context added on the way up, and it
+    /// must not be reachable by an untyped error that merely says the words.
+    #[test]
+    fn only_a_typed_transport_failure_counts_as_a_path_failure() {
+        let wrapped = transport_error("response_timeout")
+            .context("acquire object")
+            .context("run manifest");
+        assert!(path_failure_class(&wrapped).is_some());
+
+        let impostor = anyhow::anyhow!("response_timeout while verifying a local checksum");
+        assert!(path_failure_class(&impostor).is_none());
+    }
+
+    /// A provider objection and a dead path are different conditions, and the
+    /// stop policy treats them differently: one objection stops immediately,
+    /// path failures are tolerated until they repeat.
+    #[test]
+    fn a_provider_objection_is_not_a_path_failure() {
+        let objection = anyhow::Error::from(ProviderStatusError {
+            key: "k".to_owned(),
+            status: 503,
+        });
+        assert!(is_stop_condition(&objection));
+        assert!(path_failure_class(&objection).is_none());
     }
 
     /// The decision must come from the status, not from the message text. An

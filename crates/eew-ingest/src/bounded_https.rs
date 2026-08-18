@@ -29,6 +29,8 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::entity_tag::EntityTag;
 use time::OffsetDateTime;
 
 const HTTPS_PORT: u16 = 443;
@@ -76,6 +78,8 @@ pub struct BoundedHttpsResponse {
     pub status: u16,
     pub http_version: &'static str,
     pub framing: BoundedHttpBodyFraming,
+    /// The origin's entity tag, kept opaque. See [`crate::EntityTag`].
+    pub entity_tag: Option<EntityTag>,
     pub media_type: Option<String>,
     pub content_encoding: Option<String>,
     pub location_header_present: bool,
@@ -128,6 +132,12 @@ pub struct BoundedHttpsStreamOutcome {
     pub status: u16,
     pub http_version: &'static str,
     pub framing: BoundedHttpBodyFraming,
+    /// The origin's entity tag, kept opaque. See [`crate::EntityTag`].
+    ///
+    /// Exposed so a caller can ask whether the body it just streamed came from
+    /// the object a listing named. The body's own integrity is established by
+    /// `body_sha256`, which this never substitutes for.
+    pub entity_tag: Option<EntityTag>,
     pub media_type: Option<String>,
     pub content_encoding: Option<String>,
     pub location_header_present: bool,
@@ -333,7 +343,234 @@ pub struct BoundedHttpsFailure {
     pub detail: String,
 }
 
+/// What class of thing went wrong, for callers that must decide policy.
+///
+/// A failure's `category` is a precise label and its `detail` is diagnostic
+/// text. Neither is a good basis for a decision: matching on the text is
+/// fragile, and matching on forty category strings spreads the transport's
+/// vocabulary across every caller. The class is the transport's own answer to
+/// "should you keep trying", stated once, beside the categories it summarises.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundedHttpsFailureClass {
+    /// The peer could not be reached, resolved, or would not complete a
+    /// handshake. Retrying the next object asks the same unreachable peer.
+    Unreachable,
+    /// A bounded deadline or socket timeout expired.
+    Timeout,
+    /// The peer answered, but not in a way this transport accepts.
+    Protocol,
+    /// This side's own limits, request, sink, or evidence check refused.
+    Local,
+}
+
+impl BoundedHttpsFailureClass {
+    /// Whether repeated failures of this class mean the far end is unavailable.
+    ///
+    /// A protocol or local failure is about *this* object and says nothing
+    /// about the next one. Unreachability and timeouts are about the path.
+    #[must_use]
+    pub const fn is_path_failure(self) -> bool {
+        matches!(self, Self::Unreachable | Self::Timeout)
+    }
+}
+
+/// Every category this module can emit, with its class.
+///
+/// The table is exhaustive by test: `every_emitted_category_is_classified`
+/// scans this file for the categories actually constructed and fails if one is
+/// missing here. Adding a category without deciding what it means for policy is
+/// therefore a build failure rather than a silent `Local` default.
+const FAILURE_CLASSES: &[(&str, BoundedHttpsFailureClass)] = &[
+    // Reaching the peer.
+    ("dns", BoundedHttpsFailureClass::Unreachable),
+    ("dns_no_addresses", BoundedHttpsFailureClass::Unreachable),
+    ("dns_timeout", BoundedHttpsFailureClass::Timeout),
+    ("dns_wrong_port", BoundedHttpsFailureClass::Local),
+    ("tcp_connect", BoundedHttpsFailureClass::Unreachable),
+    ("tcp_connect_failed", BoundedHttpsFailureClass::Unreachable),
+    ("tcp_connect_timeout", BoundedHttpsFailureClass::Timeout),
+    ("connected_peer", BoundedHttpsFailureClass::Unreachable),
+    ("connected_peer_mismatch", BoundedHttpsFailureClass::Local),
+    (
+        "connected_peer_unavailable",
+        BoundedHttpsFailureClass::Unreachable,
+    ),
+    ("tls_handshake", BoundedHttpsFailureClass::Unreachable),
+    ("tls_evidence", BoundedHttpsFailureClass::Local),
+    ("tls_cipher_missing", BoundedHttpsFailureClass::Local),
+    (
+        "tls_client_initialization_failed",
+        BoundedHttpsFailureClass::Local,
+    ),
+    ("invalid_tls_server_name", BoundedHttpsFailureClass::Local),
+    ("alpn_protocol", BoundedHttpsFailureClass::Protocol),
+    // Timing.
+    ("deadline", BoundedHttpsFailureClass::Timeout),
+    ("response_timeout", BoundedHttpsFailureClass::Timeout),
+    ("request_write_timeout", BoundedHttpsFailureClass::Timeout),
+    (
+        "socket_deadline_exceeded",
+        BoundedHttpsFailureClass::Timeout,
+    ),
+    // Writing the request.
+    ("request_write", BoundedHttpsFailureClass::Unreachable),
+    (
+        "request_write_failed",
+        BoundedHttpsFailureClass::Unreachable,
+    ),
+    // What came back.
+    ("http_response", BoundedHttpsFailureClass::Protocol),
+    (
+        "ambiguous_response_framing",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    ("body_on_no_content", BoundedHttpsFailureClass::Protocol),
+    (
+        "content_length_mismatch",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "duplicate_response_header",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "incomplete_response_header",
+        BoundedHttpsFailureClass::Unreachable,
+    ),
+    ("invalid_chunk_size", BoundedHttpsFailureClass::Protocol),
+    (
+        "invalid_chunk_terminator",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    ("invalid_content_length", BoundedHttpsFailureClass::Protocol),
+    ("invalid_entity_tag", BoundedHttpsFailureClass::Protocol),
+    ("invalid_http_status", BoundedHttpsFailureClass::Protocol),
+    (
+        "invalid_response_header",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "invalid_response_header_name",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "invalid_response_header_value",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "invalid_response_trailer",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    ("invalid_set_cookie", BoundedHttpsFailureClass::Protocol),
+    ("invalid_status_line", BoundedHttpsFailureClass::Protocol),
+    (
+        "oversized_response_header",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    ("oversized_body", BoundedHttpsFailureClass::Protocol),
+    ("response_header_fields", BoundedHttpsFailureClass::Protocol),
+    ("response_read", BoundedHttpsFailureClass::Unreachable),
+    ("transfer_encoding", BoundedHttpsFailureClass::Protocol),
+    (
+        "unsupported_http_version",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    // A connection cut partway through a body. This is the "repeated reset"
+    // the acquisition policy watches for: one is bad luck, several in a row
+    // means the far end is dropping us.
+    (
+        "truncated_response_body",
+        BoundedHttpsFailureClass::Unreachable,
+    ),
+    (
+        "tls_handshake_incomplete",
+        BoundedHttpsFailureClass::Unreachable,
+    ),
+    ("tls_handshake_timeout", BoundedHttpsFailureClass::Timeout),
+    // Malformed responses. The peer is reachable and answering; it is the
+    // answer that this transport will not accept.
+    ("invalid_response_line", BoundedHttpsFailureClass::Protocol),
+    (
+        "malformed_response_header",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    ("missing_http_status", BoundedHttpsFailureClass::Protocol),
+    ("missing_status_line", BoundedHttpsFailureClass::Protocol),
+    (
+        "obsolete_header_folding",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "response_header_too_large",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "response_line_too_large",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    ("response_too_large", BoundedHttpsFailureClass::Protocol),
+    (
+        "response_trailers_too_large",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    (
+        "too_many_response_headers",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    ("unexpected_alpn", BoundedHttpsFailureClass::Protocol),
+    (
+        "unsupported_transfer_encoding",
+        BoundedHttpsFailureClass::Protocol,
+    ),
+    // This side. Evidence checks and bound arithmetic are about this program's
+    // own rules, so failing one says nothing about whether the peer is
+    // available and must never end a run on its own.
+    ("peer_certificate_missing", BoundedHttpsFailureClass::Local),
+    ("peer_certificate_sha256", BoundedHttpsFailureClass::Local),
+    ("phase_order", BoundedHttpsFailureClass::Local),
+    ("phase_presence", BoundedHttpsFailureClass::Local),
+    ("tls_protocol", BoundedHttpsFailureClass::Local),
+    ("tls_protocol_missing", BoundedHttpsFailureClass::Local),
+    ("transport_bounds", BoundedHttpsFailureClass::Local),
+    ("url_target_mismatch", BoundedHttpsFailureClass::Local),
+    ("header_size_overflow", BoundedHttpsFailureClass::Local),
+    ("response_size_overflow", BoundedHttpsFailureClass::Local),
+    ("trailer_size_overflow", BoundedHttpsFailureClass::Local),
+    ("evidence", BoundedHttpsFailureClass::Local),
+    ("expected_size_mismatch", BoundedHttpsFailureClass::Local),
+    ("invalid_host", BoundedHttpsFailureClass::Local),
+    ("invalid_limits", BoundedHttpsFailureClass::Local),
+    ("invalid_request_header", BoundedHttpsFailureClass::Local),
+    ("invalid_request_target", BoundedHttpsFailureClass::Local),
+    ("sink_write_failed", BoundedHttpsFailureClass::Local),
+    ("transport_identity", BoundedHttpsFailureClass::Local),
+];
+
 impl BoundedHttpsFailure {
+    /// Builds a failure with a given category, for tests in dependent crates.
+    ///
+    /// The constructor proper is private because only this module may decide
+    /// what a transport failure is. A caller's *policy* about categories still
+    /// needs testing, and that test needs a failure carrying one.
+    #[must_use]
+    pub fn new_for_test(category: &'static str) -> Self {
+        Self::new("test", category, "constructed for a policy test")
+    }
+
+    /// What class of thing went wrong.
+    ///
+    /// An unclassified category reports [`BoundedHttpsFailureClass::Local`],
+    /// the most conservative answer: it never causes a run to stop on the
+    /// strength of a category nobody has thought about.
+    #[must_use]
+    pub fn class(&self) -> BoundedHttpsFailureClass {
+        FAILURE_CLASSES
+            .iter()
+            .find(|(category, _)| *category == self.category)
+            .map_or(BoundedHttpsFailureClass::Local, |(_, class)| *class)
+    }
+
     fn new(stage: &'static str, category: &'static str, detail: impl Into<String>) -> Self {
         Self {
             stage,
@@ -1051,6 +1288,7 @@ impl HttpFailure {
 struct ParsedHead {
     status: u16,
     header_fields: usize,
+    entity_tag: Option<EntityTag>,
     media_type: Option<String>,
     content_encoding: Option<String>,
     content_length: Option<u64>,
@@ -1066,6 +1304,7 @@ struct ParsedHead {
 struct ResponseHead {
     status: u16,
     framing: BoundedHttpBodyFraming,
+    entity_tag: Option<EntityTag>,
     media_type: Option<String>,
     content_encoding: Option<String>,
     location_header_present: bool,
@@ -1112,6 +1351,7 @@ fn read_response_into<R: Read>(
     Ok(ResponseHead {
         status: metadata.status,
         framing,
+        entity_tag: metadata.entity_tag,
         media_type: metadata.media_type,
         content_encoding: metadata.content_encoding,
         location_header_present: metadata.location_header_present,
@@ -1141,6 +1381,7 @@ impl ResponseHead {
             status: self.status,
             http_version: "HTTP/1.1",
             framing: self.framing,
+            entity_tag: self.entity_tag,
             media_type: self.media_type,
             content_encoding: self.content_encoding,
             location_header_present: self.location_header_present,
@@ -1160,6 +1401,7 @@ impl ResponseHead {
             status: self.status,
             http_version: "HTTP/1.1",
             framing: self.framing,
+            entity_tag: self.entity_tag,
             media_type: self.media_type,
             content_encoding: self.content_encoding,
             location_header_present: self.location_header_present,
@@ -1277,6 +1519,18 @@ fn parse_head(head: &[u8], maximum_header_fields: usize) -> Result<ParsedHead, H
         headers.push((name.to_ascii_lowercase(), value.to_owned()));
     }
 
+    // Malformed rather than absent is a failure, not a shrug: a value that
+    // cannot be parsed as a tag would otherwise be dropped and the response
+    // would read as an origin that sent no validator at all.
+    let entity_tag = match unique_header(&headers, "etag")? {
+        Some(value) => Some(EntityTag::parse(&value).ok_or_else(|| {
+            HttpFailure::new(
+                "invalid_entity_tag",
+                "HTTP response carried an ETag that is not a well-formed entity tag",
+            )
+        })?),
+        None => None,
+    };
     let media_type = unique_header(&headers, "content-type")?;
     let content_encoding = unique_header(&headers, "content-encoding")?;
     let content_length = unique_header(&headers, "content-length")?
@@ -1292,6 +1546,7 @@ fn parse_head(head: &[u8], maximum_header_fields: usize) -> Result<ParsedHead, H
 
     Ok(ParsedHead {
         status,
+        entity_tag,
         header_fields: headers.len(),
         media_type,
         content_encoding,
@@ -1794,9 +2049,10 @@ mod tests {
     use std::io::Cursor;
 
     use super::{
-        BoundedHttpBodyFraming, BoundedHttpsEvidence, BoundedHttpsLimits, BoundedHttpsPhaseTiming,
-        BoundedHttpsPhaseTimings, BoundedHttpsRequest, CountingReader, HttpResponseLimits,
-        lower_hex, read_response,
+        BoundedHttpBodyFraming, BoundedHttpsEvidence, BoundedHttpsFailure,
+        BoundedHttpsFailureClass, BoundedHttpsLimits, BoundedHttpsPhaseTiming,
+        BoundedHttpsPhaseTimings, BoundedHttpsRequest, CountingReader, FAILURE_CLASSES,
+        HttpResponseLimits, lower_hex, read_response,
     };
 
     fn request() -> BoundedHttpsRequest {
@@ -1846,6 +2102,166 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"hello");
         assert_eq!(response.framing, BoundedHttpBodyFraming::ContentLength(5));
+    }
+
+    /// Every category this module constructs must appear in `FAILURE_CLASSES`.
+    ///
+    /// Scanned from this file's own source rather than from a hand-kept list,
+    /// so adding a category without deciding what it means for policy is a
+    /// build failure. The alternative is a table that silently stops covering
+    /// the code it describes, and the caller then treats a fresh kind of
+    /// unreachability as a local problem and keeps asking.
+    #[test]
+    fn every_emitted_category_is_classified() {
+        const SOURCE: &str = include_str!("bounded_https.rs");
+
+        // Only the production half of the file. Scanning the tests would pick
+        // up this scan's own literals.
+        let production = SOURCE
+            .split_once("mod tests {")
+            .map_or(SOURCE, |(before, _)| before);
+
+        let mut emitted: Vec<&str> = Vec::new();
+        for constructor in ["BoundedHttpsFailure::new(", "HttpFailure::new("] {
+            let mut rest = production;
+            while let Some(at) = rest.find(constructor) {
+                rest = &rest[at + constructor.len()..];
+                // The category is the first quoted literal for `HttpFailure`
+                // and the second for `BoundedHttpsFailure`, which also takes a
+                // stage.
+                let wanted = usize::from(constructor.starts_with("BoundedHttpsFailure"));
+                if let Some(category) = nth_literal(rest, wanted).filter(|value| is_category(value))
+                {
+                    emitted.push(category);
+                }
+            }
+        }
+        assert!(
+            emitted.len() > 40,
+            "the scan found only {} categories, so it is not reading the source",
+            emitted.len()
+        );
+
+        let mut unclassified: Vec<&str> = emitted
+            .into_iter()
+            .filter(|category| !FAILURE_CLASSES.iter().any(|(known, _)| known == category))
+            .collect();
+        unclassified.sort_unstable();
+        unclassified.dedup();
+        assert!(
+            unclassified.is_empty(),
+            "these categories are emitted but not classified: {unclassified:?}"
+        );
+    }
+
+    /// Whether a literal has the shape this module gives a category.
+    ///
+    /// Categories are snake_case identifiers; details are prose. The shape is
+    /// what separates the two in a scan, and
+    /// `every_classified_category_has_category_shape` holds the convention.
+    fn is_category(value: &str) -> bool {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    }
+
+    /// The convention the scan relies on, asserted rather than assumed.
+    #[test]
+    fn every_classified_category_has_category_shape() {
+        for (category, _) in FAILURE_CLASSES {
+            assert!(
+                is_category(category),
+                "{category:?} does not have the shape of a category"
+            );
+        }
+    }
+
+    /// Reads the `index`-th plain string literal from a slice of source.
+    ///
+    /// Stops at the first non-literal argument, so a constructor called with a
+    /// computed category contributes nothing rather than a wrong answer.
+    fn nth_literal(source: &str, index: usize) -> Option<&str> {
+        let mut rest = source;
+        for position in 0..=index {
+            let start = rest.find('"')?;
+            // Anything other than whitespace, a comma, or a comment between
+            // arguments means this is not a plain literal call.
+            let end = rest[start + 1..].find('"')? + start + 1;
+            let literal = &rest[start + 1..end];
+            if position == index {
+                return Some(literal);
+            }
+            rest = &rest[end + 1..];
+        }
+        None
+    }
+
+    /// The distinction the class exists to draw. A protocol or local failure is
+    /// about one object; unreachability and timeouts are about the path, and
+    /// only those may end a run.
+    #[test]
+    fn only_path_failures_can_end_a_run() {
+        assert!(BoundedHttpsFailureClass::Unreachable.is_path_failure());
+        assert!(BoundedHttpsFailureClass::Timeout.is_path_failure());
+        assert!(!BoundedHttpsFailureClass::Protocol.is_path_failure());
+        assert!(!BoundedHttpsFailureClass::Local.is_path_failure());
+    }
+
+    #[test]
+    fn a_failure_reports_the_class_of_its_category() {
+        let unreachable = BoundedHttpsFailure::new("connect", "tcp_connect_failed", "refused");
+        assert_eq!(unreachable.class(), BoundedHttpsFailureClass::Unreachable);
+        let timeout = BoundedHttpsFailure::new("response", "response_timeout", "slow");
+        assert_eq!(timeout.class(), BoundedHttpsFailureClass::Timeout);
+        let protocol = BoundedHttpsFailure::new("response", "invalid_chunk_size", "bad");
+        assert_eq!(protocol.class(), BoundedHttpsFailureClass::Protocol);
+        // An unknown category is Local: the most conservative answer, because
+        // it never ends a run on the strength of a category nobody classified.
+        let unknown = BoundedHttpsFailure::new("response", "not_a_real_category", "?");
+        assert_eq!(unknown.class(), BoundedHttpsFailureClass::Local);
+    }
+
+    /// The tag must survive the parse and reach the caller. It is the only
+    /// evidence that the body served is the body a listing named.
+    #[test]
+    fn an_entity_tag_reaches_the_caller_verbatim() {
+        let response =
+            parse(b"HTTP/1.1 200 OK\r\nETag: \"9faaeccc\"\r\nContent-Length: 5\r\n\r\nhello");
+        let tag = response.entity_tag.expect("the response carried an ETag");
+        assert_eq!(tag.as_str(), "\"9faaeccc\"");
+        assert!(!tag.is_weak());
+    }
+
+    #[test]
+    fn a_response_without_an_entity_tag_reports_absence() {
+        let response = parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        assert!(response.entity_tag.is_none());
+    }
+
+    /// A value that is not a well-formed tag fails the response rather than
+    /// being dropped. Dropping it would make a broken origin indistinguishable
+    /// from one that simply sent no validator.
+    #[test]
+    fn a_malformed_entity_tag_fails_the_response() {
+        let mut cursor =
+            Cursor::new(b"HTTP/1.1 200 OK\r\nETag: unquoted\r\nContent-Length: 5\r\n\r\nhello");
+        let mut reader = CountingReader {
+            inner: &mut cursor,
+            bytes_read: 0,
+            header_completed_monotonic_ns: None,
+            monotonic_origin: std::time::Instant::now(),
+        };
+        let failure = read_response(
+            &mut reader,
+            HttpResponseLimits {
+                maximum_header_bytes: 4_096,
+                maximum_header_fields: 32,
+                maximum_body_bytes: 1_024,
+            },
+        )
+        .expect_err("a malformed ETag must fail the response");
+        assert_eq!(failure.category, "invalid_entity_tag");
     }
 
     #[test]

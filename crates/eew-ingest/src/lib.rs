@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod bounded_https;
+mod entity_tag;
 mod error;
 mod frame;
 mod mseed;
@@ -15,11 +16,12 @@ mod transport;
 
 pub use bounded_https::{
     BoundedHttpBodyFraming, BoundedHttpsAttempt, BoundedHttpsBodySink, BoundedHttpsClient,
-    BoundedHttpsClientBuildError, BoundedHttpsEvidence, BoundedHttpsFailure, BoundedHttpsLimits,
-    BoundedHttpsPhaseTiming, BoundedHttpsPhaseTimings, BoundedHttpsRequest, BoundedHttpsResponse,
-    BoundedHttpsSinkError, BoundedHttpsStreamAttempt, BoundedHttpsStreamOutcome, sha256_lower_hex,
-    utc_now_rfc3339,
+    BoundedHttpsClientBuildError, BoundedHttpsEvidence, BoundedHttpsFailure,
+    BoundedHttpsFailureClass, BoundedHttpsLimits, BoundedHttpsPhaseTiming,
+    BoundedHttpsPhaseTimings, BoundedHttpsRequest, BoundedHttpsResponse, BoundedHttpsSinkError,
+    BoundedHttpsStreamAttempt, BoundedHttpsStreamOutcome, sha256_lower_hex, utc_now_rfc3339,
 };
+pub use entity_tag::{EntityTag, EntityTagAgreement};
 pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError, StationXmlError};
 pub use frame::{
     DEFAULT_MAX_SEEDLINK_FRAME_BYTES, DEFAULT_MAX_V4_PAYLOAD_BYTES, ExactSeedLinkFrame,
