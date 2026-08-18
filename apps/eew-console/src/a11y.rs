@@ -1,0 +1,439 @@
+//! Accessibility coverage for the console chrome, `planning/14` section 10.
+//!
+//! Section 10 requires AccessKit coverage for chrome widgets and requires the
+//! inspector to be the map's complete textual equivalent. Both were previously
+//! *claimed*: `eframe` was built with the `accesskit` feature and the inspector
+//! model was tested, but nothing checked that the widgets on screen actually
+//! reach the accessibility tree.
+//!
+//! They do not by default. An egui widget's accessible name comes from its
+//! label, and two parts of this console had none:
+//!
+//! - the nine layer rows drew their name beside an *unlabelled* checkbox, so
+//!   each announced as "checkbox" with nothing to identify it;
+//! - the navigation rail is drawn with the painter, which emits no node at all,
+//!   so four destinations were invisible to assistive technology while looking
+//!   entirely correct on screen.
+//!
+//! Both are fixed, and this module is why the fix stays: it runs the real panel
+//! code in a headless [`egui::Context`] with AccessKit enabled and reads the
+//! tree that comes out. A widget that loses its name fails the build.
+
+/// Builds an accessibility tree by running `contents` in a headless context.
+///
+/// The context installs the same bundled fonts and theme the binary uses;
+/// without the fonts egui has no font data at all and nothing lays out.
+///
+/// Two passes, and therefore `FnMut`: egui allocates widget ids and sizes on the
+/// first frame and reports a settled tree on the second, so a single-pass
+/// harness under-reports and would make a present widget look missing.
+#[cfg(test)]
+fn tree_of(mut contents: impl FnMut(&mut egui::Ui)) -> accesskit::TreeUpdate {
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    crate::apply_theme(&ctx);
+    ctx.enable_accesskit();
+
+    let mut update = None;
+    for _ in 0..2 {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_min_size(HARNESS_SIZE);
+                contents(ui);
+            });
+        });
+        if let Some(tree) = output.platform_output.accesskit_update {
+            update = Some(tree);
+        }
+    }
+    update.expect("a context with accesskit enabled must produce a tree")
+}
+
+/// Minimum size the harness gives its panel.
+///
+/// Large enough that no control is dropped for want of room, which would make a
+/// cramped layout look like a naming defect.
+#[cfg(test)]
+const HARNESS_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+#[cfg(test)]
+mod tests {
+    use super::tree_of;
+    use crate::{
+        panels::{self, Transport},
+        scenario,
+        views::{self, View},
+    };
+    use eew_viz::{
+        inspect::Hold,
+        layers::{Layer, LayerSet},
+        legend::{self, Surface},
+        ramp::Measure,
+    };
+
+    /// Every node's *name*, whatever its role.
+    ///
+    /// A control's accessible name is its `label`. Static text is not named:
+    /// egui puts a label's content in the node's `value` instead, so the two
+    /// are read separately — see [`readable`].
+    fn labels(update: &accesskit::TreeUpdate) -> Vec<String> {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().map(str::to_owned))
+            .collect()
+    }
+
+    /// Everything a screen reader could read out of a tree: names and content.
+    ///
+    /// Lower-cased, because section headers are displayed in caps (§4) and the
+    /// caps reach the tree verbatim. That is a real, if minor, limitation —
+    /// some screen readers spell out runs of capitals — but the information is
+    /// present, and the alternative would be a second copy of every heading
+    /// maintained only for the tree. Recorded in `planning/14` §10.
+    fn readable(update: &accesskit::TreeUpdate) -> String {
+        update
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| {
+                [
+                    node.label().map(str::to_owned),
+                    node.value().map(str::to_owned),
+                ]
+            })
+            .flatten()
+            .collect::<Vec<String>>()
+            .join(
+                "
+",
+            )
+            .to_lowercase()
+    }
+
+    /// Nodes of an interactive role, as `(role, label)`.
+    fn controls(update: &accesskit::TreeUpdate) -> Vec<(accesskit::Role, String)> {
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.role(),
+                    accesskit::Role::Button
+                        | accesskit::Role::CheckBox
+                        | accesskit::Role::Slider
+                        | accesskit::Role::RadioButton
+                )
+            })
+            .map(|(_, node)| {
+                (
+                    node.role(),
+                    node.label().map(str::to_owned).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn mentions(labels: &[String], needle: &str) -> bool {
+        labels.iter().any(|label| label.contains(needle))
+    }
+
+    /// The defect this module was written for: an unlabelled control.
+    ///
+    /// Checked across the whole chrome at once, because "some widget somewhere
+    /// lost its name" is the failure mode, not any particular widget.
+    #[test]
+    fn no_chrome_control_is_anonymous() {
+        let bundled = scenario::Bundled::build();
+        let mut layers = LayerSet::default();
+        let mut view = View::Map;
+        let mut clock = 7.5_f64;
+
+        let update = tree_of(|ui| {
+            views::nav_rail(ui, &mut view);
+            panels::layers(ui, &mut layers, bundled.dominant());
+            panels::transport(
+                ui,
+                Transport {
+                    clock_s: &mut clock,
+                    playing: false,
+                    duration_s: scenario::DURATION_S,
+                    caption: "bundled deterministic scenario",
+                },
+            );
+            panels::shortcuts(ui);
+        });
+
+        let anonymous: Vec<accesskit::Role> = controls(&update)
+            .into_iter()
+            .filter(|(_, label)| label.trim().is_empty())
+            .map(|(role, _)| role)
+            .collect();
+        assert!(
+            anonymous.is_empty(),
+            "these controls reach assistive technology with no name: {anonymous:?}"
+        );
+    }
+
+    /// Section 3.1: the rail is painter-drawn, so its nodes exist only because
+    /// each response declares one.
+    #[test]
+    fn every_navigation_destination_is_reachable() {
+        let mut view = View::Map;
+        let update = tree_of(|ui| views::nav_rail(ui, &mut view));
+        let found = labels(&update);
+        for destination in View::all() {
+            assert!(
+                mentions(&found, destination.label()),
+                "{:?} is not in the accessibility tree: {found:?}",
+                destination
+            );
+        }
+    }
+
+    /// Section 6.4: a layer control that announces only "checkbox" tells a
+    /// screen-reader user nothing, so each row carries its name *and* the
+    /// evidential basis that says what class of claim the layer makes.
+    #[test]
+    fn every_layer_row_announces_its_name_and_basis() {
+        let bundled = scenario::Bundled::build();
+        let mut layers = LayerSet::default();
+        let update = tree_of(|ui| panels::layers(ui, &mut layers, bundled.dominant()));
+        let found = labels(&update);
+
+        for layer in Layer::all() {
+            assert!(
+                mentions(&found, layer.label()),
+                "the {} row has no accessible name: {found:?}",
+                layer.label()
+            );
+        }
+        // The basis is the part that keeps a modelled curve from reading as a
+        // measurement, so it has to be announced too.
+        for basis in ["Model estimated", "Measured at stations", "Display aid"] {
+            assert!(
+                mentions(&found, basis),
+                "no row announced the basis {basis:?}: {found:?}"
+            );
+        }
+    }
+
+    /// Section 7 and section 9: every transport control is operable without a
+    /// pointer, and the scrubber is not an anonymous slider.
+    #[test]
+    fn the_transport_row_is_fully_named() {
+        let mut clock = 12.0_f64;
+        let update = tree_of(|ui| {
+            panels::transport(
+                ui,
+                Transport {
+                    clock_s: &mut clock,
+                    playing: false,
+                    duration_s: scenario::DURATION_S,
+                    caption: "bundled deterministic scenario",
+                },
+            );
+        });
+        let found = controls(&update);
+
+        let buttons = found
+            .iter()
+            .filter(|(role, _)| *role == accesskit::Role::Button)
+            .count();
+        assert!(
+            buttons >= 7,
+            "expected the seven transport buttons, found {buttons}: {found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|(role, label)| *role == accesskit::Role::Slider
+                    && label.contains("replay position")),
+            "the scrubber must be a named slider: {found:?}"
+        );
+    }
+
+    /// Section 10: the inspector is the map's complete textual equivalent, so
+    /// every quantity the map encodes as a pixel must appear in it as text.
+    ///
+    /// The inspection model itself is tested in `eew-viz`; what is checked here
+    /// is that the panel actually prints what the model carries.
+    #[test]
+    fn the_inspector_states_in_text_what_the_map_shows_in_pixels() {
+        let bundled = scenario::Bundled::build();
+        let viewport = eew_viz::layout::Rect::new(0.0, 0.0, 800.0, 800.0);
+        let content = bundled.projection(viewport).content();
+        let focus = scenario::Focus {
+            point: eew_viz::raster::Point::new(
+                content.x + content.width * 0.42,
+                content.y + content.height * 0.46,
+            ),
+            hold: Hold::Pinned,
+        };
+        let inspection = bundled
+            .inspect(viewport, 7.5, focus)
+            .expect("a point inside the grid");
+
+        let update = tree_of(|ui| panels::inspector(ui, Some(&inspection), Measure::Pga));
+        let text = readable(&update);
+
+        // Where, what state, what value, how uncertain, where from — the
+        // reading order of section 2.8, each checked for presence.
+        for expected in [
+            "latitude",
+            "longitude",
+            "cell",
+            "from source",
+            "azimuth",
+            "arrivals",
+            "products at this cell",
+            "provenance",
+        ] {
+            assert!(
+                text.contains(expected),
+                "the inspector never states {expected:?}"
+            );
+        }
+        // The cell identity and the dominant product's identity, so the panel
+        // is tied to a specific place and a specific product rather than
+        // printing headings alone.
+        assert!(text.contains(&inspection.target.cell_id().to_lowercase()));
+        assert!(
+            text.contains(&bundled.motion().product_id.to_lowercase()),
+            "the dominant product's id must be inspectable"
+        );
+        // Section 2.5: every kind is listed, including those that produced
+        // nothing, and the empty rows say so.
+        assert!(
+            text.contains("not produced"),
+            "kinds that produced nothing must announce that they did not"
+        );
+        assert!(
+            text.contains("development unqualified"),
+            "the qualification must be announced, not only coloured"
+        );
+    }
+
+    /// Section 6.4: the legend is generated, and what it generates has to be
+    /// readable as text — a swatch alone is not a key.
+    #[test]
+    fn the_legend_is_readable_as_text() {
+        let legend = legend::legend(
+            Surface::Field(Measure::Pga),
+            eew_products::ground_motion::ProductKind::SourcePrediction,
+            &LayerSet::default(),
+        );
+        let update = tree_of(|ui| panels::legend(ui, &legend));
+        let text = readable(&update);
+
+        for expected in [
+            "ground motion field",
+            "no value",
+            "unpainted",
+            "p front at the replay clock",
+            "dashed",
+        ] {
+            assert!(
+                text.contains(expected),
+                "the legend never states {expected:?}"
+            );
+        }
+    }
+
+    /// Section 9: the overlay is the keyboard map, so every binding in the
+    /// table must be legible there.
+    #[test]
+    fn the_shortcut_overlay_lists_every_binding() {
+        let update = tree_of(panels::shortcuts);
+        let text = readable(&update);
+        for binding in eew_viz::keymap::BINDINGS {
+            assert!(
+                text.contains(&binding.keys.to_lowercase()),
+                "the overlay omits the key {:?}",
+                binding.keys
+            );
+            assert!(
+                text.contains(&binding.description.to_lowercase()),
+                "the overlay omits what {:?} does",
+                binding.keys
+            );
+        }
+    }
+
+    /// Section 10: UI scale ×1.0 / ×1.25 / ×1.5 without layout breakage.
+    ///
+    /// "Without breakage" is made checkable by the reserved-space rule: the
+    /// same controls must still be present and named at every scale. A panel
+    /// that overflowed and dropped a widget would lose its node.
+    #[test]
+    fn the_chrome_survives_every_supported_ui_scale() {
+        let bundled = scenario::Bundled::build();
+        let baseline = {
+            let mut layers = LayerSet::default();
+            let mut view = View::Map;
+            let mut clock = 7.5_f64;
+            named_control_count(&mut layers, &mut view, &mut clock, bundled.dominant(), 1.0)
+        };
+        assert!(baseline > 0, "the baseline must find controls at all");
+
+        for scale in [1.25_f32, 1.5] {
+            let mut layers = LayerSet::default();
+            let mut view = View::Map;
+            let mut clock = 7.5_f64;
+            let scaled = named_control_count(
+                &mut layers,
+                &mut view,
+                &mut clock,
+                bundled.dominant(),
+                scale,
+            );
+            assert_eq!(
+                scaled, baseline,
+                "at scale {scale} the chrome exposes {scaled} named controls \
+                 against {baseline} at 1.0, so something was dropped"
+            );
+        }
+    }
+
+    /// Counts named interactive nodes in the chrome at a given UI scale.
+    fn named_control_count(
+        layers: &mut LayerSet,
+        view: &mut View,
+        clock: &mut f64,
+        dominant: eew_products::ground_motion::ProductKind,
+        scale: f32,
+    ) -> usize {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        ctx.set_pixels_per_point(scale);
+
+        let mut update = None;
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1200.0, 800.0));
+                    views::nav_rail(ui, view);
+                    panels::layers(ui, layers, dominant);
+                    panels::transport(
+                        ui,
+                        Transport {
+                            clock_s: clock,
+                            playing: false,
+                            duration_s: scenario::DURATION_S,
+                            caption: "bundled deterministic scenario",
+                        },
+                    );
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                update = Some(tree);
+            }
+        }
+        let update = update.expect("a tree at every scale");
+        controls(&update)
+            .into_iter()
+            .filter(|(_, label)| !label.trim().is_empty())
+            .count()
+    }
+}

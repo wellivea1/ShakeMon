@@ -68,6 +68,17 @@ pub fn nav_rail(ui: &mut Ui, current: &mut View) {
         if response.clicked() {
             *current = view;
         }
+        // The rail is drawn with the painter, which produces no accessible node
+        // on its own: four navigation destinations were invisible to assistive
+        // technology while looking perfectly good on screen.
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                active,
+                view.label(),
+            )
+        });
         let hovered = response.hovered();
         let painter = ui.painter_at(rect);
 

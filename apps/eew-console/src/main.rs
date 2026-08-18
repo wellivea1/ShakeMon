@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+mod a11y;
 mod glyphs;
 mod paint;
 mod panels;
@@ -70,6 +71,13 @@ const TAB_PANE_MIN_H: f32 = 120.0;
 
 /// Width kept clear at the map's top right for the product identity chip.
 const IDENTITY_CHIP_RESERVE: f32 = 380.0;
+
+/// The one-line statement of what the replay is, shown under the scrubber.
+const TRANSPORT_CAPTION: &str = concat!(
+    "Bundled deterministic scenario \u{b7} ",
+    "source prediction from a project-authored synthetic relation \u{b7} ",
+    "development-unqualified"
+);
 
 /// Installs the bundled typefaces from `planning/14` section 4.
 ///
@@ -436,76 +444,22 @@ impl Console {
                     .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
             )
             .show(ctx, |ui| {
-                let panel_width = ui.available_width();
-                ui.horizontal(|ui| {
-                    for (caption, action) in [
-                        (glyphs::RESET, Action::JumpStart),
-                        (glyphs::BACK_LARGE, Action::StepBackLarge),
-                        (glyphs::BACK_SMALL, Action::StepBackSmall),
-                    ] {
-                        if ui.button(caption).clicked() {
-                            self.apply(action);
-                        }
-                    }
-                    let label = if self.playing {
-                        glyphs::PAUSE
-                    } else {
-                        glyphs::PLAY
-                    };
-                    if ui.button(label).clicked() {
-                        self.apply(Action::PlayPause);
-                    }
-                    for (caption, action) in [
-                        (glyphs::FORWARD_SMALL, Action::StepForwardSmall),
-                        (glyphs::FORWARD_LARGE, Action::StepForwardLarge),
-                        (glyphs::END, Action::JumpEnd),
-                    ] {
-                        if ui.button(caption).clicked() {
-                            self.apply(action);
-                        }
-                    }
-
-                    ui.add_space(rhythm::SECTION_GAP);
-                    ui.label(
-                        RichText::new(eew_viz::format::replay_clock(self.clock_s))
-                            .font(FontId::new(22.0, FontFamily::Monospace)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("of {:.0} s", scenario::DURATION_S))
-                                .size(theme::SMALL_PT)
-                                .color(paint(neutral::TEXT_TERTIARY)),
-                        );
-                    });
-                });
-
-                ui.add_space(rhythm::LABEL_GAP);
-                // Scrubbing pauses playback; releasing does not resume it. The
-                // track spans the bar: a scrubber a fifth of the width cannot
-                // be aimed at a second of a forty-second replay.
-                // The track spans the bar. `available_width` here is what is
-                // left inside the current row, which was a few pixels, so the
-                // slider collapsed to its handle; the panel's own width is the
-                // number that was wanted.
-                let track = (panel_width - rhythm::SECTION_GAP).max(120.0);
-                ui.spacing_mut().slider_width = track;
-                let scrubber = ui.add(
-                    egui::Slider::new(&mut self.clock_s, 0.0..=scenario::DURATION_S)
-                        .show_value(false),
+                let event = panels::transport(
+                    ui,
+                    panels::Transport {
+                        clock_s: &mut self.clock_s,
+                        playing: self.playing,
+                        duration_s: scenario::DURATION_S,
+                        caption: TRANSPORT_CAPTION,
+                    },
                 );
-                if scrubber.dragged() {
+                if let Some(action) = event.action {
+                    self.apply(action);
+                }
+                if event.scrubbed {
+                    // Scrubbing pauses playback; releasing does not resume it.
                     self.playing = false;
                 }
-
-                ui.label(
-                    RichText::new(
-                        "Bundled deterministic scenario \u{b7} \
-                         source prediction from a project-authored synthetic relation \
-                         \u{b7} development-unqualified",
-                    )
-                    .size(theme::SMALL_PT)
-                    .color(paint(neutral::TEXT_TERTIARY)),
-                );
             });
     }
 
