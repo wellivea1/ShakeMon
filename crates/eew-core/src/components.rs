@@ -2709,6 +2709,285 @@ mod tests {
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 2, 1).is_err());
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 3, 0).is_err());
     }
+    /// One record covers every window its samples reach.
+    ///
+    /// ADR-0034 decision 3. A record is a transport artifact and a window is a
+    /// second of signal; a long record is not one window's worth of data, it is
+    /// several windows' worth delivered together. The old design keyed windows
+    /// by record bounds and so could only ever emit one window per record,
+    /// which is why a three-second SCEDC record produced nothing usable.
+    #[test]
+    fn one_record_covers_every_window_its_samples_reach() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("SPAN", "span", &zne_specs())?;
+
+        // Three seconds per channel, delivered as one record each.
+        let mut records = Vec::new();
+        for (index, channel) in ["HHZ", "HHN", "HHE"].into_iter().enumerate() {
+            let samples = (0..300)
+                .map(|value| if value % 2 == 0 { value } else { -value })
+                .collect::<Vec<_>>();
+            records.push(normalized_record(
+                &metadata,
+                "SPAN",
+                channel,
+                0,
+                100.0,
+                samples,
+                700 + u64::try_from(index)?,
+                "session-a",
+            )?);
+        }
+
+        let mut assembler = ComponentAssembler::new(standard_config(64)?);
+        ingest_all(&mut assembler, &records, 0)?;
+        let emitted = assembler.finish()?;
+        assert_eq!(emitted.len(), 3, "three seconds are three windows");
+
+        for (index, window) in emitted.iter().enumerate() {
+            assert_eq!(
+                window.summary().eligibility,
+                ComponentEligibility::Eligible,
+                "window {index} was not eligible: {:?}",
+                window.summary().quality_reasons
+            );
+            for channel in window.channels() {
+                assert!(channel.is_complete());
+                assert_eq!(channel.slices().len(), 1, "one record supplied the window");
+                // Each window reads its own hundred samples out of the record,
+                // in order, without overlap between windows.
+                assert_eq!(
+                    channel.slices()[0].source_range().start,
+                    index * 100,
+                    "window {index} read the wrong part of the record"
+                );
+            }
+        }
+
+        // Consecutive and contiguous: window n ends exactly where n+1 starts.
+        for pair in emitted.windows(2) {
+            assert_eq!(
+                pair[0].summary().record_end_exclusive_utc,
+                pair[1].summary().record_start_utc
+            );
+        }
+        Ok(())
+    }
+
+    /// A record boundary inside a window is not a discontinuity.
+    ///
+    /// ADR-0034 decision 4. Two records tiling one window exactly is the
+    /// ordinary case for any provider that packetizes on a size rather than a
+    /// clock, and there is nothing wrong with the second: no gap, no overlap,
+    /// no reset. Continuity is measured on the window's bounds, so what
+    /// happens inside it is a fact about delivery and not about the signal.
+    #[test]
+    fn a_record_boundary_inside_a_window_is_not_a_discontinuity() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("BNDY", "boundary", &zne_specs())?;
+
+        let mut records = Vec::new();
+        for (index, channel) in ["HHZ", "HHN", "HHE"].into_iter().enumerate() {
+            let sequence = 800 + u64::try_from(index)? * 2;
+            records.push(normalized_record(
+                &metadata,
+                "BNDY",
+                channel,
+                0,
+                100.0,
+                (0..37).collect(),
+                sequence,
+                "session-a",
+            )?);
+            records.push(normalized_record(
+                &metadata,
+                "BNDY",
+                channel,
+                370_000_000,
+                100.0,
+                (0..63).collect(),
+                sequence + 1,
+                "session-a",
+            )?);
+        }
+
+        let mut assembler = ComponentAssembler::new(standard_config(64)?);
+        ingest_all(&mut assembler, &records, 0)?;
+        let emitted = assembler.finish()?;
+        assert_eq!(emitted.len(), 1);
+        let window = &emitted[0];
+
+        assert_eq!(
+            window.summary().eligibility,
+            ComponentEligibility::Eligible,
+            "a tiled window was not eligible: {:?}",
+            window.summary().quality_reasons
+        );
+        for channel in window.channels() {
+            assert_eq!(channel.slices().len(), 2);
+            assert!(channel.is_complete());
+            // The two records tile the window: nothing claimed twice, and the
+            // contributions sum to the window exactly.
+            let claimed: u32 = channel.slices().iter().map(|slice| slice.count()).sum();
+            assert_eq!(claimed, channel.expected_samples());
+        }
+        for component in &window.summary().components {
+            assert_eq!(component.sample_continuity, SampleContinuity::FirstObserved);
+        }
+        Ok(())
+    }
+
+    /// A gap inside a window leaves it uncovered and it says so.
+    ///
+    /// ADR-0034 decision 7. A hole between two records of one channel is not a
+    /// gap *between* windows -- the windows either side are contiguous by
+    /// construction -- it is a window that was never filled. Reporting it as a
+    /// continuity gap would misplace it in time; reporting the window as
+    /// complete would hand a detector a second of signal with a hole in it.
+    #[test]
+    fn a_gap_inside_a_window_is_incomplete_coverage_not_a_continuity_gap()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("HOLE", "hole", &zne_specs())?;
+
+        // Samples 0..40 and 60..100 arrive; 40..60 never does.
+        let mut records = Vec::new();
+        for (index, channel) in ["HHZ", "HHN", "HHE"].into_iter().enumerate() {
+            let sequence = 900 + u64::try_from(index)? * 2;
+            records.push(normalized_record(
+                &metadata,
+                "HOLE",
+                channel,
+                0,
+                100.0,
+                (0..40).collect(),
+                sequence,
+                "session-a",
+            )?);
+            records.push(normalized_record(
+                &metadata,
+                "HOLE",
+                channel,
+                600_000_000,
+                100.0,
+                (0..40).collect(),
+                sequence + 1,
+                "session-a",
+            )?);
+        }
+
+        let mut assembler = ComponentAssembler::new(standard_config(64)?);
+        ingest_all(&mut assembler, &records, 0)?;
+        let emitted = assembler.finish()?;
+        assert_eq!(emitted.len(), 1);
+        let window = &emitted[0];
+
+        assert_eq!(
+            window.summary().eligibility,
+            ComponentEligibility::Ineligible
+        );
+        for channel in window.channels() {
+            assert!(!channel.is_complete());
+            assert_eq!(channel.covered_samples(), 80);
+            assert_eq!(channel.expected_samples(), 100);
+        }
+        assert_eq!(
+            window
+                .summary()
+                .quality_reasons
+                .iter()
+                .filter(|reason| matches!(
+                    reason,
+                    ComponentQualityReason::IncompleteSampleCoverage {
+                        covered: 80,
+                        required: 100,
+                        ..
+                    }
+                ))
+                .count(),
+            3,
+            "every channel should name its own shortfall: {:?}",
+            window.summary().quality_reasons
+        );
+        Ok(())
+    }
+
+    /// One partly covered component withholds the whole window.
+    ///
+    /// ADR-0034 decision 7 again, from the other side: two complete components
+    /// and one short one is not two thirds of a frame, it is no frame. The
+    /// reason names the component that fell short, so an operator can tell a
+    /// dead channel from a late one without reading sample counts.
+    #[test]
+    fn a_partly_covered_third_component_withholds_the_window() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("PART", "partial", &zne_specs())?;
+
+        let mut records = Vec::new();
+        for (index, channel) in ["HHZ", "HHN"].into_iter().enumerate() {
+            records.push(normalized_record(
+                &metadata,
+                "PART",
+                channel,
+                0,
+                100.0,
+                window_samples(),
+                1_000 + u64::try_from(index)?,
+                "session-a",
+            )?);
+        }
+        // The east component delivers the first three quarters of the window.
+        records.push(normalized_record(
+            &metadata,
+            "PART",
+            "HHE",
+            0,
+            100.0,
+            (0..75).collect(),
+            1_002,
+            "session-a",
+        )?);
+
+        let mut assembler = ComponentAssembler::new(standard_config(64)?);
+        ingest_all(&mut assembler, &records, 0)?;
+        let emitted = assembler.finish()?;
+        assert_eq!(emitted.len(), 1);
+        let window = &emitted[0];
+
+        assert_eq!(
+            window.summary().eligibility,
+            ComponentEligibility::Ineligible
+        );
+        assert_eq!(window.channels().len(), 3, "all three were assembled");
+        let incomplete = window
+            .summary()
+            .quality_reasons
+            .iter()
+            .filter_map(|reason| match reason {
+                ComponentQualityReason::IncompleteSampleCoverage {
+                    canonical_source,
+                    covered,
+                    required,
+                } => Some((canonical_source.clone(), *covered, *required)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(incomplete.len(), 1, "only the east component fell short");
+        assert!(
+            incomplete[0].0.ends_with("_H_H_E"),
+            "the reason should name the east component, got {}",
+            incomplete[0].0
+        );
+        assert_eq!((incomplete[0].1, incomplete[0].2), (75, 100));
+
+        // The two complete components are still assembled and still complete;
+        // withholding the frame is a decision about the window, not damage to
+        // the components that did arrive.
+        let complete = window
+            .channels()
+            .iter()
+            .filter(|channel| channel.is_complete())
+            .count();
+        assert_eq!(complete, 2);
+        Ok(())
+    }
+
     /// An overlap inside a window is owned by the first record to claim it.
     ///
     /// ADR-0034 decision 9. Overlap used to be a relation between records, and
