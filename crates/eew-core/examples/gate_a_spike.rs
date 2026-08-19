@@ -139,6 +139,42 @@ fn main() -> Result<(), Box<dyn Error>> {
         let worst = seconds(gaps[gaps.len() - 1]) / 1_000.0;
         println!("  {channel:<24} record cadence median {median:.2} s, max {worst:.2} s");
     }
+    // Do real samples land on a UTC-second grid? ADR-0034 decision 5 assumes a
+    // sample instant is an exact multiple of the period since the epoch.
+    let mut offsets: BTreeMap<i64, usize> = BTreeMap::new();
+    for record in &all {
+        let start = record.admitted_miniseed().start_time_utc().unix_nanos();
+        let period = 10_000_000_i64; // 100 Hz
+        offsets
+            .entry(start.rem_euclid(1_000_000_000) % period)
+            .and_modify(|count| *count += 1)
+            .or_insert(1);
+    }
+    println!("  sub-sample offsets from the UTC second (100 Hz period 10 ms):");
+    for (offset, count) in offsets.iter().take(8) {
+        println!("    {offset:>12} ns : {count} records");
+    }
+    println!("    distinct offsets: {}", offsets.len());
+    // Do the three components share a phase? They are sampled by one digitizer
+    // clock, so they should -- and if they do, a per-instrument grid works
+    // where a UTC-anchored one cannot.
+    let mut per_channel_offsets: BTreeMap<String, BTreeMap<i64, usize>> = BTreeMap::new();
+    for record in &all {
+        let admitted = record.admitted_miniseed();
+        let start = admitted.start_time_utc().unix_nanos();
+        *per_channel_offsets
+            .entry(admitted.source().source().canonical().to_owned())
+            .or_default()
+            .entry(start.rem_euclid(1_000_000_000) % 10_000_000)
+            .or_default() += 1;
+    }
+    for (channel, counts) in &per_channel_offsets {
+        let modal = counts.iter().max_by_key(|(_, count)| **count);
+        if let Some((offset, count)) = modal {
+            println!("    {channel:<24} modal phase {offset} ns ({count} records)");
+        }
+    }
+
     // How many records share an exact (start, end) boundary pair? That is the
     // window key, so it is the only thing that can put two components in one
     // window.
