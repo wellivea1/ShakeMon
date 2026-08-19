@@ -89,6 +89,14 @@ pub enum ResponseCorrectionUnavailableReason {
     PhysicalInputUnavailable {
         detail: NonPhysicalReason,
     },
+    /// Some of the channel's contributing records carry no physical samples.
+    ///
+    /// A channel reaches a window through one or more records (ADR-0034). If
+    /// any of them is non-physical the channel's window cannot be assembled,
+    /// and a partly physical window must not be corrected as though it were
+    /// whole. This is an ordinary unavailable outcome, not a structural fault:
+    /// the window is refused and the stream carries on.
+    PartialPhysicalCoverage,
     CalibrationNotComplete {
         observed: CalibrationSupport,
     },
@@ -201,7 +209,20 @@ impl CausalResponseCorrectionDesign {
 
         let mut shaped_stage = None;
         for stage in response.stages() {
-            if let Some(decimation) = stage.decimation() {
+            // A decimation stage changes the sample rate and the response with
+            // it, and this correction does not model that -- so it is refused.
+            // The one exception is a stage that decimates by one with no
+            // offset, delay or correction, at the rate the record is already
+            // sampled at: that declares the rate the stage runs at and changes
+            // nothing. SCEDC writes it on the digitizer stage of every CI
+            // broadband, and refusing it refused every real response.
+            if let Some(decimation) = stage.decimation()
+                && !(decimation.factor() == 1
+                    && decimation.offset() == 0
+                    && decimation.delay_seconds() == 0.0
+                    && decimation.correction_seconds() == 0.0
+                    && decimation.input_sample_rate_hz() == sample_rate_hz)
+            {
                 return Err(ResponseCorrectionUnavailableReason::DecimationUnsupported {
                     stage_number: stage.number(),
                     input_sample_rate_hz: decimation.input_sample_rate_hz(),
@@ -229,6 +250,19 @@ impl CausalResponseCorrectionDesign {
                 AdmittedResponseTransferFunction::GainOnly => {}
                 AdmittedResponseTransferFunction::PolesZeros { zeros, poles, .. }
                     if zeros.is_empty() && poles.is_empty() => {}
+                // A digital stage that declares its units and its transfer
+                // function type but carries no coefficients applies no filter:
+                // it relabels units and contributes its gain, exactly like the
+                // empty poles-and-zeros case above. SCEDC writes this for the
+                // analogue-to-digital stage of every CI broadband, where the
+                // digitizer's own filtering is described in the FIR stages that
+                // follow. A stage with real coefficients is a filter this
+                // correction does not model, and stays refused.
+                AdmittedResponseTransferFunction::Coefficients {
+                    numerators,
+                    denominators,
+                    ..
+                } if numerators.is_empty() && denominators.is_empty() => {}
                 AdmittedResponseTransferFunction::PolesZeros {
                     transfer_function_type,
                     normalization_factor,
@@ -898,19 +932,42 @@ impl CausalResponseCorrectionAnalyzer {
         let record = channel
             .representative()
             .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
-        // The channel's samples for this window, concatenated across every
-        // record that contributed to it.
-        let window_values = channel
-            .physical_values()
-            .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
         let key = stream_key(record);
         let sample_rate_hz = record.admitted_miniseed().effective_sample_rate_hz();
         let had_state = self.streams.contains_key(&key);
         let (mut continuity, reset_existing) =
             correction_continuity(component, self.streams.get(&key), sample_rate_hz);
-        let physical = match record.physical() {
-            PhysicalSampleState::Available(samples) => samples,
-            PhysicalSampleState::Unavailable { reason } => {
+
+        // The channel's samples for *this window*, across however many records
+        // contributed to it; the unit and basis come from the representative,
+        // which every contributor shares by group key. A channel whose
+        // representative is physical but one of whose later records is not has
+        // no window to correct, and that is an unavailable window rather than a
+        // disagreement between summaries: on a real archive it happens whenever
+        // a channel's response coverage ends partway through a second, and
+        // raising it as a fault poisoned the pipeline for every later window.
+        let window_values = channel.physical_values();
+        let physical = match (record.physical(), &window_values) {
+            (PhysicalSampleState::Available(samples), Some(_)) => samples,
+            (PhysicalSampleState::Available(_), None) => {
+                self.clear_unavailable_state(
+                    &key,
+                    had_state,
+                    &mut continuity,
+                    ResponseCorrectionResetReason::PhysicalInputUnavailable,
+                )?;
+                bump(&mut self.counters.input_records)?;
+                bump(&mut self.counters.unavailable_records)?;
+                return Ok(unavailable_channel(
+                    record,
+                    health,
+                    continuity,
+                    ResponseCorrectionUnavailableReason::PartialPhysicalCoverage,
+                    None,
+                    None,
+                ));
+            }
+            (PhysicalSampleState::Unavailable { reason }, _) => {
                 self.clear_unavailable_state(
                     &key,
                     had_state,
@@ -931,7 +988,9 @@ impl CausalResponseCorrectionAnalyzer {
                 ));
             }
         };
-        let values: &[f64] = &window_values;
+        let values: &[f64] = window_values
+            .as_deref()
+            .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
         let sample_count = values.len();
         if sample_count > self.config.max_samples_per_record() {
             return Err(CausalResponseCorrectionError::SampleCapacityExceeded {
@@ -1947,6 +2006,159 @@ mod tests {
             reference.configuration.anchor_high_pass_magnitude,
             5.0e-15,
         );
+        Ok(())
+    }
+
+    /// A channel with one non-physical contributor is unavailable, not a fault.
+    ///
+    /// Under ADR-0034 a channel reaches a window through however many records
+    /// carried its samples. If one of them has no physical values the window
+    /// cannot be corrected -- but that is an ordinary unavailable window, and
+    /// the stream continues. It used to raise `WindowSummaryMismatch`, a hard
+    /// error, which poisons the whole pipeline: on the real SCEDC archive that
+    /// turned one channel's response gap into zero frames for every station
+    /// from that point on.
+    #[test]
+    fn one_non_physical_contributor_makes_the_window_unavailable_not_poisoned()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        // A sensitivity at the bottom of the normal range, so that ordinary
+        // counts convert finitely and a large one does not. This is the same
+        // recipe the normalization tests use to reach a non-physical record.
+        let brittle = supported_stationxml(&reference.configuration).replace(
+            "<InstrumentSensitivity><Value>2000</Value>",
+            "<InstrumentSensitivity><Value>2.2250738585072014e-308</Value>",
+        );
+        let snapshot = admitted_response(&brittle)?;
+
+        // Two records tiling one window. The first converts; the second holds
+        // a count that overflows on conversion, so it has no physical samples.
+        let first = normalized_record_at(&snapshot, 3, 0, vec![1.0; 50], 21)?;
+        let second = normalized_record_at(
+            &snapshot,
+            3,
+            500_000_000,
+            std::iter::repeat_n(1.0, 49)
+                .chain(std::iter::once(f64::from(i32::MAX)))
+                .collect(),
+            22,
+        )?;
+        assert!(matches!(
+            first.physical(),
+            PhysicalSampleState::Available(_)
+        ));
+        assert!(matches!(
+            second.physical(),
+            PhysicalSampleState::Unavailable { .. }
+        ));
+
+        // A reorder window, so both records reach the window before it closes;
+        // the module's default assembler has none and finalizes on first sight.
+        let mut assembler =
+            ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 24, 16, 48, 128)?);
+        let mut emitted = assembler
+            .ingest(&first, MonotonicTimestamp::from_nanos(1))?
+            .into_emitted();
+        emitted.extend(
+            assembler
+                .ingest(&second, MonotonicTimestamp::from_nanos(2))?
+                .into_emitted(),
+        );
+        emitted.extend(assembler.finish()?);
+        assert_eq!(emitted.len(), 1);
+        let window = &emitted[0];
+        let channel = &window.channels()[0];
+        assert_eq!(channel.slices().len(), 2, "both records reached the window");
+        assert!(channel.is_complete(), "and between them they covered it");
+        assert!(
+            channel.physical_values().is_none(),
+            "but one of them has no physical samples"
+        );
+
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let health = health.assess_window(window)?;
+        let mut correction = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        let corrected = correction.process_window(window, &health)?;
+        assert!(matches!(
+            corrected.channels()[0].summary().availability,
+            CausalResponseCorrectionAvailability::Unavailable {
+                reason: ResponseCorrectionUnavailableReason::PartialPhysicalCoverage
+            }
+        ));
+        assert_eq!(correction.statistics().unavailable_records, 1);
+        Ok(())
+    }
+
+    /// Stages that do nothing are not stages this correction cannot model.
+    ///
+    /// Two shapes appear on every real SCEDC response and were both refused:
+    /// a decimation by one, at the rate the record already carries, with no
+    /// offset, delay or correction; and a digital stage that declares its
+    /// units and its transfer-function type but carries no coefficients.
+    /// Neither changes the signal. Refusing them meant no real archived record
+    /// could be corrected at all, which is how they were found.
+    ///
+    /// The refusals they were confused with are still refusals: a decimation
+    /// that resamples, and a filter with coefficients in it, are things this
+    /// correction genuinely does not model.
+    #[test]
+    fn stages_that_do_nothing_are_accepted_and_stages_that_do_are_not() -> Result<(), Box<dyn Error>>
+    {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let supported = supported_stationxml(&reference.configuration);
+        let config = test_config()?;
+
+        let identity = supported.replacen(
+            "</PolesZeros><StageGain><Value>2</Value>",
+            "</PolesZeros><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor>\
+             <Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation>\
+             <StageGain><Value>2</Value>",
+            1,
+        );
+        let snapshot = admitted_response(&identity)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response).is_ok(),
+            "a decimation by one at the record's own rate changes nothing"
+        );
+
+        // The same stage at a rate the record does not carry is a real
+        // resampling, and is refused.
+        let wrong_rate = supported.replacen(
+            "</PolesZeros><StageGain><Value>2</Value>",
+            "</PolesZeros><Decimation><InputSampleRate>200</InputSampleRate><Factor>1</Factor>\
+             <Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation>\
+             <StageGain><Value>2</Value>",
+            1,
+        );
+        let snapshot = admitted_response(&wrong_rate)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::DecimationUnsupported { .. })
+        ));
+
+        // A group delay is not nothing either, even at factor one: that is the
+        // digitizer's anti-alias filter announcing itself.
+        let delayed = supported.replacen(
+            "</PolesZeros><StageGain><Value>2</Value>",
+            "</PolesZeros><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor>\
+             <Offset>0</Offset><Delay>0.041607</Delay><Correction>0.041407</Correction>\
+             </Decimation><StageGain><Value>2</Value>",
+            1,
+        );
+        let snapshot = admitted_response(&delayed)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::DecimationUnsupported { .. })
+        ));
         Ok(())
     }
 
