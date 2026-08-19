@@ -139,6 +139,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         let worst = seconds(gaps[gaps.len() - 1]) / 1_000.0;
         println!("  {channel:<24} record cadence median {median:.2} s, max {worst:.2} s");
     }
+    // How many records share an exact (start, end) boundary pair? That is the
+    // window key, so it is the only thing that can put two components in one
+    // window.
+    let mut boundary_pairs: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for record in &all {
+        let admitted = record.admitted_miniseed();
+        *boundary_pairs
+            .entry((
+                admitted.start_time_utc().unix_nanos(),
+                admitted.expected_next_sample_time_utc().unix_nanos(),
+            ))
+            .or_default() += 1;
+    }
+    let mut shared_by = BTreeMap::new();
+    for count in boundary_pairs.values() {
+        *shared_by.entry(*count).or_insert(0_usize) += 1;
+    }
+    println!("  exact (start,end) pairs shared by N records:");
+    for (components, pairs) in &shared_by {
+        println!("    {components} record(s): {pairs} distinct boundary pairs");
+    }
+    // And how many records merely OVERLAP a record on each other channel?
     for record in all.iter().take(0) {
         let admitted = record.admitted_miniseed();
         println!(
