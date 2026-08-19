@@ -46,9 +46,14 @@ pub const WINDOW_DURATION_NANOS: i64 = NANOS_PER_SECOND;
 
 /// The largest sample rate this grid will admit, in hertz.
 ///
-/// Far above any seismic channel. Present so a malformed rate cannot drive an
-/// allocation sized by its own claim.
-pub const MAX_SAMPLE_RATE_HZ: u32 = 10_000;
+/// The bound exists because `samples_per_window` equals the rate, and that
+/// number sizes a per-window, per-channel vector: a malformed rate must not be
+/// able to drive an allocation sized by its own claim. A hundred kilohertz caps
+/// that at a hundred thousand entries per channel-window while still admitting
+/// every rate a real digitizer produces -- seismic channels run to a few
+/// kilohertz, and the acoustic-emission sensors that sit at the edge of this
+/// field run to tens.
+pub const MAX_SAMPLE_RATE_HZ: u32 = 100_000;
 
 /// Why a sample rate or instant has no place on the grid.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]

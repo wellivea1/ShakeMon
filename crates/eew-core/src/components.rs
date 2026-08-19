@@ -345,6 +345,55 @@ impl ComponentChannelWindow {
         Some(values)
     }
 
+    /// The channel's raw counts for this window, in order.
+    ///
+    /// The digital counterpart of [`Self::physical_values`], for consumers that
+    /// assess the signal as the instrument reported it rather than after unit
+    /// conversion. Returns `None` when contributing records disagree about the
+    /// sample encoding, because concatenating an integer run with a float run
+    /// would invent a representation neither record used.
+    #[must_use]
+    pub fn original_values(&self) -> Option<eew_ingest::MiniSeedSamples> {
+        use eew_ingest::MiniSeedSamples;
+
+        let mut integer: Option<Vec<i32>> = None;
+        let mut float32: Option<Vec<f32>> = None;
+        let mut float64: Option<Vec<f64>> = None;
+        for slice in &self.slices {
+            let range = slice.source_range();
+            match slice.record().original_samples() {
+                MiniSeedSamples::Integer(values) => {
+                    if float32.is_some() || float64.is_some() {
+                        return None;
+                    }
+                    integer
+                        .get_or_insert_with(Vec::new)
+                        .extend_from_slice(values.get(range)?);
+                }
+                MiniSeedSamples::Float32(values) => {
+                    if integer.is_some() || float64.is_some() {
+                        return None;
+                    }
+                    float32
+                        .get_or_insert_with(Vec::new)
+                        .extend_from_slice(values.get(range)?);
+                }
+                MiniSeedSamples::Float64(values) => {
+                    if integer.is_some() || float32.is_some() {
+                        return None;
+                    }
+                    float64
+                        .get_or_insert_with(Vec::new)
+                        .extend_from_slice(values.get(range)?);
+                }
+            }
+        }
+        integer
+            .map(MiniSeedSamples::Integer)
+            .or_else(|| float32.map(MiniSeedSamples::Float32))
+            .or_else(|| float64.map(MiniSeedSamples::Float64))
+    }
+
     /// The record a consumer should read identity and metadata from.
     ///
     /// The first contributing record. Every record in a channel window shares
