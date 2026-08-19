@@ -4,6 +4,7 @@
 //! capability exists in this crate.
 
 mod acquisition;
+mod archive_ingest;
 mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
@@ -35,6 +36,10 @@ mod waveform_health;
 pub use acquisition::{
     AcquisitionError, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary,
     SeedLinkCaptureTermination, WaveformObservation, run_seedlink_capture,
+};
+pub use archive_ingest::{
+    ArchiveCaptureOutcome, ArchiveIngestError, ArchiveOrigin, ArchiveRecordWalker,
+    CapturedArchiveRecord, capture_archive_record, normalize_archive_record,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,
