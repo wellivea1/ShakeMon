@@ -31,6 +31,7 @@ mod pipeline;
 mod replay;
 mod response_correction;
 mod runtime;
+mod sample_grid;
 mod waveform_health;
 
 pub use acquisition::{
@@ -175,6 +176,10 @@ pub use response_correction::{
     ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseRoot,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
+pub use sample_grid::{
+    GridSampleRate, MAX_SAMPLE_RATE_HZ, SampleGridError, SampleSpan, WINDOW_DURATION_NANOS,
+    WindowCoverage, WindowIndex,
+};
 pub use waveform_health::{
     CausalNoiseState, CausalSpikeAssessment, ChannelWaveformHealthSummary,
     DEFAULT_CLIPPING_MIN_DURATION_NANOS, DEFAULT_NOISE_ADAPTATION_LIMIT_RATIO,
