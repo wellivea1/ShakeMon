@@ -98,6 +98,49 @@ impl DetectorInputPipelineConfig {
 /// capture, metadata, time-grid, unit, basis, and hash lineage. Keeping one
 /// canonical nested summary avoids two independently serialized copies of the
 /// same upstream evidence.
+/// The residual instrument delay every channel of a frame agrees on.
+///
+/// Walks the nested summaries to each channel's measured digital chain. Returns
+/// `None` unless every channel carries one and they all report the same
+/// residual, because a frame's three components are sampled by one datalogger
+/// and a disagreement means the frame is not describing one instrument's
+/// timing.
+fn agreed_residual_delay_nanos(summary: &ComponentCoherenceWindowSummary) -> Option<i64> {
+    let channels = &summary
+        .orientation_window
+        .resampling_window
+        .correction_window
+        .channels;
+    let mut agreed: Option<i64> = None;
+    for channel in channels {
+        let design = channel.design.as_ref()?;
+        let nanos = residual_delay_nanos(design.digital_chain.residual_delay_seconds)?;
+        match agreed {
+            Some(previous) if previous != nanos => return None,
+            _ => agreed = Some(nanos),
+        }
+    }
+    agreed
+}
+
+/// Seconds to whole nanoseconds, refusing anything a detector could not use.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is bounded to one second and rounded before conversion"
+)]
+fn residual_delay_nanos(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    let nanos = (seconds * 1e9).round();
+    // A residual beyond a second is not a residual; the profile's tolerance is
+    // a thousand times tighter, so this only guards against a broken input.
+    if nanos.abs() > 1e9 {
+        return None;
+    }
+    Some(nanos as i64)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DetectorInputFrameSummary {
     pub schema_version: &'static str,
@@ -123,6 +166,19 @@ pub struct DetectorInputFrameSummary {
     /// separate decomposition that section requires is not yet emitted, and this
     /// field should not be reported under that heading without it.
     pub observation_wait_nanos: u64,
+    /// Constant instrument delay still present in this frame's samples.
+    ///
+    /// ADR-0035. The digitizer's filter chain delays the signal, the datalogger
+    /// corrects the timestamps by its declared amount, and what is left over is
+    /// a constant this pipeline does not remove. It is measured per channel and
+    /// reported here only when every contributing channel agrees, so a consumer
+    /// subtracting it is subtracting something true of the whole frame rather
+    /// than of one component.
+    ///
+    /// `None` when a channel carries no measured chain, or when the channels
+    /// disagree: there is no single number to report, and reporting one anyway
+    /// would misdate two thirds of the frame.
+    pub instrument_residual_delay_nanos: Option<i64>,
     pub component_coherence: ComponentCoherenceWindowSummary,
     pub resampled_component_values_retained: bool,
     pub canonical_values_retained: bool,
@@ -542,6 +598,9 @@ impl DetectorInputPipeline {
                 processing_duration_nanos,
                 first_observed_at_monotonic: component_window.first_observed_at,
                 observation_wait_nanos,
+                instrument_residual_delay_nanos: agreed_residual_delay_nanos(
+                    &component_coherence_summary,
+                ),
                 resampled_component_values_retained: orientation_summary
                     .resampled_component_values_retained,
                 canonical_values_retained: component_coherence_summary.canonical_values_retained,
@@ -733,6 +792,13 @@ mod tests {
             frame.summary().component_coherence.coherence_identity,
             COMPONENT_COHERENCE_IDENTITY
         );
+
+        // ADR-0035. The fixture's response has no digital chain, so the frame
+        // reports a residual of exactly zero -- which is a measurement, not an
+        // absence. `None` is reserved for a frame whose channels carry no
+        // measured chain or disagree about it, and the two must not be
+        // confused: zero means nothing is left over, `None` means nobody knows.
+        assert_eq!(frame.summary().instrument_residual_delay_nanos, Some(0));
         assert_eq!(frame.summary().processing_started_at_monotonic.nanos(), 6);
         assert_eq!(frame.summary().processing_completed_at_monotonic.nanos(), 9);
         assert_eq!(frame.summary().observation_wait_nanos, 9);
