@@ -808,18 +808,22 @@ impl CausalResponseCorrectionAnalyzer {
         health: &HealthAssessedComponentWindowSummary,
     ) -> Result<CausalResponseCorrectionComponentWindow, CausalResponseCorrectionError> {
         if window.summary() != &health.component_window
-            || window.records().len() != window.summary().components.len()
-            || window.records().len() != health.channels.len()
+            || window.channels().len() != window.summary().components.len()
+            || window.channels().len() != health.channels.len()
         {
             return Err(CausalResponseCorrectionError::WindowSummaryMismatch);
         }
-        let mut channels = Vec::with_capacity(window.records().len());
-        for ((record, component), channel_health) in window
-            .records()
+        let mut channels = Vec::with_capacity(window.channels().len());
+        for ((channel, component), channel_health) in window
+            .channels()
             .iter()
             .zip(&window.summary().components)
             .zip(&health.channels)
         {
+            // ADR-0034: one pass per channel per window, not per record.
+            let record = channel
+                .representative()
+                .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
             if component.normalization.capture_record_id != record.capture().record_id
                 || channel_health.capture_record_id != record.capture().record_id
                 || component.normalization.canonical_source != canonical_source(record)
@@ -827,7 +831,7 @@ impl CausalResponseCorrectionAnalyzer {
             {
                 return Err(CausalResponseCorrectionError::WindowSummaryMismatch);
             }
-            channels.push(self.process_record(record, component, channel_health)?);
+            channels.push(self.process_channel(channel, component, channel_health)?);
         }
         let corrected_channels = channels
             .iter()
@@ -885,12 +889,20 @@ impl CausalResponseCorrectionAnalyzer {
         Ok(CausalResponseCorrectionComponentWindow { channels, summary })
     }
 
-    fn process_record(
+    fn process_channel(
         &mut self,
-        record: &NormalizedWaveformRecord,
+        channel: &crate::ComponentChannelWindow,
         component: &ComponentRecordSummary,
         health: &crate::ChannelWaveformHealthSummary,
     ) -> Result<CausalResponseCorrectionChannel, CausalResponseCorrectionError> {
+        let record = channel
+            .representative()
+            .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
+        // The channel's samples for this window, concatenated across every
+        // record that contributed to it.
+        let window_values = channel
+            .physical_values()
+            .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
         let key = stream_key(record);
         let sample_rate_hz = record.admitted_miniseed().effective_sample_rate_hz();
         let had_state = self.streams.contains_key(&key);
@@ -919,7 +931,8 @@ impl CausalResponseCorrectionAnalyzer {
                 ));
             }
         };
-        let sample_count = physical.values().len();
+        let values: &[f64] = &window_values;
+        let sample_count = values.len();
         if sample_count > self.config.max_samples_per_record() {
             return Err(CausalResponseCorrectionError::SampleCapacityExceeded {
                 actual: sample_count,
@@ -929,7 +942,7 @@ impl CausalResponseCorrectionAnalyzer {
         let input_hash = value_hash(
             b"eew-response-correction-input-scalar-sample-bits-v1\0",
             physical.unit(),
-            physical.values(),
+            values,
             None,
         );
         let epoch = record.metadata().epoch();
@@ -1000,7 +1013,7 @@ impl CausalResponseCorrectionAnalyzer {
         }
         let samples_before_record = state.processed_samples;
         let mut output = Vec::with_capacity(sample_count);
-        for (sample_index, input) in physical.values().iter().copied().enumerate() {
+        for (sample_index, input) in values.iter().copied().enumerate() {
             if !input.is_finite() {
                 return Err(CausalResponseCorrectionError::NonFiniteInput { sample_index });
             }

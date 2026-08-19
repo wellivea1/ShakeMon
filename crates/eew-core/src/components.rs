@@ -25,8 +25,16 @@ use crate::{
 pub const DEFAULT_COMPONENT_REORDER_WINDOW_NANOS: u64 = 250_000_000;
 /// Conservative ceiling for a configured component wait.
 pub const MAX_COMPONENT_REORDER_WINDOW_NANOS: u64 = 5_000_000_000;
-/// Maximum number of distinct component records retained for one interval.
-pub const MAX_COMPONENT_RECORDS_PER_WINDOW: usize = 6;
+/// Maximum number of sample contributions retained for one window.
+///
+/// Six when a window *was* a record: three components plus a little room. Under
+/// ADR-0034 a window is an interval on the sample grid, and a channel reaches it
+/// through as many records as the sender chose to split it into, so the bound is
+/// now on slices. Sized for three components each delivered in up to sixteen
+/// records — far past any real packetization, where a record carries hundreds of
+/// samples — while staying finite so a pathological sender cannot allocate
+/// without limit (ADR-0034 decision 11).
+pub const MAX_COMPONENT_RECORDS_PER_WINDOW: usize = 48;
 /// Registered geometry tolerance for vertical, horizontal, and orthogonal axes.
 pub const COMPONENT_ORIENTATION_TOLERANCE_DEGREES: f64 = 5.0;
 
@@ -266,6 +274,88 @@ impl ComponentSampleSlice {
     }
 }
 
+/// One channel's whole contribution to one window.
+///
+/// A channel may reach a window through several records, because a record
+/// boundary can fall inside the window. That is ordinary and is not a duplicate
+/// source: ADR-0034 decision 10 separates a continuous record boundary from a
+/// reset. Consumers iterate channels rather than records, so a record spanning
+/// several windows is processed once per window and never more.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentChannelWindow {
+    canonical_source: String,
+    slices: Vec<ComponentSampleSlice>,
+    covered_samples: u32,
+    expected_samples: u32,
+}
+
+impl ComponentChannelWindow {
+    /// The channel's canonical source identity.
+    #[must_use]
+    pub fn canonical_source(&self) -> &str {
+        &self.canonical_source
+    }
+
+    /// The contributions, in window-sample order.
+    #[must_use]
+    pub fn slices(&self) -> &[ComponentSampleSlice] {
+        &self.slices
+    }
+
+
+    /// How many of the window's samples this channel supplies.
+    #[must_use]
+    pub const fn covered_samples(&self) -> u32 {
+        self.covered_samples
+    }
+
+    /// How many samples the window holds at this channel's rate.
+    #[must_use]
+    pub const fn expected_samples(&self) -> u32 {
+        self.expected_samples
+    }
+
+    /// Whether the channel supplies every sample of the window.
+    ///
+    /// Partial coverage is not coverage (ADR-0034 decision 7): a frame built
+    /// from a channel that supplied half an interval would silently mix
+    /// intervals of different lengths.
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.covered_samples == self.expected_samples && self.expected_samples > 0
+    }
+
+    /// The channel's samples for this window, in order.
+    ///
+    /// Concatenates the named ranges of the contributing records. Returns
+    /// `None` when any contributing record has no physical samples, because a
+    /// partially physical channel is not a channel a consumer may use.
+    #[must_use]
+    pub fn physical_values(&self) -> Option<Vec<f64>> {
+        let mut values = Vec::with_capacity(self.covered_samples as usize);
+        for slice in &self.slices {
+            match slice.record().physical() {
+                PhysicalSampleState::Available(samples) => {
+                    let range = slice.source_range();
+                    values.extend_from_slice(samples.values().get(range)?);
+                }
+                PhysicalSampleState::Unavailable { .. } => return None,
+            }
+        }
+        Some(values)
+    }
+
+    /// The record a consumer should read identity and metadata from.
+    ///
+    /// The first contributing record. Every record in a channel window shares
+    /// the group key by construction, so identity is the same whichever is
+    /// taken; the first is chosen so the answer is deterministic.
+    #[must_use]
+    pub fn representative(&self) -> Option<&NormalizedWaveformRecord> {
+        self.slices.first().map(ComponentSampleSlice::record)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingWindow {
     first_observed_at: MonotonicTimestamp,
@@ -399,6 +489,20 @@ pub enum ComponentEligibility {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ComponentQualityReason {
+    /// A channel did not supply every sample the window holds.
+    ///
+    /// Replaces the record-boundary era's assumption that a record *was* the
+    /// window. A channel now covers a window or it does not, and partial
+    /// coverage is reported with what was missing rather than silently
+    /// shortening the interval.
+    IncompleteSampleCoverage {
+        /// The channel that fell short.
+        canonical_source: String,
+        /// How many samples it supplied.
+        covered: u32,
+        /// How many the window holds.
+        required: u32,
+    },
     IncompleteComponentCount {
         observed: usize,
         required: usize,
@@ -522,6 +626,7 @@ pub struct AssembledComponentWindowSummary {
 pub struct AssembledComponentWindow {
     records: Vec<NormalizedWaveformRecord>,
     slices: Vec<ComponentSampleSlice>,
+    channels: Vec<ComponentChannelWindow>,
     summary: AssembledComponentWindowSummary,
 }
 
@@ -530,6 +635,15 @@ impl AssembledComponentWindow {
     #[must_use]
     pub fn records(&self) -> &[NormalizedWaveformRecord] {
         &self.records
+    }
+
+    /// The window's channels, one per canonical source, in source order.
+    ///
+    /// This is what a consumer iterates. Each entry is parallel to the matching
+    /// entry of `summary().components`.
+    #[must_use]
+    pub fn channels(&self) -> &[ComponentChannelWindow] {
+        &self.channels
     }
 
     /// The sample contributions, ADR-0034.
@@ -1078,20 +1192,65 @@ impl ComponentAssembler {
                 .cmp(canonical_source(right))
                 .then_with(|| left.capture().record_id.cmp(&right.capture().record_id))
         });
-        let mut seen_sources = BTreeSet::new();
-        let mut components = Vec::with_capacity(window.records.len());
-        for record in &window.records {
-            let source = canonical_source(record).to_owned();
-            let is_first_source = seen_sources.insert(source);
-            let (mut sample_continuity, metadata_continuity, rate_continuity, session_continuity) =
-                self.continuity_for(record, is_first_source)?;
-            if !is_first_source {
-                sample_continuity = SampleContinuity::ConflictingDuplicateSource;
+        // Group the slices by channel. A channel reaching a window through two
+        // records is a record boundary inside the window, not a duplicate
+        // source, so it must not be treated as a conflict.
+        let expected_samples = window.grid.rate().samples_per_window();
+        let mut by_source: BTreeMap<String, Vec<ComponentSampleSlice>> = BTreeMap::new();
+        for slice in window.slices.iter().cloned() {
+            by_source
+                .entry(canonical_source(slice.record()).to_owned())
+                .or_default()
+                .push(slice);
+        }
+
+        let mut channels = Vec::with_capacity(by_source.len());
+        let mut components = Vec::with_capacity(by_source.len());
+        let mut representatives = Vec::with_capacity(by_source.len());
+        for (source, slices) in by_source {
+            // Overlap ownership, ADR-0034 decision 9: the first contribution to
+            // claim a window sample owns it, and a later one is counted as an
+            // overlap rather than replacing it.
+            let mut claimed = vec![false; expected_samples as usize];
+            for slice in &slices {
+                let first = slice.window_first_index as usize;
+                for offset in 0..slice.count as usize {
+                    if let Some(cell) = claimed.get_mut(first + offset) {
+                        *cell = true;
+                    }
+                }
             }
-            let epoch = record.metadata().epoch();
+            let covered_samples =
+                u32::try_from(claimed.iter().filter(|claimed| **claimed).count())
+                    .unwrap_or(u32::MAX);
+
+            let representative = slices
+                .first()
+                .map(|slice| slice.record().clone())
+                .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+
+            // Continuity is evaluated once per channel, across its records in
+            // window order, so a boundary inside the window is seen by the
+            // stream state exactly as a boundary between windows would be.
+            let (sample_continuity, metadata_continuity, rate_continuity, session_continuity) =
+                self.continuity_for(
+                    &representative,
+                    window_start_utc,
+                    window_end_exclusive_utc,
+                    true,
+                )?;
+            for slice in &slices {
+                self.remember_record_id(slice.record().capture().record_id.clone());
+            }
+
+            let epoch = representative.metadata().epoch();
             components.push(ComponentRecordSummary {
-                normalization: record.summary(),
-                channel: record.admitted_miniseed().source().channel().to_owned(),
+                normalization: representative.summary(),
+                channel: representative
+                    .admitted_miniseed()
+                    .source()
+                    .channel()
+                    .to_owned(),
                 azimuth_degrees: epoch.azimuth_degrees(),
                 dip_degrees: epoch.dip_degrees(),
                 orientation_class: orientation_class(epoch.dip_degrees()),
@@ -1100,9 +1259,17 @@ impl ComponentAssembler {
                 rate_continuity,
                 session_continuity,
             });
-            self.remember_record_id(record.capture().record_id.clone());
+            channels.push(ComponentChannelWindow {
+                canonical_source: source,
+                slices,
+                covered_samples,
+                expected_samples,
+            });
+            representatives.push(representative);
         }
-        let (eligibility, quality_reasons) = evaluate_quality(&window.records, &components);
+
+        let (eligibility, quality_reasons) =
+            evaluate_quality(&representatives, &components, &channels);
         let summary = AssembledComponentWindowSummary {
             schema_version: "eew.component-window.summary/1",
             assembler_identity: COMPONENT_ASSEMBLER_IDENTITY,
@@ -1115,7 +1282,7 @@ impl ComponentAssembler {
             emission_reason,
             eligibility,
             quality_reasons,
-            component_count: window.records.len(),
+            component_count: channels.len(),
             components,
             original_records_retained: true,
             sample_values_displayed: false,
@@ -1124,8 +1291,9 @@ impl ComponentAssembler {
             qualification: "component assembly and continuity only; not response removal, signal health, scientific accuracy, or operational qualification",
         };
         Ok(AssembledComponentWindow {
-            records: window.records,
+            records: representatives,
             slices: window.slices,
+            channels,
             summary,
         })
     }
@@ -1133,6 +1301,8 @@ impl ComponentAssembler {
     fn continuity_for(
         &mut self,
         record: &NormalizedWaveformRecord,
+        window_start: UtcTimestamp,
+        window_end_exclusive: UtcTimestamp,
         update: bool,
     ) -> Result<
         (
@@ -1144,8 +1314,8 @@ impl ComponentAssembler {
         ComponentAssemblyError,
     > {
         let key = stream_key(record);
-        let start = record.admitted_miniseed().start_time_utc();
-        let end = record.admitted_miniseed().expected_next_sample_time_utc();
+        let start = window_start;
+        let end = window_end_exclusive;
         let snapshot = record.metadata().snapshot().raw_sha256();
         let epoch = record.metadata().epoch().epoch_sha256();
         let rate = record.admitted_miniseed().effective_sample_rate_hz();
@@ -1272,10 +1442,25 @@ fn compare_sample_times(
 fn evaluate_quality(
     records: &[NormalizedWaveformRecord],
     components: &[ComponentRecordSummary],
+    channels: &[ComponentChannelWindow],
 ) -> (ComponentEligibility, Vec<ComponentQualityReason>) {
     let mut reasons = Vec::new();
     let mut ineligible = false;
     let mut degraded = false;
+
+    // ADR-0034 decision 7: a channel that does not supply every sample of the
+    // window does not cover it, and a frame must not be built from a partly
+    // covered interval.
+    for channel in channels {
+        if !channel.is_complete() {
+            reasons.push(ComponentQualityReason::IncompleteSampleCoverage {
+                canonical_source: channel.canonical_source().to_owned(),
+                covered: channel.covered_samples(),
+                required: channel.expected_samples(),
+            });
+            ineligible = true;
+        }
+    }
     if records.len() != 3 {
         reasons.push(ComponentQualityReason::IncompleteComponentCount {
             observed: records.len(),
@@ -1439,15 +1624,13 @@ fn evaluate_compatibility(
             });
             *ineligible = true;
         }
-        let sample_count = record.original_samples().len();
-        if sample_count != reference_count {
-            reasons.push(ComponentQualityReason::SampleCountMismatch {
-                canonical_source: source.clone(),
-                reference_count,
-                observed_count: sample_count,
-            });
-            *ineligible = true;
-        }
+        // Record sample counts are deliberately *not* compared. They were a
+        // proxy for "these components cover the same interval" back when a
+        // record was a window, and real Steim2 channels never agree on them:
+        // the first three records of CI.GSC..HN[ZNE] carry 452, 184 and 438
+        // samples of the same ground motion. What must agree is coverage of the
+        // window, and `IncompleteSampleCoverage` checks that directly.
+        let _ = reference_count;
         match record.physical() {
             PhysicalSampleState::Available(samples) => {
                 if let Some(reference_unit) = physical_reference {
@@ -1838,6 +2021,18 @@ mod tests {
         ComponentAssemblyConfig::new(250, max_pending_records, 8, 24, 32)
     }
 
+    /// Samples that exactly fill one window at 100 Hz.
+    ///
+    /// A window is one second (ADR-0034 decision 2), so a channel covers it
+    /// with exactly `samples_per_window` samples starting on a window
+    /// boundary. Fixtures below that size cover part of a window, and partial
+    /// coverage is not coverage.
+    fn window_samples() -> Vec<i32> {
+        (0..100)
+            .map(|index| if index % 2 == 0 { index } else { -index })
+            .collect()
+    }
+
     /// A three-component group in a chosen second.
     ///
     /// Windows are one second on the sample grid (ADR-0034), so a test that
@@ -1863,7 +2058,7 @@ mod tests {
                     second,
                     start_nanosecond,
                     100.0,
-                    vec![1, -2, 3, -4],
+                    window_samples(),
                     sequence_base + u64::try_from(index)?,
                     session,
                 )
@@ -1888,7 +2083,7 @@ mod tests {
                     channel,
                     start_nanosecond,
                     100.0,
-                    vec![1, -2, 3, -4],
+                    window_samples(),
                     sequence_base + u64::try_from(index)?,
                     session,
                 )
@@ -1921,7 +2116,7 @@ mod tests {
     fn complete_zne_waits_for_deadline_and_retains_records_without_values_in_summary()
     -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("DIF01", "zne", &zne_specs())?;
-        let records = group_records(&metadata, "DIF01", 400_000_000, 10, "session-a")?;
+        let records = group_records(&metadata, "DIF01", 0, 10, "session-a")?;
         let mut assembler = ComponentAssembler::new(standard_config(12)?);
         let mut emitted = ingest_all(&mut assembler, &records, 1_000)?;
         assert!(emitted.is_empty());
@@ -1952,13 +2147,14 @@ mod tests {
             window
                 .records()
                 .iter()
-                .all(|record| record.original_samples().len() == 4)
+                .all(|record| record.original_samples().len() == 100),
+            "a fixture record now fills a whole window"
         );
         let first = serde_json::to_vec(window.summary())?;
         assert_eq!(first, serde_json::to_vec(window.summary())?);
         let text = std::str::from_utf8(&first)?;
         assert!(!text.contains(r#""values""#));
-        assert!(!text.contains("[1,-2,3,-4]"));
+        assert!(!text.contains("[0,-1,2,-3]"));
         assert!(!window.summary().sample_values_displayed);
         Ok(())
     }
@@ -2062,7 +2258,7 @@ mod tests {
     fn duplicates_are_idempotent_and_new_records_for_finalized_windows_are_late()
     -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("DIF01", "dedupe", &zne_specs())?;
-        let records = group_records(&metadata, "DIF01", 400_000_000, 60, "session-a")?;
+        let records = group_records(&metadata, "DIF01", 0, 60, "session-a")?;
         let mut assembler = ComponentAssembler::new(standard_config(12)?);
         let first = assembler.ingest(&records[0], MonotonicTimestamp::from_nanos(0))?;
         assert_eq!(
@@ -2179,8 +2375,8 @@ mod tests {
     fn exact_stationxml_epoch_transition_is_degraded_and_identified() -> Result<(), Box<dyn Error>>
     {
         let metadata = epoch_transition_snapshot()?;
-        let first = group_records(&metadata, "DIF01", 400_000_000, 105, "session-a")?;
-        let second = group_records(&metadata, "DIF01", 440_000_000, 108, "session-a")?;
+        let first = group_records(&metadata, "DIF01", 0, 105, "session-a")?;
+        let second = group_records_in_second(&metadata, "DIF01", 4, 0, 108, "session-a")?;
         let mut assembler = ComponentAssembler::new(standard_config(12)?);
         ingest_all(&mut assembler, &first, 0)?;
         assert_eq!(
@@ -2221,9 +2417,9 @@ mod tests {
         // Different seconds, because a window is one second on the grid. Two
         // groups 40 ms apart are one window now, which is the point of
         // ADR-0034 rather than a regression.
-        let later = group_records_in_second(&metadata, "DIF01", 4, 440_000_000, 110, "session-a")?;
+        let later = group_records_in_second(&metadata, "DIF01", 4, 0, 110, "session-a")?;
         let earlier =
-            group_records_in_second(&metadata, "DIF01", 3, 400_000_000, 120, "session-a")?;
+            group_records_in_second(&metadata, "DIF01", 3, 0, 120, "session-a")?;
         let mut assembler = ComponentAssembler::new(standard_config(12)?);
         ingest_all(&mut assembler, &later, 0)?;
         ingest_all(&mut assembler, &earlier, 10)?;
@@ -2346,7 +2542,7 @@ mod tests {
     fn overload_and_clock_regression_fail_without_loss_and_reset_recovers()
     -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("DIF01", "overload", &zne_specs())?;
-        let first = group_records(&metadata, "DIF01", 400_000_000, 140, "session-a")?;
+        let first = group_records(&metadata, "DIF01", 0, 140, "session-a")?;
         let next = normalized_record(
             &metadata,
             "DIF01",
@@ -2396,152 +2592,82 @@ mod tests {
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 2, 1).is_err());
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 3, 0).is_err());
     }
-    /// Real packetization defeats the exact-boundary window key.
+    /// Real packetization no longer prevents assembly, ADR-0034.
     ///
-    /// **This test documents a defect, not a desired property.** See ADR-0034.
+    /// This replaces the diagnostic test that documented the record-boundary
+    /// failure. That test held three simultaneous components with different
+    /// record lengths and asserted they formed three separate windows of one
+    /// component each, because `WindowKey` required both record boundaries to
+    /// match. Its own documentation said the fix would make it fail, and it did.
     ///
-    /// `WindowKey` requires both record boundaries to be equal, so components
-    /// group only when their packetization is byte-for-byte synchronized. Every
-    /// fixture in this suite synchronizes it by construction, which is why the
-    /// defect stayed invisible until real records ran.
-    ///
-    /// Real records are packed per channel by compression efficiency: a Steim2
-    /// record is emitted when its 512 bytes fill, and how many samples fit
-    /// depends on the signal on that channel. Reproduced here with the actual
-    /// geometry of the first three records of `CI.GSC..HN[ZNE]` on 2017-010 —
-    /// one shared start, sample counts of 452, 184 and 438 — scaled down.
-    ///
-    /// The three records overlap for the whole of the shortest one. They are
-    /// simultaneous ground motion on three components of one instrument, and
-    /// the assembler puts each in a window of its own.
-    ///
-    /// When ADR-0034 lands this test will fail, and that failure is the signal
-    /// to replace it with the coverage property it should have asserted.
+    /// The property that replaces it is the one the old design could not have:
+    /// components packetized differently, as real Steim2 channels always are,
+    /// cover the same window and assemble.
     #[test]
-    fn real_packetization_defeats_exact_boundary_windows() -> Result<(), Box<dyn Error>> {
-        let specs = [
-            ChannelSpec {
-                code: "HHZ",
-                azimuth: 0.0,
-                dip: -90.0,
-                sample_rate_hz: 100.0,
-                input_unit: "M/S",
-            },
-            ChannelSpec {
-                code: "HHN",
-                azimuth: 0.0,
-                dip: 0.0,
-                sample_rate_hz: 100.0,
-                input_unit: "M/S",
-            },
-            ChannelSpec {
-                code: "HHE",
-                azimuth: 90.0,
-                dip: 0.0,
-                sample_rate_hz: 100.0,
-                input_unit: "M/S",
-            },
-        ];
-        let metadata = snapshot("PKT01", "packetization", &specs)?;
-        // One start instant, three different lengths, exactly as compression
-        // produces on three channels of one station.
-        let records = vec![
-            normalized_record(
-                &metadata,
-                "PKT01",
-                "HHZ",
-                400_000_000,
-                100.0,
-                vec![1; 12],
-                200,
-                "session-a",
-            )?,
-            normalized_record(
-                &metadata,
-                "PKT01",
-                "HHN",
-                400_000_000,
-                100.0,
-                vec![1; 5],
-                201,
-                "session-a",
-            )?,
-            normalized_record(
-                &metadata,
-                "PKT01",
-                "HHE",
-                400_000_000,
-                100.0,
-                vec![1; 11],
-                202,
-                "session-a",
-            )?,
-        ];
+    fn real_packetization_no_longer_prevents_assembly() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("PKT01", "packetization", &zne_specs())?;
 
-        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        // One shared start on a window boundary, three different lengths --
+        // the geometry of the first three records of CI.GSC..HN[ZNE] on
+        // 2017-010, which carried 452, 184 and 438 samples.
+        let mut records = Vec::new();
+        for (index, (channel, samples)) in [("HHZ", 250), ("HHN", 100), ("HHE", 180)]
+            .into_iter()
+            .enumerate()
+        {
+            records.push(normalized_record(
+                &metadata,
+                "PKT01",
+                channel,
+                0,
+                100.0,
+                (0..samples).collect(),
+                200 + u64::try_from(index)?,
+                "session-a",
+            )?);
+        }
+
+        let mut assembler = ComponentAssembler::new(standard_config(64)?);
         ingest_all(&mut assembler, &records, 0)?;
         let emitted = assembler.finish()?;
 
-        // Three simultaneous components, three separate windows.
-        assert_eq!(
-            emitted.len(),
-            3,
-            "each differently-packetized component forms its own window"
-        );
-        for window in &emitted {
-            assert_eq!(
-                window.records().len(),
-                1,
-                "no window collects a second component, however long it waits"
+        // The first window is covered completely by all three, however
+        // differently they were packetized.
+        let first = emitted
+            .first()
+            .ok_or("differently packetized components must still assemble")?;
+        assert_eq!(first.channels().len(), 3, "three components in one window");
+        for channel in first.channels() {
+            assert!(
+                channel.is_complete(),
+                "{} covered {} of {} samples",
+                channel.canonical_source(),
+                channel.covered_samples(),
+                channel.expected_samples()
             );
         }
-
-        // The control, which is what makes the claim specific: the *only*
-        // difference is the sample count. Give the three components identical
-        // packetization and they assemble immediately.
-        let synchronized = vec![
-            normalized_record(
-                &metadata,
-                "PKT01",
-                "HHZ",
-                400_000_000,
-                100.0,
-                vec![1; 12],
-                300,
-                "session-b",
-            )?,
-            normalized_record(
-                &metadata,
-                "PKT01",
-                "HHN",
-                400_000_000,
-                100.0,
-                vec![1; 12],
-                301,
-                "session-b",
-            )?,
-            normalized_record(
-                &metadata,
-                "PKT01",
-                "HHE",
-                400_000_000,
-                100.0,
-                vec![1; 12],
-                302,
-                "session-b",
-            )?,
-        ];
-        let mut assembler = ComponentAssembler::new(standard_config(12)?);
-        ingest_all(&mut assembler, &synchronized, 0)?;
-        let emitted = assembler.finish()?;
-        assert_eq!(emitted.len(), 1, "synchronized packetization assembles");
         assert_eq!(
-            emitted[0].records().len(),
-            3,
-            "and collects all three components"
+            first.summary().eligibility,
+            ComponentEligibility::Eligible,
+            "a completely covered three-component window is eligible; reasons: {:?}",
+            first.summary().quality_reasons
         );
+
+        // And the longer channels keep going into later windows, which the
+        // shorter ones do not cover -- reported as incomplete rather than
+        // silently shortening the interval.
+        let second = emitted.get(1).ok_or("the 250-sample channel spans on")?;
+        assert!(
+            second
+                .channels()
+                .iter()
+                .any(|channel| !channel.is_complete()),
+            "a window only one channel reaches is not complete"
+        );
+        assert_ne!(second.summary().eligibility, ComponentEligibility::Eligible);
         Ok(())
     }
+
 }
 
 #[cfg(test)]

@@ -350,6 +350,13 @@ fn section_response(
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PassbandUnavailableReason {
+    /// Some of the channel's contributing records carry no physical samples.
+    ///
+    /// A channel reaches a window through one or more records (ADR-0034). If
+    /// any of them is non-physical the channel's window cannot be assembled,
+    /// and a partly physical window must not be filtered as though it were
+    /// whole.
+    PartialPhysicalCoverage,
     PhysicalInputUnavailable {
         detail: NonPhysicalReason,
     },
@@ -730,18 +737,26 @@ impl CausalPassbandAnalyzer {
         health: &HealthAssessedComponentWindowSummary,
     ) -> Result<CausalPassbandComponentWindow, CausalPassbandError> {
         if window.summary() != &health.component_window
-            || window.records().len() != window.summary().components.len()
-            || window.records().len() != health.channels.len()
+            || window.channels().len() != window.summary().components.len()
+            || window.channels().len() != health.channels.len()
         {
             return Err(CausalPassbandError::WindowSummaryMismatch);
         }
-        let mut channels = Vec::with_capacity(window.records().len());
-        for ((record, component), channel_health) in window
-            .records()
+        let mut channels = Vec::with_capacity(window.channels().len());
+        for ((channel, component), channel_health) in window
+            .channels()
             .iter()
             .zip(&window.summary().components)
             .zip(&health.channels)
         {
+            // ADR-0034: iterate channels, not records. A record spanning
+            // several windows contributes to each of them, so processing it
+            // whole once per window would run its samples once per window --
+            // which produced three times the samples on a 300-sample record
+            // across three windows.
+            let record = channel
+                .representative()
+                .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
             if component.normalization.capture_record_id != record.capture().record_id
                 || channel_health.capture_record_id != record.capture().record_id
                 || component.normalization.canonical_source != canonical_source(record)
@@ -749,7 +764,7 @@ impl CausalPassbandAnalyzer {
             {
                 return Err(CausalPassbandError::WindowSummaryMismatch);
             }
-            channels.push(self.process_record(record, component, channel_health)?);
+            channels.push(self.process_channel(channel, component, channel_health)?);
         }
         let available_channels = channels
             .iter()
@@ -802,21 +817,48 @@ impl CausalPassbandAnalyzer {
         Ok(CausalPassbandComponentWindow { channels, summary })
     }
 
-    fn process_record(
+    fn process_channel(
         &mut self,
-        record: &NormalizedWaveformRecord,
+        channel: &crate::ComponentChannelWindow,
         component: &ComponentRecordSummary,
         health: &crate::ChannelWaveformHealthSummary,
     ) -> Result<CausalPassbandChannel, CausalPassbandError> {
+        let record = channel
+            .representative()
+            .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
         let key = stream_key(record);
         let sample_rate_hz = record.admitted_miniseed().effective_sample_rate_hz();
         let had_state = self.streams.contains_key(&key);
         let (mut continuity, reset_existing) =
             filter_continuity(component, self.streams.get(&key), sample_rate_hz);
 
-        let physical = match record.physical() {
-            PhysicalSampleState::Available(samples) => samples,
-            PhysicalSampleState::Unavailable { reason } => {
+        // The channel's samples for *this window*, concatenated across however
+        // many records contributed to it. The unit and basis come from the
+        // representative record, which every contributor shares by group key.
+        let window_values = channel.physical_values();
+        let physical = match (record.physical(), &window_values) {
+            (PhysicalSampleState::Available(samples), Some(_)) => samples,
+            (PhysicalSampleState::Available(_), None) => {
+                if had_state {
+                    self.streams.remove(&key);
+                    continuity = append_reset_reason(
+                        continuity,
+                        PassbandResetReason::PhysicalInputUnavailable,
+                    );
+                    bump(&mut self.counters.state_resets)?;
+                }
+                bump(&mut self.counters.input_records)?;
+                bump(&mut self.counters.unavailable_records)?;
+                return Ok(unavailable_channel(
+                    record,
+                    health,
+                    continuity,
+                    PassbandUnavailableReason::PartialPhysicalCoverage,
+                    None,
+                    None,
+                ));
+            }
+            (PhysicalSampleState::Unavailable { reason }, _) => {
                 if had_state {
                     self.streams.remove(&key);
                     continuity = append_reset_reason(
@@ -839,8 +881,11 @@ impl CausalPassbandAnalyzer {
                 ));
             }
         };
+        let values: &[f64] = window_values
+            .as_deref()
+            .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
 
-        let sample_count = physical.values().len();
+        let sample_count = values.len();
         if sample_count > self.config.max_samples_per_record {
             return Err(CausalPassbandError::SampleCapacityExceeded {
                 actual: sample_count,
@@ -850,7 +895,7 @@ impl CausalPassbandAnalyzer {
         let input_hash = physical_value_hash(
             b"eew-causal-passband-input-sample-bits-v1\0",
             physical.unit(),
-            physical.values(),
+            values,
             None,
         );
         let design = match CausalPassbandDesign::for_sample_rate(self.config, sample_rate_hz) {
@@ -897,7 +942,7 @@ impl CausalPassbandAnalyzer {
         }
         let samples_before_record = state.processed_samples;
         let mut output = Vec::with_capacity(sample_count);
-        for (sample_index, input) in physical.values().iter().copied().enumerate() {
+        for (sample_index, input) in values.iter().copied().enumerate() {
             if !input.is_finite() {
                 return Err(CausalPassbandError::NonFiniteInput { sample_index });
             }
