@@ -584,7 +584,7 @@ fn aggregation_health(
 #[test]
 fn complete_numeric_label_product_is_exact_value_free_and_repeatable() -> Result<(), Box<dyn Error>>
 {
-    let canonical = canonical_series(160);
+    let canonical = canonical_series(100);
     let window = resampled_window(
         &IDENTITY_AXES,
         records_for_series(&IDENTITY_AXES, canonical),
@@ -605,7 +605,7 @@ fn complete_numeric_label_product_is_exact_value_free_and_repeatable() -> Result
         }
     ));
     let output = first.canonical().expect("complete identity triad");
-    assert_eq!(output.values().len(), 80);
+    assert_eq!(output.values().len(), 50);
     assert_eq!(
         output.output_start_utc(),
         window.channels()[0]
@@ -691,7 +691,7 @@ fn oriented_product_for_station(
 #[test]
 fn horizontal_and_oblique_pipeline_products_match_identity_baseline() -> Result<(), Box<dyn Error>>
 {
-    let canonical = canonical_series(160);
+    let canonical = canonical_series(100);
     let baseline = oriented_product(&IDENTITY_AXES, &canonical)?;
     let baseline = baseline.canonical().expect("identity product");
     for specs in [&HORIZONTAL_ROTATION_AXES, &OBLIQUE_AXES] {
@@ -715,7 +715,7 @@ fn horizontal_and_oblique_pipeline_products_match_identity_baseline() -> Result<
 
 #[test]
 fn incomplete_duplicate_singular_and_recovery_are_explicit() -> Result<(), Box<dyn Error>> {
-    let canonical = canonical_series(96);
+    let canonical = canonical_series(100);
     let incomplete = resampled_window(
         &IDENTITY_AXES[..1],
         vec![RecordSpec {
@@ -820,7 +820,7 @@ fn incomplete_duplicate_singular_and_recovery_are_explicit() -> Result<(), Box<d
 
 #[test]
 fn capacity_failure_is_atomic_and_the_stateless_transform_recovers() -> Result<(), Box<dyn Error>> {
-    let large = canonical_series(160);
+    let large = canonical_series(100);
     let large = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, large))?;
     let small = canonical_series(2);
     let small = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, small))?;
@@ -829,7 +829,7 @@ fn capacity_failure_is_atomic_and_the_stateless_transform_recovers() -> Result<(
     assert!(matches!(
         analyzer.process_window(&large),
         Err(CanonicalOrientationError::SampleCapacityExceeded {
-            actual: 80,
+            actual: 50,
             maximum: 1
         })
     ));
@@ -854,14 +854,16 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
     let old = normalized_record(
         &metadata,
         &RecordSpec {
+            // HH1 alone in an earlier window: that prior history is what makes
+            // the histories asymmetric when all three arrive in the next one.
             channel: "HH1",
             second: 0,
             nanosecond: 0,
-            samples: canonical_series(40)[0].clone(),
+            samples: canonical_series(100)[0].clone(),
             sequence: 300,
         },
     )?;
-    let current_series = canonical_series(80);
+    let current_series = canonical_series(100);
     let current = IDENTITY_AXES
         .iter()
         .zip(current_series)
@@ -871,8 +873,8 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
                 &metadata,
                 &RecordSpec {
                     channel: axis.channel,
-                    second: 0,
-                    nanosecond: 400_000_000,
+                    second: 1,
+                    nanosecond: 0,
                     samples,
                     sequence: 301 + u64::try_from(index).expect("three indexes"),
                 },
@@ -948,7 +950,7 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
             .any(|component| matches!(component.continuity, ResamplingContinuity::Continuous))
     );
 
-    let gap_series = canonical_series(80);
+    let gap_series = canonical_series(100);
     let gap_records = IDENTITY_AXES
         .iter()
         .zip(gap_series)
@@ -957,9 +959,10 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
             normalized_record(
                 &metadata,
                 &RecordSpec {
+                    // Second 2 is undelivered, which is the gap.
                     channel: axis.channel,
-                    second: 1,
-                    nanosecond: 400_000_000,
+                    second: 3,
+                    nanosecond: 0,
                     samples,
                     sequence: 310 + u64::try_from(index).expect("three indexes"),
                 },
@@ -1000,7 +1003,7 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
 #[test]
 fn component_coherence_product_is_analytical_repeatable_and_value_free()
 -> Result<(), Box<dyn Error>> {
-    let oriented = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
+    let oriented = oriented_product(&IDENTITY_AXES, &proportional_series(100))?;
     let config = ComponentCoherenceConfig::new(16, 32, 4, 512)?;
     let mut first_analyzer = ComponentCoherenceAnalyzer::new(config);
     let first = first_analyzer.process_window(&oriented)?;
@@ -1041,7 +1044,11 @@ fn component_coherence_product_is_analytical_repeatable_and_value_free()
     assert!(!first.summary().spectral_coherence);
     assert!(!first.summary().health_classification_calibrated);
     assert!(!first.summary().numeric_station_weight_emitted);
-    assert_eq!(first.summary().retained_vectors_after_input, 32);
+    // A hundred input samples become fifty at the 50 Hz target, and the
+    // correction design's settling leaves validity beginning at output index
+    // thirty-three, so seventeen vectors are usable -- below the configured
+    // retention cap rather than clipped by it.
+    assert_eq!(first.summary().retained_vectors_after_input, 17);
     assert_eq!(first.summary().analysis_input_segments.len(), 1);
     assert!(first.summary().analysis_basis_sha256.is_some());
     assert!(first.summary().analysis_input_lineage_sha256.is_some());
@@ -1049,7 +1056,7 @@ fn component_coherence_product_is_analytical_repeatable_and_value_free()
     let statistics = first_analyzer.statistics();
     assert_eq!(statistics.input_windows, 1);
     assert_eq!(statistics.available_windows, 1);
-    assert_eq!(statistics.analyzed_vectors, 32);
+    assert_eq!(statistics.analyzed_vectors, 17);
     assert_eq!(statistics.tracked_groups, 1);
     let serialized = serde_json::to_string(first.summary())?;
     assert!(!serialized.contains(r#""values""#));
@@ -1060,8 +1067,8 @@ fn component_coherence_product_is_analytical_repeatable_and_value_free()
 #[test]
 fn component_coherence_rolls_across_packet_windows_and_matches_one_shot()
 -> Result<(), Box<dyn Error>> {
-    let first_series = canonical_series(96);
-    let second_series = canonical_series(96);
+    let first_series = canonical_series(100);
+    let second_series = canonical_series(100);
     let mut combined = [Vec::new(), Vec::new(), Vec::new()];
     for axis in 0..3 {
         combined[axis].extend_from_slice(&first_series[axis]);
@@ -1071,7 +1078,7 @@ fn component_coherence_rolls_across_packet_windows_and_matches_one_shot()
         &IDENTITY_AXES,
         vec![
             records_for_series_at(&IDENTITY_AXES, first_series, 0, 0, 400),
-            records_for_series_at(&IDENTITY_AXES, second_series, 0, 960_000_000, 410),
+            records_for_series_at(&IDENTITY_AXES, second_series, 1, 0, 410),
         ],
     )?;
     let config = ComponentCoherenceConfig::new(32, 55, 4, 512)?;
@@ -1126,35 +1133,11 @@ fn component_coherence_gap_and_explicit_reset_are_visible_and_recover() -> Resul
     let mut oriented = oriented_sequence(
         &IDENTITY_AXES,
         vec![
-            records_for_series_at(&IDENTITY_AXES, proportional_series(160), 0, 0, 500),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                1,
-                600_000_000,
-                510,
-            ),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                4,
-                200_000_000,
-                520,
-            ),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                5,
-                800_000_000,
-                530,
-            ),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                7,
-                400_000_000,
-                540,
-            ),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 0, 0, 500),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 1, 0, 510),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 4, 0, 520),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 5, 0, 530),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 7, 0, 540),
         ],
     )?;
     let config = ComponentCoherenceConfig::new(64, 96, 4, 512)?;
@@ -1232,7 +1215,7 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
             channel: "HH1",
             second: 0,
             nanosecond: 0,
-            samples: proportional_series(160)[0].clone(),
+            samples: proportional_series(100)[0].clone(),
             sequence: 600,
         }],
     )?;
@@ -1249,7 +1232,7 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
     ));
     assert_eq!(unavailable_analyzer.statistics().tracked_groups, 0);
 
-    let zeros = [vec![0.0; 160], vec![0.0; 160], vec![0.0; 160]];
+    let zeros = [vec![0.0; 100], vec![0.0; 100], vec![0.0; 100]];
     let constant = oriented_product(&IDENTITY_AXES, &zeros)?;
     let constant = unavailable_analyzer.process_window(&constant)?;
     assert!(matches!(
@@ -1266,8 +1249,8 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
         ComponentCoherenceUseRecommendation::UnavailableNoInference
     );
 
-    let identity = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
-    let rotated = oriented_product(&HORIZONTAL_ROTATION_AXES, &proportional_series(160))?;
+    let identity = oriented_product(&IDENTITY_AXES, &proportional_series(100))?;
+    let rotated = oriented_product(&HORIZONTAL_ROTATION_AXES, &proportional_series(100))?;
     let mut bounded =
         ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 1, 512)?);
     assert!(matches!(
@@ -1294,8 +1277,8 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
     assert_eq!(after_recovery.explicit_resets, 1);
     assert_eq!(after_recovery.tracked_groups, 1);
 
-    let oversized = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
-    let recoverable = oriented_product(&IDENTITY_AXES, &proportional_series(128))?;
+    let oversized = oriented_product(&IDENTITY_AXES, &proportional_series(100))?;
+    let recoverable = oriented_product(&IDENTITY_AXES, &proportional_series(100))?;
     let mut input_bounded =
         ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 4, 64)?);
     assert!(matches!(
@@ -1322,7 +1305,7 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
 
 #[test]
 fn component_coherence_basis_change_is_an_explicit_atomic_reset() -> Result<(), Box<dyn Error>> {
-    let canonical = proportional_series(160);
+    let canonical = proportional_series(100);
     let sensors = sensor_series(&IDENTITY_AXES, &canonical)?;
     let resampled = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, sensors))?;
     let mut first_orientation =
@@ -1363,10 +1346,10 @@ fn component_coherence_basis_change_is_an_explicit_atomic_reset() -> Result<(), 
 #[test]
 fn station_provider_aggregation_exposes_current_missing_stale_and_common_mode_observations()
 -> Result<(), Box<dyn Error>> {
-    let zeros = [vec![0.0; 320], vec![0.0; 320], vec![0.0; 320]];
+    let zeros = [vec![0.0; 100], vec![0.0; 100], vec![0.0; 100]];
     let first = coherence_product_for_station("DIF01", &zeros)?;
     let second = coherence_product_for_station("DIF02", &zeros)?;
-    let third = coherence_product_for_station("DIF03", &proportional_series(160))?;
+    let third = coherence_product_for_station("DIF03", &proportional_series(100))?;
     let first_health = aggregation_health(first.summary());
     let second_health = aggregation_health(second.summary());
     let third_health = aggregation_health(third.summary());
@@ -1491,7 +1474,7 @@ fn station_provider_aggregation_exposes_current_missing_stale_and_common_mode_ob
 #[test]
 fn station_provider_aggregation_registry_lineage_and_clock_failures_are_atomic()
 -> Result<(), Box<dyn Error>> {
-    let zeros = [vec![0.0; 320], vec![0.0; 320], vec![0.0; 320]];
+    let zeros = [vec![0.0; 100], vec![0.0; 100], vec![0.0; 100]];
     let first = coherence_product_for_station("DIF01", &zeros)?;
     let second = coherence_product_for_station("DIF02", &zeros)?;
     let first_health = aggregation_health(first.summary());

@@ -302,7 +302,6 @@ impl ComponentChannelWindow {
         &self.slices
     }
 
-
     /// How many of the window's samples this channel supplies.
     #[must_use]
     pub const fn covered_samples(&self) -> u32 {
@@ -1280,9 +1279,8 @@ impl ComponentAssembler {
                     }
                 }
             }
-            let covered_samples =
-                u32::try_from(claimed.iter().filter(|claimed| **claimed).count())
-                    .unwrap_or(u32::MAX);
+            let covered_samples = u32::try_from(claimed.iter().filter(|claimed| **claimed).count())
+                .unwrap_or(u32::MAX);
 
             let representative = slices
                 .first()
@@ -2372,8 +2370,7 @@ mod tests {
         // change on the window after it.
         let first = group_records(&first_metadata, "DIF01", 0, 80, "session-a")?;
         let gap = group_records_in_second(&first_metadata, "DIF01", 5, 0, 90, "session-a")?;
-        let changed =
-            group_records_in_second(&second_metadata, "DIF01", 6, 0, 100, "session-b")?;
+        let changed = group_records_in_second(&second_metadata, "DIF01", 6, 0, 100, "session-b")?;
         let mut assembler = ComponentAssembler::new(standard_config(18)?);
         ingest_all(&mut assembler, &first, 0)?;
         let first_emission = assembler.finish()?;
@@ -2482,8 +2479,7 @@ mod tests {
         // groups 40 ms apart are one window now, which is the point of
         // ADR-0034 rather than a regression.
         let later = group_records_in_second(&metadata, "DIF01", 4, 0, 110, "session-a")?;
-        let earlier =
-            group_records_in_second(&metadata, "DIF01", 3, 0, 120, "session-a")?;
+        let earlier = group_records_in_second(&metadata, "DIF01", 3, 0, 120, "session-a")?;
         let mut assembler = ComponentAssembler::new(standard_config(12)?);
         ingest_all(&mut assembler, &later, 0)?;
         ingest_all(&mut assembler, &earlier, 10)?;
@@ -2591,12 +2587,10 @@ mod tests {
         // were a proxy for "these cover the same interval" when a record was a
         // window, and real channels never agree on them. Coverage of the window
         // is checked directly, and a component that falls short says so.
-        assert!(
-            summary.quality_reasons.iter().any(|reason| matches!(
-                reason,
-                ComponentQualityReason::IncompleteSampleCoverage { .. }
-            ))
-        );
+        assert!(summary.quality_reasons.iter().any(|reason| matches!(
+            reason,
+            ComponentQualityReason::IncompleteSampleCoverage { .. }
+        )));
         assert!(
             summary.quality_reasons.iter().any(|reason| matches!(
                 reason,
@@ -2802,7 +2796,6 @@ mod tests {
         assert_ne!(second.summary().eligibility, ComponentEligibility::Eligible);
         Ok(())
     }
-
 }
 
 #[cfg(test)]

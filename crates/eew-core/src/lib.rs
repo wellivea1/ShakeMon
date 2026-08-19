@@ -82,14 +82,14 @@ pub use component_coherence::{
     MAX_COMPONENT_COHERENCE_TRACKED_GROUPS,
 };
 pub use components::{
-    ComponentChannelWindow, ComponentSampleSlice,
     AssembledComponentWindow, AssembledComponentWindowSummary, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
-    ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult,
-    ComponentInputDisposition, ComponentInputObservation, ComponentOrientationClass,
-    ComponentQualityReason, ComponentRecordSummary, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
-    MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
-    RateContinuity, SampleContinuity, SessionContinuity,
+    ComponentChannelWindow, ComponentEligibility, ComponentEmissionReason, ComponentGroupKey,
+    ComponentIngestResult, ComponentInputDisposition, ComponentInputObservation,
+    ComponentOrientationClass, ComponentQualityReason, ComponentRecordSummary,
+    ComponentSampleSlice, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS, MAX_COMPONENT_RECORDS_PER_WINDOW,
+    MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity, RateContinuity, SampleContinuity,
+    SessionContinuity,
 };
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,

@@ -726,8 +726,13 @@ impl WaveformHealthAnalyzer {
         let maximum_spike_samples =
             duration_samples(self.config.spike_max_duration_nanos, sample_rate)?.max(1);
         let data_quality_flags = data_quality_flags(record);
-        let (saturation, clipping, stuck) =
-            rail_and_run_assessments(record, &window_samples, state, clipping_threshold, stuck_threshold)?;
+        let (saturation, clipping, stuck) = rail_and_run_assessments(
+            record,
+            &window_samples,
+            state,
+            clipping_threshold,
+            stuck_threshold,
+        )?;
         let spikes = spike_assessment(
             record,
             &window_samples,
