@@ -2123,10 +2123,13 @@ mod tests {
     #[test]
     fn contiguous_corrected_records_keep_state_grid_and_validity() -> Result<(), Box<dyn Error>> {
         let snapshot = admitted_snapshot(&supported_stationxml())?;
-        let first_values = (0..40).map(f64::from).collect::<Vec<_>>();
-        let second_values = (40..80).map(f64::from).collect::<Vec<_>>();
+        // One window each, contiguous across the boundary. A window is one
+        // second (ADR-0034), so records that must be resampled as separate
+        // windows are a second apart and a hundred samples long.
+        let first_values = (0..100).map(f64::from).collect::<Vec<_>>();
+        let second_values = (100..200).map(f64::from).collect::<Vec<_>>();
         let first = normalized_record(&snapshot, 3, 0, first_values, 1)?;
-        let second = normalized_record(&snapshot, 3, 400_000_000, second_values, 2)?;
+        let second = normalized_record(&snapshot, 4, 0, second_values, 2)?;
         let mut assembler = assembler()?;
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
@@ -2145,7 +2148,7 @@ mod tests {
                 .ok_or("first output")?
                 .values()
                 .len(),
-            20
+            50
         );
         assert_eq!(
             second_channel
@@ -2153,7 +2156,7 @@ mod tests {
                 .ok_or("second output")?
                 .values()
                 .len(),
-            20
+            50
         );
         assert_eq!(
             first_channel
@@ -2171,7 +2174,7 @@ mod tests {
                 .output_start_utc()
                 .ok_or("second start")?
                 .unix_nanos(),
-            1_786_669_323_400_000_000
+            1_786_669_324_000_000_000
         );
         assert_eq!(
             first_channel
@@ -2180,7 +2183,7 @@ mod tests {
                 .output_end_exclusive_utc()
                 .ok_or("first end")?
                 .unix_nanos(),
-            1_786_669_323_400_000_000
+            1_786_669_324_000_000_000
         );
         assert_eq!(
             second_channel
@@ -2189,7 +2192,7 @@ mod tests {
                 .output_end_exclusive_utc()
                 .ok_or("second end")?
                 .unix_nanos(),
-            1_786_669_323_800_000_000
+            1_786_669_325_000_000_000
         );
         assert_eq!(
             first_channel.summary().continuity,
@@ -2199,6 +2202,12 @@ mod tests {
             second_channel.summary().continuity,
             ResamplingContinuity::Continuous
         );
+        // The correction design settles in about sixty-six input samples,
+        // which is shorter than the hundred a window holds, so validity is now
+        // reached inside the first window and every later window is valid
+        // throughout. Warmup that spans windows is held by the filter's own
+        // `contiguous_records_carry_filter_state_and_explicit_warmup`, which
+        // configures a warmup longer than a window for exactly that reason.
         assert_eq!(
             first_channel
                 .summary()
@@ -2206,7 +2215,7 @@ mod tests {
                 .as_ref()
                 .ok_or("first validity")?
                 .valid_from_output_sample_index,
-            None
+            Some(33)
         );
         assert_eq!(
             second_channel
@@ -2215,7 +2224,7 @@ mod tests {
                 .as_ref()
                 .ok_or("second validity")?
                 .valid_from_output_sample_index,
-            Some(13)
+            Some(0)
         );
         assert!(first_channel.summary().response_removed);
         assert!(second_channel.summary().response_removed);
@@ -2236,8 +2245,10 @@ mod tests {
         let statistics = resampler.statistics();
         assert_eq!(statistics.input_windows, 2);
         assert_eq!(statistics.available_records, 2);
-        assert_eq!(statistics.input_samples, 80);
-        assert_eq!(statistics.output_samples, 40);
+        // Two windows of a hundred input samples each, halved by the 50 Hz
+        // target.
+        assert_eq!(statistics.input_samples, 200);
+        assert_eq!(statistics.output_samples, 100);
         assert_eq!(statistics.tracked_streams, 1);
 
         let mut repeated = CausalResamplingAnalyzer::new(resampling_config()?);
@@ -2254,16 +2265,13 @@ mod tests {
     fn explicit_and_input_gap_resets_restart_history_with_exact_reasons()
     -> Result<(), Box<dyn Error>> {
         let snapshot = admitted_snapshot(&supported_stationxml())?;
-        let first = normalized_record(&snapshot, 3, 0, (0..40).map(f64::from).collect(), 101)?;
-        let second = normalized_record(
-            &snapshot,
-            3,
-            400_000_000,
-            (40..80).map(f64::from).collect(),
-            102,
-        )?;
+        // One window each. The gap skips a whole window, because continuity is
+        // measured between windows now and a shortfall inside one is incomplete
+        // coverage rather than a gap.
+        let first = normalized_record(&snapshot, 3, 0, (0..100).map(f64::from).collect(), 101)?;
+        let second = normalized_record(&snapshot, 4, 0, (100..200).map(f64::from).collect(), 102)?;
         let after_gap =
-            normalized_record(&snapshot, 4, 0, (80..120).map(f64::from).collect(), 103)?;
+            normalized_record(&snapshot, 6, 0, (200..300).map(f64::from).collect(), 103)?;
         let mut assembler = assembler()?;
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
@@ -2277,7 +2285,7 @@ mod tests {
             gap_corrected.channels()[0].summary().continuity,
             ResponseCorrectionContinuity::Reset { ref reasons }
                 if reasons == &[ResponseCorrectionResetReason::Gap {
-                    duration_nanos: 200_000_000,
+                    duration_nanos: 1_000_000_000,
                 }]
         ));
 
@@ -2300,11 +2308,15 @@ mod tests {
             explicit_validity.consecutive_valid_input_samples_before_record,
             0
         );
+        // Sixty-five of the window's hundred input samples are valid: the
+        // correction design's settling consumes the first thirty-five.
         assert_eq!(
             explicit_validity.consecutive_valid_input_samples_after_record,
-            40
+            65
         );
-        assert_eq!(explicit_validity.valid_from_output_sample_index, None);
+        // The correction design settles in fewer samples than a window holds,
+        // so an explicit reset is recovered from inside the same window.
+        assert_eq!(explicit_validity.valid_from_output_sample_index, Some(32));
 
         let after_gap = resampler.process_window(&gap_corrected)?;
         assert_eq!(
@@ -2313,12 +2325,12 @@ mod tests {
                 reasons: vec![
                     ResamplingResetReason::InputCorrectionReset {
                         reasons: vec![ResponseCorrectionResetReason::Gap {
-                            duration_nanos: 200_000_000,
+                            duration_nanos: 1_000_000_000,
                         }],
                     },
                     ResamplingResetReason::InputGridDiscontinuity {
-                        expected_start_unix_nanos: 1_786_669_323_800_000_000,
-                        observed_start_unix_nanos: 1_786_669_324_000_000_000,
+                        expected_start_unix_nanos: 1_786_669_325_000_000_000,
+                        observed_start_unix_nanos: 1_786_669_326_000_000_000,
                     },
                 ],
             }
@@ -2332,11 +2344,14 @@ mod tests {
             gap_validity.consecutive_valid_input_samples_before_record,
             0
         );
+        // Same settling after the gap-driven reset: sixty-five of the window's
+        // hundred input samples are valid, and validity is reached inside the
+        // window rather than not at all.
         assert_eq!(
             gap_validity.consecutive_valid_input_samples_after_record,
-            39
+            65
         );
-        assert_eq!(gap_validity.valid_from_output_sample_index, None);
+        assert_eq!(gap_validity.valid_from_output_sample_index, Some(33));
         let statistics = resampler.statistics();
         assert_eq!(statistics.input_windows, 3);
         assert_eq!(statistics.available_records, 3);
