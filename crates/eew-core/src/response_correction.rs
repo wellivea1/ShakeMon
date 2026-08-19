@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, time::Duration};
 use eew_domain::{ContentHash, EndpointId, ProviderId};
 use eew_ingest::{
     AdmittedInstrumentResponse, AdmittedPoleZero, AdmittedResponseTransferFunction,
-    CalibrationSupport, ResponsePoleZeroTransferFunction, ResponseTransferFunctionKind,
+    CalibrationSupport, ResponsePoleZeroTransferFunction,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -51,8 +51,14 @@ impl From<AdmittedPoleZero> for ResponseRoot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CausalResponseCorrectionDesign {
+    /// The measured passband equivalence of everything after the sensor.
+    ///
+    /// ADR-0035. Retained in the design so it travels with every summary the
+    /// design appears in: the verdict is only worth as much as the measurement
+    /// behind it, and the measurement has to be readable after the fact.
+    pub digital_chain: crate::DigitalChainProfile,
     pub sample_rate_hz: f64,
     pub high_pass_hz: f64,
     pub low_pass_hz: f64,
@@ -88,6 +94,14 @@ pub struct CausalResponseCorrectionFrequencyResponse {
 pub enum ResponseCorrectionUnavailableReason {
     PhysicalInputUnavailable {
         detail: NonPhysicalReason,
+    },
+    /// The response's digital filter chain is not equivalent to pass-through.
+    ///
+    /// ADR-0035. The chain was measured across the detector's passband and the
+    /// measurement fell outside the frozen tolerances, or could not be made at
+    /// all. The rejection names the stage and the quantity.
+    DigitalChainNotPassbandEquivalent {
+        rejection: crate::DigitalChainRejection,
     },
     /// Some of the channel's contributing records carry no physical samples.
     ///
@@ -128,10 +142,6 @@ pub enum ResponseCorrectionUnavailableReason {
         offset: u32,
         delay_seconds: f64,
         correction_seconds: f64,
-    },
-    UnsupportedTransferFunction {
-        stage_number: u32,
-        kind: ResponseTransferFunctionKind,
     },
     MultipleShapedStages,
     MissingShapedStage,
@@ -209,19 +219,17 @@ impl CausalResponseCorrectionDesign {
 
         let mut shaped_stage = None;
         for stage in response.stages() {
-            // A decimation stage changes the sample rate and the response with
-            // it, and this correction does not model that -- so it is refused.
-            // The one exception is a stage that decimates by one with no
-            // offset, delay or correction, at the rate the record is already
-            // sampled at: that declares the rate the stage runs at and changes
-            // nothing. SCEDC writes it on the digitizer stage of every CI
-            // broadband, and refusing it refused every real response.
+            // The analogue stage this correction removes must not also
+            // decimate: it is modelled as a continuous-time transfer function,
+            // and a decimation there would mean it is not. Every *other*
+            // stage's decimation is measured by the digital-chain profile
+            // below rather than refused outright (ADR-0035).
             if let Some(decimation) = stage.decimation()
-                && !(decimation.factor() == 1
-                    && decimation.offset() == 0
-                    && decimation.delay_seconds() == 0.0
-                    && decimation.correction_seconds() == 0.0
-                    && decimation.input_sample_rate_hz() == sample_rate_hz)
+                && matches!(
+                    stage.transfer_function(),
+                    AdmittedResponseTransferFunction::PolesZeros { zeros, poles, .. }
+                        if !zeros.is_empty() || !poles.is_empty()
+                )
             {
                 return Err(ResponseCorrectionUnavailableReason::DecimationUnsupported {
                     stage_number: stage.number(),
@@ -250,19 +258,13 @@ impl CausalResponseCorrectionDesign {
                 AdmittedResponseTransferFunction::GainOnly => {}
                 AdmittedResponseTransferFunction::PolesZeros { zeros, poles, .. }
                     if zeros.is_empty() && poles.is_empty() => {}
-                // A digital stage that declares its units and its transfer
-                // function type but carries no coefficients applies no filter:
-                // it relabels units and contributes its gain, exactly like the
-                // empty poles-and-zeros case above. SCEDC writes this for the
-                // analogue-to-digital stage of every CI broadband, where the
-                // digitizer's own filtering is described in the FIR stages that
-                // follow. A stage with real coefficients is a filter this
-                // correction does not model, and stays refused.
-                AdmittedResponseTransferFunction::Coefficients {
-                    numerators,
-                    denominators,
-                    ..
-                } if numerators.is_empty() && denominators.is_empty() => {}
+                // Digital stages -- an empty one that only relabels units, or
+                // a real filter with coefficients in it -- are not refused
+                // here. They are measured together, after this loop, and
+                // admitted only if the chain they form is equivalent to a
+                // pass-through across the detector's passband (ADR-0035).
+                AdmittedResponseTransferFunction::Coefficients { .. }
+                | AdmittedResponseTransferFunction::Fir { .. } => {}
                 AdmittedResponseTransferFunction::PolesZeros {
                     transfer_function_type,
                     normalization_factor,
@@ -281,14 +283,6 @@ impl CausalResponseCorrectionDesign {
                         zeros,
                         poles,
                     ));
-                }
-                transfer => {
-                    return Err(
-                        ResponseCorrectionUnavailableReason::UnsupportedTransferFunction {
-                            stage_number: stage.number(),
-                            kind: transfer.kind(),
-                        },
-                    );
                 }
             }
         }
@@ -415,7 +409,26 @@ impl CausalResponseCorrectionDesign {
         if !stable {
             return Err(ResponseCorrectionUnavailableReason::UnstableDerivedCoefficients);
         }
+
+        // Everything after the sensor is measured rather than modelled: the
+        // chain is admitted only if it is equivalent to a pass-through across
+        // this detector's passband, to within the tolerances ADR-0035 froze.
+        // The measurement is kept whole, so the admission can be re-derived.
+        let digital_chain = crate::measure_digital_chain(
+            response,
+            stage.number(),
+            sample_rate_hz,
+            config.high_pass_hz(),
+            config.low_pass_hz(),
+            sensitivity_frequency_hz,
+            crate::DigitalChainTolerances::frozen(),
+        )
+        .map_err(|rejection| {
+            ResponseCorrectionUnavailableReason::DigitalChainNotPassbandEquivalent { rejection }
+        })?;
+
         Ok(Self {
+            digital_chain,
             sample_rate_hz,
             high_pass_hz: config.high_pass_hz(),
             low_pass_hz: config.low_pass_hz(),
@@ -441,7 +454,7 @@ impl CausalResponseCorrectionDesign {
     }
 
     pub fn response_at(
-        self,
+        &self,
         frequency_hz: f64,
     ) -> Result<CausalResponseCorrectionFrequencyResponse, CausalResponseCorrectionError> {
         if !frequency_hz.is_finite()
@@ -1057,11 +1070,11 @@ impl CausalResponseCorrectionAnalyzer {
         }
         if reset_existing {
             self.streams
-                .insert(key.clone(), StreamCorrectionState::new(design));
+                .insert(key.clone(), StreamCorrectionState::new(design.clone()));
             bump(&mut self.counters.state_resets)?;
         } else if !had_state {
             self.streams
-                .insert(key.clone(), StreamCorrectionState::new(design));
+                .insert(key.clone(), StreamCorrectionState::new(design.clone()));
         }
         let state = self
             .streams
@@ -1113,7 +1126,7 @@ impl CausalResponseCorrectionAnalyzer {
             b"eew-response-correction-output-sample-bits-v1\0",
             physical.unit(),
             &output,
-            Some(design),
+            Some(&design),
         );
         let response = epoch
             .instrument_response()
@@ -1128,7 +1141,7 @@ impl CausalResponseCorrectionAnalyzer {
                 method_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
                 independent_reference_identity: CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY,
                 config: self.config,
-                design,
+                design: design.clone(),
                 input_basis: physical.basis().clone(),
                 metadata_epoch_sha256: epoch.epoch_sha256(),
                 response_sha256,
@@ -1166,7 +1179,7 @@ impl CausalResponseCorrectionAnalyzer {
             availability: CausalResponseCorrectionAvailability::Available {
                 unit: physical.unit(),
             },
-            design: Some(design),
+            design: Some(design.clone()),
             validity: Some(validity),
             input_sample_count: sample_count,
             output_sample_count: corrected.values.len(),
@@ -1548,7 +1561,7 @@ fn value_hash(
     domain: &[u8],
     unit: PhysicalUnit,
     values: &[f64],
-    design: Option<CausalResponseCorrectionDesign>,
+    design: Option<&CausalResponseCorrectionDesign>,
 ) -> ContentHash {
     let mut hasher = Sha256::new();
     hasher.update(domain);
@@ -1862,7 +1875,7 @@ mod tests {
         }
     }
 
-    fn process_reference(design: CausalResponseCorrectionDesign, input: &[f64]) -> Vec<f64> {
+    fn process_reference(design: &CausalResponseCorrectionDesign, input: &[f64]) -> Vec<f64> {
         let mut high = SectionState::default();
         let mut low = SectionState::default();
         input
@@ -2089,75 +2102,142 @@ mod tests {
         Ok(())
     }
 
-    /// Stages that do nothing are not stages this correction cannot model.
+    /// A digital stage is measured, not assumed, and the measurement decides.
     ///
-    /// Two shapes appear on every real SCEDC response and were both refused:
-    /// a decimation by one, at the rate the record already carries, with no
-    /// offset, delay or correction; and a digital stage that declares its
-    /// units and its transfer-function type but carries no coefficients.
-    /// Neither changes the signal. Refusing them meant no real archived record
-    /// could be corrected at all, which is how they were found.
-    ///
-    /// The refusals they were confused with are still refusals: a decimation
-    /// that resamples, and a filter with coefficients in it, are things this
-    /// correction genuinely does not model.
+    /// ADR-0035. Everything after the sensor is swept across the detector's
+    /// passband and admitted only if it is equivalent to a pass-through there,
+    /// within the frozen tolerances. Each case below appends a third stage to
+    /// the fixture, where a datalogger's digital chain would sit.
     #[test]
-    fn stages_that_do_nothing_are_accepted_and_stages_that_do_are_not() -> Result<(), Box<dyn Error>>
+    fn a_digital_stage_is_admitted_by_measurement_and_refused_by_it() -> Result<(), Box<dyn Error>>
     {
         let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
         let supported = supported_stationxml(&reference.configuration);
         let config = test_config()?;
 
-        let identity = supported.replacen(
-            "</PolesZeros><StageGain><Value>2</Value>",
-            "</PolesZeros><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor>\
-             <Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation>\
-             <StageGain><Value>2</Value>",
-            1,
+        let with_digital_stage = |stage: &str| supported.replacen("</Response>", stage, 1);
+        let design_for = |document: &str| -> Result<
+            Result<CausalResponseCorrectionDesign, ResponseCorrectionUnavailableReason>,
+            Box<dyn Error>,
+        > {
+            let snapshot = admitted_response(document)?;
+            let response = snapshot.catalog().epochs()[0]
+                .instrument_response()
+                .ok_or("missing response")?
+                .clone();
+            Ok(CausalResponseCorrectionDesign::for_response(
+                config, 100.0, 10.0, &response,
+            ))
+        };
+
+        // Nothing digital at all: there is no chain, and the profile says so
+        // rather than pretending it measured one.
+        let bare = design_for(&supported)?.map_err(|reason| format!("{reason:?}"))?;
+        assert_eq!(
+            bare.digital_chain.verdict,
+            crate::DigitalChainVerdict::NoDigitalChain
         );
-        let snapshot = admitted_response(&identity)?;
-        let response = snapshot.catalog().epochs()[0]
-            .instrument_response()
-            .ok_or("missing response")?;
-        assert!(
-            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response).is_ok(),
-            "a decimation by one at the record's own rate changes nothing"
+        assert_eq!(bare.digital_chain.maximum_magnitude_deviation, 0.0);
+
+        // A decimation by one at the record's own rate, with no coefficients
+        // and no delay, changes nothing and is admitted.
+        let identity = design_for(&with_digital_stage(
+            r#"<Stage number="3"><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor><Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation><StageGain><Value>1</Value><Frequency>10</Frequency></StageGain></Stage></Response>"#,
+        ))?
+        .map_err(|reason| format!("{reason:?}"))?;
+        assert_eq!(
+            identity.digital_chain.verdict,
+            crate::DigitalChainVerdict::NoDigitalChain
         );
 
-        // The same stage at a rate the record does not carry is a real
-        // resampling, and is refused.
-        let wrong_rate = supported.replacen(
-            "</PolesZeros><StageGain><Value>2</Value>",
-            "</PolesZeros><Decimation><InputSampleRate>200</InputSampleRate><Factor>1</Factor>\
-             <Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation>\
-             <StageGain><Value>2</Value>",
-            1,
-        );
-        let snapshot = admitted_response(&wrong_rate)?;
-        let response = snapshot.catalog().epochs()[0]
-            .instrument_response()
-            .ok_or("missing response")?;
+        // A delay declared with no coefficients behind it is metadata that
+        // cannot be checked, and is refused rather than waved through.
         assert!(matches!(
-            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
-            Err(ResponseCorrectionUnavailableReason::DecimationUnsupported { .. })
+            design_for(&with_digital_stage(
+                r#"<Stage number="3"><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor><Offset>0</Offset><Delay>0.041607</Delay><Correction>0.041407</Correction></Decimation><StageGain><Value>1</Value><Frequency>10</Frequency></StageGain></Stage></Response>"#
+            ))?,
+            Err(
+                ResponseCorrectionUnavailableReason::DigitalChainNotPassbandEquivalent {
+                    rejection: crate::DigitalChainRejection::DeclaredDelayDisagrees { .. }
+                }
+            )
         ));
 
-        // A group delay is not nothing either, even at factor one: that is the
-        // digitizer's anti-alias filter announcing itself.
-        let delayed = supported.replacen(
+        // A real filter that is flat in band is admitted, and the measurement
+        // is retained. Three symmetric taps: linear phase, one sample of group
+        // delay, and about a percent of magnitude tilt across the band.
+        let flat = design_for(&with_digital_stage(r#"<Stage number="3"><Coefficients><InputUnits><Name>COUNTS</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits><CfTransferFunctionType>DIGITAL</CfTransferFunctionType><Numerator>-0.01</Numerator><Numerator>1.02</Numerator><Numerator>-0.01</Numerator></Coefficients><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor><Offset>0</Offset><Delay>0.01</Delay><Correction>0.01</Correction></Decimation><StageGain><Value>1</Value><Frequency>10</Frequency></StageGain></Stage></Response>"#))?
+            .map_err(|reason| format!("{reason:?}"))?;
+        let profile = &flat.digital_chain;
+        assert_eq!(
+            profile.verdict,
+            crate::DigitalChainVerdict::PassbandEquivalent
+        );
+        assert_eq!(profile.stages.len(), 1);
+        assert_eq!(profile.passband_low_hz, 0.5);
+        assert_eq!(profile.passband_high_hz, 20.0);
+        assert_eq!(profile.anchor_frequency_hz, 10.0);
+        assert!(
+            profile.maximum_magnitude_deviation <= profile.tolerances.maximum_magnitude_deviation,
+            "measured {} against {}",
+            profile.maximum_magnitude_deviation,
+            profile.tolerances.maximum_magnitude_deviation
+        );
+        assert!(profile.rms_magnitude_deviation <= profile.maximum_magnitude_deviation);
+        // A symmetric three-tap filter delays by exactly one sample, and the
+        // declaration says the same, so nothing is left over after the
+        // datalogger's own correction.
+        assert_close(profile.intrinsic_delay_seconds, 0.01, 1.0e-12);
+        assert_close(profile.group_delay_variation_seconds, 0.0, 1.0e-12);
+        assert_close(profile.residual_delay_seconds, 0.0, 1.0e-12);
+
+        // The same stage with a filter that is *not* flat is refused, and the
+        // refusal carries what was measured and what was allowed.
+        let Err(ResponseCorrectionUnavailableReason::DigitalChainNotPassbandEquivalent {
+            rejection:
+                crate::DigitalChainRejection::MagnitudeDeviationExceeded {
+                    maximum,
+                    maximum_allowed,
+                    ..
+                },
+        }) = design_for(&with_digital_stage(
+            r#"<Stage number="3"><Coefficients><InputUnits><Name>COUNTS</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits><CfTransferFunctionType>DIGITAL</CfTransferFunctionType><Numerator>0.05</Numerator><Numerator>0.24</Numerator><Numerator>0.42</Numerator><Numerator>0.24</Numerator><Numerator>0.05</Numerator></Coefficients><StageGain><Value>1</Value><Frequency>10</Frequency></StageGain></Stage></Response>"#,
+        ))?
+        else {
+            return Err("a filter that shapes the passband must be refused".into());
+        };
+        assert!(
+            maximum > maximum_allowed,
+            "the refusal should carry the measurement that caused it"
+        );
+        Ok(())
+    }
+
+    /// The sensor stage is modelled, so it must not also be digital.
+    ///
+    /// A decimation on the analogue stage would mean the continuous-time
+    /// transfer function this correction removes is not what that stage does.
+    #[test]
+    fn a_decimating_sensor_stage_is_refused() -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let supported = supported_stationxml(&reference.configuration);
+        let decimated = supported.replacen(
             "</PolesZeros><StageGain><Value>2</Value>",
-            "</PolesZeros><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor>\
-             <Offset>0</Offset><Delay>0.041607</Delay><Correction>0.041407</Correction>\
-             </Decimation><StageGain><Value>2</Value>",
+            "</PolesZeros><Decimation><InputSampleRate>200</InputSampleRate><Factor>2</Factor>\
+             <Offset>0</Offset><Delay>0</Delay><Correction>0</Correction></Decimation>\
+             <StageGain><Value>2</Value>",
             1,
         );
-        let snapshot = admitted_response(&delayed)?;
+        let snapshot = admitted_response(&decimated)?;
         let response = snapshot.catalog().epochs()[0]
             .instrument_response()
             .ok_or("missing response")?;
         assert!(matches!(
-            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
-            Err(ResponseCorrectionUnavailableReason::DecimationUnsupported { .. })
+            CausalResponseCorrectionDesign::for_response(test_config()?, 100.0, 10.0, response),
+            Err(ResponseCorrectionUnavailableReason::DecimationUnsupported {
+                stage_number: 1,
+                ..
+            })
         ));
         Ok(())
     }
@@ -2272,49 +2352,31 @@ mod tests {
             Err(ResponseCorrectionUnavailableReason::UnstableAnalogPole { .. })
         ));
 
-        let coefficients = replace_stage(
+        // Digital families are no longer refused by family. A coefficients or
+        // FIR stage is measured across the passband and admitted if it is
+        // equivalent to a pass-through there, which a single unity tap plainly
+        // is; `a_digital_stage_is_admitted_by_measurement_and_refused_by_it`
+        // holds both halves of that. What stays unsupported is a *second*
+        // analogue stage that shapes the signal, because this correction
+        // removes one and has nowhere to put another.
+        let two_shaped = replace_stage(
             &supported,
             2,
-            r#"<Stage number="2"><Coefficients>
+            r#"<Stage number="2"><PolesZeros>
               <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
-              <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
-              <Numerator number="0">1</Numerator><Denominator number="0">1</Denominator>
-            </Coefficients><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>"#,
+              <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+              <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency>
+              <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+              <Pole number="0"><Real>-5</Real><Imaginary>0</Imaginary></Pole>
+            </PolesZeros><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>"#,
         );
-        let snapshot = admitted_response(&coefficients)?;
+        let snapshot = admitted_response(&two_shaped)?;
         let response = snapshot.catalog().epochs()[0]
             .instrument_response()
             .ok_or("missing response")?;
         assert!(matches!(
             CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
-            Err(
-                ResponseCorrectionUnavailableReason::UnsupportedTransferFunction {
-                    stage_number: 2,
-                    kind: ResponseTransferFunctionKind::Coefficients,
-                }
-            )
-        ));
-
-        let fir = replace_stage(
-            &supported,
-            2,
-            r#"<Stage number="2"><FIR>
-              <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
-              <Symmetry>NONE</Symmetry><NumeratorCoefficient number="0">1</NumeratorCoefficient>
-            </FIR><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>"#,
-        );
-        let snapshot = admitted_response(&fir)?;
-        let response = snapshot.catalog().epochs()[0]
-            .instrument_response()
-            .ok_or("missing response")?;
-        assert!(matches!(
-            CausalResponseCorrectionDesign::for_response(config, 100.0, 10.0, response),
-            Err(
-                ResponseCorrectionUnavailableReason::UnsupportedTransferFunction {
-                    stage_number: 2,
-                    kind: ResponseTransferFunctionKind::Fir,
-                }
-            )
+            Err(ResponseCorrectionUnavailableReason::MultipleShapedStages)
         ));
 
         let multiple_shaped = replace_stage(
@@ -2452,7 +2514,7 @@ mod tests {
         let mut contiguous_input = first_values.to_vec();
         contiguous_input.extend_from_slice(second_values);
         let contiguous_expected = process_reference(
-            first_channel
+            &first_channel
                 .corrected()
                 .ok_or("missing first corrected values")?
                 .basis()
@@ -2474,7 +2536,7 @@ mod tests {
             assert_close(*actual, *expected, 2.0e-12);
         }
         let gap_expected = process_reference(
-            gap_channel
+            &gap_channel
                 .corrected()
                 .ok_or("missing gap corrected values")?
                 .basis()

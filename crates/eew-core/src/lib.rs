@@ -19,6 +19,7 @@ mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
 mod detector_input_timing;
+mod digital_chain_profile;
 mod doctor;
 mod fixture;
 mod health;
@@ -104,6 +105,10 @@ pub use detector_input::{
 pub use detector_input_timing::{
     DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,
     DetectorInputTimingError,
+};
+pub use digital_chain_profile::{
+    DIGITAL_CHAIN_PROFILE_IDENTITY, DigitalChainProfile, DigitalChainRejection,
+    DigitalChainStageProfile, DigitalChainTolerances, DigitalChainVerdict, measure_digital_chain,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use fixture::{

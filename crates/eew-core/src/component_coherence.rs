@@ -928,7 +928,7 @@ fn basis_identity(canonical: &CanonicalZneSamples) -> CoherenceBasisIdentity {
                 resampling_design: resampling.design.clone(),
                 correction_method_identity: correction.method_identity,
                 correction_config: correction.config,
-                correction_design: correction.design,
+                correction_design: correction.design.clone(),
                 correction_input_basis: correction.input_basis.clone(),
                 retained_response_model_sha256: correction.retained_response_model_sha256,
             }
