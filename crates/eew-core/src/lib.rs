@@ -82,6 +82,7 @@ pub use component_coherence::{
     MAX_COMPONENT_COHERENCE_TRACKED_GROUPS,
 };
 pub use components::{
+    ComponentSampleSlice,
     AssembledComponentWindow, AssembledComponentWindowSummary, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
     ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult,

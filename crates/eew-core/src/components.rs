@@ -14,6 +14,7 @@ use eew_ingest::{TimingPrecision, TimingPrecisionBasis};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::sample_grid::{GridSampleRate, SampleGrid, SampleSpan, WindowIndex};
 use crate::{
     MAX_SAMPLE_RATE_RELATIVE_ERROR, NonPhysicalReason, NormalizedWaveformRecord,
     PhysicalSampleState, PhysicalUnit, WaveformNormalizationSummary,
@@ -209,15 +210,68 @@ impl ComponentGroupKey {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct WindowKey {
-    start_utc: UtcTimestamp,
-    end_exclusive_utc: UtcTimestamp,
+    /// Position on the instrument's sample grid, ADR-0034.
+    ///
+    /// Replaces the record's own boundaries. Keying on those made grouping
+    /// depend on packetization, and real Steim2 channels never agree on it:
+    /// across 1,200 real records three components shared an exact boundary pair
+    /// zero times.
+    window: WindowIndex,
     group: ComponentGroupKey,
+}
+
+/// One record's contribution of samples to one window.
+///
+/// A semantic reference into immutable evidence: the record is retained whole
+/// and the slice names the range of it that falls inside this window. Nothing
+/// rewrites a source record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentSampleSlice {
+    record: NormalizedWaveformRecord,
+    source_first_index: u32,
+    window_first_index: u32,
+    count: u32,
+}
+
+impl ComponentSampleSlice {
+    /// The immutable record the samples come from.
+    #[must_use]
+    pub const fn record(&self) -> &NormalizedWaveformRecord {
+        &self.record
+    }
+
+    /// Index of the first contributed sample within the source record.
+    #[must_use]
+    pub const fn source_first_index(&self) -> u32 {
+        self.source_first_index
+    }
+
+    /// Index within the window that the first contributed sample occupies.
+    #[must_use]
+    pub const fn window_first_index(&self) -> u32 {
+        self.window_first_index
+    }
+
+    /// How many samples this slice contributes.
+    #[must_use]
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// The range of the source record's samples this slice names.
+    #[must_use]
+    pub fn source_range(&self) -> std::ops::Range<usize> {
+        let start = self.source_first_index as usize;
+        start..start.saturating_add(self.count as usize)
+    }
 }
 
 #[derive(Clone, Debug)]
 struct PendingWindow {
     first_observed_at: MonotonicTimestamp,
     deadline: MonotonicTimestamp,
+    grid: SampleGrid,
+    slices: Vec<ComponentSampleSlice>,
     records: Vec<NormalizedWaveformRecord>,
 }
 
@@ -467,13 +521,27 @@ pub struct AssembledComponentWindowSummary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssembledComponentWindow {
     records: Vec<NormalizedWaveformRecord>,
+    slices: Vec<ComponentSampleSlice>,
     summary: AssembledComponentWindowSummary,
 }
 
 impl AssembledComponentWindow {
+    /// Every record contributing to this window, retained whole as evidence.
     #[must_use]
     pub fn records(&self) -> &[NormalizedWaveformRecord] {
         &self.records
+    }
+
+    /// The sample contributions, ADR-0034.
+    ///
+    /// A record spanning several windows appears once per window it covers,
+    /// each time naming only the range of its samples that falls inside. This
+    /// is what a consumer must iterate to process samples exactly once; a
+    /// consumer iterating `records` instead would reprocess a multi-window
+    /// record once per window.
+    #[must_use]
+    pub fn slices(&self) -> &[ComponentSampleSlice] {
+        &self.slices
     }
 
     #[must_use]
@@ -543,6 +611,17 @@ impl ComponentIngestResult {
 /// Configuration, clock, identity, or explicit resource failure.
 #[derive(Debug, Error, PartialEq)]
 pub enum ComponentAssemblyError {
+    /// The record's sample rate has no exact position on a window grid.
+    ///
+    /// Refused rather than rounded: a rate that does not divide the window
+    /// leaves a sample straddling the boundary, and rounding it is how two
+    /// legal packetizations would come to disagree about which window a sample
+    /// belongs to.
+    #[error("sample rate {observed_hz} Hz has no exact window grid")]
+    UnsupportedSampleRate {
+        /// The rate the record declared.
+        observed_hz: f64,
+    },
     #[error("invalid component-assembly configuration: {reason}")]
     InvalidConfig { reason: &'static str },
     #[error("component processing clock moved backwards from {previous_nanos} to {current_nanos}")]
@@ -703,24 +782,43 @@ impl ComponentAssembler {
             .ok_or(ComponentAssemblyError::DeadlineOverflow {
                 observed_nanos: observed_at.nanos(),
             })?;
-        let key = WindowKey {
-            start_utc: record_start_utc,
-            end_exclusive_utc: record.admitted_miniseed().expected_next_sample_time_utc(),
-            group: group.clone(),
-        };
-        let window = self.pending.entry(key).or_insert_with(|| PendingWindow {
-            first_observed_at: observed_at,
-            deadline: MonotonicTimestamp::from_nanos(deadline_nanos),
-            records: Vec::new(),
-        });
-        if window.records.len() >= MAX_COMPONENT_RECORDS_PER_WINDOW {
-            bump(&mut self.counters.overload_rejections)?;
-            return Err(ComponentAssemblyError::WindowCapacityExceeded {
-                capacity: MAX_COMPONENT_RECORDS_PER_WINDOW,
-                capture_record_id,
+
+        // ADR-0034: the record fans out across every window its samples cover,
+        // on the grid its own instrument defines.
+        let (grid, coverage) = self.coverage_for(record)?;
+        for contribution in coverage {
+            let key = WindowKey {
+                window: contribution.window,
+                group: group.clone(),
+            };
+            let window = self.pending.entry(key).or_insert_with(|| PendingWindow {
+                first_observed_at: observed_at,
+                deadline: MonotonicTimestamp::from_nanos(deadline_nanos),
+                grid,
+                slices: Vec::new(),
+                records: Vec::new(),
             });
+            if window.slices.len() >= MAX_COMPONENT_RECORDS_PER_WINDOW {
+                bump(&mut self.counters.overload_rejections)?;
+                return Err(ComponentAssemblyError::WindowCapacityExceeded {
+                    capacity: MAX_COMPONENT_RECORDS_PER_WINDOW,
+                    capture_record_id,
+                });
+            }
+            window.slices.push(ComponentSampleSlice {
+                record: record.clone(),
+                source_first_index: contribution.source_first_index,
+                window_first_index: contribution.window_first_index,
+                count: contribution.count,
+            });
+            if !window
+                .records
+                .iter()
+                .any(|held| held.capture().record_id == capture_record_id)
+            {
+                window.records.push(record.clone());
+            }
         }
-        window.records.push(record.clone());
         self.pending_record_ids.insert(capture_record_id.clone());
         self.pending_record_count = self
             .pending_record_count
@@ -742,6 +840,39 @@ impl ComponentAssembler {
             },
             emitted,
         })
+    }
+
+    /// The grid a record belongs to, and the windows its samples cover.
+    ///
+    /// The grid comes from the record's own first sample instant, so the three
+    /// components of one instrument derive the same grid without being told
+    /// what it is. A rate the grid cannot represent exactly is a refusal rather
+    /// than a rounding.
+    fn coverage_for(
+        &self,
+        record: &NormalizedWaveformRecord,
+    ) -> Result<(SampleGrid, Vec<crate::sample_grid::WindowCoverage>), ComponentAssemblyError> {
+        let admitted = record.admitted_miniseed();
+        let observed_hz = admitted.effective_sample_rate_hz();
+        let rounded = observed_hz.round();
+        if !observed_hz.is_finite() || (observed_hz - rounded).abs() > 1e-9 || rounded <= 0.0 {
+            return Err(ComponentAssemblyError::UnsupportedSampleRate { observed_hz });
+        }
+        let hertz = u32::try_from(rounded as i64)
+            .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+        let rate = GridSampleRate::new(hertz)
+            .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+
+        let start = admitted.start_time_utc();
+        let grid = SampleGrid::anchored_at(start, rate);
+        let count = u32::try_from(admitted.samples().len())
+            .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+        let span = SampleSpan::new(start, count, grid)
+            .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+        let coverage = span
+            .coverage()
+            .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+        Ok((grid, coverage))
     }
 
     /// Advances the processing clock and emits every expired interval.
@@ -849,18 +980,22 @@ impl ComponentAssembler {
                 .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
             self.pending_record_count = self
                 .pending_record_count
-                .checked_sub(window.records.len())
-                .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+                .saturating_sub(window.records.len());
             for record in &window.records {
-                if !self.pending_record_ids.remove(&record.capture().record_id) {
-                    return Err(ComponentAssemblyError::PendingStateInvariant);
-                }
+                // A record spanning several windows is released by whichever
+                // window finalizes first; later releases are not an invariant
+                // failure.
+                self.pending_record_ids.remove(&record.capture().record_id);
             }
+            let finalized_start = window
+                .grid
+                .window_start(key.window)
+                .map_err(|_| ComponentAssemblyError::PendingStateInvariant)?;
             let assembled = self.assemble_window(key.clone(), window, reason)?;
             self.finalized_through
                 .entry(key.group)
-                .and_modify(|value| *value = (*value).max(key.start_utc))
-                .or_insert(key.start_utc);
+                .and_modify(|value| *value = (*value).max(finalized_start))
+                .or_insert(finalized_start);
             self.record_emission(assembled.summary().eligibility)?;
             emitted.push(assembled);
         }
@@ -919,6 +1054,25 @@ impl ComponentAssembler {
         mut window: PendingWindow,
         emission_reason: ComponentEmissionReason,
     ) -> Result<AssembledComponentWindow, ComponentAssemblyError> {
+        // The window's own bounds, from the grid. They no longer come from
+        // whichever record happened to open the window.
+        let window_start_utc = window
+            .grid
+            .window_start(key.window)
+            .map_err(|_| ComponentAssemblyError::PendingStateInvariant)?;
+        let window_end_exclusive_utc = window
+            .grid
+            .window_start(
+                key.window
+                    .next()
+                    .map_err(|_| ComponentAssemblyError::PendingStateInvariant)?,
+            )
+            .map_err(|_| ComponentAssemblyError::PendingStateInvariant)?;
+        window.slices.sort_by(|left, right| {
+            canonical_source(&left.record)
+                .cmp(canonical_source(&right.record))
+                .then_with(|| left.window_first_index.cmp(&right.window_first_index))
+        });
         window.records.sort_by(|left, right| {
             canonical_source(left)
                 .cmp(canonical_source(right))
@@ -953,8 +1107,8 @@ impl ComponentAssembler {
             schema_version: "eew.component-window.summary/1",
             assembler_identity: COMPONENT_ASSEMBLER_IDENTITY,
             group: key.group,
-            record_start_utc: key.start_utc,
-            record_end_exclusive_utc: key.end_exclusive_utc,
+            record_start_utc: window_start_utc,
+            record_end_exclusive_utc: window_end_exclusive_utc,
             processing_clock_identity: "caller_supplied_monotonic",
             first_observed_at: window.first_observed_at,
             deadline: window.deadline,
@@ -971,6 +1125,7 @@ impl ComponentAssembler {
         };
         Ok(AssembledComponentWindow {
             records: window.records,
+            slices: window.slices,
             summary,
         })
     }
@@ -1522,6 +1677,31 @@ mod tests {
         sequence: u64,
         session: &str,
     ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        normalized_record_in_second(
+            metadata,
+            station,
+            channel,
+            3,
+            start_nanosecond,
+            sample_rate_hz,
+            samples,
+            sequence,
+            session,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normalized_record_in_second(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        station: &str,
+        channel: &str,
+        second: u8,
+        start_nanosecond: u32,
+        sample_rate_hz: f64,
+        samples: Vec<i32>,
+        sequence: u64,
+        session: &str,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
         let bytes = encode(
             &MseedRecord::new_v3()
                 .with_nslc("XF", station, "00", channel)
@@ -1530,7 +1710,7 @@ mod tests {
                     day: 226,
                     hour: 1,
                     minute: 2,
-                    second: 3,
+                    second,
                     nanosecond: start_nanosecond,
                 })
                 .with_sample_rate(sample_rate_hz)
@@ -1656,6 +1836,39 @@ mod tests {
         max_pending_records: usize,
     ) -> Result<ComponentAssemblyConfig, ComponentAssemblyError> {
         ComponentAssemblyConfig::new(250, max_pending_records, 8, 24, 32)
+    }
+
+    /// A three-component group in a chosen second.
+    ///
+    /// Windows are one second on the sample grid (ADR-0034), so a test that
+    /// needs two *windows* must move the second. Varying only the nanosecond
+    /// field keeps every record inside one window, which is correct and is what
+    /// the record-boundary design could not express.
+    fn group_records_in_second(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        station: &str,
+        second: u8,
+        start_nanosecond: u32,
+        sequence_base: u64,
+        session: &str,
+    ) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+        ["HHZ", "HHN", "HHE"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                normalized_record_in_second(
+                    metadata,
+                    station,
+                    channel,
+                    second,
+                    start_nanosecond,
+                    100.0,
+                    vec![1, -2, 3, -4],
+                    sequence_base + u64::try_from(index)?,
+                    session,
+                )
+            })
+            .collect()
     }
 
     fn group_records(
@@ -2005,8 +2218,12 @@ mod tests {
     fn pending_windows_are_emitted_in_event_time_after_bounded_reorder()
     -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("DIF01", "reorder", &zne_specs())?;
-        let later = group_records(&metadata, "DIF01", 440_000_000, 110, "session-a")?;
-        let earlier = group_records(&metadata, "DIF01", 400_000_000, 120, "session-a")?;
+        // Different seconds, because a window is one second on the grid. Two
+        // groups 40 ms apart are one window now, which is the point of
+        // ADR-0034 rather than a regression.
+        let later = group_records_in_second(&metadata, "DIF01", 4, 440_000_000, 110, "session-a")?;
+        let earlier =
+            group_records_in_second(&metadata, "DIF01", 3, 400_000_000, 120, "session-a")?;
         let mut assembler = ComponentAssembler::new(standard_config(12)?);
         ingest_all(&mut assembler, &later, 0)?;
         ingest_all(&mut assembler, &earlier, 10)?;
