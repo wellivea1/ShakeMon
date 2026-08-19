@@ -1998,9 +1998,15 @@ mod tests {
             "RAILS",
             "HHZ",
             3,
-            400_000_000,
+            0,
             100.0,
-            int16_samples(vec![i32::from(i16::MAX), i32::from(i16::MAX), 2, -2]),
+            // The rail pattern, then ascending filler that neither touches a
+            // rail nor repeats a value, so it adds no assessment of its own.
+            int16_samples({
+                let mut values = vec![i32::from(i16::MAX), i32::from(i16::MAX), 2, -2];
+                values.extend(10..106);
+                values
+            }),
             10,
             "session-a",
             MiniSeedVersion::V3,
@@ -2032,10 +2038,14 @@ mod tests {
             &metadata,
             "RAILS",
             "HHZ",
-            3,
-            440_000_000,
+            4,
+            0,
             100.0,
-            int16_samples(vec![7, 7, 7, 8]),
+            int16_samples({
+                let mut values = vec![7, 7, 7, 8];
+                values.extend(10..106);
+                values
+            }),
             11,
             "session-a",
             MiniSeedVersion::V3,
@@ -2502,9 +2512,9 @@ mod tests {
             "RESET",
             "HHZ",
             3,
-            400_000_000,
+            0,
             100.0,
-            integer_samples(baseline_pattern(20)),
+            integer_samples(baseline_pattern(100)),
             90,
             "session-a",
             MiniSeedVersion::V3,
@@ -2514,10 +2524,10 @@ mod tests {
             &metadata,
             "RESET",
             "HHZ",
-            3,
-            600_000_000,
+            4,
+            0,
             100.0,
-            integer_samples(baseline_pattern(20)),
+            integer_samples(baseline_pattern(100)),
             91,
             "session-a",
             MiniSeedVersion::V3,

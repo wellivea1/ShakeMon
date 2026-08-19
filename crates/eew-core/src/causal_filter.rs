@@ -1895,34 +1895,39 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let good_metadata = snapshot("NOCAL", &[("HHZ", 100.0)], true)?;
         let bad_metadata = snapshot("NOCAL", &[("HHZ", 100.0)], false)?;
+        // Good, then uncalibrated, then good again -- one window each, so each
+        // is assessed on its own.
         let records = [
-            normalized_record(
+            normalized_record_in_second(
                 &good_metadata,
                 "NOCAL",
                 "HHZ",
+                3,
                 0,
                 100.0,
-                TestSamples::Integer(pattern(20, 0)),
+                TestSamples::Integer(pattern(100, 0)),
                 20,
                 "session-a",
             )?,
-            normalized_record(
+            normalized_record_in_second(
                 &bad_metadata,
                 "NOCAL",
                 "HHZ",
-                200_000_000,
+                4,
+                0,
                 100.0,
-                TestSamples::Integer(pattern(20, 0)),
+                TestSamples::Integer(pattern(100, 0)),
                 21,
                 "session-a",
             )?,
-            normalized_record(
+            normalized_record_in_second(
                 &good_metadata,
                 "NOCAL",
                 "HHZ",
-                400_000_000,
+                5,
+                0,
                 100.0,
-                TestSamples::Integer(pattern(20, 0)),
+                TestSamples::Integer(pattern(100, 0)),
                 22,
                 "session-a",
             )?,
