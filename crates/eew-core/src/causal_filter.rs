@@ -1442,6 +1442,36 @@ mod tests {
         sequence: u64,
         session: &str,
     ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        normalized_record_in_second(
+            metadata,
+            station,
+            channel,
+            3,
+            nanosecond,
+            sample_rate_hz,
+            samples,
+            sequence,
+            session,
+        )
+    }
+
+    /// A record in a chosen second.
+    ///
+    /// Windows are one second (ADR-0034), so a test needing records in
+    /// different windows moves the second; varying only the nanosecond keeps
+    /// them inside one window.
+    #[allow(clippy::too_many_arguments)]
+    fn normalized_record_in_second(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        station: &str,
+        channel: &str,
+        second: u8,
+        nanosecond: u32,
+        sample_rate_hz: f64,
+        samples: TestSamples,
+        sequence: u64,
+        session: &str,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
         let record = MseedRecord::new_v3()
             .with_nslc("XF", station, "00", channel)
             .with_start_time(NanoTime {
@@ -1449,7 +1479,7 @@ mod tests {
                 day: 226,
                 hour: 1,
                 minute: 2,
-                second: 3,
+                second,
                 nanosecond,
             })
             .with_sample_rate(sample_rate_hz);
@@ -1697,29 +1727,36 @@ mod tests {
     #[test]
     fn contiguous_records_carry_filter_state_and_explicit_warmup() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("CARRY", &[("HHZ", 100.0)], true)?;
+        // Two contiguous records, one window each. A window is one second
+        // (ADR-0034), so records that must be assessed separately are a second
+        // apart and a hundred samples long.
         let first = normalized_record(
             &metadata,
             "CARRY",
             "HHZ",
             0,
             100.0,
-            TestSamples::Integer(pattern(20, 0)),
+            TestSamples::Integer(pattern(100, 0)),
             1,
             "session-a",
         )?;
-        let second = normalized_record(
+        let second = normalized_record_in_second(
             &metadata,
             "CARRY",
             "HHZ",
-            200_000_000,
+            4,
+            0,
             100.0,
-            TestSamples::Integer(pattern(20, 1)),
+            TestSamples::Integer(pattern(100, 1)),
             2,
             "session-a",
         )?;
         let mut components = assembler(0)?;
         let mut health = WaveformHealthAnalyzer::new(Default::default());
-        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 300_000_000)?);
+        // Warmup of 1.5 s, which is longer than one window. The property under
+        // test is that warmup carries across records, and a warmup shorter than
+        // a window would now complete inside the first one and stop testing it.
+        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 1_500_000_000)?);
 
         let first_window = emit_one(&mut components, &first, 1)?;
         let first_health = health_for(&mut health, &first_window)?;
@@ -1729,9 +1766,9 @@ mod tests {
         assert_eq!(
             first_summary.validity,
             Some(PassbandValidity {
-                required_warmup_samples: 30,
+                required_warmup_samples: 150,
                 samples_before_record: 0,
-                samples_after_record: 20,
+                samples_after_record: 100,
                 valid_from_sample_index: None,
             })
         );
@@ -1744,10 +1781,10 @@ mod tests {
         assert_eq!(
             second_summary.validity,
             Some(PassbandValidity {
-                required_warmup_samples: 30,
-                samples_before_record: 20,
-                samples_after_record: 40,
-                valid_from_sample_index: Some(10),
+                required_warmup_samples: 150,
+                samples_before_record: 100,
+                samples_after_record: 200,
+                valid_from_sample_index: Some(50),
             })
         );
         let design = second_summary.design.ok_or("missing design")?;
@@ -1778,7 +1815,8 @@ mod tests {
                 .basis()
                 .response_removed
         );
-        assert_eq!(filter.statistics().filtered_samples, 40);
+        // Two hundred: a hundred samples in each of the two windows.
+        assert_eq!(filter.statistics().filtered_samples, 200);
         filter.reset()?;
         assert_eq!(filter.statistics().tracked_streams, 0);
         assert_eq!(filter.statistics().explicit_resets, 1);
@@ -1794,17 +1832,20 @@ mod tests {
             "HHZ",
             0,
             100.0,
-            TestSamples::Integer(pattern(20, 0)),
+            TestSamples::Integer(pattern(100, 0)),
             10,
             "session-a",
         )?;
-        let after_gap = normalized_record(
+        // A whole window is skipped. Continuity is measured between windows
+        // now, so the gap that discards state is an undelivered window.
+        let after_gap = normalized_record_in_second(
             &metadata,
             "GAPF",
             "HHZ",
-            300_000_000,
+            5,
+            0,
             100.0,
-            TestSamples::Integer(pattern(20, 4)),
+            TestSamples::Integer(pattern(100, 4)),
             11,
             "session-a",
         )?;
@@ -1822,7 +1863,7 @@ mod tests {
             filtered.channels()[0].summary().continuity,
             PassbandContinuity::Reset {
                 reasons: vec![PassbandResetReason::Gap {
-                    duration_nanos: 100_000_000,
+                    duration_nanos: 1_000_000_000,
                 }],
             }
         );
