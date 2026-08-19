@@ -2179,6 +2179,152 @@ mod tests {
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 2, 1).is_err());
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 3, 0).is_err());
     }
+    /// Real packetization defeats the exact-boundary window key.
+    ///
+    /// **This test documents a defect, not a desired property.** See ADR-0034.
+    ///
+    /// `WindowKey` requires both record boundaries to be equal, so components
+    /// group only when their packetization is byte-for-byte synchronized. Every
+    /// fixture in this suite synchronizes it by construction, which is why the
+    /// defect stayed invisible until real records ran.
+    ///
+    /// Real records are packed per channel by compression efficiency: a Steim2
+    /// record is emitted when its 512 bytes fill, and how many samples fit
+    /// depends on the signal on that channel. Reproduced here with the actual
+    /// geometry of the first three records of `CI.GSC..HN[ZNE]` on 2017-010 —
+    /// one shared start, sample counts of 452, 184 and 438 — scaled down.
+    ///
+    /// The three records overlap for the whole of the shortest one. They are
+    /// simultaneous ground motion on three components of one instrument, and
+    /// the assembler puts each in a window of its own.
+    ///
+    /// When ADR-0034 lands this test will fail, and that failure is the signal
+    /// to replace it with the coverage property it should have asserted.
+    #[test]
+    fn real_packetization_defeats_exact_boundary_windows() -> Result<(), Box<dyn Error>> {
+        let specs = [
+            ChannelSpec {
+                code: "HHZ",
+                azimuth: 0.0,
+                dip: -90.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HHN",
+                azimuth: 0.0,
+                dip: 0.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+            ChannelSpec {
+                code: "HHE",
+                azimuth: 90.0,
+                dip: 0.0,
+                sample_rate_hz: 100.0,
+                input_unit: "M/S",
+            },
+        ];
+        let metadata = snapshot("PKT01", "packetization", &specs)?;
+        // One start instant, three different lengths, exactly as compression
+        // produces on three channels of one station.
+        let records = vec![
+            normalized_record(
+                &metadata,
+                "PKT01",
+                "HHZ",
+                400_000_000,
+                100.0,
+                vec![1; 12],
+                200,
+                "session-a",
+            )?,
+            normalized_record(
+                &metadata,
+                "PKT01",
+                "HHN",
+                400_000_000,
+                100.0,
+                vec![1; 5],
+                201,
+                "session-a",
+            )?,
+            normalized_record(
+                &metadata,
+                "PKT01",
+                "HHE",
+                400_000_000,
+                100.0,
+                vec![1; 11],
+                202,
+                "session-a",
+            )?,
+        ];
+
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        ingest_all(&mut assembler, &records, 0)?;
+        let emitted = assembler.finish()?;
+
+        // Three simultaneous components, three separate windows.
+        assert_eq!(
+            emitted.len(),
+            3,
+            "each differently-packetized component forms its own window"
+        );
+        for window in &emitted {
+            assert_eq!(
+                window.records().len(),
+                1,
+                "no window collects a second component, however long it waits"
+            );
+        }
+
+        // The control, which is what makes the claim specific: the *only*
+        // difference is the sample count. Give the three components identical
+        // packetization and they assemble immediately.
+        let synchronized = vec![
+            normalized_record(
+                &metadata,
+                "PKT01",
+                "HHZ",
+                400_000_000,
+                100.0,
+                vec![1; 12],
+                300,
+                "session-b",
+            )?,
+            normalized_record(
+                &metadata,
+                "PKT01",
+                "HHN",
+                400_000_000,
+                100.0,
+                vec![1; 12],
+                301,
+                "session-b",
+            )?,
+            normalized_record(
+                &metadata,
+                "PKT01",
+                "HHE",
+                400_000_000,
+                100.0,
+                vec![1; 12],
+                302,
+                "session-b",
+            )?,
+        ];
+        let mut assembler = ComponentAssembler::new(standard_config(12)?);
+        ingest_all(&mut assembler, &synchronized, 0)?;
+        let emitted = assembler.finish()?;
+        assert_eq!(emitted.len(), 1, "synchronized packetization assembles");
+        assert_eq!(
+            emitted[0].records().len(),
+            3,
+            "and collects all three components"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
