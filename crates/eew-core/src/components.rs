@@ -596,11 +596,6 @@ pub enum ComponentQualityReason {
         observed_hz: f64,
         maximum_relative_error: f64,
     },
-    SampleCountMismatch {
-        canonical_source: String,
-        reference_count: usize,
-        observed_count: usize,
-    },
     PhysicalUnavailable {
         canonical_source: String,
         detail: NonPhysicalReason,
@@ -921,9 +916,27 @@ impl ComponentAssembler {
         }
 
         let group = ComponentGroupKey::from_record(record)?;
-        if let Some(finalized) = self.finalized_through.get(&group)
-            && record_start_utc <= *finalized
-        {
+
+        // ADR-0034: the record fans out across every window its samples cover,
+        // on the grid its own instrument defines.
+        let (grid, coverage) = self.coverage_for(record)?;
+
+        // Lateness is decided per window, not by the record's start. A record
+        // starting inside an already-finalized window used to pass this check
+        // because its start was after the window's start, and it would then
+        // reopen a window that had already been emitted.
+        let finalized = self.finalized_through.get(&group).copied();
+        let remaining = match finalized {
+            Some(finalized) => coverage
+                .into_iter()
+                .filter(|contribution| {
+                    grid.window_start(contribution.window)
+                        .is_ok_and(|start| start > finalized)
+                })
+                .collect::<Vec<_>>(),
+            None => coverage,
+        };
+        if remaining.is_empty() {
             bump(&mut self.counters.late_records)?;
             return Ok(ComponentIngestResult {
                 observation: ComponentInputObservation {
@@ -931,7 +944,8 @@ impl ComponentAssembler {
                     canonical_source,
                     record_start_utc,
                     disposition: ComponentInputDisposition::Late {
-                        finalized_through_start_utc: *finalized,
+                        finalized_through_start_utc: finalized
+                            .unwrap_or(record.admitted_miniseed().start_time_utc()),
                     },
                 },
                 emitted,
@@ -946,10 +960,7 @@ impl ComponentAssembler {
                 observed_nanos: observed_at.nanos(),
             })?;
 
-        // ADR-0034: the record fans out across every window its samples cover,
-        // on the grid its own instrument defines.
-        let (grid, coverage) = self.coverage_for(record)?;
-        for contribution in coverage {
+        for contribution in remaining {
             let key = WindowKey {
                 window: contribution.window,
                 group: group.clone(),
@@ -1651,7 +1662,6 @@ fn evaluate_compatibility(
         return;
     };
     let reference_rate = reference.admitted_miniseed().effective_sample_rate_hz();
-    let reference_count = reference.original_samples().len();
     let reference_epoch = reference.metadata().epoch();
     let mut physical_reference = None;
     for (record, _) in unique {
@@ -1673,13 +1683,13 @@ fn evaluate_compatibility(
             });
             *ineligible = true;
         }
-        // Record sample counts are deliberately *not* compared. They were a
-        // proxy for "these components cover the same interval" back when a
-        // record was a window, and real Steim2 channels never agree on them:
-        // the first three records of CI.GSC..HN[ZNE] carry 452, 184 and 438
-        // samples of the same ground motion. What must agree is coverage of the
-        // window, and `IncompleteSampleCoverage` checks that directly.
-        let _ = reference_count;
+        // Record sample counts are deliberately *not* compared, and there is no
+        // quality reason for a mismatch between them. They were a proxy for
+        // "these components cover the same interval" back when a record was a
+        // window, and real Steim2 channels never agree on them: the first three
+        // records of CI.GSC..HN[ZNE] carry 452, 184 and 438 samples of the same
+        // ground motion. What must agree is coverage of the window, and
+        // `IncompleteSampleCoverage` checks that directly.
         match record.physical() {
             PhysicalSampleState::Available(samples) => {
                 if let Some(reference_unit) = physical_reference {
@@ -2016,8 +2026,13 @@ mod tests {
             .iter()
             .flat_map(|channel| {
                 [
-                    ("2026-08-14T01:02:03Z", Some("2026-08-14T01:02:03.44Z")),
-                    ("2026-08-14T01:02:03.44Z", None),
+                    // The epoch boundary sits on a window boundary. A record now
+                    // spans a whole window, and normalization requires exactly
+                    // one epoch per record, so a boundary inside a window would
+                    // make every record straddling it unadmittable rather than
+                    // showing the transition this test is about.
+                    ("2026-08-14T01:02:03Z", Some("2026-08-14T01:02:04Z")),
+                    ("2026-08-14T01:02:04Z", None),
                 ]
                 .into_iter()
                 .map(move |(start, end)| {
@@ -2240,9 +2255,11 @@ mod tests {
                 &metadata,
                 "DIF01",
                 channel,
-                400_000_000,
+                0,
                 100.0,
-                vec![1, 2, 3, 4],
+                // A complete window: the test asserts eligibility, which now
+                // requires every component to cover every sample.
+                window_samples(),
                 30 + u64::try_from(index)?,
                 "session-a",
             )?);
@@ -2267,13 +2284,15 @@ mod tests {
             &first_metadata,
             "DIF01",
             "HHZ",
-            400_000_000,
+            0,
             100.0,
-            vec![1, 2, 3, 4],
+            // Covers its window completely; what makes this station incomplete
+            // is that only one component reached it, which is the point.
+            window_samples(),
             40,
             "session-a",
         )?;
-        let complete = group_records(&second_metadata, "DIF02", 400_000_000, 50, "session-a")?;
+        let complete = group_records(&second_metadata, "DIF02", 0, 50, "session-a")?;
         let mut assembler = ComponentAssembler::new(standard_config(12)?);
         assert!(
             assembler
@@ -2349,9 +2368,12 @@ mod tests {
     fn gap_overlap_snapshot_and_session_transitions_are_explicit() -> Result<(), Box<dyn Error>> {
         let first_metadata = snapshot("DIF01", "continuity-a", &zne_specs())?;
         let second_metadata = snapshot("DIF01", "continuity-b", &zne_specs())?;
-        let first = group_records(&first_metadata, "DIF01", 400_000_000, 80, "session-a")?;
-        let gap = group_records(&first_metadata, "DIF01", 450_000_000, 90, "session-a")?;
-        let overlap = group_records(&second_metadata, "DIF01", 480_000_000, 100, "session-b")?;
+        // One window each. The gap skips a window; the metadata and session
+        // change on the window after it.
+        let first = group_records(&first_metadata, "DIF01", 0, 80, "session-a")?;
+        let gap = group_records_in_second(&first_metadata, "DIF01", 5, 0, 90, "session-a")?;
+        let changed =
+            group_records_in_second(&second_metadata, "DIF01", 6, 0, 100, "session-b")?;
         let mut assembler = ComponentAssembler::new(standard_config(18)?);
         ingest_all(&mut assembler, &first, 0)?;
         let first_emission = assembler.finish()?;
@@ -2373,7 +2395,7 @@ mod tests {
                 .filter(|reason| matches!(
                     reason,
                     ComponentQualityReason::GapBeforeRecord {
-                        duration_nanos: 10_000_000,
+                        duration_nanos: 1_000_000_000,
                         ..
                     }
                 ))
@@ -2381,22 +2403,15 @@ mod tests {
             3
         );
 
-        ingest_all(&mut assembler, &overlap, 600)?;
+        // An overlap *between* windows is no longer representable: consecutive
+        // windows tile the sample grid exactly, and a window that has already
+        // been emitted is refused as late rather than accepted as overlapping.
+        // Overlap survives as a fact inside a window, where two records claim
+        // the same sample, and
+        // `an_overlap_inside_a_window_is_owned_by_the_first_record` holds it.
+        ingest_all(&mut assembler, &changed, 600)?;
         let overlap_emission = assembler.finish()?;
         let reasons = &overlap_emission[0].summary().quality_reasons;
-        assert_eq!(
-            reasons
-                .iter()
-                .filter(|reason| matches!(
-                    reason,
-                    ComponentQualityReason::OverlapBeforeRecord {
-                        duration_nanos: 10_000_000,
-                        ..
-                    }
-                ))
-                .count(),
-            3
-        );
         assert_eq!(
             reasons
                 .iter()
@@ -2572,11 +2587,15 @@ mod tests {
                 .iter()
                 .any(|reason| matches!(reason, ComponentQualityReason::SampleRateMismatch { .. }))
         );
+        // Record sample counts are no longer compared across components: they
+        // were a proxy for "these cover the same interval" when a record was a
+        // window, and real channels never agree on them. Coverage of the window
+        // is checked directly, and a component that falls short says so.
         assert!(
-            summary
-                .quality_reasons
-                .iter()
-                .any(|reason| matches!(reason, ComponentQualityReason::SampleCountMismatch { .. }))
+            summary.quality_reasons.iter().any(|reason| matches!(
+                reason,
+                ComponentQualityReason::IncompleteSampleCoverage { .. }
+            ))
         );
         assert!(
             summary.quality_reasons.iter().any(|reason| matches!(
@@ -2641,6 +2660,73 @@ mod tests {
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 2, 1).is_err());
         assert!(ComponentAssemblyConfig::new(250, 3, 1, 3, 0).is_err());
     }
+    /// An overlap inside a window is owned by the first record to claim it.
+    ///
+    /// ADR-0034 decision 9. Overlap used to be a relation between records, and
+    /// under coverage windows it is a relation between *samples*: consecutive
+    /// windows tile the grid exactly, so two windows cannot overlap, but two
+    /// records can both claim a sample of one window. The first to arrive owns
+    /// it, because replacing would make the output depend on arrival order.
+    #[test]
+    fn an_overlap_inside_a_window_is_owned_by_the_first_record() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("OVLP", "overlap", &zne_specs())?;
+
+        // Two records per channel, each covering half the window, but the
+        // second starts ten samples early and so re-claims ten the first
+        // already supplied.
+        let mut records = Vec::new();
+        for (index, channel) in ["HHZ", "HHN", "HHE"].into_iter().enumerate() {
+            let sequence = 400 + u64::try_from(index)? * 2;
+            records.push(normalized_record(
+                &metadata,
+                "OVLP",
+                channel,
+                0,
+                100.0,
+                (0..60).collect(),
+                sequence,
+                "session-a",
+            )?);
+            records.push(normalized_record(
+                &metadata,
+                "OVLP",
+                channel,
+                500_000_000,
+                100.0,
+                (0..50).collect(),
+                sequence + 1,
+                "session-a",
+            )?);
+        }
+
+        let mut assembler = ComponentAssembler::new(standard_config(64)?);
+        ingest_all(&mut assembler, &records, 0)?;
+        let emitted = assembler.finish()?;
+        let window = emitted.first().ok_or("one window")?;
+
+        for channel in window.channels() {
+            // Two contributions, and between them they cover the window once.
+            assert_eq!(channel.slices().len(), 2);
+            assert_eq!(
+                channel.covered_samples(),
+                channel.expected_samples(),
+                "{} covered {} of {}",
+                channel.canonical_source(),
+                channel.covered_samples(),
+                channel.expected_samples()
+            );
+            assert!(channel.is_complete());
+
+            // The claimed samples sum to more than the window holds, which is
+            // exactly what an overlap is: the ten re-claimed samples are
+            // counted once in coverage and twice in the contributions.
+            let claimed: u32 = channel.slices().iter().map(|slice| slice.count()).sum();
+            assert_eq!(claimed, 110);
+            assert_eq!(channel.expected_samples(), 100);
+        }
+        Ok(())
+    }
+
     /// Real packetization no longer prevents assembly, ADR-0034.
     ///
     /// This replaces the diagnostic test that documented the record-boundary
