@@ -1716,6 +1716,17 @@ mod tests {
         samples: Vec<f64>,
         sequence: u64,
     ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        normalized_record_at(metadata, 3, nanosecond, samples, sequence)
+    }
+
+    /// A record starting at a chosen second, for fixtures spanning windows.
+    fn normalized_record_at(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        second: u8,
+        nanosecond: u32,
+        samples: Vec<f64>,
+        sequence: u64,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
         let record = MseedRecord::new_v3()
             .with_nslc("XF", "DIF01", "00", "HHZ")
             .with_start_time(NanoTime {
@@ -1723,7 +1734,7 @@ mod tests {
                 day: 226,
                 hour: 1,
                 minute: 2,
-                second: 3,
+                second,
                 nanosecond,
             })
             .with_sample_rate(100.0)
@@ -2135,21 +2146,25 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
         let snapshot = admitted_response(&supported_stationxml(&reference.configuration))?;
-        let first_counts = reference.input[..32]
-            .iter()
-            .map(|value| value * 2_000.0)
-            .collect::<Vec<_>>();
-        let second_counts = reference.input[32..64]
-            .iter()
-            .map(|value| value * 2_000.0)
-            .collect::<Vec<_>>();
-        let gap_counts = reference.input[64..96]
-            .iter()
-            .map(|value| value * 2_000.0)
-            .collect::<Vec<_>>();
-        let first = normalized_record(&snapshot, 0, first_counts, 1)?;
-        let second = normalized_record(&snapshot, 320_000_000, second_counts, 2)?;
-        let after_gap = normalized_record(&snapshot, 800_000_000, gap_counts, 3)?;
+        // Three complete windows. The reference corpus is a hundred and
+        // twenty-eight samples -- one window and a bit under ADR-0034 -- and
+        // it is used here as a realistic input signal, not as a locked
+        // expectation: the values below are checked against `process_reference`
+        // over the same input. So the signal is cycled to fill three seconds.
+        // The locked SciPy comparison lives in the two tests that read the
+        // corpus output directly, and those are untouched.
+        let counts = |range: std::ops::Range<usize>| -> Vec<f64> {
+            range
+                .map(|index| reference.input[index % reference.input.len()] * 2_000.0)
+                .collect()
+        };
+        let first = normalized_record_at(&snapshot, 3, 0, counts(0..100), 1)?;
+        let second = normalized_record_at(&snapshot, 4, 0, counts(100..200), 2)?;
+        // Second five is skipped, so the third window follows a whole missing
+        // window. Sub-second gaps are no longer expressible: continuity is
+        // measured between windows, and consecutive windows tile the grid
+        // exactly, so the smallest gap there can be is one window.
+        let after_gap = normalized_record_at(&snapshot, 6, 0, counts(200..300), 3)?;
 
         let mut assembler = assembler()?;
         let first_window = emit_one(&mut assembler, &first, 1)?;
@@ -2188,7 +2203,7 @@ mod tests {
             gap_channel.summary().continuity,
             ResponseCorrectionContinuity::Reset { ref reasons }
                 if reasons == &[ResponseCorrectionResetReason::Gap {
-                    duration_nanos: 160_000_000,
+                    duration_nanos: 1_000_000_000,
                 }]
         ));
         assert_eq!(
@@ -2293,7 +2308,7 @@ mod tests {
         assert_eq!(statistics.corrected_records, 3);
         assert_eq!(statistics.unavailable_records, 0);
         assert_eq!(statistics.state_resets, 1);
-        assert_eq!(statistics.corrected_samples, 96);
+        assert_eq!(statistics.corrected_samples, 300);
         Ok(())
     }
 

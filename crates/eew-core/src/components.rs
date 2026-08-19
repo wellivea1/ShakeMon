@@ -324,73 +324,90 @@ impl ComponentChannelWindow {
         self.covered_samples == self.expected_samples && self.expected_samples > 0
     }
 
-    /// The channel's samples for this window, in order.
+    /// The channel's samples for this window, one per sample index, in order.
     ///
-    /// Concatenates the named ranges of the contributing records. Returns
-    /// `None` when any contributing record has no physical samples, because a
-    /// partially physical channel is not a channel a consumer may use.
+    /// Each contributing record's samples are placed at the window indices they
+    /// cover, and where two records cover the same index the first to have
+    /// supplied it keeps it (ADR-0034 decision 9). Concatenating the slices
+    /// instead would emit an overlapped index twice and hand a detector a
+    /// window longer than a window.
+    ///
+    /// Returns `None` when any contributing record has no physical samples,
+    /// because a partially physical channel is not one a consumer may use. A
+    /// partly covered window yields the samples it does have, in window order;
+    /// their indices are not conveyed, so a consumer that needs the window's
+    /// timing must check [`Self::is_complete`] first, and every stage that
+    /// builds a detector frame does.
     #[must_use]
     pub fn physical_values(&self) -> Option<Vec<f64>> {
-        let mut values = Vec::with_capacity(self.covered_samples as usize);
+        let mut placed = vec![None; self.expected_samples as usize];
         for slice in &self.slices {
             match slice.record().physical() {
                 PhysicalSampleState::Available(samples) => {
-                    let range = slice.source_range();
-                    values.extend_from_slice(samples.values().get(range)?);
+                    let source = samples.values().get(slice.source_range())?;
+                    place_owned(&mut placed, slice.window_first_index(), source)?;
                 }
                 PhysicalSampleState::Unavailable { .. } => return None,
             }
         }
-        Some(values)
+        Some(placed.into_iter().flatten().collect())
     }
 
-    /// The channel's raw counts for this window, in order.
+    /// The channel's raw counts for this window, one per sample index, in order.
     ///
     /// The digital counterpart of [`Self::physical_values`], for consumers that
     /// assess the signal as the instrument reported it rather than after unit
-    /// conversion. Returns `None` when contributing records disagree about the
-    /// sample encoding, because concatenating an integer run with a float run
-    /// would invent a representation neither record used.
+    /// conversion, and with the same index placement and first-owner ownership.
+    /// Returns `None` when contributing records disagree about the sample
+    /// encoding, because mixing an integer run with a float run would invent a
+    /// representation neither record used. As above, a partly covered window
+    /// yields the samples it has, in window order.
     #[must_use]
     pub fn original_values(&self) -> Option<eew_ingest::MiniSeedSamples> {
         use eew_ingest::MiniSeedSamples;
 
-        let mut integer: Option<Vec<i32>> = None;
-        let mut float32: Option<Vec<f32>> = None;
-        let mut float64: Option<Vec<f64>> = None;
+        let expected = self.expected_samples as usize;
+        let mut integer: Option<Vec<Option<i32>>> = None;
+        let mut float32: Option<Vec<Option<f32>>> = None;
+        let mut float64: Option<Vec<Option<f64>>> = None;
         for slice in &self.slices {
             let range = slice.source_range();
+            let at = slice.window_first_index();
             match slice.record().original_samples() {
                 MiniSeedSamples::Integer(values) => {
                     if float32.is_some() || float64.is_some() {
                         return None;
                     }
-                    integer
-                        .get_or_insert_with(Vec::new)
-                        .extend_from_slice(values.get(range)?);
+                    let placed = integer.get_or_insert_with(|| vec![None; expected]);
+                    place_owned(placed, at, values.get(range)?)?;
                 }
                 MiniSeedSamples::Float32(values) => {
                     if integer.is_some() || float64.is_some() {
                         return None;
                     }
-                    float32
-                        .get_or_insert_with(Vec::new)
-                        .extend_from_slice(values.get(range)?);
+                    let placed = float32.get_or_insert_with(|| vec![None; expected]);
+                    place_owned(placed, at, values.get(range)?)?;
                 }
                 MiniSeedSamples::Float64(values) => {
                     if integer.is_some() || float32.is_some() {
                         return None;
                     }
-                    float64
-                        .get_or_insert_with(Vec::new)
-                        .extend_from_slice(values.get(range)?);
+                    let placed = float64.get_or_insert_with(|| vec![None; expected]);
+                    place_owned(placed, at, values.get(range)?)?;
                 }
             }
         }
-        integer
-            .map(MiniSeedSamples::Integer)
-            .or_else(|| float32.map(MiniSeedSamples::Float32))
-            .or_else(|| float64.map(MiniSeedSamples::Float64))
+        if let Some(placed) = integer {
+            return Some(MiniSeedSamples::Integer(
+                placed.into_iter().flatten().collect(),
+            ));
+        }
+        if let Some(placed) = float32 {
+            return Some(MiniSeedSamples::Float32(
+                placed.into_iter().flatten().collect(),
+            ));
+        }
+        float64.map(|placed| MiniSeedSamples::Float64(placed.into_iter().flatten().collect()))
     }
 
     /// The record a consumer should read identity and metadata from.
@@ -555,10 +572,6 @@ pub enum ComponentQualityReason {
         observed: usize,
         required: usize,
     },
-    DuplicateCanonicalSource {
-        canonical_source: String,
-        count: usize,
-    },
     MissingVertical {
         observed: usize,
     },
@@ -627,10 +640,59 @@ pub enum ComponentQualityReason {
     },
 }
 
+/// A whole-number sample rate as an integer, or `None` if it will not fit.
+///
+/// The caller has already established that the value is finite, positive and
+/// integral; this only has to reject rates past the grid's ceiling before
+/// narrowing, so no rate is silently truncated into a different rate.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is checked to be integral and within 1..=MAX_SAMPLE_RATE_HZ first"
+)]
+fn integral_hertz(rounded: f64) -> Option<u32> {
+    if rounded < 1.0 || rounded > f64::from(crate::sample_grid::MAX_SAMPLE_RATE_HZ) {
+        return None;
+    }
+    Some(rounded as u32)
+}
+
+/// Places one record's samples at their window indices, first owner keeping.
+///
+/// ADR-0034 decision 9. A later record supplying an index a earlier one already
+/// supplied does not replace it, because replacing would make the window's
+/// values depend on the order records happened to arrive in. Returns `None` if
+/// the slice would run past the window, which the caller reports as no values
+/// rather than silently truncating.
+fn place_owned<T: Copy>(placed: &mut [Option<T>], at: u32, source: &[T]) -> Option<()> {
+    let start = at as usize;
+    let end = start.checked_add(source.len())?;
+    if end > placed.len() {
+        return None;
+    }
+    for (target, value) in placed[start..end].iter_mut().zip(source) {
+        target.get_or_insert(*value);
+    }
+    Some(())
+}
+
 /// Value-free component-level provenance and continuity summary.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ComponentRecordSummary {
+    /// Provenance of the record this channel's samples were represented by.
+    ///
+    /// ADR-0034: this describes the *record*, so its `record_start_utc`,
+    /// `record_end_exclusive_utc` and `original_sample_count` are the record's
+    /// and not this window's. A record may cover several windows, and several
+    /// records may cover one. Downstream stages consume the window, so they
+    /// must read the window extent below rather than these fields.
     pub normalization: WaveformNormalizationSummary,
+    /// First sample instant of this channel's window, on the instrument grid.
+    pub window_start_utc: UtcTimestamp,
+    /// One sample period past this channel's last window sample.
+    pub window_end_exclusive_utc: UtcTimestamp,
+    /// Samples this window holds for the channel when coverage is complete.
+    pub window_sample_count: u32,
     pub channel: String,
     pub azimuth_degrees: f64,
     pub dip_degrees: f64,
@@ -1031,8 +1093,8 @@ impl ComponentAssembler {
         if !observed_hz.is_finite() || (observed_hz - rounded).abs() > 1e-9 || rounded <= 0.0 {
             return Err(ComponentAssemblyError::UnsupportedSampleRate { observed_hz });
         }
-        let hertz = u32::try_from(rounded as i64)
-            .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+        let hertz = integral_hertz(rounded)
+            .ok_or(ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
         let rate = GridSampleRate::new(hertz)
             .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
 
@@ -1304,6 +1366,9 @@ impl ComponentAssembler {
             let epoch = representative.metadata().epoch();
             components.push(ComponentRecordSummary {
                 normalization: representative.summary(),
+                window_start_utc,
+                window_end_exclusive_utc,
+                window_sample_count: expected_samples,
                 channel: representative
                     .admitted_miniseed()
                     .source()
@@ -1527,24 +1592,14 @@ fn evaluate_quality(
         ineligible = true;
     }
 
-    let mut source_counts = BTreeMap::<&str, usize>::new();
-    for record in records {
-        *source_counts.entry(canonical_source(record)).or_default() += 1;
-    }
-    for (source, count) in &source_counts {
-        if *count > 1 {
-            reasons.push(ComponentQualityReason::DuplicateCanonicalSource {
-                canonical_source: (*source).to_owned(),
-                count: *count,
-            });
-            ineligible = true;
-        }
-    }
-    let unique = records
-        .iter()
-        .zip(components)
-        .filter(|(record, _)| source_counts.get(canonical_source(record)) == Some(&1))
-        .collect::<Vec<_>>();
+    // No duplicate-source check: under ADR-0034 `assemble_window` groups
+    // slices into channels through a map keyed by canonical source, so one
+    // source appears exactly once by construction. Two records of the same
+    // channel in one window are a record boundary inside the window, which is
+    // ordinary, and where they claim the same samples that is an overlap the
+    // first record owns. A runtime check for a state the type cannot represent
+    // is a claim that something is being verified when nothing is.
+    let unique = records.iter().zip(components).collect::<Vec<_>>();
     let vertical_count = unique
         .iter()
         .filter(|(_, summary)| summary.orientation_class == ComponentOrientationClass::Vertical)

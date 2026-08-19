@@ -1024,8 +1024,12 @@ impl CausalResamplingAnalyzer {
                 ));
             }
         };
-        let record_start = component.normalization.record_start_utc;
-        let record_end = component.normalization.record_end_exclusive_utc;
+        // ADR-0034: the grid check is on the *window* this stage was handed,
+        // not on the record the samples were carried in. A record covering two
+        // windows ends a window later than the samples in front of us, and
+        // checking the record's end here rejected every such record.
+        let record_start = component.window_start_utc;
+        let record_end = component.window_end_exclusive_utc;
         if let Err(reason) = validate_record_grid(
             design.summary(),
             record_start,
@@ -1432,8 +1436,8 @@ fn unavailable_channel(
             availability: CausalResamplingAvailability::Unavailable { reason },
             design,
             validity: None,
-            input_record_start_utc: component.normalization.record_start_utc,
-            input_record_end_exclusive_utc: component.normalization.record_end_exclusive_utc,
+            input_record_start_utc: component.window_start_utc,
+            input_record_end_exclusive_utc: component.window_end_exclusive_utc,
             output_start_utc: None,
             output_end_exclusive_utc: None,
             input_sample_count: input.summary().input_sample_count,
@@ -2365,8 +2369,11 @@ mod tests {
     fn correction_unavailable_clears_state_without_fallback() -> Result<(), Box<dyn Error>> {
         let supported = admitted_snapshot(&supported_stationxml())?;
         let sensitivity_only = admitted_snapshot(&sensitivity_only_stationxml())?;
-        let first = normalized_record(&supported, 3, 0, vec![1.0; 40], 11)?;
-        let unavailable = normalized_record(&sensitivity_only, 3, 400_000_000, vec![1.0; 40], 12)?;
+        // Two complete windows, one per second. A forty-sample record covers
+        // forty of a hundred window samples under ADR-0034 and never reaches
+        // the resampler, so there would be no state to clear.
+        let first = normalized_record(&supported, 3, 0, vec![1.0; 100], 11)?;
+        let unavailable = normalized_record(&sensitivity_only, 4, 0, vec![1.0; 100], 12)?;
         let mut assembler = assembler()?;
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);

@@ -678,7 +678,10 @@ mod tests {
     #[test]
     fn emits_one_typed_frame_with_complete_product_lineage() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("CHN01")?;
-        let waveform = source_waveform(200);
+        // One window's worth. ADR-0034 makes a two-hundred-sample record cover
+        // two windows and so emit two frames, and this test is about what one
+        // frame carries, not about how a record is cut.
+        let waveform = source_waveform(100);
         let clock = ScriptedClock::new(
             [0_u64, 1, 2, 3, 4, 5, 6, 9]
                 .into_iter()
@@ -862,7 +865,10 @@ mod tests {
     #[test]
     fn processing_duration_uses_the_injected_monotonic_clock() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("CHN01")?;
-        let waveform = source_waveform(200);
+        // One window's worth. ADR-0034 makes a two-hundred-sample record cover
+        // two windows and so emit two frames, and this test is about what one
+        // frame carries, not about how a record is cut.
+        let waveform = source_waveform(100);
         let ingest_clock = manual_clock()?;
         let mut pipeline = DetectorInputPipeline::new(config(4_096)?);
 

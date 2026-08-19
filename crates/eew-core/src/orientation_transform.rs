@@ -363,9 +363,6 @@ pub enum CanonicalOrientationUnavailableReason {
         observed: usize,
         required: usize,
     },
-    DuplicateCanonicalSource {
-        canonical_source: String,
-    },
     InputResamplingUnavailable {
         canonical_source: String,
         detail: ResamplingUnavailableReason,
@@ -795,20 +792,11 @@ impl CanonicalOrientationAnalyzer {
             );
         }
         let mut sources = BTreeSet::new();
+        // No duplicate-source check: component assembly groups by canonical
+        // source, so a window reaching here carries each source once by
+        // construction (ADR-0034).
         for index in &order {
-            let source = &summary.channels[*index].canonical_source;
-            if !sources.insert(source.as_str()) {
-                return self.unavailable(
-                    summary,
-                    input_components,
-                    upstream_reset_channels,
-                    input_sample_total,
-                    CanonicalOrientationUnavailableReason::DuplicateCanonicalSource {
-                        canonical_source: source.clone(),
-                    },
-                    None,
-                );
-            }
+            sources.insert(summary.channels[*index].canonical_source.as_str());
         }
 
         let position_mismatches = summary
@@ -1263,9 +1251,8 @@ fn validate_summary_linkage(
         || channel_summary.canonical_source != component.normalization.canonical_source
         || correction.capture_record_id != component.normalization.capture_record_id
         || correction.canonical_source != component.normalization.canonical_source
-        || channel_summary.input_record_start_utc != component.normalization.record_start_utc
-        || channel_summary.input_record_end_exclusive_utc
-            != component.normalization.record_end_exclusive_utc
+        || channel_summary.input_record_start_utc != component.window_start_utc
+        || channel_summary.input_record_end_exclusive_utc != component.window_end_exclusive_utc
     {
         return Err(CanonicalOrientationError::WindowSummaryMismatch);
     }
