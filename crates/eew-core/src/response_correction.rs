@@ -23,8 +23,8 @@ use crate::{
     AssembledComponentWindow, CausalPassbandConfig, CausalPassbandDesign, ComponentRecordSummary,
     HealthAssessedComponentWindowSummary, HealthUseRecommendation, InstrumentSensitivityBasis,
     MetadataContinuity, NonPhysicalReason, NormalizedWaveformRecord, PhysicalSampleState,
-    PhysicalUnit, RateContinuity, SampleContinuity, SecondOrderSectionCoefficients,
-    SessionContinuity, WaveformHealthLevel,
+    PhysicalUnit, RateContinuity, ResponseContinuity, SampleContinuity,
+    SecondOrderSectionCoefficients, SessionContinuity, WaveformHealthLevel,
 };
 
 pub const CAUSAL_RESPONSE_CORRECTION_IDENTITY: &str =
@@ -92,6 +92,9 @@ pub struct CausalResponseCorrectionFrequencyResponse {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ResponseCorrectionUnavailableReason {
+    ComponentProcessingBasisUnavailable {
+        reset_count: usize,
+    },
     PhysicalInputUnavailable {
         detail: NonPhysicalReason,
     },
@@ -494,11 +497,13 @@ pub enum ResponseCorrectionResetReason {
     ConflictingDuplicateSource,
     MetadataEpochChanged,
     MetadataSnapshotChanged,
+    ResponseChanged,
     SampleRateChanged,
     ExactDesignChanged,
     TransportSessionChanged,
     PhysicalInputUnavailable,
     CorrectionUnavailable,
+    ComponentProcessingBasisReset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -951,9 +956,37 @@ impl CausalResponseCorrectionAnalyzer {
         let (mut continuity, reset_existing) =
             correction_continuity(component, self.streams.get(&key), sample_rate_hz);
 
+        if !channel.continuous_processing_eligible() {
+            if had_state {
+                self.clear_unavailable_state(
+                    &key,
+                    true,
+                    &mut continuity,
+                    ResponseCorrectionResetReason::ComponentProcessingBasisReset,
+                )?;
+            } else {
+                continuity = append_reset_reason(
+                    continuity,
+                    ResponseCorrectionResetReason::ComponentProcessingBasisReset,
+                );
+            }
+            bump(&mut self.counters.input_records)?;
+            bump(&mut self.counters.unavailable_records)?;
+            return Ok(unavailable_channel(
+                record,
+                health,
+                continuity,
+                ResponseCorrectionUnavailableReason::ComponentProcessingBasisUnavailable {
+                    reset_count: channel.processing().reset_reasons.len(),
+                },
+                None,
+                None,
+            ));
+        }
+
         // The channel's samples for *this window*, across however many records
-        // contributed to it; the unit and basis come from the representative,
-        // which every contributor shares by group key. A channel whose
+        // contributed to it. Component assembly has already proven that every
+        // contributor shares one continuous timing and response basis. A channel whose
         // representative is physical but one of whose later records is not has
         // no window to correct, and that is an unavailable window rather than a
         // disagreement between summaries: on a real archive it happens whenever
@@ -1421,6 +1454,10 @@ fn correction_continuity(
             )
             && matches!(component.rate_continuity, RateContinuity::FirstObserved)
             && matches!(
+                component.response_continuity,
+                ResponseContinuity::FirstObserved
+            )
+            && matches!(
                 component.session_continuity,
                 SessionContinuity::FirstObserved
             );
@@ -1475,6 +1512,15 @@ fn correction_continuity(
             reasons.push(ResponseCorrectionResetReason::SampleRateChanged);
         }
     }
+    match component.response_continuity {
+        ResponseContinuity::FirstObserved => {
+            reasons.push(ResponseCorrectionResetReason::AssemblerFirstObservation);
+        }
+        ResponseContinuity::Unchanged => {}
+        ResponseContinuity::Changed { .. } => {
+            reasons.push(ResponseCorrectionResetReason::ResponseChanged);
+        }
+    }
     if previous.design.sample_rate_hz.to_bits() != current_rate_hz.to_bits() {
         reasons.push(ResponseCorrectionResetReason::ExactDesignChanged);
     }
@@ -1524,11 +1570,13 @@ fn reset_reason_order(reason: &ResponseCorrectionResetReason) -> u8 {
         ResponseCorrectionResetReason::ConflictingDuplicateSource => 4,
         ResponseCorrectionResetReason::MetadataEpochChanged => 5,
         ResponseCorrectionResetReason::MetadataSnapshotChanged => 6,
-        ResponseCorrectionResetReason::SampleRateChanged => 7,
-        ResponseCorrectionResetReason::ExactDesignChanged => 8,
-        ResponseCorrectionResetReason::TransportSessionChanged => 9,
-        ResponseCorrectionResetReason::PhysicalInputUnavailable => 10,
-        ResponseCorrectionResetReason::CorrectionUnavailable => 11,
+        ResponseCorrectionResetReason::ResponseChanged => 7,
+        ResponseCorrectionResetReason::SampleRateChanged => 8,
+        ResponseCorrectionResetReason::ExactDesignChanged => 9,
+        ResponseCorrectionResetReason::TransportSessionChanged => 10,
+        ResponseCorrectionResetReason::PhysicalInputUnavailable => 11,
+        ResponseCorrectionResetReason::CorrectionUnavailable => 12,
+        ResponseCorrectionResetReason::ComponentProcessingBasisReset => 13,
     }
 }
 

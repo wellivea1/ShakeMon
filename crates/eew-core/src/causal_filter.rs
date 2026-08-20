@@ -16,8 +16,8 @@ use thiserror::Error;
 use crate::{
     AssembledComponentWindow, ComponentRecordSummary, HealthAssessedComponentWindowSummary,
     HealthUseRecommendation, InstrumentSensitivityBasis, MetadataContinuity, NonPhysicalReason,
-    NormalizedWaveformRecord, PhysicalSampleState, PhysicalUnit, RateContinuity, SampleContinuity,
-    SessionContinuity, WaveformHealthLevel,
+    NormalizedWaveformRecord, PhysicalSampleState, PhysicalUnit, RateContinuity,
+    ResponseContinuity, SampleContinuity, SessionContinuity, WaveformHealthLevel,
 };
 
 pub const CAUSAL_PASSBAND_FILTER_IDENTITY: &str = "eew-core/causal-butterworth-passband/1";
@@ -350,6 +350,9 @@ fn section_response(
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PassbandUnavailableReason {
+    ComponentProcessingBasisUnavailable {
+        reset_count: usize,
+    },
     /// Some of the channel's contributing records carry no physical samples.
     ///
     /// A channel reaches a window through one or more records (ADR-0034). If
@@ -382,11 +385,13 @@ pub enum PassbandResetReason {
     ConflictingDuplicateSource,
     MetadataEpochChanged,
     MetadataSnapshotChanged,
+    ResponseChanged,
     SampleRateChanged,
     ExactCoefficientRateChanged,
     TransportSessionChanged,
     PhysicalInputUnavailable,
     PassbandUnavailable,
+    ComponentProcessingBasisReset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -832,9 +837,38 @@ impl CausalPassbandAnalyzer {
         let (mut continuity, reset_existing) =
             filter_continuity(component, self.streams.get(&key), sample_rate_hz);
 
+        if !channel.continuous_processing_eligible() {
+            if had_state {
+                self.streams.remove(&key);
+                continuity = append_reset_reason(
+                    continuity,
+                    PassbandResetReason::ComponentProcessingBasisReset,
+                );
+                bump(&mut self.counters.state_resets)?;
+            } else {
+                continuity = append_reset_reason(
+                    continuity,
+                    PassbandResetReason::ComponentProcessingBasisReset,
+                );
+            }
+            bump(&mut self.counters.input_records)?;
+            bump(&mut self.counters.unavailable_records)?;
+            return Ok(unavailable_channel(
+                record,
+                health,
+                continuity,
+                PassbandUnavailableReason::ComponentProcessingBasisUnavailable {
+                    reset_count: channel.processing().reset_reasons.len(),
+                },
+                None,
+                None,
+            ));
+        }
+
         // The channel's samples for *this window*, concatenated across however
-        // many records contributed to it. The unit and basis come from the
-        // representative record, which every contributor shares by group key.
+        // many records contributed to it. Component assembly has already
+        // proven that no timing, metadata, response, rate, session, or encoding
+        // reset lies inside the materialized interval.
         let window_values = channel.physical_values();
         let physical = match (record.physical(), &window_values) {
             (PhysicalSampleState::Available(samples), Some(_)) => samples,
@@ -1111,6 +1145,10 @@ fn filter_continuity(
             )
             && matches!(component.rate_continuity, RateContinuity::FirstObserved)
             && matches!(
+                component.response_continuity,
+                ResponseContinuity::FirstObserved
+            )
+            && matches!(
                 component.session_continuity,
                 SessionContinuity::FirstObserved
             );
@@ -1166,6 +1204,15 @@ fn filter_continuity(
             reasons.push(PassbandResetReason::SampleRateChanged);
         }
     }
+    match component.response_continuity {
+        ResponseContinuity::FirstObserved => {
+            reasons.push(PassbandResetReason::AssemblerFirstObservation);
+        }
+        ResponseContinuity::Unchanged => {}
+        ResponseContinuity::Changed { .. } => {
+            reasons.push(PassbandResetReason::ResponseChanged);
+        }
+    }
     if previous.design.sample_rate_hz.to_bits() != current_rate_hz.to_bits() {
         reasons.push(PassbandResetReason::ExactCoefficientRateChanged);
     }
@@ -1215,11 +1262,13 @@ fn reset_reason_order(reason: &PassbandResetReason) -> u8 {
         PassbandResetReason::ConflictingDuplicateSource => 4,
         PassbandResetReason::MetadataEpochChanged => 5,
         PassbandResetReason::MetadataSnapshotChanged => 6,
-        PassbandResetReason::SampleRateChanged => 7,
-        PassbandResetReason::ExactCoefficientRateChanged => 8,
-        PassbandResetReason::TransportSessionChanged => 9,
-        PassbandResetReason::PhysicalInputUnavailable => 10,
-        PassbandResetReason::PassbandUnavailable => 11,
+        PassbandResetReason::ResponseChanged => 7,
+        PassbandResetReason::SampleRateChanged => 8,
+        PassbandResetReason::ExactCoefficientRateChanged => 9,
+        PassbandResetReason::TransportSessionChanged => 10,
+        PassbandResetReason::PhysicalInputUnavailable => 11,
+        PassbandResetReason::PassbandUnavailable => 12,
+        PassbandResetReason::ComponentProcessingBasisReset => 13,
     }
 }
 

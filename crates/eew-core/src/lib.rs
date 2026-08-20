@@ -85,12 +85,14 @@ pub use component_coherence::{
 pub use components::{
     AssembledComponentWindow, AssembledComponentWindowSummary, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
-    ComponentChannelWindow, ComponentEligibility, ComponentEmissionReason, ComponentGroupKey,
-    ComponentIngestResult, ComponentInputDisposition, ComponentInputObservation,
-    ComponentOrientationClass, ComponentQualityReason, ComponentRecordSummary,
-    ComponentSampleSlice, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS, MAX_COMPONENT_RECORDS_PER_WINDOW,
-    MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity, RateContinuity, SampleContinuity,
-    SessionContinuity,
+    ComponentChannelProcessingSummary, ComponentChannelWindow, ComponentEligibility,
+    ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult, ComponentInputDisposition,
+    ComponentInputObservation, ComponentOrientationClass, ComponentProcessingResetReason,
+    ComponentQualityReason, ComponentRecordSummary, ComponentSampleSlice,
+    ComponentSliceBoundarySummary, ComponentSliceTimingObservation, ComponentTimingAlignment,
+    ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
+    MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
+    RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity,
 };
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
@@ -197,8 +199,9 @@ pub use waveform_health::{
     HealthAssessedComponentWindowSummary, HealthContinuity, HealthResetReason,
     HealthUseRecommendation, MAX_SPIKE_WINDOW_SAMPLES, NoiseUnavailableReason,
     RailUnavailableReason, RepeatedRailAssessment, StationWaveformHealthSummary, StuckAssessment,
-    WAVEFORM_HEALTH_ANALYZER_IDENTITY, WaveformHealthAnalyzer, WaveformHealthConfig,
-    WaveformHealthError, WaveformHealthLevel, WaveformHealthReason, WaveformHealthStatistics,
+    WAVEFORM_HEALTH_ANALYZER_IDENTITY, WaveformHealthAnalyzer, WaveformHealthAvailability,
+    WaveformHealthConfig, WaveformHealthError, WaveformHealthLevel, WaveformHealthReason,
+    WaveformHealthStatistics, WaveformHealthUnavailableReason,
 };
 
 /// Stable machine-readable identifier for the currently authorized release stage.

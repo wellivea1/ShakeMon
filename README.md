@@ -208,6 +208,8 @@ cargo run -p eewctl -- --json waveform assemble \
   --max-records 10000 \
   --max-span-seconds 3600 \
   --max-pending-records 4096 \
+  --max-pending-windows 4096 \
+  --max-windows-per-record 64 \
   --filter-high-pass-hz 0.5 \
   --filter-low-pass-hz 20 \
   --filter-warmup-millis 1000 \
@@ -232,9 +234,29 @@ session-change continuity; complete or incomplete component sets; vertical,
 horizontal, oblique, and non-orthogonal geometry; and eligible, degraded, or
 ineligible windows with structured reasons. Missing components never block an
 unrelated station. Pending records, tracked groups/streams, recent duplicate
-IDs, input count, and capture span are bounded.
+IDs, retained windows, per-record window fan-out, input count, and capture span
+are bounded.
 
-Assembly output schema version 8 also applies bounded causal digital-health
+One-second windows use a timing basis selected from the complete pending
+evidence, independent of network arrival order: one causally first vote per
+channel selects the modal exact rate, then the finest timestamp representation
+and deterministic evidence tie-breakers select the phase. Every slice retains
+its encoded phase, precision basis, raw signed residual, allowance, and
+alignment verdict. Finalization is keyed by the window ordinal, so a later
+record cannot reopen the same second merely by encoding a slightly different
+phase. Residuals within representational precision remain usable; residuals
+outside it, or ambiguous at half a sample period, make continuous materialization
+unavailable without discarding the source records.
+
+Every record boundary inside a channel window separately reports sample,
+metadata epoch/snapshot, response, sample-rate, transport-session, and encoding
+continuity. A reset of any processing basis prevents digital or physical slices
+from being treated as one continuous run. Waveform health and correction return
+typed unavailable results and clear prior causal state; they do not turn this
+data condition into a pipeline-poisoning structural error. Snapshot changes are
+also isolated by the component-group key and cannot be silently mixed.
+
+Assembly output schema version 9 also applies bounded causal digital-health
 checks without changing the retained records. For miniSEED 2 it exposes the
 datalogger's amplifier-saturation, digitizer-clipping, spike, and questionable-
 time flags; miniSEED 3 reports those legacy flags as unavailable. Integer
