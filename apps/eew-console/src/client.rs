@@ -77,7 +77,7 @@ impl Connection {
 ///
 /// Named for what the user meant rather than for the command that carries it,
 /// so a panel does not have to know the protocol to offer a button.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
     Play,
     Pause,
@@ -92,6 +92,17 @@ pub enum Request {
     Reset,
     /// Ask for a fresh coherent snapshot after a gap.
     Resnapshot,
+    /// Ask for one channel's waveform over an explicit range.
+    ///
+    /// The range is explicit rather than implied by the current view, so a
+    /// request means the same thing whatever the console is showing when the
+    /// answer arrives.
+    Viewport {
+        canonical_source: String,
+        start_unix_nanos: i64,
+        end_exclusive_unix_nanos: i64,
+        maximum_points: u32,
+    },
 }
 
 /// The state a frame reads. Replaced whole, never edited in place.
@@ -488,6 +499,9 @@ fn build_command(
     service_instance_id: &OpaqueId,
     stream_epoch: &OpaqueId,
 ) -> Result<Command, String> {
+    let identity = |value: String| {
+        OpaqueId::new("console identifier", value).map_err(|error| error.to_string())
+    };
     let (command_type, arguments) = match request {
         Request::Play => (CommandType::Play, CommandArguments::default()),
         Request::Pause => (CommandType::Pause, CommandArguments::default()),
@@ -507,9 +521,25 @@ fn build_command(
         ),
         Request::Reset => (CommandType::Reset, CommandArguments::default()),
         Request::Resnapshot => (CommandType::RequestResnapshot, CommandArguments::default()),
-    };
-    let identity = |value: String| {
-        OpaqueId::new("console identifier", value).map_err(|error| error.to_string())
+        Request::Viewport {
+            canonical_source,
+            start_unix_nanos,
+            end_exclusive_unix_nanos,
+            maximum_points,
+        } => (
+            CommandType::RequestWaveformViewport,
+            CommandArguments {
+                viewport: Some(eew_protocol::WaveformViewportRequest {
+                    request_id: identity(format!("viewport.{counter}"))?,
+                    canonical_source,
+                    representation: eew_protocol::WaveformRepresentation::RawCounts,
+                    start_utc: timestamp(start_unix_nanos)?,
+                    end_utc: timestamp(end_exclusive_unix_nanos)?,
+                    maximum_points,
+                }),
+                ..CommandArguments::default()
+            },
+        ),
     };
     Ok(Command {
         schema_version: COMMAND_SCHEMA.to_owned(),
@@ -524,6 +554,13 @@ fn build_command(
         command_type,
         arguments,
     })
+}
+
+/// A protocol timestamp from whole nanoseconds.
+fn timestamp(unix_nanos: i64) -> Result<ProtocolTimestamp, String> {
+    eew_domain::UtcTimestamp::from_unix_nanos(unix_nanos)
+        .map(ProtocolTimestamp::from_utc)
+        .map_err(|error| error.to_string())
 }
 
 const fn client_limits() -> Limits {

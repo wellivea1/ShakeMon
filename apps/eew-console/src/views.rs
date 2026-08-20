@@ -34,14 +34,22 @@ pub enum View {
     Products,
     /// Every station observation as a table.
     Stations,
+    /// Component traces from the open session.
+    Waveforms,
     /// Product lineage and identities.
     Provenance,
 }
 
 impl View {
     /// Every destination, in rail order.
-    pub const fn all() -> [Self; 4] {
-        [Self::Map, Self::Products, Self::Stations, Self::Provenance]
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Map,
+            Self::Products,
+            Self::Stations,
+            Self::Waveforms,
+            Self::Provenance,
+        ]
     }
 
     /// The label under the glyph.
@@ -50,6 +58,7 @@ impl View {
             Self::Map => "Map",
             Self::Products => "Products",
             Self::Stations => "Stations",
+            Self::Waveforms => "Waveforms",
             Self::Provenance => "Lineage",
         }
     }
@@ -163,6 +172,20 @@ fn glyph(painter: &egui::Painter, view: View, centre: egui::Pos2, tint: eew_viz:
                 egui::Color32::TRANSPARENT,
                 stroke,
             ));
+        }
+        View::Waveforms => {
+            // A trace: what the view draws. Geometry rather than a glyph,
+            // because a bundled text font has no icon set and a missing
+            // character box is worse than no icon at all.
+            let mut previous = egui::pos2(centre.x - size, centre.y);
+            for (step, height) in [(0.4_f32, 0.3_f32), (0.8, -1.0), (1.2, 0.8), (2.0, 0.0)] {
+                let next = egui::pos2(
+                    centre.x - size + size * step,
+                    centre.y + size * height * 0.6,
+                );
+                painter.line_segment([previous, next], stroke);
+                previous = next;
+            }
         }
         View::Provenance => {
             // A chain of links descending: what produced what.
