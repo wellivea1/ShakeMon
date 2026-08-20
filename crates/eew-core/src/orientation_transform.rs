@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use eew_domain::{ContentHash, UtcTimestamp};
-use eew_ingest::DEFAULT_MAX_MINISEED_SAMPLES;
+use eew_ingest::{DEFAULT_MAX_MINISEED_SAMPLES, TimingPrecisionBasis};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -42,6 +42,31 @@ pub const ORIENTATION_SOLVE_RELATIVE_RESIDUAL_TOLERANCE: f64 = 1.0e-12;
 pub const ORIENTATION_DIRECTION_COSINE_SNAP_TOLERANCE: f64 = 1.0e-15;
 /// Compiled per-axis sample ceiling for this pointwise transform.
 pub const MAX_ORIENTATION_SAMPLES_PER_AXIS: usize = 1_048_576;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StationLocalGridIdentity {
+    input_window_index: i64,
+    input_grid_phase_nanos: i64,
+    output_grid_phase_nanos: i64,
+    timing_precision_basis: TimingPrecisionBasis,
+    timing_quantum_nanos: u64,
+    timing_basis_selection_identity: &'static str,
+    output_grid_anchor: &'static str,
+    output_timestamp_semantics: &'static str,
+}
+
+fn station_local_grid_identity(basis: &CausalResamplingBasis) -> StationLocalGridIdentity {
+    StationLocalGridIdentity {
+        input_window_index: basis.input_window_index,
+        input_grid_phase_nanos: basis.input_grid_phase_nanos,
+        output_grid_phase_nanos: basis.output_grid_phase_nanos,
+        timing_precision_basis: basis.timing_precision_basis,
+        timing_quantum_nanos: basis.timing_quantum_nanos,
+        timing_basis_selection_identity: basis.timing_basis_selection_identity,
+        output_grid_anchor: basis.output_grid_anchor,
+        output_timestamp_semantics: basis.output_timestamp_semantics,
+    }
+}
 
 /// Caller-owned engineering bounds for one orientation analyzer.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -986,22 +1011,8 @@ impl CanonicalOrientationAnalyzer {
             }
             if &observed.resampled.basis().design != reference_design
                 || observed.resampled.basis().config != reference.resampled.basis().config
-                || observed.resampled.basis().input_window_index
-                    != reference.resampled.basis().input_window_index
-                || observed.resampled.basis().input_grid_phase_nanos
-                    != reference.resampled.basis().input_grid_phase_nanos
-                || observed.resampled.basis().output_grid_phase_nanos
-                    != reference.resampled.basis().output_grid_phase_nanos
-                || observed.resampled.basis().timing_precision_basis
-                    != reference.resampled.basis().timing_precision_basis
-                || observed.resampled.basis().timing_quantum_nanos
-                    != reference.resampled.basis().timing_quantum_nanos
-                || observed.resampled.basis().timing_basis_selection_identity
-                    != reference.resampled.basis().timing_basis_selection_identity
-                || observed.resampled.basis().output_grid_anchor
-                    != reference.resampled.basis().output_grid_anchor
-                || observed.resampled.basis().output_timestamp_semantics
-                    != reference.resampled.basis().output_timestamp_semantics
+                || station_local_grid_identity(observed.resampled.basis())
+                    != station_local_grid_identity(reference.resampled.basis())
             {
                 return self.unavailable(
                     summary,
@@ -1701,4 +1712,39 @@ fn bump_by(counter: &mut u64, amount: usize) -> Result<(), CanonicalOrientationE
         .checked_add(amount)
         .ok_or(CanonicalOrientationError::CounterOverflow)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod station_local_grid_tests {
+    use super::*;
+
+    #[test]
+    fn phase_and_precision_disagreement_change_the_orientation_grid_identity() {
+        let reference = StationLocalGridIdentity {
+            input_window_index: 1_484_006_400,
+            input_grid_phase_nanos: 8_393_000,
+            output_grid_phase_nanos: 8_393_000,
+            timing_precision_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
+            timing_quantum_nanos: 1_000,
+            timing_basis_selection_identity: "eew.component-window-timing-basis/1",
+            output_grid_anchor: "selected_component_window_timing_basis_phase",
+            output_timestamp_semantics: "selected_component_window_phase_at_causal_computation_with_reported_signal_group_delay",
+        };
+        assert_eq!(reference, reference);
+        assert_ne!(
+            reference,
+            StationLocalGridIdentity {
+                output_grid_phase_nanos: 8_394_000,
+                ..reference
+            }
+        );
+        assert_ne!(
+            reference,
+            StationLocalGridIdentity {
+                timing_precision_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
+                timing_quantum_nanos: 1,
+                ..reference
+            }
+        );
+    }
 }
