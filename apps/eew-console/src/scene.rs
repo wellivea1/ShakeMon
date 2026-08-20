@@ -1,0 +1,218 @@
+//! Drawing what the backend published.
+//!
+//! The rendering half of what used to be `scenario.rs`. The other half — every
+//! product constructor — moved to the backend, and this kept the drawing code
+//! unchanged. That is the shape of the cutover: the console did not need new
+//! drawing to stop being a producer, it needed to stop having the inputs.
+//!
+//! Every function here takes a [`Projected`] and a replay position, both of
+//! which came from the backend. None of them computes a scientific value.
+
+use eew_products::arrival::Phase;
+use eew_viz::{
+    inspect::{Hold, Inspection, Subject, probe},
+    layers::{Layer, LayerSet},
+    layout::Rect,
+    map::{
+        FieldOptions, Projection, ScaleBar, push_arrival_band, push_arrival_front, push_graticule,
+        push_ground_motion_grid, push_pin, push_rupture, push_scale_bar, push_stations,
+    },
+    ramp::Measure,
+    raster::{Point, Scene},
+    tokens::neutral,
+};
+
+use crate::projection::Projected;
+
+/// The bundled demo's name, as the inspector labels it.
+///
+/// The console no longer builds the scenario, so this is what it calls whatever
+/// the backend is replaying until the backend names it in a product of its own.
+pub const REPLAY_LABEL: &str = "Backend replay";
+
+/// Where the pointer is looking, and whether that look is held.
+pub struct Focus {
+    pub point: Point,
+    pub hold: Hold,
+}
+
+/// Converts a viewport dimension into a whole pixel count.
+///
+/// Clamped to a window-sized range, so a degenerate or absurd layout produces a
+/// small frame rather than an unspecified conversion.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to [1, 16384] before conversion"
+)]
+fn pixels(value: f32) -> u32 {
+    if value.is_nan() {
+        return 1;
+    }
+    value.clamp(1.0, 16_384.0) as u32
+}
+
+/// The projection used for a viewport, when there is an extent to project.
+#[must_use]
+pub fn map_projection(projected: &Projected, viewport: Rect) -> Option<Projection> {
+    projected
+        .grid()
+        .map(|grid| Projection::for_grid(grid, viewport))
+}
+
+/// Inspects a point on the map, or reports that there is nothing to inspect.
+#[must_use]
+pub fn inspect(
+    projected: &Projected,
+    viewport: Rect,
+    clock_s: f64,
+    focus: &Focus,
+) -> Option<Inspection> {
+    let grid = projected.grid()?;
+    let projection = Projection::for_grid(grid, viewport);
+    let arrivals = projected.arrival_fields();
+    let motions = projected.motions();
+    let subject = Subject {
+        grid,
+        arrivals: &arrivals,
+        motions: &motions,
+        dominant: projected.dominant()?,
+        stations: projected.stations(),
+        hypocenter: projected.hypocenter(),
+        patches: projected.patches(),
+        clock_s,
+        scenario: REPLAY_LABEL,
+    };
+    probe(&subject, &projection, focus.point, focus.hold)
+}
+
+/// Builds the scene for one replay instant.
+///
+/// Layer order is the specification's: graticule, field, then uncertainty
+/// bands, then rupture, then fronts, then stations. Observed values sit above
+/// every modelled surface.
+#[must_use]
+pub fn build(
+    projected: &Projected,
+    viewport: Rect,
+    clock_s: f64,
+    measure: Measure,
+    layers: &LayerSet,
+    pinned: Option<(u32, u32)>,
+) -> Scene {
+    let mut scene = Scene::new(
+        pixels(viewport.width),
+        pixels(viewport.height),
+        neutral::CANVAS,
+    );
+    // Nothing geographic has arrived. An empty canvas is the honest answer:
+    // the console has been told nothing, and drawing a placeholder map would
+    // be showing an extent nobody published.
+    let Some(grid) = projected.grid() else {
+        return scene;
+    };
+    let projection = Projection::for_grid(grid, viewport);
+
+    if layers.is_on(Layer::Field)
+        && let Some(motion) = projected.dominant_motion()
+    {
+        push_ground_motion_grid(
+            &mut scene,
+            &projection,
+            motion,
+            measure,
+            &FieldOptions {
+                // The overlays are the field's own qualifications, so they are
+                // switched with the same control that asked for the field
+                // rather than living somewhere else.
+                show_extrapolation: layers.is_on(Layer::Extrapolation),
+                show_age: layers.is_on(Layer::Age),
+                ..FieldOptions::default()
+            },
+        );
+    }
+    // The graticule draws over the field, not under it. Under an opaque field
+    // it was invisible, which made a reference frame that referenced nothing.
+    if layers.is_on(Layer::Graticule) {
+        push_graticule(&mut scene, &projection, grid);
+    }
+    let arrivals = projected.arrival_fields();
+    let field_for = |phase: Phase| arrivals.iter().copied().find(|field| field.phase == phase);
+    if layers.is_on(Layer::Bands) {
+        // S before P, so the nearer front draws over the farther band.
+        for phase in [Phase::S, Phase::P] {
+            if let Some(field) = field_for(phase) {
+                push_arrival_band(&mut scene, &projection, field, clock_s);
+            }
+        }
+    }
+    if layers.is_on(Layer::Rupture) {
+        push_rupture(&mut scene, &projection, projected.patches(), clock_s);
+    }
+    for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
+        if layers.is_on(layer)
+            && let Some(field) = field_for(phase)
+        {
+            push_arrival_front(&mut scene, &projection, field, clock_s);
+        }
+    }
+    if layers.is_on(Layer::Stations) {
+        push_stations(&mut scene, &projection, projected.stations(), Some(measure));
+    }
+    // The pin is drawn last and unconditionally: it marks what the reader
+    // chose, and hiding it behind a layer toggle would let the inspector report
+    // a cell with nothing on the map pointing at it.
+    if let Some((row, column)) = pinned {
+        push_pin(&mut scene, &projection, grid, row, column);
+    }
+    if layers.is_on(Layer::Graticule) {
+        // Last, and in a corner: the bar states the map's scale and must never
+        // be the thing a data mark happens to cover.
+        push_scale_bar(&mut scene, &projection, grid);
+    }
+    scene
+}
+
+/// The scale bar the map draws, so the caller can label it.
+#[must_use]
+pub fn scale_bar(projected: &Projected, viewport: Rect) -> Option<ScaleBar> {
+    let grid = projected.grid()?;
+    let mut discard = Scene::new(1, 1, neutral::CANVAS);
+    push_scale_bar(&mut discard, &Projection::for_grid(grid, viewport), grid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build, map_projection, pixels, scale_bar};
+    use crate::projection::Projected;
+    use eew_viz::{layers::LayerSet, layout::Rect, ramp::Measure};
+
+    #[test]
+    fn a_console_with_nothing_published_draws_an_empty_canvas() {
+        let projected = Projected::default();
+        let viewport = Rect::new(0.0, 0.0, 320.0, 240.0);
+        let scene = build(
+            &projected,
+            viewport,
+            0.0,
+            Measure::Pga,
+            &LayerSet::default(),
+            None,
+        );
+        // Sized, and empty. A placeholder map would be an extent nobody
+        // published, drawn as though somebody had.
+        assert_eq!(scene.width(), 320);
+        assert_eq!(scene.height(), 240);
+        assert!(map_projection(&projected, viewport).is_none());
+        assert!(scale_bar(&projected, viewport).is_none());
+    }
+
+    #[test]
+    fn a_degenerate_viewport_produces_a_small_frame_rather_than_a_bad_conversion() {
+        assert_eq!(pixels(f32::NAN), 1);
+        assert_eq!(pixels(-40.0), 1);
+        assert_eq!(pixels(0.4), 1);
+        assert_eq!(pixels(1_000_000.0), 16_384);
+        assert_eq!(pixels(640.0), 640);
+    }
+}

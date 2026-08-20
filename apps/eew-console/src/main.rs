@@ -13,10 +13,12 @@
 #![forbid(unsafe_code)]
 
 mod a11y;
+mod client;
 mod glyphs;
 mod paint;
 mod panels;
-mod scenario;
+mod projection;
+mod scene;
 mod theme;
 mod views;
 
@@ -191,15 +193,75 @@ enum SideTab {
     Legend,
 }
 
+/// Seconds to whole nanoseconds, bounded and non-negative.
+///
+/// One conversion in one place. Replay positions cross from a float the UI
+/// works in to the integer nanoseconds the protocol carries, and doing that
+/// inline at each call site is how a negative position or an overflowed
+/// duration eventually reaches the wire.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to [0, SECONDS_PER_HOUR] before conversion"
+)]
+fn nanos(seconds: f64) -> u64 {
+    if !seconds.is_finite() {
+        return 0;
+    }
+    (seconds.clamp(0.0, SECONDS_PER_HOUR) * 1.0e9).round() as u64
+}
+
+/// The largest replay position the console will ask for, in nanoseconds.
+///
+/// An hour. Seeking past the end of a replay is answered by the backend
+/// clamping to its own duration, which is one round trip instead of a duration
+/// this process would have to learn and then keep in step with.
+const SECONDS_PER_HOUR: f64 = 3_600.0;
+
+/// The span the transport scrubber covers, in seconds.
+///
+/// Presentation only. The backend owns where the replay actually ends, and the
+/// scrubber's extent is a control affordance rather than a claim about it.
+const REPLAY_WINDOW_S: f64 = 40.0;
+
+/// Where the console looks for its backend.
+///
+/// The platform-local endpoint from ADR-0036, overridable for a developer
+/// running a second daemon. There is no network default: a console that could
+/// be pointed at a host would be a console that could be pointed at the wrong
+/// one.
+fn backend_endpoint() -> String {
+    std::env::var("EEW_BACKEND_ENDPOINT").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            r"\\.\pipe\eew-local-client".to_owned()
+        } else {
+            "/tmp/eew-local-client.sock".to_owned()
+        }
+    })
+}
+
 /// Console state.
+///
+/// Split deliberately. The first three fields are the backend's answer to
+/// "what is true", copied per frame and never written here. Everything after
+/// them is presentation, which the backend has no opinion about.
+///
+/// The old `scenario`, `clock_s`, and `playing` fields are gone rather than
+/// kept behind a compatibility path. A console that could still advance its own
+/// clock would drift from the backend the moment one of them stalled, and the
+/// drift would be invisible because both would look like they were working.
 struct Console {
-    /// The bundled deterministic scenario. Built once: it is a fixture, not a
-    /// live product stream.
-    scenario: scenario::Bundled,
-    /// Replay position in seconds.
-    clock_s: f64,
-    /// Whether the replay clock is advancing.
-    playing: bool,
+    /// The connection to the backend.
+    client: client::BackendClient,
+    /// What the backend last said, as of this frame.
+    backend: client::BackendView,
+    /// That state, projected into the products the scene builder draws.
+    projected: projection::Projected,
+    /// Whether a recovery has already been asked for on this interruption.
+    ///
+    /// One request per interruption, not one per frame: a console that asked
+    /// sixty times a second would turn a recoverable gap into a flood.
+    recovery_requested: bool,
     /// Which destination the rail has selected.
     view: View,
     /// Which side pane is showing.
@@ -223,9 +285,10 @@ struct Console {
 impl Default for Console {
     fn default() -> Self {
         Self {
-            scenario: scenario::Bundled::build(),
-            clock_s: 0.0,
-            playing: false,
+            client: client::BackendClient::connect(backend_endpoint()),
+            backend: client::BackendView::default(),
+            projected: projection::Projected::default(),
+            recovery_requested: false,
             view: View::Map,
             tab: SideTab::Layers,
             inspector_visible: true,
@@ -245,26 +308,51 @@ impl Console {
         Surface::Field(self.measure)
     }
 
+    /// Replay position, or zero while the backend has not said.
+    ///
+    /// Zero is what the renderer draws before anything is known. It is not
+    /// presented as a position: the transport strip reads the backend view
+    /// directly and shows that there is none.
+    fn clock_s(&self) -> f64 {
+        self.backend.position_s().unwrap_or(0.0)
+    }
+
     /// Builds the current inspection, preferring a held target over a hover.
     fn inspection(&self) -> Option<Inspection> {
         let focus = match (self.pinned, self.hovered) {
-            (Some((_, _, point)), _) => scenario::Focus {
+            (Some((_, _, point)), _) => scene::Focus {
                 point,
                 hold: Hold::Pinned,
             },
-            (None, Some(point)) => scenario::Focus {
+            (None, Some(point)) => scene::Focus {
                 point,
                 hold: Hold::Hovering,
             },
             (None, None) => return None,
         };
-        self.scenario
-            .inspect(self.map_viewport, self.clock_s, focus)
+        scene::inspect(&self.projected, self.map_viewport, self.clock_s(), &focus)
     }
 
-    fn step(&mut self, delta: f64) {
-        self.playing = false;
-        self.clock_s = (self.clock_s + delta).clamp(0.0, scenario::DURATION_S);
+    /// Asks the backend to move, in whole nanoseconds.
+    ///
+    /// The console does not move the clock and then tell the backend. It asks,
+    /// and draws what comes back -- which is why a rejected or dropped request
+    /// leaves the view where it was rather than somewhere only this process
+    /// believes in.
+    fn step(&mut self, delta_s: f64) {
+        let step_ns = nanos(delta_s.abs());
+        if step_ns == 0 {
+            return;
+        }
+        if delta_s >= 0.0 {
+            self.client.request(client::Request::StepForward(step_ns));
+        } else {
+            // Backwards is a seek, because only the backend knows where the
+            // position is: subtracting locally would be computing replay time.
+            self.client.request(client::Request::SeekTo(nanos(
+                self.clock_s() - delta_s.abs(),
+            )));
+        }
     }
 
     /// Applies one action.
@@ -274,25 +362,27 @@ impl Console {
     fn apply(&mut self, action: Action) {
         match action {
             Action::PlayPause => {
-                // Restarting from the end rewinds explicitly, so the clock
-                // never appears to jump backwards on its own.
-                if !self.playing && self.clock_s >= scenario::DURATION_S {
-                    self.clock_s = 0.0;
+                // Asked, not decided. The button reflects what the backend says
+                // its clock is doing, so a request that is refused leaves the
+                // control showing the truth rather than the intent.
+                if self.backend.is_playing() {
+                    self.client.request(client::Request::Pause);
+                } else {
+                    self.client.request(client::Request::Play);
                 }
-                self.playing = !self.playing;
             }
             Action::StepBackSmall => self.step(-0.1),
             Action::StepForwardSmall => self.step(0.1),
             Action::StepBackLarge => self.step(-1.0),
             Action::StepForwardLarge => self.step(1.0),
-            Action::JumpStart => {
-                self.playing = false;
-                self.clock_s = 0.0;
-            }
-            Action::JumpEnd => {
-                self.playing = false;
-                self.clock_s = scenario::DURATION_S;
-            }
+            Action::JumpStart => self.client.request(client::Request::Reset),
+            // The end of the replay is the backend's to know. Asking for a
+            // position past it is answered by clamping there, which is one
+            // round trip instead of a duration this process would have to
+            // learn and keep in step.
+            Action::JumpEnd => self
+                .client
+                .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR))),
             Action::ToggleP => self.layers.toggle(Layer::PFront),
             Action::ToggleS => self.layers.toggle(Layer::SFront),
             Action::ToggleRupture => self.layers.toggle(Layer::Rupture),
@@ -361,15 +451,52 @@ impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_keys(ctx);
 
-        if self.playing {
-            // Rendering advances the clock; it never advances a product.
-            let step = f64::from(ctx.input(|input| input.stable_dt)).min(0.1);
-            self.clock_s = (self.clock_s + step).min(scenario::DURATION_S);
-            if self.clock_s >= scenario::DURATION_S {
-                // Replay stops at the end. A silent restart would read as new
-                // activity.
-                self.playing = false;
+        // The backend's answer for this frame, taken once so every panel in it
+        // draws the same state. Reading it twice could show a status strip and
+        // a map that disagree by one delta.
+        self.backend = self.client.view();
+        self.projected = projection::Projected::from_envelopes(&self.backend.products);
+
+        // The reducer refused a delta and said what it needed. Acting on that
+        // is the console's half of the recovery: asking is how it gets told,
+        // and the alternative is sitting in "catching up" for ever.
+        if matches!(
+            self.backend.connection,
+            client::Connection::CatchingUp | client::Connection::Resnapshotting
+        ) && !self.recovery_requested
+        {
+            self.client.request(client::Request::Resnapshot);
+            self.recovery_requested = true;
+            ctx.request_repaint();
+        }
+        if self.backend.connection.is_current() {
+            self.recovery_requested = false;
+        }
+
+        // Original-time replay is this loop asking for one frame's worth of
+        // replay, sized by the backend's own rate (ADR-0036). The backend still
+        // decides where the position lands, so two runs at different frame
+        // rates reach the same positions rather than drifting apart.
+        //
+        // `may_animate` is the brake: once the backend's clock is older than
+        // the uncertainty it stated, the console stops asking rather than
+        // walking a position nobody has confirmed.
+        if self.backend.is_playing()
+            && self.backend.connection.is_current()
+            && self.backend.may_animate()
+        {
+            let frame_s = f64::from(ctx.input(|input| input.stable_dt)).clamp(0.0, 0.1);
+            if let Some(rate) = self.backend.clock.map(|clock| clock.rate) {
+                let scaled = frame_s * f64::from(rate.numerator) / f64::from(rate.denominator);
+                let step_ns = nanos(scaled);
+                if step_ns > 0 {
+                    self.client.request(client::Request::StepForward(step_ns));
+                }
             }
+        }
+        // Repaint while connected, so a delta arriving between frames is drawn
+        // rather than waiting for the next input event.
+        if self.backend.connection.is_current() {
             ctx.request_repaint();
         }
 
@@ -415,10 +542,10 @@ impl Console {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new(scenario::NAME).strong());
+                    ui.label(RichText::new(scene::REPLAY_LABEL).strong());
                     ui.add_space(rhythm::SECTION_GAP);
                     ui.label(
-                        RichText::new(eew_viz::format::replay_clock(self.clock_s))
+                        RichText::new(eew_viz::format::replay_clock(self.clock_s()))
                             .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
                             .color(paint(neutral::TEXT_SECONDARY)),
                     );
@@ -444,12 +571,17 @@ impl Console {
                     .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
             )
             .show(ctx, |ui| {
+                // The scrub position is a copy. What the user drags is a
+                // request; where the playhead actually sits is whatever the
+                // backend last reported, so a refused or lost seek shows the
+                // truth rather than the intent.
+                let mut scrub_s = self.clock_s();
                 let event = panels::transport(
                     ui,
                     panels::Transport {
-                        clock_s: &mut self.clock_s,
-                        playing: self.playing,
-                        duration_s: scenario::DURATION_S,
+                        clock_s: &mut scrub_s,
+                        playing: self.backend.is_playing(),
+                        duration_s: REPLAY_WINDOW_S,
                         caption: TRANSPORT_CAPTION,
                     },
                 );
@@ -457,8 +589,10 @@ impl Console {
                     self.apply(action);
                 }
                 if event.scrubbed {
-                    // Scrubbing pauses playback; releasing does not resume it.
-                    self.playing = false;
+                    // Scrubbing pauses first, so a drag does not race the frame
+                    // loop's steps for the same position.
+                    self.client.request(client::Request::Pause);
+                    self.client.request(client::Request::SeekTo(nanos(scrub_s)));
                 }
             });
     }
@@ -493,7 +627,7 @@ impl Console {
                     .id_salt("status_rail_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        panels::status_rail(ui, &self.scenario, self.clock_s);
+                        panels::status_rail(ui, &self.backend, &self.projected);
                     });
             });
     }
@@ -541,15 +675,26 @@ impl Console {
                             .auto_shrink([false, false])
                             .show(ui, |ui| match self.tab {
                                 SideTab::Layers => {
-                                    panels::layers(ui, &mut self.layers, self.scenario.dominant());
+                                    panels::layers(ui, &mut self.layers, self.projected.dominant());
                                 }
                                 SideTab::Legend => {
-                                    let legend = legend::legend(
-                                        self.surface(),
-                                        self.scenario.dominant(),
-                                        &self.layers,
-                                    );
-                                    panels::legend(ui, &legend);
+                                    // The legend describes what is drawn. With
+                                    // no product published there is nothing to
+                                    // describe, and an invented dominant kind
+                                    // would put a key on an empty map.
+                                    match self.projected.dominant() {
+                                        Some(dominant) => {
+                                            let legend = legend::legend(
+                                                self.surface(),
+                                                dominant,
+                                                &self.layers,
+                                            );
+                                            panels::legend(ui, &legend);
+                                        }
+                                        None => {
+                                            ui.label("No product is being drawn.");
+                                        }
+                                    }
                                 }
                             });
                     });
@@ -578,19 +723,21 @@ impl Console {
             .show(ctx, |ui| match self.view {
                 View::Map => self.map(ui),
                 View::Products => self.padded_scroll(ui, "products", |console, ui| {
+                    let clock_s = console.clock_s();
                     views::products(
                         ui,
-                        &console.scenario,
-                        console.clock_s,
+                        &console.projected,
+                        clock_s,
                         console.measure,
                         &console.layers,
                     );
                 }),
                 View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
-                    views::stations(ui, &console.scenario, console.clock_s);
+                    let clock_s = console.clock_s();
+                    views::stations(ui, &console.projected, clock_s);
                 }),
                 View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
-                    views::provenance(ui, &console.scenario);
+                    views::provenance(ui, &console.projected);
                 }),
             });
     }
@@ -625,22 +772,44 @@ impl Console {
             .hover_pos()
             .map(|position| Point::new(position.x, position.y));
         if let (true, Some(point)) = (response.clicked(), self.hovered) {
-            let projection = self.scenario.projection(self.map_viewport);
             // A click off the grid clears the pin rather than holding a cell
-            // the reader did not choose.
-            self.pinned = projection
-                .cell_at(self.scenario.grid(), point)
+            // the reader did not choose. With nothing published there is no
+            // grid at all, and every click clears.
+            self.pinned = scene::map_projection(&self.projected, self.map_viewport)
+                .zip(self.projected.grid())
+                .and_then(|(projection, grid)| projection.cell_at(grid, point))
                 .map(|(row, column)| (row, column, point));
         }
 
-        let scene = self.scenario.scene(
+        let scene = scene::build(
+            &self.projected,
             self.map_viewport,
-            self.clock_s,
+            self.clock_s(),
             self.measure,
             &self.layers,
             self.pinned.map(|(row, column, _)| (row, column)),
         );
         paint::paint_scene(ui.painter(), &scene);
+
+        // An empty canvas and a canvas with nothing on it look identical, and
+        // they mean opposite things: one is a backend that has published no
+        // geography yet, the other is a map drawn over a region where nothing
+        // is happening. The map says which.
+        if self.projected.grid().is_none() {
+            ui.painter().text(
+                available.center(),
+                egui::Align2::CENTER_CENTER,
+                match self.backend.connection {
+                    client::Connection::Compatible => {
+                        "No geographic product has been published yet."
+                    }
+                    client::Connection::Connecting => "Connecting to the backend",
+                    _ => "No backend state to draw.",
+                },
+                FontId::new(theme::BODY_PT, FontFamily::Proportional),
+                paint(neutral::TEXT_SECONDARY),
+            );
+        }
 
         // Map chrome sits above the scene: identity top-right, watermark and
         // hidden-layer notice bottom-left.
@@ -651,9 +820,11 @@ impl Console {
         );
         // Graticule and scale labels first: they belong to the frame, and a
         // chip drawn over them should win.
-        if self.layers.is_on(Layer::Graticule) {
+        if self.layers.is_on(Layer::Graticule)
+            && let Some(projection) = scene::map_projection(&self.projected, self.map_viewport)
+            && let Some(grid) = self.projected.grid()
+        {
             let painter = ui.painter_at(available);
-            let projection = self.scenario.projection(self.map_viewport);
             // Labels sit against the fitted content, not the panel edge. The
             // projection letterboxes to keep one scale on both axes, so the
             // viewport's edge is not where the data stops.
@@ -665,18 +836,22 @@ impl Console {
             panels::graticule_labels(
                 &painter,
                 &projection,
-                self.scenario.grid(),
+                grid,
                 data_rect,
                 IDENTITY_CHIP_RESERVE,
             );
-            if let Some(bar) = self.scenario.scale_bar(self.map_viewport) {
+            if let Some(bar) = scene::scale_bar(&self.projected, self.map_viewport) {
                 panels::scale_label(&painter, &bar);
             }
         }
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                panels::identity_chip(ui, self.scenario.motion(), self.measure, self.surface());
+                // No product, no chip. An identity chip with nothing behind it
+                // would name a measure and a model the console was never sent.
+                if let Some(motion) = self.projected.dominant_motion() {
+                    panels::identity_chip(ui, motion, self.measure, self.surface());
+                }
             });
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {

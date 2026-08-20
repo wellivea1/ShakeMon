@@ -1034,10 +1034,14 @@ name = "eew-console"
 version = "0.1.0"
 dependencies = [
  "accesskit",
+ "eew-backend",
  "eew-products",
+ "eew-protocol",
  "eew-viz",
  "eframe",
  "egui",
+ "serde_json",
+ "tokio",
  "ttf-parser",
  "wgpu",
 ]

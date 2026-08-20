@@ -12,7 +12,7 @@
 use crate::{
     paint::paint_scene,
     panels,
-    scenario::Bundled,
+    projection::Projected,
     theme::{self, Tone, chip, field, note, paint, section},
 };
 use eew_products::ground_motion::ProductKind;
@@ -192,7 +192,13 @@ fn glyph(painter: &egui::Painter, view: View, centre: egui::Pos2, tint: eew_viz:
 /// surface. Both exist because the two questions have different answers: a
 /// prediction and an assimilated grid can agree at the cell a reader happens
 /// to pin while disagreeing everywhere else.
-pub fn products(ui: &mut Ui, bundled: &Bundled, clock_s: f64, measure: Measure, layers: &LayerSet) {
+pub fn products(
+    ui: &mut Ui,
+    projected: &Projected,
+    clock_s: f64,
+    measure: Measure,
+    layers: &LayerSet,
+) {
     section(ui, "Surfaces by product kind");
     note(
         ui,
@@ -229,7 +235,7 @@ pub fn products(ui: &mut Ui, bundled: &Bundled, clock_s: f64, measure: Measure, 
                     egui::vec2(width, card_height + CARD_TEXT_H),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        product_card(ui, bundled, *kind, clock_s, measure, layers, card_height);
+                        product_card(ui, projected, *kind, clock_s, measure, layers, card_height);
                     },
                 );
             }
@@ -253,7 +259,7 @@ const COLUMNS: u8 = 2;
 
 fn product_card(
     ui: &mut Ui,
-    bundled: &Bundled,
+    projected: &Projected,
     kind: ProductKind,
     clock_s: f64,
     measure: Measure,
@@ -276,7 +282,7 @@ fn product_card(
         note(ui, Basis::for_product(kind).label());
         ui.add_space(rhythm::LABEL_GAP);
 
-        let Some(grid) = bundled
+        let Some(grid) = projected
             .motions()
             .into_iter()
             .find(|candidate| candidate.product_kind == kind)
@@ -311,7 +317,7 @@ fn product_card(
             egui::Sense::hover(),
         );
         let viewport = VizRect::new(rect.min.x, rect.min.y, rect.width(), rect.height());
-        let scene = bundled.scene(viewport, clock_s, measure, layers, None);
+        let scene = crate::scene::build(projected, viewport, clock_s, measure, layers, None);
         paint_scene(&ui.painter_at(rect), &scene);
 
         ui.add_space(rhythm::LABEL_GAP);
@@ -327,9 +333,9 @@ fn product_card(
 }
 
 /// Every station observation, section 8.1's observation surface.
-pub fn stations(ui: &mut Ui, bundled: &Bundled, clock_s: f64) {
+pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     section(ui, "Direct observations");
-    let stations = bundled.stations();
+    let stations = projected.stations();
     if stations.is_empty() {
         note(ui, "No station reported in this run.");
         return;
@@ -343,8 +349,19 @@ pub fn stations(ui: &mut Ui, bundled: &Bundled, clock_s: f64) {
     );
     ui.add_space(rhythm::CONTROL_GAP);
 
-    let arrival_fields = bundled.arrival_fields();
-    let projection = bundled.projection(VizRect::new(0.0, 0.0, 1.0, 1.0));
+    let arrival_fields = projected.arrival_fields();
+    // A unit viewport: this table reads cell values, and needs a projection to
+    // find them, not to draw. With nothing published there is no grid and no
+    // table, which is the same answer the map gives.
+    let Some(grid) = projected.grid() else {
+        note(ui, "No product has been published.");
+        return;
+    };
+    let projection = crate::scene::map_projection(projected, VizRect::new(0.0, 0.0, 1.0, 1.0));
+    let Some(projection) = projection else {
+        note(ui, "No product has been published.");
+        return;
+    };
 
     egui::Grid::new("station-table")
         .num_columns(7)
@@ -390,9 +407,9 @@ pub fn stations(ui: &mut Ui, bundled: &Bundled, clock_s: f64) {
                         .get(field_index)
                         .and_then(|arrival| {
                             let point = projection.project_point(&observation.location);
-                            let (row, column) = projection.cell_at(bundled.grid(), point)?;
-                            let index = (row as usize) * (bundled.grid().columns() as usize)
-                                + (column as usize);
+                            let (row, column) = projection.cell_at(grid, point)?;
+                            let index =
+                                (row as usize) * (grid.columns() as usize) + (column as usize);
                             let nominal = *arrival.nominal_s.get(index)?;
                             if !nominal.is_finite() || nominal >= f64::MAX {
                                 return None;
@@ -422,23 +439,30 @@ pub fn stations(ui: &mut Ui, bundled: &Bundled, clock_s: f64) {
 }
 
 /// Product lineage: what exists, what produced it, and under what claim.
-pub fn provenance(ui: &mut Ui, bundled: &Bundled) {
-    section(ui, "Scenario");
-    field(ui, "Name", crate::scenario::NAME);
-    field(ui, "Grid", bundled.grid().grid_id.as_str());
-    field(ui, "CRS", bundled.grid().crs.as_str());
-    field(
-        ui,
-        "Extent",
-        &format!(
-            "{} \u{2013} {}",
-            format::coordinate(bundled.grid().min_latitude_deg()),
-            format::coordinate(bundled.grid().max_latitude_deg())
-        ),
-    );
+pub fn provenance(ui: &mut Ui, projected: &Projected) {
+    section(ui, "Replay");
+    field(ui, "Name", crate::scene::REPLAY_LABEL);
+    match projected.grid() {
+        Some(grid) => {
+            field(ui, "Grid", grid.grid_id.as_str());
+            field(ui, "CRS", grid.crs.as_str());
+            field(
+                ui,
+                "Extent",
+                &format!(
+                    "{} \u{2013} {}",
+                    format::coordinate(grid.min_latitude_deg()),
+                    format::coordinate(grid.max_latitude_deg())
+                ),
+            );
+        }
+        // Lineage for products that have not arrived would be lineage for
+        // nothing.
+        None => note(ui, "No product has been published."),
+    }
 
     section(ui, "Arrival fields");
-    for arrival in bundled.arrival_fields() {
+    for arrival in projected.arrival_fields() {
         theme::card(ui, |ui| {
             ui.label(
                 RichText::new(format!("{}-PHASE", arrival.phase.label()))
@@ -456,7 +480,7 @@ pub fn provenance(ui: &mut Ui, bundled: &Bundled) {
     }
 
     section(ui, "Ground-motion products");
-    for grid in bundled.motions() {
+    for grid in projected.motions() {
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(

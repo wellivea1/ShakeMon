@@ -61,7 +61,8 @@ mod tests {
     use super::tree_of;
     use crate::{
         panels::{self, Transport},
-        scenario,
+        projection::{Projected, bundled_for_tests},
+        scene,
         views::{self, View},
     };
     use eew_viz::{
@@ -143,7 +144,7 @@ mod tests {
     /// lost its name" is the failure mode, not any particular widget.
     #[test]
     fn no_chrome_control_is_anonymous() {
-        let bundled = scenario::Bundled::build();
+        let bundled: Projected = bundled_for_tests();
         let mut layers = LayerSet::default();
         let mut view = View::Map;
         let mut clock = 7.5_f64;
@@ -156,7 +157,7 @@ mod tests {
                 Transport {
                     clock_s: &mut clock,
                     playing: false,
-                    duration_s: scenario::DURATION_S,
+                    duration_s: 40.0,
                     caption: "bundled deterministic scenario",
                 },
             );
@@ -195,7 +196,7 @@ mod tests {
     /// evidential basis that says what class of claim the layer makes.
     #[test]
     fn every_layer_row_announces_its_name_and_basis() {
-        let bundled = scenario::Bundled::build();
+        let bundled: Projected = bundled_for_tests();
         let mut layers = LayerSet::default();
         let update = tree_of(|ui| panels::layers(ui, &mut layers, bundled.dominant()));
         let found = labels(&update);
@@ -228,7 +229,7 @@ mod tests {
                 Transport {
                     clock_s: &mut clock,
                     playing: false,
-                    duration_s: scenario::DURATION_S,
+                    duration_s: 40.0,
                     caption: "bundled deterministic scenario",
                 },
             );
@@ -259,19 +260,20 @@ mod tests {
     /// is that the panel actually prints what the model carries.
     #[test]
     fn the_inspector_states_in_text_what_the_map_shows_in_pixels() {
-        let bundled = scenario::Bundled::build();
+        let bundled: Projected = bundled_for_tests();
         let viewport = eew_viz::layout::Rect::new(0.0, 0.0, 800.0, 800.0);
-        let content = bundled.projection(viewport).content();
-        let focus = scenario::Focus {
+        let content = scene::map_projection(&bundled, viewport)
+            .expect("the bundled scenario publishes an extent")
+            .content();
+        let focus = scene::Focus {
             point: eew_viz::raster::Point::new(
                 content.x + content.width * 0.42,
                 content.y + content.height * 0.46,
             ),
             hold: Hold::Pinned,
         };
-        let inspection = bundled
-            .inspect(viewport, 7.5, focus)
-            .expect("a point inside the grid");
+        let inspection =
+            scene::inspect(&bundled, viewport, 7.5, &focus).expect("a point inside the grid");
 
         let update = tree_of(|ui| panels::inspector(ui, Some(&inspection), Measure::Pga));
         let text = readable(&update);
@@ -298,7 +300,13 @@ mod tests {
         // printing headings alone.
         assert!(text.contains(&inspection.target.cell_id().to_lowercase()));
         assert!(
-            text.contains(&bundled.motion().product_id.to_lowercase()),
+            text.contains(
+                &bundled
+                    .dominant_motion()
+                    .expect("the bundled scenario publishes a product")
+                    .product_id
+                    .to_lowercase()
+            ),
             "the dominant product's id must be inspectable"
         );
         // Section 2.5: every kind is listed, including those that produced
@@ -366,7 +374,7 @@ mod tests {
     /// that overflowed and dropped a widget would lose its node.
     #[test]
     fn the_chrome_survives_every_supported_ui_scale() {
-        let bundled = scenario::Bundled::build();
+        let bundled: Projected = bundled_for_tests();
         let baseline = {
             let mut layers = LayerSet::default();
             let mut view = View::Map;
@@ -399,7 +407,7 @@ mod tests {
         layers: &mut LayerSet,
         view: &mut View,
         clock: &mut f64,
-        dominant: eew_products::ground_motion::ProductKind,
+        dominant: Option<eew_products::ground_motion::ProductKind>,
         scale: f32,
     ) -> usize {
         let ctx = egui::Context::default();
@@ -420,7 +428,7 @@ mod tests {
                         Transport {
                             clock_s: clock,
                             playing: false,
-                            duration_s: scenario::DURATION_S,
+                            duration_s: 40.0,
                             caption: "bundled deterministic scenario",
                         },
                     );
