@@ -11,7 +11,9 @@ description = "Headless authoritative backend: product store, replay clock, comm
 workspace = true
 
 [dependencies]
+eew-core.workspace = true
 eew-domain.workspace = true
+eew-ingest.workspace = true
 eew-products.workspace = true
 eew-protocol.workspace = true
 serde = { workspace = true }
@@ -21,4 +23,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+miniseed-rs.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+eew-domain.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

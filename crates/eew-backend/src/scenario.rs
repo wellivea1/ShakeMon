@@ -384,6 +384,79 @@ fn motion_grid(grid: &Grid, hypocenter: &GeoPoint) -> Result<GroundMotionGrid, B
     crate::demo_stations::motion(grid, hypocenter)
 }
 
+/// The product that says which historical session is open.
+///
+/// Published when a session is verified, so a console can show what it is
+/// replaying, what that material was checked against, and what it actually
+/// held. The last part matters: a session whose files verified but whose
+/// records would not admit is a session that will draw less than it promised,
+/// and the difference has to be visible rather than inferred from an empty
+/// trace.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] when an identifier is not usable.
+pub fn session_envelope(
+    producer: &ProducerIdentity,
+    origin: ProtocolTimestamp,
+    descriptor: &crate::historical::HistoricalSession,
+    records_read: usize,
+    records_refused: usize,
+) -> Result<ProductEnvelope, BackendError> {
+    envelope(
+        producer,
+        origin,
+        "session.open",
+        ProductKind::HistoricalSession,
+        crate::historical::HISTORICAL_SESSION_SCHEMA,
+        Revision::FIRST,
+        Lifecycle::Active,
+        Vec::new(),
+        serde_json::json!({
+            "schema_version": crate::historical::HISTORICAL_SESSION_SCHEMA,
+            "session_id": descriptor.session_id,
+            "evidence_class": descriptor.evidence_class,
+            "provider": descriptor.provider,
+            "endpoint": descriptor.endpoint,
+            "start_unix_nanos": descriptor.start_unix_nanos,
+            "end_exclusive_unix_nanos": descriptor.end_exclusive_unix_nanos,
+            "channels": descriptor.channels,
+            "file_count": descriptor.files.len(),
+            "records_read": records_read,
+            "records_refused": records_refused,
+            "external_reference": descriptor.external_reference,
+        }),
+    )
+}
+
+/// The product that carries one channel's waveform viewport.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] when an identifier is not usable or the viewport
+/// will not serialize.
+pub fn viewport_envelope(
+    producer: &ProducerIdentity,
+    origin: ProtocolTimestamp,
+    product_id: &str,
+    revision: Revision,
+    viewport: &crate::waveform::WaveformViewport,
+) -> Result<ProductEnvelope, BackendError> {
+    envelope(
+        producer,
+        origin,
+        product_id,
+        ProductKind::WaveformViewport,
+        crate::waveform::WAVEFORM_VIEWPORT_SCHEMA,
+        revision,
+        Lifecycle::Active,
+        vec![lineage(LineageKind::InputLedger, "session.open")?],
+        serde_json::to_value(viewport).map_err(|_| BackendError::ScenarioUnavailable {
+            part: "waveform viewport",
+        })?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BundledScenario, DURATION_NS};
