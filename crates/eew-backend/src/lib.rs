@@ -1,0 +1,86 @@
+//! The headless authoritative backend.
+//!
+//! One process owns the scientific state: the product store, the revision
+//! journal, the replay clock, and the command surface. A client connects,
+//! receives a coherent snapshot, and follows ordered deltas. It does not
+//! compute products, and it does not advance scientific time.
+//!
+//! The bundled scenario lives here rather than in the console. That is most of
+//! the point of the cutover: a console that could build its own products would
+//! be a second producer that happens to agree with the backend, and the day it
+//! stopped agreeing nothing would say so.
+//!
+//! # Claim boundary
+//!
+//! Nothing this backend publishes is a warning. The bundled scenario is a
+//! synthetic fixture, every product it emits says so, and every snapshot
+//! carries the qualification.
+
+pub mod demo_stations;
+pub mod frame;
+pub mod scenario;
+pub mod service;
+pub mod session;
+
+use eew_protocol::{IdentityError, JournalError, OpaqueId, StoreError};
+
+pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
+pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};
+pub use service::{BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION};
+pub use session::{ClientSession, Served, SessionError, client_hello};
+
+/// Why the backend could not do something.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum BackendError {
+    #[error("the bundled scenario could not build its {part}")]
+    ScenarioUnavailable { part: &'static str },
+    #[error("identity: {0}")]
+    Identity(#[from] IdentityError),
+    #[error("journal: {0}")]
+    Journal(#[from] JournalError),
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+}
+
+/// Builds one protocol identifier, naming the field for the error.
+///
+/// # Errors
+///
+/// Returns [`BackendError::Identity`] when the value is not a usable
+/// identifier.
+pub fn identity(value: &str) -> Result<OpaqueId, BackendError> {
+    Ok(OpaqueId::new("backend identifier", value)?)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use eew_protocol::{BuildIdentity, Limits, ProducerIdentity, ProtocolTimestamp, Sha256Hex};
+
+    pub fn origin() -> ProtocolTimestamp {
+        ProtocolTimestamp::parse("2026-08-20T00:00:00Z").expect("a valid fixture instant")
+    }
+
+    pub fn producer() -> ProducerIdentity {
+        ProducerIdentity {
+            component: "eew-backend".to_owned(),
+            build: BuildIdentity {
+                build_id: super::identity("build.test").expect("valid"),
+                commit_sha: "0".repeat(40),
+                version: "0.1.0-dev".to_owned(),
+                target: "x86_64-pc-windows-msvc".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).expect("valid digest"),
+        }
+    }
+
+    pub const fn limits() -> Limits {
+        Limits {
+            maximum_message_bytes: 16_777_216,
+            maximum_snapshot_products: 10_000,
+            maximum_delta_changes: 1_024,
+            maximum_waveform_viewport_samples: 262_144,
+            journal_capacity: 100_000,
+        }
+    }
+}

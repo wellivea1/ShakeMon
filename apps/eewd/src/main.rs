@@ -16,6 +16,8 @@ use eew_core::{
 };
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
+mod serve;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "eewd",
@@ -30,6 +32,26 @@ struct Cli {
     /// Validate, start the bounded pipeline, report health, and shut down immediately.
     #[arg(long)]
     dry_run: bool,
+
+    /// Serve the local console backend instead of running the capture pipeline.
+    ///
+    /// One daemon, two jobs, chosen explicitly. `eewd` remains the project's
+    /// single scientific daemon (AGENTS.md); this is the surface a console
+    /// connects to, not a second service competing with it.
+    #[arg(long)]
+    serve: bool,
+
+    /// Local endpoint to serve on. Platform default when unset.
+    #[arg(long)]
+    endpoint: Option<String>,
+
+    /// Identity this backend instance reports to clients.
+    ///
+    /// A client that reconnects and finds a different instance identity knows
+    /// the backend restarted, and asks for a fresh snapshot rather than
+    /// continuing against state that no longer exists.
+    #[arg(long, default_value = "service.eewd.1")]
+    service_instance_id: String,
 }
 
 fn main() -> ExitCode {
@@ -84,6 +106,16 @@ fn initialize_tracing() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if cli.serve {
+        let endpoint = cli.endpoint.clone().unwrap_or_else(serve::default_endpoint);
+        tracing::info!(
+            component = "eewd",
+            release_stage = RELEASE_STAGE_ID,
+            %endpoint,
+            "serving the local console backend"
+        );
+        return serve::run(endpoint, cli.service_instance_id.clone()).await;
+    }
     let current_directory = env::current_dir().context("determine current directory")?;
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;

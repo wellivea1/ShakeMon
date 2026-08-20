@@ -10,8 +10,10 @@ description = "Experimental non-warning groundwork daemon"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+eew-backend.workspace = true
 eew-capture.workspace = true
 eew-core.workspace = true
+eew-protocol.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

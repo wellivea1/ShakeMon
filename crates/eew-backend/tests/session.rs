@@ -1,0 +1,340 @@
+//! What a client actually experiences, over a real byte stream.
+//!
+//! These run over `tokio::io::duplex`, which is a pipe with the same ordering
+//! and back-pressure behaviour as a socket without needing a platform endpoint
+//! or a spare port. What they exercise is the part that is easy to get wrong
+//! and invisible in unit tests: what the client is sent first, in what order,
+//! and what happens when it sends something the backend was not expecting.
+
+use std::error::Error;
+
+use eew_backend::{
+    BackendService, ClientSession, DEFAULT_MAX_FRAME_BYTES, DURATION_NS, QUALIFICATION, Served,
+    client_hello, read_frame, write_frame,
+};
+use eew_protocol::{
+    BuildIdentity, COMMAND_SCHEMA, ClientHello, ClientReducer, Command, CommandArguments,
+    CommandStatus, CommandType, HelloDirection, Limits, LogicalMessage, OpaqueId, PROTOCOL_VERSION,
+    ProducerIdentity, ProtocolTimestamp, ReducerState, Sha256Hex,
+};
+use tokio::io::{DuplexStream, duplex};
+
+fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
+    Ok(OpaqueId::new("test", value)?)
+}
+
+fn origin() -> Result<ProtocolTimestamp, Box<dyn Error>> {
+    Ok(ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?)
+}
+
+fn build() -> Result<BuildIdentity, Box<dyn Error>> {
+    Ok(BuildIdentity {
+        build_id: id("build.test")?,
+        commit_sha: "0".repeat(40),
+        version: "0.1.0-dev".to_owned(),
+        target: "x86_64-pc-windows-msvc".to_owned(),
+        dirty: false,
+    })
+}
+
+fn producer() -> Result<ProducerIdentity, Box<dyn Error>> {
+    Ok(ProducerIdentity {
+        component: "eew-backend".to_owned(),
+        build: build()?,
+        configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
+    })
+}
+
+const fn limits() -> Limits {
+    Limits {
+        maximum_message_bytes: 16_777_216,
+        maximum_snapshot_products: 10_000,
+        maximum_delta_changes: 1_024,
+        maximum_waveform_viewport_samples: 262_144,
+        journal_capacity: 100_000,
+    }
+}
+
+fn service() -> Result<BackendService, Box<dyn Error>> {
+    Ok(BackendService::new(
+        "service.demo.1",
+        "epoch.demo.1",
+        producer()?,
+        origin()?,
+        limits(),
+    )?)
+}
+
+fn command(
+    id_text: &str,
+    command_type: CommandType,
+    arguments: CommandArguments,
+) -> Result<Command, Box<dyn Error>> {
+    Ok(Command {
+        schema_version: COMMAND_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: id(&format!("message.{id_text}"))?,
+        command_id: id(id_text)?,
+        generated_utc: origin()?,
+        client_instance_id: id("console.1")?,
+        expected_service_instance_id: id("service.demo.1")?,
+        expected_stream_epoch: id("epoch.demo.1")?,
+        command_type,
+        arguments,
+    })
+}
+
+/// Connects one client, returning the client's end of the stream.
+async fn connect(
+    service: &mut BackendService,
+) -> Result<(ClientSession<DuplexStream>, DuplexStream), Box<dyn Error>> {
+    let (server_end, mut client_end) = duplex(1 << 20);
+    let hello = client_hello("console.1", build()?, origin()?, 1 << 20)?;
+    write_frame(
+        &mut client_end,
+        &LogicalMessage::ClientHello(Box::new(hello)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    let session = ClientSession::handshake(server_end, service).await?;
+    Ok((session, client_end))
+}
+
+#[tokio::test]
+async fn a_client_is_told_who_it_reached_and_then_given_a_snapshot() -> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (session, mut client) = connect(&mut service).await?;
+    assert_eq!(session.client_instance_id().as_str(), "console.1");
+
+    let hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::ServerHello(hello) = hello else {
+        return Err("the first message must be the server hello".into());
+    };
+    assert_eq!(hello.direction, HelloDirection::ServerToClient);
+    assert_eq!(hello.selected_protocol_version, PROTOCOL_VERSION);
+    // The backend states that a snapshot is required rather than leaving the
+    // client to assume it.
+    assert!(hello.resnapshot_required);
+
+    let snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(snapshot) = snapshot else {
+        return Err("a snapshot must follow the hello".into());
+    };
+    assert_eq!(snapshot.qualification.as_deref(), Some(QUALIFICATION));
+    assert!(
+        !snapshot.products.is_empty(),
+        "the opening state reaches the client without it asking"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_speaking_no_common_version_is_told_before_the_stream_closes()
+-> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (server_end, mut client_end) = duplex(1 << 16);
+    let mut hello: ClientHello = client_hello("console.1", build()?, origin()?, 1 << 16)?;
+    hello.supported_protocol_versions = vec!["eew.local-client.protocol/99".to_owned()];
+    write_frame(
+        &mut client_end,
+        &LogicalMessage::ClientHello(Box::new(hello)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+
+    let outcome = ClientSession::handshake(server_end, &mut service).await;
+    assert!(outcome.is_err(), "an incompatible client is refused");
+
+    // And it is told why. A client that is simply dropped cannot distinguish an
+    // incompatible backend from a crashed one.
+    let refusal: LogicalMessage = read_frame(&mut client_end, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::ProtocolError(refusal) = refusal else {
+        return Err("the refusal must be a typed protocol error".into());
+    };
+    assert_eq!(
+        refusal.error.category,
+        eew_protocol::ErrorCategory::UnsupportedProtocol
+    );
+    assert_eq!(
+        refusal.error.recoverability,
+        eew_protocol::Recoverability::Fatal
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_is_answered_with_its_delta_first_then_its_result() -> Result<(), Box<dyn Error>>
+{
+    let mut service = service()?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    // Drain the hello and the opening snapshot.
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+
+    write_frame(
+        &mut client,
+        &LogicalMessage::Command(Box::new(command(
+            "c.step",
+            CommandType::Step,
+            CommandArguments {
+                step_duration_ns: Some(6_000_000_000),
+                ..CommandArguments::default()
+            },
+        )?)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert_eq!(session.serve_next(&mut service).await?, Served::Command);
+
+    let delta: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Delta(delta) = delta else {
+        return Err("the delta must arrive before the result".into());
+    };
+    let result: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::CommandResult(result) = result else {
+        return Err("the result must follow the delta".into());
+    };
+    assert_eq!(result.status, CommandStatus::Completed);
+    // The result names a sequence the client has already reached, which is the
+    // reason the ordering matters.
+    assert_eq!(result.resulting_sequence, Some(delta.sequence));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_that_follows_the_stream_holds_what_the_backend_holds()
+-> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let mut reducer = ClientReducer::new(limits());
+
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(snapshot) = snapshot else {
+        return Err("a snapshot must follow the hello".into());
+    };
+    reducer.apply_snapshot(&snapshot)?;
+    assert_eq!(reducer.state(), ReducerState::Coherent);
+
+    // Play the whole scenario through in steps, applying everything sent.
+    for step in 1..=8_u64 {
+        write_frame(
+            &mut client,
+            &LogicalMessage::Command(Box::new(command(
+                &format!("c.step.{step}"),
+                CommandType::Step,
+                CommandArguments {
+                    step_duration_ns: Some(DURATION_NS / 8),
+                    ..CommandArguments::default()
+                },
+            )?)),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await?;
+        session.serve_next(&mut service).await?;
+
+        loop {
+            let message: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+            match message {
+                LogicalMessage::Delta(delta) => reducer.apply_delta(&delta)?,
+                LogicalMessage::CommandResult(_) => break,
+                other => return Err(format!("unexpected message: {other:?}").into()),
+            }
+        }
+    }
+
+    assert_eq!(reducer.applied_sequence(), service.sequence());
+    let held = reducer.products().len();
+    assert_eq!(held, service.store().products().len());
+    assert!(held > 0, "the demo publishes something");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resnapshot_request_is_answered_with_a_fresh_coherent_snapshot()
+-> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _first: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+
+    service.advance_to(DURATION_NS)?;
+    write_frame(
+        &mut client,
+        &LogicalMessage::Command(Box::new(command(
+            "c.resnap",
+            CommandType::RequestResnapshot,
+            CommandArguments::default(),
+        )?)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert_eq!(session.serve_next(&mut service).await?, Served::Resnapshot);
+
+    let _result: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(snapshot) = snapshot else {
+        return Err("a resnapshot must produce a snapshot".into());
+    };
+    // Coherent at where the backend actually is, not where the client last was.
+    assert_eq!(snapshot.sequence, service.sequence());
+
+    // And a client that had nothing can start from it alone.
+    let mut fresh = ClientReducer::new(limits());
+    fresh.apply_snapshot(&snapshot)?;
+    assert_eq!(fresh.applied_sequence(), service.sequence());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_sending_something_that_is_not_a_command_is_corrected_not_dropped()
+-> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+
+    // A client echoing a hello back after the handshake. Well framed, wrong
+    // message: the framing is still trustworthy, so the connection survives.
+    write_frame(
+        &mut client,
+        &LogicalMessage::ClientHello(Box::new(client_hello(
+            "console.1",
+            build()?,
+            origin()?,
+            1 << 20,
+        )?)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert_eq!(session.serve_next(&mut service).await?, Served::Command);
+    let error: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(error, LogicalMessage::ProtocolError(_)));
+
+    // The session still works afterwards.
+    write_frame(
+        &mut client,
+        &LogicalMessage::Command(Box::new(command(
+            "c.pause",
+            CommandType::Pause,
+            CommandArguments::default(),
+        )?)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert_eq!(session.serve_next(&mut service).await?, Served::Command);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_closed_stream_ends_the_session_without_an_error() -> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (mut session, client) = connect(&mut service).await?;
+    // The console process died. That is an ordinary end to a session, not a
+    // backend fault: the service must outlive its clients.
+    drop(client);
+    assert_eq!(session.serve_next(&mut service).await?, Served::Finished);
+    // And the backend is still usable.
+    assert!(service.advance_to(DURATION_NS)?.is_some());
+    Ok(())
+}

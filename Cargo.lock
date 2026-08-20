@@ -1002,6 +1002,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "eew-backend"
+version = "0.1.0"
+dependencies = [
+ "eew-domain",
+ "eew-products",
+ "eew-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "eew-capture"
 version = "0.1.0"
 dependencies = [
@@ -1135,8 +1149,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "eew-backend",
  "eew-capture",
  "eew-core",
+ "eew-protocol",
  "serde_json",
  "tokio",
  "tracing",
