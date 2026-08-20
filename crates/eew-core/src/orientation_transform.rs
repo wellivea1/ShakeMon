@@ -466,6 +466,12 @@ pub struct CanonicalOrientationInputComponentSummary {
     pub target_sample_rate_hz: Option<u32>,
     pub output_start_utc: Option<UtcTimestamp>,
     pub output_end_exclusive_utc: Option<UtcTimestamp>,
+    pub input_window_index: i64,
+    pub input_grid_phase_nanos: i64,
+    pub output_grid_phase_nanos: Option<i64>,
+    pub timing_precision_basis: eew_ingest::TimingPrecisionBasis,
+    pub timing_quantum_nanos: u64,
+    pub timing_basis_selection_identity: &'static str,
     pub output_sample_count: usize,
     pub valid_from_output_sample_index: Option<usize>,
     pub signal_group_delay_target_samples: Option<usize>,
@@ -512,6 +518,12 @@ pub struct CanonicalOrientationBasis {
     pub target_sample_rate_hz: u32,
     pub signal_group_delay_target_samples: usize,
     pub signal_group_delay_nanos: u64,
+    pub input_window_index: i64,
+    pub input_grid_phase_nanos: i64,
+    pub output_grid_phase_nanos: i64,
+    pub timing_precision_basis: eew_ingest::TimingPrecisionBasis,
+    pub timing_quantum_nanos: u64,
+    pub timing_basis_selection_identity: &'static str,
     pub output_grid_anchor: &'static str,
     pub output_timestamp_semantics: &'static str,
     pub validity_intersection_semantics: &'static str,
@@ -974,6 +986,18 @@ impl CanonicalOrientationAnalyzer {
             }
             if &observed.resampled.basis().design != reference_design
                 || observed.resampled.basis().config != reference.resampled.basis().config
+                || observed.resampled.basis().input_window_index
+                    != reference.resampled.basis().input_window_index
+                || observed.resampled.basis().input_grid_phase_nanos
+                    != reference.resampled.basis().input_grid_phase_nanos
+                || observed.resampled.basis().output_grid_phase_nanos
+                    != reference.resampled.basis().output_grid_phase_nanos
+                || observed.resampled.basis().timing_precision_basis
+                    != reference.resampled.basis().timing_precision_basis
+                || observed.resampled.basis().timing_quantum_nanos
+                    != reference.resampled.basis().timing_quantum_nanos
+                || observed.resampled.basis().timing_basis_selection_identity
+                    != reference.resampled.basis().timing_basis_selection_identity
                 || observed.resampled.basis().output_grid_anchor
                     != reference.resampled.basis().output_grid_anchor
                 || observed.resampled.basis().output_timestamp_semantics
@@ -1107,6 +1131,15 @@ impl CanonicalOrientationAnalyzer {
                 signal_group_delay_target_samples: reference_design
                     .signal_group_delay_target_samples,
                 signal_group_delay_nanos: reference_design.signal_group_delay_nanos,
+                input_window_index: reference.resampled.basis().input_window_index,
+                input_grid_phase_nanos: reference.resampled.basis().input_grid_phase_nanos,
+                output_grid_phase_nanos: reference.resampled.basis().output_grid_phase_nanos,
+                timing_precision_basis: reference.resampled.basis().timing_precision_basis,
+                timing_quantum_nanos: reference.resampled.basis().timing_quantum_nanos,
+                timing_basis_selection_identity: reference
+                    .resampled
+                    .basis()
+                    .timing_basis_selection_identity,
                 output_grid_anchor: reference.resampled.basis().output_grid_anchor,
                 output_timestamp_semantics: reference.resampled.basis().output_timestamp_semantics,
                 validity_intersection_semantics: "maximum_of_three_valid_from_indices_only_when_all_are_valid",
@@ -1120,7 +1153,7 @@ impl CanonicalOrientationAnalyzer {
             sample_count,
         )?;
         let output_summary = CanonicalOrientationComponentWindowSummary {
-            schema_version: "eew.canonical-orientation-component-window.summary/3",
+            schema_version: "eew.canonical-orientation-component-window.summary/4",
             orientation_identity: CANONICAL_ORIENTATION_IDENTITY,
             config: self.config,
             resampling_window: summary.clone(),
@@ -1172,7 +1205,7 @@ impl CanonicalOrientationAnalyzer {
         Ok(CanonicalOrientationComponentWindow {
             canonical: None,
             summary: CanonicalOrientationComponentWindowSummary {
-                schema_version: "eew.canonical-orientation-component-window.summary/3",
+                schema_version: "eew.canonical-orientation-component-window.summary/4",
                 orientation_identity: CANONICAL_ORIENTATION_IDENTITY,
                 config: self.config,
                 resampling_window: input.clone(),
@@ -1389,6 +1422,12 @@ fn input_component_summary(
         target_sample_rate_hz,
         output_start_utc: summary.output_start_utc,
         output_end_exclusive_utc: summary.output_end_exclusive_utc,
+        input_window_index: summary.input_window_index,
+        input_grid_phase_nanos: summary.input_grid_phase_nanos,
+        output_grid_phase_nanos: summary.output_grid_phase_nanos,
+        timing_precision_basis: summary.timing_precision_basis,
+        timing_quantum_nanos: summary.timing_quantum_nanos,
+        timing_basis_selection_identity: summary.timing_basis_selection_identity,
         output_sample_count: summary.output_sample_count,
         valid_from_output_sample_index: summary
             .validity

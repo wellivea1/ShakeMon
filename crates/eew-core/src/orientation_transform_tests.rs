@@ -1239,7 +1239,7 @@ fn component_coherence_gap_and_explicit_reset_are_visible_and_recover() -> Resul
                 ComponentCoherenceResetReason::UpstreamResamplingReset { .. }
             )) && reasons.iter().any(|reason| matches!(
                 reason,
-                ComponentCoherenceResetReason::InputGridDiscontinuity { .. }
+                ComponentCoherenceResetReason::InputWindowDiscontinuity { .. }
             ))
     ));
     assert!(matches!(

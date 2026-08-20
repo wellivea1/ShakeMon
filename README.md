@@ -35,7 +35,7 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> causal digital-health assessment
 -> optional explicitly configured causal passband filter with visible warmup
 -> optional registered-subset causal response correction as a separate passband-limited product
--> optional stable causal integer downsampling of corrected values onto an exact UTC grid
+-> optional stable causal integer downsampling of corrected values on the admitted station-local phase
 -> optional metadata-derived transformation of a complete resampled triad to Z(up)/N/E
 -> optional bounded rolling centered zero-lag correlations among canonical Z/N/E axes
 -> versioned events and JSON result
@@ -371,30 +371,40 @@ An identity-rate request is a bit-exact copy with zero delay. For decimation,
 the core applies a zero-lookahead odd-length symmetric Hamming-window FIR with
 `2 * 16 * factor + 1` taps, unity DC gain, and cutoff at 80 percent of the
 target Nyquist frequency. It reports a linear-phase signal group delay of 16
-target samples. Output samples are selected on the target grid anchored at
-Unix-epoch UTC nanoseconds zero. Their timestamps are causal computation times
-and are not shifted backward to hide the reported filter delay.
+target samples. Output samples select semantic input indices
+`0, factor, 2 * factor, ...` in each one-second component window. The target
+grid therefore preserves the selected station-local instrument phase and its
+timing precision instead of claiming Unix-epoch-zero alignment. Timestamps are
+causal computation times and are not shifted backward to hide the reported
+filter delay. Sample-level cross-station grid alignment is not provided by
+this boundary.
 
-Filter history crosses only records with exact corrected-basis, design, and
-input-grid continuity. Upstream correction resets, gaps, basis changes,
+Filter history crosses only semantic windows with exact corrected-basis,
+design, and upstream sample continuity. A precision-bounded reported-phase
+change remains visible without independently resetting valid sample state.
+Upstream correction resets, skipped or repeated windows, gaps, basis changes,
 unsupported rates or grids, unavailable correction, and explicit reset clear
 history visibly. Original digital, scalar-sensitivity, and corrected values
 remain separately retained; an unavailable resampling channel never falls
 back to any of them while claiming a resampled product. Input/output samples,
 tracked streams, decimation factor, and FIR tap count all have compiled bounds.
 
-The project-authored causal-resampling fixture uses pinned SciPy 1.18.0 and
+The project-authored causal-resampling v2 fixture uses pinned SciPy 1.18.0 and
 NumPy 2.5.2 to compare a 65-tap 100-to-50 Hz design, split streaming state,
-257 mixed tone/impulse/step samples, exact UTC-grid selection, post-history
-validity, and selected magnitude/phase responses. The Python implementation is
-an offline reference only, never a runtime dependency or fallback. This is
-synthetic/component evidence, not representative waveform validation,
-passband suitability, scientific accuracy, or public-candidate qualification.
+257 mixed tone/impulse/step samples, semantic-index selection at five
+registered phases, post-history validity, and selected magnitude/phase
+responses. The version-1 Unix-zero fixture remains immutable historical
+evidence, and phase-zero v2 value bits are checked against it. The Python
+implementation is an offline reference only, never a runtime dependency or
+fallback. This is synthetic/component evidence, not representative waveform
+validation, passband suitability, scientific accuracy, or public-candidate
+qualification.
 
 `--orient-zne` is optional and requires `--resample-hz`. The transform accepts
 only exactly three supported resampled components with compatible snapshot,
-unit, correction configuration, resampling design, target rate, UTC start/end,
-sample count, response-removal state, and validity. It retains channel labels
+unit, correction configuration, resampling design, target rate, station-local
+phase/timing basis, UTC start/end, sample count, response-removal state, and
+validity. It retains channel labels
 for provenance but never uses their suffixes to determine direction or to
 supply a fallback.
 

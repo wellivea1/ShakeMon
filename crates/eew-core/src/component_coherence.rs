@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use eew_domain::{ContentHash, UtcTimestamp};
-use eew_ingest::DEFAULT_MAX_MINISEED_SAMPLES;
+use eew_ingest::{DEFAULT_MAX_MINISEED_SAMPLES, TimingPrecisionBasis};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -220,9 +220,9 @@ pub enum ComponentCoherenceResetReason {
         previous: ContentHash,
         current: ContentHash,
     },
-    InputGridDiscontinuity {
-        expected_start_utc: UtcTimestamp,
-        observed_start_utc: UtcTimestamp,
+    InputWindowDiscontinuity {
+        expected_window_index: i64,
+        observed_window_index: i64,
     },
     InputValidityDiscontinuity {
         invalid_prefix_samples: usize,
@@ -252,6 +252,10 @@ pub struct ComponentCoherenceInputSegmentSummary {
     pub orientation_geometry_sha256: ContentHash,
     pub orientation_output_start_utc: UtcTimestamp,
     pub orientation_output_end_exclusive_utc: UtcTimestamp,
+    pub input_window_index: i64,
+    pub output_grid_phase_nanos: i64,
+    pub timing_precision_basis: TimingPrecisionBasis,
+    pub timing_quantum_nanos: u64,
     pub included_start_sample_index: usize,
     pub included_sample_count: usize,
 }
@@ -278,6 +282,7 @@ pub struct ComponentCoherenceWindowSummary {
     pub target_sample_rate_hz: Option<u32>,
     pub target_sample_period_nanos: Option<u64>,
     pub analysis_duration_nanos: Option<u64>,
+    pub analysis_nominal_sample_duration_nanos: Option<u64>,
     pub analysis_input_segments: Vec<ComponentCoherenceInputSegmentSummary>,
     pub analysis_basis_sha256: Option<ContentHash>,
     pub analysis_input_lineage_sha256: Option<ContentHash>,
@@ -390,21 +395,17 @@ struct GroupState {
     basis_sha256: ContentHash,
     samples: VecDeque<CanonicalZneVector>,
     segments: VecDeque<ComponentCoherenceInputSegmentSummary>,
-    expected_next_output_utc: UtcTimestamp,
+    last_window_index: i64,
 }
 
 impl GroupState {
-    fn new(
-        basis: CoherenceBasisIdentity,
-        basis_sha256: ContentHash,
-        expected_next_output_utc: UtcTimestamp,
-    ) -> Self {
+    fn new(basis: CoherenceBasisIdentity, basis_sha256: ContentHash, window_index: i64) -> Self {
         Self {
             basis,
             basis_sha256,
             samples: VecDeque::new(),
             segments: VecDeque::new(),
-            expected_next_output_utc,
+            last_window_index: window_index,
         }
     }
 }
@@ -624,6 +625,7 @@ impl ComponentCoherenceAnalyzer {
         let output_end = canonical
             .output_end_exclusive_utc()
             .ok_or(ComponentCoherenceError::InputSummaryMismatch)?;
+        let input_window_index = canonical.basis().input_window_index;
         let target_sample_rate_hz = canonical.basis().target_sample_rate_hz;
         let target_sample_period_nanos = sample_period_nanos(target_sample_rate_hz)?;
         validate_output_span(
@@ -662,10 +664,14 @@ impl ComponentCoherenceAnalyzer {
                     current: basis_sha256,
                 });
             }
-            if state.expected_next_output_utc != output_start {
-                reset_reasons.push(ComponentCoherenceResetReason::InputGridDiscontinuity {
-                    expected_start_utc: state.expected_next_output_utc,
-                    observed_start_utc: output_start,
+            let expected_window_index = state
+                .last_window_index
+                .checked_add(1)
+                .ok_or(ComponentCoherenceError::TimeArithmeticOverflow)?;
+            if expected_window_index != input_window_index {
+                reset_reasons.push(ComponentCoherenceResetReason::InputWindowDiscontinuity {
+                    expected_window_index,
+                    observed_window_index: input_window_index,
                 });
             }
             if valid_from > 0 {
@@ -697,7 +703,7 @@ impl ComponentCoherenceAnalyzer {
         }
         self.groups
             .entry(key.clone())
-            .or_insert_with(|| GroupState::new(basis.clone(), basis_sha256, output_end));
+            .or_insert_with(|| GroupState::new(basis.clone(), basis_sha256, input_window_index));
         let continuity = if reset_reasons.is_empty() {
             if !had_prior_state && all_upstream_first {
                 ComponentCoherenceContinuity::FirstObserved
@@ -714,7 +720,7 @@ impl ComponentCoherenceAnalyzer {
             .groups
             .get_mut(&key)
             .ok_or(ComponentCoherenceError::InputSummaryMismatch)?;
-        state.expected_next_output_utc = output_end;
+        state.last_window_index = input_window_index;
         let current_window_valid_vectors = canonical.values().len() - valid_from;
         append_valid_vectors(
             state,
@@ -724,10 +730,25 @@ impl ComponentCoherenceAnalyzer {
             self.config.analysis_window_samples(),
         )?;
         let retained_vectors_after_input = state.samples.len();
-        let analysis_duration_nanos =
+        let analysis_nominal_sample_duration_nanos =
             duration_nanos(retained_vectors_after_input, target_sample_period_nanos)?;
-        let analysis_start_utc = subtract_nanos(output_end, analysis_duration_nanos)?;
         let segments = state.segments.iter().cloned().collect::<Vec<_>>();
+        let first_segment = segments
+            .first()
+            .ok_or(ComponentCoherenceError::InputSummaryMismatch)?;
+        let first_offset_nanos = duration_nanos(
+            first_segment.included_start_sample_index,
+            target_sample_period_nanos,
+        )?;
+        let analysis_start_utc = add_nanos(
+            first_segment.orientation_output_start_utc,
+            first_offset_nanos,
+        )?;
+        let analysis_duration_nanos = output_end
+            .unix_nanos()
+            .checked_sub(analysis_start_utc.unix_nanos())
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(ComponentCoherenceError::TimeArithmeticOverflow)?;
         let analysis_input_lineage_sha256 =
             lineage_hash(state.basis_sha256, &segments, retained_vectors_after_input)?;
 
@@ -798,7 +819,7 @@ impl ComponentCoherenceAnalyzer {
 
         Ok(ComponentCoherenceWindow {
             summary: ComponentCoherenceWindowSummary {
-                schema_version: "eew.component-coherence-window.summary/3",
+                schema_version: "eew.component-coherence-window.summary/4",
                 coherence_identity: COMPONENT_COHERENCE_IDENTITY,
                 analytical_reference_identity: COMPONENT_COHERENCE_REFERENCE_IDENTITY,
                 conceptual_seismic_qc_reference: EARTHSCOPE_MUSTANG_CROSS_TALK_REFERENCE,
@@ -821,6 +842,9 @@ impl ComponentCoherenceAnalyzer {
                 target_sample_rate_hz: Some(target_sample_rate_hz),
                 target_sample_period_nanos: Some(target_sample_period_nanos),
                 analysis_duration_nanos: Some(analysis_duration_nanos),
+                analysis_nominal_sample_duration_nanos: Some(
+                    analysis_nominal_sample_duration_nanos,
+                ),
                 analysis_input_segments: segments,
                 analysis_basis_sha256: Some(state.basis_sha256),
                 analysis_input_lineage_sha256: Some(analysis_input_lineage_sha256),
@@ -935,7 +959,7 @@ fn basis_identity(canonical: &CanonicalZneSamples) -> CoherenceBasisIdentity {
         })
         .collect();
     CoherenceBasisIdentity {
-        schema_version: "eew.component-coherence-basis-identity/1",
+        schema_version: "eew.component-coherence-basis-identity/2",
         orientation_identity: canonical.basis().method_identity,
         orientation_config: canonical.basis().config,
         orientation_design: canonical.basis().design.clone(),
@@ -1025,6 +1049,30 @@ fn segment_summary(
         orientation_output_end_exclusive_utc: summary
             .output_end_exclusive_utc
             .ok_or(ComponentCoherenceError::InputSummaryMismatch)?,
+        input_window_index: summary
+            .resampling_window
+            .channels
+            .first()
+            .ok_or(ComponentCoherenceError::InputSummaryMismatch)?
+            .input_window_index,
+        output_grid_phase_nanos: summary
+            .resampling_window
+            .channels
+            .first()
+            .and_then(|channel| channel.output_grid_phase_nanos)
+            .ok_or(ComponentCoherenceError::InputSummaryMismatch)?,
+        timing_precision_basis: summary
+            .resampling_window
+            .channels
+            .first()
+            .ok_or(ComponentCoherenceError::InputSummaryMismatch)?
+            .timing_precision_basis,
+        timing_quantum_nanos: summary
+            .resampling_window
+            .channels
+            .first()
+            .ok_or(ComponentCoherenceError::InputSummaryMismatch)?
+            .timing_quantum_nanos,
         included_start_sample_index,
         included_sample_count,
     })
@@ -1229,7 +1277,7 @@ fn unavailable_window(
 ) -> ComponentCoherenceWindow {
     ComponentCoherenceWindow {
         summary: ComponentCoherenceWindowSummary {
-            schema_version: "eew.component-coherence-window.summary/3",
+            schema_version: "eew.component-coherence-window.summary/4",
             coherence_identity: COMPONENT_COHERENCE_IDENTITY,
             analytical_reference_identity: COMPONENT_COHERENCE_REFERENCE_IDENTITY,
             conceptual_seismic_qc_reference: EARTHSCOPE_MUSTANG_CROSS_TALK_REFERENCE,
@@ -1248,6 +1296,7 @@ fn unavailable_window(
             target_sample_rate_hz: None,
             target_sample_period_nanos: None,
             analysis_duration_nanos: None,
+            analysis_nominal_sample_duration_nanos: None,
             analysis_input_segments,
             analysis_basis_sha256,
             analysis_input_lineage_sha256,
@@ -1285,7 +1334,7 @@ fn lineage_hash(
     retained_vectors: usize,
 ) -> Result<ContentHash, ComponentCoherenceError> {
     let mut hasher = Sha256::new();
-    hasher.update(b"eew-component-coherence-analysis-input-lineage-v1\0");
+    hasher.update(b"eew-component-coherence-analysis-input-lineage-v2\0");
     hasher.update(basis_sha256.as_bytes());
     hasher.update(to_u64(retained_vectors)?.to_be_bytes());
     hasher.update(to_u64(segments.len())?.to_be_bytes());
@@ -1307,6 +1356,10 @@ fn lineage_hash(
                 .unix_nanos()
                 .to_be_bytes(),
         );
+        hasher.update(segment.input_window_index.to_be_bytes());
+        hasher.update(segment.output_grid_phase_nanos.to_be_bytes());
+        hasher.update([timing_precision_tag(segment.timing_precision_basis)]);
+        hasher.update(segment.timing_quantum_nanos.to_be_bytes());
         hasher.update(to_u64(segment.included_start_sample_index)?.to_be_bytes());
         hasher.update(to_u64(segment.included_sample_count)?.to_be_bytes());
     }
@@ -1343,6 +1396,14 @@ const fn axis_tag(axis: ComponentCoherenceAxis) -> u8 {
         ComponentCoherenceAxis::ZUp => 0,
         ComponentCoherenceAxis::North => 1,
         ComponentCoherenceAxis::East => 2,
+    }
+}
+
+const fn timing_precision_tag(basis: TimingPrecisionBasis) -> u8 {
+    match basis {
+        TimingPrecisionBasis::MiniSeed2FixedHeader => 0,
+        TimingPrecisionBasis::MiniSeed2Blockette1001 => 1,
+        TimingPrecisionBasis::MiniSeed3Nanosecond => 2,
     }
 }
 
@@ -1385,7 +1446,7 @@ fn duration_nanos(
         .ok_or(ComponentCoherenceError::TimeArithmeticOverflow)
 }
 
-fn subtract_nanos(
+fn add_nanos(
     timestamp: UtcTimestamp,
     duration_nanos: u64,
 ) -> Result<UtcTimestamp, ComponentCoherenceError> {
@@ -1393,7 +1454,7 @@ fn subtract_nanos(
         .map_err(|_| ComponentCoherenceError::TimeArithmeticOverflow)?;
     let value = timestamp
         .unix_nanos()
-        .checked_sub(duration)
+        .checked_add(duration)
         .ok_or(ComponentCoherenceError::TimeArithmeticOverflow)?;
     UtcTimestamp::from_unix_nanos(value)
         .map_err(|_| ComponentCoherenceError::TimeArithmeticOverflow)
@@ -1409,7 +1470,7 @@ fn reset_reason_order(reason: &ComponentCoherenceResetReason) -> u8 {
         ComponentCoherenceResetReason::AnalyzerStateMissing => 0,
         ComponentCoherenceResetReason::UpstreamResamplingReset { .. } => 1,
         ComponentCoherenceResetReason::InputBasisChanged { .. } => 2,
-        ComponentCoherenceResetReason::InputGridDiscontinuity { .. } => 3,
+        ComponentCoherenceResetReason::InputWindowDiscontinuity { .. } => 3,
         ComponentCoherenceResetReason::InputValidityDiscontinuity { .. } => 4,
         ComponentCoherenceResetReason::InputWindowWithoutValidSamples => 5,
         ComponentCoherenceResetReason::UpstreamOrientationUnavailable => 6,

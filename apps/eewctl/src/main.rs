@@ -242,7 +242,7 @@ enum WaveformCommand {
             ]
         )]
         correct_response: bool,
-        /// Causally downsample corrected values to this exact integer-Hz UTC grid.
+        /// Causally downsample corrected values at this exact integer-Hz station-local rate.
         #[arg(long, requires = "correct_response")]
         resample_hz: Option<u32>,
         /// Transform a complete supported resampled triad to metadata-derived Z(up)/N/E.
@@ -415,7 +415,7 @@ struct ComponentAssemblyOutput {
     derived_sample_values_displayed: bool,
     all_records_response_removed: bool,
     all_resampled_records_response_removed: bool,
-    all_resampled_records_on_target_grid: bool,
+    all_resampled_records_on_declared_target_grid: bool,
     all_orientation_windows_available: bool,
     all_orientation_windows_have_valid_samples: bool,
     all_coherence_windows_available: bool,
@@ -1092,13 +1092,13 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                             .iter()
                             .all(|window| window.all_available_channels_response_removed)
                 });
-            let all_resampled_records_on_target_grid =
+            let all_resampled_records_on_declared_target_grid =
                 resampling_statistics.as_ref().is_some_and(|statistics| {
                     statistics.available_records > 0
                         && statistics.unavailable_records == 0
                         && resampled_windows
                             .iter()
-                            .all(|window| window.all_available_channels_on_target_grid)
+                            .all(|window| window.all_available_channels_on_declared_target_grid)
                 });
             let all_orientation_windows_available =
                 orientation_statistics.as_ref().is_some_and(|statistics| {
@@ -1120,7 +1120,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.unavailable_windows == 0
                 });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/11",
+                schema_version: "eewctl.waveform.assemble/12",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -1155,7 +1155,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 derived_sample_values_displayed: false,
                 all_records_response_removed,
                 all_resampled_records_response_removed,
-                all_resampled_records_on_target_grid,
+                all_resampled_records_on_declared_target_grid,
                 all_orientation_windows_available,
                 all_orientation_windows_have_valid_samples,
                 all_coherence_windows_available,
@@ -1191,12 +1191,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     || "causal resampling not requested".to_owned(),
                     |statistics| {
                         format!(
-                            "causal resampling {} available, {} unavailable, {} without valid post-filter-history samples; all available records response removed: {}; all available records on target UTC grid: {}",
+                            "causal resampling {} available, {} unavailable, {} without valid post-filter-history samples; all available records response removed: {}; all available records on their declared station-local target grid: {}",
                             statistics.available_records,
                             statistics.unavailable_records,
                             statistics.records_without_valid_samples,
                             if output.all_resampled_records_response_removed { "yes" } else { "no" },
-                            if output.all_resampled_records_on_target_grid { "yes" } else { "no" },
+                            if output.all_resampled_records_on_declared_target_grid { "yes" } else { "no" },
                         )
                     },
                 );
