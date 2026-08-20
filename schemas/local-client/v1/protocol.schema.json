@@ -1,0 +1,1682 @@
+{
+  "$defs": {
+    "build_identity": {
+      "additionalProperties": false,
+      "properties": {
+        "build_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "commit_sha": {
+          "pattern": "^[0-9a-f]{40}$",
+          "type": "string"
+        },
+        "dirty": {
+          "type": "boolean"
+        },
+        "target": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "version": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit_sha",
+        "version",
+        "target",
+        "dirty"
+      ],
+      "type": "object"
+    },
+    "capabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "commands": {
+          "items": {
+            "enum": [
+              "load_bundled_scenario",
+              "open_verified_replay",
+              "play",
+              "pause",
+              "step",
+              "seek",
+              "reset",
+              "set_rate",
+              "request_waveform_viewport",
+              "select_site",
+              "export_diagnostics",
+              "request_resnapshot",
+              "disconnect"
+            ],
+            "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "limits": {
+          "$ref": "#/$defs/limits"
+        },
+        "modes": {
+          "items": {
+            "$ref": "#/$defs/mode"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "product_schema_versions": {
+          "items": {
+            "$ref": "#/$defs/schema_version"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "protocol_versions": {
+          "items": {
+            "$ref": "#/$defs/schema_version"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "protocol_versions",
+        "product_schema_versions",
+        "commands",
+        "modes",
+        "limits"
+      ],
+      "type": "object"
+    },
+    "clock_state": {
+      "additionalProperties": false,
+      "properties": {
+        "clock_uncertainty_ns": {
+          "$ref": "#/$defs/nonnegative_duration_ns"
+        },
+        "data_time_utc": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/utc_timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observed_at_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "rate": {
+          "$ref": "#/$defs/rate"
+        },
+        "replay_position_ns": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/nonnegative_duration_ns"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "enum": [
+            "idle",
+            "paused",
+            "playing",
+            "stepping",
+            "live",
+            "disconnected"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "observed_at_utc",
+        "clock_uncertainty_ns",
+        "rate"
+      ],
+      "type": "object"
+    },
+    "command": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "arguments": {
+                  "maxProperties": 0,
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "play"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "maxProperties": 0,
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "pause"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "maxProperties": 0,
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "reset"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "maxProperties": 0,
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "request_resnapshot"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "maxProperties": 0,
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "disconnect"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "scenario_id": {
+                      "$ref": "#/$defs/opaque_id"
+                    }
+                  },
+                  "required": [
+                    "scenario_id"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "load_bundled_scenario"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "replay_reference_id": {
+                      "$ref": "#/$defs/opaque_id"
+                    }
+                  },
+                  "required": [
+                    "replay_reference_id"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "open_verified_replay"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "delta_ns": {
+                      "maximum": 9007199254740991,
+                      "minimum": -9007199254740991,
+                      "not": {
+                        "const": 0
+                      },
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "delta_ns"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "step"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "position_ns": {
+                      "$ref": "#/$defs/nonnegative_duration_ns"
+                    }
+                  },
+                  "required": [
+                    "position_ns"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "seek"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "rate": {
+                      "$ref": "#/$defs/rate"
+                    }
+                  },
+                  "required": [
+                    "rate"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "set_rate"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "components": {
+                      "items": {
+                        "maxLength": 16,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 8,
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    },
+                    "end_utc": {
+                      "$ref": "#/$defs/utc_timestamp"
+                    },
+                    "pixel_width": {
+                      "maximum": 16384,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "request_id": {
+                      "$ref": "#/$defs/opaque_id"
+                    },
+                    "start_utc": {
+                      "$ref": "#/$defs/utc_timestamp"
+                    },
+                    "station_id": {
+                      "$ref": "#/$defs/opaque_id"
+                    }
+                  },
+                  "required": [
+                    "request_id",
+                    "station_id",
+                    "start_utc",
+                    "end_utc",
+                    "pixel_width",
+                    "components"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "request_waveform_viewport"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "site_id": {
+                      "$ref": "#/$defs/opaque_id"
+                    }
+                  },
+                  "required": [
+                    "site_id"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "select_site"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "include_waveform_excerpts": {
+                      "const": false
+                    },
+                    "redaction_profile": {
+                      "const": "default_redacted"
+                    }
+                  },
+                  "required": [
+                    "redaction_profile",
+                    "include_waveform_excerpts"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "export_diagnostics"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "arguments": {
+          "type": "object"
+        },
+        "client_instance_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "command_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "command_type": {
+          "enum": [
+            "load_bundled_scenario",
+            "open_verified_replay",
+            "play",
+            "pause",
+            "step",
+            "seek",
+            "reset",
+            "set_rate",
+            "request_waveform_viewport",
+            "select_site",
+            "export_diagnostics",
+            "request_resnapshot",
+            "disconnect"
+          ],
+          "type": "string"
+        },
+        "expected_service_instance_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "expected_stream_epoch": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "generated_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "message_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "schema_version": {
+          "const": "eew.local-client.command/1"
+        }
+      },
+      "required": [
+        "schema_version",
+        "protocol_version",
+        "message_id",
+        "command_id",
+        "generated_utc",
+        "client_instance_id",
+        "expected_service_instance_id",
+        "expected_stream_epoch",
+        "command_type",
+        "arguments"
+      ],
+      "type": "object"
+    },
+    "command_result": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "error": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/$defs/typed_error"
+                  }
+                ]
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "rejected",
+                  "failed"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "$ref": "#/$defs/typed_error"
+              }
+            },
+            "required": [
+              "error"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "artifact": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "artifact_id": {
+                  "$ref": "#/$defs/opaque_id"
+                },
+                "bytes": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "display_name": {
+                  "maxLength": 255,
+                  "minLength": 1,
+                  "pattern": "^[^/\\\\]+$",
+                  "type": "string"
+                },
+                "sha256": {
+                  "$ref": "#/$defs/sha256"
+                }
+              },
+              "required": [
+                "artifact_id",
+                "display_name",
+                "bytes",
+                "sha256"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "command_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "error": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/typed_error"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generated_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "message_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "resulting_sequence": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sequence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schema_version": {
+          "const": "eew.local-client.command-result/1"
+        },
+        "service_instance_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "status": {
+          "enum": [
+            "accepted",
+            "rejected",
+            "completed",
+            "failed",
+            "superseded"
+          ],
+          "type": "string"
+        },
+        "stream_epoch": {
+          "$ref": "#/$defs/opaque_id"
+        }
+      },
+      "required": [
+        "schema_version",
+        "protocol_version",
+        "message_id",
+        "generated_utc",
+        "service_instance_id",
+        "stream_epoch",
+        "command_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "delta": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "coalesced_from_sequence": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/$defs/sequence"
+                  }
+                ]
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "coalesced": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "coalesced_from_sequence": {
+                "$ref": "#/$defs/sequence"
+              }
+            },
+            "required": [
+              "coalesced_from_sequence"
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "changes": {
+          "items": {
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "upsert"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "product": {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/product_envelope"
+                        },
+                        {
+                          "properties": {
+                            "lifecycle": {
+                              "const": "active"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "finalize"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "product": {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/product_envelope"
+                        },
+                        {
+                          "properties": {
+                            "lifecycle": {
+                              "const": "final"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "cancel"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "product": {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/product_envelope"
+                        },
+                        {
+                          "properties": {
+                            "lifecycle": {
+                              "const": "cancelled"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "expire"
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "product": {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/product_envelope"
+                        },
+                        {
+                          "properties": {
+                            "lifecycle": {
+                              "const": "expired"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "operation": {
+                "enum": [
+                  "upsert",
+                  "finalize",
+                  "cancel",
+                  "expire"
+                ],
+                "type": "string"
+              },
+              "product": {
+                "$ref": "#/$defs/product_envelope"
+              }
+            },
+            "required": [
+              "operation",
+              "product"
+            ],
+            "type": "object"
+          },
+          "maxItems": 10000,
+          "minItems": 1,
+          "type": "array"
+        },
+        "clock": {
+          "$ref": "#/$defs/clock_state"
+        },
+        "coalesced": {
+          "type": "boolean"
+        },
+        "coalesced_from_sequence": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sequence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generated_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "message_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "previous_sequence": {
+          "$ref": "#/$defs/sequence"
+        },
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "schema_version": {
+          "const": "eew.local-client.delta/1"
+        },
+        "sequence": {
+          "$ref": "#/$defs/sequence"
+        },
+        "service_instance_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "stream_epoch": {
+          "$ref": "#/$defs/opaque_id"
+        }
+      },
+      "required": [
+        "schema_version",
+        "protocol_version",
+        "message_id",
+        "generated_utc",
+        "service_instance_id",
+        "stream_epoch",
+        "previous_sequence",
+        "sequence",
+        "clock",
+        "coalesced",
+        "changes"
+      ],
+      "type": "object"
+    },
+    "hello": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "build": {
+              "$ref": "#/$defs/build_identity"
+            },
+            "client_instance_id": {
+              "$ref": "#/$defs/opaque_id"
+            },
+            "direction": {
+              "const": "client_to_server"
+            },
+            "generated_utc": {
+              "$ref": "#/$defs/utc_timestamp"
+            },
+            "maximum_message_bytes": {
+              "maximum": 268435456,
+              "minimum": 1024,
+              "type": "integer"
+            },
+            "message_id": {
+              "$ref": "#/$defs/opaque_id"
+            },
+            "protocol_version": {
+              "$ref": "#/$defs/protocol_version"
+            },
+            "schema_version": {
+              "const": "eew.local-client.client-hello/1"
+            },
+            "supported_product_schema_versions": {
+              "items": {
+                "$ref": "#/$defs/schema_version"
+              },
+              "maxItems": 256,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "supported_protocol_versions": {
+              "items": {
+                "$ref": "#/$defs/schema_version"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "schema_version",
+            "protocol_version",
+            "direction",
+            "message_id",
+            "client_instance_id",
+            "generated_utc",
+            "build",
+            "supported_protocol_versions",
+            "supported_product_schema_versions",
+            "maximum_message_bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "build": {
+              "$ref": "#/$defs/build_identity"
+            },
+            "capabilities": {
+              "$ref": "#/$defs/capabilities"
+            },
+            "direction": {
+              "const": "server_to_client"
+            },
+            "generated_utc": {
+              "$ref": "#/$defs/utc_timestamp"
+            },
+            "message_id": {
+              "$ref": "#/$defs/opaque_id"
+            },
+            "mode": {
+              "$ref": "#/$defs/mode"
+            },
+            "protocol_version": {
+              "$ref": "#/$defs/protocol_version"
+            },
+            "resnapshot_required": {
+              "type": "boolean"
+            },
+            "schema_version": {
+              "const": "eew.local-client.server-hello/1"
+            },
+            "selected_protocol_version": {
+              "$ref": "#/$defs/protocol_version"
+            },
+            "service_instance_id": {
+              "$ref": "#/$defs/opaque_id"
+            },
+            "stream_epoch": {
+              "$ref": "#/$defs/opaque_id"
+            }
+          },
+          "required": [
+            "schema_version",
+            "protocol_version",
+            "direction",
+            "message_id",
+            "generated_utc",
+            "service_instance_id",
+            "stream_epoch",
+            "mode",
+            "build",
+            "capabilities",
+            "selected_protocol_version",
+            "resnapshot_required"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "lifecycle": {
+      "enum": [
+        "active",
+        "final",
+        "cancelled",
+        "expired"
+      ],
+      "type": "string"
+    },
+    "limits": {
+      "additionalProperties": false,
+      "properties": {
+        "journal_capacity": {
+          "maximum": 10000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "maximum_delta_changes": {
+          "maximum": 100000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "maximum_message_bytes": {
+          "maximum": 268435456,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "maximum_snapshot_products": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "maximum_waveform_viewport_samples": {
+          "maximum": 10000000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maximum_message_bytes",
+        "maximum_snapshot_products",
+        "maximum_delta_changes",
+        "maximum_waveform_viewport_samples",
+        "journal_capacity"
+      ],
+      "type": "object"
+    },
+    "lineage_reference": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "kind": {
+          "enum": [
+            "capture_segment",
+            "input_ledger",
+            "provider_object",
+            "product",
+            "model",
+            "configuration",
+            "diagnostic"
+          ],
+          "type": "string"
+        },
+        "sha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
+    "logical_message": {
+      "description": "Logical message union only. Transport and framing are deliberately not selected here.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/hello"
+        },
+        {
+          "$ref": "#/$defs/snapshot"
+        },
+        {
+          "$ref": "#/$defs/delta"
+        },
+        {
+          "$ref": "#/$defs/command"
+        },
+        {
+          "$ref": "#/$defs/command_result"
+        },
+        {
+          "$ref": "#/$defs/protocol_error"
+        }
+      ]
+    },
+    "mode": {
+      "enum": [
+        "offline_demo",
+        "archive_replay",
+        "live_shadow"
+      ],
+      "type": "string"
+    },
+    "nonnegative_duration_ns": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "opaque_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+      "type": "string"
+    },
+    "positive_revision": {
+      "maximum": 4294967295,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "producer_identity": {
+      "additionalProperties": false,
+      "properties": {
+        "build": {
+          "$ref": "#/$defs/build_identity"
+        },
+        "component": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "configuration_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "component",
+        "build",
+        "configuration_sha256"
+      ],
+      "type": "object"
+    },
+    "product_envelope": {
+      "additionalProperties": false,
+      "properties": {
+        "canonical_content": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "canonicalization": {
+                  "const": "eew.canonical-json/1",
+                  "type": "string"
+                },
+                "sha256": {
+                  "$ref": "#/$defs/sha256"
+                }
+              },
+              "required": [
+                "canonicalization",
+                "sha256"
+              ],
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "effective_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "expiry_utc": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/utc_timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/lifecycle"
+        },
+        "lineage": {
+          "items": {
+            "$ref": "#/$defs/lineage_reference"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "payload": {
+          "maxProperties": 2048,
+          "type": "object"
+        },
+        "payload_schema_version": {
+          "$ref": "#/$defs/schema_version"
+        },
+        "producer": {
+          "$ref": "#/$defs/producer_identity"
+        },
+        "product_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "product_kind": {
+          "$ref": "#/$defs/product_kind"
+        },
+        "revision": {
+          "$ref": "#/$defs/positive_revision"
+        },
+        "schema_version": {
+          "const": "eew.local-client.product-envelope/1"
+        },
+        "status_reason": {
+          "oneOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "product_id",
+        "product_kind",
+        "payload_schema_version",
+        "revision",
+        "lifecycle",
+        "created_utc",
+        "effective_utc",
+        "producer",
+        "lineage",
+        "payload"
+      ],
+      "type": "object"
+    },
+    "product_kind": {
+      "enum": [
+        "service_health",
+        "feed_health",
+        "historical_session",
+        "station_state",
+        "channel_state",
+        "waveform_viewport",
+        "detection_observation",
+        "phase_pick",
+        "event_hypothesis",
+        "source_revision",
+        "rupture_progress",
+        "arrival_field",
+        "station_ground_motion",
+        "ground_motion_grid",
+        "intensity_grid",
+        "experimental_decision",
+        "diagnostic_event"
+      ],
+      "type": "string"
+    },
+    "protocol_error": {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/typed_error"
+        },
+        "expected_sequence": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sequence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "generated_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "message_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "schema_version": {
+          "const": "eew.local-client.protocol-error/1"
+        },
+        "service_instance_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/opaque_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stream_epoch": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/opaque_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "protocol_version",
+        "message_id",
+        "generated_utc",
+        "error"
+      ],
+      "type": "object"
+    },
+    "protocol_version": {
+      "const": "eew.local-client.protocol/1"
+    },
+    "rate": {
+      "additionalProperties": false,
+      "properties": {
+        "denominator": {
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "numerator": {
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "numerator",
+        "denominator"
+      ],
+      "type": "object"
+    },
+    "reducer_vector": {
+      "additionalProperties": false,
+      "properties": {
+        "expected_final_sequence": {
+          "$ref": "#/$defs/sequence"
+        },
+        "expected_products": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "lifecycle": {
+                "$ref": "#/$defs/lifecycle"
+              },
+              "product_id": {
+                "$ref": "#/$defs/opaque_id"
+              },
+              "revision": {
+                "$ref": "#/$defs/positive_revision"
+              }
+            },
+            "required": [
+              "product_id",
+              "revision",
+              "lifecycle"
+            ],
+            "type": "object"
+          },
+          "maxItems": 1000,
+          "type": "array"
+        },
+        "initial_snapshot": {
+          "$ref": "#/$defs/snapshot"
+        },
+        "schema_version": {
+          "const": "eew.local-client.reducer-vector/1"
+        },
+        "steps": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_outcome": {
+                "enum": [
+                  "applied",
+                  "idempotent_duplicate",
+                  "reject_and_request_resnapshot",
+                  "reject_and_reconnect"
+                ],
+                "type": "string"
+              },
+              "input": {
+                "$ref": "#/$defs/delta"
+              }
+            },
+            "required": [
+              "input",
+              "expected_outcome"
+            ],
+            "type": "object"
+          },
+          "maxItems": 128,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "initial_snapshot",
+        "steps",
+        "expected_final_sequence",
+        "expected_products"
+      ],
+      "type": "object"
+    },
+    "schema_version": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^eew\\.[a-z0-9][a-z0-9._-]*/[1-9][0-9]*$",
+      "type": "string"
+    },
+    "sequence": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "snapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "$ref": "#/$defs/capabilities"
+        },
+        "clock": {
+          "$ref": "#/$defs/clock_state"
+        },
+        "earliest_journal_sequence_available": {
+          "$ref": "#/$defs/sequence"
+        },
+        "generated_utc": {
+          "$ref": "#/$defs/utc_timestamp"
+        },
+        "message_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "mode": {
+          "$ref": "#/$defs/mode"
+        },
+        "products": {
+          "items": {
+            "$ref": "#/$defs/product_envelope"
+          },
+          "maxItems": 100000,
+          "type": "array"
+        },
+        "protocol_version": {
+          "$ref": "#/$defs/protocol_version"
+        },
+        "qualification": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "schema_version": {
+          "const": "eew.local-client.snapshot/1"
+        },
+        "sequence": {
+          "$ref": "#/$defs/sequence"
+        },
+        "service_instance_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "stream_epoch": {
+          "$ref": "#/$defs/opaque_id"
+        }
+      },
+      "required": [
+        "schema_version",
+        "protocol_version",
+        "message_id",
+        "generated_utc",
+        "service_instance_id",
+        "stream_epoch",
+        "mode",
+        "sequence",
+        "earliest_journal_sequence_available",
+        "clock",
+        "capabilities",
+        "products"
+      ],
+      "type": "object"
+    },
+    "typed_error": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "enum": [
+            "malformed_message",
+            "message_too_large",
+            "unsupported_protocol",
+            "unsupported_schema",
+            "sequence_gap",
+            "stream_epoch_mismatch",
+            "service_instance_mismatch",
+            "command_rejected",
+            "invalid_state",
+            "not_found",
+            "resource_exhausted",
+            "storage_failure",
+            "internal_failure"
+          ],
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean",
+              "null"
+            ]
+          },
+          "maxProperties": 32,
+          "type": "object"
+        },
+        "message": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "recoverability": {
+          "enum": [
+            "retry_same_connection",
+            "request_resnapshot",
+            "reconnect",
+            "fatal"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "category",
+        "message",
+        "recoverability"
+      ],
+      "type": "object"
+    },
+    "utc_timestamp": {
+      "format": "date-time",
+      "maxLength": 40,
+      "pattern": "Z$",
+      "type": "string"
+    },
+    "conformance_vectors": {
+      "additionalProperties": false,
+      "properties": {
+        "fixtures": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "definition": {
+                "enum": [
+                  "hello",
+                  "snapshot",
+                  "delta",
+                  "command",
+                  "command_result",
+                  "protocol_error"
+                ],
+                "type": "string"
+              },
+              "expected_valid": {
+                "type": "boolean"
+              },
+              "id": {
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$",
+                "type": "string"
+              },
+              "instance": {
+                "type": "object"
+              },
+              "purpose": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "definition",
+              "expected_valid",
+              "purpose",
+              "instance"
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array"
+        },
+        "protocol_schema": {
+          "const": "protocol.schema.json"
+        },
+        "reducer_vector": {
+          "additionalProperties": false,
+          "properties": {
+            "expected_final_sequence": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "expected_products": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "lifecycle": {
+                    "enum": [
+                      "active",
+                      "final",
+                      "cancelled",
+                      "expired"
+                    ],
+                    "type": "string"
+                  },
+                  "product_id": {
+                    "maxLength": 160,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "revision": {
+                    "maximum": 4294967295,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "product_id",
+                  "revision",
+                  "lifecycle"
+                ],
+                "type": "object"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            },
+            "initial_snapshot": {
+              "type": "object"
+            },
+            "steps": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "expected_outcome": {
+                    "enum": [
+                      "applied",
+                      "idempotent_duplicate",
+                      "reject_and_request_resnapshot",
+                      "reject_and_reconnect"
+                    ],
+                    "type": "string"
+                  },
+                  "input": {
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "input",
+                  "expected_outcome"
+                ],
+                "type": "object"
+              },
+              "maxItems": 128,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "initial_snapshot",
+            "steps",
+            "expected_final_sequence",
+            "expected_products"
+          ],
+          "type": "object"
+        },
+        "schema_version": {
+          "const": "eew.local-client.conformance-vectors/1"
+        }
+      },
+      "required": [
+        "schema_version",
+        "protocol_schema",
+        "fixtures",
+        "reducer_vector"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "urn:eew:local-client:protocol-bundle:1",
+  "$ref": "#/$defs/logical_message",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Logical message union. Transport and framing are deliberately not selected by this schema.",
+  "title": "EEW local client logical protocol v1"
+}

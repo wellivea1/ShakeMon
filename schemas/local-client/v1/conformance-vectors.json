@@ -1,0 +1,1775 @@
+{
+  "fixtures": [
+    {
+      "definition": "hello",
+      "expected_valid": true,
+      "id": "client-hello",
+      "instance": {
+        "build": {
+          "build_id": "build.566cd38",
+          "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+          "dirty": false,
+          "target": "x86_64-pc-windows-msvc",
+          "version": "0.1.0-dev"
+        },
+        "client_instance_id": "console.instance.1",
+        "direction": "client_to_server",
+        "generated_utc": "2026-08-19T06:49:58Z",
+        "maximum_message_bytes": 16777216,
+        "message_id": "message.client-hello.1",
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.client-hello/1",
+        "supported_product_schema_versions": [
+          "eew.product.source-revision/1",
+          "eew.product.event-hypothesis/1",
+          "eew.product.service-health/1"
+        ],
+        "supported_protocol_versions": [
+          "eew.local-client.protocol/1"
+        ]
+      },
+      "purpose": "Client capability offer."
+    },
+    {
+      "definition": "hello",
+      "expected_valid": true,
+      "id": "server-hello",
+      "instance": {
+        "build": {
+          "build_id": "build.566cd38",
+          "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+          "dirty": false,
+          "target": "x86_64-pc-windows-msvc",
+          "version": "0.1.0-dev"
+        },
+        "capabilities": {
+          "commands": [
+            "load_bundled_scenario",
+            "open_verified_replay",
+            "play",
+            "pause",
+            "step",
+            "seek",
+            "reset",
+            "set_rate",
+            "request_waveform_viewport",
+            "select_site",
+            "export_diagnostics",
+            "request_resnapshot",
+            "disconnect"
+          ],
+          "limits": {
+            "journal_capacity": 100000,
+            "maximum_delta_changes": 1024,
+            "maximum_message_bytes": 16777216,
+            "maximum_snapshot_products": 10000,
+            "maximum_waveform_viewport_samples": 262144
+          },
+          "modes": [
+            "offline_demo",
+            "archive_replay",
+            "live_shadow"
+          ],
+          "product_schema_versions": [
+            "eew.product.source-revision/1",
+            "eew.product.event-hypothesis/1",
+            "eew.product.service-health/1"
+          ],
+          "protocol_versions": [
+            "eew.local-client.protocol/1"
+          ]
+        },
+        "direction": "server_to_client",
+        "generated_utc": "2026-08-19T06:49:59Z",
+        "message_id": "message.server-hello.1",
+        "mode": "offline_demo",
+        "protocol_version": "eew.local-client.protocol/1",
+        "resnapshot_required": true,
+        "schema_version": "eew.local-client.server-hello/1",
+        "selected_protocol_version": "eew.local-client.protocol/1",
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Server selection and bounded capabilities."
+    },
+    {
+      "definition": "snapshot",
+      "expected_valid": true,
+      "id": "snapshot",
+      "instance": {
+        "capabilities": {
+          "commands": [
+            "load_bundled_scenario",
+            "open_verified_replay",
+            "play",
+            "pause",
+            "step",
+            "seek",
+            "reset",
+            "set_rate",
+            "request_waveform_viewport",
+            "select_site",
+            "export_diagnostics",
+            "request_resnapshot",
+            "disconnect"
+          ],
+          "limits": {
+            "journal_capacity": 100000,
+            "maximum_delta_changes": 1024,
+            "maximum_message_bytes": 16777216,
+            "maximum_snapshot_products": 10000,
+            "maximum_waveform_viewport_samples": 262144
+          },
+          "modes": [
+            "offline_demo",
+            "archive_replay",
+            "live_shadow"
+          ],
+          "product_schema_versions": [
+            "eew.product.source-revision/1",
+            "eew.product.event-hypothesis/1",
+            "eew.product.service-health/1"
+          ],
+          "protocol_versions": [
+            "eew.local-client.protocol/1"
+          ]
+        },
+        "clock": {
+          "clock_uncertainty_ns": 0,
+          "data_time_utc": null,
+          "observed_at_utc": "2026-08-19T06:50:00Z",
+          "rate": {
+            "denominator": 1,
+            "numerator": 1
+          },
+          "replay_position_ns": 7500000000,
+          "state": "paused"
+        },
+        "earliest_journal_sequence_available": 80,
+        "generated_utc": "2026-08-19T06:50:00Z",
+        "message_id": "message.snapshot.100",
+        "mode": "offline_demo",
+        "products": [
+          {
+            "canonical_content": null,
+            "created_utc": "2026-08-19T06:49:59Z",
+            "effective_utc": "2026-08-19T06:49:59Z",
+            "expiry_utc": null,
+            "lifecycle": "active",
+            "lineage": [],
+            "payload": {
+              "mode": "offline_demo",
+              "operationally_qualified": false,
+              "state": "healthy",
+              "warning_capability": false
+            },
+            "payload_schema_version": "eew.product.service-health/1",
+            "producer": {
+              "build": {
+                "build_id": "build.566cd38",
+                "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                "dirty": false,
+                "target": "x86_64-pc-windows-msvc",
+                "version": "0.1.0-dev"
+              },
+              "component": "eew-backend",
+              "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "product_id": "service.health",
+            "product_kind": "service_health",
+            "revision": 1,
+            "schema_version": "eew.local-client.product-envelope/1",
+            "status_reason": null
+          },
+          {
+            "canonical_content": null,
+            "created_utc": "2026-08-19T06:50:00Z",
+            "effective_utc": "2026-08-19T06:50:00Z",
+            "expiry_utc": "2026-08-19T06:50:30Z",
+            "lifecycle": "active",
+            "lineage": [
+              {
+                "id": "pick.demo.1",
+                "kind": "product",
+                "sha256": null
+              },
+              {
+                "id": "pick.demo.2",
+                "kind": "product",
+                "sha256": null
+              },
+              {
+                "id": "pick.demo.3",
+                "kind": "product",
+                "sha256": null
+              }
+            ],
+            "payload": {
+              "depth_uncertainty_km": 10.0,
+              "effective_time_s": 6.0,
+              "evidence_class": "synthetic_reference",
+              "expiry_time_s": 30.0,
+              "generated_time_s": 6.2,
+              "geometry": {
+                "hypocenter": {
+                  "depth_km": 8.0,
+                  "latitude_degrees": 35.77,
+                  "longitude_degrees": -117.6
+                },
+                "representation": "point_source"
+              },
+              "horizontal_uncertainty_km": 12.0,
+              "input_observation_ids": [
+                "pick.demo.1",
+                "pick.demo.2",
+                "pick.demo.3"
+              ],
+              "lifecycle": "growing",
+              "magnitude": {
+                "state": "unavailable"
+              },
+              "model_hashes": [],
+              "origin_time": {
+                "earliest_s": -0.3,
+                "latest_s": 0.4,
+                "nominal_s": 0.0
+              },
+              "product_id": "event.demo.source",
+              "revision": 1,
+              "schema_version": "eew.product.source-revision/1",
+              "supersedes_revision": null
+            },
+            "payload_schema_version": "eew.product.source-revision/1",
+            "producer": {
+              "build": {
+                "build_id": "build.566cd38",
+                "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                "dirty": false,
+                "target": "x86_64-pc-windows-msvc",
+                "version": "0.1.0-dev"
+              },
+              "component": "eew-backend",
+              "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "product_id": "event.demo.source",
+            "product_kind": "source_revision",
+            "revision": 1,
+            "schema_version": "eew.local-client.product-envelope/1",
+            "status_reason": null
+          }
+        ],
+        "protocol_version": "eew.local-client.protocol/1",
+        "qualification": "deterministic offline demonstration; no warning capability or operational qualification",
+        "schema_version": "eew.local-client.snapshot/1",
+        "sequence": 100,
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Coherent snapshot at journal sequence 100."
+    },
+    {
+      "definition": "delta",
+      "expected_valid": true,
+      "id": "delta-upsert",
+      "instance": {
+        "changes": [
+          {
+            "operation": "upsert",
+            "product": {
+              "canonical_content": null,
+              "created_utc": "2026-08-19T06:50:01Z",
+              "effective_utc": "2026-08-19T06:50:01Z",
+              "expiry_utc": "2026-08-19T06:50:30Z",
+              "lifecycle": "active",
+              "lineage": [
+                {
+                  "id": "pick.demo.1",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.2",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.3",
+                  "kind": "product",
+                  "sha256": null
+                }
+              ],
+              "payload": {
+                "depth_uncertainty_km": 10.0,
+                "effective_time_s": 6.0,
+                "evidence_class": "synthetic_reference",
+                "expiry_time_s": 30.0,
+                "generated_time_s": 7.6,
+                "geometry": {
+                  "hypocenter": {
+                    "depth_km": 8.0,
+                    "latitude_degrees": 35.775,
+                    "longitude_degrees": -117.6
+                  },
+                  "representation": "point_source"
+                },
+                "horizontal_uncertainty_km": 7.5,
+                "input_observation_ids": [
+                  "pick.demo.1",
+                  "pick.demo.2",
+                  "pick.demo.3"
+                ],
+                "lifecycle": "growing",
+                "magnitude": {
+                  "state": "unavailable"
+                },
+                "model_hashes": [],
+                "origin_time": {
+                  "earliest_s": -0.3,
+                  "latest_s": 0.4,
+                  "nominal_s": 0.0
+                },
+                "product_id": "event.demo.source",
+                "revision": 2,
+                "schema_version": "eew.product.source-revision/1",
+                "supersedes_revision": 1
+              },
+              "payload_schema_version": "eew.product.source-revision/1",
+              "producer": {
+                "build": {
+                  "build_id": "build.566cd38",
+                  "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                  "dirty": false,
+                  "target": "x86_64-pc-windows-msvc",
+                  "version": "0.1.0-dev"
+                },
+                "component": "eew-backend",
+                "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "product_id": "event.demo.source",
+              "product_kind": "source_revision",
+              "revision": 2,
+              "schema_version": "eew.local-client.product-envelope/1",
+              "status_reason": null
+            }
+          }
+        ],
+        "clock": {
+          "clock_uncertainty_ns": 0,
+          "data_time_utc": null,
+          "observed_at_utc": "2026-08-19T06:50:01Z",
+          "rate": {
+            "denominator": 1,
+            "numerator": 1
+          },
+          "replay_position_ns": 7600000000,
+          "state": "paused"
+        },
+        "coalesced": false,
+        "coalesced_from_sequence": null,
+        "generated_utc": "2026-08-19T06:50:01Z",
+        "message_id": "message.delta.101",
+        "previous_sequence": 100,
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.delta/1",
+        "sequence": 101,
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Ordered source-revision upsert."
+    },
+    {
+      "definition": "delta",
+      "expected_valid": true,
+      "id": "delta-cancel",
+      "instance": {
+        "changes": [
+          {
+            "operation": "cancel",
+            "product": {
+              "canonical_content": null,
+              "created_utc": "2026-08-19T06:50:02Z",
+              "effective_utc": "2026-08-19T06:50:02Z",
+              "expiry_utc": null,
+              "lifecycle": "cancelled",
+              "lineage": [
+                {
+                  "id": "pick.demo.1",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.2",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.3",
+                  "kind": "product",
+                  "sha256": null
+                }
+              ],
+              "payload": {
+                "depth_uncertainty_km": 10.0,
+                "effective_time_s": 6.0,
+                "evidence_class": "synthetic_reference",
+                "expiry_time_s": 30.0,
+                "generated_time_s": 8.0,
+                "geometry": {
+                  "hypocenter": {
+                    "depth_km": 8.0,
+                    "latitude_degrees": 35.775,
+                    "longitude_degrees": -117.6
+                  },
+                  "representation": "point_source"
+                },
+                "horizontal_uncertainty_km": 7.5,
+                "input_observation_ids": [
+                  "pick.demo.1",
+                  "pick.demo.2",
+                  "pick.demo.3"
+                ],
+                "lifecycle": "cancelled",
+                "magnitude": {
+                  "state": "unavailable"
+                },
+                "model_hashes": [],
+                "origin_time": {
+                  "earliest_s": -0.3,
+                  "latest_s": 0.4,
+                  "nominal_s": 0.0
+                },
+                "product_id": "event.demo.source",
+                "revision": 3,
+                "schema_version": "eew.product.source-revision/1",
+                "supersedes_revision": 2
+              },
+              "payload_schema_version": "eew.product.source-revision/1",
+              "producer": {
+                "build": {
+                  "build_id": "build.566cd38",
+                  "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                  "dirty": false,
+                  "target": "x86_64-pc-windows-msvc",
+                  "version": "0.1.0-dev"
+                },
+                "component": "eew-backend",
+                "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "product_id": "event.demo.source",
+              "product_kind": "source_revision",
+              "revision": 3,
+              "schema_version": "eew.local-client.product-envelope/1",
+              "status_reason": "synthetic competing hypothesis invalidated the source"
+            }
+          }
+        ],
+        "clock": {
+          "clock_uncertainty_ns": 0,
+          "data_time_utc": null,
+          "observed_at_utc": "2026-08-19T06:50:02Z",
+          "rate": {
+            "denominator": 1,
+            "numerator": 1
+          },
+          "replay_position_ns": 8000000000,
+          "state": "paused"
+        },
+        "coalesced": false,
+        "coalesced_from_sequence": null,
+        "generated_utc": "2026-08-19T06:50:02Z",
+        "message_id": "message.delta.102",
+        "previous_sequence": 101,
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.delta/1",
+        "sequence": 102,
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Cancellation retained as an explicit tombstone."
+    },
+    {
+      "definition": "command",
+      "expected_valid": true,
+      "id": "command-play",
+      "instance": {
+        "arguments": {},
+        "client_instance_id": "console.instance.1",
+        "command_id": "command.play.1",
+        "command_type": "play",
+        "expected_service_instance_id": "service.instance.demo.1",
+        "expected_stream_epoch": "stream.epoch.demo.1",
+        "generated_utc": "2026-08-19T06:50:05Z",
+        "message_id": "message.command.play.1",
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.command/1"
+      },
+      "purpose": "Client replay command that cannot author science."
+    },
+    {
+      "definition": "command_result",
+      "expected_valid": true,
+      "id": "command-result",
+      "instance": {
+        "artifact": null,
+        "command_id": "command.play.1",
+        "error": null,
+        "generated_utc": "2026-08-19T06:50:05Z",
+        "message_id": "message.command-result.play.1",
+        "protocol_version": "eew.local-client.protocol/1",
+        "resulting_sequence": 103,
+        "schema_version": "eew.local-client.command-result/1",
+        "service_instance_id": "service.instance.demo.1",
+        "status": "completed",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Completed replay command result."
+    },
+    {
+      "definition": "protocol_error",
+      "expected_valid": true,
+      "id": "protocol-error",
+      "instance": {
+        "error": {
+          "category": "sequence_gap",
+          "details": {
+            "applied_sequence": 102,
+            "received_sequence": 104
+          },
+          "message": "delta sequence 104 cannot follow applied sequence 102",
+          "recoverability": "request_resnapshot"
+        },
+        "expected_sequence": 103,
+        "generated_utc": "2026-08-19T06:50:04Z",
+        "message_id": "message.error.sequence-gap.1",
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.protocol-error/1",
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Typed sequence-gap recovery instruction."
+    },
+    {
+      "definition": "delta",
+      "expected_valid": false,
+      "id": "delta-operation-lifecycle-mismatch",
+      "instance": {
+        "changes": [
+          {
+            "operation": "cancel",
+            "product": {
+              "canonical_content": null,
+              "created_utc": "2026-08-19T06:50:01Z",
+              "effective_utc": "2026-08-19T06:50:01Z",
+              "expiry_utc": "2026-08-19T06:50:30Z",
+              "lifecycle": "active",
+              "lineage": [
+                {
+                  "id": "pick.demo.1",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.2",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.3",
+                  "kind": "product",
+                  "sha256": null
+                }
+              ],
+              "payload": {
+                "depth_uncertainty_km": 10.0,
+                "effective_time_s": 6.0,
+                "evidence_class": "synthetic_reference",
+                "expiry_time_s": 30.0,
+                "generated_time_s": 7.6,
+                "geometry": {
+                  "hypocenter": {
+                    "depth_km": 8.0,
+                    "latitude_degrees": 35.775,
+                    "longitude_degrees": -117.6
+                  },
+                  "representation": "point_source"
+                },
+                "horizontal_uncertainty_km": 7.5,
+                "input_observation_ids": [
+                  "pick.demo.1",
+                  "pick.demo.2",
+                  "pick.demo.3"
+                ],
+                "lifecycle": "growing",
+                "magnitude": {
+                  "state": "unavailable"
+                },
+                "model_hashes": [],
+                "origin_time": {
+                  "earliest_s": -0.3,
+                  "latest_s": 0.4,
+                  "nominal_s": 0.0
+                },
+                "product_id": "event.demo.source",
+                "revision": 2,
+                "schema_version": "eew.product.source-revision/1",
+                "supersedes_revision": 1
+              },
+              "payload_schema_version": "eew.product.source-revision/1",
+              "producer": {
+                "build": {
+                  "build_id": "build.566cd38",
+                  "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                  "dirty": false,
+                  "target": "x86_64-pc-windows-msvc",
+                  "version": "0.1.0-dev"
+                },
+                "component": "eew-backend",
+                "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "product_id": "event.demo.source",
+              "product_kind": "source_revision",
+              "revision": 2,
+              "schema_version": "eew.local-client.product-envelope/1",
+              "status_reason": null
+            }
+          }
+        ],
+        "clock": {
+          "clock_uncertainty_ns": 0,
+          "data_time_utc": null,
+          "observed_at_utc": "2026-08-19T06:50:01Z",
+          "rate": {
+            "denominator": 1,
+            "numerator": 1
+          },
+          "replay_position_ns": 7600000000,
+          "state": "paused"
+        },
+        "coalesced": false,
+        "coalesced_from_sequence": null,
+        "generated_utc": "2026-08-19T06:50:01Z",
+        "message_id": "message.delta.101",
+        "previous_sequence": 100,
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.delta/1",
+        "sequence": 101,
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Cancel operation must carry a cancelled product."
+    },
+    {
+      "definition": "delta",
+      "expected_valid": false,
+      "id": "delta-coalesced-without-source",
+      "instance": {
+        "changes": [
+          {
+            "operation": "upsert",
+            "product": {
+              "canonical_content": null,
+              "created_utc": "2026-08-19T06:50:01Z",
+              "effective_utc": "2026-08-19T06:50:01Z",
+              "expiry_utc": "2026-08-19T06:50:30Z",
+              "lifecycle": "active",
+              "lineage": [
+                {
+                  "id": "pick.demo.1",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.2",
+                  "kind": "product",
+                  "sha256": null
+                },
+                {
+                  "id": "pick.demo.3",
+                  "kind": "product",
+                  "sha256": null
+                }
+              ],
+              "payload": {
+                "depth_uncertainty_km": 10.0,
+                "effective_time_s": 6.0,
+                "evidence_class": "synthetic_reference",
+                "expiry_time_s": 30.0,
+                "generated_time_s": 7.6,
+                "geometry": {
+                  "hypocenter": {
+                    "depth_km": 8.0,
+                    "latitude_degrees": 35.775,
+                    "longitude_degrees": -117.6
+                  },
+                  "representation": "point_source"
+                },
+                "horizontal_uncertainty_km": 7.5,
+                "input_observation_ids": [
+                  "pick.demo.1",
+                  "pick.demo.2",
+                  "pick.demo.3"
+                ],
+                "lifecycle": "growing",
+                "magnitude": {
+                  "state": "unavailable"
+                },
+                "model_hashes": [],
+                "origin_time": {
+                  "earliest_s": -0.3,
+                  "latest_s": 0.4,
+                  "nominal_s": 0.0
+                },
+                "product_id": "event.demo.source",
+                "revision": 2,
+                "schema_version": "eew.product.source-revision/1",
+                "supersedes_revision": 1
+              },
+              "payload_schema_version": "eew.product.source-revision/1",
+              "producer": {
+                "build": {
+                  "build_id": "build.566cd38",
+                  "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                  "dirty": false,
+                  "target": "x86_64-pc-windows-msvc",
+                  "version": "0.1.0-dev"
+                },
+                "component": "eew-backend",
+                "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+              },
+              "product_id": "event.demo.source",
+              "product_kind": "source_revision",
+              "revision": 2,
+              "schema_version": "eew.local-client.product-envelope/1",
+              "status_reason": null
+            }
+          }
+        ],
+        "clock": {
+          "clock_uncertainty_ns": 0,
+          "data_time_utc": null,
+          "observed_at_utc": "2026-08-19T06:50:01Z",
+          "rate": {
+            "denominator": 1,
+            "numerator": 1
+          },
+          "replay_position_ns": 7600000000,
+          "state": "paused"
+        },
+        "coalesced": true,
+        "coalesced_from_sequence": null,
+        "generated_utc": "2026-08-19T06:50:01Z",
+        "message_id": "message.delta.101",
+        "previous_sequence": 100,
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.delta/1",
+        "sequence": 101,
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Coalesced delta must name its starting sequence."
+    },
+    {
+      "definition": "command",
+      "expected_valid": false,
+      "id": "command-client-authors-product",
+      "instance": {
+        "arguments": {},
+        "client_instance_id": "console.instance.1",
+        "command_id": "command.play.1",
+        "command_type": "upsert_product",
+        "expected_service_instance_id": "service.instance.demo.1",
+        "expected_stream_epoch": "stream.epoch.demo.1",
+        "generated_utc": "2026-08-19T06:50:05Z",
+        "message_id": "message.command.play.1",
+        "protocol_version": "eew.local-client.protocol/1",
+        "schema_version": "eew.local-client.command/1"
+      },
+      "purpose": "Client commands cannot author a scientific product."
+    },
+    {
+      "definition": "command_result",
+      "expected_valid": false,
+      "id": "command-result-failed-without-error",
+      "instance": {
+        "artifact": null,
+        "command_id": "command.play.1",
+        "error": null,
+        "generated_utc": "2026-08-19T06:50:05Z",
+        "message_id": "message.command-result.play.1",
+        "protocol_version": "eew.local-client.protocol/1",
+        "resulting_sequence": 103,
+        "schema_version": "eew.local-client.command-result/1",
+        "service_instance_id": "service.instance.demo.1",
+        "status": "failed",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Failed result must carry a typed non-null error."
+    },
+    {
+      "definition": "snapshot",
+      "expected_valid": false,
+      "id": "snapshot-unknown-product-kind",
+      "instance": {
+        "capabilities": {
+          "commands": [
+            "load_bundled_scenario",
+            "open_verified_replay",
+            "play",
+            "pause",
+            "step",
+            "seek",
+            "reset",
+            "set_rate",
+            "request_waveform_viewport",
+            "select_site",
+            "export_diagnostics",
+            "request_resnapshot",
+            "disconnect"
+          ],
+          "limits": {
+            "journal_capacity": 100000,
+            "maximum_delta_changes": 1024,
+            "maximum_message_bytes": 16777216,
+            "maximum_snapshot_products": 10000,
+            "maximum_waveform_viewport_samples": 262144
+          },
+          "modes": [
+            "offline_demo",
+            "archive_replay",
+            "live_shadow"
+          ],
+          "product_schema_versions": [
+            "eew.product.source-revision/1",
+            "eew.product.event-hypothesis/1",
+            "eew.product.service-health/1"
+          ],
+          "protocol_versions": [
+            "eew.local-client.protocol/1"
+          ]
+        },
+        "clock": {
+          "clock_uncertainty_ns": 0,
+          "data_time_utc": null,
+          "observed_at_utc": "2026-08-19T06:50:00Z",
+          "rate": {
+            "denominator": 1,
+            "numerator": 1
+          },
+          "replay_position_ns": 7500000000,
+          "state": "paused"
+        },
+        "earliest_journal_sequence_available": 80,
+        "generated_utc": "2026-08-19T06:50:00Z",
+        "message_id": "message.snapshot.100",
+        "mode": "offline_demo",
+        "products": [
+          {
+            "canonical_content": null,
+            "created_utc": "2026-08-19T06:49:59Z",
+            "effective_utc": "2026-08-19T06:49:59Z",
+            "expiry_utc": null,
+            "lifecycle": "active",
+            "lineage": [],
+            "payload": {
+              "mode": "offline_demo",
+              "operationally_qualified": false,
+              "state": "healthy",
+              "warning_capability": false
+            },
+            "payload_schema_version": "eew.product.service-health/1",
+            "producer": {
+              "build": {
+                "build_id": "build.566cd38",
+                "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                "dirty": false,
+                "target": "x86_64-pc-windows-msvc",
+                "version": "0.1.0-dev"
+              },
+              "component": "eew-backend",
+              "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "product_id": "service.health",
+            "product_kind": "unknown_product",
+            "revision": 1,
+            "schema_version": "eew.local-client.product-envelope/1",
+            "status_reason": null
+          },
+          {
+            "canonical_content": null,
+            "created_utc": "2026-08-19T06:50:00Z",
+            "effective_utc": "2026-08-19T06:50:00Z",
+            "expiry_utc": "2026-08-19T06:50:30Z",
+            "lifecycle": "active",
+            "lineage": [
+              {
+                "id": "pick.demo.1",
+                "kind": "product",
+                "sha256": null
+              },
+              {
+                "id": "pick.demo.2",
+                "kind": "product",
+                "sha256": null
+              },
+              {
+                "id": "pick.demo.3",
+                "kind": "product",
+                "sha256": null
+              }
+            ],
+            "payload": {
+              "depth_uncertainty_km": 10.0,
+              "effective_time_s": 6.0,
+              "evidence_class": "synthetic_reference",
+              "expiry_time_s": 30.0,
+              "generated_time_s": 6.2,
+              "geometry": {
+                "hypocenter": {
+                  "depth_km": 8.0,
+                  "latitude_degrees": 35.77,
+                  "longitude_degrees": -117.6
+                },
+                "representation": "point_source"
+              },
+              "horizontal_uncertainty_km": 12.0,
+              "input_observation_ids": [
+                "pick.demo.1",
+                "pick.demo.2",
+                "pick.demo.3"
+              ],
+              "lifecycle": "growing",
+              "magnitude": {
+                "state": "unavailable"
+              },
+              "model_hashes": [],
+              "origin_time": {
+                "earliest_s": -0.3,
+                "latest_s": 0.4,
+                "nominal_s": 0.0
+              },
+              "product_id": "event.demo.source",
+              "revision": 1,
+              "schema_version": "eew.product.source-revision/1",
+              "supersedes_revision": null
+            },
+            "payload_schema_version": "eew.product.source-revision/1",
+            "producer": {
+              "build": {
+                "build_id": "build.566cd38",
+                "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                "dirty": false,
+                "target": "x86_64-pc-windows-msvc",
+                "version": "0.1.0-dev"
+              },
+              "component": "eew-backend",
+              "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "product_id": "event.demo.source",
+            "product_kind": "source_revision",
+            "revision": 1,
+            "schema_version": "eew.local-client.product-envelope/1",
+            "status_reason": null
+          }
+        ],
+        "protocol_version": "eew.local-client.protocol/1",
+        "qualification": "deterministic offline demonstration; no warning capability or operational qualification",
+        "schema_version": "eew.local-client.snapshot/1",
+        "sequence": 100,
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Unknown product kinds are not partially decoded."
+    },
+    {
+      "definition": "snapshot",
+      "expected_valid": false,
+      "id": "snapshot-non-utc-time",
+      "instance": {
+        "capabilities": {
+          "commands": [
+            "load_bundled_scenario",
+            "open_verified_replay",
+            "play",
+            "pause",
+            "step",
+            "seek",
+            "reset",
+            "set_rate",
+            "request_waveform_viewport",
+            "select_site",
+            "export_diagnostics",
+            "request_resnapshot",
+            "disconnect"
+          ],
+          "limits": {
+            "journal_capacity": 100000,
+            "maximum_delta_changes": 1024,
+            "maximum_message_bytes": 16777216,
+            "maximum_snapshot_products": 10000,
+            "maximum_waveform_viewport_samples": 262144
+          },
+          "modes": [
+            "offline_demo",
+            "archive_replay",
+            "live_shadow"
+          ],
+          "product_schema_versions": [
+            "eew.product.source-revision/1",
+            "eew.product.event-hypothesis/1",
+            "eew.product.service-health/1"
+          ],
+          "protocol_versions": [
+            "eew.local-client.protocol/1"
+          ]
+        },
+        "clock": {
+          "clock_uncertainty_ns": 0,
+          "data_time_utc": null,
+          "observed_at_utc": "2026-08-19T06:50:00Z",
+          "rate": {
+            "denominator": 1,
+            "numerator": 1
+          },
+          "replay_position_ns": 7500000000,
+          "state": "paused"
+        },
+        "earliest_journal_sequence_available": 80,
+        "generated_utc": "2026-08-19T06:50:00+01:00",
+        "message_id": "message.snapshot.100",
+        "mode": "offline_demo",
+        "products": [
+          {
+            "canonical_content": null,
+            "created_utc": "2026-08-19T06:49:59Z",
+            "effective_utc": "2026-08-19T06:49:59Z",
+            "expiry_utc": null,
+            "lifecycle": "active",
+            "lineage": [],
+            "payload": {
+              "mode": "offline_demo",
+              "operationally_qualified": false,
+              "state": "healthy",
+              "warning_capability": false
+            },
+            "payload_schema_version": "eew.product.service-health/1",
+            "producer": {
+              "build": {
+                "build_id": "build.566cd38",
+                "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                "dirty": false,
+                "target": "x86_64-pc-windows-msvc",
+                "version": "0.1.0-dev"
+              },
+              "component": "eew-backend",
+              "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "product_id": "service.health",
+            "product_kind": "service_health",
+            "revision": 1,
+            "schema_version": "eew.local-client.product-envelope/1",
+            "status_reason": null
+          },
+          {
+            "canonical_content": null,
+            "created_utc": "2026-08-19T06:50:00Z",
+            "effective_utc": "2026-08-19T06:50:00Z",
+            "expiry_utc": "2026-08-19T06:50:30Z",
+            "lifecycle": "active",
+            "lineage": [
+              {
+                "id": "pick.demo.1",
+                "kind": "product",
+                "sha256": null
+              },
+              {
+                "id": "pick.demo.2",
+                "kind": "product",
+                "sha256": null
+              },
+              {
+                "id": "pick.demo.3",
+                "kind": "product",
+                "sha256": null
+              }
+            ],
+            "payload": {
+              "depth_uncertainty_km": 10.0,
+              "effective_time_s": 6.0,
+              "evidence_class": "synthetic_reference",
+              "expiry_time_s": 30.0,
+              "generated_time_s": 6.2,
+              "geometry": {
+                "hypocenter": {
+                  "depth_km": 8.0,
+                  "latitude_degrees": 35.77,
+                  "longitude_degrees": -117.6
+                },
+                "representation": "point_source"
+              },
+              "horizontal_uncertainty_km": 12.0,
+              "input_observation_ids": [
+                "pick.demo.1",
+                "pick.demo.2",
+                "pick.demo.3"
+              ],
+              "lifecycle": "growing",
+              "magnitude": {
+                "state": "unavailable"
+              },
+              "model_hashes": [],
+              "origin_time": {
+                "earliest_s": -0.3,
+                "latest_s": 0.4,
+                "nominal_s": 0.0
+              },
+              "product_id": "event.demo.source",
+              "revision": 1,
+              "schema_version": "eew.product.source-revision/1",
+              "supersedes_revision": null
+            },
+            "payload_schema_version": "eew.product.source-revision/1",
+            "producer": {
+              "build": {
+                "build_id": "build.566cd38",
+                "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                "dirty": false,
+                "target": "x86_64-pc-windows-msvc",
+                "version": "0.1.0-dev"
+              },
+              "component": "eew-backend",
+              "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            },
+            "product_id": "event.demo.source",
+            "product_kind": "source_revision",
+            "revision": 1,
+            "schema_version": "eew.local-client.product-envelope/1",
+            "status_reason": null
+          }
+        ],
+        "protocol_version": "eew.local-client.protocol/1",
+        "qualification": "deterministic offline demonstration; no warning capability or operational qualification",
+        "schema_version": "eew.local-client.snapshot/1",
+        "sequence": 100,
+        "service_instance_id": "service.instance.demo.1",
+        "stream_epoch": "stream.epoch.demo.1"
+      },
+      "purpose": "Protocol timestamps must be UTC."
+    }
+  ],
+  "protocol_schema": "protocol.schema.json",
+  "reducer_vector": {
+    "expected_final_sequence": 102,
+    "expected_products": [
+      {
+        "lifecycle": "active",
+        "product_id": "service.health",
+        "revision": 1
+      },
+      {
+        "lifecycle": "cancelled",
+        "product_id": "event.demo.source",
+        "revision": 3
+      }
+    ],
+    "initial_snapshot": {
+      "capabilities": {
+        "commands": [
+          "load_bundled_scenario",
+          "open_verified_replay",
+          "play",
+          "pause",
+          "step",
+          "seek",
+          "reset",
+          "set_rate",
+          "request_waveform_viewport",
+          "select_site",
+          "export_diagnostics",
+          "request_resnapshot",
+          "disconnect"
+        ],
+        "limits": {
+          "journal_capacity": 100000,
+          "maximum_delta_changes": 1024,
+          "maximum_message_bytes": 16777216,
+          "maximum_snapshot_products": 10000,
+          "maximum_waveform_viewport_samples": 262144
+        },
+        "modes": [
+          "offline_demo",
+          "archive_replay",
+          "live_shadow"
+        ],
+        "product_schema_versions": [
+          "eew.product.source-revision/1",
+          "eew.product.event-hypothesis/1",
+          "eew.product.service-health/1"
+        ],
+        "protocol_versions": [
+          "eew.local-client.protocol/1"
+        ]
+      },
+      "clock": {
+        "clock_uncertainty_ns": 0,
+        "data_time_utc": null,
+        "observed_at_utc": "2026-08-19T06:50:00Z",
+        "rate": {
+          "denominator": 1,
+          "numerator": 1
+        },
+        "replay_position_ns": 7500000000,
+        "state": "paused"
+      },
+      "earliest_journal_sequence_available": 80,
+      "generated_utc": "2026-08-19T06:50:00Z",
+      "message_id": "message.snapshot.100",
+      "mode": "offline_demo",
+      "products": [
+        {
+          "canonical_content": null,
+          "created_utc": "2026-08-19T06:49:59Z",
+          "effective_utc": "2026-08-19T06:49:59Z",
+          "expiry_utc": null,
+          "lifecycle": "active",
+          "lineage": [],
+          "payload": {
+            "mode": "offline_demo",
+            "operationally_qualified": false,
+            "state": "healthy",
+            "warning_capability": false
+          },
+          "payload_schema_version": "eew.product.service-health/1",
+          "producer": {
+            "build": {
+              "build_id": "build.566cd38",
+              "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+              "dirty": false,
+              "target": "x86_64-pc-windows-msvc",
+              "version": "0.1.0-dev"
+            },
+            "component": "eew-backend",
+            "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "product_id": "service.health",
+          "product_kind": "service_health",
+          "revision": 1,
+          "schema_version": "eew.local-client.product-envelope/1",
+          "status_reason": null
+        },
+        {
+          "canonical_content": null,
+          "created_utc": "2026-08-19T06:50:00Z",
+          "effective_utc": "2026-08-19T06:50:00Z",
+          "expiry_utc": "2026-08-19T06:50:30Z",
+          "lifecycle": "active",
+          "lineage": [
+            {
+              "id": "pick.demo.1",
+              "kind": "product",
+              "sha256": null
+            },
+            {
+              "id": "pick.demo.2",
+              "kind": "product",
+              "sha256": null
+            },
+            {
+              "id": "pick.demo.3",
+              "kind": "product",
+              "sha256": null
+            }
+          ],
+          "payload": {
+            "depth_uncertainty_km": 10.0,
+            "effective_time_s": 6.0,
+            "evidence_class": "synthetic_reference",
+            "expiry_time_s": 30.0,
+            "generated_time_s": 6.2,
+            "geometry": {
+              "hypocenter": {
+                "depth_km": 8.0,
+                "latitude_degrees": 35.77,
+                "longitude_degrees": -117.6
+              },
+              "representation": "point_source"
+            },
+            "horizontal_uncertainty_km": 12.0,
+            "input_observation_ids": [
+              "pick.demo.1",
+              "pick.demo.2",
+              "pick.demo.3"
+            ],
+            "lifecycle": "growing",
+            "magnitude": {
+              "state": "unavailable"
+            },
+            "model_hashes": [],
+            "origin_time": {
+              "earliest_s": -0.3,
+              "latest_s": 0.4,
+              "nominal_s": 0.0
+            },
+            "product_id": "event.demo.source",
+            "revision": 1,
+            "schema_version": "eew.product.source-revision/1",
+            "supersedes_revision": null
+          },
+          "payload_schema_version": "eew.product.source-revision/1",
+          "producer": {
+            "build": {
+              "build_id": "build.566cd38",
+              "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+              "dirty": false,
+              "target": "x86_64-pc-windows-msvc",
+              "version": "0.1.0-dev"
+            },
+            "component": "eew-backend",
+            "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "product_id": "event.demo.source",
+          "product_kind": "source_revision",
+          "revision": 1,
+          "schema_version": "eew.local-client.product-envelope/1",
+          "status_reason": null
+        }
+      ],
+      "protocol_version": "eew.local-client.protocol/1",
+      "qualification": "deterministic offline demonstration; no warning capability or operational qualification",
+      "schema_version": "eew.local-client.snapshot/1",
+      "sequence": 100,
+      "service_instance_id": "service.instance.demo.1",
+      "stream_epoch": "stream.epoch.demo.1"
+    },
+    "steps": [
+      {
+        "expected_outcome": "applied",
+        "input": {
+          "changes": [
+            {
+              "operation": "upsert",
+              "product": {
+                "canonical_content": null,
+                "created_utc": "2026-08-19T06:50:01Z",
+                "effective_utc": "2026-08-19T06:50:01Z",
+                "expiry_utc": "2026-08-19T06:50:30Z",
+                "lifecycle": "active",
+                "lineage": [
+                  {
+                    "id": "pick.demo.1",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.2",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.3",
+                    "kind": "product",
+                    "sha256": null
+                  }
+                ],
+                "payload": {
+                  "depth_uncertainty_km": 10.0,
+                  "effective_time_s": 6.0,
+                  "evidence_class": "synthetic_reference",
+                  "expiry_time_s": 30.0,
+                  "generated_time_s": 7.6,
+                  "geometry": {
+                    "hypocenter": {
+                      "depth_km": 8.0,
+                      "latitude_degrees": 35.775,
+                      "longitude_degrees": -117.6
+                    },
+                    "representation": "point_source"
+                  },
+                  "horizontal_uncertainty_km": 7.5,
+                  "input_observation_ids": [
+                    "pick.demo.1",
+                    "pick.demo.2",
+                    "pick.demo.3"
+                  ],
+                  "lifecycle": "growing",
+                  "magnitude": {
+                    "state": "unavailable"
+                  },
+                  "model_hashes": [],
+                  "origin_time": {
+                    "earliest_s": -0.3,
+                    "latest_s": 0.4,
+                    "nominal_s": 0.0
+                  },
+                  "product_id": "event.demo.source",
+                  "revision": 2,
+                  "schema_version": "eew.product.source-revision/1",
+                  "supersedes_revision": 1
+                },
+                "payload_schema_version": "eew.product.source-revision/1",
+                "producer": {
+                  "build": {
+                    "build_id": "build.566cd38",
+                    "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                    "dirty": false,
+                    "target": "x86_64-pc-windows-msvc",
+                    "version": "0.1.0-dev"
+                  },
+                  "component": "eew-backend",
+                  "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "product_id": "event.demo.source",
+                "product_kind": "source_revision",
+                "revision": 2,
+                "schema_version": "eew.local-client.product-envelope/1",
+                "status_reason": null
+              }
+            }
+          ],
+          "clock": {
+            "clock_uncertainty_ns": 0,
+            "data_time_utc": null,
+            "observed_at_utc": "2026-08-19T06:50:01Z",
+            "rate": {
+              "denominator": 1,
+              "numerator": 1
+            },
+            "replay_position_ns": 7600000000,
+            "state": "paused"
+          },
+          "coalesced": false,
+          "coalesced_from_sequence": null,
+          "generated_utc": "2026-08-19T06:50:01Z",
+          "message_id": "message.delta.101",
+          "previous_sequence": 100,
+          "protocol_version": "eew.local-client.protocol/1",
+          "schema_version": "eew.local-client.delta/1",
+          "sequence": 101,
+          "service_instance_id": "service.instance.demo.1",
+          "stream_epoch": "stream.epoch.demo.1"
+        }
+      },
+      {
+        "expected_outcome": "idempotent_duplicate",
+        "input": {
+          "changes": [
+            {
+              "operation": "upsert",
+              "product": {
+                "canonical_content": null,
+                "created_utc": "2026-08-19T06:50:01Z",
+                "effective_utc": "2026-08-19T06:50:01Z",
+                "expiry_utc": "2026-08-19T06:50:30Z",
+                "lifecycle": "active",
+                "lineage": [
+                  {
+                    "id": "pick.demo.1",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.2",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.3",
+                    "kind": "product",
+                    "sha256": null
+                  }
+                ],
+                "payload": {
+                  "depth_uncertainty_km": 10.0,
+                  "effective_time_s": 6.0,
+                  "evidence_class": "synthetic_reference",
+                  "expiry_time_s": 30.0,
+                  "generated_time_s": 7.6,
+                  "geometry": {
+                    "hypocenter": {
+                      "depth_km": 8.0,
+                      "latitude_degrees": 35.775,
+                      "longitude_degrees": -117.6
+                    },
+                    "representation": "point_source"
+                  },
+                  "horizontal_uncertainty_km": 7.5,
+                  "input_observation_ids": [
+                    "pick.demo.1",
+                    "pick.demo.2",
+                    "pick.demo.3"
+                  ],
+                  "lifecycle": "growing",
+                  "magnitude": {
+                    "state": "unavailable"
+                  },
+                  "model_hashes": [],
+                  "origin_time": {
+                    "earliest_s": -0.3,
+                    "latest_s": 0.4,
+                    "nominal_s": 0.0
+                  },
+                  "product_id": "event.demo.source",
+                  "revision": 2,
+                  "schema_version": "eew.product.source-revision/1",
+                  "supersedes_revision": 1
+                },
+                "payload_schema_version": "eew.product.source-revision/1",
+                "producer": {
+                  "build": {
+                    "build_id": "build.566cd38",
+                    "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                    "dirty": false,
+                    "target": "x86_64-pc-windows-msvc",
+                    "version": "0.1.0-dev"
+                  },
+                  "component": "eew-backend",
+                  "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "product_id": "event.demo.source",
+                "product_kind": "source_revision",
+                "revision": 2,
+                "schema_version": "eew.local-client.product-envelope/1",
+                "status_reason": null
+              }
+            }
+          ],
+          "clock": {
+            "clock_uncertainty_ns": 0,
+            "data_time_utc": null,
+            "observed_at_utc": "2026-08-19T06:50:01Z",
+            "rate": {
+              "denominator": 1,
+              "numerator": 1
+            },
+            "replay_position_ns": 7600000000,
+            "state": "paused"
+          },
+          "coalesced": false,
+          "coalesced_from_sequence": null,
+          "generated_utc": "2026-08-19T06:50:01Z",
+          "message_id": "message.delta.101",
+          "previous_sequence": 100,
+          "protocol_version": "eew.local-client.protocol/1",
+          "schema_version": "eew.local-client.delta/1",
+          "sequence": 101,
+          "service_instance_id": "service.instance.demo.1",
+          "stream_epoch": "stream.epoch.demo.1"
+        }
+      },
+      {
+        "expected_outcome": "applied",
+        "input": {
+          "changes": [
+            {
+              "operation": "cancel",
+              "product": {
+                "canonical_content": null,
+                "created_utc": "2026-08-19T06:50:02Z",
+                "effective_utc": "2026-08-19T06:50:02Z",
+                "expiry_utc": null,
+                "lifecycle": "cancelled",
+                "lineage": [
+                  {
+                    "id": "pick.demo.1",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.2",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.3",
+                    "kind": "product",
+                    "sha256": null
+                  }
+                ],
+                "payload": {
+                  "depth_uncertainty_km": 10.0,
+                  "effective_time_s": 6.0,
+                  "evidence_class": "synthetic_reference",
+                  "expiry_time_s": 30.0,
+                  "generated_time_s": 8.0,
+                  "geometry": {
+                    "hypocenter": {
+                      "depth_km": 8.0,
+                      "latitude_degrees": 35.775,
+                      "longitude_degrees": -117.6
+                    },
+                    "representation": "point_source"
+                  },
+                  "horizontal_uncertainty_km": 7.5,
+                  "input_observation_ids": [
+                    "pick.demo.1",
+                    "pick.demo.2",
+                    "pick.demo.3"
+                  ],
+                  "lifecycle": "cancelled",
+                  "magnitude": {
+                    "state": "unavailable"
+                  },
+                  "model_hashes": [],
+                  "origin_time": {
+                    "earliest_s": -0.3,
+                    "latest_s": 0.4,
+                    "nominal_s": 0.0
+                  },
+                  "product_id": "event.demo.source",
+                  "revision": 3,
+                  "schema_version": "eew.product.source-revision/1",
+                  "supersedes_revision": 2
+                },
+                "payload_schema_version": "eew.product.source-revision/1",
+                "producer": {
+                  "build": {
+                    "build_id": "build.566cd38",
+                    "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                    "dirty": false,
+                    "target": "x86_64-pc-windows-msvc",
+                    "version": "0.1.0-dev"
+                  },
+                  "component": "eew-backend",
+                  "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "product_id": "event.demo.source",
+                "product_kind": "source_revision",
+                "revision": 3,
+                "schema_version": "eew.local-client.product-envelope/1",
+                "status_reason": "synthetic competing hypothesis invalidated the source"
+              }
+            }
+          ],
+          "clock": {
+            "clock_uncertainty_ns": 0,
+            "data_time_utc": null,
+            "observed_at_utc": "2026-08-19T06:50:02Z",
+            "rate": {
+              "denominator": 1,
+              "numerator": 1
+            },
+            "replay_position_ns": 8000000000,
+            "state": "paused"
+          },
+          "coalesced": false,
+          "coalesced_from_sequence": null,
+          "generated_utc": "2026-08-19T06:50:02Z",
+          "message_id": "message.delta.102",
+          "previous_sequence": 101,
+          "protocol_version": "eew.local-client.protocol/1",
+          "schema_version": "eew.local-client.delta/1",
+          "sequence": 102,
+          "service_instance_id": "service.instance.demo.1",
+          "stream_epoch": "stream.epoch.demo.1"
+        }
+      },
+      {
+        "expected_outcome": "reject_and_request_catch_up",
+        "input": {
+          "changes": [
+            {
+              "operation": "cancel",
+              "product": {
+                "canonical_content": null,
+                "created_utc": "2026-08-19T06:50:04Z",
+                "effective_utc": "2026-08-19T06:50:04Z",
+                "expiry_utc": null,
+                "lifecycle": "cancelled",
+                "lineage": [
+                  {
+                    "id": "pick.demo.1",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.2",
+                    "kind": "product",
+                    "sha256": null
+                  },
+                  {
+                    "id": "pick.demo.3",
+                    "kind": "product",
+                    "sha256": null
+                  }
+                ],
+                "payload": {
+                  "depth_uncertainty_km": 10.0,
+                  "effective_time_s": 6.0,
+                  "evidence_class": "synthetic_reference",
+                  "expiry_time_s": 30.0,
+                  "generated_time_s": 8.0,
+                  "geometry": {
+                    "hypocenter": {
+                      "depth_km": 8.0,
+                      "latitude_degrees": 35.775,
+                      "longitude_degrees": -117.6
+                    },
+                    "representation": "point_source"
+                  },
+                  "horizontal_uncertainty_km": 7.5,
+                  "input_observation_ids": [
+                    "pick.demo.1",
+                    "pick.demo.2",
+                    "pick.demo.3"
+                  ],
+                  "lifecycle": "cancelled",
+                  "magnitude": {
+                    "state": "unavailable"
+                  },
+                  "model_hashes": [],
+                  "origin_time": {
+                    "earliest_s": -0.3,
+                    "latest_s": 0.4,
+                    "nominal_s": 0.0
+                  },
+                  "product_id": "event.demo.source",
+                  "revision": 4,
+                  "schema_version": "eew.product.source-revision/1",
+                  "supersedes_revision": 2
+                },
+                "payload_schema_version": "eew.product.source-revision/1",
+                "producer": {
+                  "build": {
+                    "build_id": "build.566cd38",
+                    "commit_sha": "566cd38f0d64e276c64369fafbf18b6c6b862e5a",
+                    "dirty": false,
+                    "target": "x86_64-pc-windows-msvc",
+                    "version": "0.1.0-dev"
+                  },
+                  "component": "eew-backend",
+                  "configuration_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+                },
+                "product_id": "event.demo.source",
+                "product_kind": "source_revision",
+                "revision": 4,
+                "schema_version": "eew.local-client.product-envelope/1",
+                "status_reason": "synthetic competing hypothesis invalidated the source"
+              }
+            }
+          ],
+          "clock": {
+            "clock_uncertainty_ns": 0,
+            "data_time_utc": null,
+            "observed_at_utc": "2026-08-19T06:50:04Z",
+            "rate": {
+              "denominator": 1,
+              "numerator": 1
+            },
+            "replay_position_ns": 8000000000,
+            "state": "paused"
+          },
+          "coalesced": false,
+          "coalesced_from_sequence": null,
+          "generated_utc": "2026-08-19T06:50:04Z",
+          "message_id": "message.delta.104",
+          "previous_sequence": 103,
+          "protocol_version": "eew.local-client.protocol/1",
+          "schema_version": "eew.local-client.delta/1",
+          "sequence": 104,
+          "service_instance_id": "service.instance.demo.1",
+          "stream_epoch": "stream.epoch.demo.1"
+        }
+      }
+    ]
+  },
+  "schema_version": "eew.local-client.conformance-vectors/1"
+}

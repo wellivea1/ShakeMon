@@ -1,0 +1,319 @@
+//! The revision journal: every accepted mutation, in order, bounded.
+//!
+//! The journal exists so a client that fell behind can be caught up instead of
+//! resynchronised from scratch, and so a diagnostic can replay what the backend
+//! did. It is bounded because an unbounded one is a memory leak with a good
+//! excuse; when a client falls further behind than the journal reaches, it is
+//! told to resnapshot rather than sent a partial history.
+
+use std::collections::VecDeque;
+
+use crate::{
+    envelope::{Operation, ProductEnvelope},
+    identity::{OpaqueId, Sequence},
+};
+
+/// One accepted mutation at one sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JournalEntry {
+    pub sequence: Sequence,
+    pub previous_sequence: Sequence,
+    pub operation: Operation,
+    pub product: ProductEnvelope,
+}
+
+/// Why a journal append or read was refused.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum JournalError {
+    #[error("journal capacity must be at least one entry")]
+    ZeroCapacity,
+    #[error("sequence {observed} does not advance from {last}")]
+    SequenceNotAdvancing { last: Sequence, observed: Sequence },
+    #[error("sequence exhausted")]
+    SequenceExhausted,
+    #[error("requested sequence {requested} is older than the retained {earliest}")]
+    BeyondRetention {
+        requested: Sequence,
+        earliest: Sequence,
+    },
+}
+
+/// An append-only ordered log with bounded retention.
+#[derive(Clone, Debug)]
+pub struct RevisionJournal {
+    service_instance_id: OpaqueId,
+    stream_epoch: OpaqueId,
+    entries: VecDeque<JournalEntry>,
+    capacity: usize,
+    last_sequence: Sequence,
+    /// Retained after eviction so a catch-up request can be answered exactly.
+    earliest_retained: Sequence,
+}
+
+impl RevisionJournal {
+    /// Opens a journal for one service instance and stream epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::ZeroCapacity`] for a journal that cannot hold
+    /// anything.
+    pub fn new(
+        service_instance_id: OpaqueId,
+        stream_epoch: OpaqueId,
+        capacity: usize,
+    ) -> Result<Self, JournalError> {
+        if capacity == 0 {
+            return Err(JournalError::ZeroCapacity);
+        }
+        Ok(Self {
+            service_instance_id,
+            stream_epoch,
+            entries: VecDeque::with_capacity(capacity.min(1024)),
+            capacity,
+            last_sequence: Sequence::ORIGIN,
+            earliest_retained: Sequence::ORIGIN,
+        })
+    }
+
+    #[must_use]
+    pub const fn service_instance_id(&self) -> &OpaqueId {
+        &self.service_instance_id
+    }
+
+    #[must_use]
+    pub const fn stream_epoch(&self) -> &OpaqueId {
+        &self.stream_epoch
+    }
+
+    /// The most recently appended sequence.
+    #[must_use]
+    pub const fn last_sequence(&self) -> Sequence {
+        self.last_sequence
+    }
+
+    /// The oldest sequence a client can still catch up from.
+    #[must_use]
+    pub const fn earliest_retained_sequence(&self) -> Sequence {
+        self.earliest_retained
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Appends one mutation at the next sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::SequenceExhausted`] at the end of the range.
+    pub fn append(
+        &mut self,
+        operation: Operation,
+        product: ProductEnvelope,
+    ) -> Result<Sequence, JournalError> {
+        let previous = self.last_sequence;
+        let sequence = previous.next().ok_or(JournalError::SequenceExhausted)?;
+        self.push(JournalEntry {
+            sequence,
+            previous_sequence: previous,
+            operation,
+            product,
+        })?;
+        Ok(sequence)
+    }
+
+    /// Appends an entry that already knows its sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::SequenceNotAdvancing`] when the entry would go
+    /// backwards or repeat.
+    pub fn push(&mut self, entry: JournalEntry) -> Result<(), JournalError> {
+        if entry.sequence <= self.last_sequence {
+            return Err(JournalError::SequenceNotAdvancing {
+                last: self.last_sequence,
+                observed: entry.sequence,
+            });
+        }
+        self.last_sequence = entry.sequence;
+        if self.entries.is_empty() {
+            self.earliest_retained = entry.sequence;
+        }
+        self.entries.push_back(entry);
+        while self.entries.len() > self.capacity {
+            // Dropping the oldest entry raises the floor a client can catch up
+            // from. Recording that floor is what lets the backend answer
+            // "resnapshot" precisely instead of guessing.
+            let _evicted = self.entries.pop_front();
+            if let Some(front) = self.entries.front() {
+                self.earliest_retained = front.sequence;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every entry after `after`, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError::BeyondRetention`] when the caller has fallen
+    /// further behind than the journal reaches, which is the resnapshot signal.
+    pub fn entries_after(&self, after: Sequence) -> Result<Vec<&JournalEntry>, JournalError> {
+        if after == self.last_sequence {
+            return Ok(Vec::new());
+        }
+        // A caller at the origin has applied nothing, so anything retained is
+        // reachable only if the journal has never evicted.
+        if !self.entries.is_empty() {
+            let earliest = self.earliest_retained;
+            let reachable = after
+                .next()
+                .is_some_and(|first_needed| first_needed >= earliest);
+            if !reachable {
+                return Err(JournalError::BeyondRetention {
+                    requested: after,
+                    earliest,
+                });
+            }
+        }
+        Ok(self
+            .entries
+            .iter()
+            .filter(|entry| entry.sequence > after)
+            .collect())
+    }
+
+    /// Whether a client at `after` can be caught up from the journal.
+    #[must_use]
+    pub fn can_catch_up_from(&self, after: Sequence) -> bool {
+        self.entries_after(after).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JournalError, RevisionJournal};
+    use crate::{
+        envelope::{
+            BuildIdentity, Lifecycle, Operation, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
+            ProductEnvelope, ProductKind,
+        },
+        hash::Sha256Hex,
+        identity::{OpaqueId, Revision, Sequence},
+        time::ProtocolTimestamp,
+    };
+
+    fn id(value: &str) -> OpaqueId {
+        OpaqueId::new("test", value).expect("valid identifier")
+    }
+
+    fn envelope(product: &str, revision: u64) -> ProductEnvelope {
+        let now = ProtocolTimestamp::parse("2026-08-19T06:50:01Z").expect("valid time");
+        ProductEnvelope {
+            schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+            product_id: id(product),
+            product_kind: ProductKind::StationState,
+            payload_schema_version: "eew.product.station-state/1".to_owned(),
+            revision: Revision::new(revision).expect("positive"),
+            lifecycle: Lifecycle::Active,
+            created_utc: now,
+            effective_utc: now,
+            expiry_utc: None,
+            producer: ProducerIdentity {
+                component: "eew-backend".to_owned(),
+                build: BuildIdentity {
+                    build_id: id("build.test"),
+                    commit_sha: "0".repeat(40),
+                    version: "0.1.0-dev".to_owned(),
+                    target: "x86_64-pc-windows-msvc".to_owned(),
+                    dirty: false,
+                },
+                configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).expect("valid digest"),
+            },
+            lineage: Vec::new(),
+            status_reason: None,
+            canonical_content: None,
+            payload: serde_json::json!({ "state": "reporting" }),
+        }
+    }
+
+    fn journal(capacity: usize) -> RevisionJournal {
+        RevisionJournal::new(id("service.1"), id("epoch.1"), capacity).expect("capacity")
+    }
+
+    #[test]
+    fn appending_assigns_consecutive_sequences() {
+        let mut journal = journal(8);
+        assert_eq!(journal.last_sequence(), Sequence::ORIGIN);
+        for revision in 1..=3 {
+            let sequence = journal
+                .append(Operation::Upsert, envelope("station.a", revision))
+                .expect("appended");
+            assert_eq!(sequence.get(), revision);
+        }
+        assert_eq!(journal.last_sequence(), Sequence::new(3));
+        assert_eq!(journal.len(), 3);
+    }
+
+    #[test]
+    fn a_client_inside_retention_is_caught_up_exactly() {
+        let mut journal = journal(8);
+        for revision in 1..=4 {
+            journal
+                .append(Operation::Upsert, envelope("station.a", revision))
+                .expect("appended");
+        }
+        let caught_up = journal
+            .entries_after(Sequence::new(2))
+            .expect("inside retention");
+        assert_eq!(caught_up.len(), 2);
+        assert_eq!(caught_up[0].sequence, Sequence::new(3));
+        assert_eq!(caught_up[1].sequence, Sequence::new(4));
+
+        // A client that is already current gets nothing, not an error.
+        assert!(
+            journal
+                .entries_after(Sequence::new(4))
+                .expect("current")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_client_outside_retention_is_told_to_resnapshot() {
+        let mut journal = journal(2);
+        for revision in 1..=5 {
+            journal
+                .append(Operation::Upsert, envelope("station.a", revision))
+                .expect("appended");
+        }
+        // Capacity two, five appended: sequences 4 and 5 survive.
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal.earliest_retained_sequence(), Sequence::new(4));
+        assert!(journal.can_catch_up_from(Sequence::new(3)));
+        assert_eq!(
+            journal.entries_after(Sequence::new(1)),
+            Err(JournalError::BeyondRetention {
+                requested: Sequence::new(1),
+                earliest: Sequence::new(4),
+            })
+        );
+        // The distinction that matters: falling behind is not an error the
+        // client can retry through, it is a resnapshot instruction.
+        assert!(!journal.can_catch_up_from(Sequence::ORIGIN));
+    }
+
+    #[test]
+    fn a_journal_must_be_able_to_hold_something() {
+        assert_eq!(
+            RevisionJournal::new(id("service.1"), id("epoch.1"), 0).map(|_| ()),
+            Err(JournalError::ZeroCapacity)
+        );
+    }
+}
