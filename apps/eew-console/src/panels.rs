@@ -668,32 +668,48 @@ pub fn external_reference(ui: &mut Ui, projected: &Projected) {
         return;
     };
     theme::card(ui, |ui| {
-        ui.horizontal(|ui| {
-            // The authority in the title, as the reference designs put
-            // "EVENT ORIGIN (USGS AUTOMATED)" in theirs. Whose answer this is
-            // is the first thing about it, not a row further down that a
-            // reader may not reach.
-            chip(
-                ui,
-                &projected.external_authority().map_or_else(
-                    || "EXTERNAL HISTORICAL REFERENCE".to_owned(),
-                    |authority| format!("EXTERNAL REFERENCE ({authority})"),
-                ),
-                Tone::Info,
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Not a status chip: a project detection would be one, and
-                // this must not be mistaken for one at a glance.
-                ui.label(
-                    RichText::new("SYSTEM DETECTION UNAVAILABLE")
-                        .size(theme::SMALL_PT)
-                        .color(paint(neutral::TEXT_SECONDARY)),
-                );
-            });
-        });
+        // Stacked, not side by side. This card lives in the status rail, which
+        // is narrow enough that a chip and a caption on one row overlapped --
+        // and two statements printed over each other is worse than either
+        // alone, because a reader cannot tell which one they are reading.
+        //
+        // The authority goes in the chip, as the reference designs put
+        // "EVENT ORIGIN (USGS AUTOMATED)" in their panel titles: whose answer
+        // this is should be the first thing about it, not a row further down.
+        chip(
+            ui,
+            &projected.external_authority().map_or_else(
+                || "EXTERNAL HISTORICAL REFERENCE".to_owned(),
+                |authority| format!("EXTERNAL REFERENCE ({authority})"),
+            ),
+            Tone::Info,
+        );
+        // Deliberately not a chip: a project detection would be one, and this
+        // must not be mistaken for one at a glance.
+        ui.label(
+            RichText::new("SYSTEM DETECTION UNAVAILABLE")
+                .size(theme::SMALL_PT)
+                .color(paint(neutral::TEXT_SECONDARY)),
+        );
         ui.add_space(rhythm::LABEL_GAP);
 
-        field(ui, "Event", &reference.product_id);
+        // The authority's own identifier, without the composite prefix this
+        // system built around it. The authority is already in the title, and a
+        // truncated identifier is one a reader cannot quote back to whoever
+        // published it.
+        field(
+            ui,
+            "Event",
+            projected.external_authority().map_or_else(
+                || reference.product_id.as_str(),
+                |authority| {
+                    reference
+                        .product_id
+                        .strip_prefix(&format!("external.{authority}."))
+                        .unwrap_or(reference.product_id.as_str())
+                },
+            ),
+        );
         if let Some(hypocenter) = reference.geometry.hypocenter() {
             field(
                 ui,
