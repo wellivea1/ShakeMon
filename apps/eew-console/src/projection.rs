@@ -17,7 +17,7 @@ use eew_products::{
     grid::Grid,
     ground_motion::{GroundMotionGrid, ProductKind, StationObservation},
     rupture::FaultPatch,
-    source::SourceRevision,
+    source::{SourceGeometry, SourceRevision},
 };
 use eew_protocol::{ProductEnvelope, ProductKind as EnvelopeKind};
 
@@ -38,6 +38,8 @@ pub struct Projected {
     viewports: std::collections::BTreeMap<String, WaveformViewport>,
     /// The open historical session, when one has been published.
     session: Option<serde_json::Value>,
+    /// A reviewed catalogue entry the session supplied, never a detection.
+    external: Option<SourceRevision>,
     /// Products whose payload could not be decoded, by kind.
     ///
     /// Counted rather than discarded silently: a console that quietly drew
@@ -99,11 +101,20 @@ impl Projected {
                 }
                 EnvelopeKind::SourceRevision => {
                     match serde_json::from_value::<SourceRevision>(envelope.payload.clone()) {
-                        // The hypocentre comes from the source that published
-                        // it. Deriving one from a field's shape would be the
-                        // console estimating a source.
                         Ok(source) => {
-                            projected.hypocenter = source.geometry.hypocenter().cloned();
+                            // Which kind of source this is comes from its own
+                            // geometry, not from where it arrived or what it is
+                            // called. An external reviewed answer and a system
+                            // one must never be told apart by a naming
+                            // convention that a refactor could break.
+                            if matches!(
+                                source.geometry,
+                                SourceGeometry::ExternalReviewedSource { .. }
+                            ) {
+                                projected.external = Some(source);
+                            } else {
+                                projected.hypocenter = source.geometry.hypocenter().cloned();
+                            }
                         }
                         Err(_) => projected.undecodable.push(envelope.product_kind),
                     }
@@ -191,6 +202,25 @@ impl Projected {
     #[must_use]
     pub const fn hypocenter(&self) -> Option<&GeoPoint> {
         self.hypocenter.as_ref()
+    }
+
+    /// The reviewed catalogue entry, when the session supplied one.
+    ///
+    /// Deliberately separate from [`Self::hypocenter`]. A console that read one
+    /// through the other would eventually draw an authority's answer where a
+    /// system answer belongs, and the two carry entirely different weight.
+    #[must_use]
+    pub const fn external_reference(&self) -> Option<&SourceRevision> {
+        self.external.as_ref()
+    }
+
+    /// The authority that published the external reference.
+    #[must_use]
+    pub fn external_authority(&self) -> Option<&str> {
+        match &self.external.as_ref()?.geometry {
+            SourceGeometry::ExternalReviewedSource { provider, .. } => Some(provider.as_str()),
+            _ => None,
+        }
     }
 
     /// The viewport for one channel, when one has been published.

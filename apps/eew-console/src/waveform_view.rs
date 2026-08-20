@@ -84,7 +84,12 @@ pub struct Trace<'a> {
 /// it falls inside the window: a cursor pinned to an edge would tell a reader
 /// the replay is somewhere it is not.
 #[must_use]
-pub fn build(traces: &[Trace<'_>], viewport: Rect, cursor_unix_nanos: Option<i64>) -> Scene {
+pub fn build(
+    traces: &[Trace<'_>],
+    viewport: Rect,
+    cursor_unix_nanos: Option<i64>,
+    selected: Option<&str>,
+) -> Scene {
     let mut scene = Scene::new(
         pixels(viewport.width),
         pixels(viewport.height),
@@ -124,15 +129,35 @@ pub fn build(traces: &[Trace<'_>], viewport: Rect, cursor_unix_nanos: Option<i64
         };
 
         // The lane's own background, so a lane with no data is visibly a lane
-        // rather than empty canvas.
+        // rather than empty canvas. A selected lane is lifted rather than
+        // tinted: hue alone would be the only thing distinguishing it, and a
+        // reader who cannot see that hue would have no selection at all.
+        let chosen = selected == Some(trace.canonical_source);
         scene.push(Command::FilledRect {
             x: plot_left,
             y: lane.top,
             width: plot_width,
             height: lane.height,
-            colour: neutral::SURFACE_2,
+            colour: if chosen {
+                neutral::SURFACE_3
+            } else {
+                neutral::SURFACE_2
+            },
             alpha: 1.0,
         });
+        if chosen {
+            // An accent bar down the left edge, as the reference rail marks its
+            // active destination. Position and weight carry the state; the
+            // colour only reinforces it.
+            scene.push(Command::FilledRect {
+                x: plot_left,
+                y: lane.top,
+                width: 3.0,
+                height: lane.height,
+                colour: neutral::ACCENT,
+                alpha: 1.0,
+            });
+        }
 
         // Gaps first, under the trace: a gap is a property of the span, and
         // hatching it makes it unmistakably different from a flat line, which
@@ -222,6 +247,38 @@ pub fn required_height(count: usize) -> f32 {
         return 0.0;
     }
     (LANE_H + LANE_GAP) * as_f32(ratio_usize(count)) - LANE_GAP
+}
+
+/// Which lane a y offset falls in, or `None` past the last one.
+///
+/// The inverse of [`lane_top`], so a click lands in the lane a reader sees. It
+/// is deliberately not tolerant of the gaps between lanes: a click in a gap
+/// selects nothing rather than the nearest lane, because a selection a reader
+/// did not aim at is worse than none.
+#[must_use]
+pub fn lane_at(offset: f32) -> Option<usize> {
+    if offset < 0.0 || !offset.is_finite() {
+        return None;
+    }
+    let pitch = LANE_H + LANE_GAP;
+    let index = (offset / pitch).floor();
+    let within = offset - index * pitch;
+    if within > LANE_H {
+        return None;
+    }
+    whole_index(index)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is checked to be finite and non-negative before conversion"
+)]
+fn whole_index(index: f32) -> Option<usize> {
+    if !index.is_finite() || !(0.0..=4096.0).contains(&index) {
+        return None;
+    }
+    Some(index as usize)
 }
 
 /// The top of lane `index`.
@@ -334,7 +391,7 @@ mod tests {
 
     #[test]
     fn nothing_to_draw_produces_an_empty_scene_of_the_right_size() {
-        let scene = build(&[], Rect::new(0.0, 0.0, 800.0, 400.0), None);
+        let scene = build(&[], Rect::new(0.0, 0.0, 800.0, 400.0), None, None);
         assert_eq!(scene.width(), 800);
         assert_eq!(scene.height(), 400);
         assert!(scene.commands().is_empty());
@@ -351,7 +408,7 @@ mod tests {
             canonical_source: "FDSN:XF_TEST_00_H_H_Z",
             viewport: &with_gap,
         };
-        let scene = build(&[trace], Rect::new(0.0, 0.0, 800.0, 400.0), None);
+        let scene = build(&[trace], Rect::new(0.0, 0.0, 800.0, 400.0), None, None);
 
         let hatches = scene
             .commands()
@@ -378,7 +435,7 @@ mod tests {
             canonical_source: "FDSN:XF_TEST_00_H_H_Z",
             viewport: &reduced,
         };
-        let scene = build(&[trace], Rect::new(0.0, 0.0, 800.0, 400.0), None);
+        let scene = build(&[trace], Rect::new(0.0, 0.0, 800.0, 400.0), None, None);
         let strokes = scene
             .commands()
             .iter()
@@ -401,12 +458,14 @@ mod tests {
             &[trace()],
             Rect::new(0.0, 0.0, 800.0, 400.0),
             Some(ORIGIN + 500_000_000),
+            None,
         );
         let outside = build(
             &[trace()],
             Rect::new(0.0, 0.0, 800.0, 400.0),
             // An hour later: outside the window entirely.
             Some(ORIGIN + 3_600_000_000_000),
+            None,
         );
         // A cursor pinned to an edge would tell a reader the replay is
         // somewhere it is not, so out of range means not drawn at all.

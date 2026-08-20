@@ -18,6 +18,7 @@
 
 pub mod archive;
 pub mod demo_stations;
+pub mod diagnostics;
 pub mod frame;
 pub mod historical;
 pub mod scenario;
@@ -28,6 +29,10 @@ pub mod waveform;
 use eew_protocol::{IdentityError, JournalError, OpaqueId, StoreError};
 
 pub use archive::{ArchiveRead, MAX_RECORDS_PER_OBJECT, read_session};
+pub use diagnostics::{
+    DIAGNOSTIC_BUNDLE_SCHEMA, DiagnosticBundle, REDACTION_STATEMENT, RedactedFile, RedactedSession,
+    bundle,
+};
 pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
 pub use historical::{
     ExternalReference, FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession, ReferenceKind,

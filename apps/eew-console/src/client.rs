@@ -92,6 +92,12 @@ pub enum Request {
     Reset,
     /// Ask for a fresh coherent snapshot after a gap.
     Resnapshot,
+    /// Ask the backend to verify and open a session descriptor.
+    ///
+    /// The path travels to the backend rather than the file's contents: the
+    /// backend owns verification, and a console that read the descriptor would
+    /// be a second opinion about whether a session is valid.
+    OpenSession(String),
     /// Ask for one channel's waveform over an explicit range.
     ///
     /// The range is explicit rather than implied by the current view, so a
@@ -521,6 +527,13 @@ fn build_command(
         ),
         Request::Reset => (CommandType::Reset, CommandArguments::default()),
         Request::Resnapshot => (CommandType::RequestResnapshot, CommandArguments::default()),
+        Request::OpenSession(path) => (
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                session_id: Some(identity(path)?),
+                ..CommandArguments::default()
+            },
+        ),
         Request::Viewport {
             canonical_source,
             start_unix_nanos,
