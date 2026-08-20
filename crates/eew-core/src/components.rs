@@ -45,6 +45,8 @@ const COMPONENT_ASSEMBLER_IDENTITY: &str = "eew-core/component-assembler/1";
 pub struct ComponentAssemblyConfig {
     reorder_window_nanos: u64,
     max_pending_records: usize,
+    max_pending_windows: usize,
+    max_windows_per_record: usize,
     max_tracked_groups: usize,
     max_tracked_streams: usize,
     max_recent_record_ids: usize,
@@ -55,6 +57,8 @@ impl ComponentAssemblyConfig {
     pub fn new(
         reorder_window_nanos: u64,
         max_pending_records: usize,
+        max_pending_windows: usize,
+        max_windows_per_record: usize,
         max_tracked_groups: usize,
         max_tracked_streams: usize,
         max_recent_record_ids: usize,
@@ -67,6 +71,16 @@ impl ComponentAssemblyConfig {
         if !(3..=1_000_000).contains(&max_pending_records) {
             return Err(ComponentAssemblyError::InvalidConfig {
                 reason: "pending-record capacity must be between 3 and 1,000,000",
+            });
+        }
+        if !(1..=1_000_000).contains(&max_pending_windows) {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "pending-window capacity must be between 1 and 1,000,000",
+            });
+        }
+        if !(1..=100_000).contains(&max_windows_per_record) {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "windows-per-record capacity must be between 1 and 100,000",
             });
         }
         if !(1..=100_000).contains(&max_tracked_groups) {
@@ -87,6 +101,8 @@ impl ComponentAssemblyConfig {
         Ok(Self {
             reorder_window_nanos,
             max_pending_records,
+            max_pending_windows,
+            max_windows_per_record,
             max_tracked_groups,
             max_tracked_streams,
             max_recent_record_ids,
@@ -101,6 +117,16 @@ impl ComponentAssemblyConfig {
     #[must_use]
     pub const fn max_pending_records(self) -> usize {
         self.max_pending_records
+    }
+
+    #[must_use]
+    pub const fn max_pending_windows(self) -> usize {
+        self.max_pending_windows
+    }
+
+    #[must_use]
+    pub const fn max_windows_per_record(self) -> usize {
+        self.max_windows_per_record
     }
 
     #[must_use]
@@ -124,6 +150,8 @@ impl Default for ComponentAssemblyConfig {
         Self {
             reorder_window_nanos: DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
             max_pending_records: 4_096,
+            max_pending_windows: 4_096,
+            max_windows_per_record: 64,
             max_tracked_groups: 1_024,
             max_tracked_streams: 3_072,
             max_recent_record_ids: 8_192,
@@ -863,6 +891,21 @@ pub enum ComponentAssemblyError {
         capture_record_id: String,
     },
     #[error(
+        "component pending-window capacity {capacity} would be exceeded by capture {capture_record_id}"
+    )]
+    PendingWindowCapacityExceeded {
+        capacity: usize,
+        capture_record_id: String,
+    },
+    #[error(
+        "capture {capture_record_id} covers {observed} component windows; configured maximum is {capacity}"
+    )]
+    RecordWindowCapacityExceeded {
+        capacity: usize,
+        observed: usize,
+        capture_record_id: String,
+    },
+    #[error(
         "component interval already retains {capacity} records; rejected capture {capture_record_id}"
     )]
     WindowCapacityExceeded {
@@ -889,8 +932,8 @@ pub struct ComponentAssembler {
     config: ComponentAssemblyConfig,
     last_processing_time: Option<MonotonicTimestamp>,
     pending: BTreeMap<WindowKey, PendingWindow>,
-    pending_record_ids: BTreeSet<String>,
-    pending_record_count: usize,
+    /// Number of pending windows that still retain each unique capture record.
+    pending_record_window_refs: BTreeMap<String, usize>,
     tracked_groups: BTreeSet<ComponentGroupKey>,
     tracked_streams: BTreeSet<ChannelStreamKey>,
     finalized_through: BTreeMap<ComponentGroupKey, UtcTimestamp>,
@@ -907,8 +950,7 @@ impl ComponentAssembler {
             config,
             last_processing_time: None,
             pending: BTreeMap::new(),
-            pending_record_ids: BTreeSet::new(),
-            pending_record_count: 0,
+            pending_record_window_refs: BTreeMap::new(),
             tracked_groups: BTreeSet::new(),
             tracked_streams: BTreeSet::new(),
             finalized_through: BTreeMap::new(),
@@ -938,7 +980,7 @@ impl ComponentAssembler {
             eligible_windows: self.counters.eligible_windows,
             degraded_windows: self.counters.degraded_windows,
             ineligible_windows: self.counters.ineligible_windows,
-            pending_records: self.pending_record_count,
+            pending_records: self.pending_record_window_refs.len(),
             pending_windows: self.pending.len(),
             tracked_groups: self.tracked_groups.len(),
             tracked_streams: self.tracked_streams.len(),
@@ -961,7 +1003,9 @@ impl ComponentAssembler {
             .canonical()
             .to_owned();
         let record_start_utc = record.admitted_miniseed().start_time_utc();
-        if self.pending_record_ids.contains(&capture_record_id)
+        if self
+            .pending_record_window_refs
+            .contains_key(&capture_record_id)
             || self.recent_record_ids.contains(&capture_record_id)
         {
             bump(&mut self.counters.duplicate_records)?;
@@ -1014,6 +1058,15 @@ impl ComponentAssembler {
         }
         self.ensure_capacity(record, &group)?;
 
+        if remaining.len() > self.config.max_windows_per_record {
+            bump(&mut self.counters.overload_rejections)?;
+            return Err(ComponentAssemblyError::RecordWindowCapacityExceeded {
+                capacity: self.config.max_windows_per_record,
+                observed: remaining.len(),
+                capture_record_id,
+            });
+        }
+
         let deadline_nanos = observed_at
             .nanos()
             .checked_add(self.config.reorder_window_nanos)
@@ -1021,11 +1074,63 @@ impl ComponentAssembler {
                 observed_nanos: observed_at.nanos(),
             })?;
 
-        for contribution in remaining {
-            let key = WindowKey {
-                window: contribution.window,
-                group: group.clone(),
-            };
+        // Build and validate the complete mutation plan before changing any
+        // pending window. A later full window must not leave earlier target
+        // windows holding a partial fan-out of this record.
+        let planned = remaining
+            .into_iter()
+            .map(|contribution| {
+                let key = WindowKey {
+                    window: contribution.window,
+                    group: group.clone(),
+                };
+                (key, contribution)
+            })
+            .collect::<Vec<_>>();
+        let unique_target_keys = planned
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<BTreeSet<_>>();
+        if unique_target_keys.len() != planned.len() {
+            return Err(ComponentAssemblyError::PendingStateInvariant);
+        }
+        let new_windows = unique_target_keys
+            .iter()
+            .filter(|key| !self.pending.contains_key(*key))
+            .count();
+        let resulting_windows = self
+            .pending
+            .len()
+            .checked_add(new_windows)
+            .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+        if resulting_windows > self.config.max_pending_windows {
+            bump(&mut self.counters.overload_rejections)?;
+            return Err(ComponentAssemblyError::PendingWindowCapacityExceeded {
+                capacity: self.config.max_pending_windows,
+                capture_record_id,
+            });
+        }
+        for key in &unique_target_keys {
+            if self
+                .pending
+                .get(key)
+                .is_some_and(|window| window.slices.len() >= MAX_COMPONENT_RECORDS_PER_WINDOW)
+            {
+                bump(&mut self.counters.overload_rejections)?;
+                return Err(ComponentAssemblyError::WindowCapacityExceeded {
+                    capacity: MAX_COMPONENT_RECORDS_PER_WINDOW,
+                    capture_record_id,
+                });
+            }
+        }
+        let accepted_records = self
+            .counters
+            .accepted_records
+            .checked_add(1)
+            .ok_or(ComponentAssemblyError::CounterOverflow)?;
+        let pending_window_refs = planned.len();
+
+        for (key, contribution) in planned {
             let window = self.pending.entry(key).or_insert_with(|| PendingWindow {
                 first_observed_at: observed_at,
                 deadline: MonotonicTimestamp::from_nanos(deadline_nanos),
@@ -1033,13 +1138,6 @@ impl ComponentAssembler {
                 slices: Vec::new(),
                 records: Vec::new(),
             });
-            if window.slices.len() >= MAX_COMPONENT_RECORDS_PER_WINDOW {
-                bump(&mut self.counters.overload_rejections)?;
-                return Err(ComponentAssemblyError::WindowCapacityExceeded {
-                    capacity: MAX_COMPONENT_RECORDS_PER_WINDOW,
-                    capture_record_id,
-                });
-            }
             window.slices.push(ComponentSampleSlice {
                 record: record.clone(),
                 source_first_index: contribution.source_first_index,
@@ -1054,14 +1152,13 @@ impl ComponentAssembler {
                 window.records.push(record.clone());
             }
         }
-        self.pending_record_ids.insert(capture_record_id.clone());
-        self.pending_record_count = self
-            .pending_record_count
-            .checked_add(1)
-            .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+        let previous = self
+            .pending_record_window_refs
+            .insert(capture_record_id.clone(), pending_window_refs);
+        debug_assert!(previous.is_none(), "duplicate admission was preflighted");
         self.tracked_groups.insert(group);
         self.tracked_streams.insert(stream_key(record));
-        bump(&mut self.counters.accepted_records)?;
+        self.counters.accepted_records = accepted_records;
 
         if self.config.reorder_window_nanos == 0 {
             emitted.append(&mut self.flush_ready(observed_at)?);
@@ -1138,15 +1235,14 @@ impl ComponentAssembler {
     /// A caller must surface this reset because records seen before it can no longer
     /// be recognized as duplicates or late arrivals.
     pub fn reset_state(&mut self) -> Result<(), ComponentAssemblyError> {
-        if self.pending_record_count != 0 {
+        if !self.pending_record_window_refs.is_empty() {
             return Err(ComponentAssemblyError::ResetWithPendingRecords {
-                pending_records: self.pending_record_count,
+                pending_records: self.pending_record_window_refs.len(),
             });
         }
         self.last_processing_time = None;
         self.pending.clear();
-        self.pending_record_ids.clear();
-        self.pending_record_count = 0;
+        self.pending_record_window_refs.clear();
         self.tracked_groups.clear();
         self.tracked_streams.clear();
         self.finalized_through.clear();
@@ -1161,7 +1257,7 @@ impl ComponentAssembler {
         record: &NormalizedWaveformRecord,
         group: &ComponentGroupKey,
     ) -> Result<(), ComponentAssemblyError> {
-        if self.pending_record_count >= self.config.max_pending_records {
+        if self.pending_record_window_refs.len() >= self.config.max_pending_records {
             bump(&mut self.counters.overload_rejections)?;
             return Err(ComponentAssemblyError::PendingCapacityExceeded {
                 capacity: self.config.max_pending_records,
@@ -1213,14 +1309,21 @@ impl ComponentAssembler {
                 .pending
                 .remove(&key)
                 .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
-            self.pending_record_count = self
-                .pending_record_count
-                .saturating_sub(window.records.len());
             for record in &window.records {
-                // A record spanning several windows is released by whichever
-                // window finalizes first; later releases are not an invariant
-                // failure.
-                self.pending_record_ids.remove(&record.capture().record_id);
+                let record_id = &record.capture().record_id;
+                let remove = {
+                    let references = self
+                        .pending_record_window_refs
+                        .get_mut(record_id)
+                        .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+                    *references = references
+                        .checked_sub(1)
+                        .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
+                    *references == 0
+                };
+                if remove {
+                    self.pending_record_window_refs.remove(record_id);
+                }
             }
             let finalized_start = window
                 .grid
@@ -2135,7 +2238,7 @@ mod tests {
     fn standard_config(
         max_pending_records: usize,
     ) -> Result<ComponentAssemblyConfig, ComponentAssemblyError> {
-        ComponentAssemblyConfig::new(250, max_pending_records, 8, 24, 32)
+        ComponentAssemblyConfig::new(250, max_pending_records, 64, 16, 8, 24, 32)
     }
 
     /// Samples that exactly fill one window at 100 Hz.
@@ -2702,12 +2805,192 @@ mod tests {
     }
 
     #[test]
+    fn one_record_cannot_exceed_its_configured_window_fanout() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("FAN01", "fanout-bound", &zne_specs())?;
+        let record = normalized_record_in_second(
+            &metadata,
+            "FAN01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            vec![1; 300],
+            1_000,
+            "session-a",
+        )?;
+        let mut assembler =
+            ComponentAssembler::new(ComponentAssemblyConfig::new(1_000, 8, 8, 2, 8, 24, 32)?);
+
+        assert!(matches!(
+            assembler.ingest(&record, MonotonicTimestamp::from_nanos(0)),
+            Err(ComponentAssemblyError::RecordWindowCapacityExceeded {
+                capacity: 2,
+                observed: 3,
+                ..
+            })
+        ));
+        let stats = assembler.statistics();
+        assert_eq!(stats.pending_records, 0);
+        assert_eq!(stats.pending_windows, 0);
+        assert_eq!(stats.accepted_records, 0);
+        assert_eq!(stats.overload_rejections, 1);
+        assert!(assembler.finish()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_window_capacity_rejects_a_fanout_atomically() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("FAN02", "pending-window-bound", &zne_specs())?;
+        let record = normalized_record_in_second(
+            &metadata,
+            "FAN02",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            vec![1; 300],
+            1_001,
+            "session-a",
+        )?;
+        let mut assembler =
+            ComponentAssembler::new(ComponentAssemblyConfig::new(1_000, 8, 2, 4, 8, 24, 32)?);
+
+        assert!(matches!(
+            assembler.ingest(&record, MonotonicTimestamp::from_nanos(0)),
+            Err(ComponentAssemblyError::PendingWindowCapacityExceeded { capacity: 2, .. })
+        ));
+        let stats = assembler.statistics();
+        assert_eq!(stats.pending_records, 0);
+        assert_eq!(stats.pending_windows, 0);
+        assert_eq!(stats.accepted_records, 0);
+        assert_eq!(stats.overload_rejections, 1);
+        assert!(assembler.finish()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn full_later_window_does_not_partially_mutate_an_earlier_window() -> Result<(), Box<dyn Error>>
+    {
+        let metadata = snapshot("ATM01", "atomic-window-preflight", &zne_specs())?;
+        let mut assembler =
+            ComponentAssembler::new(ComponentAssemblyConfig::new(1_000, 64, 64, 4, 8, 24, 128)?);
+
+        for sequence in 0..MAX_COMPONENT_RECORDS_PER_WINDOW {
+            let record = normalized_record_in_second(
+                &metadata,
+                "ATM01",
+                "HHZ",
+                4,
+                0,
+                100.0,
+                vec![1],
+                2_000 + u64::try_from(sequence)?,
+                "session-a",
+            )?;
+            assert!(
+                assembler
+                    .ingest(
+                        &record,
+                        MonotonicTimestamp::from_nanos(u64::try_from(sequence)?),
+                    )?
+                    .emitted()
+                    .is_empty()
+            );
+        }
+        let spanning = normalized_record_in_second(
+            &metadata,
+            "ATM01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            vec![2; 200],
+            3_000,
+            "session-a",
+        )?;
+        assert!(matches!(
+            assembler.ingest(&spanning, MonotonicTimestamp::from_nanos(48)),
+            Err(ComponentAssemblyError::WindowCapacityExceeded {
+                capacity: MAX_COMPONENT_RECORDS_PER_WINDOW,
+                ..
+            })
+        ));
+
+        let stats = assembler.statistics();
+        assert_eq!(stats.pending_windows, 1, "window zero was never inserted");
+        assert_eq!(stats.pending_records, MAX_COMPONENT_RECORDS_PER_WINDOW);
+        assert_eq!(
+            stats.accepted_records,
+            MAX_COMPONENT_RECORDS_PER_WINDOW as u64
+        );
+        let emitted = assembler.finish()?;
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].slices().len(), MAX_COMPONENT_RECORDS_PER_WINDOW);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_window_record_remains_pending_until_its_last_window_releases()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("REF01", "pending-reference-count", &zne_specs())?;
+        let early = normalized_record_in_second(
+            &metadata,
+            "REF01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            vec![1],
+            4_000,
+            "session-a",
+        )?;
+        let spanning = normalized_record_in_second(
+            &metadata,
+            "REF01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            vec![2; 200],
+            4_001,
+            "session-a",
+        )?;
+        let mut assembler =
+            ComponentAssembler::new(ComponentAssemblyConfig::new(100, 8, 8, 4, 8, 24, 32)?);
+
+        assembler.ingest(&early, MonotonicTimestamp::from_nanos(0))?;
+        assembler.ingest(&spanning, MonotonicTimestamp::from_nanos(50))?;
+        assert_eq!(assembler.statistics().pending_records, 2);
+        assert_eq!(assembler.statistics().pending_windows, 2);
+
+        let emitted = assembler.advance_to(MonotonicTimestamp::from_nanos(100))?;
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(assembler.statistics().pending_windows, 1);
+        assert_eq!(
+            assembler.statistics().pending_records,
+            1,
+            "the spanning record is still retained by its later-deadline window"
+        );
+        assert!(matches!(
+            assembler.reset_state(),
+            Err(ComponentAssemblyError::ResetWithPendingRecords { pending_records: 1 })
+        ));
+
+        assert_eq!(assembler.finish()?.len(), 1);
+        assert_eq!(assembler.statistics().pending_records, 0);
+        assert_eq!(assembler.statistics().pending_windows, 0);
+        Ok(())
+    }
+
+    #[test]
     fn configuration_bounds_are_fail_closed() {
-        assert!(ComponentAssemblyConfig::new(5_000_000_001, 3, 1, 3, 1).is_err());
-        assert!(ComponentAssemblyConfig::new(250, 2, 1, 3, 1).is_err());
-        assert!(ComponentAssemblyConfig::new(250, 3, 0, 3, 1).is_err());
-        assert!(ComponentAssemblyConfig::new(250, 3, 1, 2, 1).is_err());
-        assert!(ComponentAssemblyConfig::new(250, 3, 1, 3, 0).is_err());
+        assert!(ComponentAssemblyConfig::new(5_000_000_001, 3, 1, 1, 1, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 2, 1, 1, 1, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 0, 1, 1, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 1, 0, 1, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 1, 1, 0, 3, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 1, 1, 1, 2, 1).is_err());
+        assert!(ComponentAssemblyConfig::new(250, 3, 1, 1, 1, 3, 0).is_err());
     }
     /// One record covers every window its samples reach.
     ///

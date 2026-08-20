@@ -1886,6 +1886,8 @@ mod tests {
         Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
             reorder_window_nanos,
             24,
+            64,
+            16,
             16,
             48,
             128,

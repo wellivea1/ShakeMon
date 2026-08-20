@@ -208,6 +208,12 @@ enum WaveformCommand {
         /// Maximum normalized records retained pending a component deadline.
         #[arg(long, default_value_t = 4_096)]
         max_pending_records: usize,
+        /// Maximum component windows retained pending their deadlines.
+        #[arg(long, default_value_t = 4_096)]
+        max_pending_windows: usize,
+        /// Maximum one normalized record may fan out across.
+        #[arg(long, default_value_t = 64)]
+        max_windows_per_record: usize,
         /// Explicit high-pass cutoff in hertz; requires both other filter options.
         #[arg(
             long,
@@ -778,6 +784,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     max_records,
                     max_span_seconds,
                     max_pending_records,
+                    max_pending_windows,
+                    max_windows_per_record,
                     filter_high_pass_hz,
                     filter_low_pass_hz,
                     filter_warmup_millis,
@@ -893,6 +901,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let assembler_config = ComponentAssemblyConfig::new(
                 reorder_window_nanos,
                 *max_pending_records,
+                *max_pending_windows,
+                *max_windows_per_record,
                 1_024,
                 3_072,
                 *max_records,
@@ -2154,6 +2164,8 @@ enabled = false
                     max_records: 3,
                     max_span_seconds: 1,
                     max_pending_records: 3,
+                    max_pending_windows: 3,
+                    max_windows_per_record: 1,
                     filter_high_pass_hz: Some(0.5),
                     filter_low_pass_hz: Some(20.0),
                     filter_warmup_millis: Some(100),

@@ -1766,7 +1766,7 @@ mod tests {
 
     fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
         Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
-            0, 24, 16, 48, 128,
+            0, 24, 64, 16, 16, 48, 128,
         )?))
     }
 

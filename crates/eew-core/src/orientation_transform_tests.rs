@@ -405,8 +405,15 @@ fn resampled_window_for_station(
         .iter()
         .map(|record| normalized_record_for_station(&metadata, record, station))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut assembler =
-        ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 24, 16, 48, 128)?);
+    let mut assembler = ComponentAssembler::new(ComponentAssemblyConfig::new(
+        250_000_000,
+        24,
+        64,
+        16,
+        16,
+        48,
+        128,
+    )?);
     let mut emitted = Vec::new();
     for record in &records {
         emitted.extend(
@@ -507,8 +514,15 @@ fn oriented_sequence_for_station(
     station: &str,
 ) -> Result<Vec<crate::CanonicalOrientationComponentWindow>, Box<dyn Error>> {
     let metadata = snapshot_for_station(specs, station)?;
-    let mut assembler =
-        ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 64, 16, 48, 256)?);
+    let mut assembler = ComponentAssembler::new(ComponentAssemblyConfig::new(
+        250_000_000,
+        64,
+        256,
+        64,
+        16,
+        48,
+        256,
+    )?);
     let (mut health, mut correction, mut resampler) = standard_processors()?;
     let mut orientation = CanonicalOrientationAnalyzer::new(CanonicalOrientationConfig::bounded());
     let mut outputs = Vec::with_capacity(record_windows.len());
@@ -918,7 +932,7 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut assembler =
-        ComponentAssembler::new(ComponentAssemblyConfig::new(100, 24, 16, 48, 128)?);
+        ComponentAssembler::new(ComponentAssemblyConfig::new(100, 24, 64, 16, 16, 48, 128)?);
     assert!(
         assembler
             .ingest(&old, MonotonicTimestamp::from_nanos(0))?

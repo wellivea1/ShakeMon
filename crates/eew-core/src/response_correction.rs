@@ -1850,7 +1850,7 @@ mod tests {
 
     fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
         Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
-            0, 24, 16, 48, 128,
+            0, 24, 64, 16, 16, 48, 128,
         )?))
     }
 
@@ -2067,8 +2067,15 @@ mod tests {
 
         // A reorder window, so both records reach the window before it closes;
         // the module's default assembler has none and finalizes on first sight.
-        let mut assembler =
-            ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 24, 16, 48, 128)?);
+        let mut assembler = ComponentAssembler::new(ComponentAssemblyConfig::new(
+            250_000_000,
+            24,
+            64,
+            16,
+            16,
+            48,
+            128,
+        )?);
         let mut emitted = assembler
             .ingest(&first, MonotonicTimestamp::from_nanos(1))?
             .into_emitted();

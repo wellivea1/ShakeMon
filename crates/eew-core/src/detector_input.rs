@@ -679,7 +679,7 @@ mod tests {
         maximum_orientation_samples: usize,
     ) -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
         Ok(DetectorInputPipelineConfig::new(
-            ComponentAssemblyConfig::new(250_000_000, 64, 32, 128, 512)?,
+            ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
             WaveformHealthConfig::default(),
             filter_config()?,
             CausalResamplingConfig::new(50, 64, 32, 4_096, 4_096)?,

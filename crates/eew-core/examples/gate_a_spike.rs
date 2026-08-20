@@ -214,6 +214,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(250_000_000),
             512,
+            2_048,
+            64,
             32,
             128,
             512,
