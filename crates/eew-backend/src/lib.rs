@@ -18,16 +18,27 @@
 
 pub mod demo_stations;
 pub mod frame;
+pub mod historical;
 pub mod scenario;
 pub mod service;
 pub mod session;
+pub mod waveform;
 
 use eew_protocol::{IdentityError, JournalError, OpaqueId, StoreError};
 
 pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
+pub use historical::{
+    ExternalReference, FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession, ReferenceKind,
+    VerifiedFile, VerifiedSession,
+};
 pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};
 pub use service::{BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION};
 pub use session::{ClientSession, Served, SessionError, client_hello};
+pub use waveform::{
+    ENVELOPE_METHOD, EnvelopeColumn, GapSpan, MAX_VIEWPORT_POINTS, Reduction, Representation,
+    SampleRun, ViewportError, ViewportRequest, WAVEFORM_VIEWPORT_SCHEMA, WaveformViewport,
+    build_viewport,
+};
 
 /// Why the backend could not do something.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
