@@ -24,7 +24,7 @@ const EXPECTED_JOURNAL_SHA256: &str =
 
 /// The final-snapshot hash of the same play-through.
 const EXPECTED_FINAL_SNAPSHOT_SHA256: &str =
-    "6ae0967dc165d482e6629a7544bfe6d00fbf1a6588edf22ea2a095a52dd13b54";
+    "b4711f044c217177ce745d7dadf03f72953326492318ff24a0df318bf3471711";
 
 fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
     Ok(OpaqueId::new("test", value)?)

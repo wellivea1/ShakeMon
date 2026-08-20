@@ -8,13 +8,13 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 /// Longest accepted opaque identifier.
 ///
 /// Identifiers arrive from the network and index maps, so they are bounded
 /// before they are stored rather than after.
-pub const MAX_IDENTIFIER_BYTES: usize = 256;
+pub const MAX_IDENTIFIER_BYTES: usize = 160;
 
 /// Why an identity or sequence was refused.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -40,7 +40,7 @@ pub enum IdentityError {
 /// Printable ASCII without whitespace or control characters: enough for the
 /// identifiers the backend mints, restrictive enough that an identifier cannot
 /// carry a newline into a log line or a control byte into a terminal.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct OpaqueId(String);
 
@@ -63,10 +63,7 @@ impl OpaqueId {
                 maximum: MAX_IDENTIFIER_BYTES,
             });
         }
-        if !value
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
-        {
+        if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(IdentityError::UnsupportedCharacter { field });
         }
         Ok(Self(value))
@@ -75,6 +72,16 @@ impl OpaqueId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for OpaqueId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new("opaque", value).map_err(D::Error::custom)
     }
 }
 
@@ -211,7 +218,7 @@ mod tests {
         // a tab or a control byte is a terminal's problem. Neither is refused
         // because it is exotic; both are refused because an identifier that
         // needs them is not an identifier.
-        for hostile in ["with\nnewline", "with\ttab", "with\u{0}nul"] {
+        for hostile in ["with space", "with\nnewline", "with\ttab", "with\u{0}nul"] {
             assert_eq!(
                 OpaqueId::new("product_id", hostile),
                 Err(IdentityError::UnsupportedCharacter {
@@ -219,6 +226,12 @@ mod tests {
                 })
             );
         }
+
+        let encoded = format!("\"{}\"", "x".repeat(MAX_IDENTIFIER_BYTES + 1));
+        assert!(
+            serde_json::from_str::<OpaqueId>(&encoded).is_err(),
+            "deserialization must pass through the same constructor"
+        );
     }
 
     #[test]

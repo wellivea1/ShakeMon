@@ -36,6 +36,7 @@ pub enum BackendMode {
 
 /// Bounds the backend states it will not exceed, so a client can size itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     pub maximum_message_bytes: u64,
     pub maximum_snapshot_products: u32,
@@ -46,6 +47,7 @@ pub struct Limits {
 
 /// What each side can do, exchanged before anything else.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Capabilities {
     pub protocol_versions: Vec<String>,
     pub product_schema_versions: Vec<String>,
@@ -61,6 +63,7 @@ pub struct Capabilities {
 /// will hold to. Collapsing both into one message would mean either side could
 /// send fields that are meaningless coming from it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClientHello {
     pub schema_version: String,
     pub protocol_version: String,
@@ -85,6 +88,7 @@ pub enum HelloDirection {
 
 /// The backend's selection, identity, and bounds.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerHello {
     pub schema_version: String,
     pub protocol_version: String,
@@ -123,6 +127,18 @@ impl ClientHello {
                 observed: self.direction,
             });
         }
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: self.protocol_version.clone(),
+            });
+        }
+        if self.maximum_message_bytes < 1_024 {
+            return Err(MessageError::InvalidLimit {
+                field: "maximum_message_bytes",
+                observed: self.maximum_message_bytes,
+            });
+        }
+        self.build.validate()?;
         Ok(())
     }
 
@@ -152,6 +168,12 @@ impl ServerHello {
                 observed: self.direction,
             });
         }
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: self.protocol_version.clone(),
+            });
+        }
+        self.build.validate()?;
         // A server that selects a version it did not advertise has told the
         // client two different things about itself.
         if !self
@@ -169,6 +191,7 @@ impl ServerHello {
 
 /// A coherent projection of every current product at one journal sequence.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub schema_version: String,
     pub protocol_version: String,
@@ -191,13 +214,19 @@ pub struct Snapshot {
 
 /// One product mutation inside a delta.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Change {
     pub operation: Operation,
     pub product: ProductEnvelope,
 }
 
 /// An ordered batch of mutations, applied atomically.
+///
+/// A batch with no changes is a clock-only update. It keeps `sequence` equal
+/// to `previous_sequence`; clock motion is authoritative state, but it is not a
+/// product mutation and must not consume journal retention at display rate.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Delta {
     pub schema_version: String,
     pub protocol_version: String,
@@ -236,12 +265,14 @@ pub enum CommandType {
     RequestWaveformViewport,
     SelectSite,
     ExportDiagnostics,
+    RequestCatchUp,
     RequestResnapshot,
     Disconnect,
 }
 
 /// One client request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Command {
     pub schema_version: String,
     pub protocol_version: String,
@@ -259,11 +290,12 @@ pub struct Command {
 
 /// The arguments a command carries, by command.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandArguments {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenario_id: Option<OpaqueId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<OpaqueId>,
+    pub descriptor_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seek_position_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,10 +306,13 @@ pub struct CommandArguments {
     pub viewport: Option<WaveformViewportRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_id: Option<OpaqueId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_sequence: Option<Sequence>,
 }
 
 /// Which waveform a client wants, and how much of it it can draw.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WaveformViewportRequest {
     pub request_id: OpaqueId,
     pub canonical_source: String,
@@ -322,6 +357,7 @@ pub enum CommandStatus {
 
 /// The backend's answer to one command.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandResult {
     pub schema_version: String,
     pub protocol_version: String,
@@ -342,6 +378,7 @@ pub struct CommandResult {
 
 /// A bounded reference to something a command produced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommandArtifact {
     pub kind: String,
     pub id: OpaqueId,
@@ -380,6 +417,7 @@ pub enum Recoverability {
 
 /// One typed failure, with its recovery instruction attached.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypedError {
     pub category: ErrorCategory,
     pub message: String,
@@ -390,6 +428,7 @@ pub struct TypedError {
 
 /// A failure that is about the stream itself rather than one command.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolErrorMessage {
     pub schema_version: String,
     pub protocol_version: String,
@@ -437,6 +476,11 @@ pub enum MessageError {
         previous: Sequence,
         sequence: Sequence,
     },
+    #[error("a clock-only delta changed sequence from {previous} to {sequence}")]
+    ClockOnlySequenceChanged {
+        previous: Sequence,
+        sequence: Sequence,
+    },
     #[error("a {operation:?} change must leave the product {expected:?}, not {observed:?}")]
     OperationLifecycleMismatch {
         operation: Operation,
@@ -453,6 +497,28 @@ pub enum MessageError {
     TooManyChanges { observed: usize, maximum: u32 },
     #[error("snapshot carries {observed} products, over the {maximum} limit")]
     TooManyProducts { observed: usize, maximum: u32 },
+    #[error("snapshot repeats product identity {product_id}")]
+    DuplicateProduct { product_id: OpaqueId },
+    #[error("snapshot retention floor {earliest} is ahead of sequence {sequence}")]
+    RetentionFloorAhead {
+        earliest: Sequence,
+        sequence: Sequence,
+    },
+    #[error("delta sequence span is {span}, but it carries {changes} changes")]
+    DeltaSequenceSpan { span: u64, changes: usize },
+    #[error("{command:?} carries arguments that do not belong to that command")]
+    UnexpectedCommandArguments { command: CommandType },
+    #[error("{command:?} is missing its required {argument} argument")]
+    MissingCommandArgument {
+        command: CommandType,
+        argument: &'static str,
+    },
+    #[error("viewport range ends at or before it starts")]
+    EmptyViewportRange,
+    #[error("viewport requests {observed} points, outside 1..={maximum}")]
+    InvalidViewportPoints { observed: u32, maximum: u32 },
+    #[error("{field} limit {observed} is not usable")]
+    InvalidLimit { field: &'static str, observed: u64 },
     #[error("envelope: {0}")]
     Envelope(#[from] crate::envelope::EnvelopeError),
 }
@@ -475,10 +541,23 @@ impl Delta {
                 observed: self.schema_version.clone(),
             });
         }
-        if self.sequence <= self.previous_sequence {
+        if self.changes.is_empty() && self.sequence != self.previous_sequence {
+            return Err(MessageError::ClockOnlySequenceChanged {
+                previous: self.previous_sequence,
+                sequence: self.sequence,
+            });
+        }
+        if !self.changes.is_empty() && self.sequence <= self.previous_sequence {
             return Err(MessageError::SequenceNotAdvancing {
                 previous: self.previous_sequence,
                 sequence: self.sequence,
+            });
+        }
+        let span = self.sequence.get() - self.previous_sequence.get();
+        if !self.changes.is_empty() && !self.coalesced && span != self.changes.len() as u64 {
+            return Err(MessageError::DeltaSequenceSpan {
+                span,
+                changes: self.changes.len(),
             });
         }
         // Coalescing is allowed, silent coalescing is not: a client told only
@@ -497,9 +576,11 @@ impl Delta {
         }
         for change in &self.changes {
             change.product.validate()?;
-            if let Some(expected) = change.operation.required_lifecycle()
-                && change.product.lifecycle != expected
-            {
+            if !change.operation.permits_lifecycle(change.product.lifecycle) {
+                let expected = change
+                    .operation
+                    .required_lifecycle()
+                    .unwrap_or(crate::envelope::Lifecycle::Active);
                 return Err(MessageError::OperationLifecycleMismatch {
                     operation: change.operation,
                     expected,
@@ -535,8 +616,20 @@ impl Snapshot {
                 maximum: limits.maximum_snapshot_products,
             });
         }
+        if self.earliest_journal_sequence_available > self.sequence {
+            return Err(MessageError::RetentionFloorAhead {
+                earliest: self.earliest_journal_sequence_available,
+                sequence: self.sequence,
+            });
+        }
+        let mut identities = std::collections::BTreeSet::new();
         for product in &self.products {
             product.validate()?;
+            if !identities.insert(product.product_id.clone()) {
+                return Err(MessageError::DuplicateProduct {
+                    product_id: product.product_id.clone(),
+                });
+            }
         }
         Ok(())
     }
@@ -555,6 +648,137 @@ impl Snapshot {
     }
 }
 
+impl Command {
+    /// Checks the command schema and the exact argument shape for its kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a command is incompatible, ambiguous, or
+    /// asks for an unbounded viewport.
+    pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: self.protocol_version.clone(),
+            });
+        }
+        if self.schema_version != COMMAND_SCHEMA {
+            return Err(MessageError::UnsupportedSchema {
+                message: "command",
+                observed: self.schema_version.clone(),
+            });
+        }
+
+        let arguments = &self.arguments;
+        let present = usize::from(arguments.scenario_id.is_some())
+            + usize::from(arguments.descriptor_path.is_some())
+            + usize::from(arguments.seek_position_ns.is_some())
+            + usize::from(arguments.step_duration_ns.is_some())
+            + usize::from(arguments.rate.is_some())
+            + usize::from(arguments.viewport.is_some())
+            + usize::from(arguments.site_id.is_some())
+            + usize::from(arguments.after_sequence.is_some());
+        let require_only = |is_present: bool, argument: &'static str| -> Result<(), MessageError> {
+            if !is_present {
+                return Err(MessageError::MissingCommandArgument {
+                    command: self.command_type,
+                    argument,
+                });
+            }
+            if present != 1 {
+                return Err(MessageError::UnexpectedCommandArguments {
+                    command: self.command_type,
+                });
+            }
+            Ok(())
+        };
+
+        match self.command_type {
+            CommandType::Play
+            | CommandType::Pause
+            | CommandType::Reset
+            | CommandType::ExportDiagnostics
+            | CommandType::RequestResnapshot
+            | CommandType::Disconnect => {
+                if present != 0 {
+                    return Err(MessageError::UnexpectedCommandArguments {
+                        command: self.command_type,
+                    });
+                }
+            }
+            CommandType::LoadBundledScenario => {
+                if present > 1 || present == 1 && arguments.scenario_id.is_none() {
+                    return Err(MessageError::UnexpectedCommandArguments {
+                        command: self.command_type,
+                    });
+                }
+            }
+            CommandType::OpenVerifiedReplay => {
+                require_only(arguments.descriptor_path.is_some(), "descriptor_path")?;
+                let path = arguments.descriptor_path.as_deref().unwrap_or_default();
+                if path.is_empty()
+                    || path.len() > 4_096
+                    || path
+                        .chars()
+                        .any(|character| matches!(character, '\r' | '\n' | '\0'))
+                {
+                    return Err(MessageError::UnexpectedCommandArguments {
+                        command: self.command_type,
+                    });
+                }
+            }
+            CommandType::Step => {
+                require_only(arguments.step_duration_ns.is_some(), "step_duration_ns")?;
+                if arguments.step_duration_ns == Some(0) {
+                    return Err(MessageError::UnexpectedCommandArguments {
+                        command: self.command_type,
+                    });
+                }
+            }
+            CommandType::Seek => {
+                require_only(arguments.seek_position_ns.is_some(), "seek_position_ns")?;
+            }
+            CommandType::SetRate => {
+                require_only(arguments.rate.is_some(), "rate")?;
+                if arguments
+                    .rate
+                    .is_some_and(|rate| rate.numerator == 0 || rate.denominator == 0)
+                {
+                    return Err(MessageError::UnexpectedCommandArguments {
+                        command: self.command_type,
+                    });
+                }
+            }
+            CommandType::RequestWaveformViewport => {
+                require_only(arguments.viewport.is_some(), "viewport")?;
+                let Some(viewport) = arguments.viewport.as_ref() else {
+                    return Err(MessageError::MissingCommandArgument {
+                        command: self.command_type,
+                        argument: "viewport",
+                    });
+                };
+                if viewport.end_utc <= viewport.start_utc {
+                    return Err(MessageError::EmptyViewportRange);
+                }
+                if viewport.maximum_points == 0
+                    || viewport.maximum_points > limits.maximum_waveform_viewport_samples
+                {
+                    return Err(MessageError::InvalidViewportPoints {
+                        observed: viewport.maximum_points,
+                        maximum: limits.maximum_waveform_viewport_samples,
+                    });
+                }
+            }
+            CommandType::SelectSite => {
+                require_only(arguments.site_id.is_some(), "site_id")?;
+            }
+            CommandType::RequestCatchUp => {
+                require_only(arguments.after_sequence.is_some(), "after_sequence")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CommandResult {
     /// Checks that the result's status and error agree.
     ///
@@ -566,6 +790,12 @@ impl CommandResult {
         if self.protocol_version != PROTOCOL_VERSION {
             return Err(MessageError::UnsupportedProtocol {
                 observed: self.protocol_version.clone(),
+            });
+        }
+        if self.schema_version != COMMAND_RESULT_SCHEMA {
+            return Err(MessageError::UnsupportedSchema {
+                message: "command result",
+                observed: self.schema_version.clone(),
             });
         }
         match (self.status, self.error.is_some()) {

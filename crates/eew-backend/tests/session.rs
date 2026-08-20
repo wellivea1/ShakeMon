@@ -13,9 +13,9 @@ use eew_backend::{
     client_hello, read_frame, write_frame,
 };
 use eew_protocol::{
-    BuildIdentity, COMMAND_SCHEMA, ClientHello, ClientReducer, Command, CommandArguments,
-    CommandStatus, CommandType, HelloDirection, Limits, LogicalMessage, OpaqueId, PROTOCOL_VERSION,
-    ProducerIdentity, ProtocolTimestamp, ReducerState, Sha256Hex,
+    BuildIdentity, COMMAND_SCHEMA, ClientHello, ClientReducer, ClockRunState, Command,
+    CommandArguments, CommandStatus, CommandType, HelloDirection, Limits, LogicalMessage, OpaqueId,
+    PROTOCOL_VERSION, ProducerIdentity, ProtocolTimestamp, ReducerState, Sha256Hex,
 };
 use tokio::io::{DuplexStream, duplex};
 
@@ -198,6 +198,42 @@ async fn a_command_is_answered_with_its_delta_first_then_its_result() -> Result<
     // The result names a sequence the client has already reached, which is the
     // reason the ordering matters.
     assert_eq!(result.resulting_sequence, Some(delta.sequence));
+    Ok(())
+}
+
+#[tokio::test]
+async fn play_publishes_a_clock_update_before_its_result() -> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let opening: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(opening) = opening else {
+        return Err("a snapshot must follow the hello".into());
+    };
+
+    write_frame(
+        &mut client,
+        &LogicalMessage::Command(Box::new(command(
+            "c.play",
+            CommandType::Play,
+            CommandArguments::default(),
+        )?)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    session.serve_next(&mut service).await?;
+
+    let update: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Delta(update) = update else {
+        return Err("play must publish its changed clock".into());
+    };
+    assert!(update.changes.is_empty());
+    assert_eq!(update.previous_sequence, opening.sequence);
+    assert_eq!(update.sequence, opening.sequence);
+    assert_eq!(update.clock.state, ClockRunState::Running);
+
+    let result: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(result, LogicalMessage::CommandResult(_)));
     Ok(())
 }
 

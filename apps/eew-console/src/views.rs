@@ -454,17 +454,51 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
         });
 
     ui.add_space(rhythm::SECTION_GAP);
+    // An archive session and the bundled demo produce empty tables for opposite
+    // reasons, and saying the wrong one is a false statement about where the
+    // absence came from.
     note(
         ui,
-        "These are fixture values from the bundled scenario. \
-         No instrument produced them.",
+        if projected.session().is_some() {
+            "This run publishes no station state. The detector that would \
+             produce it is not built, so the table is empty because nothing \
+             computed it rather than because the archive holds nothing."
+        } else {
+            "These are fixture values from the bundled scenario. \
+             No instrument produced them."
+        },
     );
 }
 
 /// Product lineage: what exists, what produced it, and under what claim.
 pub fn provenance(ui: &mut Ui, projected: &Projected) {
     section(ui, "Replay");
-    field(ui, "Name", crate::scene::REPLAY_LABEL);
+    // What is actually loaded. This is the surface a reader consults to find
+    // out where a number came from, so naming the bundled demo while an archive
+    // is open would be a false provenance statement on the provenance screen.
+    match projected.session() {
+        Some(session) => {
+            let text = |key: &str| {
+                session
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(format::UNAVAILABLE)
+                    .to_owned()
+            };
+            let count = |key: &str| {
+                session
+                    .get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or_else(|| format::UNAVAILABLE.to_owned(), |value| value.to_string())
+            };
+            field(ui, "Name", &text("session_id"));
+            field(ui, "Evidence", &text("evidence_class").replace('_', " "));
+            field(ui, "Provider", &text("provider"));
+            field(ui, "Records admitted", &count("records_read"));
+            field(ui, "Records refused", &count("records_refused"));
+        }
+        None => field(ui, "Name", crate::scene::REPLAY_LABEL),
+    }
     match projected.grid() {
         Some(grid) => {
             field(ui, "Grid", grid.grid_id.as_str());
@@ -540,12 +574,24 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     }
 
     section(ui, "What this is not");
+    // Two different situations, and one sentence cannot describe both. Telling
+    // a reader that records from a named archive came from a bundled fixture is
+    // the same class of error as the reverse, and this is the panel where it
+    // would be believed.
     note(
         ui,
-        "Every value above comes from a bundled fixture and a project-authored \
-         synthetic attenuation relation. Nothing here has been validated \
-         against recorded ground motion, no product is operationally \
-         qualified, and the system has no warning capability.",
+        if projected.session().is_some() {
+            "The waveforms in this run are raw counts admitted from the archive \
+             named above, drawn as recorded. No detector, magnitude, or \
+             ground-motion product exists here; nothing has been validated \
+             against reviewed results, no product is operationally qualified, \
+             and the system has no warning capability."
+        } else {
+            "Every value above comes from a bundled fixture and a \
+             project-authored synthetic attenuation relation. Nothing here has \
+             been validated against recorded ground motion, no product is \
+             operationally qualified, and the system has no warning capability."
+        },
     );
     ui.add_space(rhythm::CONTROL_GAP);
     panels::separator(ui);

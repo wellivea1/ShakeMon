@@ -50,8 +50,8 @@ struct Cli {
     /// A client that reconnects and finds a different instance identity knows
     /// the backend restarted, and asks for a fresh snapshot rather than
     /// continuing against state that no longer exists.
-    #[arg(long, default_value = "service.eewd.1")]
-    service_instance_id: String,
+    #[arg(long)]
+    service_instance_id: Option<String>,
 }
 
 fn main() -> ExitCode {

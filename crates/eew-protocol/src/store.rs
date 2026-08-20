@@ -47,6 +47,13 @@ pub enum StoreError {
     },
     #[error("a repeated revision of {product_id} carries different content")]
     ConflictingDuplicate { product_id: OpaqueId },
+    #[error("{operation:?} cannot carry a {lifecycle:?} product")]
+    OperationLifecycleMismatch {
+        operation: Operation,
+        lifecycle: Lifecycle,
+    },
+    #[error("an existing active product must be finalized with finalize, not upsert")]
+    FinalizedByUpsert,
     #[error("envelope: {0}")]
     Envelope(#[from] EnvelopeError),
     #[error("journal: {0}")]
@@ -150,6 +157,13 @@ impl ProductStore {
     ) -> Result<Applied, StoreError> {
         envelope.validate()?;
 
+        if !operation.permits_lifecycle(envelope.lifecycle) {
+            return Err(StoreError::OperationLifecycleMismatch {
+                operation,
+                lifecycle: envelope.lifecycle,
+            });
+        }
+
         if let Some(held) = self.current.get(&envelope.product_id) {
             // A product identity that changes kind is not one product with a
             // new shape, it is two products sharing a name, and every consumer
@@ -193,6 +207,9 @@ impl ProductStore {
                     product_id: envelope.product_id.clone(),
                     current: held.envelope.lifecycle,
                 });
+            }
+            if operation == Operation::Upsert && envelope.lifecycle == Lifecycle::Final {
+                return Err(StoreError::FinalizedByUpsert);
             }
         } else if !matches!(operation, Operation::Upsert) {
             // Finalizing, cancelling, or expiring something that was never
@@ -394,6 +411,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn operation_and_lifecycle_must_agree() {
+        let mut store = store();
+        assert!(matches!(
+            store.apply(
+                Operation::Cancel,
+                envelope("station.a", 1, Lifecycle::Active)
+            ),
+            Err(StoreError::OperationLifecycleMismatch { .. })
+        ));
+        assert!(matches!(
+            store.apply(
+                Operation::Upsert,
+                envelope("station.a", 1, Lifecycle::Cancelled)
+            ),
+            Err(StoreError::OperationLifecycleMismatch { .. })
+        ));
+
+        store
+            .apply(
+                Operation::Upsert,
+                envelope("station.a", 1, Lifecycle::Active),
+            )
+            .expect("active product");
+        assert_eq!(
+            store.apply(
+                Operation::Upsert,
+                envelope("station.a", 2, Lifecycle::Final)
+            ),
+            Err(StoreError::FinalizedByUpsert)
+        );
     }
 
     #[test]

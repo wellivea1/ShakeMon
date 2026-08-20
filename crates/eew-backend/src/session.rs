@@ -6,10 +6,10 @@
 //! against a platform IPC endpoint. The endpoint is chosen in the application;
 //! nothing here knows whether it is a named pipe or a socket.
 //!
-//! The session never blocks the service on a client. Reading a command is the
-//! only thing it waits for, and a client that stops reading its own socket
-//! stalls itself rather than the backend, because the backend's state advances
-//! on its own clock and the session only ever writes what is already decided.
+//! The initial hello and every write are time-bounded, so a client that opens a
+//! connection without speaking or stops reading cannot monopolize this
+//! single-client daemon indefinitely. An established paused console may stay
+//! idle; only framing work is bounded.
 
 use eew_protocol::{
     CLIENT_HELLO_SCHEMA, ClientHello, Command, Delta, ErrorCategory, HelloDirection,
@@ -17,6 +17,9 @@ use eew_protocol::{
     SERVER_HELLO_SCHEMA, ServerHello, Snapshot, TypedError,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 use crate::{
     BackendError, frame::FrameError, identity, read_frame, service::BackendService, write_frame,
@@ -33,6 +36,10 @@ pub enum SessionError {
     Frame(#[from] FrameError),
     #[error("backend: {0}")]
     Backend(#[from] BackendError),
+    #[error("message: {0}")]
+    Message(#[from] eew_protocol::MessageError),
+    #[error("the local client timed out while {operation}")]
+    Timeout { operation: &'static str },
 }
 
 /// What the session did with one client message.
@@ -74,19 +81,20 @@ where
     ) -> Result<Self, SessionError> {
         // Bounded by the default before negotiation: the size a client is
         // allowed to send cannot itself be set by an unbounded client message.
-        let hello: LogicalMessage = read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES).await?;
+        let hello: LogicalMessage = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| SessionError::Timeout {
+            operation: "waiting for the client hello",
+        })??;
         let LogicalMessage::ClientHello(hello) = hello else {
             return Err(SessionError::UnexpectedMessage {
                 observed: message_label(&hello),
             });
         };
-        if hello.schema_version != CLIENT_HELLO_SCHEMA
-            || hello.direction != HelloDirection::ClientToServer
-        {
-            return Err(SessionError::UnexpectedMessage {
-                observed: "a hello that is not a client hello",
-            });
-        }
+        hello.validate()?;
         if !hello
             .supported_protocol_versions
             .iter()
@@ -103,7 +111,7 @@ where
             // Best effort. If the refusal cannot be delivered the client is
             // being dropped anyway, and failing here would replace a clear
             // "unsupported protocol" with an obscure write error.
-            if let Err(error) = write_frame(
+            if let Err(error) = write_bounded(
                 &mut stream,
                 &LogicalMessage::ProtocolError(Box::new(refusal)),
                 crate::DEFAULT_MAX_FRAME_BYTES,
@@ -136,7 +144,7 @@ where
             capabilities: service.capabilities(),
             resnapshot_required: true,
         };
-        write_frame(
+        write_bounded(
             &mut stream,
             &LogicalMessage::ServerHello(Box::new(server_hello)),
             negotiated,
@@ -178,7 +186,7 @@ where
     }
 
     async fn send_snapshot_message(&mut self, snapshot: &Snapshot) -> Result<(), SessionError> {
-        write_frame(
+        write_bounded(
             &mut self.stream,
             &LogicalMessage::Snapshot(Box::new(snapshot.clone())),
             self.maximum_frame_bytes,
@@ -193,7 +201,7 @@ where
     ///
     /// Returns [`SessionError`] when the stream fails.
     pub async fn send_delta(&mut self, delta: &Delta) -> Result<(), SessionError> {
-        write_frame(
+        write_bounded(
             &mut self.stream,
             &LogicalMessage::Delta(Box::new(delta.clone())),
             self.maximum_frame_bytes,
@@ -226,7 +234,7 @@ where
                         "the message could not be decoded",
                         Recoverability::RetrySameConnection,
                     )?;
-                    write_frame(
+                    write_bounded(
                         &mut self.stream,
                         &LogicalMessage::ProtocolError(Box::new(typed)),
                         self.maximum_frame_bytes,
@@ -246,7 +254,7 @@ where
                 "only commands may be sent to the backend",
                 Recoverability::RetrySameConnection,
             )?;
-            write_frame(
+            write_bounded(
                 &mut self.stream,
                 &LogicalMessage::ProtocolError(Box::new(typed)),
                 self.maximum_frame_bytes,
@@ -263,6 +271,36 @@ where
         service: &mut BackendService,
         command: &Command,
     ) -> Result<Served, SessionError> {
+        if let Err(reason) = command.validate(service.capabilities().limits) {
+            let typed = protocol_error(
+                service,
+                ErrorCategory::MalformedMessage,
+                &reason.to_string(),
+                Recoverability::RetrySameConnection,
+            )?;
+            write_bounded(
+                &mut self.stream,
+                &LogicalMessage::ProtocolError(Box::new(typed)),
+                self.maximum_frame_bytes,
+            )
+            .await?;
+            return Ok(Served::Command);
+        }
+        if command.client_instance_id != self.client_instance_id {
+            let typed = protocol_error(
+                service,
+                ErrorCategory::MalformedMessage,
+                "the command client identity differs from the handshake",
+                Recoverability::Fatal,
+            )?;
+            write_bounded(
+                &mut self.stream,
+                &LogicalMessage::ProtocolError(Box::new(typed)),
+                self.maximum_frame_bytes,
+            )
+            .await?;
+            return Ok(Served::Finished);
+        }
         let disconnecting = command.command_type == eew_protocol::CommandType::Disconnect;
         let resnapshotting = command.command_type == eew_protocol::CommandType::RequestResnapshot;
 
@@ -273,7 +311,10 @@ where
         if let Some(delta) = &outcome.delta {
             self.send_delta(delta).await?;
         }
-        write_frame(
+        if let Some(snapshot) = &outcome.snapshot {
+            self.send_snapshot_message(snapshot).await?;
+        }
+        write_bounded(
             &mut self.stream,
             &LogicalMessage::CommandResult(Box::new(outcome.result)),
             self.maximum_frame_bytes,
@@ -289,6 +330,25 @@ where
         }
         Ok(Served::Command)
     }
+}
+
+async fn write_bounded<S>(
+    stream: &mut S,
+    message: &LogicalMessage,
+    maximum_frame_bytes: u32,
+) -> Result<(), SessionError>
+where
+    S: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(
+        WRITE_TIMEOUT,
+        write_frame(stream, message, maximum_frame_bytes),
+    )
+    .await
+    .map_err(|_| SessionError::Timeout {
+        operation: "writing a frame",
+    })??;
+    Ok(())
 }
 
 fn protocol_error(
@@ -350,8 +410,12 @@ pub fn client_hello(
         supported_product_schema_versions: vec![
             "eew.product.service-health/1".to_owned(),
             "eew.product.station-observation/1".to_owned(),
+            "eew.product.source-revision/1".to_owned(),
             "eew.product.arrival-field/1".to_owned(),
             "eew.product.ground-motion-grid/1".to_owned(),
+            crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
+            crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
+            crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
         ],
         maximum_message_bytes,
     })

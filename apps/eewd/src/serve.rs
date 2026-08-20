@@ -10,9 +10,13 @@
 //! killed ends one session; the service keeps its state, and the next console
 //! to connect is caught up from it.
 
-use std::io;
 #[cfg(not(windows))]
 use std::path::PathBuf;
+use std::{
+    io,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 use eew_backend::{BackendService, ClientSession, Served};
@@ -46,8 +50,10 @@ pub fn default_endpoint() -> String {
 /// Returns the reason the endpoint could not be created or the service could
 /// not be built. A client-side failure ends that session and is not an error
 /// here: the daemon is expected to outlive whatever connects to it.
-pub async fn run(endpoint: String, service_instance_id: String) -> Result<()> {
-    let mut service = build_service(&service_instance_id)?;
+pub async fn run(endpoint: String, service_instance_id: Option<String>) -> Result<()> {
+    let service_instance_id = service_instance_id.unwrap_or_else(|| runtime_identity("service"));
+    let stream_epoch = runtime_identity("epoch");
+    let mut service = build_service(&service_instance_id, &stream_epoch)?;
     let mut listener = Endpoint::bind(&endpoint)
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
 
@@ -89,18 +95,17 @@ pub async fn run(endpoint: String, service_instance_id: String) -> Result<()> {
     }
 }
 
-fn build_service(service_instance_id: &str) -> Result<BackendService> {
+fn build_service(service_instance_id: &str, stream_epoch: &str) -> Result<BackendService> {
+    let (commit_sha, dirty) = build_commit_identity();
     let producer = ProducerIdentity {
         component: "eewd".to_owned(),
         build: BuildIdentity {
             build_id: OpaqueId::new("build_id", format!("build.{}", env!("CARGO_PKG_VERSION")))
                 .context("the build identifier is not a usable identity")?,
-            commit_sha: option_env!("EEW_COMMIT_SHA")
-                .unwrap_or("unknown")
-                .to_owned(),
+            commit_sha,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             target: std::env::consts::ARCH.to_owned(),
-            dirty: false,
+            dirty,
         },
         // No configuration file participates in the bundled demo, so the
         // configuration digest is the digest of nothing rather than a value
@@ -111,8 +116,27 @@ fn build_service(service_instance_id: &str) -> Result<BackendService> {
     };
     let origin = ProtocolTimestamp::parse("2026-08-20T00:00:00Z")
         .context("the demo origin instant is not a protocol timestamp")?;
-    BackendService::new(service_instance_id, "epoch.1", producer, origin, LIMITS)
+    BackendService::new(service_instance_id, stream_epoch, producer, origin, LIMITS)
         .context("building the backend service")
+}
+
+fn build_commit_identity() -> (String, bool) {
+    let commit = option_env!("EEW_COMMIT_SHA").filter(|value| {
+        value.len() == 40
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    });
+    commit.map_or_else(|| ("0".repeat(40), true), |value| (value.to_owned(), false))
+}
+
+fn runtime_identity(kind: &str) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{kind}.eewd.{}.{}.{}", std::process::id(), nanos, nonce)
 }
 
 /// The platform's local endpoint.
@@ -137,6 +161,7 @@ impl Endpoint {
         use tokio::net::windows::named_pipe::ServerOptions;
         let server = ServerOptions::new()
             .first_pipe_instance(true)
+            .reject_remote_clients(true)
             .create(endpoint)
             .with_context(|| format!("creating the named pipe {endpoint}"))?;
         Ok(Self {
@@ -155,7 +180,11 @@ impl Endpoint {
             .take()
             .ok_or_else(|| io::Error::other("the endpoint has no pipe instance"))?;
         current.connect().await?;
-        self.server = Some(ServerOptions::new().create(&self.name)?);
+        self.server = Some(
+            ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(&self.name)?,
+        );
         Ok(current)
     }
 }
@@ -163,6 +192,8 @@ impl Endpoint {
 #[cfg(not(windows))]
 impl Endpoint {
     fn bind(endpoint: &str) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
         let path = PathBuf::from(endpoint);
         // A socket left behind by a previous run would refuse the bind. It is
         // removed only if nothing is listening on it, so a second daemon does
@@ -173,6 +204,12 @@ impl Endpoint {
         }
         let listener = tokio::net::UnixListener::bind(&path)
             .with_context(|| format!("binding the socket at {endpoint}"))?;
+        if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        {
+            drop(listener);
+            let _removed = std::fs::remove_file(&path);
+            return Err(error).with_context(|| format!("restricting the socket at {endpoint}"));
+        }
         Ok(Self { listener, path })
     }
 
@@ -193,7 +230,7 @@ impl Drop for Endpoint {
 
 #[cfg(test)]
 mod tests {
-    use super::{LIMITS, build_service, default_endpoint};
+    use super::{LIMITS, build_commit_identity, build_service, default_endpoint, runtime_identity};
 
     #[test]
     fn the_default_endpoint_is_local_to_the_platform() {
@@ -216,7 +253,7 @@ mod tests {
 
     #[test]
     fn the_service_builds_and_states_its_bounds() {
-        let mut service = build_service("service.test").expect("the service builds");
+        let mut service = build_service("service.test", "epoch.test").expect("the service builds");
         let capabilities = service.capabilities();
         assert_eq!(
             capabilities.limits.maximum_message_bytes,
@@ -225,5 +262,28 @@ mod tests {
         // A client is told what it may send before it sends anything.
         assert!(capabilities.limits.maximum_delta_changes > 0);
         assert!(!service.snapshot().products.is_empty());
+    }
+
+    #[test]
+    fn runtime_identities_change_between_calls() {
+        let first = runtime_identity("service");
+        let second = runtime_identity("service");
+        assert_ne!(first, second);
+        assert!(eew_protocol::OpaqueId::new("runtime", first).is_ok());
+        assert!(eew_protocol::OpaqueId::new("runtime", second).is_ok());
+    }
+
+    #[test]
+    fn the_runtime_build_commit_has_the_wire_shape() {
+        let (commit, dirty) = build_commit_identity();
+        assert_eq!(commit.len(), 40);
+        assert!(
+            commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        );
+        if commit.bytes().all(|byte| byte == b'0') {
+            assert!(dirty, "an unstamped build must not claim a clean lineage");
+        }
     }
 }

@@ -31,6 +31,13 @@ pub enum JournalError {
     SequenceNotAdvancing { last: Sequence, observed: Sequence },
     #[error("sequence exhausted")]
     SequenceExhausted,
+    #[error("entry continues from {observed}, but the journal is at {expected}")]
+    PreviousSequenceMismatch {
+        expected: Sequence,
+        observed: Sequence,
+    },
+    #[error("requested sequence {requested} is ahead of journal sequence {last}")]
+    AheadOfJournal { requested: Sequence, last: Sequence },
     #[error("requested sequence {requested} is older than the retained {earliest}")]
     BeyondRetention {
         requested: Sequence,
@@ -135,7 +142,13 @@ impl RevisionJournal {
     /// Returns [`JournalError::SequenceNotAdvancing`] when the entry would go
     /// backwards or repeat.
     pub fn push(&mut self, entry: JournalEntry) -> Result<(), JournalError> {
-        if entry.sequence <= self.last_sequence {
+        if entry.previous_sequence != self.last_sequence {
+            return Err(JournalError::PreviousSequenceMismatch {
+                expected: self.last_sequence,
+                observed: entry.previous_sequence,
+            });
+        }
+        if self.last_sequence.next() != Some(entry.sequence) {
             return Err(JournalError::SequenceNotAdvancing {
                 last: self.last_sequence,
                 observed: entry.sequence,
@@ -165,6 +178,12 @@ impl RevisionJournal {
     /// Returns [`JournalError::BeyondRetention`] when the caller has fallen
     /// further behind than the journal reaches, which is the resnapshot signal.
     pub fn entries_after(&self, after: Sequence) -> Result<Vec<&JournalEntry>, JournalError> {
+        if after > self.last_sequence {
+            return Err(JournalError::AheadOfJournal {
+                requested: after,
+                last: self.last_sequence,
+            });
+        }
         if after == self.last_sequence {
             return Ok(Vec::new());
         }
@@ -198,7 +217,7 @@ impl RevisionJournal {
 
 #[cfg(test)]
 mod tests {
-    use super::{JournalError, RevisionJournal};
+    use super::{JournalEntry, JournalError, RevisionJournal};
     use crate::{
         envelope::{
             BuildIdentity, Lifecycle, Operation, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
@@ -314,6 +333,47 @@ mod tests {
         assert_eq!(
             RevisionJournal::new(id("service.1"), id("epoch.1"), 0).map(|_| ()),
             Err(JournalError::ZeroCapacity)
+        );
+    }
+
+    #[test]
+    fn pushed_entries_must_be_exactly_contiguous() {
+        let mut journal = journal(8);
+        assert_eq!(
+            journal.push(JournalEntry {
+                sequence: Sequence::new(2),
+                previous_sequence: Sequence::ORIGIN,
+                operation: Operation::Upsert,
+                product: envelope("station.a", 1),
+            }),
+            Err(JournalError::SequenceNotAdvancing {
+                last: Sequence::ORIGIN,
+                observed: Sequence::new(2),
+            })
+        );
+        assert_eq!(
+            journal.push(JournalEntry {
+                sequence: Sequence::new(1),
+                previous_sequence: Sequence::new(9),
+                operation: Operation::Upsert,
+                product: envelope("station.a", 1),
+            }),
+            Err(JournalError::PreviousSequenceMismatch {
+                expected: Sequence::ORIGIN,
+                observed: Sequence::new(9),
+            })
+        );
+    }
+
+    #[test]
+    fn a_client_ahead_of_the_journal_is_not_called_caught_up() {
+        let journal = journal(8);
+        assert_eq!(
+            journal.entries_after(Sequence::new(3)),
+            Err(JournalError::AheadOfJournal {
+                requested: Sequence::new(3),
+                last: Sequence::ORIGIN,
+            })
         );
     }
 }

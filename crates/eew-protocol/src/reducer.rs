@@ -57,6 +57,25 @@ pub enum ReducerError {
         sequence: Sequence,
         recovery: Recovery,
     },
+    #[error("delta repeats product {product_id} without advancing its revision")]
+    DuplicateMutation { product_id: OpaqueId },
+    #[error("product {product_id} revision {observed} does not advance from {current}")]
+    RevisionNotAdvancing {
+        product_id: OpaqueId,
+        current: Revision,
+        observed: Revision,
+    },
+    #[error("product {product_id} changed kind")]
+    ProductKindChanged { product_id: OpaqueId },
+    #[error("product {product_id} changed payload schema")]
+    PayloadSchemaChanged { product_id: OpaqueId },
+    #[error("product {product_id} is terminal and cannot be revised")]
+    TerminalProduct { product_id: OpaqueId },
+    #[error("{operation:?} names unknown product {product_id}")]
+    UnknownProduct {
+        operation: Operation,
+        product_id: OpaqueId,
+    },
     #[error("message: {0}")]
     Message(#[from] MessageError),
 }
@@ -70,6 +89,12 @@ impl ReducerError {
             | Self::ServiceInstanceChanged { recovery, .. }
             | Self::StreamEpochChanged { recovery, .. }
             | Self::ConflictingDuplicate { recovery, .. } => Some(*recovery),
+            Self::DuplicateMutation { .. }
+            | Self::RevisionNotAdvancing { .. }
+            | Self::ProductKindChanged { .. }
+            | Self::PayloadSchemaChanged { .. }
+            | Self::TerminalProduct { .. }
+            | Self::UnknownProduct { .. } => Some(Recovery::Resnapshot),
             Self::NotInitialized | Self::Message(_) => None,
         }
     }
@@ -274,9 +299,11 @@ impl ClientReducer {
             });
         }
 
+        let mut next_products = self.products.clone();
         for change in &delta.changes {
-            self.apply_change(change.operation, &change.product);
+            apply_change(&mut next_products, change.operation, &change.product)?;
         }
+        self.products = next_products;
         self.applied_sequence = delta.sequence;
         self.last_applied = Some(AppliedDelta {
             previous_sequence: delta.previous_sequence,
@@ -312,20 +339,6 @@ impl ClientReducer {
         }
     }
 
-    /// Records one change, keeping the higher revision.
-    fn apply_change(&mut self, _operation: Operation, product: &ProductEnvelope) {
-        match self.products.get(&product.product_id) {
-            // The backend already refused anything out of order, so a lower
-            // revision arriving here is a duplicate the client can ignore
-            // rather than a conflict it must resolve.
-            Some(held) if held.revision > product.revision => {}
-            _ => {
-                self.products
-                    .insert(product.product_id.clone(), product.clone());
-            }
-        }
-    }
-
     /// Marks the projection frozen because the backend was lost.
     ///
     /// The products keep their values. What changes is that the client stops
@@ -357,6 +370,54 @@ impl ClientReducer {
     }
 }
 
+fn apply_change(
+    products: &mut BTreeMap<OpaqueId, ProductEnvelope>,
+    operation: Operation,
+    product: &ProductEnvelope,
+) -> Result<(), ReducerError> {
+    if let Some(held) = products.get(&product.product_id) {
+        if held.product_kind != product.product_kind {
+            return Err(ReducerError::ProductKindChanged {
+                product_id: product.product_id.clone(),
+            });
+        }
+        if held.payload_schema_version != product.payload_schema_version {
+            return Err(ReducerError::PayloadSchemaChanged {
+                product_id: product.product_id.clone(),
+            });
+        }
+        if held.revision == product.revision {
+            return Err(ReducerError::DuplicateMutation {
+                product_id: product.product_id.clone(),
+            });
+        }
+        if held.revision > product.revision {
+            return Err(ReducerError::RevisionNotAdvancing {
+                product_id: product.product_id.clone(),
+                current: held.revision,
+                observed: product.revision,
+            });
+        }
+        if !held.lifecycle.accepts_revision() {
+            return Err(ReducerError::TerminalProduct {
+                product_id: product.product_id.clone(),
+            });
+        }
+        if operation == Operation::Upsert && product.lifecycle == Lifecycle::Final {
+            return Err(ReducerError::TerminalProduct {
+                product_id: product.product_id.clone(),
+            });
+        }
+    } else if operation != Operation::Upsert {
+        return Err(ReducerError::UnknownProduct {
+            operation,
+            product_id: product.product_id.clone(),
+        });
+    }
+    products.insert(product.product_id.clone(), product.clone());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ClientReducer, Recovery, ReducerError, ReducerState};
@@ -368,8 +429,8 @@ mod tests {
         hash::Sha256Hex,
         identity::{OpaqueId, Revision, Sequence},
         message::{
-            BackendMode, Capabilities, Change, DELTA_SCHEMA, Delta, Limits, PROTOCOL_VERSION,
-            SNAPSHOT_SCHEMA, Snapshot,
+            BackendMode, Capabilities, Change, DELTA_SCHEMA, Delta, Limits, MessageError,
+            PROTOCOL_VERSION, SNAPSHOT_SCHEMA, Snapshot,
         },
         time::{ClockRunState, ClockState, ProtocolTimestamp, Rate},
     };
@@ -578,19 +639,16 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_below_retention_asks_for_a_snapshot_instead_of_a_catch_up() {
+    fn a_snapshot_cannot_advertise_a_retention_floor_ahead_of_itself() {
         let mut reducer = ClientReducer::new(limits());
-        // The backend can only serve from 500 onward, and this client is at
-        // 100: the entries between are gone, so asking for them would cost a
-        // round trip to be told exactly that.
         let mut behind = snapshot(100, Vec::new());
         behind.earliest_journal_sequence_available = Sequence::new(500);
-        reducer.apply_snapshot(&behind).expect("coherent");
-
-        let error = reducer
-            .apply_delta(&delta(600, 601, vec![upsert("station.a", 1)]))
-            .expect_err("gap");
-        assert_eq!(error.recovery(), Some(Recovery::Resnapshot));
+        assert!(matches!(
+            reducer.apply_snapshot(&behind),
+            Err(ReducerError::Message(
+                MessageError::RetentionFloorAhead { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -609,6 +667,29 @@ mod tests {
         new_epoch.stream_epoch = id("epoch.2");
         let error = reducer.apply_delta(&new_epoch).expect_err("new epoch");
         assert_eq!(error.recovery(), Some(Recovery::Resnapshot));
+    }
+
+    #[test]
+    fn a_bad_change_cannot_partially_apply_a_delta() {
+        let mut reducer = ClientReducer::new(limits());
+        reducer
+            .apply_snapshot(&snapshot(
+                100,
+                vec![
+                    envelope("station.a", 1, Lifecycle::Active),
+                    envelope("station.b", 1, Lifecycle::Active),
+                ],
+            ))
+            .expect("coherent");
+        let mut bad = upsert("station.b", 2);
+        bad.product.product_kind = ProductKind::IntensityGrid;
+        let error = reducer
+            .apply_delta(&delta(100, 102, vec![upsert("station.a", 2), bad]))
+            .expect_err("kind changed");
+        assert!(matches!(error, ReducerError::ProductKindChanged { .. }));
+        assert_eq!(reducer.applied_sequence(), Sequence::new(100));
+        assert_eq!(reducer.revision_of(&id("station.a")), Some(Revision::FIRST));
+        assert_eq!(reducer.revision_of(&id("station.b")), Some(Revision::FIRST));
     }
 
     #[test]
