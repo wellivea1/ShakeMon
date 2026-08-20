@@ -889,7 +889,7 @@ impl CausalResamplingAnalyzer {
                 .map_err(|_| CausalResamplingError::TimeArithmeticOverflow)?;
         bump(&mut self.counters.input_windows)?;
         let summary = CausalResamplingComponentWindowSummary {
-            schema_version: "eew.causal-resampling-component-window.summary/1",
+            schema_version: "eew.causal-resampling-component-window.summary/2",
             resampling_identity: CAUSAL_RESAMPLING_IDENTITY,
             config: self.config,
             correction_window: correction_summary.clone(),
@@ -2239,7 +2239,7 @@ mod tests {
         );
         assert_eq!(
             second_resampled.summary().schema_version,
-            "eew.causal-resampling-component-window.summary/1"
+            "eew.causal-resampling-component-window.summary/2"
         );
         assert!(
             second_resampled

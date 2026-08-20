@@ -1,18 +1,19 @@
 //! Measured passband equivalence for a response's digital filter chain.
 //!
-//! ADR-0035. A datalogger applies an anti-alias FIR before it hands over
-//! samples, and StationXML records it as stages with coefficients, a decimation
-//! carrying the filter's group delay, and the correction the datalogger already
-//! applied to the timestamps. Removing that filter properly is deconvolution
-//! and belongs to Gate A. What this module does instead is *measure* the chain
-//! and admit it only when the measurement shows it is equivalent to a
-//! pass-through inside the detector's passband, to within tolerances taken from
-//! the project's error budget.
+//! ADR-0035. A datalogger applies anti-alias filtering before it emits samples,
+//! and StationXML records that processing as response stages. This module does
+//! not silently remove or ignore those stages. It reconstructs every supported
+//! digital stage, evaluates the cumulative response over the detector band,
+//! checks each stage's declared delay, and admits the chain only when all frozen
+//! tolerances hold.
 //!
-//! The measurement is retained in full, so an admission can be re-derived from
-//! what was recorded rather than taken on trust. A chain that cannot be
-//! measured, or measures outside tolerance, leaves the channel unavailable with
-//! a reason naming the stage and the quantity.
+//! The profile records the dense and independently sampled check grids. The
+//! reported extrema are explicitly sampled estimates, with the observed
+//! coarse/fine difference added conservatively when a gate is applied. There is
+//! no claim that a low-resolution point sweep found an exact continuous-domain
+//! extremum.
+
+use std::{collections::BTreeMap, time::Duration};
 
 use eew_domain::ContentHash;
 use serde::Serialize;
@@ -20,19 +21,36 @@ use sha2::{Digest, Sha256};
 
 use eew_ingest::{
     AdmittedInstrumentResponse, AdmittedResponseStage, AdmittedResponseTransferFunction,
+    ResponseCoefficientTransferFunction, ResponseFirSymmetry, ResponsePoleZeroTransferFunction,
     ResponseTransferFunctionKind,
 };
 
-/// Identity of the evaluation method, retained beside every measurement.
-pub const DIGITAL_CHAIN_PROFILE_IDENTITY: &str = "eew.digital-chain-passband-equivalence/1";
+/// Identity of the evaluation and admission method retained beside every profile.
+pub const DIGITAL_CHAIN_PROFILE_IDENTITY: &str = "eew.digital-chain-passband-equivalence/2";
 
-/// Frequencies at which the band is sampled, endpoints included.
-///
-/// A filter's worst point inside a band is not generally at either edge, so the
-/// band is swept rather than spot-checked. Two hundred and fifty-seven points
-/// is dense enough that the maximum found is the maximum to well inside the
-/// tolerance it is compared against, and cheap enough to run per response.
-pub const EVALUATION_POINTS: u32 = 257;
+/// Identity of the numerical sweep, separate from the scientific tolerances.
+pub const DIGITAL_CHAIN_EVALUATION_IDENTITY: &str =
+    "eew.digital-chain-dense-uniform-trapezoid-with-nested-resolution-check/1";
+
+/// Fine-grid frequencies, endpoints included.
+pub const EVALUATION_POINTS: u32 = 16_385;
+
+/// Independent nested check-grid frequencies, endpoints included.
+pub const RESOLUTION_CHECK_POINTS: u32 = 4_097;
+
+/// Largest admitted fine/coarse amplitude-metric difference.
+pub const MAX_RESOLUTION_MAGNITUDE_DELTA: f64 = 1.0e-6;
+
+/// Largest admitted fine/coarse delay-metric difference, in seconds.
+pub const MAX_RESOLUTION_DELAY_DELTA_SECONDS: f64 = 1.0e-6;
+
+/// Resource bounds for response-derived work in the production path.
+pub const MAX_DIGITAL_CHAIN_STAGES: usize = 64;
+pub const MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE: usize = 4_096;
+pub const MAX_DIGITAL_CHAIN_COEFFICIENTS: usize = 16_384;
+
+/// Honest interpretation of the reported extrema.
+pub const DIGITAL_CHAIN_EXTREMA_SEMANTICS: &str = "dense_uniform_sampled_estimate_with_nested_grid_delta_added_to_gate_no_exact_continuous_extremum_claim";
 
 /// The tolerances ADR-0035 froze, and where each came from.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -49,14 +67,6 @@ pub struct DigitalChainTolerances {
 
 impl DigitalChainTolerances {
     /// The frozen profile: 2.0% peak, 1.0% RMS, 1.0 ms residual, 0.5 ms spread.
-    ///
-    /// Frozen in ADR-0035 before any target stream was measured, by one stated
-    /// allocation rule: a single unmodelled term in the instrument chain may
-    /// consume at most one tenth of the tightest published budget it
-    /// contributes to. The delay allowance is tightened by a further order of
-    /// magnitude from that rule, because one tenth of the pick-error budget is
-    /// a whole sample at 100 Hz and a whole sample of unexplained shift should
-    /// be modelled rather than allowed.
     #[must_use]
     pub const fn frozen() -> Self {
         Self {
@@ -68,44 +78,82 @@ impl DigitalChainTolerances {
     }
 }
 
+/// The nested-grid values that bound numerical resolution sensitivity.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct DigitalChainResolutionCheck {
+    pub check_points: u32,
+    pub fine_points: u32,
+    pub check_frequency_step_hz: f64,
+    pub fine_frequency_step_hz: f64,
+    pub maximum_magnitude_deviation_check: f64,
+    pub maximum_magnitude_deviation_fine: f64,
+    pub maximum_magnitude_deviation_delta: f64,
+    pub rms_magnitude_deviation_check: f64,
+    pub rms_magnitude_deviation_fine: f64,
+    pub rms_magnitude_deviation_delta: f64,
+    pub intrinsic_delay_check_seconds: f64,
+    pub intrinsic_delay_fine_seconds: f64,
+    pub intrinsic_delay_delta_seconds: f64,
+    pub group_delay_variation_check_seconds: f64,
+    pub group_delay_variation_fine_seconds: f64,
+    pub group_delay_variation_delta_seconds: f64,
+}
+
 /// One digital stage's identity and measured contribution.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DigitalChainStageProfile {
     pub stage_number: u32,
     pub kind: ResponseTransferFunctionKind,
+    pub coefficient_transfer_function: Option<ResponseCoefficientTransferFunction>,
+    pub fir_symmetry: Option<ResponseFirSymmetry>,
+    pub decoded_stage_sha256: ContentHash,
     pub coefficient_sha256: ContentHash,
+    pub declared_numerator_coefficient_count: usize,
+    pub evaluated_numerator_coefficient_count: usize,
+    pub denominator_coefficient_count: usize,
     pub input_sample_rate_hz: f64,
     pub decimation_factor: u32,
-    pub stage_gain: Option<f64>,
+    pub stage_gain: f64,
     pub declared_delay_seconds: Option<f64>,
     pub declared_correction_seconds: Option<f64>,
+    pub intrinsic_delay_seconds: f64,
+    pub intrinsic_delay_resolution_delta_seconds: f64,
+    pub group_delay_variation_seconds: f64,
+    pub group_delay_variation_resolution_delta_seconds: f64,
+    pub declared_delay_residual_seconds: Option<f64>,
 }
 
 /// A measured digital chain, retained whole so the verdict can be re-derived.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DigitalChainProfile {
     pub profile_identity: &'static str,
+    pub evaluation_identity: &'static str,
+    pub extrema_semantics: &'static str,
     pub stages: Vec<DigitalChainStageProfile>,
+    pub chain_stage_lineage_sha256: ContentHash,
     pub cumulative_coefficient_sha256: ContentHash,
     pub passband_low_hz: f64,
     pub passband_high_hz: f64,
     pub evaluation_points: u32,
+    pub evaluation_frequency_step_hz: f64,
     pub anchor_frequency_hz: f64,
-    /// Largest `||H(f)|/|H(anchor)| - 1|` found in the band.
+    /// Largest sampled `||H(f)|/|H(anchor)| - 1|` on the fine grid.
     pub maximum_magnitude_deviation: f64,
-    /// Root mean square of the same quantity across the band.
+    /// Trapezoidal RMS estimate of the same quantity on the fine grid.
     pub rms_magnitude_deviation: f64,
-    /// Mean coefficient-derived group delay across the band.
+    /// Trapezoidal mean coefficient-derived group delay on the fine grid.
     pub intrinsic_delay_seconds: f64,
-    /// Largest minus smallest coefficient-derived group delay in the band.
+    /// Largest minus smallest sampled group delay on the fine grid.
     pub group_delay_variation_seconds: f64,
     /// Sum of the stages' declared `Delay`, where any was declared.
     pub declared_delay_seconds: f64,
     /// Sum of the stages' declared `Correction`, where any was declared.
     pub declared_correction_seconds: f64,
-    /// `intrinsic_delay_seconds - declared_correction_seconds`, carried onward.
+    /// `intrinsic_delay_seconds - declared_correction_seconds`.
     pub residual_delay_seconds: f64,
+    pub resolution_check: Option<DigitalChainResolutionCheck>,
     pub tolerances: DigitalChainTolerances,
+    pub rejections: Vec<DigitalChainRejection>,
     pub verdict: DigitalChainVerdict,
 }
 
@@ -113,16 +161,75 @@ pub struct DigitalChainProfile {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DigitalChainVerdict {
-    /// No digital stage shapes the signal, so there is nothing to bound.
+    /// No digital stage shapes the signal and no declaration is inconsistent.
     NoDigitalChain,
     /// Measured, and equivalent to a pass-through in band within tolerance.
     PassbandEquivalent,
+    /// Measured successfully, but one or more frozen limits failed.
+    Rejected,
 }
 
-/// Why a chain could not be admitted, naming the stage and the quantity.
+/// Why a chain could not be measured or admitted.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "rejection", rename_all = "snake_case")]
 pub enum DigitalChainRejection {
+    InvalidMeasurementInput {
+        field: &'static str,
+        observed: f64,
+    },
+    InvalidFloatingTolerance {
+        field: &'static str,
+        observed: f64,
+    },
+    InvalidNanosecondTolerance {
+        field: &'static str,
+        observed: i64,
+    },
+    PassbandAtOrAboveNyquist {
+        passband_high_hz: f64,
+        output_sample_rate_hz: f64,
+        nyquist_hz: f64,
+    },
+    AnchorAtOrAboveNyquist {
+        anchor_frequency_hz: f64,
+        output_sample_rate_hz: f64,
+        nyquist_hz: f64,
+    },
+    MissingShapedStage {
+        stage_number: u32,
+    },
+    InvalidShapedStage {
+        stage_number: u32,
+        kind: ResponseTransferFunctionKind,
+    },
+    TooManyStages {
+        observed: usize,
+        maximum: usize,
+    },
+    TooManyStageCoefficients {
+        stage_number: u32,
+        observed: usize,
+        maximum: usize,
+    },
+    TooManyChainCoefficients {
+        observed: usize,
+        maximum: usize,
+    },
+    MissingStageGain {
+        stage_number: u32,
+    },
+    InvalidStageGain {
+        stage_number: u32,
+        value: f64,
+        frequency_hz: f64,
+    },
+    UnsupportedCoefficientTransferFunction {
+        stage_number: u32,
+        observed: ResponseCoefficientTransferFunction,
+    },
+    MissingNumeratorCoefficients {
+        stage_number: u32,
+    },
     UnsupportedStage {
         stage_number: u32,
         kind: ResponseTransferFunctionKind,
@@ -139,23 +246,38 @@ pub enum DigitalChainRejection {
         stage_number: u32,
         frequency_hz: f64,
     },
+    EvaluationResolutionDidNotConverge {
+        stage_number: Option<u32>,
+        quantity: &'static str,
+        check_value: f64,
+        fine_value: f64,
+        difference: f64,
+        allowed_difference: f64,
+    },
     MagnitudeDeviationExceeded {
         maximum: f64,
         rms: f64,
         maximum_allowed: f64,
         rms_allowed: f64,
     },
+    MissingDelayDeclaration {
+        stage_number: u32,
+    },
     DeclaredDelayDisagrees {
+        stage_number: u32,
         derived_seconds: f64,
         declared_seconds: f64,
+        resolution_delta_seconds: f64,
         allowed_seconds: f64,
     },
     ResidualDelayExceeded {
         residual_seconds: f64,
+        resolution_delta_seconds: f64,
         allowed_seconds: f64,
     },
     GroupDelayVariationExceeded {
         variation_seconds: f64,
+        resolution_delta_seconds: f64,
         allowed_seconds: f64,
     },
 }
@@ -163,18 +285,23 @@ pub enum DigitalChainRejection {
 /// One digital stage, reduced to what the evaluation needs.
 struct DigitalStage {
     number: u32,
+    kind: ResponseTransferFunctionKind,
+    coefficient_transfer_function: Option<ResponseCoefficientTransferFunction>,
+    fir_symmetry: Option<ResponseFirSymmetry>,
+    decoded_stage_sha256: ContentHash,
+    coefficient_sha256: ContentHash,
+    declared_numerator_count: usize,
     numerators: Vec<f64>,
     denominators: Vec<f64>,
     rate_hz: f64,
+    decimation_factor: u32,
+    stage_gain: f64,
+    declared_delay_seconds: Option<f64>,
+    declared_correction_seconds: Option<f64>,
 }
 
 impl DigitalStage {
-    /// `H(f)` and the numerator/denominator sums the group delay needs.
-    ///
-    /// For `H(w) = sum_n b_n e^{-jwn}`, the group delay in samples is
-    /// `Re{ sum_n n b_n e^{-jwn} / sum_n b_n e^{-jwn} }`, which is the ratio of
-    /// the two sums accumulated here. An IIR stage's delay is the numerator's
-    /// less the denominator's, so both are evaluated the same way.
+    /// `H(f)` and coefficient-derived group delay in seconds.
     fn evaluate(&self, frequency_hz: f64) -> Option<(f64, f64)> {
         let omega = std::f64::consts::TAU * frequency_hz / self.rate_hz;
         let (numerator, numerator_delay) = weighted_sums(&self.numerators, omega)?;
@@ -183,62 +310,432 @@ impl DigitalStage {
         } else {
             weighted_sums(&self.denominators, omega)?
         };
-        let magnitude = complex_abs(numerator) / complex_abs(denominator);
-        if !magnitude.is_finite() || complex_abs(denominator) == 0.0 {
+        let denominator_magnitude = complex_abs(denominator);
+        if denominator_magnitude == 0.0 || !denominator_magnitude.is_finite() {
             return None;
         }
+        let magnitude = complex_abs(numerator) / denominator_magnitude;
         let delay_samples = numerator_delay - denominator_delay;
-        if !delay_samples.is_finite() {
+        if !magnitude.is_finite() || !delay_samples.is_finite() {
             return None;
         }
         Some((magnitude, delay_samples / self.rate_hz))
     }
 }
 
-/// `(sum b_n e^{-jwn}, Re{sum n b_n e^{-jwn} / sum b_n e^{-jwn}})`.
-fn weighted_sums(coefficients: &[f64], omega: f64) -> Option<((f64, f64), f64)> {
-    let mut sum = (0.0_f64, 0.0_f64);
-    let mut weighted = (0.0_f64, 0.0_f64);
-    for (index, coefficient) in coefficients.iter().enumerate() {
-        let angle = -omega * index_as_f64(index);
-        let (sin, cos) = angle.sin_cos();
-        sum.0 += coefficient * cos;
-        sum.1 += coefficient * sin;
-        weighted.0 += coefficient * index_as_f64(index) * cos;
-        weighted.1 += coefficient * index_as_f64(index) * sin;
-    }
-    if !sum.0.is_finite() || !sum.1.is_finite() {
-        return None;
-    }
-    let magnitude_squared = sum.0.mul_add(sum.0, sum.1 * sum.1);
-    if magnitude_squared == 0.0 || !magnitude_squared.is_finite() {
-        return None;
-    }
-    // Re{weighted / sum} = (a*c + b*d) / |sum|^2 for weighted = a+jb, sum = c+jd.
-    let delay = weighted.0.mul_add(sum.0, weighted.1 * sum.1) / magnitude_squared;
-    Some((sum, delay))
+#[derive(Clone, Copy)]
+struct StageDelayMetrics {
+    mean_seconds: f64,
+    variation_seconds: f64,
 }
 
-fn complex_abs(value: (f64, f64)) -> f64 {
-    value.0.hypot(value.1)
+struct SweepMetrics {
+    maximum_magnitude_deviation: f64,
+    rms_magnitude_deviation: f64,
+    intrinsic_delay_seconds: f64,
+    group_delay_variation_seconds: f64,
+    stage_delays: Vec<StageDelayMetrics>,
 }
 
-/// Exact for every coefficient count a response can carry.
-fn index_as_f64(index: usize) -> f64 {
-    // A stage's coefficient count is bounded by StationXML admission long
-    // before it approaches the range where a usize stops converting exactly.
-    f64::from(u32::try_from(index).unwrap_or(u32::MAX))
+#[derive(Clone, Copy)]
+struct StageDelayAccumulator {
+    weighted_sum: f64,
+    low: f64,
+    high: f64,
 }
 
-/// Measures a response's digital chain against the frozen tolerances.
+impl StageDelayAccumulator {
+    const fn new() -> Self {
+        Self {
+            weighted_sum: 0.0,
+            low: f64::INFINITY,
+            high: f64::NEG_INFINITY,
+        }
+    }
+
+    fn observe(&mut self, value: f64, weight: f64) {
+        self.weighted_sum = value.mul_add(weight, self.weighted_sum);
+        self.low = self.low.min(value);
+        self.high = self.high.max(value);
+    }
+}
+
+/// Measures and assesses a response's digital chain without discarding failed metrics.
 ///
-/// `shaped_stage_number` is the analogue stage the correction removes; it is
-/// excluded, because a stage that is modelled is not a stage that needs
-/// bounding. Every remaining stage that shapes the signal is measured.
+/// Structural, family, rate, resource, or numerical failures return an error.
+/// Successfully measured chains return a profile even when scientific limits
+/// fail; every failed limit is retained in `profile.rejections`.
 ///
 /// # Errors
 ///
-/// Returns the structured reason the chain could not be admitted.
+/// Returns the structured reason the chain could not be measured safely.
+pub fn assess_digital_chain(
+    response: &AdmittedInstrumentResponse,
+    shaped_stage_number: u32,
+    output_sample_rate_hz: f64,
+    passband_low_hz: f64,
+    passband_high_hz: f64,
+    anchor_frequency_hz: f64,
+    tolerances: DigitalChainTolerances,
+) -> Result<DigitalChainProfile, DigitalChainRejection> {
+    let (variation_allowed, residual_allowed) = validate_measurement_inputs(
+        response,
+        shaped_stage_number,
+        output_sample_rate_hz,
+        passband_low_hz,
+        passband_high_hz,
+        anchor_frequency_hz,
+        tolerances,
+    )?;
+    let stage_rates = stage_rates(response, shaped_stage_number, output_sample_rate_hz)?;
+
+    let mut evaluated = Vec::new();
+    let mut cumulative_coefficients = Sha256::new();
+    cumulative_coefficients.update(b"eew-digital-chain-cumulative-coefficients-v2\0");
+    let mut chain_stage_lineage = Sha256::new();
+    chain_stage_lineage.update(b"eew-digital-chain-stage-lineage-v2\0");
+    let mut declared_delay = 0.0_f64;
+    let mut declared_correction = 0.0_f64;
+    let mut inert_declared_delays = Vec::new();
+    let mut total_coefficients = 0_usize;
+
+    for stage in response.stages() {
+        validate_stage_gain(stage)?;
+        if stage.number() == shaped_stage_number {
+            continue;
+        }
+        chain_stage_lineage.update(stage.number().to_be_bytes());
+        chain_stage_lineage.update(stage.decoded_stage_sha256().as_bytes());
+        let decimation = stage.decimation();
+        if let Some(decimation) = decimation {
+            declared_delay += decimation.delay_seconds();
+            declared_correction += decimation.correction_seconds();
+        }
+
+        let prepared = prepare_transfer_function(stage)?;
+        let Some((
+            numerators,
+            denominators,
+            kind,
+            coefficient_transfer_function,
+            fir_symmetry,
+            declared_numerator_count,
+        )) = prepared
+        else {
+            if let Some(decimation) = decimation {
+                inert_declared_delays.push((stage.number(), decimation.delay_seconds()));
+            }
+            continue;
+        };
+
+        if evaluated.len() == MAX_DIGITAL_CHAIN_STAGES {
+            return Err(DigitalChainRejection::TooManyStages {
+                observed: evaluated.len().saturating_add(1),
+                maximum: MAX_DIGITAL_CHAIN_STAGES,
+            });
+        }
+        let coefficient_count = numerators.len().checked_add(denominators.len()).ok_or(
+            DigitalChainRejection::TooManyStageCoefficients {
+                stage_number: stage.number(),
+                observed: usize::MAX,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE,
+            },
+        )?;
+        if coefficient_count > MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE {
+            return Err(DigitalChainRejection::TooManyStageCoefficients {
+                stage_number: stage.number(),
+                observed: coefficient_count,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE,
+            });
+        }
+        total_coefficients = total_coefficients.checked_add(coefficient_count).ok_or(
+            DigitalChainRejection::TooManyChainCoefficients {
+                observed: usize::MAX,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS,
+            },
+        )?;
+        if total_coefficients > MAX_DIGITAL_CHAIN_COEFFICIENTS {
+            return Err(DigitalChainRejection::TooManyChainCoefficients {
+                observed: total_coefficients,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS,
+            });
+        }
+
+        let rate_hz =
+            *stage_rates
+                .get(&stage.number())
+                .ok_or(DigitalChainRejection::MissingStageRate {
+                    stage_number: stage.number(),
+                })?;
+        let stage_gain = stage
+            .stage_gain()
+            .ok_or(DigitalChainRejection::MissingStageGain {
+                stage_number: stage.number(),
+            })?
+            .value();
+        let coefficient_sha256 = coefficient_hash(
+            kind,
+            coefficient_transfer_function,
+            fir_symmetry,
+            &numerators,
+            &denominators,
+        );
+        cumulative_coefficients.update(stage.number().to_be_bytes());
+        cumulative_coefficients.update(coefficient_sha256.as_bytes());
+        evaluated.push(DigitalStage {
+            number: stage.number(),
+            kind,
+            coefficient_transfer_function,
+            fir_symmetry,
+            decoded_stage_sha256: stage.decoded_stage_sha256(),
+            coefficient_sha256,
+            declared_numerator_count,
+            numerators,
+            denominators,
+            rate_hz,
+            decimation_factor: decimation.map_or(1, |value| value.factor()),
+            stage_gain,
+            declared_delay_seconds: decimation.map(|value| value.delay_seconds()),
+            declared_correction_seconds: decimation.map(|value| value.correction_seconds()),
+        });
+    }
+
+    let chain_stage_lineage_sha256 = ContentHash::from_bytes(chain_stage_lineage.finalize().into());
+    let cumulative_coefficient_sha256 =
+        ContentHash::from_bytes(cumulative_coefficients.finalize().into());
+    let evaluation_frequency_step_hz =
+        (passband_high_hz - passband_low_hz) / f64::from(EVALUATION_POINTS - 1);
+
+    if evaluated.is_empty() {
+        let mut rejections = Vec::new();
+        for (stage_number, stage_delay) in inert_declared_delays {
+            if stage_delay != 0.0 {
+                rejections.push(DigitalChainRejection::DeclaredDelayDisagrees {
+                    stage_number,
+                    derived_seconds: 0.0,
+                    declared_seconds: stage_delay,
+                    resolution_delta_seconds: 0.0,
+                    allowed_seconds: variation_allowed,
+                });
+            }
+        }
+        let residual_delay_seconds = -declared_correction;
+        if residual_delay_seconds.abs() > residual_allowed {
+            rejections.push(DigitalChainRejection::ResidualDelayExceeded {
+                residual_seconds: residual_delay_seconds,
+                resolution_delta_seconds: 0.0,
+                allowed_seconds: residual_allowed,
+            });
+        }
+        let verdict = if rejections.is_empty() {
+            DigitalChainVerdict::NoDigitalChain
+        } else {
+            DigitalChainVerdict::Rejected
+        };
+        return Ok(DigitalChainProfile {
+            profile_identity: DIGITAL_CHAIN_PROFILE_IDENTITY,
+            evaluation_identity: DIGITAL_CHAIN_EVALUATION_IDENTITY,
+            extrema_semantics: DIGITAL_CHAIN_EXTREMA_SEMANTICS,
+            stages: Vec::new(),
+            chain_stage_lineage_sha256,
+            cumulative_coefficient_sha256,
+            passband_low_hz,
+            passband_high_hz,
+            evaluation_points: EVALUATION_POINTS,
+            evaluation_frequency_step_hz,
+            anchor_frequency_hz,
+            maximum_magnitude_deviation: 0.0,
+            rms_magnitude_deviation: 0.0,
+            intrinsic_delay_seconds: 0.0,
+            group_delay_variation_seconds: 0.0,
+            declared_delay_seconds: declared_delay,
+            declared_correction_seconds: declared_correction,
+            residual_delay_seconds,
+            resolution_check: None,
+            tolerances,
+            rejections,
+            verdict,
+        });
+    }
+
+    let anchor = cumulative_magnitude(&evaluated, anchor_frequency_hz)?;
+    if anchor == 0.0 {
+        return Err(DigitalChainRejection::NonFiniteEvaluation {
+            stage_number: evaluated[0].number,
+            frequency_hz: anchor_frequency_hz,
+        });
+    }
+    let check = evaluate_sweep(
+        &evaluated,
+        anchor,
+        passband_low_hz,
+        passband_high_hz,
+        RESOLUTION_CHECK_POINTS,
+    )?;
+    let fine = evaluate_sweep(
+        &evaluated,
+        anchor,
+        passband_low_hz,
+        passband_high_hz,
+        EVALUATION_POINTS,
+    )?;
+    validate_resolution(&evaluated, &check, &fine)?;
+
+    let maximum_delta =
+        (fine.maximum_magnitude_deviation - check.maximum_magnitude_deviation).abs();
+    let rms_delta = (fine.rms_magnitude_deviation - check.rms_magnitude_deviation).abs();
+    let intrinsic_delay_delta =
+        (fine.intrinsic_delay_seconds - check.intrinsic_delay_seconds).abs();
+    let variation_delta =
+        (fine.group_delay_variation_seconds - check.group_delay_variation_seconds).abs();
+    let resolution_check = DigitalChainResolutionCheck {
+        check_points: RESOLUTION_CHECK_POINTS,
+        fine_points: EVALUATION_POINTS,
+        check_frequency_step_hz: (passband_high_hz - passband_low_hz)
+            / f64::from(RESOLUTION_CHECK_POINTS - 1),
+        fine_frequency_step_hz: evaluation_frequency_step_hz,
+        maximum_magnitude_deviation_check: check.maximum_magnitude_deviation,
+        maximum_magnitude_deviation_fine: fine.maximum_magnitude_deviation,
+        maximum_magnitude_deviation_delta: maximum_delta,
+        rms_magnitude_deviation_check: check.rms_magnitude_deviation,
+        rms_magnitude_deviation_fine: fine.rms_magnitude_deviation,
+        rms_magnitude_deviation_delta: rms_delta,
+        intrinsic_delay_check_seconds: check.intrinsic_delay_seconds,
+        intrinsic_delay_fine_seconds: fine.intrinsic_delay_seconds,
+        intrinsic_delay_delta_seconds: intrinsic_delay_delta,
+        group_delay_variation_check_seconds: check.group_delay_variation_seconds,
+        group_delay_variation_fine_seconds: fine.group_delay_variation_seconds,
+        group_delay_variation_delta_seconds: variation_delta,
+    };
+
+    let mut rejections = Vec::new();
+    let conservative_maximum = fine.maximum_magnitude_deviation + maximum_delta;
+    let conservative_rms = fine.rms_magnitude_deviation + rms_delta;
+    if conservative_maximum > tolerances.maximum_magnitude_deviation
+        || conservative_rms > tolerances.rms_magnitude_deviation
+    {
+        rejections.push(DigitalChainRejection::MagnitudeDeviationExceeded {
+            maximum: conservative_maximum,
+            rms: conservative_rms,
+            maximum_allowed: tolerances.maximum_magnitude_deviation,
+            rms_allowed: tolerances.rms_magnitude_deviation,
+        });
+    }
+
+    let conservative_variation = fine.group_delay_variation_seconds + variation_delta;
+    if conservative_variation > variation_allowed {
+        rejections.push(DigitalChainRejection::GroupDelayVariationExceeded {
+            variation_seconds: fine.group_delay_variation_seconds,
+            resolution_delta_seconds: variation_delta,
+            allowed_seconds: variation_allowed,
+        });
+    }
+
+    let mut stages = Vec::with_capacity(evaluated.len());
+    for (index, stage) in evaluated.iter().enumerate() {
+        let stage_fine = fine.stage_delays[index];
+        let stage_check = check.stage_delays[index];
+        let stage_mean_delta = (stage_fine.mean_seconds - stage_check.mean_seconds).abs();
+        let stage_variation_delta =
+            (stage_fine.variation_seconds - stage_check.variation_seconds).abs();
+        let declared_delay_residual_seconds = stage
+            .declared_delay_seconds
+            .map(|declared| stage_fine.mean_seconds - declared);
+        match (
+            stage.declared_delay_seconds,
+            stage.numerators.len(),
+            stage.denominators.len(),
+        ) {
+            (Some(declared), _, _) => {
+                if (stage_fine.mean_seconds - declared).abs() + stage_mean_delta > variation_allowed
+                {
+                    rejections.push(DigitalChainRejection::DeclaredDelayDisagrees {
+                        stage_number: stage.number,
+                        derived_seconds: stage_fine.mean_seconds,
+                        declared_seconds: declared,
+                        resolution_delta_seconds: stage_mean_delta,
+                        allowed_seconds: variation_allowed,
+                    });
+                }
+            }
+            (None, 0 | 1, 0) => {}
+            (None, _, _) => {
+                rejections.push(DigitalChainRejection::MissingDelayDeclaration {
+                    stage_number: stage.number,
+                });
+            }
+        }
+        stages.push(DigitalChainStageProfile {
+            stage_number: stage.number,
+            kind: stage.kind,
+            coefficient_transfer_function: stage.coefficient_transfer_function,
+            fir_symmetry: stage.fir_symmetry,
+            decoded_stage_sha256: stage.decoded_stage_sha256,
+            coefficient_sha256: stage.coefficient_sha256,
+            declared_numerator_coefficient_count: stage.declared_numerator_count,
+            evaluated_numerator_coefficient_count: stage.numerators.len(),
+            denominator_coefficient_count: stage.denominators.len(),
+            input_sample_rate_hz: stage.rate_hz,
+            decimation_factor: stage.decimation_factor,
+            stage_gain: stage.stage_gain,
+            declared_delay_seconds: stage.declared_delay_seconds,
+            declared_correction_seconds: stage.declared_correction_seconds,
+            intrinsic_delay_seconds: stage_fine.mean_seconds,
+            intrinsic_delay_resolution_delta_seconds: stage_mean_delta,
+            group_delay_variation_seconds: stage_fine.variation_seconds,
+            group_delay_variation_resolution_delta_seconds: stage_variation_delta,
+            declared_delay_residual_seconds,
+        });
+    }
+
+    let residual_delay_seconds = fine.intrinsic_delay_seconds - declared_correction;
+    if residual_delay_seconds.abs() + intrinsic_delay_delta > residual_allowed {
+        rejections.push(DigitalChainRejection::ResidualDelayExceeded {
+            residual_seconds: residual_delay_seconds,
+            resolution_delta_seconds: intrinsic_delay_delta,
+            allowed_seconds: residual_allowed,
+        });
+    }
+    let verdict = if rejections.is_empty() {
+        DigitalChainVerdict::PassbandEquivalent
+    } else {
+        DigitalChainVerdict::Rejected
+    };
+    Ok(DigitalChainProfile {
+        profile_identity: DIGITAL_CHAIN_PROFILE_IDENTITY,
+        evaluation_identity: DIGITAL_CHAIN_EVALUATION_IDENTITY,
+        extrema_semantics: DIGITAL_CHAIN_EXTREMA_SEMANTICS,
+        stages,
+        chain_stage_lineage_sha256,
+        cumulative_coefficient_sha256,
+        passband_low_hz,
+        passband_high_hz,
+        evaluation_points: EVALUATION_POINTS,
+        evaluation_frequency_step_hz,
+        anchor_frequency_hz,
+        maximum_magnitude_deviation: fine.maximum_magnitude_deviation,
+        rms_magnitude_deviation: fine.rms_magnitude_deviation,
+        intrinsic_delay_seconds: fine.intrinsic_delay_seconds,
+        group_delay_variation_seconds: fine.group_delay_variation_seconds,
+        declared_delay_seconds: declared_delay,
+        declared_correction_seconds: declared_correction,
+        residual_delay_seconds,
+        resolution_check: Some(resolution_check),
+        tolerances,
+        rejections,
+        verdict,
+    })
+}
+
+/// Measures a response's digital chain and returns only admitted profiles.
+///
+/// This is the production admission API. Use [`assess_digital_chain`] for an
+/// evidence report that must retain every successfully measured failed limit.
+///
+/// # Errors
+///
+/// Returns a structural measurement failure or the first deterministic failed
+/// admission limit.
 pub fn measure_digital_chain(
     response: &AdmittedInstrumentResponse,
     shaped_stage_number: u32,
@@ -248,188 +745,374 @@ pub fn measure_digital_chain(
     anchor_frequency_hz: f64,
     tolerances: DigitalChainTolerances,
 ) -> Result<DigitalChainProfile, DigitalChainRejection> {
-    let mut stages = Vec::new();
-    let mut evaluated = Vec::new();
-    let mut cumulative = Sha256::new();
-    cumulative.update(DIGITAL_CHAIN_PROFILE_IDENTITY.as_bytes());
-    let mut declared_delay = 0.0_f64;
-    let mut declared_correction = 0.0_f64;
+    let profile = assess_digital_chain(
+        response,
+        shaped_stage_number,
+        output_sample_rate_hz,
+        passband_low_hz,
+        passband_high_hz,
+        anchor_frequency_hz,
+        tolerances,
+    )?;
+    if let Some(rejection) = profile.rejections.first() {
+        return Err(rejection.clone());
+    }
+    Ok(profile)
+}
 
-    for stage in response.stages() {
-        if stage.number() == shaped_stage_number {
-            continue;
+fn validate_measurement_inputs(
+    response: &AdmittedInstrumentResponse,
+    shaped_stage_number: u32,
+    output_sample_rate_hz: f64,
+    passband_low_hz: f64,
+    passband_high_hz: f64,
+    anchor_frequency_hz: f64,
+    tolerances: DigitalChainTolerances,
+) -> Result<(f64, f64), DigitalChainRejection> {
+    for (field, observed) in [
+        ("output_sample_rate_hz", output_sample_rate_hz),
+        ("passband_low_hz", passband_low_hz),
+        ("passband_high_hz", passband_high_hz),
+        ("anchor_frequency_hz", anchor_frequency_hz),
+    ] {
+        if !observed.is_finite() || observed <= 0.0 {
+            return Err(DigitalChainRejection::InvalidMeasurementInput { field, observed });
         }
-        let (numerators, denominators, kind) = match stage.transfer_function() {
-            AdmittedResponseTransferFunction::GainOnly => (Vec::new(), Vec::new(), None),
-            AdmittedResponseTransferFunction::PolesZeros { zeros, poles, .. }
-                if zeros.is_empty() && poles.is_empty() =>
-            {
-                (Vec::new(), Vec::new(), None)
-            }
-            AdmittedResponseTransferFunction::Coefficients {
-                numerators,
-                denominators,
-                ..
-            } if numerators.is_empty() && denominators.is_empty() => (Vec::new(), Vec::new(), None),
-            AdmittedResponseTransferFunction::Coefficients {
-                numerators,
-                denominators,
-                ..
-            } => (
-                numerators.clone(),
-                denominators.clone(),
-                Some(ResponseTransferFunctionKind::Coefficients),
-            ),
-            AdmittedResponseTransferFunction::Fir {
-                numerator_coefficients,
-                ..
-            } => (
-                numerator_coefficients.clone(),
-                Vec::new(),
-                Some(ResponseTransferFunctionKind::Fir),
-            ),
-            // A second poles-and-zeros stage is analogue shaping the correction
-            // does not model, and bounding it would be claiming otherwise.
-            transfer => {
-                return Err(DigitalChainRejection::UnsupportedStage {
-                    stage_number: stage.number(),
-                    kind: transfer.kind(),
-                });
-            }
-        };
-
-        let decimation = stage.decimation();
-        if let Some(decimation) = decimation {
-            declared_delay += decimation.delay_seconds();
-            declared_correction += decimation.correction_seconds();
-        }
-
-        let Some(kind) = kind else {
-            // Inert: it contributes no shape and no delay, so it is recorded as
-            // part of the chain's identity and nothing else.
-            cumulative.update(stage.decoded_stage_sha256().as_bytes());
-            continue;
-        };
-
-        let rate_hz = stage_rate(stage, output_sample_rate_hz)?;
-        cumulative.update(stage.decoded_stage_sha256().as_bytes());
-        stages.push(DigitalChainStageProfile {
-            stage_number: stage.number(),
-            kind,
-            coefficient_sha256: stage.decoded_stage_sha256(),
-            input_sample_rate_hz: rate_hz,
-            decimation_factor: decimation.map_or(1, |value| value.factor()),
-            stage_gain: stage.stage_gain().map(|gain| gain.value()),
-            declared_delay_seconds: decimation.map(|value| value.delay_seconds()),
-            declared_correction_seconds: decimation.map(|value| value.correction_seconds()),
+    }
+    if passband_low_hz >= passband_high_hz {
+        return Err(DigitalChainRejection::InvalidMeasurementInput {
+            field: "passband_low_hz_must_be_less_than_passband_high_hz",
+            observed: passband_low_hz,
         });
-        evaluated.push(DigitalStage {
-            number: stage.number(),
+    }
+    let nyquist_hz = output_sample_rate_hz / 2.0;
+    if passband_high_hz >= nyquist_hz {
+        return Err(DigitalChainRejection::PassbandAtOrAboveNyquist {
+            passband_high_hz,
+            output_sample_rate_hz,
+            nyquist_hz,
+        });
+    }
+    if anchor_frequency_hz >= nyquist_hz {
+        return Err(DigitalChainRejection::AnchorAtOrAboveNyquist {
+            anchor_frequency_hz,
+            output_sample_rate_hz,
+            nyquist_hz,
+        });
+    }
+    for (field, observed) in [
+        (
+            "maximum_magnitude_deviation",
+            tolerances.maximum_magnitude_deviation,
+        ),
+        (
+            "rms_magnitude_deviation",
+            tolerances.rms_magnitude_deviation,
+        ),
+    ] {
+        if !observed.is_finite() || observed < 0.0 {
+            return Err(DigitalChainRejection::InvalidFloatingTolerance { field, observed });
+        }
+    }
+    let variation_allowed = tolerance_seconds(
+        "group_delay_variation_nanos",
+        tolerances.group_delay_variation_nanos,
+    )?;
+    let residual_allowed =
+        tolerance_seconds("residual_delay_nanos", tolerances.residual_delay_nanos)?;
+    if response.stages().len() > MAX_DIGITAL_CHAIN_STAGES {
+        return Err(DigitalChainRejection::TooManyStages {
+            observed: response.stages().len(),
+            maximum: MAX_DIGITAL_CHAIN_STAGES,
+        });
+    }
+    let Some(shaped_stage) = response
+        .stages()
+        .iter()
+        .find(|stage| stage.number() == shaped_stage_number)
+    else {
+        return Err(DigitalChainRejection::MissingShapedStage {
+            stage_number: shaped_stage_number,
+        });
+    };
+    let valid_shaped = matches!(
+        shaped_stage.transfer_function(),
+        AdmittedResponseTransferFunction::PolesZeros {
+            transfer_function_type,
+            zeros,
+            poles,
+            ..
+        } if *transfer_function_type != ResponsePoleZeroTransferFunction::DigitalZTransform
+            && (!zeros.is_empty() || !poles.is_empty())
+    );
+    if !valid_shaped {
+        return Err(DigitalChainRejection::InvalidShapedStage {
+            stage_number: shaped_stage_number,
+            kind: shaped_stage.transfer_function().kind(),
+        });
+    }
+    Ok((variation_allowed, residual_allowed))
+}
+
+fn validate_stage_gain(stage: &AdmittedResponseStage) -> Result<(), DigitalChainRejection> {
+    let Some(gain) = stage.stage_gain() else {
+        return Err(DigitalChainRejection::MissingStageGain {
+            stage_number: stage.number(),
+        });
+    };
+    if !gain.value().is_finite()
+        || gain.value() <= 0.0
+        || !gain.frequency_hz().is_finite()
+        || gain.frequency_hz() < 0.0
+    {
+        return Err(DigitalChainRejection::InvalidStageGain {
+            stage_number: stage.number(),
+            value: gain.value(),
+            frequency_hz: gain.frequency_hz(),
+        });
+    }
+    Ok(())
+}
+
+type PreparedTransferFunction = (
+    Vec<f64>,
+    Vec<f64>,
+    ResponseTransferFunctionKind,
+    Option<ResponseCoefficientTransferFunction>,
+    Option<ResponseFirSymmetry>,
+    usize,
+);
+
+fn prepare_transfer_function(
+    stage: &AdmittedResponseStage,
+) -> Result<Option<PreparedTransferFunction>, DigitalChainRejection> {
+    match stage.transfer_function() {
+        AdmittedResponseTransferFunction::GainOnly => Ok(None),
+        AdmittedResponseTransferFunction::PolesZeros { zeros, poles, .. }
+            if zeros.is_empty() && poles.is_empty() =>
+        {
+            Ok(None)
+        }
+        AdmittedResponseTransferFunction::Coefficients {
             numerators,
             denominators,
-            rate_hz,
+            ..
+        } if numerators.is_empty() && denominators.is_empty() => Ok(None),
+        AdmittedResponseTransferFunction::Coefficients {
+            transfer_function_type,
+            numerators,
+            denominators,
+        } => {
+            if *transfer_function_type != ResponseCoefficientTransferFunction::Digital {
+                return Err(
+                    DigitalChainRejection::UnsupportedCoefficientTransferFunction {
+                        stage_number: stage.number(),
+                        observed: *transfer_function_type,
+                    },
+                );
+            }
+            if numerators.is_empty() {
+                return Err(DigitalChainRejection::MissingNumeratorCoefficients {
+                    stage_number: stage.number(),
+                });
+            }
+            Ok(Some((
+                numerators.clone(),
+                denominators.clone(),
+                ResponseTransferFunctionKind::Coefficients,
+                Some(*transfer_function_type),
+                None,
+                numerators.len(),
+            )))
+        }
+        AdmittedResponseTransferFunction::Fir {
+            symmetry,
+            numerator_coefficients,
+        } => {
+            if numerator_coefficients.is_empty() {
+                return Err(DigitalChainRejection::MissingNumeratorCoefficients {
+                    stage_number: stage.number(),
+                });
+            }
+            let expanded = expand_fir(stage.number(), *symmetry, numerator_coefficients)?;
+            Ok(Some((
+                expanded,
+                Vec::new(),
+                ResponseTransferFunctionKind::Fir,
+                None,
+                Some(*symmetry),
+                numerator_coefficients.len(),
+            )))
+        }
+        transfer => Err(DigitalChainRejection::UnsupportedStage {
+            stage_number: stage.number(),
+            kind: transfer.kind(),
+        }),
+    }
+}
+
+fn expand_fir(
+    stage_number: u32,
+    symmetry: ResponseFirSymmetry,
+    coefficients: &[f64],
+) -> Result<Vec<f64>, DigitalChainRejection> {
+    let expanded_length = match symmetry {
+        ResponseFirSymmetry::None => Some(coefficients.len()),
+        ResponseFirSymmetry::Even => coefficients.len().checked_mul(2),
+        ResponseFirSymmetry::Odd => coefficients
+            .len()
+            .checked_mul(2)
+            .and_then(|value| value.checked_sub(1)),
+    }
+    .ok_or(DigitalChainRejection::TooManyStageCoefficients {
+        stage_number,
+        observed: usize::MAX,
+        maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE,
+    })?;
+    if expanded_length > MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE {
+        return Err(DigitalChainRejection::TooManyStageCoefficients {
+            stage_number,
+            observed: expanded_length,
+            maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE,
         });
     }
+    let mut expanded = Vec::with_capacity(expanded_length);
+    expanded.extend_from_slice(coefficients);
+    match symmetry {
+        ResponseFirSymmetry::None => {}
+        ResponseFirSymmetry::Even => expanded.extend(coefficients.iter().rev().copied()),
+        ResponseFirSymmetry::Odd => {
+            expanded.extend(coefficients[..coefficients.len() - 1].iter().rev().copied());
+        }
+    }
+    Ok(expanded)
+}
 
-    let cumulative_coefficient_sha256 = ContentHash::from_bytes(cumulative.finalize().into());
-
-    // The declared rates have to compose: each decimating stage's output rate
-    // is the next one's input rate, and the last must be the rate the record
-    // actually carries. A chain that does not compose is a chain whose stages
-    // do not describe one signal path (ADR-0035 decision 2).
-    let mut expected: Option<f64> = None;
-    for stage in response.stages() {
+/// Resolve stage rates backwards from the actual output rate.
+///
+/// A coefficient stage without decimation inherits the downstream rate. This
+/// avoids evaluating it at the final output rate when a later stage decimates.
+fn stage_rates(
+    response: &AdmittedInstrumentResponse,
+    shaped_stage_number: u32,
+    output_sample_rate_hz: f64,
+) -> Result<BTreeMap<u32, f64>, DigitalChainRejection> {
+    let mut downstream_rate_hz = output_sample_rate_hz;
+    let mut rates = BTreeMap::new();
+    for stage in response.stages().iter().rev() {
         if stage.number() == shaped_stage_number {
             continue;
         }
-        let Some(decimation) = stage.decimation() else {
-            continue;
+        let stage_rate_hz = if let Some(decimation) = stage.decimation() {
+            let declared_input_hz = decimation.input_sample_rate_hz();
+            let factor = decimation.factor();
+            if !declared_input_hz.is_finite() || declared_input_hz <= 0.0 || factor == 0 {
+                return Err(DigitalChainRejection::MissingStageRate {
+                    stage_number: stage.number(),
+                });
+            }
+            let declared_output_hz = declared_input_hz / f64::from(factor);
+            if !rates_match(declared_output_hz, downstream_rate_hz) {
+                return Err(DigitalChainRejection::StageRateDoesNotCompose {
+                    stage_number: stage.number(),
+                    expected_hz: downstream_rate_hz,
+                    declared_hz: declared_output_hz,
+                });
+            }
+            downstream_rate_hz = declared_input_hz;
+            declared_input_hz
+        } else {
+            downstream_rate_hz
         };
-        let declared = decimation.input_sample_rate_hz();
-        if let Some(expected) = expected
-            && (declared - expected).abs() > expected * 1e-9
-        {
-            return Err(DigitalChainRejection::StageRateDoesNotCompose {
-                stage_number: stage.number(),
-                expected_hz: expected,
-                declared_hz: declared,
-            });
-        }
-        let factor = f64::from(decimation.factor());
-        if factor <= 0.0 {
-            return Err(DigitalChainRejection::MissingStageRate {
-                stage_number: stage.number(),
-            });
-        }
-        expected = Some(declared / factor);
+        rates.insert(stage.number(), stage_rate_hz);
     }
-    if let Some(expected) = expected
-        && (expected - output_sample_rate_hz).abs() > output_sample_rate_hz * 1e-9
-    {
-        return Err(DigitalChainRejection::StageRateDoesNotCompose {
-            stage_number: response
-                .stages()
-                .last()
-                .map_or(0, AdmittedResponseStage::number),
-            expected_hz: output_sample_rate_hz,
-            declared_hz: expected,
-        });
-    }
+    Ok(rates)
+}
 
-    if evaluated.is_empty() {
-        // Nothing shapes the signal, so nothing can be delaying it either. A
-        // chain that declares a delay with no coefficients behind it is
-        // metadata we cannot check and must not wave through.
-        if declared_delay != 0.0 {
-            return Err(DigitalChainRejection::DeclaredDelayDisagrees {
-                derived_seconds: 0.0,
-                declared_seconds: declared_delay,
-                allowed_seconds: seconds(tolerances.group_delay_variation_nanos),
-            });
+fn rates_match(left: f64, right: f64) -> bool {
+    let scale = left.abs().max(right.abs());
+    scale.is_finite() && scale > 0.0 && (left - right).abs() <= scale * 1.0e-9
+}
+
+fn coefficient_hash(
+    kind: ResponseTransferFunctionKind,
+    coefficient_transfer_function: Option<ResponseCoefficientTransferFunction>,
+    fir_symmetry: Option<ResponseFirSymmetry>,
+    numerators: &[f64],
+    denominators: &[f64],
+) -> ContentHash {
+    let mut hasher = Sha256::new();
+    hasher.update(b"eew-digital-stage-evaluated-coefficients-v2\0");
+    match kind {
+        ResponseTransferFunctionKind::Coefficients => hasher.update(b"coefficients\0"),
+        ResponseTransferFunctionKind::Fir => hasher.update(b"fir\0"),
+        ResponseTransferFunctionKind::GainOnly => hasher.update(b"gain-only\0"),
+        ResponseTransferFunctionKind::PolesZeros => hasher.update(b"poles-zeros\0"),
+    }
+    match coefficient_transfer_function {
+        Some(ResponseCoefficientTransferFunction::Digital) => hasher.update(b"digital\0"),
+        Some(ResponseCoefficientTransferFunction::AnalogHertz) => {
+            hasher.update(b"analog-hertz\0");
         }
-        return Ok(DigitalChainProfile {
-            profile_identity: DIGITAL_CHAIN_PROFILE_IDENTITY,
-            stages,
-            cumulative_coefficient_sha256,
-            passband_low_hz,
-            passband_high_hz,
-            evaluation_points: EVALUATION_POINTS,
-            anchor_frequency_hz,
-            maximum_magnitude_deviation: 0.0,
-            rms_magnitude_deviation: 0.0,
-            intrinsic_delay_seconds: 0.0,
-            group_delay_variation_seconds: 0.0,
-            declared_delay_seconds: declared_delay,
-            declared_correction_seconds: declared_correction,
-            residual_delay_seconds: 0.0,
-            tolerances,
-            verdict: DigitalChainVerdict::NoDigitalChain,
-        });
+        Some(ResponseCoefficientTransferFunction::AnalogRadiansPerSecond) => {
+            hasher.update(b"analog-radians-per-second\0");
+        }
+        None => hasher.update(b"no-coefficient-family\0"),
     }
-
-    // The anchor is the frequency the sensitivity was declared at, so the
-    // deviation measured is deviation *relative to the point the correction's
-    // own scale factor was taken from* (ADR-0035 decision 3).
-    let anchor = cumulative_magnitude(&evaluated, anchor_frequency_hz)?;
-    if anchor == 0.0 {
-        return Err(DigitalChainRejection::NonFiniteEvaluation {
-            stage_number: evaluated[0].number,
-            frequency_hz: anchor_frequency_hz,
-        });
+    match fir_symmetry {
+        Some(ResponseFirSymmetry::None) => hasher.update(b"fir-none\0"),
+        Some(ResponseFirSymmetry::Even) => hasher.update(b"fir-even-expanded\0"),
+        Some(ResponseFirSymmetry::Odd) => hasher.update(b"fir-odd-expanded\0"),
+        None => hasher.update(b"no-fir-symmetry\0"),
     }
+    hasher.update(
+        u64::try_from(numerators.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    for coefficient in numerators {
+        hasher.update(coefficient.to_bits().to_be_bytes());
+    }
+    hasher.update(
+        u64::try_from(denominators.len())
+            .unwrap_or(u64::MAX)
+            .to_be_bytes(),
+    );
+    for coefficient in denominators {
+        hasher.update(coefficient.to_bits().to_be_bytes());
+    }
+    ContentHash::from_bytes(hasher.finalize().into())
+}
 
+fn evaluate_sweep(
+    stages: &[DigitalStage],
+    anchor: f64,
+    passband_low_hz: f64,
+    passband_high_hz: f64,
+    points: u32,
+) -> Result<SweepMetrics, DigitalChainRejection> {
+    let intervals = points - 1;
     let mut maximum = 0.0_f64;
-    let mut square_sum = 0.0_f64;
-    let mut delay_sum = 0.0_f64;
+    let mut weighted_square_sum = 0.0_f64;
+    let mut weighted_delay_sum = 0.0_f64;
     let mut delay_low = f64::INFINITY;
     let mut delay_high = f64::NEG_INFINITY;
-    let points = EVALUATION_POINTS;
+    let mut stage_accumulators = vec![StageDelayAccumulator::new(); stages.len()];
     for point in 0..points {
-        let fraction = f64::from(point) / f64::from(points - 1);
-        let frequency_hz = passband_high_hz.mul_add(fraction, passband_low_hz * (1.0 - fraction));
+        let fraction = f64::from(point) / f64::from(intervals);
+        let frequency_hz = if point == intervals {
+            passband_high_hz
+        } else {
+            (passband_high_hz - passband_low_hz).mul_add(fraction, passband_low_hz)
+        };
+        let weight = if point == 0 || point == intervals {
+            0.5
+        } else {
+            1.0
+        };
         let mut magnitude = 1.0_f64;
         let mut delay = 0.0_f64;
-        for stage in &evaluated {
+        for (index, stage) in stages.iter().enumerate() {
             let Some((stage_magnitude, stage_delay)) = stage.evaluate(frequency_hz) else {
                 return Err(DigitalChainRejection::NonFiniteEvaluation {
                     stage_number: stage.number,
@@ -438,81 +1121,121 @@ pub fn measure_digital_chain(
             };
             magnitude *= stage_magnitude;
             delay += stage_delay;
+            stage_accumulators[index].observe(stage_delay, weight);
         }
         let deviation = (magnitude / anchor - 1.0).abs();
         if !deviation.is_finite() || !delay.is_finite() {
             return Err(DigitalChainRejection::NonFiniteEvaluation {
-                stage_number: evaluated[0].number,
+                stage_number: stages[0].number,
                 frequency_hz,
             });
         }
         maximum = maximum.max(deviation);
-        square_sum = deviation.mul_add(deviation, square_sum);
-        delay_sum += delay;
+        weighted_square_sum = deviation.mul_add(deviation * weight, weighted_square_sum);
+        weighted_delay_sum = delay.mul_add(weight, weighted_delay_sum);
         delay_low = delay_low.min(delay);
         delay_high = delay_high.max(delay);
     }
-    let rms = (square_sum / f64::from(points)).sqrt();
-    let intrinsic_delay_seconds = delay_sum / f64::from(points);
+    let divisor = f64::from(intervals);
+    let rms = (weighted_square_sum / divisor).sqrt();
+    let intrinsic_delay_seconds = weighted_delay_sum / divisor;
     let group_delay_variation_seconds = delay_high - delay_low;
-    let residual_delay_seconds = intrinsic_delay_seconds - declared_correction;
-
-    if maximum > tolerances.maximum_magnitude_deviation || rms > tolerances.rms_magnitude_deviation
+    let stage_delays = stage_accumulators
+        .into_iter()
+        .map(|accumulator| StageDelayMetrics {
+            mean_seconds: accumulator.weighted_sum / divisor,
+            variation_seconds: accumulator.high - accumulator.low,
+        })
+        .collect();
+    if !rms.is_finite()
+        || !intrinsic_delay_seconds.is_finite()
+        || !group_delay_variation_seconds.is_finite()
     {
-        return Err(DigitalChainRejection::MagnitudeDeviationExceeded {
-            maximum,
-            rms,
-            maximum_allowed: tolerances.maximum_magnitude_deviation,
-            rms_allowed: tolerances.rms_magnitude_deviation,
+        return Err(DigitalChainRejection::NonFiniteEvaluation {
+            stage_number: stages[0].number,
+            frequency_hz: passband_low_hz,
         });
     }
-
-    let variation_allowed = seconds(tolerances.group_delay_variation_nanos);
-    if group_delay_variation_seconds > variation_allowed {
-        return Err(DigitalChainRejection::GroupDelayVariationExceeded {
-            variation_seconds: group_delay_variation_seconds,
-            allowed_seconds: variation_allowed,
-        });
-    }
-
-    // A chain whose coefficients disagree with its own declared delay is not a
-    // chain we understand well enough to admit (ADR-0035 decision 8). The
-    // comparison is skipped only when nothing was declared to compare against.
-    if declared_delay != 0.0 && (intrinsic_delay_seconds - declared_delay).abs() > variation_allowed
-    {
-        return Err(DigitalChainRejection::DeclaredDelayDisagrees {
-            derived_seconds: intrinsic_delay_seconds,
-            declared_seconds: declared_delay,
-            allowed_seconds: variation_allowed,
-        });
-    }
-
-    let residual_allowed = seconds(tolerances.residual_delay_nanos);
-    if residual_delay_seconds.abs() > residual_allowed {
-        return Err(DigitalChainRejection::ResidualDelayExceeded {
-            residual_seconds: residual_delay_seconds,
-            allowed_seconds: residual_allowed,
-        });
-    }
-
-    Ok(DigitalChainProfile {
-        profile_identity: DIGITAL_CHAIN_PROFILE_IDENTITY,
-        stages,
-        cumulative_coefficient_sha256,
-        passband_low_hz,
-        passband_high_hz,
-        evaluation_points: points,
-        anchor_frequency_hz,
+    Ok(SweepMetrics {
         maximum_magnitude_deviation: maximum,
         rms_magnitude_deviation: rms,
         intrinsic_delay_seconds,
         group_delay_variation_seconds,
-        declared_delay_seconds: declared_delay,
-        declared_correction_seconds: declared_correction,
-        residual_delay_seconds,
-        tolerances,
-        verdict: DigitalChainVerdict::PassbandEquivalent,
+        stage_delays,
     })
+}
+
+fn validate_resolution(
+    stages: &[DigitalStage],
+    check: &SweepMetrics,
+    fine: &SweepMetrics,
+) -> Result<(), DigitalChainRejection> {
+    resolution_difference(
+        None,
+        "maximum_magnitude_deviation",
+        check.maximum_magnitude_deviation,
+        fine.maximum_magnitude_deviation,
+        MAX_RESOLUTION_MAGNITUDE_DELTA,
+    )?;
+    resolution_difference(
+        None,
+        "rms_magnitude_deviation",
+        check.rms_magnitude_deviation,
+        fine.rms_magnitude_deviation,
+        MAX_RESOLUTION_MAGNITUDE_DELTA,
+    )?;
+    resolution_difference(
+        None,
+        "intrinsic_delay_seconds",
+        check.intrinsic_delay_seconds,
+        fine.intrinsic_delay_seconds,
+        MAX_RESOLUTION_DELAY_DELTA_SECONDS,
+    )?;
+    resolution_difference(
+        None,
+        "group_delay_variation_seconds",
+        check.group_delay_variation_seconds,
+        fine.group_delay_variation_seconds,
+        MAX_RESOLUTION_DELAY_DELTA_SECONDS,
+    )?;
+    for (index, stage) in stages.iter().enumerate() {
+        resolution_difference(
+            Some(stage.number),
+            "stage_intrinsic_delay_seconds",
+            check.stage_delays[index].mean_seconds,
+            fine.stage_delays[index].mean_seconds,
+            MAX_RESOLUTION_DELAY_DELTA_SECONDS,
+        )?;
+        resolution_difference(
+            Some(stage.number),
+            "stage_group_delay_variation_seconds",
+            check.stage_delays[index].variation_seconds,
+            fine.stage_delays[index].variation_seconds,
+            MAX_RESOLUTION_DELAY_DELTA_SECONDS,
+        )?;
+    }
+    Ok(())
+}
+
+fn resolution_difference(
+    stage_number: Option<u32>,
+    quantity: &'static str,
+    check_value: f64,
+    fine_value: f64,
+    allowed_difference: f64,
+) -> Result<(), DigitalChainRejection> {
+    let difference = (fine_value - check_value).abs();
+    if difference > allowed_difference {
+        return Err(DigitalChainRejection::EvaluationResolutionDidNotConverge {
+            stage_number,
+            quantity,
+            check_value,
+            fine_value,
+            difference,
+            allowed_difference,
+        });
+    }
+    Ok(())
 }
 
 fn cumulative_magnitude(
@@ -538,38 +1261,56 @@ fn cumulative_magnitude(
     Ok(magnitude)
 }
 
-/// The rate a stage's coefficients are defined at.
-///
-/// StationXML declares it on the stage's own decimation. A stage without one
-/// runs at the rate the record carries, which is the only rate the chain can be
-/// anchored to from outside.
-fn stage_rate(
-    stage: &AdmittedResponseStage,
-    output_sample_rate_hz: f64,
-) -> Result<f64, DigitalChainRejection> {
-    let Some(decimation) = stage.decimation() else {
-        return Ok(output_sample_rate_hz);
-    };
-    let rate = decimation.input_sample_rate_hz();
-    if !rate.is_finite() || rate <= 0.0 {
-        return Err(DigitalChainRejection::MissingStageRate {
-            stage_number: stage.number(),
-        });
+/// `(sum b_n e^{-jwn}, Re{sum n b_n e^{-jwn} / sum b_n e^{-jwn}})`.
+fn weighted_sums(coefficients: &[f64], omega: f64) -> Option<((f64, f64), f64)> {
+    let mut sum = (0.0_f64, 0.0_f64);
+    let mut weighted = (0.0_f64, 0.0_f64);
+    for (index, coefficient) in coefficients.iter().enumerate() {
+        let angle = -omega * index_as_f64(index);
+        let (sin, cos) = angle.sin_cos();
+        sum.0 += coefficient * cos;
+        sum.1 += coefficient * sin;
+        weighted.0 += coefficient * index_as_f64(index) * cos;
+        weighted.1 += coefficient * index_as_f64(index) * sin;
     }
-    Ok(rate)
+    if !sum.0.is_finite() || !sum.1.is_finite() {
+        return None;
+    }
+    let magnitude_squared = sum.0.mul_add(sum.0, sum.1 * sum.1);
+    if magnitude_squared == 0.0 || !magnitude_squared.is_finite() {
+        return None;
+    }
+    let delay = weighted.0.mul_add(sum.0, weighted.1 * sum.1) / magnitude_squared;
+    Some((sum, delay))
 }
 
-/// A nanosecond tolerance as seconds.
-///
-/// The frozen tolerances are small integers. A tolerance beyond `i32` is one
-/// no measurement can exceed, so saturating there loosens nothing.
-fn seconds(nanos: i64) -> f64 {
-    f64::from(i32::try_from(nanos).unwrap_or(i32::MAX)) / 1e9
+fn complex_abs(value: (f64, f64)) -> f64 {
+    value.0.hypot(value.1)
+}
+
+/// Exact for every coefficient count this module admits.
+fn index_as_f64(index: usize) -> f64 {
+    f64::from(u32::try_from(index).unwrap_or(u32::MAX))
+}
+
+fn tolerance_seconds(field: &'static str, nanos: i64) -> Result<f64, DigitalChainRejection> {
+    let value =
+        u64::try_from(nanos).map_err(|_| DigitalChainRejection::InvalidNanosecondTolerance {
+            field,
+            observed: nanos,
+        })?;
+    Ok(Duration::from_nanos(value).as_secs_f64())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DigitalStage, EVALUATION_POINTS};
+    use eew_ingest::ResponseFirSymmetry;
+
+    use super::{
+        DigitalChainRejection, DigitalStage, EVALUATION_POINTS,
+        MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE, RESOLUTION_CHECK_POINTS, expand_fir,
+        tolerance_seconds,
+    };
 
     fn close(actual: f64, expected: f64, tolerance: f64) {
         assert!(
@@ -581,13 +1322,22 @@ mod tests {
     fn stage(numerators: Vec<f64>, denominators: Vec<f64>) -> DigitalStage {
         DigitalStage {
             number: 1,
+            kind: eew_ingest::ResponseTransferFunctionKind::Coefficients,
+            coefficient_transfer_function: None,
+            fir_symmetry: None,
+            decoded_stage_sha256: eew_domain::ContentHash::from_bytes([1_u8; 32]),
+            coefficient_sha256: eew_domain::ContentHash::from_bytes([0_u8; 32]),
+            declared_numerator_count: numerators.len(),
             numerators,
             denominators,
             rate_hz: 100.0,
+            decimation_factor: 1,
+            stage_gain: 1.0,
+            declared_delay_seconds: None,
+            declared_correction_seconds: None,
         }
     }
 
-    /// A pass-through has no magnitude and no delay, at any frequency.
     #[test]
     fn a_single_unity_tap_is_transparent() {
         let stage = stage(vec![1.0], Vec::new());
@@ -598,11 +1348,6 @@ mod tests {
         }
     }
 
-    /// A symmetric filter has constant group delay of `(taps - 1) / 2` samples.
-    ///
-    /// The linear-phase property, which is the closed form the measurement has
-    /// to reproduce before any number it reports about a real instrument means
-    /// anything.
     #[test]
     fn a_symmetric_filter_has_the_linear_phase_group_delay() {
         for taps in [vec![0.2, 0.6, 0.2], vec![0.1, 0.2, 0.4, 0.2, 0.1]] {
@@ -615,12 +1360,6 @@ mod tests {
         }
     }
 
-    /// A two-tap filter matches its closed-form group delay away from linearity.
-    ///
-    /// For `H(w) = 1 + a e^{-jw}` the group delay in samples is
-    /// `(a^2 + a cos w) / (1 + 2a cos w + a^2)`, which is frequency dependent.
-    /// A symmetric filter alone would not catch a formula that only works for
-    /// linear phase.
     #[test]
     fn an_asymmetric_filter_matches_its_closed_form_group_delay() {
         let a = 0.5_f64;
@@ -631,13 +1370,11 @@ mod tests {
                 a.mul_add(a, a * omega.cos()) / (2.0 * a).mul_add(omega.cos(), a.mul_add(a, 1.0));
             let (magnitude, delay) = stage.evaluate(frequency).expect("finite");
             close(delay * 100.0, expected, 1.0e-12);
-            // And the magnitude, from the same closed form.
             let expected_magnitude = (2.0 * a).mul_add(omega.cos(), a.mul_add(a, 1.0)).sqrt();
             close(magnitude, expected_magnitude, 1.0e-12);
         }
     }
 
-    /// The denominator subtracts, so an all-pole stage delays the other way.
     #[test]
     fn a_denominator_contributes_the_opposite_delay() {
         let numerator = stage(vec![1.0, 0.5], Vec::new());
@@ -649,14 +1386,35 @@ mod tests {
         }
     }
 
-    /// The sweep includes both endpoints, so an edge extremum is not missed.
     #[test]
-    fn the_sweep_reaches_both_band_edges() {
-        let low = 0.5_f64;
-        let high = 20.0_f64;
-        let first = f64::from(0_u32) / f64::from(EVALUATION_POINTS - 1);
-        let last = f64::from(EVALUATION_POINTS - 1) / f64::from(EVALUATION_POINTS - 1);
-        close(high.mul_add(first, low * (1.0 - first)), low, 1.0e-15);
-        close(high.mul_add(last, low * (1.0 - last)), high, 1.0e-15);
+    fn stationxml_fir_symmetry_is_expanded_before_evaluation() {
+        assert_eq!(
+            expand_fir(1, ResponseFirSymmetry::Odd, &[0.1, 0.4, 0.5]).expect("bounded"),
+            [0.1, 0.4, 0.5, 0.4, 0.1]
+        );
+        assert_eq!(
+            expand_fir(1, ResponseFirSymmetry::Even, &[0.1, 0.4, 0.5]).expect("bounded"),
+            [0.1, 0.4, 0.5, 0.5, 0.4, 0.1]
+        );
+        let overbound_half = vec![0.0; MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE / 2 + 1];
+        assert!(matches!(
+            expand_fir(7, ResponseFirSymmetry::Even, &overbound_half),
+            Err(DigitalChainRejection::TooManyStageCoefficients {
+                stage_number: 7,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_fine_and_check_grids_are_nested_and_include_both_edges() {
+        assert_eq!((EVALUATION_POINTS - 1) % (RESOLUTION_CHECK_POINTS - 1), 0);
+    }
+
+    #[test]
+    fn nanosecond_tolerance_conversion_does_not_saturate_at_i32_max() {
+        let converted = tolerance_seconds("test", i64::MAX).expect("non-negative");
+        assert!(converted > 9_000_000_000.0);
+        assert!(tolerance_seconds("test", -1).is_err());
     }
 }

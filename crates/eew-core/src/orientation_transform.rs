@@ -1120,7 +1120,7 @@ impl CanonicalOrientationAnalyzer {
             sample_count,
         )?;
         let output_summary = CanonicalOrientationComponentWindowSummary {
-            schema_version: "eew.canonical-orientation-component-window.summary/1",
+            schema_version: "eew.canonical-orientation-component-window.summary/2",
             orientation_identity: CANONICAL_ORIENTATION_IDENTITY,
             config: self.config,
             resampling_window: summary.clone(),
@@ -1172,7 +1172,7 @@ impl CanonicalOrientationAnalyzer {
         Ok(CanonicalOrientationComponentWindow {
             canonical: None,
             summary: CanonicalOrientationComponentWindowSummary {
-                schema_version: "eew.canonical-orientation-component-window.summary/1",
+                schema_version: "eew.canonical-orientation-component-window.summary/2",
                 orientation_identity: CANONICAL_ORIENTATION_IDENTITY,
                 config: self.config,
                 resampling_window: input.clone(),

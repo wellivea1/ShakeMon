@@ -304,16 +304,30 @@ accuracy.
 
 `--correct-response` is optional and requires all three filter arguments. It
 does not replace the original counts, scalar-sensitivity values, or passband-
-only values. The first registered subset accepts exactly one non-flat
+only values. The first registered sensor subset accepts exactly one non-flat
 continuous-time `LAPLACE (RADIANS/SECOND)` pole-zero stage with two exact origin
 zeros and either two stable real poles or one stable conjugate pair. Additional
-shape-neutral stages must have explicit positive gains. Every stage must have a
-complete contiguous unit chain, and the overall sensitivity frequency must be
-positive and below Nyquist. Digital pole-zero, coefficient, FIR, decimation,
-multiple shaped-stage, missing-gain, non-origin-zero, non-conjugate, unstable,
-improper-cardinality, numeric, and unsupported-passband cases produce typed
-unavailable reasons; none silently falls back to scalar sensitivity while
-claiming response removal.
+shape-neutral stages must have explicit positive gains. Nonempty coefficient
+stages are evaluated only when they declare the `DIGITAL` transfer-function
+family; analog coefficient conventions and digital pole-zero stages remain
+unsupported. FIR stages expand StationXML `ODD` and `EVEN` symmetry before
+evaluation. Every stage must have a complete contiguous unit chain, and the
+overall sensitivity frequency must be positive and below Nyquist. Multiple
+shaped-stage, missing-gain, non-origin-zero, non-conjugate, unstable,
+improper-cardinality, numeric, rate-composition, resource-bound, and
+unsupported-passband cases produce typed unavailable reasons; none silently
+falls back to scalar sensitivity while claiming response removal.
+
+Supported digital coefficient and FIR chains are admitted only by the
+versioned ADR-0035 profile. The cumulative chain is sampled at 16,385 points
+across the exact detector band and checked against a nested 4,097-point grid;
+the observed grid delta is added conservatively when limits are applied. The
+profile calls its extrema sampled estimates, records the actual frequency
+resolution, validates every stage's delay separately, and makes no exact
+continuous-domain extremum claim. The `digital_chain_report` example requires
+the exact canonical waveform source, observation time, sample rate, detector
+band, and metadata retrieval provenance. Its JSON binds the result to one
+covering StationXML epoch and retains snapshot, epoch, and response hashes.
 
 For the supported subset, the scalar sensitivity anchors absolute amplitude.
 The sensor's two origin zeros are cancelled algebraically only inside the

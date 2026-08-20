@@ -1120,7 +1120,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.unavailable_windows == 0
                 });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/9",
+                schema_version: "eewctl.waveform.assemble/10",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",

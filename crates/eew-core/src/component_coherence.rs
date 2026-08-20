@@ -798,7 +798,7 @@ impl ComponentCoherenceAnalyzer {
 
         Ok(ComponentCoherenceWindow {
             summary: ComponentCoherenceWindowSummary {
-                schema_version: "eew.component-coherence-window.summary/1",
+                schema_version: "eew.component-coherence-window.summary/2",
                 coherence_identity: COMPONENT_COHERENCE_IDENTITY,
                 analytical_reference_identity: COMPONENT_COHERENCE_REFERENCE_IDENTITY,
                 conceptual_seismic_qc_reference: EARTHSCOPE_MUSTANG_CROSS_TALK_REFERENCE,
@@ -1229,7 +1229,7 @@ fn unavailable_window(
 ) -> ComponentCoherenceWindow {
     ComponentCoherenceWindow {
         summary: ComponentCoherenceWindowSummary {
-            schema_version: "eew.component-coherence-window.summary/1",
+            schema_version: "eew.component-coherence-window.summary/2",
             coherence_identity: COMPONENT_COHERENCE_IDENTITY,
             analytical_reference_identity: COMPONENT_COHERENCE_REFERENCE_IDENTITY,
             conceptual_seismic_qc_reference: EARTHSCOPE_MUSTANG_CROSS_TALK_REFERENCE,

@@ -20,6 +20,7 @@ mod detector_input;
 mod detector_input_product_tests;
 mod detector_input_timing;
 mod digital_chain_profile;
+mod digital_chain_target;
 mod doctor;
 mod fixture;
 mod health;
@@ -109,8 +110,17 @@ pub use detector_input_timing::{
     DetectorInputTimingError,
 };
 pub use digital_chain_profile::{
+    DIGITAL_CHAIN_EVALUATION_IDENTITY, DIGITAL_CHAIN_EXTREMA_SEMANTICS,
     DIGITAL_CHAIN_PROFILE_IDENTITY, DigitalChainProfile, DigitalChainRejection,
-    DigitalChainStageProfile, DigitalChainTolerances, DigitalChainVerdict, measure_digital_chain,
+    DigitalChainResolutionCheck, DigitalChainStageProfile, DigitalChainTolerances,
+    DigitalChainVerdict, EVALUATION_POINTS, MAX_DIGITAL_CHAIN_COEFFICIENTS,
+    MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE, MAX_DIGITAL_CHAIN_STAGES,
+    MAX_RESOLUTION_DELAY_DELTA_SECONDS, MAX_RESOLUTION_MAGNITUDE_DELTA, RESOLUTION_CHECK_POINTS,
+    assess_digital_chain, measure_digital_chain,
+};
+pub use digital_chain_target::{
+    DigitalChainTarget, DigitalChainTargetRejection, EPOCH_BOUND_DIGITAL_CHAIN_ASSESSMENT_SCHEMA,
+    EpochBoundDigitalChainAssessment, assess_epoch_bound_digital_chain,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use fixture::{

@@ -28,7 +28,7 @@ use crate::{
 };
 
 pub const CAUSAL_RESPONSE_CORRECTION_IDENTITY: &str =
-    "eew-core/causal-sensitivity-anchored-pz-correction/1";
+    "eew-core/causal-sensitivity-anchored-pz-correction/2";
 pub const CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY: &str =
     "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+sosfreqz/1.18.0";
 pub const RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES: usize = 0;
@@ -919,7 +919,7 @@ impl CausalResponseCorrectionAnalyzer {
             .collect();
         bump(&mut self.counters.input_windows)?;
         let summary = CausalResponseCorrectionComponentWindowSummary {
-            schema_version: "eew.causal-response-correction-component-window.summary/1",
+            schema_version: "eew.causal-response-correction-component-window.summary/2",
             correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
             config: self.config,
             health_assessed_window: health.clone(),
@@ -1201,7 +1201,7 @@ impl CausalResponseCorrectionAnalyzer {
                 .map_err(|_| CausalResponseCorrectionError::SampleArithmeticOverflow)?,
         )?;
         let summary = CausalResponseCorrectionChannelSummary {
-            schema_version: "eew.causal-response-correction-channel.summary/1",
+            schema_version: "eew.causal-response-correction-channel.summary/2",
             correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
             capture_record_id: record.capture().record_id.clone(),
             canonical_source: canonical_source(record).to_owned(),
@@ -1260,7 +1260,7 @@ fn unavailable_channel(
 ) -> CausalResponseCorrectionChannel {
     CausalResponseCorrectionChannel {
         summary: CausalResponseCorrectionChannelSummary {
-            schema_version: "eew.causal-response-correction-channel.summary/1",
+            schema_version: "eew.causal-response-correction-channel.summary/2",
             correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
             capture_record_id: record.capture().record_id.clone(),
             canonical_source: canonical_source(record).to_owned(),

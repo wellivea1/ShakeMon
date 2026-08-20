@@ -589,7 +589,7 @@ impl DetectorInputPipeline {
             let component_coherence_summary = window.component_coherence.summary().clone();
             let orientation_summary = &component_coherence_summary.orientation_window;
             let summary = DetectorInputFrameSummary {
-                schema_version: "eew.detector-input-frame.summary/1",
+                schema_version: "eew.detector-input-frame.summary/2",
                 pipeline_identity: DETECTOR_INPUT_PIPELINE_IDENTITY,
                 processing_started_at_utc: started.utc.utc(),
                 processing_started_at_monotonic: started.monotonic,
