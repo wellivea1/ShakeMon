@@ -1090,6 +1090,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "eew-protocol"
+version = "0.1.0"
+dependencies = [
+ "eew-domain",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.20",
+ "time",
+]
+
+[[package]]
 name = "eew-viz"
 version = "0.1.0"
 dependencies = [

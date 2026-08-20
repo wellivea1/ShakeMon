@@ -1,0 +1,636 @@
+//! The logical messages that cross the local backend/console boundary.
+//!
+//! Language-neutral and versioned even though both ends are Rust today. The
+//! reason is written into `AGENTS.md`: if the compatibility contract is the
+//! Rust object layout then any refactor is a protocol change, and a diagnostic
+//! tool written in anything else can never read the stream.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    envelope::{Operation, ProductEnvelope, ProductKind},
+    hash::Sha256Hex,
+    identity::{OpaqueId, Sequence},
+    time::{ClockState, ProtocolTimestamp, Rate},
+};
+
+/// The protocol version this crate speaks.
+pub const PROTOCOL_VERSION: &str = "eew.local-client.protocol/1";
+
+pub const CLIENT_HELLO_SCHEMA: &str = "eew.local-client.client-hello/1";
+pub const SERVER_HELLO_SCHEMA: &str = "eew.local-client.server-hello/1";
+pub const SNAPSHOT_SCHEMA: &str = "eew.local-client.snapshot/1";
+pub const DELTA_SCHEMA: &str = "eew.local-client.delta/1";
+pub const COMMAND_SCHEMA: &str = "eew.local-client.command/1";
+pub const COMMAND_RESULT_SCHEMA: &str = "eew.local-client.command-result/1";
+pub const PROTOCOL_ERROR_SCHEMA: &str = "eew.local-client.protocol-error/1";
+
+/// What the backend is doing with time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendMode {
+    OfflineDemo,
+    ArchiveReplay,
+    LiveShadow,
+}
+
+/// Bounds the backend states it will not exceed, so a client can size itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    pub maximum_message_bytes: u64,
+    pub maximum_snapshot_products: u32,
+    pub maximum_delta_changes: u32,
+    pub maximum_waveform_viewport_samples: u32,
+    pub journal_capacity: u32,
+}
+
+/// What each side can do, exchanged before anything else.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub protocol_versions: Vec<String>,
+    pub product_schema_versions: Vec<String>,
+    pub commands: Vec<CommandType>,
+    pub modes: Vec<BackendMode>,
+    pub limits: Limits,
+}
+
+/// What the client can do, offered before anything else.
+///
+/// Deliberately not the same shape as the server's reply. The client offers a
+/// set it supports; the server answers with one selection and the bounds it
+/// will hold to. Collapsing both into one message would mean either side could
+/// send fields that are meaningless coming from it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub schema_version: String,
+    pub protocol_version: String,
+    pub direction: HelloDirection,
+    pub message_id: OpaqueId,
+    pub client_instance_id: OpaqueId,
+    pub generated_utc: ProtocolTimestamp,
+    pub build: crate::envelope::BuildIdentity,
+    pub supported_protocol_versions: Vec<String>,
+    pub supported_product_schema_versions: Vec<String>,
+    /// The largest message this client will accept.
+    pub maximum_message_bytes: u64,
+}
+
+/// Which way a hello is travelling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelloDirection {
+    ClientToServer,
+    ServerToClient,
+}
+
+/// The backend's selection, identity, and bounds.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServerHello {
+    pub schema_version: String,
+    pub protocol_version: String,
+    pub direction: HelloDirection,
+    pub message_id: OpaqueId,
+    pub generated_utc: ProtocolTimestamp,
+    pub service_instance_id: OpaqueId,
+    pub stream_epoch: OpaqueId,
+    pub mode: BackendMode,
+    pub build: crate::envelope::BuildIdentity,
+    pub selected_protocol_version: String,
+    pub capabilities: Capabilities,
+    /// Whether the client must take a snapshot before it may show anything.
+    ///
+    /// Always true on a fresh connection. It is stated rather than assumed so
+    /// that a future resumable session can say otherwise without a client
+    /// having hard-coded the assumption.
+    pub resnapshot_required: bool,
+}
+
+impl ClientHello {
+    /// Checks that the offer names this protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the schema or direction is wrong.
+    pub fn validate(&self) -> Result<(), MessageError> {
+        if self.schema_version != CLIENT_HELLO_SCHEMA {
+            return Err(MessageError::UnsupportedSchema {
+                message: "client hello",
+                observed: self.schema_version.clone(),
+            });
+        }
+        if self.direction != HelloDirection::ClientToServer {
+            return Err(MessageError::WrongHelloDirection {
+                observed: self.direction,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether this client and `server` share a protocol version.
+    #[must_use]
+    pub fn selects(&self, server: &ServerHello) -> bool {
+        self.supported_protocol_versions
+            .contains(&server.selected_protocol_version)
+    }
+}
+
+impl ServerHello {
+    /// Checks that the reply names this protocol and selects a version it offers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the schema, direction, or selection is wrong.
+    pub fn validate(&self) -> Result<(), MessageError> {
+        if self.schema_version != SERVER_HELLO_SCHEMA {
+            return Err(MessageError::UnsupportedSchema {
+                message: "server hello",
+                observed: self.schema_version.clone(),
+            });
+        }
+        if self.direction != HelloDirection::ServerToClient {
+            return Err(MessageError::WrongHelloDirection {
+                observed: self.direction,
+            });
+        }
+        // A server that selects a version it did not advertise has told the
+        // client two different things about itself.
+        if !self
+            .capabilities
+            .protocol_versions
+            .contains(&self.selected_protocol_version)
+        {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: self.selected_protocol_version.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A coherent projection of every current product at one journal sequence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub schema_version: String,
+    pub protocol_version: String,
+    pub message_id: OpaqueId,
+    pub generated_utc: ProtocolTimestamp,
+    pub service_instance_id: OpaqueId,
+    pub stream_epoch: OpaqueId,
+    pub mode: BackendMode,
+    /// The sequence this snapshot is coherent at; deltas continue from here.
+    pub sequence: Sequence,
+    /// The oldest sequence still in the journal, so a client can tell whether
+    /// catching up is possible or a resnapshot is required.
+    pub earliest_journal_sequence_available: Sequence,
+    pub clock: ClockState,
+    pub capabilities: Capabilities,
+    pub products: Vec<ProductEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualification: Option<String>,
+}
+
+/// One product mutation inside a delta.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub operation: Operation,
+    pub product: ProductEnvelope,
+}
+
+/// An ordered batch of mutations, applied atomically.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Delta {
+    pub schema_version: String,
+    pub protocol_version: String,
+    pub message_id: OpaqueId,
+    pub generated_utc: ProtocolTimestamp,
+    pub service_instance_id: OpaqueId,
+    pub stream_epoch: OpaqueId,
+    /// The sequence a client must already have applied.
+    pub previous_sequence: Sequence,
+    pub sequence: Sequence,
+    pub clock: ClockState,
+    /// Whether intermediate revisions were collapsed into this batch.
+    pub coalesced: bool,
+    /// The sequence coalescing started from; required when `coalesced`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesced_from_sequence: Option<Sequence>,
+    pub changes: Vec<Change>,
+}
+
+/// What a client may ask the backend to do.
+///
+/// Every one of these controls replay, presentation, or diagnostics. None
+/// authors a scientific product, and that is the boundary: a console that could
+/// mint a source revision would be a second producer with no lineage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandType {
+    LoadBundledScenario,
+    OpenVerifiedReplay,
+    Play,
+    Pause,
+    Step,
+    Seek,
+    Reset,
+    SetRate,
+    RequestWaveformViewport,
+    SelectSite,
+    ExportDiagnostics,
+    RequestResnapshot,
+    Disconnect,
+}
+
+/// One client request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Command {
+    pub schema_version: String,
+    pub protocol_version: String,
+    pub message_id: OpaqueId,
+    /// Stable across retries, so the backend can deduplicate.
+    pub command_id: OpaqueId,
+    pub generated_utc: ProtocolTimestamp,
+    pub client_instance_id: OpaqueId,
+    /// The backend the client believes it is talking to.
+    pub expected_service_instance_id: OpaqueId,
+    pub expected_stream_epoch: OpaqueId,
+    pub command_type: CommandType,
+    pub arguments: CommandArguments,
+}
+
+/// The arguments a command carries, by command.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct CommandArguments {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario_id: Option<OpaqueId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<OpaqueId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seek_position_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_duration_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<Rate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<WaveformViewportRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<OpaqueId>,
+}
+
+/// Which waveform a client wants, and how much of it it can draw.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaveformViewportRequest {
+    pub request_id: OpaqueId,
+    pub canonical_source: String,
+    pub representation: WaveformRepresentation,
+    pub start_utc: ProtocolTimestamp,
+    pub end_utc: ProtocolTimestamp,
+    /// The client's drawing width, which bounds what it is sent.
+    pub maximum_points: u32,
+}
+
+/// Which stage of processing a waveform viewport is drawn from.
+///
+/// The client picks from what the backend says exists. It never asks for a
+/// representation and receives a different one: substituting raw counts for
+/// corrected motion would be a silent unit change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveformRepresentation {
+    /// Digitiser counts exactly as admitted.
+    RawCounts,
+    /// Counts scaled by the reported sensitivity.
+    PhysicalScaled,
+    /// Response-corrected motion, where the scientific gate allows it.
+    ResponseCorrected,
+}
+
+/// How a command ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandStatus {
+    Accepted,
+    Rejected,
+    Completed,
+    Failed,
+    /// A later command of the same kind replaced this one before it ran.
+    ///
+    /// Seek and resize produce storms of commands, and a client that cannot be
+    /// told its request was overtaken has to guess between "still working" and
+    /// "silently dropped".
+    Superseded,
+}
+
+/// The backend's answer to one command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub schema_version: String,
+    pub protocol_version: String,
+    pub message_id: OpaqueId,
+    pub generated_utc: ProtocolTimestamp,
+    pub service_instance_id: OpaqueId,
+    pub stream_epoch: OpaqueId,
+    pub command_id: OpaqueId,
+    pub status: CommandStatus,
+    /// The journal sequence the command's effect appears at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resulting_sequence: Option<Sequence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<TypedError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<CommandArtifact>,
+}
+
+/// A bounded reference to something a command produced.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandArtifact {
+    pub kind: String,
+    pub id: OpaqueId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<Sha256Hex>,
+}
+
+/// What went wrong, in a category a client can act on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    MalformedMessage,
+    MessageTooLarge,
+    UnsupportedProtocol,
+    UnsupportedSchema,
+    SequenceGap,
+    StreamEpochMismatch,
+    ServiceInstanceMismatch,
+    CommandRejected,
+    InvalidState,
+    NotFound,
+    ResourceExhausted,
+    StorageFailure,
+    InternalFailure,
+}
+
+/// What the receiver should do about it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recoverability {
+    RetrySameConnection,
+    RequestResnapshot,
+    Reconnect,
+    Fatal,
+}
+
+/// One typed failure, with its recovery instruction attached.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TypedError {
+    pub category: ErrorCategory,
+    pub message: String,
+    pub recoverability: Recoverability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
+/// A failure that is about the stream itself rather than one command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProtocolErrorMessage {
+    pub schema_version: String,
+    pub protocol_version: String,
+    pub message_id: OpaqueId,
+    pub generated_utc: ProtocolTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_instance_id: Option<OpaqueId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_epoch: Option<OpaqueId>,
+    /// The sequence the sender needs, when the failure is a gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sequence: Option<Sequence>,
+    pub error: TypedError,
+}
+
+/// Any message on the wire.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "message_type", rename_all = "snake_case")]
+pub enum LogicalMessage {
+    ClientHello(Box<ClientHello>),
+    ServerHello(Box<ServerHello>),
+    Snapshot(Box<Snapshot>),
+    Delta(Box<Delta>),
+    Command(Box<Command>),
+    CommandResult(Box<CommandResult>),
+    ProtocolError(Box<ProtocolErrorMessage>),
+}
+
+/// Why a message was refused before it reached the store or the reducer.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum MessageError {
+    #[error("protocol version {observed} is not supported")]
+    UnsupportedProtocol { observed: String },
+    #[error("{message} schema {observed} is not supported")]
+    UnsupportedSchema {
+        message: &'static str,
+        observed: String,
+    },
+    #[error("a coalesced delta must name the sequence it coalesced from")]
+    CoalescedWithoutSource,
+    #[error("a delta must not name a coalescing source when it did not coalesce")]
+    UncoalescedWithSource,
+    #[error("delta sequence {sequence} does not advance from {previous}")]
+    SequenceNotAdvancing {
+        previous: Sequence,
+        sequence: Sequence,
+    },
+    #[error("a {operation:?} change must leave the product {expected:?}, not {observed:?}")]
+    OperationLifecycleMismatch {
+        operation: Operation,
+        expected: crate::envelope::Lifecycle,
+        observed: crate::envelope::Lifecycle,
+    },
+    #[error("a {status:?} command result must carry a typed error")]
+    ResultWithoutError { status: CommandStatus },
+    #[error("a {status:?} command result must not carry an error")]
+    ResultWithError { status: CommandStatus },
+    #[error("a hello travelling {observed:?} is not the message it claims to be")]
+    WrongHelloDirection { observed: HelloDirection },
+    #[error("delta carries {observed} changes, over the {maximum} limit")]
+    TooManyChanges { observed: usize, maximum: u32 },
+    #[error("snapshot carries {observed} products, over the {maximum} limit")]
+    TooManyProducts { observed: usize, maximum: u32 },
+    #[error("envelope: {0}")]
+    Envelope(#[from] crate::envelope::EnvelopeError),
+}
+
+impl Delta {
+    /// Checks everything a delta can be judged on without other messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] naming the invariant that failed.
+    pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: self.protocol_version.clone(),
+            });
+        }
+        if self.schema_version != DELTA_SCHEMA {
+            return Err(MessageError::UnsupportedSchema {
+                message: "delta",
+                observed: self.schema_version.clone(),
+            });
+        }
+        if self.sequence <= self.previous_sequence {
+            return Err(MessageError::SequenceNotAdvancing {
+                previous: self.previous_sequence,
+                sequence: self.sequence,
+            });
+        }
+        // Coalescing is allowed, silent coalescing is not: a client told only
+        // the final value cannot know whether it missed revisions or there
+        // were none, and those differ when a product was cancelled in between.
+        match (self.coalesced, self.coalesced_from_sequence) {
+            (true, None) => return Err(MessageError::CoalescedWithoutSource),
+            (false, Some(_)) => return Err(MessageError::UncoalescedWithSource),
+            _ => {}
+        }
+        if self.changes.len() > limits.maximum_delta_changes as usize {
+            return Err(MessageError::TooManyChanges {
+                observed: self.changes.len(),
+                maximum: limits.maximum_delta_changes,
+            });
+        }
+        for change in &self.changes {
+            change.product.validate()?;
+            if let Some(expected) = change.operation.required_lifecycle()
+                && change.product.lifecycle != expected
+            {
+                return Err(MessageError::OperationLifecycleMismatch {
+                    operation: change.operation,
+                    expected,
+                    observed: change.product.lifecycle,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Snapshot {
+    /// Checks everything a snapshot can be judged on by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] naming the invariant that failed.
+    pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: self.protocol_version.clone(),
+            });
+        }
+        if self.schema_version != SNAPSHOT_SCHEMA {
+            return Err(MessageError::UnsupportedSchema {
+                message: "snapshot",
+                observed: self.schema_version.clone(),
+            });
+        }
+        if self.products.len() > limits.maximum_snapshot_products as usize {
+            return Err(MessageError::TooManyProducts {
+                observed: self.products.len(),
+                maximum: limits.maximum_snapshot_products,
+            });
+        }
+        for product in &self.products {
+            product.validate()?;
+        }
+        Ok(())
+    }
+
+    /// The kinds this snapshot carries, for a client sizing its views.
+    #[must_use]
+    pub fn product_kinds(&self) -> Vec<ProductKind> {
+        let mut kinds: Vec<ProductKind> = self
+            .products
+            .iter()
+            .map(|product| product.product_kind)
+            .collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+}
+
+impl CommandResult {
+    /// Checks that the result's status and error agree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a failure carries no reason, or a success
+    /// carries one.
+    pub fn validate(&self) -> Result<(), MessageError> {
+        if self.protocol_version != PROTOCOL_VERSION {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: self.protocol_version.clone(),
+            });
+        }
+        match (self.status, self.error.is_some()) {
+            // A failure a client cannot explain to its user is a failure it
+            // will paper over.
+            (CommandStatus::Rejected | CommandStatus::Failed, false) => {
+                Err(MessageError::ResultWithoutError {
+                    status: self.status,
+                })
+            }
+            (CommandStatus::Accepted | CommandStatus::Completed, true) => {
+                Err(MessageError::ResultWithError {
+                    status: self.status,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CommandType, LogicalMessage, WaveformRepresentation};
+
+    #[test]
+    fn command_types_use_the_schema_spelling() {
+        assert_eq!(
+            serde_json::to_string(&CommandType::RequestWaveformViewport).expect("serializable"),
+            "\"request_waveform_viewport\""
+        );
+        // A command the backend does not implement is refused at the boundary,
+        // not accepted and ignored.
+        assert!(serde_json::from_str::<CommandType>("\"issue_alert\"").is_err());
+    }
+
+    #[test]
+    fn representations_are_named_not_inferred() {
+        assert_eq!(
+            serde_json::to_string(&WaveformRepresentation::ResponseCorrected)
+                .expect("serializable"),
+            "\"response_corrected\""
+        );
+    }
+
+    #[test]
+    fn a_message_carries_its_own_type_tag() {
+        let json = serde_json::to_string(&LogicalMessage::ProtocolError(Box::new(
+            super::ProtocolErrorMessage {
+                schema_version: super::PROTOCOL_ERROR_SCHEMA.to_owned(),
+                protocol_version: super::PROTOCOL_VERSION.to_owned(),
+                message_id: crate::identity::OpaqueId::new("message_id", "m.1").expect("valid"),
+                generated_utc: crate::time::ProtocolTimestamp::parse("2026-08-19T06:50:01Z")
+                    .expect("valid"),
+                service_instance_id: None,
+                stream_epoch: None,
+                expected_sequence: None,
+                error: super::TypedError {
+                    category: super::ErrorCategory::SequenceGap,
+                    message: "gap".to_owned(),
+                    recoverability: super::Recoverability::RequestResnapshot,
+                    details: None,
+                },
+            },
+        )))
+        .expect("serializable");
+        assert!(json.contains("\"message_type\":\"protocol_error\""));
+    }
+}

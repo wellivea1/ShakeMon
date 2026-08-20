@@ -1,0 +1,314 @@
+//! The product envelope: local identity and lifecycle around an opaque payload.
+//!
+//! The envelope is the local contract. The payload inside it is a scientific
+//! product with its own versioned schema, owned by `eew-products`, and this
+//! layer never interprets it. That separation is the point: the store, journal,
+//! and reducer can be correct about ordering, revision, and lifecycle without
+//! knowing what a source revision or an intensity grid means, and a new product
+//! kind does not require a new store.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    hash::Sha256Hex,
+    identity::{IdentityError, OpaqueId, Revision},
+    time::ProtocolTimestamp,
+};
+
+/// The envelope's own schema version, distinct from any payload's.
+pub const PRODUCT_ENVELOPE_SCHEMA: &str = "eew.local-client.product-envelope/1";
+
+/// What a product is.
+///
+/// Kinds are closed. An unknown kind is not decoded into a plausible neighbour:
+/// a client that does not know what a kind means cannot know what showing it
+/// would claim.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductKind {
+    ServiceHealth,
+    FeedHealth,
+    HistoricalSession,
+    StationState,
+    ChannelState,
+    WaveformViewport,
+    DetectionObservation,
+    PhasePick,
+    EventHypothesis,
+    SourceRevision,
+    RuptureProgress,
+    ArrivalField,
+    StationGroundMotion,
+    GroundMotionGrid,
+    IntensityGrid,
+    ExperimentalDecision,
+    DiagnosticEvent,
+}
+
+/// Where a product is in its life.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    /// Current, and may be revised again.
+    Active,
+    /// Complete. No further revision is expected.
+    Final,
+    /// Withdrawn by the producer. The reason is retained.
+    Cancelled,
+    /// Outlived its expiry. The reason is retained.
+    Expired,
+}
+
+impl Lifecycle {
+    /// Whether this lifecycle still permits a further revision.
+    #[must_use]
+    pub const fn accepts_revision(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// Whether the product should still be presented as current.
+    #[must_use]
+    pub const fn is_current(self) -> bool {
+        matches!(self, Self::Active | Self::Final)
+    }
+}
+
+/// What a producer did to a product.
+///
+/// There is deliberately no delete. A product that vanishes without a reason is
+/// indistinguishable from a product that was never sent, and an operator
+/// looking at a map needs to know whether an alert was withdrawn or the feed
+/// died.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Upsert,
+    Finalize,
+    Cancel,
+    Expire,
+}
+
+impl Operation {
+    /// The lifecycle this operation must leave the product in.
+    #[must_use]
+    pub const fn required_lifecycle(self) -> Option<Lifecycle> {
+        match self {
+            // An upsert may leave a product active; it may not resurrect one.
+            Self::Upsert => None,
+            Self::Finalize => Some(Lifecycle::Final),
+            Self::Cancel => Some(Lifecycle::Cancelled),
+            Self::Expire => Some(Lifecycle::Expired),
+        }
+    }
+}
+
+/// The build a product came from.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BuildIdentity {
+    pub build_id: OpaqueId,
+    pub commit_sha: String,
+    pub version: String,
+    pub target: String,
+    pub dirty: bool,
+}
+
+/// Which component, from which build and configuration, produced a product.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProducerIdentity {
+    pub component: String,
+    pub build: BuildIdentity,
+    pub configuration_sha256: Sha256Hex,
+}
+
+/// What a lineage reference points at.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineageKind {
+    /// A span of retained raw transport capture.
+    CaptureSegment,
+    /// An entry in the canonical input ledger.
+    InputLedger,
+    /// An object as the provider published it.
+    ProviderObject,
+    /// Another product this one was derived from.
+    Product,
+    /// A model, by its versioned identity.
+    Model,
+    /// The configuration the producer ran under.
+    Configuration,
+    /// A diagnostic record.
+    Diagnostic,
+}
+
+/// One input a product was derived from.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LineageReference {
+    pub kind: LineageKind,
+    pub id: OpaqueId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<Sha256Hex>,
+}
+
+/// How a product's content was canonicalized before it was hashed.
+///
+/// Named rather than assumed. A digest over JSON means nothing unless both ends
+/// agree on key order, number formatting, and whitespace, and two
+/// implementations that assume different rules will disagree about identical
+/// products without either being able to see why.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalContent {
+    pub canonicalization: String,
+    pub sha256: Sha256Hex,
+}
+
+/// The canonicalization this protocol version uses.
+pub const CANONICALIZATION: &str = "eew.canonical-json/1";
+
+/// Longest accepted status reason.
+pub const MAX_STATUS_REASON_BYTES: usize = 512;
+
+/// One product, as it travels between backend and client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProductEnvelope {
+    pub schema_version: String,
+    pub product_id: OpaqueId,
+    pub product_kind: ProductKind,
+    /// The payload's own contract, which this layer checks and never parses.
+    pub payload_schema_version: String,
+    pub revision: Revision,
+    pub lifecycle: Lifecycle,
+    pub created_utc: ProtocolTimestamp,
+    pub effective_utc: ProtocolTimestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_utc: Option<ProtocolTimestamp>,
+    pub producer: ProducerIdentity,
+    pub lineage: Vec<LineageReference>,
+    /// Why this product is cancelled, expired, or superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_content: Option<CanonicalContent>,
+    /// The scientific product, opaque here.
+    pub payload: serde_json::Value,
+}
+
+/// Why an envelope was refused.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum EnvelopeError {
+    #[error("envelope schema {observed} is not supported")]
+    UnsupportedSchema { observed: String },
+    #[error("expiry {expiry} precedes effective time {effective}")]
+    ExpiryBeforeEffective { effective: String, expiry: String },
+    #[error("a {lifecycle:?} product must carry a status reason")]
+    MissingStatusReason { lifecycle: Lifecycle },
+    #[error("status reason is {observed} bytes, over the {maximum} byte limit")]
+    StatusReasonTooLong { observed: usize, maximum: usize },
+    #[error("canonicalization {observed} is not supported")]
+    UnsupportedCanonicalization { observed: String },
+    #[error("identity: {0}")]
+    Identity(#[from] IdentityError),
+}
+
+impl ProductEnvelope {
+    /// Checks the invariants an envelope must satisfy on its own.
+    ///
+    /// Cross-product rules — monotonic revision, kind stability, ordering —
+    /// belong to the store, which is the only thing that can see more than one
+    /// envelope at a time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvelopeError`] naming the invariant that failed.
+    pub fn validate(&self) -> Result<(), EnvelopeError> {
+        if self.schema_version != PRODUCT_ENVELOPE_SCHEMA {
+            return Err(EnvelopeError::UnsupportedSchema {
+                observed: self.schema_version.clone(),
+            });
+        }
+        if let Some(expiry) = self.expiry_utc
+            && expiry < self.effective_utc
+        {
+            return Err(EnvelopeError::ExpiryBeforeEffective {
+                effective: self.effective_utc.to_string(),
+                expiry: expiry.to_string(),
+            });
+        }
+        // A withdrawal without a reason is the thing this protocol exists to
+        // prevent: the product is gone from the current view and nothing
+        // explains why.
+        if matches!(self.lifecycle, Lifecycle::Cancelled | Lifecycle::Expired)
+            && self.status_reason.is_none()
+        {
+            return Err(EnvelopeError::MissingStatusReason {
+                lifecycle: self.lifecycle,
+            });
+        }
+        if let Some(reason) = &self.status_reason
+            && reason.len() > MAX_STATUS_REASON_BYTES
+        {
+            return Err(EnvelopeError::StatusReasonTooLong {
+                observed: reason.len(),
+                maximum: MAX_STATUS_REASON_BYTES,
+            });
+        }
+        if let Some(content) = &self.canonical_content
+            && content.canonicalization != CANONICALIZATION
+        {
+            return Err(EnvelopeError::UnsupportedCanonicalization {
+                observed: content.canonicalization.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lifecycle, Operation, ProductKind};
+
+    #[test]
+    fn only_an_active_product_accepts_a_further_revision() {
+        assert!(Lifecycle::Active.accepts_revision());
+        for terminal in [Lifecycle::Final, Lifecycle::Cancelled, Lifecycle::Expired] {
+            assert!(!terminal.accepts_revision(), "{terminal:?} accepted one");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_product_is_retained_but_not_current() {
+        assert!(Lifecycle::Active.is_current());
+        assert!(Lifecycle::Final.is_current());
+        // Not current, and still present: the difference between "withdrawn"
+        // and "never happened" is the whole reason there is no delete.
+        assert!(!Lifecycle::Cancelled.is_current());
+        assert!(!Lifecycle::Expired.is_current());
+    }
+
+    #[test]
+    fn every_operation_but_upsert_names_the_lifecycle_it_produces() {
+        assert_eq!(Operation::Upsert.required_lifecycle(), None);
+        assert_eq!(
+            Operation::Finalize.required_lifecycle(),
+            Some(Lifecycle::Final)
+        );
+        assert_eq!(
+            Operation::Cancel.required_lifecycle(),
+            Some(Lifecycle::Cancelled)
+        );
+        assert_eq!(
+            Operation::Expire.required_lifecycle(),
+            Some(Lifecycle::Expired)
+        );
+    }
+
+    #[test]
+    fn product_kinds_use_the_schema_spelling() {
+        let rendered = serde_json::to_string(&ProductKind::SourceRevision).expect("serializable");
+        assert_eq!(rendered, "\"source_revision\"");
+        let parsed: ProductKind =
+            serde_json::from_str("\"historical_session\"").expect("deserializable");
+        assert_eq!(parsed, ProductKind::HistoricalSession);
+        // An unknown kind is refused, not mapped onto a neighbour.
+        assert!(serde_json::from_str::<ProductKind>("\"tsunami_forecast\"").is_err());
+    }
+}

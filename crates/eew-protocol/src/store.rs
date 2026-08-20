@@ -1,0 +1,421 @@
+//! The authoritative current-product store.
+//!
+//! One current revision per stable product identity, and every rule that makes
+//! that meaningful: revisions only move forward, a product identity never
+//! changes what kind of thing it is, and a terminal product is not quietly
+//! revived. There is no second store for the UI — a view that could disagree
+//! with the backend about what is current would eventually be believed.
+
+use std::collections::BTreeMap;
+
+use crate::{
+    envelope::{EnvelopeError, Lifecycle, Operation, ProductEnvelope, ProductKind},
+    identity::{OpaqueId, Revision, Sequence},
+    journal::{JournalError, RevisionJournal},
+};
+
+/// Why a mutation was refused.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum StoreError {
+    #[error("product {product_id} revision {observed} does not advance from {current}")]
+    RevisionNotAdvancing {
+        product_id: OpaqueId,
+        current: Revision,
+        observed: Revision,
+    },
+    #[error("product {product_id} is {current:?} and cannot be revised")]
+    TerminalProduct {
+        product_id: OpaqueId,
+        current: Lifecycle,
+    },
+    #[error("product {product_id} is {current:?}, not {observed:?}")]
+    ProductKindChanged {
+        product_id: OpaqueId,
+        current: ProductKind,
+        observed: ProductKind,
+    },
+    #[error("product {product_id} payload schema is {current}, not {observed}")]
+    PayloadSchemaChanged {
+        product_id: OpaqueId,
+        current: String,
+        observed: String,
+    },
+    #[error("{operation:?} names product {product_id}, which does not exist")]
+    UnknownProduct {
+        operation: Operation,
+        product_id: OpaqueId,
+    },
+    #[error("a repeated revision of {product_id} carries different content")]
+    ConflictingDuplicate { product_id: OpaqueId },
+    #[error("envelope: {0}")]
+    Envelope(#[from] EnvelopeError),
+    #[error("journal: {0}")]
+    Journal(#[from] JournalError),
+}
+
+/// What happened to the store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Applied {
+    /// The mutation was recorded at this sequence.
+    Recorded(Sequence),
+    /// An exact repeat of what the store already holds; nothing changed.
+    ///
+    /// Idempotency is a protocol requirement, not a convenience: a client that
+    /// retries after a timeout must not double-apply, and a producer that
+    /// resends after a reconnect must not create a phantom revision.
+    AlreadyPresent,
+}
+
+/// One product identity's current state.
+#[derive(Clone, Debug, PartialEq)]
+struct CurrentProduct {
+    envelope: ProductEnvelope,
+    sequence: Sequence,
+}
+
+/// The backend's authoritative view of every product.
+#[derive(Debug)]
+pub struct ProductStore {
+    current: BTreeMap<OpaqueId, CurrentProduct>,
+    journal: RevisionJournal,
+}
+
+impl ProductStore {
+    /// Opens an empty store over one journal.
+    #[must_use]
+    pub const fn new(journal: RevisionJournal) -> Self {
+        Self {
+            current: BTreeMap::new(),
+            journal,
+        }
+    }
+
+    #[must_use]
+    pub const fn journal(&self) -> &RevisionJournal {
+        &self.journal
+    }
+
+    /// The sequence the store is currently coherent at.
+    #[must_use]
+    pub const fn sequence(&self) -> Sequence {
+        self.journal.last_sequence()
+    }
+
+    /// How many product identities the store knows, current or terminal.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.current.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.current.is_empty()
+    }
+
+    /// One product's current envelope, whatever its lifecycle.
+    #[must_use]
+    pub fn get(&self, product_id: &OpaqueId) -> Option<&ProductEnvelope> {
+        self.current.get(product_id).map(|held| &held.envelope)
+    }
+
+    /// Every product the store holds, in identity order.
+    ///
+    /// Terminal products are included. A snapshot that dropped them would
+    /// leave a reconnecting client unable to explain why something it had
+    /// disappeared.
+    #[must_use]
+    pub fn products(&self) -> Vec<&ProductEnvelope> {
+        self.current.values().map(|held| &held.envelope).collect()
+    }
+
+    /// Every product still presented as current.
+    #[must_use]
+    pub fn current_products(&self) -> Vec<&ProductEnvelope> {
+        self.current
+            .values()
+            .map(|held| &held.envelope)
+            .filter(|envelope| envelope.lifecycle.is_current())
+            .collect()
+    }
+
+    /// Applies one mutation, journalling it when it changes anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] naming the rule that refused it.
+    pub fn apply(
+        &mut self,
+        operation: Operation,
+        envelope: ProductEnvelope,
+    ) -> Result<Applied, StoreError> {
+        envelope.validate()?;
+
+        if let Some(held) = self.current.get(&envelope.product_id) {
+            // A product identity that changes kind is not one product with a
+            // new shape, it is two products sharing a name, and every consumer
+            // keyed on that name would be silently wrong.
+            if held.envelope.product_kind != envelope.product_kind {
+                return Err(StoreError::ProductKindChanged {
+                    product_id: envelope.product_id.clone(),
+                    current: held.envelope.product_kind,
+                    observed: envelope.product_kind,
+                });
+            }
+            if held.envelope.payload_schema_version != envelope.payload_schema_version {
+                return Err(StoreError::PayloadSchemaChanged {
+                    product_id: envelope.product_id.clone(),
+                    current: held.envelope.payload_schema_version.clone(),
+                    observed: envelope.payload_schema_version.clone(),
+                });
+            }
+            if envelope.revision == held.envelope.revision {
+                // The same revision twice. Identical content is the retry case
+                // and is harmless; different content means two producers
+                // disagree about what revision N was, and that must not be
+                // resolved by whichever arrived second.
+                return if held.envelope == envelope {
+                    Ok(Applied::AlreadyPresent)
+                } else {
+                    Err(StoreError::ConflictingDuplicate {
+                        product_id: envelope.product_id,
+                    })
+                };
+            }
+            if envelope.revision < held.envelope.revision {
+                return Err(StoreError::RevisionNotAdvancing {
+                    product_id: envelope.product_id.clone(),
+                    current: held.envelope.revision,
+                    observed: envelope.revision,
+                });
+            }
+            if !held.envelope.lifecycle.accepts_revision() {
+                return Err(StoreError::TerminalProduct {
+                    product_id: envelope.product_id.clone(),
+                    current: held.envelope.lifecycle,
+                });
+            }
+        } else if !matches!(operation, Operation::Upsert) {
+            // Finalizing, cancelling, or expiring something that was never
+            // published would create a tombstone for a product no client ever
+            // saw.
+            return Err(StoreError::UnknownProduct {
+                operation,
+                product_id: envelope.product_id,
+            });
+        }
+
+        let sequence = self.journal.append(operation, envelope.clone())?;
+        self.current.insert(
+            envelope.product_id.clone(),
+            CurrentProduct { envelope, sequence },
+        );
+        Ok(Applied::Recorded(sequence))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Applied, ProductStore, StoreError};
+    use crate::{
+        envelope::{
+            BuildIdentity, Lifecycle, Operation, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
+            ProductEnvelope, ProductKind,
+        },
+        hash::Sha256Hex,
+        identity::{OpaqueId, Revision},
+        journal::RevisionJournal,
+    };
+
+    fn id(value: &str) -> OpaqueId {
+        OpaqueId::new("test", value).expect("valid identifier")
+    }
+
+    fn envelope(product: &str, revision: u64, lifecycle: Lifecycle) -> ProductEnvelope {
+        let now = crate::time::ProtocolTimestamp::parse("2026-08-19T06:50:01Z").expect("valid");
+        ProductEnvelope {
+            schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+            product_id: id(product),
+            product_kind: ProductKind::StationState,
+            payload_schema_version: "eew.product.station-state/1".to_owned(),
+            revision: Revision::new(revision).expect("positive"),
+            lifecycle,
+            created_utc: now,
+            effective_utc: now,
+            expiry_utc: None,
+            producer: ProducerIdentity {
+                component: "eew-backend".to_owned(),
+                build: BuildIdentity {
+                    build_id: id("build.test"),
+                    commit_sha: "0".repeat(40),
+                    version: "0.1.0-dev".to_owned(),
+                    target: "x86_64-pc-windows-msvc".to_owned(),
+                    dirty: false,
+                },
+                configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).expect("valid"),
+            },
+            lineage: Vec::new(),
+            status_reason: matches!(lifecycle, Lifecycle::Cancelled | Lifecycle::Expired)
+                .then(|| "fixture withdrawal".to_owned()),
+            canonical_content: None,
+            payload: serde_json::json!({ "state": "reporting" }),
+        }
+    }
+
+    fn store() -> ProductStore {
+        ProductStore::new(
+            RevisionJournal::new(id("service.1"), id("epoch.1"), 64).expect("capacity"),
+        )
+    }
+
+    #[test]
+    fn revisions_advance_and_never_go_back() {
+        let mut store = store();
+        assert!(matches!(
+            store.apply(
+                Operation::Upsert,
+                envelope("station.a", 1, Lifecycle::Active)
+            ),
+            Ok(Applied::Recorded(_))
+        ));
+        assert!(matches!(
+            store.apply(
+                Operation::Upsert,
+                envelope("station.a", 2, Lifecycle::Active)
+            ),
+            Ok(Applied::Recorded(_))
+        ));
+        assert_eq!(
+            store.apply(
+                Operation::Upsert,
+                envelope("station.a", 1, Lifecycle::Active)
+            ),
+            Err(StoreError::RevisionNotAdvancing {
+                product_id: id("station.a"),
+                current: Revision::new(2).expect("positive"),
+                observed: Revision::FIRST,
+            })
+        );
+    }
+
+    #[test]
+    fn an_exact_duplicate_is_idempotent_and_a_conflicting_one_is_not() {
+        let mut store = store();
+        let first = envelope("station.a", 1, Lifecycle::Active);
+        store
+            .apply(Operation::Upsert, first.clone())
+            .expect("accepted");
+        assert_eq!(
+            store.apply(Operation::Upsert, first),
+            Ok(Applied::AlreadyPresent)
+        );
+        // Same revision, different content. Accepting whichever arrived last
+        // would make the store's answer depend on network timing.
+        let mut conflicting = envelope("station.a", 1, Lifecycle::Active);
+        conflicting.payload = serde_json::json!({ "state": "silent" });
+        assert_eq!(
+            store.apply(Operation::Upsert, conflicting),
+            Err(StoreError::ConflictingDuplicate {
+                product_id: id("station.a")
+            })
+        );
+    }
+
+    #[test]
+    fn one_identity_keeps_one_kind_and_one_payload_schema() {
+        let mut store = store();
+        store
+            .apply(
+                Operation::Upsert,
+                envelope("station.a", 1, Lifecycle::Active),
+            )
+            .expect("accepted");
+
+        let mut different_kind = envelope("station.a", 2, Lifecycle::Active);
+        different_kind.product_kind = ProductKind::IntensityGrid;
+        assert!(matches!(
+            store.apply(Operation::Upsert, different_kind),
+            Err(StoreError::ProductKindChanged { .. })
+        ));
+
+        let mut different_schema = envelope("station.a", 2, Lifecycle::Active);
+        different_schema.payload_schema_version = "eew.product.station-state/2".to_owned();
+        assert!(matches!(
+            store.apply(Operation::Upsert, different_schema),
+            Err(StoreError::PayloadSchemaChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn a_cancelled_product_is_retained_and_not_revived() {
+        let mut store = store();
+        store
+            .apply(
+                Operation::Upsert,
+                envelope("station.a", 1, Lifecycle::Active),
+            )
+            .expect("accepted");
+        store
+            .apply(
+                Operation::Cancel,
+                envelope("station.a", 2, Lifecycle::Cancelled),
+            )
+            .expect("cancelled");
+
+        // Still there, with its reason, and no longer current. Both halves
+        // matter: the map stops showing it, and the operator can still ask why.
+        let held = store.get(&id("station.a")).expect("retained");
+        assert_eq!(held.lifecycle, Lifecycle::Cancelled);
+        assert!(held.status_reason.is_some());
+        assert_eq!(store.products().len(), 1);
+        assert!(store.current_products().is_empty());
+
+        assert!(matches!(
+            store.apply(
+                Operation::Upsert,
+                envelope("station.a", 3, Lifecycle::Active)
+            ),
+            Err(StoreError::TerminalProduct {
+                current: Lifecycle::Cancelled,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_terminal_operation_needs_a_product_to_act_on() {
+        let mut store = store();
+        assert!(matches!(
+            store.apply(
+                Operation::Cancel,
+                envelope("station.ghost", 1, Lifecycle::Cancelled)
+            ),
+            Err(StoreError::UnknownProduct {
+                operation: Operation::Cancel,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_store_and_its_journal_agree_on_the_sequence() {
+        let mut store = store();
+        for revision in 1..=3 {
+            store
+                .apply(
+                    Operation::Upsert,
+                    envelope("station.a", revision, Lifecycle::Active),
+                )
+                .expect("accepted");
+        }
+        assert_eq!(store.sequence().get(), 3);
+        assert_eq!(store.journal().last_sequence().get(), 3);
+        // An idempotent repeat records nothing, so the sequence does not move.
+        store
+            .apply(
+                Operation::Upsert,
+                envelope("station.a", 3, Lifecycle::Active),
+            )
+            .expect("idempotent");
+        assert_eq!(store.sequence().get(), 3);
+    }
+}

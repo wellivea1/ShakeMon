@@ -10,6 +10,7 @@ members = [
   "crates/eew-domain",
   "crates/eew-ingest",
   "crates/eew-products",
+  "crates/eew-protocol",
   "crates/eew-viz",
   "xtask",
 ]
@@ -29,6 +30,7 @@ eew-core = { version = "=0.1.0", path = "crates/eew-core" }
 eew-domain = { version = "=0.1.0", path = "crates/eew-domain" }
 eew-ingest = { version = "=0.1.0", path = "crates/eew-ingest" }
 eew-products = { version = "=0.1.0", path = "crates/eew-products" }
+eew-protocol = { version = "=0.1.0", path = "crates/eew-protocol" }
 eew-viz = { version = "=0.1.0", path = "crates/eew-viz" }
 hex = "0.4"
 httparse = "=1.10.1"
