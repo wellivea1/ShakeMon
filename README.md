@@ -4,7 +4,8 @@ This repository contains a Rust implementation foundation, auditable synthetic
 and explicitly configured live raw-transport capture paths, and bounded
 SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
 immutable-capture replay, a canonical input ledger, an exact typed
-waveform-to-metadata normalization seam, and bounded three-component assembly
+waveform-to-metadata normalization seam, bounded complete-record-end historical
+archive execution, and bounded three-component assembly
 with explicit continuity, eligibility, causal digital-health, and optional
 causal passband, narrow response-correction, stable causal integer-downsampling,
 metadata-derived canonical-orientation, and observation-only causal component-
@@ -21,7 +22,7 @@ Use official native alerts as the primary source where available.
 The implemented path is deliberately non-scientific:
 
 ```text
-committed synthetic bytes or an explicitly permitted SeedLink session
+committed synthetic bytes, a permitted historical archive object, or an explicitly permitted SeedLink session
 -> validated RawTransportRecord
 -> bounded in-process channel
 -> immutable versioned chunk
@@ -43,9 +44,11 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> canonical input ledger referencing capture hashes without raw payload bytes
 ```
 
-Its results are synthetic/fault-injection or component-only evidence. They
-establish software groundwork, not accuracy, warning time, provider latency,
-availability, or operational qualification.
+Its results are synthetic/fault-injection, component-only, or explicitly
+historical scientific replay evidence. Historical archive execution exposes a
+complete record no earlier than its decoded end and supports no transport-
+latency claim. These results establish software groundwork, not accuracy,
+warning time, provider latency, availability, or operational qualification.
 
 ## Workspace
 
@@ -56,8 +59,9 @@ availability, or operational qualification.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   deterministic replay ordering/pacing, canonical input-ledger version 1,
-  exact waveform/metadata joining, typed sensitivity scaling, local doctor
-  checks, causal digital-health state, bounded causal passband state, the
+  exact waveform/metadata joining, bounded causal complete-record archive
+  scheduling and final flush, typed sensitivity scaling, local doctor checks,
+  causal digital-health state, bounded causal passband state, the
   registered bounded causal response-correction boundary, and stable causal
   integer downsampling of corrected physical samples, plus a bounded
   StationXML direction-cosine transform to separately typed Z(up)/N/E vectors
@@ -156,6 +160,14 @@ regenerates the complete replay without wall-time sleeping, and requires exact
 canonical ledger bytes; it never prints payload bytes. A replay ledger is
 deterministic input evidence, not an earthquake decision, warning, latency
 benchmark, or operational qualification.
+
+Historical archive execution is a separate evidence boundary. It accepts only
+records fixed to `historical_scientific_replay`, requires their synthetic
+arrival UTC to equal the decoded complete-record end, sorts equal end instants
+by immutable identity, maps exact end offsets onto a fresh monotonic clock, and
+performs one explicit EOF flush. Its result retains bounded value-free schedule,
+pipeline, global-output, and station-local scientific hashes. It neither
+pretends archive event time is a captured receipt nor fits a latency model.
 
 One exact verified SeedLink capture can be joined to one local StationXML 1.2
 snapshot through the reference CLI. The framing version and metadata retrieval

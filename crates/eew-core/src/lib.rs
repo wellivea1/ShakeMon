@@ -5,6 +5,9 @@
 
 mod acquisition;
 mod archive_ingest;
+mod archive_replay;
+#[cfg(test)]
+mod archive_replay_tests;
 mod bounded_response_equalizer;
 mod causal_filter;
 mod causal_resampling;
@@ -44,6 +47,16 @@ pub use acquisition::{
 pub use archive_ingest::{
     ArchiveCaptureOutcome, ArchiveIngestError, ArchiveOrigin, ArchiveRecordWalker,
     CapturedArchiveRecord, capture_archive_record, normalize_archive_record,
+};
+pub use archive_replay::{
+    CAUSAL_ARCHIVE_REPLAY_CLOCK_IDENTITY, CAUSAL_ARCHIVE_REPLAY_IDENTITY,
+    CAUSAL_ARCHIVE_REPLAY_ORDERING_IDENTITY, CAUSAL_ARCHIVE_REPLAY_SUMMARY_SCHEMA,
+    CausalArchiveDetectorInputReplayResult, CausalArchiveDetectorInputReplaySummary,
+    CausalArchiveReplayError, CausalArchiveReplayGroupOutputSummary, CausalArchiveReplayLimits,
+    CausalArchiveReplayPlan, CausalArchiveReplayPlanSummary, CausalArchiveReplayScheduleEntry,
+    MAX_CAUSAL_ARCHIVE_REPLAY_OUTPUT_FRAMES, MAX_CAUSAL_ARCHIVE_REPLAY_RECORDS,
+    MAX_CAUSAL_ARCHIVE_REPLAY_SPAN_NANOS, plan_causal_archive_replay,
+    run_causal_archive_detector_input_replay,
 };
 pub use bounded_response_equalizer::{
     BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY, BOUNDED_FULL_RESPONSE_EXTREMA_SEMANTICS,
