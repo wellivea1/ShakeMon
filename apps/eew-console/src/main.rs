@@ -638,6 +638,27 @@ impl Console {
                 // request; where the playhead actually sits is whatever the
                 // backend last reported, so a refused or lost seek shows the
                 // truth rather than the intent.
+                // The caption states what is actually loaded. Leaving the
+                // bundled demo's description under a real session would
+                // describe a synthetic relation to someone looking at their own
+                // archived records.
+                let caption = self.projected.session().map_or_else(
+                    || TRANSPORT_CAPTION.to_owned(),
+                    |session| {
+                        format!(
+                            "Historical session {} \u{b7} {} \u{b7} raw counts as admitted",
+                            session
+                                .get("session_id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("unnamed"),
+                            session
+                                .get("evidence_class")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("unstated")
+                                .replace('_', " ")
+                        )
+                    },
+                );
                 let mut scrub_s = self.clock_s();
                 let event = panels::transport(
                     ui,
@@ -645,7 +666,7 @@ impl Console {
                         clock_s: &mut scrub_s,
                         playing: self.backend.is_playing(),
                         duration_s: REPLAY_WINDOW_S,
-                        caption: TRANSPORT_CAPTION,
+                        caption: &caption,
                     },
                 );
                 if let Some(action) = event.action {
