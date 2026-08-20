@@ -5,6 +5,7 @@
 
 mod acquisition;
 mod archive_ingest;
+mod bounded_response_equalizer;
 mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
@@ -43,6 +44,21 @@ pub use acquisition::{
 pub use archive_ingest::{
     ArchiveCaptureOutcome, ArchiveIngestError, ArchiveOrigin, ArchiveRecordWalker,
     CapturedArchiveRecord, capture_archive_record, normalize_archive_record,
+};
+pub use bounded_response_equalizer::{
+    BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY, BOUNDED_FULL_RESPONSE_EXTREMA_SEMANTICS,
+    BOUNDED_FULL_RESPONSE_IDENTITY, BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY,
+    BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection,
+    BoundedResponseResolutionCheck, BoundedResponseValidation, FULL_RESPONSE_DESIGN_POINTS,
+    FULL_RESPONSE_MAX_DELAY_ERROR_SECONDS, FULL_RESPONSE_MAX_DELAY_SPREAD_SECONDS,
+    FULL_RESPONSE_MAX_FIR_GAIN, FULL_RESPONSE_MAX_FIR_L1, FULL_RESPONSE_MAX_MAGNITUDE_ERROR,
+    FULL_RESPONSE_MAX_RESOLUTION_DELAY_DELTA_SECONDS, FULL_RESPONSE_MAX_RESOLUTION_MAGNITUDE_DELTA,
+    FULL_RESPONSE_MAX_SOS, FULL_RESPONSE_MAX_TAPS, FULL_RESPONSE_MAX_TRANSIENT_GUARD_FRACTION,
+    FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION, FULL_RESPONSE_MINIMUM_STARTUP_SECONDS,
+    FULL_RESPONSE_RMS_MAGNITUDE_ERROR, FULL_RESPONSE_TARGET_DELAY_SAMPLES,
+    FULL_RESPONSE_TARGET_HIGH_PASS_ORDER, FULL_RESPONSE_TARGET_LOW_PASS_ORDER,
+    FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES, FULL_RESPONSE_TRANSIENT_SAMPLES,
+    FULL_RESPONSE_VALIDATION_POINTS, ResponseRootKind,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,
@@ -190,7 +206,7 @@ pub use response_correction::{
     CausalResponseCorrectionError, CausalResponseCorrectionFrequencyResponse,
     CausalResponseCorrectionSamples, CausalResponseCorrectionStatistics,
     MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
-    ResponseCorrectionContinuity, ResponseCorrectionResetReason,
+    ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionResetReason,
     ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseRoot,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};

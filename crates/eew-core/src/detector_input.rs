@@ -100,21 +100,32 @@ impl DetectorInputPipelineConfig {
 /// same upstream evidence.
 /// The residual instrument delay every channel of a frame agrees on.
 ///
-/// Walks the nested summaries to each channel's measured digital chain. Returns
-/// `None` unless every channel carries one and they all report the same
-/// residual, because a frame's three components are sampled by one datalogger
-/// and a disagreement means the frame is not describing one instrument's
-/// timing.
+/// Walks the nested summaries to each channel's exact response-correction
+/// design. The design's residual includes the bounded full-response
+/// equalization delay as well as the datalogger's declared timestamp
+/// correction. Returns `None` unless every channel carries a design and all
+/// three report the same residual, because a disagreement means the frame is
+/// not describing one instrument timing basis.
 fn agreed_residual_delay_nanos(summary: &ComponentCoherenceWindowSummary) -> Option<i64> {
     let channels = &summary
         .orientation_window
         .resampling_window
         .correction_window
         .channels;
+    agreed_residual_delay_nanos_from_seconds(channels.iter().map(|channel| {
+        channel
+            .design
+            .as_ref()
+            .map(|design| design.known_residual_delay_seconds)
+    }))
+}
+
+fn agreed_residual_delay_nanos_from_seconds(
+    delays: impl IntoIterator<Item = Option<f64>>,
+) -> Option<i64> {
     let mut agreed: Option<i64> = None;
-    for channel in channels {
-        let design = channel.design.as_ref()?;
-        let nanos = residual_delay_nanos(design.digital_chain.residual_delay_seconds)?;
+    for seconds in delays {
+        let nanos = residual_delay_nanos(seconds?)?;
         match agreed {
             Some(previous) if previous != nanos => return None,
             _ => agreed = Some(nanos),
@@ -168,10 +179,11 @@ pub struct DetectorInputFrameSummary {
     pub observation_wait_nanos: u64,
     /// Constant instrument delay still present in this frame's samples.
     ///
-    /// ADR-0035. The digitizer's filter chain delays the signal, the datalogger
-    /// corrects the timestamps by its declared amount, and what is left over is
-    /// a constant this pipeline does not remove. It is measured per channel and
-    /// reported here only when every contributing channel agrees, so a consumer
+    /// ADR-0035 and ADR-0038. The digitizer's filter chain delays the signal,
+    /// the datalogger corrects timestamps by its declared amount, and the
+    /// bounded full-response equalizer deliberately adds a registered causal
+    /// delay. The exact correction design records what remains. It is reported
+    /// here only when every contributing channel agrees, so a consumer
     /// subtracting it is subtracting something true of the whole frame rather
     /// than of one component.
     ///
@@ -589,7 +601,7 @@ impl DetectorInputPipeline {
             let component_coherence_summary = window.component_coherence.summary().clone();
             let orientation_summary = &component_coherence_summary.orientation_window;
             let summary = DetectorInputFrameSummary {
-                schema_version: "eew.detector-input-frame.summary/2",
+                schema_version: "eew.detector-input-frame.summary/3",
                 pipeline_identity: DETECTOR_INPUT_PIPELINE_IDENTITY,
                 processing_started_at_utc: started.utc.utc(),
                 processing_started_at_monotonic: started.monotonic,
@@ -665,7 +677,10 @@ mod tests {
 
     use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 
-    use super::{DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError};
+    use super::{
+        DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
+        agreed_residual_delay_nanos_from_seconds,
+    };
     use crate::{
         CANONICAL_ORIENTATION_IDENTITY, COMPONENT_COHERENCE_IDENTITY, CanonicalOrientationConfig,
         CanonicalZneSamples, CausalResamplingConfig, Clock, ClockError, ClockReading,
@@ -732,6 +747,22 @@ mod tests {
             )?),
             monotonic: MonotonicTimestamp::from_nanos(monotonic_nanos),
         })
+    }
+
+    #[test]
+    fn full_response_equalization_delay_is_the_reported_instrument_residual() {
+        assert_eq!(
+            agreed_residual_delay_nanos_from_seconds([Some(0.05), Some(0.05), Some(0.05)]),
+            Some(50_000_000)
+        );
+        assert_eq!(
+            agreed_residual_delay_nanos_from_seconds([Some(0.05), Some(0.04), Some(0.05)]),
+            None
+        );
+        assert_eq!(
+            agreed_residual_delay_nanos_from_seconds([Some(0.05), None, Some(0.05)]),
+            None
+        );
     }
 
     #[test]

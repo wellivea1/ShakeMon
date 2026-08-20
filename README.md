@@ -34,7 +34,7 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> bounded component wait, orientation geometry, continuity, and eligibility
 -> causal digital-health assessment
 -> optional explicitly configured causal passband filter with visible warmup
--> optional narrow causal response correction as a separate passband-limited product
+-> optional registered-subset causal response correction as a separate passband-limited product
 -> optional stable causal integer downsampling of corrected values onto an exact UTC grid
 -> optional metadata-derived transformation of a complete resampled triad to Z(up)/N/E
 -> optional bounded rolling centered zero-lag correlations among canonical Z/N/E axes
@@ -58,7 +58,7 @@ availability, or operational qualification.
   deterministic replay ordering/pacing, canonical input-ledger version 1,
   exact waveform/metadata joining, typed sensitivity scaling, local doctor
   checks, causal digital-health state, bounded causal passband state, the
-  registered narrow causal response-correction boundary, and stable causal
+  registered bounded causal response-correction boundary, and stable causal
   integer downsampling of corrected physical samples, plus a bounded
   StationXML direction-cosine transform to separately typed Z(up)/N/E vectors
   and bounded observation-only centered zero-lag component correlations.
@@ -304,48 +304,59 @@ accuracy.
 
 `--correct-response` is optional and requires all three filter arguments. It
 does not replace the original counts, scalar-sensitivity values, or passband-
-only values. The first registered sensor subset accepts exactly one non-flat
+only values. The legacy registered sensor subset accepts exactly one non-flat
 continuous-time `LAPLACE (RADIANS/SECOND)` pole-zero stage with two exact origin
-zeros and either two stable real poles or one stable conjugate pair. Additional
-shape-neutral stages must have explicit positive gains. Nonempty coefficient
-stages are evaluated only when they declare the `DIGITAL` transfer-function
-family; analog coefficient conventions and digital pole-zero stages remain
-unsupported. FIR stages expand StationXML `ODD` and `EVEN` symmetry before
-evaluation. Every stage must have a complete contiguous unit chain, and the
-overall sensitivity frequency must be positive and below Nyquist. Multiple
-shaped-stage, missing-gain, non-origin-zero, non-conjugate, unstable,
-improper-cardinality, numeric, rate-composition, resource-bound, and
-unsupported-passband cases produce typed unavailable reasons; none silently
-falls back to scalar sensitivity while claiming response removal.
+zeros and either two stable real poles or one stable conjugate pair. The bounded
+full-response subset additionally accepts the registered `0/4`, `2/4`, and
+`4/6` analog root families. Poles must be strictly left-half-plane; zeros must
+be at the origin or strictly left-half-plane; complex roots require an
+unambiguous conjugate partner. Additional stages must have explicit positive
+gains and a supported bounded digital family. Nonempty coefficient stages are
+evaluated only when they declare the `DIGITAL` transfer-function family; analog
+coefficient conventions and digital pole-zero stages remain unsupported. FIR
+stages expand StationXML `ODD` and `EVEN` symmetry before evaluation. Every
+stage must have a complete contiguous unit chain, and the sensitivity frequency
+must lie inside the configured band and below Nyquist. Shaped-stage,
+missing-gain, invalid-root, improper-cardinality, numeric, rate-composition,
+resource-bound, no-candidate, and unsupported-passband cases produce typed
+unavailable reasons; none silently falls back while claiming response removal.
 
-Supported digital coefficient and FIR chains are admitted only by the
-versioned ADR-0035 profile. The cumulative chain is sampled at 16,385 points
-across the exact detector band and checked against a nested 4,097-point grid;
-the observed grid delta is added conservatively when limits are applied. The
-profile calls its extrema sampled estimates, records the actual frequency
-resolution, validates every stage's delay separately, and makes no exact
-continuous-domain extremum claim. The `digital_chain_report` example requires
-the exact canonical waveform source, observation time, sample rate, detector
-band, and metadata retrieval provenance. Its JSON binds the result to one
-covering StationXML epoch and retains snapshot, epoch, and response hashes.
+Supported digital coefficient and FIR chains are always measured by the
+versioned ADR-0035 profile. The legacy narrow correction requires that chain to
+pass unchanged pass-through limits. The bounded full-response path instead
+retains that verdict and directly includes the supported chain in its fitted and
+validated complete-response transfer. The cumulative profile uses 16,385 band
+points and a nested 4,097-point grid, reports sampled extrema and the observed
+resolution delta, and validates each stage's delay separately. The
+`digital_chain_report` and `bounded_response_design_report` examples require an
+exact canonical source, observation time, sample rate, band, and caller-supplied
+StationXML. Their JSON binds results to one covering epoch and retains snapshot,
+epoch, response, and derived-coefficient hashes without embedding provider
+payloads in source.
 
-For the supported subset, the scalar sensitivity anchors absolute amplitude.
-The sensor's two origin zeros are cancelled algebraically only inside the
-configured second-order high-pass, sensor poles become numerator zeros, and a
-Tustin transform plus the existing low-pass produces two stable causal SOS
-sections. Magnitude is anchored to the ordinary high-pass response at the
-StationXML sensitivity frequency. Output remains passband limited, has
-frequency-dependent phase and zero lookahead, starts from visible zero state,
-and is invalid until the configured post-reset warmup has elapsed. It is not a
-claim of generic evalresp equivalence or noncausal FFT deconvolution.
+For every supported subset, scalar sensitivity anchors absolute amplitude. The
+legacy path algebraically cancels two origin zeros inside the configured
+second-order high-pass and emits two stable causal SOS sections. The full path
+builds a stable rational initializer for a fourth-order Butterworth high-pass
+and fourth-order Butterworth low-pass target, then selects the first passing
+real causal FIR from the frozen 9/17/33/65-tap and ridge registry. Selection and
+validation directly evaluate the admitted analog-plus-digital response on
+4,097- and 16,385-point nested grids; they bound sampled amplitude error, delay
+error/spread, FIR gain/L1, resolution change, and a 262,144-sample impulse tail.
+The full path adds seven samples of explicit equalization delay and at least 30
+seconds of post-reset invalid startup. Both paths have zero lookahead, visible
+zero-state resets, frequency-dependent phase, and no generic evalresp or
+noncausal FFT-deconvolution claim.
 
-The committed independent correction fixture uses SciPy 1.18.0 and NumPy 2.5.2
-to compare SOS coefficients, split streaming state, 128 mixed edge-case
-samples, and selected magnitude/phase responses. The Python implementation is
-an offline reference only, never a runtime dependency or fallback. This is
-registered synthetic/component evidence, not representative natural-record
-validation, passband suitability, scientific accuracy, or public-candidate
-qualification.
+Committed independent correction fixtures use SciPy 1.18.0 and NumPy 2.5.2.
+Version 1 checks the legacy SOS coefficients, split state, mixed edge-case
+samples, and selected responses. Version 2 independently checks full-response
+candidate selection, residual taps, transfer response, dense metrics, transient
+guards, and split SOS-plus-FIR output on a project-authored synthetic `4/6`
+response. Python is an offline reference only, never a runtime dependency or
+fallback. This is registered synthetic/component evidence, not representative
+natural-record validation, passband suitability, scientific accuracy, or
+public-candidate qualification.
 
 `--resample-hz` is optional and requires `--correct-response`; response
 correction in turn requires the complete explicit passband configuration.

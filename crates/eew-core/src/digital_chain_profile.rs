@@ -283,6 +283,7 @@ pub enum DigitalChainRejection {
 }
 
 /// One digital stage, reduced to what the evaluation needs.
+#[derive(Clone)]
 struct DigitalStage {
     number: u32,
     kind: ResponseTransferFunctionKind,
@@ -320,6 +321,37 @@ impl DigitalStage {
             return None;
         }
         Some((magnitude, delay_samples / self.rate_hz))
+    }
+
+    fn complex_response(&self, frequency_hz: f64) -> Option<(f64, f64)> {
+        let omega = std::f64::consts::TAU * frequency_hz / self.rate_hz;
+        let (numerator, _) = weighted_sums(&self.numerators, omega)?;
+        let denominator = if self.denominators.is_empty() {
+            (1.0, 0.0)
+        } else {
+            weighted_sums(&self.denominators, omega)?.0
+        };
+        complex_divide(numerator, denominator)
+    }
+}
+
+/// Prepared, family-checked digital response for full causal correction.
+///
+/// This deliberately remains crate-private: public callers receive the
+/// versioned [`DigitalChainProfile`], while the response corrector reuses the
+/// exact coefficient expansion and stage-rate convention from this module.
+#[derive(Clone)]
+pub(crate) struct DigitalChainResponseModel {
+    stages: Vec<DigitalStage>,
+}
+
+impl DigitalChainResponseModel {
+    pub(crate) fn response_at(&self, frequency_hz: f64) -> Option<(f64, f64)> {
+        let mut response = (1.0_f64, 0.0_f64);
+        for stage in &self.stages {
+            response = complex_multiply(response, stage.complex_response(frequency_hz)?);
+        }
+        (response.0.is_finite() && response.1.is_finite()).then_some(response)
     }
 }
 
@@ -758,6 +790,126 @@ pub fn measure_digital_chain(
         return Err(rejection.clone());
     }
     Ok(profile)
+}
+
+/// Prepare the same bounded digital stage family used by
+/// [`assess_digital_chain`] for complex-response evaluation.
+///
+/// The caller must still retain an assessment profile: this model contains
+/// coefficients only for in-process design and intentionally carries no public
+/// verdict or provenance surface.
+pub(crate) fn digital_chain_response_model(
+    response: &AdmittedInstrumentResponse,
+    shaped_stage_number: u32,
+    output_sample_rate_hz: f64,
+) -> Result<DigitalChainResponseModel, DigitalChainRejection> {
+    if !output_sample_rate_hz.is_finite() || output_sample_rate_hz <= 0.0 {
+        return Err(DigitalChainRejection::InvalidMeasurementInput {
+            field: "output_sample_rate_hz",
+            observed: output_sample_rate_hz,
+        });
+    }
+    if response.stages().len() > MAX_DIGITAL_CHAIN_STAGES {
+        return Err(DigitalChainRejection::TooManyStages {
+            observed: response.stages().len(),
+            maximum: MAX_DIGITAL_CHAIN_STAGES,
+        });
+    }
+    if !response
+        .stages()
+        .iter()
+        .any(|stage| stage.number() == shaped_stage_number)
+    {
+        return Err(DigitalChainRejection::MissingShapedStage {
+            stage_number: shaped_stage_number,
+        });
+    }
+    let rates = stage_rates(response, shaped_stage_number, output_sample_rate_hz)?;
+    let mut stages = Vec::new();
+    let mut total_coefficients = 0_usize;
+    for stage in response.stages() {
+        validate_stage_gain(stage)?;
+        if stage.number() == shaped_stage_number {
+            continue;
+        }
+        let Some((
+            numerators,
+            denominators,
+            kind,
+            coefficient_transfer_function,
+            fir_symmetry,
+            declared_numerator_count,
+        )) = prepare_transfer_function(stage)?
+        else {
+            continue;
+        };
+        if stages.len() == MAX_DIGITAL_CHAIN_STAGES {
+            return Err(DigitalChainRejection::TooManyStages {
+                observed: stages.len().saturating_add(1),
+                maximum: MAX_DIGITAL_CHAIN_STAGES,
+            });
+        }
+        let coefficient_count = numerators.len().checked_add(denominators.len()).ok_or(
+            DigitalChainRejection::TooManyStageCoefficients {
+                stage_number: stage.number(),
+                observed: usize::MAX,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE,
+            },
+        )?;
+        if coefficient_count > MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE {
+            return Err(DigitalChainRejection::TooManyStageCoefficients {
+                stage_number: stage.number(),
+                observed: coefficient_count,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE,
+            });
+        }
+        total_coefficients = total_coefficients.checked_add(coefficient_count).ok_or(
+            DigitalChainRejection::TooManyChainCoefficients {
+                observed: usize::MAX,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS,
+            },
+        )?;
+        if total_coefficients > MAX_DIGITAL_CHAIN_COEFFICIENTS {
+            return Err(DigitalChainRejection::TooManyChainCoefficients {
+                observed: total_coefficients,
+                maximum: MAX_DIGITAL_CHAIN_COEFFICIENTS,
+            });
+        }
+        let rate_hz =
+            *rates
+                .get(&stage.number())
+                .ok_or(DigitalChainRejection::MissingStageRate {
+                    stage_number: stage.number(),
+                })?;
+        let gain = stage
+            .stage_gain()
+            .ok_or(DigitalChainRejection::MissingStageGain {
+                stage_number: stage.number(),
+            })?;
+        stages.push(DigitalStage {
+            number: stage.number(),
+            kind,
+            coefficient_transfer_function,
+            fir_symmetry,
+            decoded_stage_sha256: stage.decoded_stage_sha256(),
+            coefficient_sha256: coefficient_hash(
+                kind,
+                coefficient_transfer_function,
+                fir_symmetry,
+                &numerators,
+                &denominators,
+            ),
+            declared_numerator_count,
+            numerators,
+            denominators,
+            rate_hz,
+            decimation_factor: stage.decimation().map_or(1, |value| value.factor()),
+            stage_gain: gain.value(),
+            declared_delay_seconds: stage.decimation().map(|value| value.delay_seconds()),
+            declared_correction_seconds: stage.decimation().map(|value| value.correction_seconds()),
+        });
+    }
+    Ok(DigitalChainResponseModel { stages })
 }
 
 fn validate_measurement_inputs(
@@ -1286,6 +1438,33 @@ fn weighted_sums(coefficients: &[f64], omega: f64) -> Option<((f64, f64), f64)> 
 
 fn complex_abs(value: (f64, f64)) -> f64 {
     value.0.hypot(value.1)
+}
+
+fn complex_multiply(left: (f64, f64), right: (f64, f64)) -> (f64, f64) {
+    (
+        left.0.mul_add(right.0, -(left.1 * right.1)),
+        left.0.mul_add(right.1, left.1 * right.0),
+    )
+}
+
+fn complex_divide(numerator: (f64, f64), denominator: (f64, f64)) -> Option<(f64, f64)> {
+    let norm = denominator
+        .0
+        .mul_add(denominator.0, denominator.1 * denominator.1);
+    if !norm.is_finite() || norm == 0.0 {
+        return None;
+    }
+    let value = (
+        numerator
+            .0
+            .mul_add(denominator.0, numerator.1 * denominator.1)
+            / norm,
+        numerator
+            .1
+            .mul_add(denominator.0, -(numerator.0 * denominator.1))
+            / norm,
+    );
+    (value.0.is_finite() && value.1.is_finite()).then_some(value)
 }
 
 /// Exact for every coefficient count this module admits.
