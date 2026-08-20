@@ -1,0 +1,370 @@
+//! The bundled deterministic scenario, as products rather than as a picture.
+//!
+//! This is the fixture the console used to own and build for itself. Moving it
+//! here is most of the point of the cutover: the console can no longer be a
+//! second producer that happens to agree with the backend, because it no longer
+//! has the inputs to produce anything.
+//!
+//! What it emits is `eew-products` payloads inside protocol envelopes, through
+//! the same store and journal that real archive and live products will use.
+//! Nothing here is a detection. Every product carries the synthetic evidence
+//! class, and the source is labelled as what it is.
+
+use eew_products::{
+    arrival::{
+        ArrivalField, ArrivalFieldRequest, Phase, VelocityModel, finite_fault_arrival_field,
+    },
+    geometry::GeoPoint,
+    grid::Grid,
+    ground_motion::{GroundMotionGrid, StationObservation},
+    rupture::{FaultPatch, RectangularFault},
+};
+use eew_protocol::{
+    Lifecycle, LineageKind, LineageReference, Operation, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
+    ProductEnvelope, ProductKind, ProtocolTimestamp, Revision,
+};
+
+use crate::{BackendError, identity};
+
+/// How long the bundled scenario runs, in nanoseconds.
+pub const DURATION_NS: u64 = 40_000_000_000;
+
+/// The scenario's human-readable identity.
+pub const NAME: &str = "Bundled finite-fault demo";
+
+/// The evidence class every bundled product carries.
+///
+/// Named on every product rather than assumed from context. A synthetic
+/// fixture that reached a report without saying so would be indistinguishable
+/// from an observation.
+pub const EVIDENCE_CLASS: &str = "synthetic_reference";
+
+/// Grid resolution along each axis.
+const CELLS: u32 = 30;
+/// Half-extent of the displayed region, in degrees.
+const HALF_EXTENT_DEG: f64 = 1.5;
+const CENTRE_LAT_DEG: f64 = 35.80;
+const CENTRE_LON_DEG: f64 = -117.60;
+
+/// One scripted publication: when it happens and what it says.
+#[derive(Clone, Debug)]
+pub struct ScheduledProduct {
+    /// Offset from the start of the scenario.
+    pub at_ns: u64,
+    pub operation: Operation,
+    pub envelope: ProductEnvelope,
+}
+
+/// The bundled scenario's products and their schedule.
+#[derive(Clone, Debug)]
+pub struct BundledScenario {
+    schedule: Vec<ScheduledProduct>,
+}
+
+impl BundledScenario {
+    /// Builds the scenario. Deterministic: no clock, no randomness, no input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::ScenarioUnavailable`] when a product constructor
+    /// refuses its fixed inputs, which would mean a contract in `eew-products`
+    /// changed under the fixture rather than that anything is wrong at runtime.
+    pub fn build(
+        producer: &ProducerIdentity,
+        origin: ProtocolTimestamp,
+    ) -> Result<Self, BackendError> {
+        let grid = Grid::new(
+            "bundled-demo-30x30",
+            CENTRE_LAT_DEG - HALF_EXTENT_DEG,
+            CENTRE_LAT_DEG + HALF_EXTENT_DEG,
+            CENTRE_LON_DEG - HALF_EXTENT_DEG,
+            CENTRE_LON_DEG + HALF_EXTENT_DEG,
+            CELLS,
+            CELLS,
+        )
+        .map_err(|_| BackendError::ScenarioUnavailable { part: "grid" })?;
+
+        let fault = RectangularFault::new(
+            GeoPoint::new(35.77, -117.60, 8.0)
+                .map_err(|_| BackendError::ScenarioUnavailable { part: "hypocenter" })?,
+            320.0,
+            85.0,
+            40.0,
+            12.0,
+            0.30,
+            0.55,
+            2.8,
+        )
+        .map_err(|_| BackendError::ScenarioUnavailable { part: "fault" })?;
+        let patches = fault
+            .discretize(20, 6)
+            .map_err(|_| BackendError::ScenarioUnavailable { part: "patches" })?;
+        let model = VelocityModel::new("constant_regional_reference_v1", 6.1, 3.55, 0.06).map_err(
+            |_| BackendError::ScenarioUnavailable {
+                part: "velocity model",
+            },
+        )?;
+
+        let mut schedule = Vec::new();
+
+        // The service says it is up before it says anything scientific. A
+        // console that saw products first would have no way to distinguish a
+        // backend that is working from one that has said nothing yet.
+        schedule.push(ScheduledProduct {
+            at_ns: 0,
+            operation: Operation::Upsert,
+            envelope: envelope(
+                producer,
+                origin,
+                "service.health",
+                ProductKind::ServiceHealth,
+                "eew.product.service-health/1",
+                Revision::FIRST,
+                Lifecycle::Active,
+                Vec::new(),
+                serde_json::json!({
+                    "schema_version": "eew.product.service-health/1",
+                    "state": "serving",
+                    "mode": "offline_demo",
+                    "scenario": NAME,
+                    "evidence_class": EVIDENCE_CLASS,
+                    "warning_capability": false,
+                }),
+            )?,
+        });
+
+        // Station state, then the fields, then the motion grid: the order a
+        // real pipeline would produce them in, so the console's arrival
+        // ordering is exercised by the fixture rather than assumed.
+        let stations = stations(&grid)?;
+        for (index, station) in stations.iter().enumerate() {
+            schedule.push(ScheduledProduct {
+                at_ns: 0,
+                operation: Operation::Upsert,
+                envelope: envelope(
+                    producer,
+                    origin,
+                    &format!("station.{index}"),
+                    ProductKind::StationGroundMotion,
+                    "eew.product.station-observation/1",
+                    Revision::FIRST,
+                    Lifecycle::Active,
+                    Vec::new(),
+                    serde_json::to_value(station)
+                        .map_err(|_| BackendError::ScenarioUnavailable { part: "station" })?,
+                )?,
+            });
+        }
+
+        for (phase, at_ns) in [(Phase::P, 2_000_000_000), (Phase::S, 3_000_000_000)] {
+            let field = arrival_field(&model, &grid, &patches, phase)?;
+            schedule.push(ScheduledProduct {
+                at_ns,
+                operation: Operation::Upsert,
+                envelope: envelope(
+                    producer,
+                    origin,
+                    &format!("arrival.{}", phase.label()),
+                    ProductKind::ArrivalField,
+                    "eew.product.arrival-field/1",
+                    Revision::FIRST,
+                    Lifecycle::Active,
+                    vec![lineage(LineageKind::Product, "event.demo.source")?],
+                    serde_json::to_value(&field).map_err(|_| {
+                        BackendError::ScenarioUnavailable {
+                            part: "arrival field",
+                        }
+                    })?,
+                )?,
+            });
+        }
+
+        let hypocenter = fault
+            .hypocenter()
+            .map_err(|_| BackendError::ScenarioUnavailable { part: "hypocenter" })?;
+        let motion = motion_grid(&grid, &hypocenter)?;
+        schedule.push(ScheduledProduct {
+            at_ns: 5_000_000_000,
+            operation: Operation::Upsert,
+            envelope: envelope(
+                producer,
+                origin,
+                "ground-motion.grid",
+                ProductKind::GroundMotionGrid,
+                "eew.product.ground-motion-grid/1",
+                Revision::FIRST,
+                Lifecycle::Active,
+                vec![lineage(LineageKind::Product, "event.demo.source")?],
+                serde_json::to_value(&motion).map_err(|_| BackendError::ScenarioUnavailable {
+                    part: "ground motion",
+                })?,
+            )?,
+        });
+
+        schedule.sort_by_key(|scheduled| scheduled.at_ns);
+        Ok(Self { schedule })
+    }
+
+    /// Every publication due in `(after_ns, through_ns]`.
+    ///
+    /// Half-open at the start so advancing the clock twice never republishes
+    /// the same product, and closed at the end so a seek that lands exactly on
+    /// a publication instant includes it.
+    #[must_use]
+    pub fn due_between(&self, after_ns: u64, through_ns: u64) -> Vec<&ScheduledProduct> {
+        self.schedule
+            .iter()
+            .filter(|scheduled| scheduled.at_ns > after_ns && scheduled.at_ns <= through_ns)
+            .collect()
+    }
+
+    /// Everything scheduled at or before `through_ns`, for a seek or a reset.
+    #[must_use]
+    pub fn due_through(&self, through_ns: u64) -> Vec<&ScheduledProduct> {
+        self.schedule
+            .iter()
+            .filter(|scheduled| scheduled.at_ns <= through_ns)
+            .collect()
+    }
+
+    /// How many publications the scenario contains.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.schedule.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.schedule.is_empty()
+    }
+}
+
+fn arrival_field(
+    model: &VelocityModel,
+    grid: &Grid,
+    patches: &[FaultPatch],
+    phase: Phase,
+) -> Result<ArrivalField, BackendError> {
+    finite_fault_arrival_field(
+        ArrivalFieldRequest {
+            product_id: format!("arrival-{}", phase.label()),
+            source_revision_id: "event.demo.source:1".to_owned(),
+            phase,
+            origin_time_s: 0.0,
+            model,
+            grid,
+            evidence_class: EVIDENCE_CLASS.to_owned(),
+        },
+        patches,
+    )
+    .map_err(|_| BackendError::ScenarioUnavailable {
+        part: "arrival field",
+    })
+}
+
+fn lineage(kind: LineageKind, id: &str) -> Result<LineageReference, BackendError> {
+    Ok(LineageReference {
+        kind,
+        id: identity(id)?,
+        sha256: None,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an envelope has this many fields; a builder would hide which are required"
+)]
+fn envelope(
+    producer: &ProducerIdentity,
+    origin: ProtocolTimestamp,
+    product_id: &str,
+    product_kind: ProductKind,
+    payload_schema_version: &str,
+    revision: Revision,
+    lifecycle: Lifecycle,
+    lineage: Vec<LineageReference>,
+    payload: serde_json::Value,
+) -> Result<ProductEnvelope, BackendError> {
+    Ok(ProductEnvelope {
+        schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+        product_id: identity(product_id)?,
+        product_kind,
+        payload_schema_version: payload_schema_version.to_owned(),
+        revision,
+        lifecycle,
+        created_utc: origin,
+        effective_utc: origin,
+        expiry_utc: None,
+        producer: producer.clone(),
+        lineage,
+        status_reason: None,
+        canonical_content: None,
+        payload,
+    })
+}
+
+/// The station observations the demo publishes.
+fn stations(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
+    crate::demo_stations::build(grid)
+}
+
+/// The demo's ground-motion grid.
+fn motion_grid(grid: &Grid, hypocenter: &GeoPoint) -> Result<GroundMotionGrid, BackendError> {
+    crate::demo_stations::motion(grid, hypocenter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BundledScenario, DURATION_NS};
+    use crate::test_support::{origin, producer};
+
+    #[test]
+    fn the_scenario_builds_deterministically() {
+        let first = BundledScenario::build(&producer(), origin()).expect("builds");
+        let second = BundledScenario::build(&producer(), origin()).expect("builds");
+        assert_eq!(first.len(), second.len());
+        assert!(!first.is_empty());
+        for (left, right) in first
+            .due_through(DURATION_NS)
+            .iter()
+            .zip(second.due_through(DURATION_NS))
+        {
+            assert_eq!(left.at_ns, right.at_ns);
+            assert_eq!(left.envelope, right.envelope);
+        }
+    }
+
+    #[test]
+    fn advancing_never_republishes_the_same_product() {
+        let scenario = BundledScenario::build(&producer(), origin()).expect("builds");
+        let mut seen = 0_usize;
+        let mut at = 0_u64;
+        // Walk the whole scenario in one-second steps and count. The half-open
+        // window is what makes this equal the total rather than exceed it.
+        while at < DURATION_NS {
+            let next = at + 1_000_000_000;
+            seen += scenario.due_between(at, next).len();
+            at = next;
+        }
+        // Everything except the products scheduled at exactly zero, which the
+        // first advance cannot include because its window opens after zero.
+        let at_origin = scenario.due_between(0, 0).len();
+        assert_eq!(
+            seen + scenario.due_through(0).len() - at_origin,
+            scenario.len()
+        );
+    }
+
+    #[test]
+    fn a_seek_republishes_everything_up_to_that_instant() {
+        let scenario = BundledScenario::build(&producer(), origin()).expect("builds");
+        let early = scenario.due_through(1_000_000_000).len();
+        let later = scenario.due_through(6_000_000_000).len();
+        assert!(early > 0, "the demo publishes service health immediately");
+        assert!(
+            later > early,
+            "more products are due by six seconds than by one"
+        );
+        assert_eq!(scenario.due_through(DURATION_NS).len(), scenario.len());
+    }
+}

@@ -1,0 +1,358 @@
+//! Serving one client over one byte stream.
+//!
+//! Generic over the stream, so the interesting behaviour — version
+//! negotiation, what a client is sent first, what happens to a command that
+//! names the wrong backend — is tested over an in-memory pipe rather than
+//! against a platform IPC endpoint. The endpoint is chosen in the application;
+//! nothing here knows whether it is a named pipe or a socket.
+//!
+//! The session never blocks the service on a client. Reading a command is the
+//! only thing it waits for, and a client that stops reading its own socket
+//! stalls itself rather than the backend, because the backend's state advances
+//! on its own clock and the session only ever writes what is already decided.
+
+use eew_protocol::{
+    CLIENT_HELLO_SCHEMA, ClientHello, Command, Delta, ErrorCategory, HelloDirection,
+    LogicalMessage, PROTOCOL_ERROR_SCHEMA, PROTOCOL_VERSION, ProtocolErrorMessage, Recoverability,
+    SERVER_HELLO_SCHEMA, ServerHello, Snapshot, TypedError,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use crate::{
+    BackendError, frame::FrameError, identity, read_frame, service::BackendService, write_frame,
+};
+
+/// Why a session could not continue.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("the client offered no protocol version this backend speaks")]
+    NoCommonProtocolVersion,
+    #[error("the client sent {observed} where a client hello was required")]
+    UnexpectedMessage { observed: &'static str },
+    #[error("framing: {0}")]
+    Frame(#[from] FrameError),
+    #[error("backend: {0}")]
+    Backend(#[from] BackendError),
+}
+
+/// What the session did with one client message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Served {
+    /// A command was handled and answered.
+    Command,
+    /// The client asked to be resent a coherent snapshot.
+    Resnapshot,
+    /// The client asked to disconnect, or the stream ended.
+    Finished,
+}
+
+/// One client connection.
+pub struct ClientSession<S> {
+    stream: S,
+    maximum_frame_bytes: u32,
+    client_instance_id: eew_protocol::OpaqueId,
+}
+
+impl<S> ClientSession<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    /// Exchanges hellos and sends the first coherent snapshot.
+    ///
+    /// The client is sent a snapshot before anything else it could act on. A
+    /// client that received deltas first would have nothing to apply them to,
+    /// and the only honest thing it could do with them is throw them away.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] when the stream fails or the client speaks no
+    /// version this backend does. A refused client is told why before the
+    /// stream closes.
+    pub async fn handshake(
+        mut stream: S,
+        service: &mut BackendService,
+    ) -> Result<Self, SessionError> {
+        // Bounded by the default before negotiation: the size a client is
+        // allowed to send cannot itself be set by an unbounded client message.
+        let hello: LogicalMessage = read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES).await?;
+        let LogicalMessage::ClientHello(hello) = hello else {
+            return Err(SessionError::UnexpectedMessage {
+                observed: message_label(&hello),
+            });
+        };
+        if hello.schema_version != CLIENT_HELLO_SCHEMA
+            || hello.direction != HelloDirection::ClientToServer
+        {
+            return Err(SessionError::UnexpectedMessage {
+                observed: "a hello that is not a client hello",
+            });
+        }
+        if !hello
+            .supported_protocol_versions
+            .iter()
+            .any(|version| version == PROTOCOL_VERSION)
+        {
+            // Told, then closed. A client that is simply dropped cannot tell an
+            // incompatible backend from a crashed one.
+            let refusal = protocol_error(
+                service,
+                ErrorCategory::UnsupportedProtocol,
+                "this backend speaks no version the client offered",
+                Recoverability::Fatal,
+            )?;
+            // Best effort. If the refusal cannot be delivered the client is
+            // being dropped anyway, and failing here would replace a clear
+            // "unsupported protocol" with an obscure write error.
+            if let Err(error) = write_frame(
+                &mut stream,
+                &LogicalMessage::ProtocolError(Box::new(refusal)),
+                crate::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            {
+                drop(error);
+            }
+            return Err(SessionError::NoCommonProtocolVersion);
+        }
+
+        // The client's own maximum bounds what it is sent, never raised above
+        // this backend's, so neither side can be made to handle more than it
+        // agreed to.
+        let negotiated = u32::try_from(hello.maximum_message_bytes)
+            .unwrap_or(crate::DEFAULT_MAX_FRAME_BYTES)
+            .min(crate::DEFAULT_MAX_FRAME_BYTES);
+
+        let server_hello = ServerHello {
+            schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            direction: HelloDirection::ServerToClient,
+            message_id: identity("message.server-hello")?,
+            generated_utc: service.clock().observed_at_utc,
+            service_instance_id: service.snapshot().service_instance_id,
+            stream_epoch: service.snapshot().stream_epoch,
+            mode: service.mode(),
+            build: service.producer().build.clone(),
+            selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: service.capabilities(),
+            resnapshot_required: true,
+        };
+        write_frame(
+            &mut stream,
+            &LogicalMessage::ServerHello(Box::new(server_hello)),
+            negotiated,
+        )
+        .await?;
+
+        let mut session = Self {
+            stream,
+            maximum_frame_bytes: negotiated,
+            client_instance_id: hello.client_instance_id,
+        };
+        session.send_snapshot(service).await?;
+        Ok(session)
+    }
+
+    /// Which client this session belongs to.
+    #[must_use]
+    pub const fn client_instance_id(&self) -> &eew_protocol::OpaqueId {
+        &self.client_instance_id
+    }
+
+    /// The frame size both ends agreed to.
+    #[must_use]
+    pub const fn maximum_frame_bytes(&self) -> u32 {
+        self.maximum_frame_bytes
+    }
+
+    /// Sends a coherent snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] when the stream fails.
+    pub async fn send_snapshot(
+        &mut self,
+        service: &mut BackendService,
+    ) -> Result<(), SessionError> {
+        let snapshot = service.snapshot();
+        self.send_snapshot_message(&snapshot).await
+    }
+
+    async fn send_snapshot_message(&mut self, snapshot: &Snapshot) -> Result<(), SessionError> {
+        write_frame(
+            &mut self.stream,
+            &LogicalMessage::Snapshot(Box::new(snapshot.clone())),
+            self.maximum_frame_bytes,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Pushes one delta to the client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] when the stream fails.
+    pub async fn send_delta(&mut self, delta: &Delta) -> Result<(), SessionError> {
+        write_frame(
+            &mut self.stream,
+            &LogicalMessage::Delta(Box::new(delta.clone())),
+            self.maximum_frame_bytes,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reads one client message and answers it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] when the stream fails in a way the session
+    /// cannot continue through. A malformed but well-framed message is
+    /// answered with a typed error and the session carries on, because the
+    /// framing is still trustworthy and dropping the connection would lose
+    /// state the client would then have to rebuild.
+    pub async fn serve_next(
+        &mut self,
+        service: &mut BackendService,
+    ) -> Result<Served, SessionError> {
+        let message: LogicalMessage =
+            match read_frame(&mut self.stream, self.maximum_frame_bytes).await {
+                Ok(message) => message,
+                Err(FrameError::Closed) => return Ok(Served::Finished),
+                Err(error) if error.stream_is_resumable() => {
+                    let typed = protocol_error(
+                        service,
+                        ErrorCategory::MalformedMessage,
+                        "the message could not be decoded",
+                        Recoverability::RetrySameConnection,
+                    )?;
+                    write_frame(
+                        &mut self.stream,
+                        &LogicalMessage::ProtocolError(Box::new(typed)),
+                        self.maximum_frame_bytes,
+                    )
+                    .await?;
+                    return Ok(Served::Command);
+                }
+                Err(error) => return Err(SessionError::Frame(error)),
+            };
+
+        let LogicalMessage::Command(command) = message else {
+            // Only commands travel client to server after the handshake. A
+            // client sending a snapshot is confused about which end it is.
+            let typed = protocol_error(
+                service,
+                ErrorCategory::MalformedMessage,
+                "only commands may be sent to the backend",
+                Recoverability::RetrySameConnection,
+            )?;
+            write_frame(
+                &mut self.stream,
+                &LogicalMessage::ProtocolError(Box::new(typed)),
+                self.maximum_frame_bytes,
+            )
+            .await?;
+            return Ok(Served::Command);
+        };
+
+        self.answer(service, &command).await
+    }
+
+    async fn answer(
+        &mut self,
+        service: &mut BackendService,
+        command: &Command,
+    ) -> Result<Served, SessionError> {
+        let disconnecting = command.command_type == eew_protocol::CommandType::Disconnect;
+        let resnapshotting = command.command_type == eew_protocol::CommandType::RequestResnapshot;
+
+        let outcome = service.handle(command)?;
+        // The delta goes first. A client that saw "completed" and a sequence it
+        // had not reached yet would have to hold the result until the delta
+        // arrived, and that is state it should not have to keep.
+        if let Some(delta) = &outcome.delta {
+            self.send_delta(delta).await?;
+        }
+        write_frame(
+            &mut self.stream,
+            &LogicalMessage::CommandResult(Box::new(outcome.result)),
+            self.maximum_frame_bytes,
+        )
+        .await?;
+
+        if resnapshotting {
+            self.send_snapshot(service).await?;
+            return Ok(Served::Resnapshot);
+        }
+        if disconnecting {
+            return Ok(Served::Finished);
+        }
+        Ok(Served::Command)
+    }
+}
+
+fn protocol_error(
+    service: &mut BackendService,
+    category: ErrorCategory,
+    message: &str,
+    recoverability: Recoverability,
+) -> Result<ProtocolErrorMessage, BackendError> {
+    let snapshot = service.snapshot();
+    Ok(ProtocolErrorMessage {
+        schema_version: PROTOCOL_ERROR_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: identity("message.protocol-error")?,
+        generated_utc: snapshot.generated_utc,
+        service_instance_id: Some(snapshot.service_instance_id),
+        stream_epoch: Some(snapshot.stream_epoch),
+        expected_sequence: None,
+        error: TypedError {
+            category,
+            message: message.to_owned(),
+            recoverability,
+            details: None,
+        },
+    })
+}
+
+const fn message_label(message: &LogicalMessage) -> &'static str {
+    match message {
+        LogicalMessage::ClientHello(_) => "a client hello",
+        LogicalMessage::ServerHello(_) => "a server hello",
+        LogicalMessage::Snapshot(_) => "a snapshot",
+        LogicalMessage::Delta(_) => "a delta",
+        LogicalMessage::Command(_) => "a command",
+        LogicalMessage::CommandResult(_) => "a command result",
+        LogicalMessage::ProtocolError(_) => "a protocol error",
+    }
+}
+
+/// A client hello this backend will accept, for clients and for tests.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] when an identifier is not usable.
+pub fn client_hello(
+    client_instance_id: &str,
+    build: eew_protocol::BuildIdentity,
+    generated_utc: eew_protocol::ProtocolTimestamp,
+    maximum_message_bytes: u64,
+) -> Result<ClientHello, BackendError> {
+    Ok(ClientHello {
+        schema_version: CLIENT_HELLO_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        direction: HelloDirection::ClientToServer,
+        message_id: identity("message.client-hello")?,
+        client_instance_id: identity(client_instance_id)?,
+        generated_utc,
+        build,
+        supported_protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
+        supported_product_schema_versions: vec![
+            "eew.product.service-health/1".to_owned(),
+            "eew.product.station-observation/1".to_owned(),
+            "eew.product.arrival-field/1".to_owned(),
+            "eew.product.ground-motion-grid/1".to_owned(),
+        ],
+        maximum_message_bytes,
+    })
+}
