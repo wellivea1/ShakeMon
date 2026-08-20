@@ -650,6 +650,88 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     }
 }
 
+/// States a reviewed catalogue entry as what it is, and what it is not.
+///
+/// Two lines, both required, from campaign section 8.6:
+///
+/// ```text
+/// external historical reference
+/// system detection unavailable
+/// ```
+///
+/// The second line is not decoration. Every other event panel in this console
+/// is empty because the detector does not exist, and a populated event card
+/// beside them would read as the detector having produced something. Saying so
+/// in the same card is the only place a reader is certain to be looking.
+pub fn external_reference(ui: &mut Ui, projected: &Projected) {
+    let Some(reference) = projected.external_reference() else {
+        return;
+    };
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            // The authority in the title, as the reference designs put
+            // "EVENT ORIGIN (USGS AUTOMATED)" in theirs. Whose answer this is
+            // is the first thing about it, not a row further down that a
+            // reader may not reach.
+            chip(
+                ui,
+                &projected.external_authority().map_or_else(
+                    || "EXTERNAL HISTORICAL REFERENCE".to_owned(),
+                    |authority| format!("EXTERNAL REFERENCE ({authority})"),
+                ),
+                Tone::Info,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Not a status chip: a project detection would be one, and
+                // this must not be mistaken for one at a glance.
+                ui.label(
+                    RichText::new("SYSTEM DETECTION UNAVAILABLE")
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_SECONDARY)),
+                );
+            });
+        });
+        ui.add_space(rhythm::LABEL_GAP);
+
+        field(ui, "Event", &reference.product_id);
+        if let Some(hypocenter) = reference.geometry.hypocenter() {
+            field(
+                ui,
+                "Hypocentre",
+                &format::coordinate(hypocenter.latitude_deg()),
+            );
+            field(ui, "", &format::coordinate(hypocenter.longitude_deg()));
+            field(
+                ui,
+                "Depth",
+                &format::distance_km(Some(hypocenter.depth_km())),
+            );
+        }
+        match &reference.magnitude {
+            eew_products::source::MagnitudeEstimate::Unavailable => {
+                field(ui, "Magnitude", format::UNAVAILABLE);
+            }
+            eew_products::source::MagnitudeEstimate::LowerBound { value, scale, .. }
+            | eew_products::source::MagnitudeEstimate::ProvisionalUncalibrated {
+                value,
+                scale,
+                ..
+            }
+            | eew_products::source::MagnitudeEstimate::Calibrated { value, scale, .. } => {
+                // The authority's value with the authority's scale. A magnitude
+                // shown without its scale is a number nothing can be compared
+                // against.
+                field(ui, "Magnitude", &format!("{value:.1} {scale}"));
+            }
+        }
+        note(
+            ui,
+            "Supplied with the historical session. This system produced no \
+             detection, and nothing here was estimated by it.",
+        );
+    });
+}
+
 /// Renders the shortcut overlay, section 9.
 ///
 /// Built from `keymap::BINDINGS`, which is also what the dispatcher matches

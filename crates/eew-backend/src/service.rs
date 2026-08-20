@@ -393,7 +393,23 @@ impl BackendService {
                     }
                 }
             }
-            CommandType::SelectSite | CommandType::ExportDiagnostics => {
+            CommandType::ExportDiagnostics => {
+                // Published as a product so it reaches the console the same way
+                // everything else does, and so exporting one is recorded in the
+                // journal rather than being an invisible side channel.
+                match self.publish_diagnostics() {
+                    Ok(delta) => delta,
+                    Err(reason) => {
+                        return Ok(self.reject(
+                            command,
+                            ErrorCategory::StorageFailure,
+                            &reason,
+                            Recoverability::RetrySameConnection,
+                        ));
+                    }
+                }
+            }
+            CommandType::SelectSite => {
                 return Ok(self.reject(
                     command,
                     ErrorCategory::CommandRejected,
@@ -480,10 +496,27 @@ impl BackendService {
         )
         .map_err(|error| error.to_string())?;
 
+        // The reviewed reference, when the session supplies one, goes out in
+        // the same batch as the session itself. Publishing it later would let a
+        // console draw a map of the session before it knew what the session was
+        // centred on.
+        let mut batch = vec![(Operation::Upsert, envelope)];
+        if let Some(reference) = &descriptor.external_reference {
+            batch.push((
+                Operation::Upsert,
+                crate::scenario::external_reference_envelope(
+                    &self.producer,
+                    self.origin,
+                    reference,
+                    &descriptor.evidence_class,
+                )
+                .map_err(|error| error.to_string())?,
+            ));
+        }
+
         self.mode = BackendMode::ArchiveReplay;
         self.session = Some(OpenSession { verified, archive });
-        self.publish(vec![(Operation::Upsert, envelope)])
-            .map_err(|error| error.to_string())
+        self.publish(batch).map_err(|error| error.to_string())
     }
 
     /// Builds one bounded viewport from the open session.
@@ -557,6 +590,30 @@ impl BackendService {
             .map_err(|error| error.to_string())
     }
 
+    /// Publishes a redacted diagnostic bundle.
+    ///
+    /// Redaction happens in `diagnostics`, by construction rather than by
+    /// filtering here: a bundle assembled with private data and then cleaned
+    /// is a bundle that was briefly wrong.
+    fn publish_diagnostics(&mut self) -> Result<Option<Delta>, String> {
+        let bundle = crate::diagnostics::bundle(self);
+        let product_id = "diagnostic.bundle";
+        let revision = self
+            .store
+            .get(&identity(product_id).map_err(|error| error.to_string())?)
+            .map_or(1, |held| held.revision.get().saturating_add(1));
+        let envelope = crate::scenario::diagnostic_envelope(
+            &self.producer,
+            self.origin,
+            product_id,
+            eew_protocol::Revision::new(revision).map_err(|error| error.to_string())?,
+            &bundle,
+        )
+        .map_err(|error| error.to_string())?;
+        self.publish(vec![(Operation::Upsert, envelope)])
+            .map_err(|error| error.to_string())
+    }
+
     fn reject(
         &mut self,
         command: &Command,
@@ -619,6 +676,12 @@ impl BackendService {
         identity(&format!("message.{kind}.{counter}"))
             .or_else(|_| identity(kind))
             .unwrap_or_else(|_| self.service_instance_id.clone())
+    }
+
+    /// This backend instance's identity.
+    #[must_use]
+    pub const fn service_instance_id(&self) -> &eew_protocol::OpaqueId {
+        &self.service_instance_id
     }
 
     /// The producer identity every product carries.
@@ -807,23 +870,65 @@ mod tests {
     #[test]
     fn a_command_the_backend_does_not_implement_says_so() {
         let mut service = service();
-        for unsupported in [
-            CommandType::OpenVerifiedReplay,
-            CommandType::RequestWaveformViewport,
-            CommandType::ExportDiagnostics,
-        ] {
-            let outcome = service
-                .handle(&command(
-                    &format!("c.{unsupported:?}"),
-                    unsupported,
-                    CommandArguments::default(),
-                ))
-                .expect("handled");
-            // Refused explicitly rather than accepted and ignored: a console
-            // that got "completed" for a viewport it never receives would wait
-            // forever.
-            assert_eq!(outcome.result.status, CommandStatus::Rejected);
-        }
+        // `open_verified_replay`, `request_waveform_viewport`, and
+        // `export_diagnostics` are implemented and refuse for their own
+        // reasons, which their own tests cover. What is left genuinely
+        // unimplemented is site selection, and it is refused explicitly rather
+        // than accepted and ignored: a console told "completed" for something
+        // that never happens would wait for it forever.
+        let outcome = service
+            .handle(&command(
+                "c.select-site",
+                CommandType::SelectSite,
+                CommandArguments::default(),
+            ))
+            .expect("handled");
+        assert_eq!(outcome.result.status, CommandStatus::Rejected);
+    }
+
+    #[test]
+    fn exporting_diagnostics_publishes_a_redacted_bundle() {
+        let mut service = service();
+        service.advance_to(DURATION_NS).expect("advanced");
+        let outcome = service
+            .handle(&command(
+                "c.diagnostics",
+                CommandType::ExportDiagnostics,
+                CommandArguments::default(),
+            ))
+            .expect("handled");
+        assert_eq!(outcome.result.status, CommandStatus::Completed);
+
+        let bundle = service
+            .store()
+            .products()
+            .into_iter()
+            .find(|product| product.product_kind == eew_protocol::ProductKind::DiagnosticEvent)
+            .expect("the bundle is published as a product");
+        assert_eq!(
+            bundle.payload["redaction"].as_str(),
+            Some(crate::diagnostics::REDACTION_STATEMENT)
+        );
+        // Exporting twice revises one bundle rather than accumulating them: a
+        // user pressing the button repeatedly must not grow the journal without
+        // bound.
+        service
+            .handle(&command(
+                "c.diagnostics.2",
+                CommandType::ExportDiagnostics,
+                CommandArguments::default(),
+            ))
+            .expect("handled");
+        assert_eq!(
+            service
+                .store()
+                .products()
+                .into_iter()
+                .filter(|product| product.product_kind
+                    == eew_protocol::ProductKind::DiagnosticEvent)
+                .count(),
+            1
+        );
     }
 
     #[test]

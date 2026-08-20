@@ -7,6 +7,7 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+mod alpha;
 mod capture_fuzz;
 mod completion_status;
 mod fuzz_smoke;
@@ -44,6 +45,7 @@ fn run() -> Result<(), TaskError> {
             run_check(&root)?;
             run_repository_lints(&root)
         }
+        "alpha" => alpha::run(&root, arguments),
         "provider-audit" => provider_audit::run(&root, arguments),
         "completion-status" => completion_status::run(&root, arguments),
         "fuzz" => fuzz_smoke::run(&root, arguments),

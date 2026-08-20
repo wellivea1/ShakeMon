@@ -241,6 +241,22 @@ const SECONDS_PER_HOUR: f64 = 3_600.0;
 /// scrubber's extent is a control affordance rather than a claim about it.
 const REPLAY_WINDOW_S: f64 = 40.0;
 
+/// A session descriptor named on the command line, if one was.
+///
+/// `--session <path>`. The console asks the backend to open it once connected;
+/// it does not read the file itself. Verification belongs to the one process
+/// that owns the material, and a console that parsed a descriptor would be a
+/// second opinion about whether a session is valid.
+fn session_argument() -> Option<String> {
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--session" {
+            return arguments.next();
+        }
+    }
+    None
+}
+
 /// Where the console looks for its backend.
 ///
 /// The platform-local endpoint from ADR-0036, overridable for a developer
@@ -274,6 +290,18 @@ struct Console {
     backend: client::BackendView,
     /// That state, projected into the products the scene builder draws.
     projected: projection::Projected,
+    /// A session descriptor to open once the backend is reachable.
+    ///
+    /// Taken once and cleared, so a reconnect does not reopen it: the backend
+    /// keeps the session across a console restart, and asking again would
+    /// re-verify material that is already open.
+    pending_session: Option<String>,
+    /// The channel selected in the waveform view.
+    ///
+    /// Shared with the map and the table rather than local to one surface: a
+    /// selection that meant something different depending on where it was made
+    /// is a selection a user cannot rely on.
+    selected_channel: Option<String>,
     /// The window and resolution the last viewport request asked for.
     ///
     /// Kept so a resize or a redraw does not re-ask for what is already on
@@ -311,6 +339,8 @@ impl Default for Console {
             client: client::BackendClient::connect(backend_endpoint()),
             backend: client::BackendView::default(),
             projected: projection::Projected::default(),
+            pending_session: session_argument(),
+            selected_channel: None,
             requested_window: None,
             recovery_requested: false,
             view: View::Map,
@@ -480,6 +510,15 @@ impl eframe::App for Console {
         // a map that disagree by one delta.
         self.backend = self.client.view();
         self.projected = projection::Projected::from_envelopes(&self.backend.products);
+
+        // A session named on the command line is opened once, as soon as there
+        // is a backend to ask. Doing it here rather than at construction is
+        // what makes it survive the backend not being up yet.
+        if self.backend.connection.is_current()
+            && let Some(session) = self.pending_session.take()
+        {
+            self.client.request(client::Request::OpenSession(session));
+        }
 
         // The reducer refused a delta and said what it needed. Acting on that
         // is the console's half of the recovery: asking is how it gets told,
@@ -651,6 +690,7 @@ impl Console {
                     .id_salt("status_rail_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        panels::external_reference(ui, &self.projected);
                         panels::status_rail(ui, &self.backend, &self.projected);
                     });
             });
@@ -852,20 +892,73 @@ impl Console {
                     })
                 })
         });
-        let scene = waveform_view::build(&traces, plot, cursor);
+        // A click in a lane selects that channel's station, so a selection made
+        // here is the same selection the map and the table show. The reference
+        // designs put the station's identity on its own card beside its trace;
+        // the lane header does the same job in the reserved inset.
+        let response = ui.allocate_rect(available, egui::Sense::click());
+        if let (true, Some(position)) = (response.clicked(), response.interact_pointer_pos()) {
+            let lane = waveform_view::lane_at(position.y - available.min.y);
+            self.selected_channel = lane
+                .and_then(|lane| traces.get(lane))
+                .map(|trace| trace.canonical_source.to_owned());
+        }
+
+        let scene = waveform_view::build(&traces, plot, cursor, self.selected_channel.as_deref());
         paint::paint_scene(ui.painter(), &scene);
+
+        // A provenance strip along the bottom, as the reference consoles put
+        // projection, sources, and version along theirs. Every surface in this
+        // console states the basis of its numbers; for a waveform that is the
+        // session it came from and the class of evidence that session is.
+        if let Some(session) = self.projected.session() {
+            let evidence = session
+                .get("evidence_class")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unstated");
+            let identity = session
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unnamed");
+            let refused = session
+                .get("records_refused")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let mut strip = format!(
+                "SESSION {identity} \u{b7} {} \u{b7} raw counts as admitted",
+                evidence.replace('_', " ")
+            );
+            if refused > 0 {
+                // Said here rather than only in the status rail: a reader
+                // looking at a thin trace needs to know the thinness was
+                // reported, not discovered by them.
+                strip.push_str(&format!(" \u{b7} {refused} record(s) refused"));
+            }
+            ui.painter_at(available).text(
+                egui::pos2(available.min.x + 8.0, available.max.y - 6.0),
+                egui::Align2::LEFT_BOTTOM,
+                strip,
+                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                paint(neutral::TEXT_SECONDARY),
+            );
+        }
 
         // Labels in the reserved inset: channel, units, and what the trace
         // actually is. A trace without its units is a shape, not a measurement.
         let painter = ui.painter_at(available);
         for (index, trace) in traces.iter().enumerate() {
             let top = available.min.y + waveform_view::lane_top(index);
+            let selected = self.selected_channel.as_deref() == Some(trace.canonical_source);
             painter.text(
                 egui::pos2(available.min.x + 8.0, top + 4.0),
                 egui::Align2::LEFT_TOP,
                 trace.canonical_source,
                 FontId::new(theme::SMALL_PT, FontFamily::Monospace),
-                paint(neutral::TEXT_PRIMARY),
+                paint(if selected {
+                    neutral::ACCENT
+                } else {
+                    neutral::TEXT_PRIMARY
+                }),
             );
             painter.text(
                 egui::pos2(available.min.x + 8.0, top + 20.0),

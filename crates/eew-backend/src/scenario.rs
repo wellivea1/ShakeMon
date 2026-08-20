@@ -429,6 +429,131 @@ pub fn session_envelope(
     )
 }
 
+/// The product that carries a user-supplied reviewed catalogue entry.
+///
+/// Published as a `source_revision` whose geometry is `ExternalReviewedSource`,
+/// which is the representation `eew-products` already has for exactly this: an
+/// answer that came from an authority rather than from this system. The
+/// provider name travels inside the geometry, so a consumer that reads the
+/// source cannot fail to see whose it is.
+///
+/// It is not a detection and must never be presented as one. Three things
+/// enforce that rather than a comment asking for it: the geometry variant says
+/// where it came from, the magnitude is carried only when the authority
+/// published one, and the evidence class is the session's own.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] when an identifier is not usable or the reference
+/// carries coordinates outside the supported domain.
+pub fn external_reference_envelope(
+    producer: &ProducerIdentity,
+    origin: ProtocolTimestamp,
+    reference: &crate::historical::ExternalReference,
+    evidence_class: &str,
+) -> Result<ProductEnvelope, BackendError> {
+    let hypocenter = GeoPoint::new(
+        reference.latitude_degrees,
+        reference.longitude_degrees,
+        reference.depth_km,
+    )
+    .map_err(|_| BackendError::ScenarioUnavailable {
+        part: "external reference hypocentre",
+    })?;
+
+    let magnitude = match (reference.magnitude, reference.magnitude_scale.as_ref()) {
+        // The authority's own value and its own scale, together. A magnitude
+        // without its scale is a number that cannot be compared with anything.
+        //
+        // `Calibrated` is the right state: a reviewed catalogue magnitude came
+        // from a method calibrated against reviewed data, which is what that
+        // variant means. What keeps it from reading as *this* system's
+        // calibrated estimate is the geometry beside it, which names the
+        // authority it came from. No uncertainty is invented -- the authority
+        // published a value, and widening it here would be adding an error bar
+        // nobody computed.
+        (Some(value), Some(scale)) => MagnitudeEstimate::Calibrated {
+            value,
+            scale: scale.clone(),
+            uncertainty: None,
+        },
+        // Anything else is unavailable, which is not the same as zero and not
+        // the same as this system having estimated one.
+        _ => MagnitudeEstimate::Unavailable,
+    };
+
+    let revision = SourceRevision {
+        schema_version: SourceRevision::SCHEMA.to_owned(),
+        product_id: format!("external.{}.{}", reference.authority, reference.event_id),
+        revision: 1,
+        geometry: SourceGeometry::ExternalReviewedSource {
+            hypocenter,
+            provider: reference.authority.clone(),
+        },
+        effective_time_s: 0.0,
+        generated_time_s: 0.0,
+        // The authority's origin time, with no uncertainty of this system's
+        // invention: a reviewed origin is a point, and widening it here would
+        // be adding an error bar nobody computed.
+        origin_time: OriginTimeDistribution::new(0.0, 0.0, 0.0).map_err(|_| {
+            BackendError::ScenarioUnavailable {
+                part: "external origin time",
+            }
+        })?,
+        horizontal_uncertainty_km: 0.0,
+        depth_uncertainty_km: 0.0,
+        magnitude,
+        lifecycle: LifecycleState::Final,
+        evidence_class: evidence_class.to_owned(),
+        supersedes_revision: None,
+        expiry_time_s: None,
+        model_hashes: Vec::new(),
+        input_observation_ids: Vec::new(),
+    };
+
+    envelope(
+        producer,
+        origin,
+        &format!("external.{}", reference.event_id),
+        ProductKind::SourceRevision,
+        SourceRevision::SCHEMA,
+        Revision::FIRST,
+        Lifecycle::Final,
+        vec![lineage(LineageKind::InputLedger, "session.open")?],
+        serde_json::to_value(&revision).map_err(|_| BackendError::ScenarioUnavailable {
+            part: "external reference",
+        })?,
+    )
+}
+
+/// The product that carries a redacted diagnostic bundle.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] when an identifier is not usable or the bundle will
+/// not serialize.
+pub fn diagnostic_envelope(
+    producer: &ProducerIdentity,
+    origin: ProtocolTimestamp,
+    product_id: &str,
+    revision: Revision,
+    bundle: &crate::diagnostics::DiagnosticBundle,
+) -> Result<ProductEnvelope, BackendError> {
+    envelope(
+        producer,
+        origin,
+        product_id,
+        ProductKind::DiagnosticEvent,
+        crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA,
+        revision,
+        Lifecycle::Active,
+        Vec::new(),
+        serde_json::to_value(bundle).map_err(|_| BackendError::ScenarioUnavailable {
+            part: "diagnostic bundle",
+        })?,
+    )
+}
+
 /// The product that carries one channel's waveform viewport.
 ///
 /// # Errors
