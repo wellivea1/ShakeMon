@@ -262,6 +262,8 @@ pub enum CausalArchiveReplayError {
     },
     #[error("capture record {capture_record_id} occurs more than once in one archive plan")]
     DuplicateCaptureRecord { capture_record_id: String },
+    #[error("capture {capture_record_id} repeats an archive record identity in one plan")]
+    DuplicateRecordIdentity { capture_record_id: String },
     #[error(
         "archive availability clock moved backwards or overflowed from {origin_utc_nanos} to {last_utc_nanos}"
     )]
@@ -304,11 +306,15 @@ pub fn plan_causal_archive_replay(
     }
 
     let mut capture_ids = BTreeSet::new();
+    let mut record_identities = BTreeSet::new();
     for record in &records {
         validate_archive_record(record)?;
         let capture_record_id = record.capture().record_id.clone();
         if !capture_ids.insert(capture_record_id.clone()) {
             return Err(CausalArchiveReplayError::DuplicateCaptureRecord { capture_record_id });
+        }
+        if !record_identities.insert(record.raw_transport().identity().clone()) {
+            return Err(CausalArchiveReplayError::DuplicateRecordIdentity { capture_record_id });
         }
     }
 

@@ -128,6 +128,7 @@ fn bad_record(
     arrival_delta_nanos: i64,
     monotonic_nanos: u64,
     sequence: u64,
+    capture_seed: u64,
 ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
     let bytes = record_bytes("BAD", "HHZ", 0, 100)?;
     let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
@@ -156,12 +157,12 @@ fn bad_record(
     let capture = CaptureReceipt {
         result_schema_version: "eew.capture.result/1",
         evidence_class: evidence_class_name,
-        record_id: format!("{sequence:064x}"),
-        chunk_id: format!("{:064x}", sequence + 1_000),
-        payload_sha256: format!("{:064x}", sequence + 2_000),
-        manifest_sha256: format!("{:064x}", sequence + 3_000),
-        chunk_file: format!("{sequence}.eewc"),
-        manifest_file: format!("{sequence}.eewm.json"),
+        record_id: format!("{capture_seed:064x}"),
+        chunk_id: format!("{:064x}", capture_seed + 1_000),
+        payload_sha256: format!("{:064x}", capture_seed + 2_000),
+        manifest_sha256: format!("{:064x}", capture_seed + 3_000),
+        chunk_file: format!("{capture_seed}.eewc"),
+        manifest_file: format!("{capture_seed}.eewm.json"),
         payload_size_bytes: u64::try_from(bytes.len())?,
     };
     Ok(normalize_admitted_waveform(
@@ -211,10 +212,18 @@ fn complete_record_end_and_identity_define_one_permutation_invariant_schedule()
     ];
     let mut reversed = records.clone();
     reversed.reverse();
+    let shuffled = vec![
+        records[2].clone(),
+        records[0].clone(),
+        records[3].clone(),
+        records[1].clone(),
+    ];
 
     let forward = plan_causal_archive_replay(records, CausalArchiveReplayLimits::default())?;
     let reverse = plan_causal_archive_replay(reversed, CausalArchiveReplayLimits::default())?;
+    let shuffled = plan_causal_archive_replay(shuffled, CausalArchiveReplayLimits::default())?;
     assert_eq!(forward.summary(), reverse.summary());
+    assert_eq!(forward.summary(), shuffled.summary());
     assert_eq!(
         forward.schedule()[0].canonical_source,
         "FDSN:XF_ORDER_00_H_H_N"
@@ -249,7 +258,14 @@ fn complete_record_end_and_identity_define_one_permutation_invariant_schedule()
 fn wrong_evidence_arrival_and_monotonic_semantics_fail_before_execution()
 -> Result<(), Box<dyn Error>> {
     let metadata = snapshot("BAD")?;
-    let synthetic = bad_record(&metadata, EvidenceClass::SyntheticFaultInjection, 0, 0, 1)?;
+    let synthetic = bad_record(
+        &metadata,
+        EvidenceClass::SyntheticFaultInjection,
+        0,
+        0,
+        1,
+        1,
+    )?;
     assert!(matches!(
         plan_causal_archive_replay(vec![synthetic], CausalArchiveReplayLimits::default()),
         Err(CausalArchiveReplayError::UnsupportedEvidenceClass { .. })
@@ -260,6 +276,7 @@ fn wrong_evidence_arrival_and_monotonic_semantics_fail_before_execution()
         EvidenceClass::HistoricalScientificReplay,
         -1,
         0,
+        2,
         2,
     )?;
     assert!(matches!(
@@ -273,10 +290,35 @@ fn wrong_evidence_arrival_and_monotonic_semantics_fail_before_execution()
         0,
         1,
         3,
+        3,
     )?;
     assert!(matches!(
         plan_causal_archive_replay(vec![false_monotonic], CausalArchiveReplayLimits::default()),
         Err(CausalArchiveReplayError::HistoricalMonotonicReceiptPresent { .. })
+    ));
+
+    let first_identity = bad_record(
+        &metadata,
+        EvidenceClass::HistoricalScientificReplay,
+        0,
+        0,
+        9,
+        9,
+    )?;
+    let repeated_identity = bad_record(
+        &metadata,
+        EvidenceClass::HistoricalScientificReplay,
+        0,
+        0,
+        9,
+        10,
+    )?;
+    assert!(matches!(
+        plan_causal_archive_replay(
+            vec![first_identity, repeated_identity],
+            CausalArchiveReplayLimits::default()
+        ),
+        Err(CausalArchiveReplayError::DuplicateRecordIdentity { .. })
     ));
     Ok(())
 }
