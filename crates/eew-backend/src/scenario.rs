@@ -18,6 +18,9 @@ use eew_products::{
     grid::Grid,
     ground_motion::{GroundMotionGrid, StationObservation},
     rupture::{FaultPatch, RectangularFault},
+    source::{
+        LifecycleState, MagnitudeEstimate, OriginTimeDistribution, SourceGeometry, SourceRevision,
+    },
 };
 use eew_protocol::{
     Lifecycle, LineageKind, LineageReference, Operation, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
@@ -156,6 +159,77 @@ impl BundledScenario {
             });
         }
 
+        // The source, before anything derived from it. An arrival field whose
+        // source has not been published is a field whose lineage points at
+        // nothing, and the console needs the hypocentre to say which way a cell
+        // lies from the event.
+        let hypocenter = fault
+            .hypocenter()
+            .map_err(|_| BackendError::ScenarioUnavailable { part: "hypocenter" })?;
+        let source = SourceRevision {
+            schema_version: SourceRevision::SCHEMA.to_owned(),
+            product_id: "event.demo.source".to_owned(),
+            revision: 1,
+            geometry: SourceGeometry::RectangularFiniteFault {
+                hypocenter,
+                fault: fault.clone(),
+            },
+            effective_time_s: 0.0,
+            generated_time_s: 1.0,
+            origin_time: OriginTimeDistribution::new(0.0, -0.3, 0.4).map_err(|_| {
+                BackendError::ScenarioUnavailable {
+                    part: "origin time",
+                }
+            })?,
+            horizontal_uncertainty_km: 7.5,
+            depth_uncertainty_km: 10.0,
+            // The demo estimates no magnitude, and says so rather than
+            // publishing a number nothing computed.
+            magnitude: MagnitudeEstimate::Unavailable,
+            lifecycle: LifecycleState::Growing,
+            evidence_class: EVIDENCE_CLASS.to_owned(),
+            supersedes_revision: None,
+            expiry_time_s: None,
+            model_hashes: Vec::new(),
+            input_observation_ids: Vec::new(),
+        };
+        schedule.push(ScheduledProduct {
+            at_ns: 1_000_000_000,
+            operation: Operation::Upsert,
+            envelope: envelope(
+                producer,
+                origin,
+                "event.demo.source",
+                ProductKind::SourceRevision,
+                SourceRevision::SCHEMA,
+                Revision::FIRST,
+                Lifecycle::Active,
+                Vec::new(),
+                serde_json::to_value(&source).map_err(|_| BackendError::ScenarioUnavailable {
+                    part: "source revision",
+                })?,
+            )?,
+        });
+
+        // The discretized rupture, which the map draws as it grows.
+        schedule.push(ScheduledProduct {
+            at_ns: 1_000_000_000,
+            operation: Operation::Upsert,
+            envelope: envelope(
+                producer,
+                origin,
+                "event.demo.rupture",
+                ProductKind::RuptureProgress,
+                "eew.product.rupture-patches/1",
+                Revision::FIRST,
+                Lifecycle::Active,
+                vec![lineage(LineageKind::Product, "event.demo.source")?],
+                serde_json::to_value(&patches).map_err(|_| BackendError::ScenarioUnavailable {
+                    part: "rupture patches",
+                })?,
+            )?,
+        });
+
         for (phase, at_ns) in [(Phase::P, 2_000_000_000), (Phase::S, 3_000_000_000)] {
             let field = arrival_field(&model, &grid, &patches, phase)?;
             schedule.push(ScheduledProduct {
@@ -179,9 +253,6 @@ impl BundledScenario {
             });
         }
 
-        let hypocenter = fault
-            .hypocenter()
-            .map_err(|_| BackendError::ScenarioUnavailable { part: "hypocenter" })?;
         let motion = motion_grid(&grid, &hypocenter)?;
         schedule.push(ScheduledProduct {
             at_ns: 5_000_000_000,

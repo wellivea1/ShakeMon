@@ -52,12 +52,14 @@ mod tests {
     ///
     /// Compiled in rather than read from disk, so the test checks the sources
     /// this binary was actually built from.
-    const SOURCES: [(&str, &str); 6] = [
+    const SOURCES: [(&str, &str); 8] = [
         ("main.rs", include_str!("main.rs")),
         ("panels.rs", include_str!("panels.rs")),
         ("views.rs", include_str!("views.rs")),
         ("theme.rs", include_str!("theme.rs")),
-        ("scenario.rs", include_str!("scenario.rs")),
+        ("client.rs", include_str!("client.rs")),
+        ("projection.rs", include_str!("projection.rs")),
+        ("scene.rs", include_str!("scene.rs")),
         ("glyphs.rs", include_str!("glyphs.rs")),
     ];
 

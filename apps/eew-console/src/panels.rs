@@ -7,7 +7,9 @@
 //! headlessly while the pixels are reviewed on a display.
 
 use crate::{
-    glyphs, scenario,
+    client::BackendView,
+    glyphs,
+    projection::Projected,
     theme::{self, Tone, chip, field, field_coloured, note, paint, rule, section, swatch},
 };
 use eew_products::{
@@ -33,13 +35,16 @@ use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
 /// reason this is a list of rows rather than a strip of checkboxes: a control
 /// that says only "P-wave field" invites the reader to treat a modelled curve
 /// and a measured value as the same class of claim, and the two are not.
-pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: ProductKind) {
+pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
     for layer in Layer::all() {
         let mut on = set.is_on(layer);
-        let basis = if layer == Layer::Field {
-            Basis::for_product(dominant)
-        } else {
-            layer.basis()
+        let basis = match (layer, dominant) {
+            (Layer::Field, Some(dominant)) => Basis::for_product(dominant),
+            // No product has been published, so the field row states no basis
+            // for one. Naming a basis here would describe a claim the console
+            // has not been sent.
+            (Layer::Field, None) => Basis::Modelled,
+            _ => layer.basis(),
         };
 
         let response = ui
@@ -531,7 +536,7 @@ const HERO_CLOCK_PT: f32 = 22.0;
 const MIN_TRACK_W: f32 = 120.0;
 
 /// Renders the status rail, section 8.1.
-pub fn status_rail(ui: &mut Ui, bundled: &scenario::Bundled, clock_s: f64) {
+pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     section(ui, "Pipeline");
     for stage in [
         "Acquisition",
@@ -557,21 +562,66 @@ pub fn status_rail(ui: &mut Ui, bundled: &scenario::Bundled, clock_s: f64) {
     section(ui, "Events");
     note(ui, "No event hypotheses. The detector is not built.");
 
-    section(ui, "Scenario");
-    field(ui, "Name", scenario::NAME);
-    field(ui, "Clock", &format::replay_clock(clock_s));
+    // The backend, before the science: a reader looking at an empty map needs
+    // to know whether nothing is happening or nothing is connected.
+    section(ui, "Backend");
+    ui.horizontal(|ui| {
+        let tone = if backend.connection.is_current() {
+            Tone::Info
+        } else {
+            Tone::Warn
+        };
+        chip(ui, backend.connection.label(), tone);
+    });
     field(
         ui,
-        "Cells",
-        &format!(
-            "{}\u{d7}{}",
-            bundled.grid().rows(),
-            bundled.grid().columns()
-        ),
+        "Service",
+        backend
+            .service_instance_id
+            .as_deref()
+            .unwrap_or(format::UNAVAILABLE),
     );
-    field(ui, "Patches", &bundled.patches().len().to_string());
-    field(ui, "Stations", &bundled.stations().len().to_string());
-    match bundled.hypocenter() {
+    field(ui, "Sequence", &backend.sequence.to_string());
+    field(
+        ui,
+        "Clock",
+        &backend
+            .position_s()
+            .map_or_else(|| format::UNAVAILABLE.to_owned(), format::replay_clock),
+    );
+    field(ui, "Products", &backend.products.len().to_string());
+    if backend.pending_commands > 0 {
+        field(ui, "Pending", &backend.pending_commands.to_string());
+    }
+    if let Some(error) = &backend.last_command_error {
+        note(ui, error);
+    }
+    if projected.undecodable_count() > 0 {
+        // Drawn less than was sent, and saying so. Silence here would look
+        // like a backend that published less.
+        note(
+            ui,
+            &format!(
+                "{} product(s) could not be decoded and are not drawn.",
+                projected.undecodable_count()
+            ),
+        );
+    }
+
+    section(ui, "Replay");
+    match projected.grid() {
+        Some(grid) => {
+            field(
+                ui,
+                "Cells",
+                &format!("{}\u{d7}{}", grid.rows(), grid.columns()),
+            );
+        }
+        None => field(ui, "Cells", format::UNAVAILABLE),
+    }
+    field(ui, "Patches", &projected.patches().len().to_string());
+    field(ui, "Stations", &projected.stations().len().to_string());
+    match projected.hypocenter() {
         Some(source) => {
             field(ui, "Hypocentre", &format::coordinate(source.latitude_deg()));
             field(ui, "", &format::coordinate(source.longitude_deg()));
@@ -581,17 +631,23 @@ pub fn status_rail(ui: &mut Ui, bundled: &scenario::Bundled, clock_s: f64) {
     }
 
     section(ui, "Dominant product");
-    let motion = bundled.motion();
-    field(ui, "Kind", &motion.product_kind.label().replace('_', " "));
-    field(ui, "Measure", &motion.measure);
-    field(ui, "Model", &motion.model_id);
-    ui.horizontal(|ui| {
-        chip(ui, &motion.qualification.replace('_', " "), Tone::Warn);
-    });
-    note(
-        ui,
-        "A project-authored synthetic relation with no regional validity.",
-    );
+    match projected.dominant_motion() {
+        Some(motion) => {
+            field(ui, "Kind", &motion.product_kind.label().replace('_', " "));
+            field(ui, "Measure", &motion.measure);
+            field(ui, "Model", &motion.model_id);
+            ui.horizontal(|ui| {
+                chip(ui, &motion.qualification.replace('_', " "), Tone::Warn);
+            });
+            note(
+                ui,
+                "A project-authored synthetic relation with no regional validity.",
+            );
+        }
+        // No product, so no claim about one. The console does not name a model
+        // it has not been sent.
+        None => note(ui, "No ground-motion product has been published."),
+    }
 }
 
 /// Renders the shortcut overlay, section 9.
