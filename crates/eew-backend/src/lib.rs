@@ -16,6 +16,7 @@
 //! synthetic fixture, every product it emits says so, and every snapshot
 //! carries the qualification.
 
+pub mod archive;
 pub mod demo_stations;
 pub mod frame;
 pub mod historical;
@@ -26,6 +27,7 @@ pub mod waveform;
 
 use eew_protocol::{IdentityError, JournalError, OpaqueId, StoreError};
 
+pub use archive::{ArchiveRead, MAX_RECORDS_PER_OBJECT, read_session};
 pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
 pub use historical::{
     ExternalReference, FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession, ReferenceKind,
@@ -45,6 +47,8 @@ pub use waveform::{
 pub enum BackendError {
     #[error("the bundled scenario could not build its {part}")]
     ScenarioUnavailable { part: &'static str },
+    #[error("{path} could not be read: {reason}")]
+    ArchiveUnreadable { path: String, reason: String },
     #[error("identity: {0}")]
     Identity(#[from] IdentityError),
     #[error("journal: {0}")]

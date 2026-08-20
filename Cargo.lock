@@ -1005,9 +1005,12 @@ dependencies = [
 name = "eew-backend"
 version = "0.1.0"
 dependencies = [
+ "eew-core",
  "eew-domain",
+ "eew-ingest",
  "eew-products",
  "eew-protocol",
+ "miniseed-rs",
  "serde",
  "serde_json",
  "sha2",

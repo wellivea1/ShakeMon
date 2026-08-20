@@ -9,7 +9,7 @@
 //! seek; it may not tell the service what time it is. That asymmetry is the
 //! reason a console cannot drift from the backend it is drawing.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 use eew_protocol::{
     BackendMode, Capabilities, Change, ClockRunState, ClockState, Command, CommandResult,
@@ -18,7 +18,10 @@ use eew_protocol::{
     RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Snapshot, TypedError,
 };
 
-use crate::{BackendError, identity, scenario::BundledScenario};
+use crate::{
+    BackendError, archive::ArchiveRead, historical::VerifiedSession, identity,
+    scenario::BundledScenario,
+};
 
 /// The qualification every snapshot carries.
 ///
@@ -35,6 +38,18 @@ pub const QUALIFICATION: &str = "EXPERIMENTAL REPLAY / RESEARCH SOFTWARE \u{b7} 
 /// visible within a frame or two rather than after a second of smooth motion
 /// that was invented locally.
 pub const CLOCK_UNCERTAINTY_NS: u64 = 250_000_000;
+
+/// A verified session and everything read from it.
+///
+/// Held together because they are only meaningful together: the descriptor
+/// says what the material should be and the read says what it turned out to
+/// contain, and a console needs both to explain a channel that produced less
+/// than its session promised.
+#[derive(Debug)]
+pub struct OpenSession {
+    pub verified: VerifiedSession,
+    pub archive: ArchiveRead,
+}
 
 /// What one command did.
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +73,8 @@ pub struct BackendService {
     position_ns: u64,
     run_state: ClockRunState,
     rate: Rate,
+    /// The open historical session, when one has been verified.
+    session: Option<OpenSession>,
     /// Command results by command id, so a retry is answered rather than rerun.
     completed: BTreeMap<eew_protocol::OpaqueId, CommandResult>,
     /// Commands superseded before they ran, kept so the client can be told.
@@ -98,6 +115,7 @@ impl BackendService {
             position_ns: 0,
             run_state: ClockRunState::Paused,
             rate: Rate::ORIGINAL,
+            session: None,
             completed: BTreeMap::new(),
             message_counter: 0,
         };
@@ -352,16 +370,59 @@ impl BackendService {
             // resnapshot is a message, not a mutation, and disconnecting is
             // not something the store has an opinion about.
             CommandType::RequestResnapshot | CommandType::Disconnect => None,
-            CommandType::OpenVerifiedReplay
-            | CommandType::RequestWaveformViewport
-            | CommandType::SelectSite
-            | CommandType::ExportDiagnostics => {
+            CommandType::OpenVerifiedReplay => {
+                let Some(path) = command.arguments.session_id.as_ref() else {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "opening a replay requires a session descriptor path",
+                        Recoverability::RetrySameConnection,
+                    ));
+                };
+                match self.open_session(Path::new(path.as_str())) {
+                    Ok(delta) => delta,
+                    // A refused session is information the user needs -- which
+                    // file, and what was wrong with it -- not a backend fault.
+                    Err(reason) => {
+                        return Ok(self.reject(
+                            command,
+                            ErrorCategory::NotFound,
+                            &reason,
+                            Recoverability::RetrySameConnection,
+                        ));
+                    }
+                }
+            }
+            CommandType::SelectSite | CommandType::ExportDiagnostics => {
                 return Ok(self.reject(
                     command,
                     ErrorCategory::CommandRejected,
                     "this backend does not implement that command yet",
                     Recoverability::Fatal,
                 ));
+            }
+            CommandType::RequestWaveformViewport => {
+                let Some(request) = command.arguments.viewport.as_ref() else {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "a viewport request is required",
+                        Recoverability::RetrySameConnection,
+                    ));
+                };
+                match self.publish_viewport(request) {
+                    Ok(delta) => delta,
+                    // Refused with the reason. A client told "completed" for a
+                    // viewport it never receives would wait for one for ever.
+                    Err(reason) => {
+                        return Ok(self.reject(
+                            command,
+                            ErrorCategory::NotFound,
+                            &reason,
+                            Recoverability::RetrySameConnection,
+                        ));
+                    }
+                }
             }
         };
 
@@ -388,6 +449,112 @@ impl BackendService {
             .collect();
         self.position_ns = target;
         self.publish(due)
+    }
+
+    /// The open session, when one has been verified.
+    #[must_use]
+    pub const fn session(&self) -> Option<&OpenSession> {
+        self.session.as_ref()
+    }
+
+    /// Verifies a session descriptor and reads what it references.
+    ///
+    /// Returns the delta that announced it. Failure is a string rather than an
+    /// error type because it goes straight to a user: what they need is which
+    /// file and what was wrong with it, not a variant to match on.
+    fn open_session(&mut self, path: &Path) -> Result<Option<Delta>, String> {
+        let verified =
+            crate::historical::verify_file_path(path).map_err(|error| error.to_string())?;
+        let archive = crate::archive::read_session(&verified).map_err(|error| error.to_string())?;
+
+        let descriptor = verified.descriptor().clone();
+        // The session is published as a product so a console can show what is
+        // open, what it was verified against, and what it actually held --
+        // including the records that would not admit.
+        let envelope = crate::scenario::session_envelope(
+            &self.producer,
+            self.origin,
+            &descriptor,
+            archive.records_read(),
+            archive.refused_count(),
+        )
+        .map_err(|error| error.to_string())?;
+
+        self.mode = BackendMode::ArchiveReplay;
+        self.session = Some(OpenSession { verified, archive });
+        self.publish(vec![(Operation::Upsert, envelope)])
+            .map_err(|error| error.to_string())
+    }
+
+    /// Builds one bounded viewport from the open session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the viewport could not be built, for the client.
+    pub fn viewport(
+        &self,
+        request: &crate::waveform::ViewportRequest,
+    ) -> Result<crate::waveform::WaveformViewport, String> {
+        let Some(session) = &self.session else {
+            return Err("no historical session is open".to_owned());
+        };
+        let runs = session.archive.runs_for(&request.canonical_source);
+        if runs.is_empty() {
+            // Named channels that hold nothing are refused by session
+            // verification, so reaching here means the channel is not one this
+            // session offers at all.
+            return Err(format!(
+                "the open session carries no samples for {}",
+                request.canonical_source
+            ));
+        }
+        crate::waveform::build_viewport(request, runs, None).map_err(|error| error.to_string())
+    }
+
+    /// Publishes one viewport as a product of its channel.
+    ///
+    /// One product per channel, revised as a client pans, rather than one per
+    /// request. A viewport *is* a product -- the protocol has a kind for it --
+    /// and keying it by channel is what keeps the journal bounded while a user
+    /// drags a scrubber: the tenth request for a channel is its tenth revision,
+    /// not its tenth product.
+    fn publish_viewport(
+        &mut self,
+        request: &eew_protocol::WaveformViewportRequest,
+    ) -> Result<Option<Delta>, String> {
+        let internal = crate::waveform::ViewportRequest {
+            canonical_source: request.canonical_source.clone(),
+            representation: match request.representation {
+                eew_protocol::WaveformRepresentation::RawCounts => {
+                    crate::waveform::Representation::RawCounts
+                }
+                eew_protocol::WaveformRepresentation::PhysicalScaled => {
+                    crate::waveform::Representation::PhysicalScaled
+                }
+                eew_protocol::WaveformRepresentation::ResponseCorrected => {
+                    crate::waveform::Representation::ResponseCorrected
+                }
+            },
+            start_utc: request.start_utc.utc(),
+            end_exclusive_utc: request.end_utc.utc(),
+            maximum_points: request.maximum_points,
+        };
+        let viewport = self.viewport(&internal)?;
+        let product_id = format!("viewport.{}", request.canonical_source);
+        let revision = self
+            .store
+            .get(&identity(&product_id).map_err(|error| error.to_string())?)
+            .map_or(1, |held| held.revision.get().saturating_add(1));
+        let envelope = crate::scenario::viewport_envelope(
+            &self.producer,
+            self.origin,
+            &product_id,
+            eew_protocol::Revision::new(revision).map_err(|error| error.to_string())?,
+            &viewport,
+        )
+        .map_err(|error| error.to_string())?;
+        self.publish(vec![(Operation::Upsert, envelope)])
+            .map_err(|error| error.to_string())
     }
 
     fn reject(
