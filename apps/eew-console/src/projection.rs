@@ -10,6 +10,7 @@
 //! console then draws a map with something missing, which is honest, instead of
 //! a map with something invented, which is not.
 
+use eew_backend::WaveformViewport;
 use eew_products::{
     arrival::ArrivalField,
     geometry::GeoPoint,
@@ -33,6 +34,10 @@ pub struct Projected {
     motions: Vec<GroundMotionGrid>,
     stations: Vec<StationObservation>,
     hypocenter: Option<GeoPoint>,
+    /// Waveform viewports, by the channel they carry.
+    viewports: std::collections::BTreeMap<String, WaveformViewport>,
+    /// The open historical session, when one has been published.
+    session: Option<serde_json::Value>,
     /// Products whose payload could not be decoded, by kind.
     ///
     /// Counted rather than discarded silently: a console that quietly drew
@@ -74,6 +79,23 @@ impl Projected {
                         Ok(station) => projected.stations.push(station),
                         Err(_) => projected.undecodable.push(envelope.product_kind),
                     }
+                }
+                EnvelopeKind::WaveformViewport => {
+                    match serde_json::from_value::<WaveformViewport>(envelope.payload.clone()) {
+                        Ok(viewport) => {
+                            projected
+                                .viewports
+                                .insert(viewport.canonical_source.clone(), viewport);
+                        }
+                        Err(_) => projected.undecodable.push(envelope.product_kind),
+                    }
+                }
+                // The session travels as its own schema rather than a typed
+                // product: what a console shows about it is provenance, and
+                // giving it a Rust type here would mean this crate had an
+                // opinion about a contract the backend owns.
+                EnvelopeKind::HistoricalSession => {
+                    projected.session = Some(envelope.payload.clone());
                 }
                 EnvelopeKind::SourceRevision => {
                     match serde_json::from_value::<SourceRevision>(envelope.payload.clone()) {
@@ -169,6 +191,35 @@ impl Projected {
     #[must_use]
     pub const fn hypocenter(&self) -> Option<&GeoPoint> {
         self.hypocenter.as_ref()
+    }
+
+    /// The viewport for one channel, when one has been published.
+    #[must_use]
+    pub fn viewport(&self, canonical_source: &str) -> Option<&WaveformViewport> {
+        self.viewports.get(canonical_source)
+    }
+
+    /// The open session's descriptor, as the backend published it.
+    #[must_use]
+    pub const fn session(&self) -> Option<&serde_json::Value> {
+        self.session.as_ref()
+    }
+
+    /// The channels the open session offers, in the order it named them.
+    #[must_use]
+    pub fn session_channels(&self) -> Vec<String> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.get("channels"))
+            .and_then(serde_json::Value::as_array)
+            .map(|channels| {
+                channels
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// How many products arrived that could not be decoded.

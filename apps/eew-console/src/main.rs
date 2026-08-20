@@ -21,6 +21,7 @@ mod projection;
 mod scene;
 mod theme;
 mod views;
+mod waveform_view;
 
 use eew_viz::{
     DISCLAIMER,
@@ -211,6 +212,22 @@ fn nanos(seconds: f64) -> u64 {
     (seconds.clamp(0.0, SECONDS_PER_HOUR) * 1.0e9).round() as u64
 }
 
+/// How many output columns a window of `width` pixels can show.
+///
+/// One column per pixel, bounded by what the backend will answer. Asking for
+/// more than can be drawn is asking the backend to do work that is discarded.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is clamped to a drawable range before conversion"
+)]
+fn nanos_points(width: f32) -> u32 {
+    if !width.is_finite() {
+        return 1;
+    }
+    (width.clamp(1.0, 8_192.0)) as u32
+}
+
 /// The largest replay position the console will ask for, in nanoseconds.
 ///
 /// An hour. Seeking past the end of a replay is answered by the backend
@@ -257,6 +274,12 @@ struct Console {
     backend: client::BackendView,
     /// That state, projected into the products the scene builder draws.
     projected: projection::Projected,
+    /// The window and resolution the last viewport request asked for.
+    ///
+    /// Kept so a resize or a redraw does not re-ask for what is already on
+    /// screen: a request per frame would turn dragging a window edge into a
+    /// request storm the backend has to answer.
+    requested_window: Option<((i64, i64), u32)>,
     /// Whether a recovery has already been asked for on this interruption.
     ///
     /// One request per interruption, not one per frame: a console that asked
@@ -288,6 +311,7 @@ impl Default for Console {
             client: client::BackendClient::connect(backend_endpoint()),
             backend: client::BackendView::default(),
             projected: projection::Projected::default(),
+            requested_window: None,
             recovery_requested: false,
             view: View::Map,
             tab: SideTab::Layers,
@@ -736,6 +760,7 @@ impl Console {
                     let clock_s = console.clock_s();
                     views::stations(ui, &console.projected, clock_s);
                 }),
+                View::Waveforms => self.waveforms(ui),
                 View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
                     views::provenance(ui, &console.projected);
                 }),
@@ -756,6 +781,150 @@ impl Console {
                     .auto_shrink([false, false])
                     .show(ui, |ui| contents(self, ui));
             });
+    }
+
+    /// The waveform surface: one lane per channel the session offers.
+    ///
+    /// Viewports are requested for the channels the *backend* named, not for
+    /// whatever the console happens to have drawn before. A console that
+    /// requested channels of its own choosing would be asking about material
+    /// that may not exist in the open session.
+    fn waveforms(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_rect_before_wrap();
+        let channels = self.projected.session_channels();
+
+        if channels.is_empty() {
+            ui.label(
+                RichText::new(match self.projected.session() {
+                    // A session is open and offers nothing: that is a fact
+                    // about the session, not about this view.
+                    Some(_) => "The open session names no channels.",
+                    None => concat!(
+                        "No historical session is open. ",
+                        "Start the backend with a session descriptor to draw real traces."
+                    ),
+                })
+                .color(paint(neutral::TEXT_SECONDARY)),
+            );
+            return;
+        }
+
+        // One request per channel per window, and only when the window changed.
+        // Asking every frame would turn a resize into a request storm.
+        self.request_viewports(&channels, available.width());
+
+        let traces: Vec<waveform_view::Trace<'_>> = channels
+            .iter()
+            .filter_map(|source| {
+                self.projected
+                    .viewport(source)
+                    .map(|viewport| waveform_view::Trace {
+                        canonical_source: source.as_str(),
+                        viewport,
+                    })
+            })
+            .collect();
+
+        if traces.is_empty() {
+            ui.label(
+                RichText::new("Waiting for the first viewport from the backend.")
+                    .color(paint(neutral::TEXT_SECONDARY)),
+            );
+            return;
+        }
+
+        let plot = VizRect::new(
+            available.min.x,
+            available.min.y,
+            available.width(),
+            waveform_view::required_height(traces.len()).max(available.height()),
+        );
+        let cursor = self.backend.clock.and_then(|clock| {
+            clock
+                .replay_position_ns
+                .and_then(|position| i64::try_from(position).ok())
+                .map(|position| {
+                    traces.first().map_or(position, |trace| {
+                        trace
+                            .viewport
+                            .requested_start_unix_nanos
+                            .saturating_add(position)
+                    })
+                })
+        });
+        let scene = waveform_view::build(&traces, plot, cursor);
+        paint::paint_scene(ui.painter(), &scene);
+
+        // Labels in the reserved inset: channel, units, and what the trace
+        // actually is. A trace without its units is a shape, not a measurement.
+        let painter = ui.painter_at(available);
+        for (index, trace) in traces.iter().enumerate() {
+            let top = available.min.y + waveform_view::lane_top(index);
+            painter.text(
+                egui::pos2(available.min.x + 8.0, top + 4.0),
+                egui::Align2::LEFT_TOP,
+                trace.canonical_source,
+                FontId::new(theme::SMALL_PT, FontFamily::Monospace),
+                paint(neutral::TEXT_PRIMARY),
+            );
+            painter.text(
+                egui::pos2(available.min.x + 8.0, top + 20.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "{} \u{b7} {}",
+                    trace.viewport.units.as_deref().unwrap_or("unknown units"),
+                    match trace.viewport.reduction {
+                        eew_backend::Reduction::ExactSamples => "exact samples",
+                        eew_backend::Reduction::MinMaxEnvelope => "min/max envelope",
+                    }
+                ),
+                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                paint(neutral::TEXT_SECONDARY),
+            );
+            if !trace.viewport.gaps.is_empty() {
+                painter.text(
+                    egui::pos2(available.min.x + 8.0, top + 36.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{} gap(s)", trace.viewport.gaps.len()),
+                    FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                    paint(status::WARN),
+                );
+            }
+        }
+    }
+
+    /// Asks the backend for a viewport per channel, once per window.
+    fn request_viewports(&mut self, channels: &[String], width: f32) {
+        let points = nanos_points(width);
+        let window = self.waveform_window();
+        if self.requested_window == Some((window, points)) {
+            return;
+        }
+        self.requested_window = Some((window, points));
+        for source in channels {
+            self.client.request(client::Request::Viewport {
+                canonical_source: source.clone(),
+                start_unix_nanos: window.0,
+                end_exclusive_unix_nanos: window.1,
+                maximum_points: points,
+            });
+        }
+    }
+
+    /// The span the waveform view is showing.
+    ///
+    /// The whole session for now. Panning and zooming are the next thing this
+    /// grows, and they change only this function: the request already carries
+    /// an explicit range rather than an implicit "everything".
+    fn waveform_window(&self) -> (i64, i64) {
+        self.projected
+            .session()
+            .and_then(|session| {
+                let start = session.get("start_unix_nanos")?.as_i64()?;
+                let end = session.get("end_exclusive_unix_nanos")?.as_i64()?;
+                Some((start, end))
+            })
+            .unwrap_or((0, 1))
     }
 
     fn map(&mut self, ui: &mut egui::Ui) {
