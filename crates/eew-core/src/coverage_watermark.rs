@@ -546,8 +546,8 @@ pub fn run_coverage_watermark_replay(
         let Some(observation) = observation_for(stager.frontiers.registry(), &identity, record)
         else {
             // Not a declared stream. It gains no frontier and decides nothing,
-            // ADR-0041 decision 3, and it is counted so a mis-declared registry
-            // cannot look like a quiet one.
+            // ADR-0041 decision 3, and it is counted so a registry naming
+            // the wrong streams cannot look like a quiet run.
             stager.unregistered_records = stager.unregistered_records.saturating_add(1);
             continue;
         };

@@ -307,14 +307,14 @@ fn equivalent_packetizations_agree_scientifically_and_differ_in_availability()
     // are the same signal; only when they became available differs, and that
     // difference must stay visible rather than being averaged away.
     let archive = TestArchive::new()?;
-    let metadata = snapshot("PACKT")?;
+    let metadata = snapshot("CUTS")?;
     let coarse = run(
-        station_records(&archive, &metadata, "PACKT", 600, 300, 0)?,
-        registry_for(&metadata, &["PACKT"])?,
+        station_records(&archive, &metadata, "CUTS", 600, 300, 0)?,
+        registry_for(&metadata, &["CUTS"])?,
     )?;
     let fine = run(
-        station_records(&archive, &metadata, "PACKT", 600, 100, 100)?,
-        registry_for(&metadata, &["PACKT"])?,
+        station_records(&archive, &metadata, "CUTS", 600, 100, 100)?,
+        registry_for(&metadata, &["CUTS"])?,
     )?;
 
     let coarse_group = coarse
