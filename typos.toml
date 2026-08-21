@@ -13,6 +13,13 @@ libslink = "libslink"
 miniSEED = "miniSEED"
 ND = "ND"
 NonLinLoc = "NonLinLoc"
+# Seismic phase codes. `Pn` and `Sn` are head waves refracted along the Moho;
+# `Pg` and `Sg` are the direct crustal arrivals. All four are standard phase
+# names and none of them is a misspelling of anything.
+Pg = "Pg"
+Pn = "Pn"
+Sg = "Sg"
+Sn = "Sn"
 QuakeML = "QuakeML"
 SeisBench = "SeisBench"
 SeisComP = "SeisComP"
