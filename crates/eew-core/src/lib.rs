@@ -19,6 +19,7 @@ mod clock;
 mod component_coherence;
 mod components;
 mod config;
+mod coverage_frontier;
 mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
@@ -128,6 +129,14 @@ pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
     MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, ValidatedProvider, ValidatedSeedLinkProvider,
     find_repository_root,
+};
+pub use coverage_frontier::{
+    BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,
+    EXPECTED_STREAM_REGISTRY_IDENTITY, ExpectedGroupIdentity, ExpectedStream, ExpectedStreamError,
+    ExpectedStreamIdentity, ExpectedStreamRegistry, ExpectedStreamRegistrySummary,
+    ExpectedStreamSummary, FrontierAdvance, FrontierError, GroupWatermarkSummary,
+    MAX_EXPECTED_GROUPS, MAX_EXPECTED_STREAMS, StreamFrontierSummary, StreamFrontiers,
+    StreamObservation,
 };
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
