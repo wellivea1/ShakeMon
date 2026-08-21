@@ -25,7 +25,10 @@ pub mod baer_kradolfer;
 pub mod candidate;
 pub mod detector;
 pub mod pick;
+pub mod polarization;
 pub mod recursive_sta_lta;
+pub mod refine;
+pub mod s_pick;
 
 pub use baer_kradolfer::{
     Config as BaerKradolferConfig, DETECTOR as BAER_KRADOLFER_DETECTOR,
@@ -40,7 +43,12 @@ pub use pick::{
     ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick,
     PickConfidence, PickState, PickerIdentity, Polarity,
 };
+pub use polarization::{Covariance, Polarization, Unavailable as PolarizationUnavailable, Zne};
 pub use recursive_sta_lta::{
     Config as StaLtaConfig, DETECTOR as STA_LTA_DETECTOR,
     DETECTOR_VERSION as STA_LTA_DETECTOR_VERSION, Detector as StaLtaDetector, Thresholds, Windows,
+};
+pub use refine::{Refinement, Refused as RefinementRefused, Window as RefinementWindow};
+pub use s_pick::{
+    AmplitudeEvolution, Outcome as SOutcome, Rejected as SRejected, Support as SSupport,
 };
