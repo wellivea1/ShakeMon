@@ -316,6 +316,74 @@ pub fn normalize_archive_record(
     })
 }
 
+/// Normalizes one record from an already-verified object, without capturing it.
+///
+/// The capture-based path exists because a record arriving from a provider has
+/// no prior provenance: writing it to the ledger is what creates any. A record
+/// read out of a historical session is different. The session verified every
+/// file against a declared SHA-256 before a byte was read, and refused to open
+/// at all if one disagreed — so the provenance already exists, and it is the
+/// verification rather than a capture.
+///
+/// Re-capturing here would write a second copy of bytes the caller already
+/// holds, and attach a receipt describing that copy rather than the
+/// verification that authorized it. So the receipt this builds names what is
+/// actually known: the record's own payload hash, and the object hash the
+/// session checked. The chunk and manifest fields are **empty**, because no
+/// chunk and no manifest exist; filling them with plausible-looking digests
+/// would be the only dishonest option available.
+///
+/// # Errors
+///
+/// Returns [`ArchiveIngestError`] when the record will not admit, its identity
+/// is not constructible, or no admitted StationXML epoch covers it.
+pub fn normalize_verified_archive_record(
+    origin: &ArchiveOrigin,
+    bytes: &[u8],
+    ordinal: u64,
+    limits: MiniSeedLimits,
+    snapshots: &[&AdmittedStationXmlSnapshot],
+) -> Result<NormalizedWaveformRecord, ArchiveIngestError> {
+    let admitted =
+        admit_miniseed(bytes, limits).map_err(|source| ArchiveIngestError::NotAdmitted {
+            ordinal,
+            object_key: origin.object_key.clone(),
+            source,
+        })?;
+    let identity = archive_identity(origin, &admitted, ordinal).map_err(|source| {
+        ArchiveIngestError::Identity {
+            object_key: origin.object_key.clone(),
+            source,
+        }
+    })?;
+    // The same ADR-0040 arrival every archive record carries: the instant the
+    // complete record exists is its own decoded end, and there is no monotonic
+    // receipt because nothing received it.
+    let raw_transport = RawRecordMetadata::new(
+        identity,
+        ServerReceiptTimestamp::new(admitted.expected_next_sample_time_utc()),
+        MonotonicTimestamp::from_nanos(0),
+        EvidenceClass::HistoricalScientificReplay,
+    );
+    let receipt = CaptureReceipt {
+        result_schema_version: CAPTURE_RESULT_SCHEMA,
+        evidence_class: HISTORICAL_REPLAY_CLASS,
+        record_id: eew_ingest::sha256_lower_hex(bytes),
+        chunk_id: String::new(),
+        payload_sha256: eew_ingest::sha256_lower_hex(bytes),
+        manifest_sha256: String::new(),
+        chunk_file: String::new(),
+        manifest_file: String::new(),
+        payload_size_bytes: bytes.len() as u64,
+    };
+    crate::normalization::normalize_admitted_waveform(admitted, raw_transport, receipt, snapshots)
+        .map_err(|source| ArchiveIngestError::Normalization {
+            object_key: origin.object_key.clone(),
+            ordinal,
+            source,
+        })
+}
+
 /// Schema version the capture ledger stamps on its receipts.
 const CAPTURE_RESULT_SCHEMA: &str = "eew.capture.result/1";
 /// Evidence class every archive record carries.

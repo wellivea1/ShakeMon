@@ -112,6 +112,7 @@ fn write_session_with(
         evidence_class: "synthetic_fault_injection".to_owned(),
         provider: "test-provider".to_owned(),
         endpoint: "test-endpoint".to_owned(),
+        metadata_source_url: Some("https://example.invalid/test/stationxml".to_owned()),
         start_unix_nanos: ORIGIN_NANOS,
         end_exclusive_unix_nanos: ORIGIN_NANOS + 6_000_000_000,
         channels,
@@ -220,7 +221,12 @@ fn a_verified_session_opens_and_publishes_what_it_holds() -> Result<(), Box<dyn 
             ..CommandArguments::default()
         },
     )?)?;
-    assert_eq!(outcome.result.status, CommandStatus::Completed);
+    assert_eq!(
+        outcome.result.status,
+        CommandStatus::Completed,
+        "open was rejected: {:?}",
+        outcome.result
+    );
 
     // The session is a product, so a console can show what is open without
     // having been told separately.

@@ -19,6 +19,7 @@
 pub mod archive;
 pub mod demo_session;
 pub mod demo_stations;
+pub mod detection;
 pub mod diagnostics;
 pub mod feed;
 pub mod frame;

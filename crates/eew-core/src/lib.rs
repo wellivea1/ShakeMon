@@ -55,6 +55,7 @@ pub use acquisition::{
 pub use archive_ingest::{
     ArchiveCaptureOutcome, ArchiveIngestError, ArchiveOrigin, ArchiveRecordWalker,
     CapturedArchiveRecord, capture_archive_record, normalize_archive_record,
+    normalize_verified_archive_record,
 };
 pub use archive_replay::{
     CAUSAL_ARCHIVE_REPLAY_CLOCK_IDENTITY, CAUSAL_ARCHIVE_REPLAY_IDENTITY,

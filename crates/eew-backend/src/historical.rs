@@ -96,6 +96,19 @@ pub struct HistoricalSession {
     /// travel together so a console can say whose answer it is showing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_reference: Option<ExternalReference>,
+    /// Where the session's station metadata was retrieved from.
+    ///
+    /// Optional, and its absence has a consequence rather than a default: the
+    /// StationXML cannot be admitted without provenance, so a session that does
+    /// not declare this produces viewports but no detections, and the detection
+    /// summary says why.
+    ///
+    /// It is not synthesized from the file path. A path is where a copy of a
+    /// document sits on one machine, not where the document came from, and a
+    /// provenance record that confused the two would make every session look
+    /// like its own source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_source_url: Option<String>,
 }
 
 /// A reviewed catalogue entry supplied by the user.
@@ -520,6 +533,7 @@ mod tests {
             channels,
             files,
             external_reference: None,
+            metadata_source_url: None,
         }
     }
 

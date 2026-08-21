@@ -31,6 +31,18 @@ pub const MAX_RECORDS_PER_OBJECT: usize = 200_000;
 pub struct ArchiveRead {
     /// Runs by canonical source, in file order.
     runs: BTreeMap<String, Vec<SampleRun>>,
+    /// The same records, normalized against the session's own StationXML.
+    ///
+    /// Retained separately from the runs because they are a different product:
+    /// a run is counts for a viewport to draw, and a normalized record is the
+    /// scientific input a detector consumes. Bounded by
+    /// [`crate::detection::MAX_DETECTION_RECORDS`], with the overflow counted
+    /// rather than dropped, so a detection result computed from a prefix of a
+    /// session cannot be mistaken for one from all of it.
+    normalized: Vec<std::sync::Arc<eew_core::NormalizedWaveformRecord>>,
+    records_beyond_detection_limit: u64,
+    records_not_normalized: u64,
+    metadata_refusals: Vec<String>,
     /// Records that would not admit, by the reason they gave.
     ///
     /// Counted rather than dropped silently. A channel that quietly lost half
@@ -40,6 +52,33 @@ pub struct ArchiveRead {
 }
 
 impl ArchiveRead {
+    /// The normalized records, for the detector path.
+    #[must_use]
+    pub fn normalized(&self) -> &[std::sync::Arc<eew_core::NormalizedWaveformRecord>] {
+        &self.normalized
+    }
+
+    /// Records the session held that the detection limit excluded.
+    #[must_use]
+    pub const fn records_beyond_detection_limit(&self) -> u64 {
+        self.records_beyond_detection_limit
+    }
+
+    /// Station metadata documents that would not admit, and why.
+    #[must_use]
+    pub fn metadata_refusals(&self) -> &[String] {
+        &self.metadata_refusals
+    }
+
+    /// Records that admitted but would not normalize.
+    ///
+    /// Normally a channel no admitted StationXML epoch covers, which is a
+    /// session problem rather than a detector one.
+    #[must_use]
+    pub const fn records_not_normalized(&self) -> u64 {
+        self.records_not_normalized
+    }
+
     /// The runs for one channel, in the order they were read.
     #[must_use]
     pub fn runs_for(&self, canonical_source: &str) -> &[SampleRun] {
@@ -96,6 +135,11 @@ impl ArchiveRead {
 /// that will not admit is counted rather than fatal: one bad record in a day of
 /// data should not cost the day.
 pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, BackendError> {
+    // Metadata first, and in its own pass. A file's verified bytes can be taken
+    // exactly once, and the records cannot be normalized against StationXML
+    // that has not been admitted yet.
+    let metadata = crate::detection::admit_session_metadata(session)?;
+    let descriptor = session.descriptor().clone();
     let (session_start, session_end) =
         session
             .span()
@@ -103,15 +147,31 @@ pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, Backen
                 reason: error.to_string(),
             })?;
     let declared_channels = session.descriptor().channels.clone();
-    let mut read = ArchiveRead::default();
+    let mut read = ArchiveRead {
+        metadata_refusals: metadata.refusals.clone(),
+        ..ArchiveRead::default()
+    };
     for file in session.files_mut() {
+        // The metadata pass above already took its own files' bytes, and a
+        // file's verified bytes can be taken exactly once.
+        if file.reference.kind == ReferenceKind::StationMetadata {
+            continue;
+        }
         let bytes =
             file.take_verified_bytes()
                 .ok_or_else(|| BackendError::VerifiedBytesConsumed {
                     path: file.reference.path.display().to_string(),
                 })?;
         if file.reference.kind == ReferenceKind::WaveformObject {
-            read_object(file, &bytes, session_start, session_end, &mut read)?;
+            read_object(
+                file,
+                &bytes,
+                session_start,
+                session_end,
+                &descriptor,
+                &metadata.snapshots,
+                &mut read,
+            )?;
         }
     }
     for canonical_source in declared_channels {
@@ -127,8 +187,13 @@ fn read_object(
     bytes: &[u8],
     session_start: eew_domain::UtcTimestamp,
     session_end: eew_domain::UtcTimestamp,
+    descriptor: &crate::historical::HistoricalSession,
+    snapshots: &[eew_ingest::AdmittedStationXmlSnapshot],
     read: &mut ArchiveRead,
 ) -> Result<(), BackendError> {
+    let references: Vec<&eew_ingest::AdmittedStationXmlSnapshot> = snapshots.iter().collect();
+    let origin =
+        crate::detection::origin_for(descriptor, &file.reference.path.display().to_string());
     let declared_source = file.reference.canonical_source.as_deref().ok_or_else(|| {
         BackendError::ArchiveSourceMismatch {
             path: file.reference.path.display().to_string(),
@@ -184,6 +249,33 @@ fn read_object(
                 }
                 read.records_read += 1;
                 read.runs.entry(source).or_default().push(run);
+
+                // The same record, as scientific input. Normalization can fail
+                // where the viewport read cannot -- a channel no admitted epoch
+                // covers still has counts to draw -- so a refusal here is
+                // counted and does not cost the run.
+                if references.is_empty() {
+                    // No metadata, so nothing can be normalized. Counted once
+                    // per record so the reason is visible in the summary.
+                    read.records_not_normalized = read.records_not_normalized.saturating_add(1);
+                } else if read.normalized.len() >= crate::detection::MAX_DETECTION_RECORDS {
+                    read.records_beyond_detection_limit =
+                        read.records_beyond_detection_limit.saturating_add(1);
+                } else {
+                    match eew_core::normalize_verified_archive_record(
+                        &origin,
+                        record_bytes,
+                        u64::try_from(taken).unwrap_or(u64::MAX),
+                        MiniSeedLimits::default(),
+                        &references,
+                    ) {
+                        Ok(record) => read.normalized.push(std::sync::Arc::new(record)),
+                        Err(_) => {
+                            read.records_not_normalized =
+                                read.records_not_normalized.saturating_add(1);
+                        }
+                    }
+                }
             }
             Err(error) => {
                 *read.refused.entry(error.to_string()).or_default() += 1;

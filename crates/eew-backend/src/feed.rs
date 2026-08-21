@@ -252,6 +252,7 @@ mod tests {
             channels: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
             files: Vec::new(),
             external_reference: None,
+            metadata_source_url: None,
         }
     }
 }

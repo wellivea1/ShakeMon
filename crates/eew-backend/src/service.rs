@@ -94,6 +94,15 @@ pub struct BackendService {
     session: Option<OpenSession>,
     /// Products present at every position in the current archive stream.
     archive_baseline: Vec<eew_protocol::ProductEnvelope>,
+    /// Detections from the open session, scheduled at their own instants.
+    ///
+    /// Held rather than published at open, so replaying a session releases a
+    /// detection where it happened. Publishing them all when the session opens
+    /// would put every arrival at position zero, which is the one thing a
+    /// replay exists not to do.
+    archive_detections: Vec<crate::scenario::ScheduledProduct>,
+    /// What the detection run over the open session found.
+    detection_summary: Option<crate::detection::DetectionRunSummary>,
     /// The state of the input link, republished on every stream.
     ///
     /// Held rather than scheduled: it describes the link, not a moment in a
@@ -150,6 +159,8 @@ impl BackendService {
             rate: Rate::ORIGINAL,
             session: None,
             archive_baseline: Vec::new(),
+            archive_detections: Vec::new(),
+            detection_summary: None,
             feed: crate::scenario::feed_envelope(
                 &feed_producer,
                 origin,
@@ -464,6 +475,8 @@ impl BackendService {
                 self.mode = BackendMode::OfflineDemo;
                 self.session = None;
                 self.archive_baseline.clear();
+                self.archive_detections.clear();
+                self.detection_summary = None;
                 self.origin = self.demo_origin;
                 self.revise_feed(&crate::feed::FeedHealth::bundled())?;
                 self.reset_stream(0)?;
@@ -601,10 +614,32 @@ impl BackendService {
                 .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
                 .collect()
         } else {
-            Vec::new()
+            self.detections_through(target)
         };
         self.position_ns = target;
         self.publish(due)
+    }
+
+    /// Detections whose instant the replay has reached.
+    ///
+    /// Every one at or before the position, not only the newly due ones: the
+    /// store is idempotent, so re-offering a held product costs nothing, and a
+    /// seek must be able to re-establish state rather than only extend it.
+    fn detections_through(
+        &self,
+        position_ns: u64,
+    ) -> Vec<(Operation, eew_protocol::ProductEnvelope)> {
+        self.archive_detections
+            .iter()
+            .take_while(|scheduled| scheduled.at_ns <= position_ns)
+            .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+            .collect()
+    }
+
+    /// What the detection run over the open session found, if one ran.
+    #[must_use]
+    pub const fn detection_summary(&self) -> Option<&crate::detection::DetectionRunSummary> {
+        self.detection_summary.as_ref()
     }
 
     /// Replaces the held feed health with a new revision of it.
@@ -647,6 +682,12 @@ impl BackendService {
         } else {
             for envelope in &self.archive_baseline {
                 next_store.apply(Operation::Upsert, envelope.clone())?;
+            }
+            // Everything the replay had already reached. A rebuilt stream must
+            // show the state at this instant, and a detection that had been
+            // released is part of it.
+            for (operation, envelope) in self.detections_through(target) {
+                next_store.apply(operation, envelope)?;
             }
         }
         self.stream_epoch = next_epoch;
@@ -815,9 +856,24 @@ impl BackendService {
             .and_then(|instant| ProtocolTimestamp::from_utc(instant).render().ok());
         let health = crate::feed::FeedHealth::archive(&descriptor, delivering, newest_data_utc);
 
+        // The detector path, over the session's own records. Run once at open
+        // and released by replay position, because the frames are a function of
+        // the session and not of where the cursor happens to be.
+        let detection = crate::detection::run(
+            &self.producer,
+            session_origin,
+            archive.normalized().to_vec(),
+            archive.records_beyond_detection_limit(),
+            archive.records_not_normalized(),
+            archive.metadata_refusals().to_vec(),
+        )
+        .map_err(|error| error.to_string())?;
+
         self.mode = BackendMode::ArchiveReplay;
         self.session = Some(OpenSession { verified, archive });
         self.archive_baseline = archive_baseline;
+        self.detection_summary = Some(detection.summary().clone());
+        self.archive_detections = detection.scheduled().to_vec();
         self.origin = session_origin;
         self.rate = Rate::ORIGINAL;
         self.revise_feed(&health)
