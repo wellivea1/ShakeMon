@@ -921,6 +921,45 @@ fn an_unregistered_station_decides_nothing_and_is_counted() -> Result<(), Box<dy
 }
 
 #[test]
+fn the_station_barrier_applies_on_the_coverage_path_too() -> Result<(), Box<dyn Error>> {
+    // Package 0B's barrier has to hold here as well, and "it uses the same
+    // pipeline" is a reason to expect it rather than evidence that it happens.
+    // The coverage path is where it matters most: this stager retains windows
+    // until a watermark decides them, so an incomplete one sits in the chain
+    // longer than the deadline path ever let it.
+    let archive = TestArchive::new()?;
+    let metadata = snapshot("BARR")?;
+    let mut records = Vec::new();
+    let mut ordinal = 0;
+    for channel in CHANNELS {
+        records.push(archive.record(&metadata, "BARR", channel, 0, 200, ordinal)?);
+        ordinal += 1;
+    }
+    // The vertical stops sixty samples into the third second; the horizontals
+    // continue. The third window is incomplete without any gap in the records.
+    for (index, channel) in CHANNELS.iter().enumerate() {
+        let count = if index == 0 { 60 } else { 200 };
+        records.push(archive.record(&metadata, "BARR", channel, 200, count, ordinal)?);
+        ordinal += 1;
+    }
+    let result = run(records, registry_for(&metadata, &["BARR"])?)?;
+
+    assert!(
+        result.summary().pipeline_statistics.station_barriers > 0,
+        "an incomplete coverage-decided window raised no station barrier"
+    );
+    // And the incomplete interval is reported rather than quietly absent.
+    assert!(
+        result.decisions().iter().any(|decision| matches!(
+            decision.outcome,
+            CoverageWindowOutcome::Unavailable(_)
+        )),
+        "no decision reported the incomplete interval"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_result_summary_carries_no_sample_values() -> Result<(), Box<dyn Error>> {
     // ADR-0041 decision 6, and the rule that lets a private run publish its
     // result at all: the summary is value-free, so nothing derived from a
