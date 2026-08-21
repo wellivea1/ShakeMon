@@ -21,19 +21,26 @@
 //! stream. Association, location, magnitude, and any decision to tell a person
 //! anything are later iterations behind their own gates.
 
+pub mod baer_kradolfer;
 pub mod candidate;
+pub mod detector;
 pub mod pick;
 pub mod recursive_sta_lta;
 
+pub use baer_kradolfer::{
+    Config as BaerKradolferConfig, DETECTOR as BAER_KRADOLFER_DETECTOR,
+    DETECTOR_VERSION as BAER_KRADOLFER_DETECTOR_VERSION, Detector as BaerKradolferDetector,
+};
 pub use candidate::{
     CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
     Eligibility, EligibilityReason, InputCondition, InputLineage, StreamIdentity,
 };
+pub use detector::{CandidateDetector, Onset, Phase, ResetReason, Step, ThresholdBasis};
 pub use pick::{
     ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick,
     PickConfidence, PickState, PickerIdentity, Polarity,
 };
 pub use recursive_sta_lta::{
-    Config as StaLtaConfig, DETECTOR, DETECTOR_VERSION, Detector as StaLtaDetector, Onset, Phase,
-    ResetReason, Step, ThresholdBasis, Thresholds, Windows,
+    Config as StaLtaConfig, DETECTOR as STA_LTA_DETECTOR,
+    DETECTOR_VERSION as STA_LTA_DETECTOR_VERSION, Detector as StaLtaDetector, Thresholds, Windows,
 };

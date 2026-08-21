@@ -36,8 +36,8 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
             component: Some("Z".to_owned()),
         },
         detector: DetectorIdentity {
-            detector: eew_detect::DETECTOR.to_owned(),
-            detector_version: eew_detect::DETECTOR_VERSION.to_owned(),
+            detector: eew_detect::STA_LTA_DETECTOR.to_owned(),
+            detector_version: eew_detect::STA_LTA_DETECTOR_VERSION.to_owned(),
             configuration_sha256: "0".repeat(64),
             threshold_version: "unselected/1".to_owned(),
         },
