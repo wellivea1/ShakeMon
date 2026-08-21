@@ -24,7 +24,10 @@
 
 use serde::Serialize;
 
-use crate::candidate::{Eligibility, EligibilityReason};
+use crate::{
+    candidate::{Eligibility, EligibilityReason},
+    detector::{CandidateDetector, Onset, Phase, ResetReason, Step, ThresholdBasis},
+};
 
 /// This detector's identity, as it appears on every candidate it produces.
 pub const DETECTOR: &str = "recursive-sta-lta";
@@ -59,25 +62,6 @@ pub struct Thresholds {
     pub basis: ThresholdBasis,
     /// The threshold set's version, which moves independently of the code.
     pub version: String,
-}
-
-/// How a threshold set was arrived at.
-///
-/// On the record because a threshold tuned on protected data and a threshold
-/// someone guessed are not the same object, and a run that could not tell them
-/// apart could report a tuned result as an untuned one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThresholdBasis {
-    /// Not selected against any data. A placeholder that exists so the state
-    /// machine can be exercised.
-    Unselected,
-    /// Chosen against synthetic fixtures only.
-    Synthetic,
-    /// Chosen against the development corpus, after DSP Gate A.
-    Development,
-    /// Frozen for a protected evaluation.
-    ProtectedFrozen,
 }
 
 impl Thresholds {
@@ -196,36 +180,6 @@ pub enum ConfigError {
     UnusableDuration,
 }
 
-/// Why the detector's state was reset.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResetReason {
-    /// Nothing has been observed yet.
-    FirstObservation,
-    /// The samples are not continuous with the previous ones.
-    Discontinuity,
-    /// The sample rate changed, so the windows mean something different.
-    SampleRateChanged,
-    /// The metadata epoch changed underneath the stream.
-    MetadataEpochChanged,
-    /// The caller asked.
-    Requested,
-}
-
-/// What the detector is doing right now.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Phase {
-    /// The long average has not run long enough to be trusted.
-    Warmup,
-    /// Below trigger, learning the background.
-    Quiet,
-    /// Above trigger, holding the background.
-    Triggered,
-    /// Recently closed a candidate, refusing to open another yet.
-    Debounce,
-}
-
 /// One detector's bounded state for one stream.
 ///
 /// Section 5.1 property 4: the state is a fixed set of scalars. It holds no
@@ -263,36 +217,6 @@ pub struct Detector {
     peak_value: f64,
     /// Why the state was last reset.
     last_reset: ResetReason,
-}
-
-/// What one sample did.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Step {
-    /// The characteristic value after this sample.
-    pub characteristic_value: f64,
-    /// The detector's phase after this sample.
-    pub phase: Phase,
-    /// Whether the noise state learned from this sample.
-    pub noise_updated: bool,
-    /// Set on the sample a candidate becomes reportable.
-    ///
-    /// A candidate is not emitted the instant the ratio crosses: it must stay
-    /// above for the configured minimum duration. The onset reported is still
-    /// the first crossing, not the sample this fired on.
-    pub candidate: Option<Onset>,
-}
-
-/// A reportable candidate's timing and values.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Onset {
-    /// The sample index of the first threshold crossing.
-    pub first_crossing_index: u64,
-    /// The characteristic value at that crossing.
-    pub first_crossing_value: f64,
-    /// The peak value seen between the crossing and this sample.
-    pub peak_value: f64,
-    /// The threshold that was crossed.
-    pub threshold: f64,
 }
 
 impl Detector {
@@ -535,5 +459,51 @@ impl Detector {
             reasons.push(EligibilityReason::AboveThreshold);
         }
         reasons
+    }
+}
+
+impl CandidateDetector for Detector {
+    fn detector(&self) -> &'static str {
+        DETECTOR
+    }
+
+    fn detector_version(&self) -> &'static str {
+        DETECTOR_VERSION
+    }
+
+    fn threshold_basis(&self) -> ThresholdBasis {
+        self.config.thresholds.basis
+    }
+
+    fn threshold_version(&self) -> &str {
+        &self.config.thresholds.version
+    }
+
+    fn observe(&mut self, value: f64, eligibility: Eligibility) -> Step {
+        Self::observe(self, value, eligibility)
+    }
+
+    fn reset(&mut self, reason: ResetReason) {
+        Self::reset(self, reason);
+    }
+
+    fn phase(&self) -> Phase {
+        Self::phase(self)
+    }
+
+    fn samples_seen(&self) -> u64 {
+        Self::samples_seen(self)
+    }
+
+    fn characteristic_value(&self) -> Option<f64> {
+        Self::characteristic_value(self)
+    }
+
+    fn last_reset(&self) -> ResetReason {
+        Self::last_reset(self)
+    }
+
+    fn eligibility_reasons(&self) -> Vec<EligibilityReason> {
+        Self::eligibility_reasons(self)
     }
 }
