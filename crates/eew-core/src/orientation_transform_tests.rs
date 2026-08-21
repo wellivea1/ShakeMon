@@ -405,8 +405,15 @@ fn resampled_window_for_station(
         .iter()
         .map(|record| normalized_record_for_station(&metadata, record, station))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut assembler =
-        ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 24, 16, 48, 128)?);
+    let mut assembler = ComponentAssembler::new(ComponentAssemblyConfig::new(
+        250_000_000,
+        24,
+        64,
+        16,
+        16,
+        48,
+        128,
+    )?);
     let mut emitted = Vec::new();
     for record in &records {
         emitted.extend(
@@ -492,16 +499,37 @@ fn oriented_sequence(
     specs: &[AxisSpec; 3],
     record_windows: Vec<Vec<RecordSpec>>,
 ) -> Result<Vec<crate::CanonicalOrientationComponentWindow>, Box<dyn Error>> {
-    let metadata = snapshot(specs)?;
-    let mut assembler =
-        ComponentAssembler::new(ComponentAssemblyConfig::new(250_000_000, 64, 16, 48, 256)?);
+    oriented_sequence_for_station(specs, record_windows, "DIF01")
+}
+
+/// Consecutive windows for one station through one set of stage state.
+///
+/// The per-window helpers build fresh processors each call, which is right for
+/// a single window and wrong for a sequence: a second window built that way
+/// looks like a new stream to every stage. Downstream stages need history, so
+/// anything asserting on a settled analyzer has to come through here.
+fn oriented_sequence_for_station(
+    specs: &[AxisSpec; 3],
+    record_windows: Vec<Vec<RecordSpec>>,
+    station: &str,
+) -> Result<Vec<crate::CanonicalOrientationComponentWindow>, Box<dyn Error>> {
+    let metadata = snapshot_for_station(specs, station)?;
+    let mut assembler = ComponentAssembler::new(ComponentAssemblyConfig::new(
+        250_000_000,
+        64,
+        256,
+        64,
+        16,
+        48,
+        256,
+    )?);
     let (mut health, mut correction, mut resampler) = standard_processors()?;
     let mut orientation = CanonicalOrientationAnalyzer::new(CanonicalOrientationConfig::bounded());
     let mut outputs = Vec::with_capacity(record_windows.len());
     for (window_index, records) in record_windows.into_iter().enumerate() {
         let records = records
             .iter()
-            .map(|record| normalized_record(&metadata, record))
+            .map(|record| normalized_record_for_station(&metadata, record, station))
             .collect::<Result<Vec<_>, _>>()?;
         let mut emitted = Vec::new();
         for record in &records {
@@ -517,14 +545,14 @@ fn oriented_sequence(
             );
         }
         emitted.extend(assembler.finish()?);
-        assert_eq!(emitted.len(), 1);
-        let resampled = process_assembled_window(
-            &emitted.remove(0),
-            &mut health,
-            &mut correction,
-            &mut resampler,
-        )?;
-        outputs.push(orientation.process_window(&resampled)?);
+        // A group of records covers however many windows its samples reach,
+        // which is one for a window-sized group and more for a longer one. Each
+        // is oriented in order.
+        for window in &emitted {
+            let resampled =
+                process_assembled_window(window, &mut health, &mut correction, &mut resampler)?;
+            outputs.push(orientation.process_window(&resampled)?);
+        }
     }
     Ok(outputs)
 }
@@ -565,10 +593,35 @@ fn coherence_product_for_station(
     station: &str,
     canonical: &[Vec<f64>; 3],
 ) -> Result<crate::ComponentCoherenceWindow, Box<dyn Error>> {
-    let oriented = oriented_product_for_station(&IDENTITY_AXES, canonical, station)?;
+    // Six consecutive windows, not one. Under ADR-0034 a window is one second
+    // of signal, and the health stage's own thresholds are stated in seconds:
+    // a flat run is only "stuck" after two of them, and the noise baseline
+    // wants four records and five seconds of warmup. A single-window station
+    // would report Unknown whatever its signal, and this fixture is about
+    // telling a dead station from a live one.
+    let sensors = sensor_series(&IDENTITY_AXES, canonical)?;
+    let oriented = oriented_sequence_for_station(
+        &IDENTITY_AXES,
+        (0..6)
+            .map(|second| {
+                records_for_series_at(
+                    &IDENTITY_AXES,
+                    sensors.clone(),
+                    second,
+                    0,
+                    600 + u64::from(second) * 10,
+                )
+            })
+            .collect(),
+        station,
+    )?;
     let mut analyzer =
         ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 8, 512)?);
-    Ok(analyzer.process_window(&oriented)?)
+    let mut last = None;
+    for window in &oriented {
+        last = Some(analyzer.process_window(window)?);
+    }
+    Ok(last.ok_or("two windows were oriented")?)
 }
 
 fn aggregation_health(
@@ -584,7 +637,7 @@ fn aggregation_health(
 #[test]
 fn complete_numeric_label_product_is_exact_value_free_and_repeatable() -> Result<(), Box<dyn Error>>
 {
-    let canonical = canonical_series(160);
+    let canonical = canonical_series(100);
     let window = resampled_window(
         &IDENTITY_AXES,
         records_for_series(&IDENTITY_AXES, canonical),
@@ -605,7 +658,7 @@ fn complete_numeric_label_product_is_exact_value_free_and_repeatable() -> Result
         }
     ));
     let output = first.canonical().expect("complete identity triad");
-    assert_eq!(output.values().len(), 80);
+    assert_eq!(output.values().len(), 50);
     assert_eq!(
         output.output_start_utc(),
         window.channels()[0]
@@ -691,7 +744,7 @@ fn oriented_product_for_station(
 #[test]
 fn horizontal_and_oblique_pipeline_products_match_identity_baseline() -> Result<(), Box<dyn Error>>
 {
-    let canonical = canonical_series(160);
+    let canonical = canonical_series(100);
     let baseline = oriented_product(&IDENTITY_AXES, &canonical)?;
     let baseline = baseline.canonical().expect("identity product");
     for specs in [&HORIZONTAL_ROTATION_AXES, &OBLIQUE_AXES] {
@@ -715,7 +768,7 @@ fn horizontal_and_oblique_pipeline_products_match_identity_baseline() -> Result<
 
 #[test]
 fn incomplete_duplicate_singular_and_recovery_are_explicit() -> Result<(), Box<dyn Error>> {
-    let canonical = canonical_series(96);
+    let canonical = canonical_series(100);
     let incomplete = resampled_window(
         &IDENTITY_AXES[..1],
         vec![RecordSpec {
@@ -725,32 +778,6 @@ fn incomplete_duplicate_singular_and_recovery_are_explicit() -> Result<(), Box<d
             samples: canonical[0].clone(),
             sequence: 200,
         }],
-    )?;
-    let duplicate = resampled_window(
-        &IDENTITY_AXES[..2],
-        vec![
-            RecordSpec {
-                channel: "HH1",
-                second: 0,
-                nanosecond: 0,
-                samples: canonical[0].clone(),
-                sequence: 210,
-            },
-            RecordSpec {
-                channel: "HH1",
-                second: 0,
-                nanosecond: 0,
-                samples: canonical[0].clone(),
-                sequence: 211,
-            },
-            RecordSpec {
-                channel: "HH2",
-                second: 0,
-                nanosecond: 0,
-                samples: canonical[1].clone(),
-                sequence: 212,
-            },
-        ],
     )?;
     let near_singular_axes = [
         AxisSpec {
@@ -792,13 +819,12 @@ fn incomplete_duplicate_singular_and_recovery_are_explicit() -> Result<(), Box<d
     assert!(unavailable.canonical().is_none());
     assert!(!unavailable.summary().response_removed);
 
-    let unavailable = analyzer.process_window(&duplicate)?;
-    assert!(matches!(
-        unavailable.summary().availability,
-        CanonicalOrientationAvailability::Unavailable {
-            reason: CanonicalOrientationUnavailableReason::DuplicateCanonicalSource { .. }
-        }
-    ));
+    // No duplicate sub-case: component assembly groups slices into channels by
+    // canonical source, so a source cannot reach orientation twice. Two records
+    // of one channel in a window are a record boundary inside it, and where
+    // they claim the same samples that is an overlap the first owns --
+    // `components::an_overlap_inside_a_window_is_owned_by_the_first_record`
+    // holds that.
 
     let unavailable = analyzer.process_window(&singular)?;
     assert!(matches!(
@@ -811,8 +837,10 @@ fn incomplete_duplicate_singular_and_recovery_are_explicit() -> Result<(), Box<d
     let recovered = analyzer.process_window(&valid)?;
     assert!(recovered.canonical().is_some());
     let statistics = analyzer.statistics();
-    assert_eq!(statistics.input_windows, 4);
-    assert_eq!(statistics.unavailable_windows, 3);
+    // Three windows: incomplete, singular, and the recovery. The duplicate
+    // case is gone because assembly makes it unrepresentable.
+    assert_eq!(statistics.input_windows, 3);
+    assert_eq!(statistics.unavailable_windows, 2);
     assert_eq!(statistics.available_windows, 1);
     assert_eq!(statistics.retained_cross_window_states, 0);
     Ok(())
@@ -820,16 +848,21 @@ fn incomplete_duplicate_singular_and_recovery_are_explicit() -> Result<(), Box<d
 
 #[test]
 fn capacity_failure_is_atomic_and_the_stateless_transform_recovers() -> Result<(), Box<dyn Error>> {
-    let large = canonical_series(160);
-    let large = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, large))?;
-    let small = canonical_series(2);
-    let small = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, small))?;
+    // ADR-0034: every available window carries the same number of resampled
+    // vectors -- the target rate times the window duration -- so there is no
+    // longer a "small" window to recover onto. A two-sample record now covers
+    // two samples of a hundred-sample window and is refused for incomplete
+    // coverage long before it reaches here. The capacity bound is therefore a
+    // configuration bound, and recovery means the refusal left the analyzer
+    // clean and the window itself sound.
+    let window = canonical_series(100);
+    let window = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, window))?;
     let config = CanonicalOrientationConfig::new(0.1, 10.0, 1)?;
     let mut analyzer = CanonicalOrientationAnalyzer::new(config);
     assert!(matches!(
-        analyzer.process_window(&large),
+        analyzer.process_window(&window),
         Err(CanonicalOrientationError::SampleCapacityExceeded {
-            actual: 80,
+            actual: 50,
             maximum: 1
         })
     ));
@@ -839,12 +872,28 @@ fn capacity_failure_is_atomic_and_the_stateless_transform_recovers() -> Result<(
     assert_eq!(after_failure.input_component_samples, 0);
     assert_eq!(after_failure.overload_rejections, 1);
 
-    let recovered = analyzer.process_window(&small)?;
-    assert_eq!(recovered.canonical().expect("one output").values().len(), 1);
-    let after_recovery = analyzer.statistics();
+    // Repeating the refusal only counts it again: nothing was retained to
+    // change the second decision.
+    assert!(matches!(
+        analyzer.process_window(&window),
+        Err(CanonicalOrientationError::SampleCapacityExceeded { .. })
+    ));
+    let after_repeat = analyzer.statistics();
+    assert_eq!(after_repeat.input_windows, 0);
+    assert_eq!(after_repeat.input_component_samples, 0);
+    assert_eq!(after_repeat.overload_rejections, 2);
+
+    let mut sized =
+        CanonicalOrientationAnalyzer::new(CanonicalOrientationConfig::new(0.1, 10.0, 64)?);
+    let recovered = sized.process_window(&window)?;
+    assert_eq!(
+        recovered.canonical().expect("one output").values().len(),
+        50
+    );
+    let after_recovery = sized.statistics();
     assert_eq!(after_recovery.input_windows, 1);
     assert_eq!(after_recovery.available_windows, 1);
-    assert_eq!(after_recovery.overload_rejections, 1);
+    assert_eq!(after_recovery.overload_rejections, 0);
     Ok(())
 }
 
@@ -854,14 +903,16 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
     let old = normalized_record(
         &metadata,
         &RecordSpec {
+            // HH1 alone in an earlier window: that prior history is what makes
+            // the histories asymmetric when all three arrive in the next one.
             channel: "HH1",
             second: 0,
             nanosecond: 0,
-            samples: canonical_series(40)[0].clone(),
+            samples: canonical_series(100)[0].clone(),
             sequence: 300,
         },
     )?;
-    let current_series = canonical_series(80);
+    let current_series = canonical_series(100);
     let current = IDENTITY_AXES
         .iter()
         .zip(current_series)
@@ -871,8 +922,8 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
                 &metadata,
                 &RecordSpec {
                     channel: axis.channel,
-                    second: 0,
-                    nanosecond: 400_000_000,
+                    second: 1,
+                    nanosecond: 0,
                     samples,
                     sequence: 301 + u64::try_from(index).expect("three indexes"),
                 },
@@ -881,7 +932,7 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut assembler =
-        ComponentAssembler::new(ComponentAssemblyConfig::new(100, 24, 16, 48, 128)?);
+        ComponentAssembler::new(ComponentAssemblyConfig::new(100, 24, 64, 16, 16, 48, 128)?);
     assert!(
         assembler
             .ingest(&old, MonotonicTimestamp::from_nanos(0))?
@@ -948,7 +999,7 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
             .any(|component| matches!(component.continuity, ResamplingContinuity::Continuous))
     );
 
-    let gap_series = canonical_series(80);
+    let gap_series = canonical_series(100);
     let gap_records = IDENTITY_AXES
         .iter()
         .zip(gap_series)
@@ -957,9 +1008,10 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
             normalized_record(
                 &metadata,
                 &RecordSpec {
+                    // Second 2 is undelivered, which is the gap.
                     channel: axis.channel,
-                    second: 1,
-                    nanosecond: 400_000_000,
+                    second: 3,
+                    nanosecond: 0,
                     samples,
                     sequence: 310 + u64::try_from(index).expect("three indexes"),
                 },
@@ -1000,7 +1052,7 @@ fn validity_is_the_exact_intersection_after_asymmetric_history() -> Result<(), B
 #[test]
 fn component_coherence_product_is_analytical_repeatable_and_value_free()
 -> Result<(), Box<dyn Error>> {
-    let oriented = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
+    let oriented = oriented_product(&IDENTITY_AXES, &proportional_series(100))?;
     let config = ComponentCoherenceConfig::new(16, 32, 4, 512)?;
     let mut first_analyzer = ComponentCoherenceAnalyzer::new(config);
     let first = first_analyzer.process_window(&oriented)?;
@@ -1041,7 +1093,11 @@ fn component_coherence_product_is_analytical_repeatable_and_value_free()
     assert!(!first.summary().spectral_coherence);
     assert!(!first.summary().health_classification_calibrated);
     assert!(!first.summary().numeric_station_weight_emitted);
-    assert_eq!(first.summary().retained_vectors_after_input, 32);
+    // A hundred input samples become fifty at the 50 Hz target, and the
+    // correction design's settling leaves validity beginning at output index
+    // thirty-three, so seventeen vectors are usable -- below the configured
+    // retention cap rather than clipped by it.
+    assert_eq!(first.summary().retained_vectors_after_input, 17);
     assert_eq!(first.summary().analysis_input_segments.len(), 1);
     assert!(first.summary().analysis_basis_sha256.is_some());
     assert!(first.summary().analysis_input_lineage_sha256.is_some());
@@ -1049,7 +1105,7 @@ fn component_coherence_product_is_analytical_repeatable_and_value_free()
     let statistics = first_analyzer.statistics();
     assert_eq!(statistics.input_windows, 1);
     assert_eq!(statistics.available_windows, 1);
-    assert_eq!(statistics.analyzed_vectors, 32);
+    assert_eq!(statistics.analyzed_vectors, 17);
     assert_eq!(statistics.tracked_groups, 1);
     let serialized = serde_json::to_string(first.summary())?;
     assert!(!serialized.contains(r#""values""#));
@@ -1060,8 +1116,8 @@ fn component_coherence_product_is_analytical_repeatable_and_value_free()
 #[test]
 fn component_coherence_rolls_across_packet_windows_and_matches_one_shot()
 -> Result<(), Box<dyn Error>> {
-    let first_series = canonical_series(96);
-    let second_series = canonical_series(96);
+    let first_series = canonical_series(100);
+    let second_series = canonical_series(100);
     let mut combined = [Vec::new(), Vec::new(), Vec::new()];
     for axis in 0..3 {
         combined[axis].extend_from_slice(&first_series[axis]);
@@ -1071,7 +1127,7 @@ fn component_coherence_rolls_across_packet_windows_and_matches_one_shot()
         &IDENTITY_AXES,
         vec![
             records_for_series_at(&IDENTITY_AXES, first_series, 0, 0, 400),
-            records_for_series_at(&IDENTITY_AXES, second_series, 0, 960_000_000, 410),
+            records_for_series_at(&IDENTITY_AXES, second_series, 1, 0, 410),
         ],
     )?;
     let config = ComponentCoherenceConfig::new(32, 55, 4, 512)?;
@@ -1099,9 +1155,23 @@ fn component_coherence_rolls_across_packet_windows_and_matches_one_shot()
     );
     assert_eq!(second.summary().analysis_input_segments.len(), 2);
 
-    let one_shot = oriented_product(&IDENTITY_AXES, &combined)?;
+    // The one-shot form is a single two-hundred-sample record, which covers the
+    // same two windows the split form delivered in two records. That is the
+    // point: under ADR-0034 the packetization no longer decides the windows, so
+    // "one shot versus rolling" became "one record versus two", and the two
+    // must agree window for window.
+    let mut one_shot_windows = oriented_sequence(
+        &IDENTITY_AXES,
+        vec![records_for_series_at(&IDENTITY_AXES, combined, 0, 0, 420)],
+    )?;
+    assert_eq!(
+        one_shot_windows.len(),
+        2,
+        "two hundred samples cover two windows however they were packetized"
+    );
     let mut one_shot_analyzer = ComponentCoherenceAnalyzer::new(config);
-    let one_shot = one_shot_analyzer.process_window(&one_shot)?;
+    let _first_one_shot = one_shot_analyzer.process_window(&one_shot_windows.remove(0))?;
+    let one_shot = one_shot_analyzer.process_window(&one_shot_windows.remove(0))?;
     assert_eq!(
         second.summary().retained_vectors_after_input,
         one_shot.summary().retained_vectors_after_input
@@ -1113,7 +1183,12 @@ fn component_coherence_rolls_across_packet_windows_and_matches_one_shot()
     {
         assert_close(actual, expected, 2.0e-12);
     }
-    assert_ne!(
+    // The lineage is *identical*, not merely close. It used to differ, because
+    // the analysis input was the record and two packetizations meant two
+    // different inputs. Under ADR-0034 the analysis input is the window, and
+    // the same signal cut into different records yields the same windows, so
+    // the hash that binds what was analyzed is the same hash.
+    assert_eq!(
         second.summary().analysis_input_lineage_sha256,
         one_shot.summary().analysis_input_lineage_sha256
     );
@@ -1126,35 +1201,12 @@ fn component_coherence_gap_and_explicit_reset_are_visible_and_recover() -> Resul
     let mut oriented = oriented_sequence(
         &IDENTITY_AXES,
         vec![
-            records_for_series_at(&IDENTITY_AXES, proportional_series(160), 0, 0, 500),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                1,
-                600_000_000,
-                510,
-            ),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                4,
-                200_000_000,
-                520,
-            ),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                5,
-                800_000_000,
-                530,
-            ),
-            records_for_series_at(
-                &IDENTITY_AXES,
-                proportional_series(160),
-                7,
-                400_000_000,
-                540,
-            ),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 0, 0, 500),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 1, 0, 510),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 4, 0, 520),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 5, 0, 530),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 7, 0, 540),
+            records_for_series_at(&IDENTITY_AXES, proportional_series(100), 8, 0, 550),
         ],
     )?;
     let config = ComponentCoherenceConfig::new(64, 96, 4, 512)?;
@@ -1187,7 +1239,7 @@ fn component_coherence_gap_and_explicit_reset_are_visible_and_recover() -> Resul
                 ComponentCoherenceResetReason::UpstreamResamplingReset { .. }
             )) && reasons.iter().any(|reason| matches!(
                 reason,
-                ComponentCoherenceResetReason::InputGridDiscontinuity { .. }
+                ComponentCoherenceResetReason::InputWindowDiscontinuity { .. }
             ))
     ));
     assert!(matches!(
@@ -1209,14 +1261,28 @@ fn component_coherence_gap_and_explicit_reset_are_visible_and_recover() -> Resul
         ComponentCoherenceContinuity::Reset { ref reasons }
             if reasons.contains(&ComponentCoherenceResetReason::AnalyzerStateMissing)
     ));
+    // An explicit reset now behaves exactly like the gap reset above and like
+    // the very first window: one window of vectors is not enough history to
+    // analyze coherence, so the window after a reset is unavailable for the
+    // same stated reason, and the one after that recovers. Under ADR-0034 a
+    // window is a fixed second of signal rather than however many samples a
+    // record happened to carry, so "enough history" is no longer something a
+    // single fat record can supply on its own.
     assert!(matches!(
         after_explicit_reset.summary().availability,
+        ComponentCoherenceAvailability::Unavailable {
+            reason: ComponentCoherenceUnavailableReason::InsufficientValidSamples { .. }
+        }
+    ));
+    let after_explicit_recovery = analyzer.process_window(&oriented.remove(0))?;
+    assert!(matches!(
+        after_explicit_recovery.summary().availability,
         ComponentCoherenceAvailability::Available { .. }
     ));
     let statistics = analyzer.statistics();
-    assert_eq!(statistics.input_windows, 5);
+    assert_eq!(statistics.input_windows, 6);
     assert_eq!(statistics.available_windows, 3);
-    assert_eq!(statistics.unavailable_windows, 2);
+    assert_eq!(statistics.unavailable_windows, 3);
     assert_eq!(statistics.state_resets, 1);
     assert_eq!(statistics.explicit_resets, 1);
     assert_eq!(statistics.tracked_groups, 1);
@@ -1232,7 +1298,7 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
             channel: "HH1",
             second: 0,
             nanosecond: 0,
-            samples: proportional_series(160)[0].clone(),
+            samples: proportional_series(100)[0].clone(),
             sequence: 600,
         }],
     )?;
@@ -1249,7 +1315,7 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
     ));
     assert_eq!(unavailable_analyzer.statistics().tracked_groups, 0);
 
-    let zeros = [vec![0.0; 160], vec![0.0; 160], vec![0.0; 160]];
+    let zeros = [vec![0.0; 100], vec![0.0; 100], vec![0.0; 100]];
     let constant = oriented_product(&IDENTITY_AXES, &zeros)?;
     let constant = unavailable_analyzer.process_window(&constant)?;
     assert!(matches!(
@@ -1266,8 +1332,8 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
         ComponentCoherenceUseRecommendation::UnavailableNoInference
     );
 
-    let identity = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
-    let rotated = oriented_product(&HORIZONTAL_ROTATION_AXES, &proportional_series(160))?;
+    let identity = oriented_product(&IDENTITY_AXES, &proportional_series(100))?;
+    let rotated = oriented_product(&HORIZONTAL_ROTATION_AXES, &proportional_series(100))?;
     let mut bounded =
         ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 1, 512)?);
     assert!(matches!(
@@ -1294,35 +1360,64 @@ fn component_coherence_unavailable_constant_and_capacity_paths_are_atomic()
     assert_eq!(after_recovery.explicit_resets, 1);
     assert_eq!(after_recovery.tracked_groups, 1);
 
-    let oversized = oriented_product(&IDENTITY_AXES, &proportional_series(160))?;
-    let recoverable = oriented_product(&IDENTITY_AXES, &proportional_series(128))?;
+    // The input bound is measured against `output_vector_count`, which under
+    // ADR-0034 is the resampler's target rate times the window duration: fifty
+    // vectors here, for every available window, whatever the packetization or
+    // the instrument's own rate. So an analyzer bounded below fifty rejects
+    // every available window and can never "recover" onto one, and the old
+    // shape of this sub-case -- reject, then succeed on the next window, same
+    // analyzer -- is no longer reachable at a single output rate. What the
+    // bound really guards is a configuration mismatch, so that is what is
+    // asserted: the rejection is atomic, it stays atomic when repeated, and
+    // the window itself is sound.
+    let oversized = oriented_product(&IDENTITY_AXES, &proportional_series(100))?;
     let mut input_bounded =
-        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 4, 64)?);
+        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 4, 32)?);
     assert!(matches!(
         input_bounded.process_window(&oversized),
-        Err(ComponentCoherenceError::InputVectorCapacityExceeded { maximum: 64, .. })
+        Err(ComponentCoherenceError::InputVectorCapacityExceeded {
+            actual: 50,
+            maximum: 32
+        })
     ));
     let after_input_rejection = input_bounded.statistics();
     assert_eq!(after_input_rejection.input_windows, 0);
     assert_eq!(after_input_rejection.overload_rejections, 1);
     assert_eq!(after_input_rejection.tracked_groups, 0);
+
+    // Repeating it changes nothing but the rejection count, which is what
+    // "atomic" has to mean: the refused window left nothing behind to corrupt
+    // the next decision.
     assert!(matches!(
-        input_bounded
-            .process_window(&recoverable)?
+        input_bounded.process_window(&oversized),
+        Err(ComponentCoherenceError::InputVectorCapacityExceeded { .. })
+    ));
+    let after_repeat = input_bounded.statistics();
+    assert_eq!(after_repeat.input_windows, 0);
+    assert_eq!(after_repeat.overload_rejections, 2);
+    assert_eq!(after_repeat.tracked_groups, 0);
+
+    // And the window was never the problem: an analyzer sized for the output
+    // rate takes the same window and produces an available result.
+    let mut input_sized =
+        ComponentCoherenceAnalyzer::new(ComponentCoherenceConfig::new(16, 32, 4, 64)?);
+    assert!(matches!(
+        input_sized
+            .process_window(&oversized)?
             .summary()
             .availability,
         ComponentCoherenceAvailability::Available { .. }
     ));
-    let after_input_recovery = input_bounded.statistics();
+    let after_input_recovery = input_sized.statistics();
     assert_eq!(after_input_recovery.input_windows, 1);
     assert_eq!(after_input_recovery.available_windows, 1);
-    assert_eq!(after_input_recovery.overload_rejections, 1);
+    assert_eq!(after_input_recovery.overload_rejections, 0);
     Ok(())
 }
 
 #[test]
 fn component_coherence_basis_change_is_an_explicit_atomic_reset() -> Result<(), Box<dyn Error>> {
-    let canonical = proportional_series(160);
+    let canonical = proportional_series(100);
     let sensors = sensor_series(&IDENTITY_AXES, &canonical)?;
     let resampled = resampled_window(&IDENTITY_AXES, records_for_series(&IDENTITY_AXES, sensors))?;
     let mut first_orientation =
@@ -1363,10 +1458,10 @@ fn component_coherence_basis_change_is_an_explicit_atomic_reset() -> Result<(), 
 #[test]
 fn station_provider_aggregation_exposes_current_missing_stale_and_common_mode_observations()
 -> Result<(), Box<dyn Error>> {
-    let zeros = [vec![0.0; 320], vec![0.0; 320], vec![0.0; 320]];
+    let zeros = [vec![0.0; 100], vec![0.0; 100], vec![0.0; 100]];
     let first = coherence_product_for_station("DIF01", &zeros)?;
     let second = coherence_product_for_station("DIF02", &zeros)?;
-    let third = coherence_product_for_station("DIF03", &proportional_series(160))?;
+    let third = coherence_product_for_station("DIF03", &proportional_series(100))?;
     let first_health = aggregation_health(first.summary());
     let second_health = aggregation_health(second.summary());
     let third_health = aggregation_health(third.summary());
@@ -1491,7 +1586,7 @@ fn station_provider_aggregation_exposes_current_missing_stale_and_common_mode_ob
 #[test]
 fn station_provider_aggregation_registry_lineage_and_clock_failures_are_atomic()
 -> Result<(), Box<dyn Error>> {
-    let zeros = [vec![0.0; 320], vec![0.0; 320], vec![0.0; 320]];
+    let zeros = [vec![0.0; 100], vec![0.0; 100], vec![0.0; 100]];
     let first = coherence_product_for_station("DIF01", &zeros)?;
     let second = coherence_product_for_station("DIF02", &zeros)?;
     let first_health = aggregation_health(first.summary());

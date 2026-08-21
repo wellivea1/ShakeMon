@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use eew_domain::{ContentHash, UtcTimestamp};
-use eew_ingest::DEFAULT_MAX_MINISEED_SAMPLES;
+use eew_ingest::{DEFAULT_MAX_MINISEED_SAMPLES, TimingPrecisionBasis};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -42,6 +42,31 @@ pub const ORIENTATION_SOLVE_RELATIVE_RESIDUAL_TOLERANCE: f64 = 1.0e-12;
 pub const ORIENTATION_DIRECTION_COSINE_SNAP_TOLERANCE: f64 = 1.0e-15;
 /// Compiled per-axis sample ceiling for this pointwise transform.
 pub const MAX_ORIENTATION_SAMPLES_PER_AXIS: usize = 1_048_576;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StationLocalGridIdentity {
+    input_window_index: i64,
+    input_grid_phase_nanos: i64,
+    output_grid_phase_nanos: i64,
+    timing_precision_basis: TimingPrecisionBasis,
+    timing_quantum_nanos: u64,
+    timing_basis_selection_identity: &'static str,
+    output_grid_anchor: &'static str,
+    output_timestamp_semantics: &'static str,
+}
+
+fn station_local_grid_identity(basis: &CausalResamplingBasis) -> StationLocalGridIdentity {
+    StationLocalGridIdentity {
+        input_window_index: basis.input_window_index,
+        input_grid_phase_nanos: basis.input_grid_phase_nanos,
+        output_grid_phase_nanos: basis.output_grid_phase_nanos,
+        timing_precision_basis: basis.timing_precision_basis,
+        timing_quantum_nanos: basis.timing_quantum_nanos,
+        timing_basis_selection_identity: basis.timing_basis_selection_identity,
+        output_grid_anchor: basis.output_grid_anchor,
+        output_timestamp_semantics: basis.output_timestamp_semantics,
+    }
+}
 
 /// Caller-owned engineering bounds for one orientation analyzer.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -363,9 +388,6 @@ pub enum CanonicalOrientationUnavailableReason {
         observed: usize,
         required: usize,
     },
-    DuplicateCanonicalSource {
-        canonical_source: String,
-    },
     InputResamplingUnavailable {
         canonical_source: String,
         detail: ResamplingUnavailableReason,
@@ -469,6 +491,12 @@ pub struct CanonicalOrientationInputComponentSummary {
     pub target_sample_rate_hz: Option<u32>,
     pub output_start_utc: Option<UtcTimestamp>,
     pub output_end_exclusive_utc: Option<UtcTimestamp>,
+    pub input_window_index: i64,
+    pub input_grid_phase_nanos: i64,
+    pub output_grid_phase_nanos: Option<i64>,
+    pub timing_precision_basis: eew_ingest::TimingPrecisionBasis,
+    pub timing_quantum_nanos: u64,
+    pub timing_basis_selection_identity: &'static str,
     pub output_sample_count: usize,
     pub valid_from_output_sample_index: Option<usize>,
     pub signal_group_delay_target_samples: Option<usize>,
@@ -515,6 +543,12 @@ pub struct CanonicalOrientationBasis {
     pub target_sample_rate_hz: u32,
     pub signal_group_delay_target_samples: usize,
     pub signal_group_delay_nanos: u64,
+    pub input_window_index: i64,
+    pub input_grid_phase_nanos: i64,
+    pub output_grid_phase_nanos: i64,
+    pub timing_precision_basis: eew_ingest::TimingPrecisionBasis,
+    pub timing_quantum_nanos: u64,
+    pub timing_basis_selection_identity: &'static str,
     pub output_grid_anchor: &'static str,
     pub output_timestamp_semantics: &'static str,
     pub validity_intersection_semantics: &'static str,
@@ -795,20 +829,11 @@ impl CanonicalOrientationAnalyzer {
             );
         }
         let mut sources = BTreeSet::new();
+        // No duplicate-source check: component assembly groups by canonical
+        // source, so a window reaching here carries each source once by
+        // construction (ADR-0034).
         for index in &order {
-            let source = &summary.channels[*index].canonical_source;
-            if !sources.insert(source.as_str()) {
-                return self.unavailable(
-                    summary,
-                    input_components,
-                    upstream_reset_channels,
-                    input_sample_total,
-                    CanonicalOrientationUnavailableReason::DuplicateCanonicalSource {
-                        canonical_source: source.clone(),
-                    },
-                    None,
-                );
-            }
+            sources.insert(summary.channels[*index].canonical_source.as_str());
         }
 
         let position_mismatches = summary
@@ -986,10 +1011,8 @@ impl CanonicalOrientationAnalyzer {
             }
             if &observed.resampled.basis().design != reference_design
                 || observed.resampled.basis().config != reference.resampled.basis().config
-                || observed.resampled.basis().output_grid_anchor
-                    != reference.resampled.basis().output_grid_anchor
-                || observed.resampled.basis().output_timestamp_semantics
-                    != reference.resampled.basis().output_timestamp_semantics
+                || station_local_grid_identity(observed.resampled.basis())
+                    != station_local_grid_identity(reference.resampled.basis())
             {
                 return self.unavailable(
                     summary,
@@ -1119,6 +1142,15 @@ impl CanonicalOrientationAnalyzer {
                 signal_group_delay_target_samples: reference_design
                     .signal_group_delay_target_samples,
                 signal_group_delay_nanos: reference_design.signal_group_delay_nanos,
+                input_window_index: reference.resampled.basis().input_window_index,
+                input_grid_phase_nanos: reference.resampled.basis().input_grid_phase_nanos,
+                output_grid_phase_nanos: reference.resampled.basis().output_grid_phase_nanos,
+                timing_precision_basis: reference.resampled.basis().timing_precision_basis,
+                timing_quantum_nanos: reference.resampled.basis().timing_quantum_nanos,
+                timing_basis_selection_identity: reference
+                    .resampled
+                    .basis()
+                    .timing_basis_selection_identity,
                 output_grid_anchor: reference.resampled.basis().output_grid_anchor,
                 output_timestamp_semantics: reference.resampled.basis().output_timestamp_semantics,
                 validity_intersection_semantics: "maximum_of_three_valid_from_indices_only_when_all_are_valid",
@@ -1132,7 +1164,7 @@ impl CanonicalOrientationAnalyzer {
             sample_count,
         )?;
         let output_summary = CanonicalOrientationComponentWindowSummary {
-            schema_version: "eew.canonical-orientation-component-window.summary/1",
+            schema_version: "eew.canonical-orientation-component-window.summary/4",
             orientation_identity: CANONICAL_ORIENTATION_IDENTITY,
             config: self.config,
             resampling_window: summary.clone(),
@@ -1184,7 +1216,7 @@ impl CanonicalOrientationAnalyzer {
         Ok(CanonicalOrientationComponentWindow {
             canonical: None,
             summary: CanonicalOrientationComponentWindowSummary {
-                schema_version: "eew.canonical-orientation-component-window.summary/1",
+                schema_version: "eew.canonical-orientation-component-window.summary/4",
                 orientation_identity: CANONICAL_ORIENTATION_IDENTITY,
                 config: self.config,
                 resampling_window: input.clone(),
@@ -1263,9 +1295,8 @@ fn validate_summary_linkage(
         || channel_summary.canonical_source != component.normalization.canonical_source
         || correction.capture_record_id != component.normalization.capture_record_id
         || correction.canonical_source != component.normalization.canonical_source
-        || channel_summary.input_record_start_utc != component.normalization.record_start_utc
-        || channel_summary.input_record_end_exclusive_utc
-            != component.normalization.record_end_exclusive_utc
+        || channel_summary.input_record_start_utc != component.window_start_utc
+        || channel_summary.input_record_end_exclusive_utc != component.window_end_exclusive_utc
     {
         return Err(CanonicalOrientationError::WindowSummaryMismatch);
     }
@@ -1402,6 +1433,12 @@ fn input_component_summary(
         target_sample_rate_hz,
         output_start_utc: summary.output_start_utc,
         output_end_exclusive_utc: summary.output_end_exclusive_utc,
+        input_window_index: summary.input_window_index,
+        input_grid_phase_nanos: summary.input_grid_phase_nanos,
+        output_grid_phase_nanos: summary.output_grid_phase_nanos,
+        timing_precision_basis: summary.timing_precision_basis,
+        timing_quantum_nanos: summary.timing_quantum_nanos,
+        timing_basis_selection_identity: summary.timing_basis_selection_identity,
         output_sample_count: summary.output_sample_count,
         valid_from_output_sample_index: summary
             .validity
@@ -1675,4 +1712,39 @@ fn bump_by(counter: &mut u64, amount: usize) -> Result<(), CanonicalOrientationE
         .checked_add(amount)
         .ok_or(CanonicalOrientationError::CounterOverflow)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod station_local_grid_tests {
+    use super::*;
+
+    #[test]
+    fn phase_and_precision_disagreement_change_the_orientation_grid_identity() {
+        let reference = StationLocalGridIdentity {
+            input_window_index: 1_484_006_400,
+            input_grid_phase_nanos: 8_393_000,
+            output_grid_phase_nanos: 8_393_000,
+            timing_precision_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
+            timing_quantum_nanos: 1_000,
+            timing_basis_selection_identity: "eew.component-window-timing-basis/1",
+            output_grid_anchor: "selected_component_window_timing_basis_phase",
+            output_timestamp_semantics: "selected_component_window_phase_at_causal_computation_with_reported_signal_group_delay",
+        };
+        assert_eq!(reference, reference);
+        assert_ne!(
+            reference,
+            StationLocalGridIdentity {
+                output_grid_phase_nanos: 8_394_000,
+                ..reference
+            }
+        );
+        assert_ne!(
+            reference,
+            StationLocalGridIdentity {
+                timing_precision_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
+                timing_quantum_nanos: 1,
+                ..reference
+            }
+        );
+    }
 }

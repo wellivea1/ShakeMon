@@ -4,7 +4,8 @@ This repository contains a Rust implementation foundation, auditable synthetic
 and explicitly configured live raw-transport capture paths, and bounded
 SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
 immutable-capture replay, a canonical input ledger, an exact typed
-waveform-to-metadata normalization seam, and bounded three-component assembly
+waveform-to-metadata normalization seam, bounded complete-record-end historical
+archive execution, and bounded three-component assembly
 with explicit continuity, eligibility, causal digital-health, and optional
 causal passband, narrow response-correction, stable causal integer-downsampling,
 metadata-derived canonical-orientation, and observation-only causal component-
@@ -21,7 +22,7 @@ Use official native alerts as the primary source where available.
 The implemented path is deliberately non-scientific:
 
 ```text
-committed synthetic bytes or an explicitly permitted SeedLink session
+committed synthetic bytes, a permitted historical archive object, or an explicitly permitted SeedLink session
 -> validated RawTransportRecord
 -> bounded in-process channel
 -> immutable versioned chunk
@@ -34,8 +35,8 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> bounded component wait, orientation geometry, continuity, and eligibility
 -> causal digital-health assessment
 -> optional explicitly configured causal passband filter with visible warmup
--> optional narrow causal response correction as a separate passband-limited product
--> optional stable causal integer downsampling of corrected values onto an exact UTC grid
+-> optional registered-subset causal response correction as a separate passband-limited product
+-> optional stable causal integer downsampling of corrected values on the admitted station-local phase
 -> optional metadata-derived transformation of a complete resampled triad to Z(up)/N/E
 -> optional bounded rolling centered zero-lag correlations among canonical Z/N/E axes
 -> versioned events and JSON result
@@ -43,9 +44,11 @@ committed synthetic bytes or an explicitly permitted SeedLink session
 -> canonical input ledger referencing capture hashes without raw payload bytes
 ```
 
-Its results are synthetic/fault-injection or component-only evidence. They
-establish software groundwork, not accuracy, warning time, provider latency,
-availability, or operational qualification.
+Its results are synthetic/fault-injection, component-only, or explicitly
+historical scientific replay evidence. Historical archive execution exposes a
+complete record no earlier than its decoded end and supports no transport-
+latency claim. These results establish software groundwork, not accuracy,
+warning time, provider latency, availability, or operational qualification.
 
 ## Workspace
 
@@ -56,9 +59,10 @@ availability, or operational qualification.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   deterministic replay ordering/pacing, canonical input-ledger version 1,
-  exact waveform/metadata joining, typed sensitivity scaling, local doctor
-  checks, causal digital-health state, bounded causal passband state, the
-  registered narrow causal response-correction boundary, and stable causal
+  exact waveform/metadata joining, bounded causal complete-record archive
+  scheduling and final flush, typed sensitivity scaling, local doctor checks,
+  causal digital-health state, bounded causal passband state, the
+  registered bounded causal response-correction boundary, and stable causal
   integer downsampling of corrected physical samples, plus a bounded
   StationXML direction-cosine transform to separately typed Z(up)/N/E vectors
   and bounded observation-only centered zero-lag component correlations.
@@ -157,6 +161,14 @@ canonical ledger bytes; it never prints payload bytes. A replay ledger is
 deterministic input evidence, not an earthquake decision, warning, latency
 benchmark, or operational qualification.
 
+Historical archive execution is a separate evidence boundary. It accepts only
+records fixed to `historical_scientific_replay`, requires their synthetic
+arrival UTC to equal the decoded complete-record end, sorts equal end instants
+by immutable identity, maps exact end offsets onto a fresh monotonic clock, and
+performs one explicit EOF flush. Its result retains bounded value-free schedule,
+pipeline, global-output, and station-local scientific hashes. It neither
+pretends archive event time is a captured receipt nor fits a latency model.
+
 One exact verified SeedLink capture can be joined to one local StationXML 1.2
 snapshot through the reference CLI. The framing version and metadata retrieval
 provenance are mandatory; a record ID is mandatory when the capture directory
@@ -208,6 +220,8 @@ cargo run -p eewctl -- --json waveform assemble \
   --max-records 10000 \
   --max-span-seconds 3600 \
   --max-pending-records 4096 \
+  --max-pending-windows 4096 \
+  --max-windows-per-record 64 \
   --filter-high-pass-hz 0.5 \
   --filter-low-pass-hz 20 \
   --filter-warmup-millis 1000 \
@@ -232,9 +246,29 @@ session-change continuity; complete or incomplete component sets; vertical,
 horizontal, oblique, and non-orthogonal geometry; and eligible, degraded, or
 ineligible windows with structured reasons. Missing components never block an
 unrelated station. Pending records, tracked groups/streams, recent duplicate
-IDs, input count, and capture span are bounded.
+IDs, retained windows, per-record window fan-out, input count, and capture span
+are bounded.
 
-Assembly output schema version 8 also applies bounded causal digital-health
+One-second windows use a timing basis selected from the complete pending
+evidence, independent of network arrival order: one causally first vote per
+channel selects the modal exact rate, then the finest timestamp representation
+and deterministic evidence tie-breakers select the phase. Every slice retains
+its encoded phase, precision basis, raw signed residual, allowance, and
+alignment verdict. Finalization is keyed by the window ordinal, so a later
+record cannot reopen the same second merely by encoding a slightly different
+phase. Residuals within representational precision remain usable; residuals
+outside it, or ambiguous at half a sample period, make continuous materialization
+unavailable without discarding the source records.
+
+Every record boundary inside a channel window separately reports sample,
+metadata epoch/snapshot, response, sample-rate, transport-session, and encoding
+continuity. A reset of any processing basis prevents digital or physical slices
+from being treated as one continuous run. Waveform health and correction return
+typed unavailable results and clear prior causal state; they do not turn this
+data condition into a pipeline-poisoning structural error. Snapshot changes are
+also isolated by the component-group key and cannot be silently mixed.
+
+Assembly output schema version 9 also applies bounded causal digital-health
 checks without changing the retained records. For miniSEED 2 it exposes the
 datalogger's amplifier-saturation, digitizer-clipping, spike, and questionable-
 time flags; miniSEED 3 reports those legacy flags as unavailable. Integer
@@ -282,34 +316,59 @@ accuracy.
 
 `--correct-response` is optional and requires all three filter arguments. It
 does not replace the original counts, scalar-sensitivity values, or passband-
-only values. The first registered subset accepts exactly one non-flat
+only values. The legacy registered sensor subset accepts exactly one non-flat
 continuous-time `LAPLACE (RADIANS/SECOND)` pole-zero stage with two exact origin
-zeros and either two stable real poles or one stable conjugate pair. Additional
-shape-neutral stages must have explicit positive gains. Every stage must have a
-complete contiguous unit chain, and the overall sensitivity frequency must be
-positive and below Nyquist. Digital pole-zero, coefficient, FIR, decimation,
-multiple shaped-stage, missing-gain, non-origin-zero, non-conjugate, unstable,
-improper-cardinality, numeric, and unsupported-passband cases produce typed
-unavailable reasons; none silently falls back to scalar sensitivity while
-claiming response removal.
+zeros and either two stable real poles or one stable conjugate pair. The bounded
+full-response subset additionally accepts the registered `0/4`, `2/4`, and
+`4/6` analog root families. Poles must be strictly left-half-plane; zeros must
+be at the origin or strictly left-half-plane; complex roots require an
+unambiguous conjugate partner. Additional stages must have explicit positive
+gains and a supported bounded digital family. Nonempty coefficient stages are
+evaluated only when they declare the `DIGITAL` transfer-function family; analog
+coefficient conventions and digital pole-zero stages remain unsupported. FIR
+stages expand StationXML `ODD` and `EVEN` symmetry before evaluation. Every
+stage must have a complete contiguous unit chain, and the sensitivity frequency
+must lie inside the configured band and below Nyquist. Shaped-stage,
+missing-gain, invalid-root, improper-cardinality, numeric, rate-composition,
+resource-bound, no-candidate, and unsupported-passband cases produce typed
+unavailable reasons; none silently falls back while claiming response removal.
 
-For the supported subset, the scalar sensitivity anchors absolute amplitude.
-The sensor's two origin zeros are cancelled algebraically only inside the
-configured second-order high-pass, sensor poles become numerator zeros, and a
-Tustin transform plus the existing low-pass produces two stable causal SOS
-sections. Magnitude is anchored to the ordinary high-pass response at the
-StationXML sensitivity frequency. Output remains passband limited, has
-frequency-dependent phase and zero lookahead, starts from visible zero state,
-and is invalid until the configured post-reset warmup has elapsed. It is not a
-claim of generic evalresp equivalence or noncausal FFT deconvolution.
+Supported digital coefficient and FIR chains are always measured by the
+versioned ADR-0035 profile. The legacy narrow correction requires that chain to
+pass unchanged pass-through limits. The bounded full-response path instead
+retains that verdict and directly includes the supported chain in its fitted and
+validated complete-response transfer. The cumulative profile uses 16,385 band
+points and a nested 4,097-point grid, reports sampled extrema and the observed
+resolution delta, and validates each stage's delay separately. The
+`digital_chain_report` and `bounded_response_design_report` examples require an
+exact canonical source, observation time, sample rate, band, and caller-supplied
+StationXML. Their JSON binds results to one covering epoch and retains snapshot,
+epoch, response, and derived-coefficient hashes without embedding provider
+payloads in source.
 
-The committed independent correction fixture uses SciPy 1.18.0 and NumPy 2.5.2
-to compare SOS coefficients, split streaming state, 128 mixed edge-case
-samples, and selected magnitude/phase responses. The Python implementation is
-an offline reference only, never a runtime dependency or fallback. This is
-registered synthetic/component evidence, not representative natural-record
-validation, passband suitability, scientific accuracy, or public-candidate
-qualification.
+For every supported subset, scalar sensitivity anchors absolute amplitude. The
+legacy path algebraically cancels two origin zeros inside the configured
+second-order high-pass and emits two stable causal SOS sections. The full path
+builds a stable rational initializer for a fourth-order Butterworth high-pass
+and fourth-order Butterworth low-pass target, then selects the first passing
+real causal FIR from the frozen 9/17/33/65-tap and ridge registry. Selection and
+validation directly evaluate the admitted analog-plus-digital response on
+4,097- and 16,385-point nested grids; they bound sampled amplitude error, delay
+error/spread, FIR gain/L1, resolution change, and a 262,144-sample impulse tail.
+The full path adds seven samples of explicit equalization delay and at least 30
+seconds of post-reset invalid startup. Both paths have zero lookahead, visible
+zero-state resets, frequency-dependent phase, and no generic evalresp or
+noncausal FFT-deconvolution claim.
+
+Committed independent correction fixtures use SciPy 1.18.0 and NumPy 2.5.2.
+Version 1 checks the legacy SOS coefficients, split state, mixed edge-case
+samples, and selected responses. Version 2 independently checks full-response
+candidate selection, residual taps, transfer response, dense metrics, transient
+guards, and split SOS-plus-FIR output on a project-authored synthetic `4/6`
+response. Python is an offline reference only, never a runtime dependency or
+fallback. This is registered synthetic/component evidence, not representative
+natural-record validation, passband suitability, scientific accuracy, or
+public-candidate qualification.
 
 `--resample-hz` is optional and requires `--correct-response`; response
 correction in turn requires the complete explicit passband configuration.
@@ -324,30 +383,40 @@ An identity-rate request is a bit-exact copy with zero delay. For decimation,
 the core applies a zero-lookahead odd-length symmetric Hamming-window FIR with
 `2 * 16 * factor + 1` taps, unity DC gain, and cutoff at 80 percent of the
 target Nyquist frequency. It reports a linear-phase signal group delay of 16
-target samples. Output samples are selected on the target grid anchored at
-Unix-epoch UTC nanoseconds zero. Their timestamps are causal computation times
-and are not shifted backward to hide the reported filter delay.
+target samples. Output samples select semantic input indices
+`0, factor, 2 * factor, ...` in each one-second component window. The target
+grid therefore preserves the selected station-local instrument phase and its
+timing precision instead of claiming Unix-epoch-zero alignment. Timestamps are
+causal computation times and are not shifted backward to hide the reported
+filter delay. Sample-level cross-station grid alignment is not provided by
+this boundary.
 
-Filter history crosses only records with exact corrected-basis, design, and
-input-grid continuity. Upstream correction resets, gaps, basis changes,
+Filter history crosses only semantic windows with exact corrected-basis,
+design, and upstream sample continuity. A precision-bounded reported-phase
+change remains visible without independently resetting valid sample state.
+Upstream correction resets, skipped or repeated windows, gaps, basis changes,
 unsupported rates or grids, unavailable correction, and explicit reset clear
 history visibly. Original digital, scalar-sensitivity, and corrected values
 remain separately retained; an unavailable resampling channel never falls
 back to any of them while claiming a resampled product. Input/output samples,
 tracked streams, decimation factor, and FIR tap count all have compiled bounds.
 
-The project-authored causal-resampling fixture uses pinned SciPy 1.18.0 and
+The project-authored causal-resampling v2 fixture uses pinned SciPy 1.18.0 and
 NumPy 2.5.2 to compare a 65-tap 100-to-50 Hz design, split streaming state,
-257 mixed tone/impulse/step samples, exact UTC-grid selection, post-history
-validity, and selected magnitude/phase responses. The Python implementation is
-an offline reference only, never a runtime dependency or fallback. This is
-synthetic/component evidence, not representative waveform validation,
-passband suitability, scientific accuracy, or public-candidate qualification.
+257 mixed tone/impulse/step samples, semantic-index selection at five
+registered phases, post-history validity, and selected magnitude/phase
+responses. The version-1 Unix-zero fixture remains immutable historical
+evidence, and phase-zero v2 value bits are checked against it. The Python
+implementation is an offline reference only, never a runtime dependency or
+fallback. This is synthetic/component evidence, not representative waveform
+validation, passband suitability, scientific accuracy, or public-candidate
+qualification.
 
 `--orient-zne` is optional and requires `--resample-hz`. The transform accepts
 only exactly three supported resampled components with compatible snapshot,
-unit, correction configuration, resampling design, target rate, UTC start/end,
-sample count, response-removal state, and validity. It retains channel labels
+unit, correction configuration, resampling design, target rate, station-local
+phase/timing basis, UTC start/end, sample count, response-removal state, and
+validity. It retains channel labels
 for provenance but never uses their suffixes to determine direction or to
 supply a fallback.
 

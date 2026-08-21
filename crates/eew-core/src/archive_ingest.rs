@@ -21,10 +21,11 @@
 //!   and is not a caller's choice, because an archive record supports no latency
 //!   claim and a caller must not be able to say otherwise;
 //! - the arrival timestamp is the record's own end instant, which is the
-//!   earliest moment a complete record could exist. It is provenance, not
-//!   receipt. Nothing computes a transport latency from it — arrival-to-output
-//!   delay is measured on the injected monotonic clock — and this module's tests
-//!   hold the evidence class so that stays true.
+//!   earliest moment a complete record could exist. It is provenance, not a
+//!   receipt. The ADR-0040 archive runner may map exact differences between
+//!   those end instants onto one fresh monotonic execution clock, but neither
+//!   seam computes transport latency. This module's tests hold the evidence
+//!   class so that boundary cannot be silently relabeled.
 //!
 //! Identity names the archive rather than imitating a transport: the provider is
 //! the archive, the endpoint is the object key, the session is the acquisition

@@ -200,8 +200,13 @@ const CONTROL_SPANS: [(usize, usize); 4] = [(100, 100), (200, 100), (300, 100), 
 const OVERLAP_SPANS: [(usize, usize); 4] = [(0, 100), (100, 100), (150, 100), (250, 100)];
 /// The post-overlap spans alone, used as a fresh stream.
 const OVERLAP_TAIL_SPANS: [(usize, usize); 2] = [(150, 100), (250, 100)];
-/// Contiguous, ending on the same two spans as [`OVERLAP_SPANS`].
-const OVERLAP_CONTROL_SPANS: [(usize, usize); 3] = [(50, 100), (150, 100), (250, 100)];
+/// [`OVERLAP_SPANS`] with the duplicating record removed.
+///
+/// The overlapping record repeats time the previous record already carried,
+/// and because the spans are cut from one waveform it repeats the same values
+/// there too. So this covers exactly the instants [`OVERLAP_SPANS`] covers,
+/// with the same samples, delivered without any duplication.
+const OVERLAP_WITHOUT_DUPLICATE_SPANS: [(usize, usize); 3] = [(0, 100), (100, 100), (200, 100)];
 
 #[test]
 fn a_gap_resets_every_composed_stage_with_an_explicit_reason() -> Result<(), Box<dyn Error>> {
@@ -422,8 +427,18 @@ fn a_gap_does_not_latch_or_poison_later_windows() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
+/// An overlap inside the window sequence does not reset the chain.
+///
+/// This test used to assert the opposite, and under record-keyed windows it
+/// was right: a record starting before the previous one ended was a
+/// discontinuity, and every stage reset. ADR-0034 decision 9 moves overlap
+/// from a relation between records to a relation between samples. Consecutive
+/// windows tile the sample grid exactly, so two windows cannot overlap; two
+/// records can both claim a sample of one window, and the first to arrive owns
+/// it. Nothing about the window sequence is discontinuous, so nothing resets,
+/// and the duplicated samples are not spliced into a detector's input twice.
 #[test]
-fn an_overlap_resets_every_composed_stage_with_an_explicit_reason() -> Result<(), Box<dyn Error>> {
+fn an_overlap_inside_the_window_sequence_does_not_reset_the_chain() -> Result<(), Box<dyn Error>> {
     let metadata = snapshot("CHN01")?;
     let waveform = source_waveform(500);
     let records = records_at_spans(
@@ -438,61 +453,48 @@ fn an_overlap_resets_every_composed_stage_with_an_explicit_reason() -> Result<()
 
     assert_chain_is_productive(&output, CHANNELS.len());
     assert!(
-        continuity.len() >= 4,
-        "expected four windows, got {}",
+        continuity.len() >= 3,
+        "expected three windows, got {}",
         continuity.len()
     );
 
-    // Premise: the second window is contiguous, so a reset on the third is
-    // attributable to the overlap rather than to every window resetting.
-    assert!(
-        matches!(continuity[1].health, HealthContinuity::Continuous),
-        "second window was not continuous: {:?}",
-        continuity[1].health
-    );
-
-    // The third window starts before the second ended. An overlap is a distinct
-    // condition from a gap — samples are repeated rather than missing — and a
-    // stage that treated it as ordinary continuation would splice duplicated
-    // time into a detector's input without saying so.
-    let after_overlap = &continuity[2];
-    assert!(
-        matches!(after_overlap.health, HealthContinuity::Reset { .. }),
-        "health did not reset after the overlap: {:?}",
-        after_overlap.health
-    );
-    assert!(
-        matches!(
-            after_overlap.correction,
-            ResponseCorrectionContinuity::Reset { .. }
-        ),
-        "response correction did not reset after the overlap: {:?}",
-        after_overlap.correction
-    );
-    assert!(
-        matches!(after_overlap.resampling, ResamplingContinuity::Reset { .. }),
-        "resampling did not reset after the overlap: {:?}",
-        after_overlap.resampling
-    );
-
-    // Recovery: the window after the overlap is contiguous again.
-    let recovered = continuity
-        .get(3)
-        .ok_or("expected a fourth window after the overlap")?;
-    assert!(
-        matches!(recovered.health, HealthContinuity::Continuous),
-        "health stayed reset after overlap recovery: {:?}",
-        recovered.health
-    );
+    // The third window is the one the overlapping record reaches into. It is
+    // contiguous with the second, because windows are contiguous by
+    // construction, and every stage says so.
+    for (index, window) in continuity.iter().enumerate().take(3).skip(1) {
+        assert!(
+            matches!(window.health, HealthContinuity::Continuous),
+            "health reset at window {index}: {:?}",
+            window.health
+        );
+        assert!(
+            matches!(window.correction, ResponseCorrectionContinuity::Continuous),
+            "response correction reset at window {index}: {:?}",
+            window.correction
+        );
+        assert!(
+            matches!(window.resampling, ResamplingContinuity::Continuous),
+            "resampling reset at window {index}: {:?}",
+            window.resampling
+        );
+    }
     Ok(())
 }
 
+/// A duplicated record changes nothing about the output.
+///
+/// The companion to the test above, and the reason first-owner ownership is
+/// worth having: the stream carrying the duplicate produces the same numbers,
+/// sample for sample, as the stream without it. It used to be compared against
+/// a *fresh* stream, because the overlap discarded state; now it is compared
+/// against the contiguous stream covering the same instants, and the fresh
+/// stream is kept as the control that shows history still matters.
 #[test]
-fn output_after_an_overlap_matches_a_fresh_stream() -> Result<(), Box<dyn Error>> {
+fn output_after_an_overlap_matches_a_stream_without_the_duplicate() -> Result<(), Box<dyn Error>> {
     let metadata = snapshot("CHN01")?;
     let waveform = source_waveform(500);
 
-    let with_history = records_at_spans(
+    let with_duplicate = records_at_spans(
         &metadata,
         "CHN01",
         &waveform,
@@ -500,65 +502,63 @@ fn output_after_an_overlap_matches_a_fresh_stream() -> Result<(), Box<dyn Error>
         "session-a",
         1,
     )?;
+    let without_duplicate = records_at_spans(
+        &metadata,
+        "CHN01",
+        &waveform,
+        &OVERLAP_WITHOUT_DUPLICATE_SPANS,
+        "session-b",
+        500,
+    )?;
     let fresh = records_at_spans(
         &metadata,
         "CHN01",
         &waveform,
         &OVERLAP_TAIL_SPANS,
-        "session-b",
-        500,
-    )?;
-
-    let (_, after_overlap_output) = run_chain_with_continuity(&with_history)?;
-    let (_, fresh_output) = run_chain_with_continuity(&fresh)?;
-    assert_chain_is_productive(&fresh_output, CHANNELS.len());
-    assert_chain_is_productive(&after_overlap_output, CHANNELS.len());
-
-    // The same control the gap test uses: a contiguous stream reaching the same
-    // tail must differ from a fresh stream, or the equality below would prove
-    // nothing about the overlap reset.
-    let control = records_at_spans(
-        &metadata,
-        "CHN01",
-        &waveform,
-        &OVERLAP_CONTROL_SPANS,
         "session-c",
         900,
     )?;
-    let (_, control_output) = run_chain_with_continuity(&control)?;
-    assert_chain_is_productive(&control_output, CHANNELS.len());
 
-    let mut control_differs = false;
+    let (_, duplicated_output) = run_chain_with_continuity(&with_duplicate)?;
+    let (_, plain_output) = run_chain_with_continuity(&without_duplicate)?;
+    let (_, fresh_output) = run_chain_with_continuity(&fresh)?;
+    assert_chain_is_productive(&duplicated_output, CHANNELS.len());
+    assert_chain_is_productive(&plain_output, CHANNELS.len());
+    assert_chain_is_productive(&fresh_output, CHANNELS.len());
+
+    // Control: a stream that starts later reaches the same tail with different
+    // state, so the equality below is not something any two runs would satisfy.
+    let mut fresh_differs = false;
     for (source, fresh_values) in &fresh_output {
-        let combined = &control_output[source];
+        let combined = &plain_output[source];
         let tail = &combined[combined.len() - fresh_values.len()..];
         if tail
             .iter()
             .zip(fresh_values.iter())
             .any(|(carried, fresh)| (carried - fresh).abs() > f64::EPSILON * 16.0)
         {
-            control_differs = true;
+            fresh_differs = true;
             break;
         }
     }
     assert!(
-        control_differs,
-        "a contiguous stream produced the same tail as a fresh stream; the \
-         overlap comparison below cannot demonstrate that a reset occurred"
+        fresh_differs,
+        "a stream with history produced the same tail as a fresh stream; the \
+         equality below cannot demonstrate that the duplicate was absorbed"
     );
 
-    for (source, fresh_values) in &fresh_output {
-        let combined = &after_overlap_output[source];
-        assert!(
-            combined.len() > fresh_values.len(),
-            "{source}: overlapped run should contain pre-overlap output as well as the tail"
+    for (source, expected_values) in &plain_output {
+        let actual = &duplicated_output[source];
+        assert_eq!(
+            actual.len(),
+            expected_values.len(),
+            "{source}: the duplicate changed how many samples reached the output"
         );
-        let tail = &combined[combined.len() - fresh_values.len()..];
-        for (index, (overlapped, expected)) in tail.iter().zip(fresh_values.iter()).enumerate() {
+        for (index, (actual, expected)) in actual.iter().zip(expected_values.iter()).enumerate() {
             assert!(
-                (overlapped - expected).abs() <= f64::EPSILON * 16.0,
-                "{source}: post-overlap sample {index} carried state across the overlap: \
-                 {overlapped:.17e} against a fresh stream's {expected:.17e}"
+                (actual - expected).abs() <= f64::EPSILON * 16.0,
+                "{source}: sample {index} differs from the stream without the \
+                 duplicate: {actual:.17e} against {expected:.17e}"
             );
         }
     }

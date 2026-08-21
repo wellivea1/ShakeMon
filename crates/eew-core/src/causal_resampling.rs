@@ -2,14 +2,15 @@
 //!
 //! This first resampling boundary accepts only the separately typed causal
 //! response-corrected representation. It supports identity-rate copies and
-//! exact integer decimation on whole-nanosecond UTC grids. Unsupported rates,
-//! grids, or correction inputs remain explicit and never fall back to another
-//! waveform representation.
+//! exact integer decimation on whole-nanosecond station-local grids whose phase
+//! comes from the admitted component timing basis. Unsupported rates, spans,
+//! or correction inputs remain explicit and never fall back to another
+//! waveform representation. This boundary does not align unrelated stations.
 
 use std::collections::BTreeMap;
 
 use eew_domain::{ContentHash, UtcTimestamp};
-use eew_ingest::DEFAULT_MAX_MINISEED_SAMPLES;
+use eew_ingest::{DEFAULT_MAX_MINISEED_SAMPLES, TimingPrecisionBasis};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -22,7 +23,7 @@ use crate::{
     ResponseCorrectionUnavailableReason,
 };
 
-pub const CAUSAL_RESAMPLING_IDENTITY: &str = "eew-core/causal-hamming-integer-decimator/1";
+pub const CAUSAL_RESAMPLING_IDENTITY: &str = "eew-core/causal-hamming-integer-decimator/2";
 pub const CAUSAL_RESAMPLING_REFERENCE_IDENTITY: &str = "scipy.signal.firwin+lfilter+freqz/1.18.0";
 pub const RESAMPLING_LOOKAHEAD_SAMPLES: usize = 0;
 pub const RESAMPLING_FILTER_HALF_LENGTH_TARGET_SAMPLES: usize = 16;
@@ -152,6 +153,7 @@ pub struct CausalResamplingDesignSummary {
     pub required_consecutive_valid_input_samples: usize,
     pub output_grid_anchor: &'static str,
     pub output_timestamp_semantics: &'static str,
+    pub decimation_phase_semantics: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,7 +278,7 @@ impl CausalResamplingDesign {
             &taps,
         );
         let summary = CausalResamplingDesignSummary {
-            schema_version: "eew.causal-resampling.design/1",
+            schema_version: "eew.causal-resampling.design/2",
             input_sample_rate_hz,
             input_integer_rate_hz,
             target_sample_rate_hz,
@@ -307,8 +309,9 @@ impl CausalResamplingDesign {
             signal_group_delay_target_samples: delay_target,
             signal_group_delay_nanos,
             required_consecutive_valid_input_samples: taps.len(),
-            output_grid_anchor: "unix_epoch_utc_nanoseconds_zero",
-            output_timestamp_semantics: "output_grid_time_at_causal_computation_with_reported_signal_group_delay",
+            output_grid_anchor: "selected_component_window_timing_basis_phase",
+            output_timestamp_semantics: "selected_component_window_phase_at_causal_computation_with_reported_signal_group_delay",
+            decimation_phase_semantics: "semantic_window_sample_zero_then_exact_integer_factor",
         };
         Ok(Self { summary, taps })
     }
@@ -398,9 +401,8 @@ pub enum ResamplingUnavailableReason {
     InvalidDerivedDcGain {
         observed: f64,
     },
-    RecordStartOffInputGrid {
-        start_unix_nanos: i64,
-        input_period_nanos: u64,
+    ComponentTimingBasisMismatch {
+        detail: &'static str,
     },
     RecordSpanOffInputGrid {
         expected_end_unix_nanos: i64,
@@ -419,9 +421,9 @@ pub enum ResamplingResetReason {
     },
     ExactDesignChanged,
     InputCorrectionBasisChanged,
-    InputGridDiscontinuity {
-        expected_start_unix_nanos: i64,
-        observed_start_unix_nanos: i64,
+    InputWindowDiscontinuity {
+        expected_window_index: i64,
+        observed_window_index: i64,
     },
     InputCorrectionUnavailable,
     ResamplingUnavailable,
@@ -452,6 +454,13 @@ pub struct CausalResamplingBasis {
     pub design: CausalResamplingDesignSummary,
     pub input_basis: CausalResponseCorrectionBasis,
     pub input_response_corrected_value_sha256: ContentHash,
+    pub input_window_index: i64,
+    pub input_window_start_utc: UtcTimestamp,
+    pub input_grid_phase_nanos: i64,
+    pub output_grid_phase_nanos: i64,
+    pub timing_precision_basis: TimingPrecisionBasis,
+    pub timing_quantum_nanos: u64,
+    pub timing_basis_selection_identity: &'static str,
     pub response_removed: bool,
     pub passband_limited: bool,
     pub causal: bool,
@@ -522,6 +531,12 @@ pub struct CausalResamplingChannelSummary {
     pub input_record_end_exclusive_utc: UtcTimestamp,
     pub output_start_utc: Option<UtcTimestamp>,
     pub output_end_exclusive_utc: Option<UtcTimestamp>,
+    pub input_window_index: i64,
+    pub input_grid_phase_nanos: i64,
+    pub output_grid_phase_nanos: Option<i64>,
+    pub timing_precision_basis: TimingPrecisionBasis,
+    pub timing_quantum_nanos: u64,
+    pub timing_basis_selection_identity: &'static str,
     pub input_sample_count: usize,
     pub output_sample_count: usize,
     pub input_response_corrected_value_sha256: Option<ContentHash>,
@@ -577,7 +592,7 @@ pub struct CausalResamplingComponentWindowSummary {
     pub resampled_values_retained: bool,
     pub sample_values_displayed: bool,
     pub all_available_channels_response_removed: bool,
-    pub all_available_channels_on_target_grid: bool,
+    pub all_available_channels_on_declared_target_grid: bool,
     pub passband_limited: bool,
     pub causal: bool,
     pub experimental: bool,
@@ -680,14 +695,14 @@ struct StreamResamplingState {
     input_basis: CausalResponseCorrectionBasis,
     history: FirHistory,
     consecutive_valid_input_samples: usize,
-    expected_next_input_utc: UtcTimestamp,
+    last_window_index: i64,
 }
 
 impl StreamResamplingState {
     fn new(
         design: CausalResamplingDesign,
         input_basis: CausalResponseCorrectionBasis,
-        expected_next_input_utc: UtcTimestamp,
+        window_index: i64,
     ) -> Self {
         let history = FirHistory::new(design.coefficients().len());
         Self {
@@ -695,7 +710,7 @@ impl StreamResamplingState {
             input_basis,
             history,
             consecutive_valid_input_samples: 0,
-            expected_next_input_utc,
+            last_window_index: window_index,
         }
     }
 }
@@ -810,7 +825,7 @@ impl CausalResamplingAnalyzer {
     #[must_use]
     pub fn statistics(&self) -> CausalResamplingStatistics {
         CausalResamplingStatistics {
-            schema_version: "eew.causal-resampling.statistics/1",
+            schema_version: "eew.causal-resampling.statistics/2",
             input_windows: self.counters.input_windows,
             input_records: self.counters.input_records,
             available_records: self.counters.available_records,
@@ -889,7 +904,7 @@ impl CausalResamplingAnalyzer {
                 .map_err(|_| CausalResamplingError::TimeArithmeticOverflow)?;
         bump(&mut self.counters.input_windows)?;
         let summary = CausalResamplingComponentWindowSummary {
-            schema_version: "eew.causal-resampling-component-window.summary/1",
+            schema_version: "eew.causal-resampling-component-window.summary/4",
             resampling_identity: CAUSAL_RESAMPLING_IDENTITY,
             config: self.config,
             correction_window: correction_summary.clone(),
@@ -911,16 +926,8 @@ impl CausalResamplingAnalyzer {
                     .iter()
                     .filter(|channel| channel.resampled.is_some())
                     .all(|channel| channel.summary.response_removed),
-            all_available_channels_on_target_grid: available_channels > 0
-                && channels
-                    .iter()
-                    .filter(|channel| channel.resampled.is_some())
-                    .all(|channel| {
-                        channel
-                            .summary
-                            .output_start_utc
-                            .is_none_or(|start| start.unix_nanos() % target_period_nanos == 0)
-                    }),
+            all_available_channels_on_declared_target_grid: available_channels > 0
+                && channels_share_declared_target_grid(&channels, target_period_nanos),
             passband_limited: true,
             causal: true,
             experimental: true,
@@ -1024,14 +1031,14 @@ impl CausalResamplingAnalyzer {
                 ));
             }
         };
-        let record_start = component.normalization.record_start_utc;
-        let record_end = component.normalization.record_end_exclusive_utc;
-        if let Err(reason) = validate_record_grid(
-            design.summary(),
-            record_start,
-            record_end,
-            input_values.len(),
-        ) {
+        // ADR-0034: the grid check is on the *window* this stage was handed,
+        // not on the record the samples were carried in. A record covering two
+        // windows ends a window later than the samples in front of us, and
+        // checking the record's end here rejected every such record.
+        let record_start = component.window_start_utc;
+        let record_end = component.window_end_exclusive_utc;
+        let timing_basis = &component.processing.timing_basis;
+        if let Err(reason) = validate_window_grid(design.summary(), component, input_values.len()) {
             self.clear_unavailable_state(
                 &key,
                 had_state,
@@ -1065,8 +1072,8 @@ impl CausalResamplingAnalyzer {
             self.streams.get(&key),
             &design,
             corrected.basis(),
-            record_start,
-        );
+            timing_basis.window_index,
+        )?;
         if !had_state && self.streams.len() >= self.config.max_tracked_streams() {
             return Err(CausalResamplingError::TrackedStreamCapacityExceeded {
                 capacity: self.config.max_tracked_streams(),
@@ -1075,7 +1082,11 @@ impl CausalResamplingAnalyzer {
         if reset_existing || !had_state {
             self.streams.insert(
                 key.clone(),
-                StreamResamplingState::new(design.clone(), corrected.basis().clone(), record_start),
+                StreamResamplingState::new(
+                    design.clone(),
+                    corrected.basis().clone(),
+                    timing_basis.window_index,
+                ),
             );
             if reset_existing {
                 bump(&mut self.counters.state_resets)?;
@@ -1106,6 +1117,8 @@ impl CausalResamplingAnalyzer {
         let mut valid_from_output_sample_index = None;
         let input_period = design.summary().input_period_nanos;
         let target_period = design.summary().target_period_nanos;
+        let decimation_factor = usize::try_from(design.summary().decimation_factor)
+            .map_err(|_| CausalResamplingError::SampleArithmeticOverflow)?;
         for (sample_index, value) in input_values.iter().copied().enumerate() {
             if !value.is_finite() {
                 return Err(CausalResamplingError::NonFiniteInput { sample_index });
@@ -1128,11 +1141,7 @@ impl CausalResamplingAnalyzer {
                 .and_then(|index| index.checked_mul(input_period))
                 .ok_or(CausalResamplingError::TimeArithmeticOverflow)?;
             let sample_time = add_utc_nanos(record_start, sample_offset)?;
-            if sample_time.unix_nanos()
-                % i64::try_from(target_period)
-                    .map_err(|_| CausalResamplingError::TimeArithmeticOverflow)?
-                != 0
-            {
+            if !sample_index.is_multiple_of(decimation_factor) {
                 continue;
             }
             if output.len() >= self.config.max_output_samples_per_record() {
@@ -1156,7 +1165,7 @@ impl CausalResamplingAnalyzer {
             }
             output.push(filtered);
         }
-        state.expected_next_input_utc = record_end;
+        state.last_window_index = timing_basis.window_index;
         let resampling_validity = CausalResamplingValidity {
             input_valid_from_sample_index: validity.valid_from_sample_index,
             required_consecutive_valid_input_samples: design
@@ -1185,12 +1194,19 @@ impl CausalResamplingAnalyzer {
                 design: design.summary().clone(),
                 input_basis: corrected.basis().clone(),
                 input_response_corrected_value_sha256: input_correction_hash,
+                input_window_index: timing_basis.window_index,
+                input_window_start_utc: timing_basis.window_start_utc,
+                input_grid_phase_nanos: timing_basis.phase_nanos,
+                output_grid_phase_nanos: phase_nanos(record_start, target_period)?,
+                timing_precision_basis: timing_basis.timing_precision_basis,
+                timing_quantum_nanos: timing_basis.timing_quantum_nanos,
+                timing_basis_selection_identity: timing_basis.selection_identity,
                 response_removed: true,
                 passband_limited: true,
                 causal: true,
                 lookahead_samples: RESAMPLING_LOOKAHEAD_SAMPLES,
-                output_grid_anchor: "unix_epoch_utc_nanoseconds_zero",
-                output_timestamp_semantics: "output_grid_time_at_causal_computation_with_reported_signal_group_delay",
+                output_grid_anchor: "selected_component_window_timing_basis_phase",
+                output_timestamp_semantics: "selected_component_window_phase_at_causal_computation_with_reported_signal_group_delay",
             },
         };
         let output_count = resampled.values.len();
@@ -1204,7 +1220,7 @@ impl CausalResamplingAnalyzer {
         bump_by(&mut self.counters.input_samples, input_values.len())?;
         bump_by(&mut self.counters.output_samples, output_count)?;
         let summary = CausalResamplingChannelSummary {
-            schema_version: "eew.causal-resampling-channel.summary/1",
+            schema_version: "eew.causal-resampling-channel.summary/2",
             resampling_identity: CAUSAL_RESAMPLING_IDENTITY,
             capture_record_id: input.summary().capture_record_id.clone(),
             canonical_source: input.summary().canonical_source.clone(),
@@ -1219,6 +1235,12 @@ impl CausalResamplingAnalyzer {
             input_record_end_exclusive_utc: record_end,
             output_start_utc: resampled.output_start_utc,
             output_end_exclusive_utc: resampled.output_end_exclusive_utc,
+            input_window_index: timing_basis.window_index,
+            input_grid_phase_nanos: timing_basis.phase_nanos,
+            output_grid_phase_nanos: Some(resampled.basis.output_grid_phase_nanos),
+            timing_precision_basis: timing_basis.timing_precision_basis,
+            timing_quantum_nanos: timing_basis.timing_quantum_nanos,
+            timing_basis_selection_identity: timing_basis.selection_identity,
             input_sample_count: input_values.len(),
             output_sample_count: output_count,
             input_response_corrected_value_sha256: Some(input_correction_hash),
@@ -1306,18 +1328,31 @@ fn design_hamming_low_pass(
     Ok(taps)
 }
 
-fn validate_record_grid(
+fn validate_window_grid(
     design: &CausalResamplingDesignSummary,
-    start: UtcTimestamp,
-    end: UtcTimestamp,
+    component: &ComponentRecordSummary,
     sample_count: usize,
 ) -> Result<(), ResamplingUnavailableReason> {
+    let timing = &component.processing.timing_basis;
+    let start = component.window_start_utc;
+    let end = component.window_end_exclusive_utc;
     let input_period = i64::try_from(design.input_period_nanos)
         .map_err(|_| ResamplingUnavailableReason::TimeArithmeticOverflow)?;
-    if start.unix_nanos() % input_period != 0 {
-        return Err(ResamplingUnavailableReason::RecordStartOffInputGrid {
-            start_unix_nanos: start.unix_nanos(),
-            input_period_nanos: design.input_period_nanos,
+    if timing.window_start_utc != start || timing.window_end_exclusive_utc != end {
+        return Err(ResamplingUnavailableReason::ComponentTimingBasisMismatch {
+            detail: "component window extent differs from its selected timing basis",
+        });
+    }
+    if timing.sample_rate_hz != design.input_integer_rate_hz
+        || timing.sample_period_nanos != design.input_period_nanos
+    {
+        return Err(ResamplingUnavailableReason::ComponentTimingBasisMismatch {
+            detail: "component timing rate or period differs from the resampling input design",
+        });
+    }
+    if timing.phase_nanos != start.unix_nanos().rem_euclid(input_period) {
+        return Err(ResamplingUnavailableReason::ComponentTimingBasisMismatch {
+            detail: "component timing phase differs from its selected window start",
         });
     }
     let duration = u64::try_from(sample_count)
@@ -1338,6 +1373,63 @@ fn validate_record_grid(
         });
     }
     Ok(())
+}
+
+fn phase_nanos(timestamp: UtcTimestamp, period_nanos: u64) -> Result<i64, CausalResamplingError> {
+    let period =
+        i64::try_from(period_nanos).map_err(|_| CausalResamplingError::TimeArithmeticOverflow)?;
+    if period <= 0 {
+        return Err(CausalResamplingError::TimeArithmeticOverflow);
+    }
+    Ok(timestamp.unix_nanos().rem_euclid(period))
+}
+
+fn channels_share_declared_target_grid(
+    channels: &[CausalResamplingChannel],
+    target_period_nanos: i64,
+) -> bool {
+    if target_period_nanos <= 0 {
+        return false;
+    }
+    let mut reference = None;
+    for channel in channels
+        .iter()
+        .filter(|channel| channel.resampled.is_some())
+    {
+        let summary = channel.summary();
+        let (Some(start), Some(end), Some(phase)) = (
+            summary.output_start_utc,
+            summary.output_end_exclusive_utc,
+            summary.output_grid_phase_nanos,
+        ) else {
+            return false;
+        };
+        if start.unix_nanos().rem_euclid(target_period_nanos) != phase {
+            return false;
+        }
+        let Some(expected_span) = i64::try_from(summary.output_sample_count)
+            .ok()
+            .and_then(|count| count.checked_mul(target_period_nanos))
+        else {
+            return false;
+        };
+        if end.unix_nanos().checked_sub(start.unix_nanos()) != Some(expected_span) {
+            return false;
+        }
+        let identity = (
+            start,
+            end,
+            phase,
+            summary.output_sample_count,
+            summary.input_window_index,
+        );
+        match reference {
+            Some(expected) if expected != identity => return false,
+            None => reference = Some(identity),
+            _ => {}
+        }
+    }
+    reference.is_some()
 }
 
 fn base_continuity(input: &ResponseCorrectionContinuity, had_state: bool) -> ResamplingContinuity {
@@ -1365,8 +1457,8 @@ fn extend_continuity(
     previous: Option<&StreamResamplingState>,
     design: &CausalResamplingDesign,
     input_basis: &CausalResponseCorrectionBasis,
-    record_start: UtcTimestamp,
-) -> bool {
+    window_index: i64,
+) -> Result<bool, CausalResamplingError> {
     let mut reasons = match continuity {
         ResamplingContinuity::Reset { reasons } => reasons.clone(),
         _ => Vec::new(),
@@ -1378,19 +1470,23 @@ fn extend_continuity(
         if previous.input_basis != *input_basis {
             reasons.push(ResamplingResetReason::InputCorrectionBasisChanged);
         }
-        if previous.expected_next_input_utc != record_start {
-            reasons.push(ResamplingResetReason::InputGridDiscontinuity {
-                expected_start_unix_nanos: previous.expected_next_input_utc.unix_nanos(),
-                observed_start_unix_nanos: record_start.unix_nanos(),
+        let expected_window_index = previous
+            .last_window_index
+            .checked_add(1)
+            .ok_or(CausalResamplingError::TimeArithmeticOverflow)?;
+        if expected_window_index != window_index {
+            reasons.push(ResamplingResetReason::InputWindowDiscontinuity {
+                expected_window_index,
+                observed_window_index: window_index,
             });
         }
     }
     deduplicate_reasons(&mut reasons);
     if reasons.is_empty() {
-        false
+        Ok(false)
     } else {
         *continuity = ResamplingContinuity::Reset { reasons };
-        true
+        Ok(true)
     }
 }
 
@@ -1422,9 +1518,10 @@ fn unavailable_channel(
     design: Option<CausalResamplingDesignSummary>,
     input_correction_hash: Option<ContentHash>,
 ) -> CausalResamplingChannel {
+    let timing_basis = &component.processing.timing_basis;
     CausalResamplingChannel {
         summary: CausalResamplingChannelSummary {
-            schema_version: "eew.causal-resampling-channel.summary/1",
+            schema_version: "eew.causal-resampling-channel.summary/2",
             resampling_identity: CAUSAL_RESAMPLING_IDENTITY,
             capture_record_id: input.summary().capture_record_id.clone(),
             canonical_source: input.summary().canonical_source.clone(),
@@ -1432,10 +1529,16 @@ fn unavailable_channel(
             availability: CausalResamplingAvailability::Unavailable { reason },
             design,
             validity: None,
-            input_record_start_utc: component.normalization.record_start_utc,
-            input_record_end_exclusive_utc: component.normalization.record_end_exclusive_utc,
+            input_record_start_utc: component.window_start_utc,
+            input_record_end_exclusive_utc: component.window_end_exclusive_utc,
             output_start_utc: None,
             output_end_exclusive_utc: None,
+            input_window_index: timing_basis.window_index,
+            input_grid_phase_nanos: timing_basis.phase_nanos,
+            output_grid_phase_nanos: None,
+            timing_precision_basis: timing_basis.timing_precision_basis,
+            timing_quantum_nanos: timing_basis.timing_quantum_nanos,
+            timing_basis_selection_identity: timing_basis.selection_identity,
             input_sample_count: input.summary().input_sample_count,
             output_sample_count: 0,
             input_response_corrected_value_sha256: input_correction_hash,
@@ -1560,8 +1663,10 @@ mod tests {
         WaveformHealthAnalyzer, WaveformHealthConfig, normalization::normalize_admitted_waveform,
     };
 
-    const SCIPY_REFERENCE: &str =
+    const LEGACY_SCIPY_REFERENCE: &str =
         include_str!("../../../tests/fixtures/scipy-causal-resampling/v1/reference.json");
+    const SCIPY_REFERENCE: &str =
+        include_str!("../../../tests/fixtures/scipy-causal-resampling/v2/reference.json");
 
     #[derive(Debug, Deserialize)]
     struct ReferenceCorpus {
@@ -1574,6 +1679,10 @@ mod tests {
         resampled_output: Vec<f64>,
         output_input_indices: Vec<usize>,
         output_timestamps_unix_nanos: Vec<i64>,
+        #[serde(default)]
+        registered_phases_nanos: Vec<i64>,
+        #[serde(default)]
+        phase_cases: Vec<ReferencePhaseCase>,
         split: ReferenceSplit,
         validity: ReferenceValidity,
         frequency_response: Vec<ReferenceFrequencyResponse>,
@@ -1608,6 +1717,15 @@ mod tests {
         signal_group_delay_nanos: u64,
         lookahead_samples: usize,
         grid_anchor: String,
+        #[serde(default)]
+        decimation_phase_semantics: Option<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ReferencePhaseCase {
+        phase_nanos: i64,
+        input_start_unix_nanos: i64,
+        output_timestamps_unix_nanos: Vec<i64>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -1725,6 +1843,45 @@ mod tests {
             .with_encoding(EncodingFormat::Float64)
             .with_samples(Samples::Double(samples));
         let bytes = encode(&record)?;
+        normalized_record_bytes(metadata, bytes, sequence)
+    }
+
+    fn normalized_v2_blockette_1001_record(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        second: u8,
+        fixed_header_nanosecond: u32,
+        microsecond_correction: i8,
+        samples: Vec<f64>,
+        sequence: u64,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        let record = MseedRecord::new()
+            .with_nslc("XF", "DIF01", "00", "HHZ")
+            .with_start_time(NanoTime {
+                year: 2026,
+                day: 226,
+                hour: 1,
+                minute: 2,
+                second,
+                nanosecond: fixed_header_nanosecond,
+            })
+            .with_sample_rate(100.0)
+            .with_encoding(EncodingFormat::Float64)
+            .with_samples(Samples::Double(samples))
+            .with_record_length(1_024)
+            .with_timing_quality(100);
+        let mut bytes = encode(&record)?;
+        let microsecond_byte = bytes
+            .get_mut(61)
+            .ok_or("encoded miniSEED 2 Blockette 1001 is truncated")?;
+        *microsecond_byte = microsecond_correction.to_be_bytes()[0];
+        normalized_record_bytes(metadata, bytes, sequence)
+    }
+
+    fn normalized_record_bytes(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        bytes: Vec<u8>,
+        sequence: u64,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
         let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
         let subscription = "SEEDLINK:XF_DIF01:00HH?.D";
         let raw_transport = RawRecordMetadata::new(
@@ -1762,7 +1919,7 @@ mod tests {
 
     fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
         Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
-            0, 24, 16, 48, 128,
+            0, 24, 64, 16, 16, 48, 128,
         )?))
     }
 
@@ -1858,14 +2015,16 @@ mod tests {
     #[test]
     fn coefficients_streaming_output_and_response_match_scipy_1_18() -> Result<(), Box<dyn Error>> {
         let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
-        assert_eq!(reference.schema, "eew.scipy-causal-resampling-reference/1");
+        let legacy: ReferenceCorpus = serde_json::from_str(LEGACY_SCIPY_REFERENCE)?;
+        assert_eq!(reference.schema, "eew.scipy-causal-resampling-reference/2");
+        assert_eq!(legacy.schema, "eew.scipy-causal-resampling-reference/1");
         assert_eq!(
             reference.reference.implementation,
             "scipy.signal.firwin+lfilter+freqz"
         );
         assert_eq!(reference.reference.scipy_version, "1.18.0");
         assert_eq!(reference.reference.numpy_version, "2.5.2");
-        assert_eq!(reference.reference.generator, "generate_reference.py/1");
+        assert_eq!(reference.reference.generator, "generate_reference.py/2");
         assert_eq!(
             reference.reference.input_definition,
             "three_tones+impulse+step/1"
@@ -1930,8 +2089,23 @@ mod tests {
             reference.configuration.lookahead_samples
         );
         assert_eq!(
+            reference.configuration.grid_anchor,
+            "selected_component_window_timing_basis_phase"
+        );
+        assert_eq!(
+            reference
+                .configuration
+                .decimation_phase_semantics
+                .as_deref(),
+            Some("semantic_window_sample_zero_then_exact_integer_factor")
+        );
+        assert_eq!(
             summary.output_grid_anchor,
-            reference.configuration.grid_anchor
+            "selected_component_window_timing_basis_phase"
+        );
+        assert_eq!(
+            summary.decimation_phase_semantics,
+            "semantic_window_sample_zero_then_exact_integer_factor"
         );
         assert_eq!(
             summary.required_consecutive_valid_input_samples,
@@ -1964,17 +2138,9 @@ mod tests {
             .fold(0.0_f64, f64::max);
         assert_close(filtered_maximum_absolute_error, 0.0, 2.0e-12);
 
+        let decimation_factor = usize::try_from(reference.configuration.decimation_factor)?;
         let selected_indices = (0..reference.input.len())
-            .filter(|index| {
-                let timestamp = reference.configuration.input_start_unix_nanos
-                    + i64::try_from(*index).expect("fixture index fits i64")
-                        * i64::try_from(reference.configuration.input_period_nanos)
-                            .expect("fixture period fits i64");
-                timestamp
-                    % i64::try_from(reference.configuration.target_period_nanos)
-                        .expect("fixture period fits i64")
-                    == 0
-            })
+            .step_by(decimation_factor)
             .collect::<Vec<_>>();
         assert_eq!(selected_indices, reference.output_input_indices);
         let selected = selected_indices
@@ -1987,6 +2153,17 @@ mod tests {
             .map(|(actual, expected)| (*actual - *expected).abs())
             .fold(0.0_f64, f64::max);
         assert_close(output_maximum_absolute_error, 0.0, 2.0e-12);
+        assert_eq!(
+            reference.resampled_output.len(),
+            legacy.resampled_output.len()
+        );
+        for (version_two, version_one) in reference
+            .resampled_output
+            .iter()
+            .zip(&legacy.resampled_output)
+        {
+            assert_eq!(version_two.to_bits(), version_one.to_bits());
+        }
         let output_timestamps = selected_indices
             .iter()
             .map(|index| {
@@ -1997,6 +2174,30 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(output_timestamps, reference.output_timestamps_unix_nanos);
+        assert_eq!(
+            reference.registered_phases_nanos,
+            [0, 8_300_000, 8_391_000, 8_393_000, 8_394_000]
+        );
+        assert_eq!(
+            reference.phase_cases.len(),
+            reference.registered_phases_nanos.len()
+        );
+        for phase_case in &reference.phase_cases {
+            assert_eq!(
+                phase_case.input_start_unix_nanos,
+                reference.configuration.input_start_unix_nanos + phase_case.phase_nanos
+            );
+            let expected_timestamps = selected_indices
+                .iter()
+                .map(|index| {
+                    phase_case.input_start_unix_nanos
+                        + i64::try_from(*index).expect("fixture index fits i64")
+                            * i64::try_from(reference.configuration.input_period_nanos)
+                                .expect("fixture period fits i64")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(phase_case.output_timestamps_unix_nanos, expected_timestamps);
+        }
 
         let first_valid_input = reference.validity.input_valid_from_index;
         let first_valid_filtered_input =
@@ -2099,23 +2300,39 @@ mod tests {
     }
 
     #[test]
-    fn record_grid_rejects_off_grid_start_and_span() -> Result<(), Box<dyn Error>> {
+    fn window_grid_accepts_arbitrary_phase_and_rejects_a_wrong_span() -> Result<(), Box<dyn Error>>
+    {
+        let snapshot = admitted_snapshot(&supported_stationxml())?;
+        let record = normalized_record(&snapshot, 3, 1, vec![1.0; 100], 30)?;
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
+        let corrected =
+            correction_window(&mut assembler, &mut health, &mut correction, &record, 1)?;
+        let component = &corrected
+            .summary()
+            .health_assessed_window
+            .component_window
+            .components[0];
         let design = CausalResamplingDesign::for_input_rate(resampling_config()?, 100.0)
             .map_err(|error| format!("unexpected design rejection: {error:?}"))?;
-        let start = UtcTimestamp::from_unix_nanos(1_000_000_001)?;
-        let end = UtcTimestamp::from_unix_nanos(1_010_000_001)?;
-        assert!(matches!(
-            validate_record_grid(design.summary(), start, end, 1),
-            Err(ResamplingUnavailableReason::RecordStartOffInputGrid { .. })
-        ));
-        let start = UtcTimestamp::from_unix_nanos(1_000_000_000)?;
-        let wrong_end = UtcTimestamp::from_unix_nanos(1_019_999_999)?;
+        validate_window_grid(design.summary(), component, 100)
+            .map_err(|error| format!("unexpected phase rejection: {error:?}"))?;
+        let mut wrong = component.clone();
+        wrong.window_end_exclusive_utc =
+            UtcTimestamp::from_unix_nanos(component.window_end_exclusive_utc.unix_nanos() - 1)?;
+        wrong.processing.timing_basis.window_end_exclusive_utc = wrong.window_end_exclusive_utc;
         assert_eq!(
-            validate_record_grid(design.summary(), start, wrong_end, 2),
+            validate_window_grid(design.summary(), &wrong, 100),
             Err(ResamplingUnavailableReason::RecordSpanOffInputGrid {
-                expected_end_unix_nanos: 1_020_000_000,
-                observed_end_unix_nanos: 1_019_999_999,
+                expected_end_unix_nanos: component.window_end_exclusive_utc.unix_nanos(),
+                observed_end_unix_nanos: component.window_end_exclusive_utc.unix_nanos() - 1,
             })
+        );
+        assert!(UtcTimestamp::from_unix_nanos(-1).is_err());
+        assert_eq!(
+            phase_nanos(UtcTimestamp::from_unix_nanos(1)?, 10_000_000)?,
+            1
         );
         Ok(())
     }
@@ -2123,10 +2340,13 @@ mod tests {
     #[test]
     fn contiguous_corrected_records_keep_state_grid_and_validity() -> Result<(), Box<dyn Error>> {
         let snapshot = admitted_snapshot(&supported_stationxml())?;
-        let first_values = (0..40).map(f64::from).collect::<Vec<_>>();
-        let second_values = (40..80).map(f64::from).collect::<Vec<_>>();
+        // One window each, contiguous across the boundary. A window is one
+        // second (ADR-0034), so records that must be resampled as separate
+        // windows are a second apart and a hundred samples long.
+        let first_values = (0..100).map(f64::from).collect::<Vec<_>>();
+        let second_values = (100..200).map(f64::from).collect::<Vec<_>>();
         let first = normalized_record(&snapshot, 3, 0, first_values, 1)?;
-        let second = normalized_record(&snapshot, 3, 400_000_000, second_values, 2)?;
+        let second = normalized_record(&snapshot, 4, 0, second_values, 2)?;
         let mut assembler = assembler()?;
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
@@ -2145,7 +2365,7 @@ mod tests {
                 .ok_or("first output")?
                 .values()
                 .len(),
-            20
+            50
         );
         assert_eq!(
             second_channel
@@ -2153,7 +2373,7 @@ mod tests {
                 .ok_or("second output")?
                 .values()
                 .len(),
-            20
+            50
         );
         assert_eq!(
             first_channel
@@ -2171,7 +2391,7 @@ mod tests {
                 .output_start_utc()
                 .ok_or("second start")?
                 .unix_nanos(),
-            1_786_669_323_400_000_000
+            1_786_669_324_000_000_000
         );
         assert_eq!(
             first_channel
@@ -2180,7 +2400,7 @@ mod tests {
                 .output_end_exclusive_utc()
                 .ok_or("first end")?
                 .unix_nanos(),
-            1_786_669_323_400_000_000
+            1_786_669_324_000_000_000
         );
         assert_eq!(
             second_channel
@@ -2189,7 +2409,7 @@ mod tests {
                 .output_end_exclusive_utc()
                 .ok_or("second end")?
                 .unix_nanos(),
-            1_786_669_323_800_000_000
+            1_786_669_325_000_000_000
         );
         assert_eq!(
             first_channel.summary().continuity,
@@ -2199,6 +2419,12 @@ mod tests {
             second_channel.summary().continuity,
             ResamplingContinuity::Continuous
         );
+        // The correction design settles in about sixty-six input samples,
+        // which is shorter than the hundred a window holds, so validity is now
+        // reached inside the first window and every later window is valid
+        // throughout. Warmup that spans windows is held by the filter's own
+        // `contiguous_records_carry_filter_state_and_explicit_warmup`, which
+        // configures a warmup longer than a window for exactly that reason.
         assert_eq!(
             first_channel
                 .summary()
@@ -2206,7 +2432,7 @@ mod tests {
                 .as_ref()
                 .ok_or("first validity")?
                 .valid_from_output_sample_index,
-            None
+            Some(33)
         );
         assert_eq!(
             second_channel
@@ -2215,7 +2441,7 @@ mod tests {
                 .as_ref()
                 .ok_or("second validity")?
                 .valid_from_output_sample_index,
-            Some(13)
+            Some(0)
         );
         assert!(first_channel.summary().response_removed);
         assert!(second_channel.summary().response_removed);
@@ -2226,18 +2452,20 @@ mod tests {
         );
         assert_eq!(
             second_resampled.summary().schema_version,
-            "eew.causal-resampling-component-window.summary/1"
+            "eew.causal-resampling-component-window.summary/4"
         );
         assert!(
             second_resampled
                 .summary()
-                .all_available_channels_on_target_grid
+                .all_available_channels_on_declared_target_grid
         );
         let statistics = resampler.statistics();
         assert_eq!(statistics.input_windows, 2);
         assert_eq!(statistics.available_records, 2);
-        assert_eq!(statistics.input_samples, 80);
-        assert_eq!(statistics.output_samples, 40);
+        // Two windows of a hundred input samples each, halved by the 50 Hz
+        // target.
+        assert_eq!(statistics.input_samples, 200);
+        assert_eq!(statistics.output_samples, 100);
         assert_eq!(statistics.tracked_streams, 1);
 
         let mut repeated = CausalResamplingAnalyzer::new(resampling_config()?);
@@ -2251,19 +2479,109 @@ mod tests {
     }
 
     #[test]
+    fn blockette_1001_microsecond_phase_jitter_retains_contiguous_state()
+    -> Result<(), Box<dyn Error>> {
+        let snapshot = admitted_snapshot(&supported_stationxml())?;
+        let first = normalized_v2_blockette_1001_record(
+            &snapshot,
+            3,
+            8_300_000,
+            93,
+            (0..100).map(f64::from).collect(),
+            41,
+        )?;
+        let second = normalized_v2_blockette_1001_record(
+            &snapshot,
+            4,
+            8_300_000,
+            94,
+            (100..200).map(f64::from).collect(),
+            42,
+        )?;
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
+        let first_corrected =
+            correction_window(&mut assembler, &mut health, &mut correction, &first, 1)?;
+        let second_corrected =
+            correction_window(&mut assembler, &mut health, &mut correction, &second, 2)?;
+        assert_eq!(
+            second_corrected.channels()[0].summary().continuity,
+            ResponseCorrectionContinuity::Continuous
+        );
+
+        let corrected_inputs = [
+            first_corrected.channels()[0]
+                .corrected()
+                .ok_or("first corrected values")?
+                .values(),
+            second_corrected.channels()[0]
+                .corrected()
+                .ok_or("second corrected values")?
+                .values(),
+        ];
+        let design = CausalResamplingDesign::for_input_rate(resampling_config()?, 100.0)
+            .map_err(|error| format!("unexpected design rejection: {error:?}"))?;
+        let mut reference_history = FirHistory::new(design.coefficients().len());
+        let mut expected_windows = Vec::new();
+        for values in corrected_inputs {
+            let mut expected = Vec::new();
+            for (sample_index, value) in values.iter().copied().enumerate() {
+                reference_history.push(value);
+                let filtered = reference_history.filtered(design.coefficients());
+                if sample_index.is_multiple_of(2) {
+                    expected.push(filtered);
+                }
+            }
+            expected_windows.push(expected);
+        }
+
+        let mut resampler = CausalResamplingAnalyzer::new(resampling_config()?);
+        let first_resampled = resampler.process_window(&first_corrected)?;
+        let second_resampled = resampler.process_window(&second_corrected)?;
+        let first_channel = &first_resampled.channels()[0];
+        let second_channel = &second_resampled.channels()[0];
+        assert_eq!(
+            first_channel.summary().timing_precision_basis,
+            TimingPrecisionBasis::MiniSeed2Blockette1001
+        );
+        assert_eq!(first_channel.summary().timing_quantum_nanos, 1_000);
+        assert_eq!(
+            first_channel.summary().output_grid_phase_nanos,
+            Some(8_393_000)
+        );
+        assert_eq!(
+            second_channel.summary().output_grid_phase_nanos,
+            Some(8_394_000)
+        );
+        assert_eq!(
+            second_channel.summary().continuity,
+            ResamplingContinuity::Continuous
+        );
+        assert_eq!(
+            first_channel.resampled().ok_or("first output")?.values(),
+            expected_windows[0]
+        );
+        assert_eq!(
+            second_channel.resampled().ok_or("second output")?.values(),
+            expected_windows[1]
+        );
+        assert_eq!(resampler.statistics().state_resets, 0);
+        assert_eq!(resampler.statistics().tracked_streams, 1);
+        Ok(())
+    }
+
+    #[test]
     fn explicit_and_input_gap_resets_restart_history_with_exact_reasons()
     -> Result<(), Box<dyn Error>> {
         let snapshot = admitted_snapshot(&supported_stationxml())?;
-        let first = normalized_record(&snapshot, 3, 0, (0..40).map(f64::from).collect(), 101)?;
-        let second = normalized_record(
-            &snapshot,
-            3,
-            400_000_000,
-            (40..80).map(f64::from).collect(),
-            102,
-        )?;
+        // One window each. The gap skips a whole window, because continuity is
+        // measured between windows now and a shortfall inside one is incomplete
+        // coverage rather than a gap.
+        let first = normalized_record(&snapshot, 3, 0, (0..100).map(f64::from).collect(), 101)?;
+        let second = normalized_record(&snapshot, 4, 0, (100..200).map(f64::from).collect(), 102)?;
         let after_gap =
-            normalized_record(&snapshot, 4, 0, (80..120).map(f64::from).collect(), 103)?;
+            normalized_record(&snapshot, 6, 0, (200..300).map(f64::from).collect(), 103)?;
         let mut assembler = assembler()?;
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
@@ -2277,7 +2595,7 @@ mod tests {
             gap_corrected.channels()[0].summary().continuity,
             ResponseCorrectionContinuity::Reset { ref reasons }
                 if reasons == &[ResponseCorrectionResetReason::Gap {
-                    duration_nanos: 200_000_000,
+                    duration_nanos: 1_000_000_000,
                 }]
         ));
 
@@ -2300,11 +2618,15 @@ mod tests {
             explicit_validity.consecutive_valid_input_samples_before_record,
             0
         );
+        // Sixty-five of the window's hundred input samples are valid: the
+        // correction design's settling consumes the first thirty-five.
         assert_eq!(
             explicit_validity.consecutive_valid_input_samples_after_record,
-            40
+            65
         );
-        assert_eq!(explicit_validity.valid_from_output_sample_index, None);
+        // The correction design settles in fewer samples than a window holds,
+        // so an explicit reset is recovered from inside the same window.
+        assert_eq!(explicit_validity.valid_from_output_sample_index, Some(32));
 
         let after_gap = resampler.process_window(&gap_corrected)?;
         assert_eq!(
@@ -2313,12 +2635,12 @@ mod tests {
                 reasons: vec![
                     ResamplingResetReason::InputCorrectionReset {
                         reasons: vec![ResponseCorrectionResetReason::Gap {
-                            duration_nanos: 200_000_000,
+                            duration_nanos: 1_000_000_000,
                         }],
                     },
-                    ResamplingResetReason::InputGridDiscontinuity {
-                        expected_start_unix_nanos: 1_786_669_323_800_000_000,
-                        observed_start_unix_nanos: 1_786_669_324_000_000_000,
+                    ResamplingResetReason::InputWindowDiscontinuity {
+                        expected_window_index: 1_786_669_325,
+                        observed_window_index: 1_786_669_326,
                     },
                 ],
             }
@@ -2332,11 +2654,14 @@ mod tests {
             gap_validity.consecutive_valid_input_samples_before_record,
             0
         );
+        // Same settling after the gap-driven reset: sixty-five of the window's
+        // hundred input samples are valid, and validity is reached inside the
+        // window rather than not at all.
         assert_eq!(
             gap_validity.consecutive_valid_input_samples_after_record,
-            39
+            65
         );
-        assert_eq!(gap_validity.valid_from_output_sample_index, None);
+        assert_eq!(gap_validity.valid_from_output_sample_index, Some(33));
         let statistics = resampler.statistics();
         assert_eq!(statistics.input_windows, 3);
         assert_eq!(statistics.available_records, 3);
@@ -2347,11 +2672,57 @@ mod tests {
     }
 
     #[test]
+    fn repeated_semantic_window_is_an_explicit_reset() -> Result<(), Box<dyn Error>> {
+        let snapshot = admitted_snapshot(&supported_stationxml())?;
+        let record = normalized_record(
+            &snapshot,
+            3,
+            8_393_000,
+            (0..100).map(f64::from).collect(),
+            104,
+        )?;
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
+        let corrected =
+            correction_window(&mut assembler, &mut health, &mut correction, &record, 1)?;
+        let window_index = corrected
+            .summary()
+            .health_assessed_window
+            .component_window
+            .components[0]
+            .processing
+            .timing_basis
+            .window_index;
+        let mut resampler = CausalResamplingAnalyzer::new(resampling_config()?);
+        let _ = resampler.process_window(&corrected)?;
+        let repeated = resampler.process_window(&corrected)?;
+        assert_eq!(
+            repeated.channels()[0].summary().continuity,
+            ResamplingContinuity::Reset {
+                reasons: vec![
+                    ResamplingResetReason::InputCorrectionFirstObservation,
+                    ResamplingResetReason::InputWindowDiscontinuity {
+                        expected_window_index: window_index + 1,
+                        observed_window_index: window_index,
+                    },
+                ],
+            }
+        );
+        assert_eq!(resampler.statistics().state_resets, 1);
+        assert_eq!(resampler.statistics().tracked_streams, 1);
+        Ok(())
+    }
+
+    #[test]
     fn correction_unavailable_clears_state_without_fallback() -> Result<(), Box<dyn Error>> {
         let supported = admitted_snapshot(&supported_stationxml())?;
         let sensitivity_only = admitted_snapshot(&sensitivity_only_stationxml())?;
-        let first = normalized_record(&supported, 3, 0, vec![1.0; 40], 11)?;
-        let unavailable = normalized_record(&sensitivity_only, 3, 400_000_000, vec![1.0; 40], 12)?;
+        // Two complete windows, one per second. A forty-sample record covers
+        // forty of a hundred window samples under ADR-0034 and never reaches
+        // the resampler, so there would be no state to clear.
+        let first = normalized_record(&supported, 3, 0, vec![1.0; 100], 11)?;
+        let unavailable = normalized_record(&sensitivity_only, 4, 0, vec![1.0; 100], 12)?;
         let mut assembler = assembler()?;
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
@@ -2419,27 +2790,57 @@ mod tests {
     }
 
     #[test]
-    fn off_grid_record_is_explicitly_unavailable() -> Result<(), Box<dyn Error>> {
+    fn registered_nonzero_instrument_phases_preserve_values_and_shift_only_time()
+    -> Result<(), Box<dyn Error>> {
         let snapshot = admitted_snapshot(&supported_stationxml())?;
-        let record = normalized_record(&snapshot, 3, 1, vec![1.0; 20], 31)?;
-        assert!(matches!(
-            record.physical(),
-            PhysicalSampleState::Available(_)
-        ));
-        let mut assembler = assembler()?;
-        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
-        let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
-        let corrected =
-            correction_window(&mut assembler, &mut health, &mut correction, &record, 1)?;
-        let mut resampler = CausalResamplingAnalyzer::new(resampling_config()?);
-        let resampled = resampler.process_window(&corrected)?;
-        assert!(matches!(
-            resampled.channels()[0].summary().availability,
-            CausalResamplingAvailability::Unavailable {
-                reason: ResamplingUnavailableReason::RecordStartOffInputGrid { .. }
+        let phases = [0, 8_300_000, 8_391_000, 8_393_000, 8_394_000];
+        let values = (0..100).map(f64::from).collect::<Vec<_>>();
+        let mut reference_values = None;
+        for (case, phase) in phases.into_iter().enumerate() {
+            let record = normalized_record(
+                &snapshot,
+                3,
+                phase,
+                values.clone(),
+                u64::try_from(31 + case)?,
+            )?;
+            assert!(matches!(
+                record.physical(),
+                PhysicalSampleState::Available(_)
+            ));
+            let mut assembler = assembler()?;
+            let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+            let mut correction = CausalResponseCorrectionAnalyzer::new(correction_config()?);
+            let corrected =
+                correction_window(&mut assembler, &mut health, &mut correction, &record, 1)?;
+            let mut resampler = CausalResamplingAnalyzer::new(resampling_config()?);
+            let output = resampler.process_window(&corrected)?;
+            let channel = &output.channels()[0];
+            let samples = channel.resampled().ok_or("nonzero-phase output")?;
+            assert_eq!(samples.values().len(), 50);
+            assert_eq!(
+                samples
+                    .output_start_utc()
+                    .ok_or("output start")?
+                    .unix_nanos(),
+                1_786_669_323_000_000_000 + i64::from(phase)
+            );
+            assert_eq!(channel.summary().input_grid_phase_nanos, i64::from(phase));
+            assert_eq!(
+                channel.summary().output_grid_phase_nanos,
+                Some(i64::from(phase))
+            );
+            assert_eq!(
+                samples.basis().output_grid_anchor,
+                "selected_component_window_timing_basis_phase"
+            );
+            if let Some(reference) = &reference_values {
+                assert_eq!(samples.values(), reference);
+            } else {
+                reference_values = Some(samples.values().to_vec());
             }
-        ));
-        assert_eq!(resampler.statistics().tracked_streams, 0);
+            assert_eq!(resampler.statistics().tracked_streams, 1);
+        }
         Ok(())
     }
 }

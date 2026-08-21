@@ -1962,21 +1962,40 @@ fn analyze_response(
 
     let mut stages: Vec<&ResponseStage> = response.stages.iter().collect();
     stages.sort_by_key(|stage| stage.number);
-    let mut stage_units = Vec::with_capacity(stages.len());
+    let stage_count = stages.len();
+    let mut stage_units = Vec::with_capacity(stage_count);
     for stage in stages {
-        let Some((input, output)) = stage.resolved_units() else {
-            issues.insert(StationXmlSupportIssue::MissingStageUnits);
-            stage_units.push(None);
-            continue;
-        };
-        let input = normalized_unit(input, "response-stage input units")?;
-        let output = normalized_unit(output, "response-stage output units")?;
-        if input.is_none() || output.is_none() {
-            issues.insert(StationXmlSupportIssue::MissingStageUnits);
-            stage_units.push(None);
-        } else {
-            stage_units.push(input.zip(output));
+        match stage.resolved_units() {
+            Some((input, output)) => {
+                let input = normalized_unit(input, "response-stage input units")?;
+                let output = normalized_unit(output, "response-stage output units")?;
+                if input.is_none() || output.is_none() {
+                    issues.insert(StationXmlSupportIssue::MissingStageUnits);
+                    stage_units.push(None);
+                } else {
+                    stage_units.push(input.zip(output));
+                }
+            }
+            // A stage that transforms the signal owes a unit declaration,
+            // because the transformation is what changes the units.
+            None if transforms_signal(stage) => {
+                issues.insert(StationXmlSupportIssue::MissingStageUnits);
+                stage_units.push(None);
+            }
+            // A stage with no transfer function and no declared units is a pure
+            // gain. It scales the signal without changing what the signal is
+            // measured in, so it has nothing to declare and nothing to break:
+            // it drops out of the chain rather than interrupting it. SCEDC
+            // writes exactly this for the digitizer gain of every CI channel,
+            // and treating it as an omission refused every real response.
+            None => {}
         }
+    }
+    // A response made only of gain stages declares no units anywhere, so the
+    // chain cannot be checked against the reported sensitivity at all. That is
+    // a genuine omission, and it stays one.
+    if stage_count > 0 && stage_units.is_empty() {
+        issues.insert(StationXmlSupportIssue::MissingStageUnits);
     }
     if !stage_units.is_empty() && stage_units.iter().all(Option::is_some) {
         let pairs: Vec<(&str, &str)> = stage_units
@@ -2055,6 +2074,15 @@ fn retain_instrument_response(
         sensitivity,
         stages,
     })
+}
+
+/// Does this stage transform the signal, and so owe a unit declaration?
+///
+/// StationXML puts a stage's units inside its transfer-function element, so a
+/// stage carrying poles and zeros, coefficients or an FIR filter declares what
+/// it converts between. A stage with none of those carries only a gain.
+fn transforms_signal(stage: &ResponseStage) -> bool {
+    stage.poles_zeros.is_some() || stage.coefficients.is_some() || stage.fir.is_some()
 }
 
 fn retain_response_stage(stage: &ResponseStage) -> Result<AdmittedResponseStage, StationXmlError> {
@@ -2443,6 +2471,82 @@ mod tests {
     <StageGain><Value>1</Value><Frequency>1</Frequency></StageGain>
   </Stage>
 </Response>"#;
+
+    /// The shape SCEDC publishes for every CI channel.
+    ///
+    /// Sensor poles and zeros declare M/S to V, a gain-only stage declares
+    /// nothing at all, and the digitizer stage declares V to COUNTS. The
+    /// middle stage is a pure gain: it has no transfer function, so it has no
+    /// units to declare, and StationXML puts units inside the transfer
+    /// function element rather than on the stage.
+    const GAIN_ONLY_MIDDLE_STAGE_RESPONSE: &str = r#"
+<Response>
+  <InstrumentSensitivity>
+    <Value>2000</Value>
+    <Frequency>1</Frequency>
+    <InputUnits><Name>M/S</Name></InputUnits>
+    <OutputUnits><Name>COUNTS</Name></OutputUnits>
+  </InstrumentSensitivity>
+  <Stage number="1">
+    <PolesZeros>
+      <InputUnits><Name>M/S</Name></InputUnits>
+      <OutputUnits><Name>V</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1</NormalizationFactor>
+      <NormalizationFrequency>1</NormalizationFrequency>
+      <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Pole number="1"><Real>-1</Real><Imaginary>0</Imaginary></Pole>
+    </PolesZeros>
+    <StageGain><Value>1</Value><Frequency>1</Frequency></StageGain>
+  </Stage>
+  <Stage number="2">
+    <StageGain><Value>1</Value><Frequency>1</Frequency></StageGain>
+  </Stage>
+  <Stage number="3">
+    <Coefficients>
+      <InputUnits><Name>V</Name></InputUnits>
+      <OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <CfTransferFunctionType>DIGITAL</CfTransferFunctionType>
+    </Coefficients>
+    <StageGain><Value>2000</Value><Frequency>1</Frequency></StageGain>
+  </Stage>
+</Response>"#;
+
+    /// A gain-only stage declares no units because it changes none.
+    ///
+    /// StationXML carries a stage's units inside its transfer-function
+    /// element, so a stage that only scales has nothing to declare. Reading
+    /// that absence as an omission refused every response SCEDC publishes for
+    /// CI, which is how it was found: the archive replay reported
+    /// `MissingStageUnits` for all three components of both target stations,
+    /// and the metadata was correct all along.
+    #[test]
+    fn a_gain_only_stage_declares_no_units_because_it_changes_none() -> Result<(), Box<dyn Error>> {
+        let admitted = admit(&document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            GAIN_ONLY_MIDDLE_STAGE_RESPONSE,
+        )))?;
+        assert_eq!(
+            admitted.catalog().epochs()[0].calibration_support(),
+            &CalibrationSupport::CompleteResponse
+        );
+
+        // The chain is still checked, across the stages that do declare units:
+        // breaking it is still refused, and the gain stage does not paper over
+        // the break.
+        let broken = GAIN_ONLY_MIDDLE_STAGE_RESPONSE.replace(
+            "<Coefficients>\n      <InputUnits><Name>V</Name></InputUnits>",
+            "<Coefficients>\n      <InputUnits><Name>PA</Name></InputUnits>",
+        );
+        let broken = admit(&document(&channel("2024-01-01T00:00:00Z", None, &broken)))?;
+        assert!(matches!(
+            broken.catalog().epochs()[0].calibration_support(),
+            CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch)
+        ));
+        Ok(())
+    }
 
     const MULTI_STAGE_RESPONSE: &str = r#"
 <Response>

@@ -18,10 +18,10 @@ use thiserror::Error;
 use crate::{
     AssembledComponentWindow, AssembledComponentWindowSummary, ComponentEligibility,
     ComponentRecordSummary, MetadataContinuity, NormalizedWaveformRecord, RateContinuity,
-    SampleContinuity, SessionContinuity,
+    ResponseContinuity, SampleContinuity, SessionContinuity,
 };
 
-pub const WAVEFORM_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/1";
+pub const WAVEFORM_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/2";
 pub const DEFAULT_STUCK_MIN_DURATION_NANOS: u64 = 2_000_000_000;
 pub const DEFAULT_CLIPPING_MIN_DURATION_NANOS: u64 = 20_000_000;
 pub const DEFAULT_SPIKE_WINDOW_DURATION_NANOS: u64 = 400_000_000;
@@ -247,6 +247,7 @@ pub enum EncodingRailBasis {
 #[serde(rename_all = "snake_case")]
 pub enum RailUnavailableReason {
     FloatingPointEncodingHasNoFiniteDeclaredRail,
+    ContinuousComponentInputUnavailable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -285,6 +286,9 @@ pub enum RepeatedRailAssessment {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum StuckAssessment {
+    Unavailable {
+        reason: WaveformHealthUnavailableReason,
+    },
     NotDetected {
         threshold_samples: usize,
         longest_run_samples: usize,
@@ -297,6 +301,7 @@ pub enum StuckAssessment {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CausalSpikeAssessment {
+    pub unavailable_reason: Option<WaveformHealthUnavailableReason>,
     pub window_samples: usize,
     pub maximum_spike_samples: usize,
     pub mad_multiplier: f64,
@@ -339,6 +344,22 @@ pub enum NoiseUnavailableReason {
     TooFewSamples,
     NonFiniteDerivedMetric,
     FaultedRecordExcludedFromBaseline,
+    ContinuousComponentInputUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaveformHealthUnavailableReason {
+    ComponentContinuousProcessingContractRejected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum WaveformHealthAvailability {
+    Available,
+    Unavailable {
+        reason: WaveformHealthUnavailableReason,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -361,6 +382,7 @@ pub enum WaveformHealthLevel {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum WaveformHealthReason {
+    ContinuousComponentInputUnavailable,
     DataloggerAmplifierSaturation,
     DataloggerDigitizerClipping,
     EncodingRailContact { samples: usize },
@@ -387,9 +409,11 @@ pub enum HealthResetReason {
     ConflictingDuplicateSource,
     MetadataEpochChanged,
     MetadataSnapshotChanged,
+    ResponseChanged,
     SampleRateChanged,
     TransportSessionChanged,
     EncodingChanged,
+    ComponentProcessingBasisReset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -407,6 +431,7 @@ pub struct ChannelWaveformHealthSummary {
     pub capture_record_id: String,
     pub canonical_source: String,
     pub continuity: HealthContinuity,
+    pub availability: WaveformHealthAvailability,
     pub data_quality_flags: DataQualityFlagAssessment,
     pub saturation: EncodingRailAssessment,
     pub clipping: RepeatedRailAssessment,
@@ -637,11 +662,18 @@ impl WaveformHealthAnalyzer {
         &mut self,
         window: &AssembledComponentWindow,
     ) -> Result<HealthAssessedComponentWindowSummary, WaveformHealthError> {
-        if window.records().len() != window.summary().components.len() {
+        if window.channels().len() != window.summary().components.len() {
             return Err(WaveformHealthError::ComponentCountMismatch);
         }
-        let mut channels = Vec::with_capacity(window.records().len());
-        for (record, component) in window.records().iter().zip(&window.summary().components) {
+        let mut channels = Vec::with_capacity(window.channels().len());
+        for (channel, component) in window.channels().iter().zip(&window.summary().components) {
+            // ADR-0034: assess the channel's samples for this window, which may
+            // come from more than one record, rather than one record's whole
+            // contents. A record spanning several windows would otherwise be
+            // assessed in full once per window.
+            let record = channel
+                .representative()
+                .ok_or(WaveformHealthError::ComponentCountMismatch)?;
             if component.normalization.capture_record_id != record.capture().record_id
                 || component.normalization.canonical_source != canonical_source(record)
             {
@@ -649,12 +681,12 @@ impl WaveformHealthAnalyzer {
                     capture_record_id: record.capture().record_id.clone(),
                 });
             }
-            channels.push(self.assess_record(record, component)?);
+            channels.push(self.assess_channel(channel, component)?);
         }
         let station_health = aggregate_station_health(window.summary().eligibility, &channels);
         bump(&mut self.counters.input_windows)?;
         Ok(HealthAssessedComponentWindowSummary {
-            schema_version: "eew.health-assessed-component-window.summary/1",
+            schema_version: "eew.health-assessed-component-window.summary/2",
             analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
             config: self.config,
             component_window: window.summary().clone(),
@@ -668,11 +700,22 @@ impl WaveformHealthAnalyzer {
         })
     }
 
-    fn assess_record(
+    fn assess_channel(
         &mut self,
-        record: &NormalizedWaveformRecord,
+        channel: &crate::ComponentChannelWindow,
         component: &ComponentRecordSummary,
     ) -> Result<ChannelWaveformHealthSummary, WaveformHealthError> {
+        let record = channel
+            .representative()
+            .ok_or(WaveformHealthError::ComponentCountMismatch)?;
+        if !channel.continuous_processing_eligible() {
+            return self.unavailable_channel(record, component);
+        }
+        // The channel's counts for this window, concatenated across every
+        // record that contributed to it.
+        let window_samples = channel
+            .original_values()
+            .ok_or(WaveformHealthError::ComponentCountMismatch)?;
         let key = stream_key(record);
         let encoding = record.admitted_miniseed().encoding();
         let (continuity, reset_existing, discarded_pending) =
@@ -711,10 +754,16 @@ impl WaveformHealthAnalyzer {
         let maximum_spike_samples =
             duration_samples(self.config.spike_max_duration_nanos, sample_rate)?.max(1);
         let data_quality_flags = data_quality_flags(record);
-        let (saturation, clipping, stuck) =
-            rail_and_run_assessments(record, state, clipping_threshold, stuck_threshold)?;
+        let (saturation, clipping, stuck) = rail_and_run_assessments(
+            record,
+            &window_samples,
+            state,
+            clipping_threshold,
+            stuck_threshold,
+        )?;
         let spikes = spike_assessment(
             record,
+            &window_samples,
             state,
             spike_window,
             maximum_spike_samples,
@@ -731,7 +780,7 @@ impl WaveformHealthAnalyzer {
             || matches!(stuck, StuckAssessment::Detected { .. })
             || spikes.confirmed_spikes > 0;
         let noise = noise_assessment(
-            record,
+            &window_samples,
             state,
             record_duration_nanos,
             preliminary_fault,
@@ -756,11 +805,12 @@ impl WaveformHealthAnalyzer {
             &noise,
         )?;
         Ok(ChannelWaveformHealthSummary {
-            schema_version: "eew.channel-waveform-health.summary/1",
+            schema_version: "eew.channel-waveform-health.summary/2",
             analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
             capture_record_id: record.capture().record_id.clone(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
+            availability: WaveformHealthAvailability::Available,
             data_quality_flags,
             saturation,
             clipping,
@@ -776,6 +826,76 @@ impl WaveformHealthAnalyzer {
             experimental: true,
             warning_capability: false,
             qualification: "bounded causal digital-health observation; absence of evidence is not proof of sensor health",
+        })
+    }
+
+    fn unavailable_channel(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        component: &ComponentRecordSummary,
+    ) -> Result<ChannelWaveformHealthSummary, WaveformHealthError> {
+        let key = stream_key(record);
+        let encoding = record.admitted_miniseed().encoding();
+        let (continuity, _, discarded_pending) =
+            continuity(component, self.streams.get(&key), encoding);
+        let continuity = append_health_reset_reason(
+            continuity,
+            HealthResetReason::ComponentProcessingBasisReset,
+        );
+        if self.streams.remove(&key).is_some() {
+            bump(&mut self.counters.state_resets)?;
+        }
+        bump(&mut self.counters.input_records)?;
+        bump(&mut self.counters.ineligible_records)?;
+        Ok(ChannelWaveformHealthSummary {
+            schema_version: "eew.channel-waveform-health.summary/2",
+            analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
+            capture_record_id: record.capture().record_id.clone(),
+            canonical_source: canonical_source(record).to_owned(),
+            continuity,
+            availability: WaveformHealthAvailability::Unavailable {
+                reason:
+                    WaveformHealthUnavailableReason::ComponentContinuousProcessingContractRejected,
+            },
+            data_quality_flags: data_quality_flags(record),
+            saturation: EncodingRailAssessment::Unavailable {
+                reason: RailUnavailableReason::ContinuousComponentInputUnavailable,
+            },
+            clipping: RepeatedRailAssessment::Unavailable {
+                reason: RailUnavailableReason::ContinuousComponentInputUnavailable,
+            },
+            stuck: StuckAssessment::Unavailable {
+                reason:
+                    WaveformHealthUnavailableReason::ComponentContinuousProcessingContractRejected,
+            },
+            spikes: CausalSpikeAssessment {
+                unavailable_reason: Some(
+                    WaveformHealthUnavailableReason::ComponentContinuousProcessingContractRejected,
+                ),
+                window_samples: 0,
+                maximum_spike_samples: 0,
+                mad_multiplier: self.config.spike_mad_multiplier,
+                baseline_ready: false,
+                retained_baseline_samples: 0,
+                confirmed_spikes: 0,
+                boundary_confirmations: 0,
+                extended_outlier_bursts: 0,
+                pending_outlier_samples: 0,
+                zero_mad_comparisons: 0,
+                discarded_pending_run_on_reset: discarded_pending,
+            },
+            noise: CausalNoiseState::Unavailable {
+                reason: NoiseUnavailableReason::ContinuousComponentInputUnavailable,
+            },
+            level: WaveformHealthLevel::Ineligible,
+            detection_recommendation: HealthUseRecommendation::Exclude,
+            amplitude_recommendation: HealthUseRecommendation::Exclude,
+            reasons: vec![WaveformHealthReason::ContinuousComponentInputUnavailable],
+            original_samples_retained: true,
+            sample_values_displayed: false,
+            experimental: true,
+            warning_capability: false,
+            qualification: "digital health unavailable because component slices cannot be treated as one continuous processing interval; raw records retained",
         })
     }
 
@@ -827,6 +947,23 @@ impl WaveformHealthAnalyzer {
     }
 }
 
+fn append_health_reset_reason(
+    continuity: HealthContinuity,
+    reason: HealthResetReason,
+) -> HealthContinuity {
+    match continuity {
+        HealthContinuity::Reset { mut reasons } => {
+            reasons.push(reason);
+            reasons.sort_by_key(reset_reason_order);
+            reasons.dedup();
+            HealthContinuity::Reset { reasons }
+        }
+        HealthContinuity::FirstObserved | HealthContinuity::Continuous => HealthContinuity::Reset {
+            reasons: vec![reason],
+        },
+    }
+}
+
 fn stream_key(record: &NormalizedWaveformRecord) -> StreamKey {
     let identity = record.raw_transport().identity();
     StreamKey {
@@ -853,6 +990,10 @@ fn continuity(
                     MetadataContinuity::FirstObserved
                 )
                 && matches!(component.rate_continuity, RateContinuity::FirstObserved)
+                && matches!(
+                    component.response_continuity,
+                    ResponseContinuity::FirstObserved
+                )
                 && matches!(
                     component.session_continuity,
                     SessionContinuity::FirstObserved
@@ -909,6 +1050,15 @@ fn continuity(
             reasons.push(HealthResetReason::SampleRateChanged);
         }
     }
+    match component.response_continuity {
+        ResponseContinuity::FirstObserved => {
+            reasons.push(HealthResetReason::AssemblerFirstObservation);
+        }
+        ResponseContinuity::Unchanged => {}
+        ResponseContinuity::Changed { .. } => {
+            reasons.push(HealthResetReason::ResponseChanged);
+        }
+    }
     match component.session_continuity {
         SessionContinuity::FirstObserved => {
             reasons.push(HealthResetReason::AssemblerFirstObservation);
@@ -943,9 +1093,11 @@ fn reset_reason_order(reason: &HealthResetReason) -> u8 {
         HealthResetReason::ConflictingDuplicateSource => 4,
         HealthResetReason::MetadataEpochChanged => 5,
         HealthResetReason::MetadataSnapshotChanged => 6,
-        HealthResetReason::SampleRateChanged => 7,
-        HealthResetReason::TransportSessionChanged => 8,
-        HealthResetReason::EncodingChanged => 9,
+        HealthResetReason::ResponseChanged => 7,
+        HealthResetReason::SampleRateChanged => 8,
+        HealthResetReason::TransportSessionChanged => 9,
+        HealthResetReason::EncodingChanged => 10,
+        HealthResetReason::ComponentProcessingBasisReset => 11,
     }
 }
 
@@ -984,6 +1136,7 @@ const fn flag_set(flag: DataQualityFlagState) -> bool {
 
 fn rail_and_run_assessments(
     record: &NormalizedWaveformRecord,
+    samples: &MiniSeedSamples,
     state: &mut StreamHealthState,
     clipping_threshold: usize,
     stuck_threshold: usize,
@@ -1000,7 +1153,7 @@ fn rail_and_run_assessments(
     let mut contact_samples = 0_usize;
     let mut longest_rail_run = 0_usize;
     let mut longest_stuck_run = 0_usize;
-    for sample in digital_samples(record.original_samples()) {
+    for sample in digital_samples(samples) {
         let bits = sample.to_bits();
         if state.last_sample_bits == Some(bits) {
             state.stuck_run_samples = state
@@ -1161,6 +1314,7 @@ fn digital_samples(samples: &MiniSeedSamples) -> DigitalSamples<'_> {
 
 fn spike_assessment(
     record: &NormalizedWaveformRecord,
+    samples: &MiniSeedSamples,
     state: &mut StreamHealthState,
     window_samples: usize,
     maximum_spike_samples: usize,
@@ -1176,7 +1330,7 @@ fn spike_assessment(
     let mut zero_mad_comparisons = 0_usize;
     let mut scratch = Vec::with_capacity(window_samples);
     let mut deviations = Vec::with_capacity(window_samples);
-    for sample in digital_samples(record.original_samples()) {
+    for sample in digital_samples(samples) {
         let is_outlier = if state.spike_history.len() < window_samples {
             false
         } else {
@@ -1226,6 +1380,7 @@ fn spike_assessment(
         }
     }
     Ok(CausalSpikeAssessment {
+        unavailable_reason: None,
         window_samples,
         maximum_spike_samples,
         mad_multiplier,
@@ -1271,13 +1426,13 @@ fn trailing_mad_ratio(
 }
 
 fn noise_assessment(
-    record: &NormalizedWaveformRecord,
+    samples: &MiniSeedSamples,
     state: &mut StreamHealthState,
     record_duration_nanos: u64,
     faulted_record: bool,
     config: WaveformHealthConfig,
 ) -> Result<CausalNoiseState, WaveformHealthError> {
-    let feature = sample_standard_deviation(record.original_samples())?;
+    let feature = sample_standard_deviation(samples)?;
     if faulted_record {
         return Ok(CausalNoiseState::Unavailable {
             reason: NoiseUnavailableReason::FaultedRecordExcludedFromBaseline,
@@ -1863,6 +2018,8 @@ mod tests {
         Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
             reorder_window_nanos,
             24,
+            64,
+            16,
             16,
             48,
             128,
@@ -1980,9 +2137,15 @@ mod tests {
             "RAILS",
             "HHZ",
             3,
-            400_000_000,
+            0,
             100.0,
-            int16_samples(vec![i32::from(i16::MAX), i32::from(i16::MAX), 2, -2]),
+            // The rail pattern, then ascending filler that neither touches a
+            // rail nor repeats a value, so it adds no assessment of its own.
+            int16_samples({
+                let mut values = vec![i32::from(i16::MAX), i32::from(i16::MAX), 2, -2];
+                values.extend(10..106);
+                values
+            }),
             10,
             "session-a",
             MiniSeedVersion::V3,
@@ -2014,10 +2177,14 @@ mod tests {
             &metadata,
             "RAILS",
             "HHZ",
-            3,
-            440_000_000,
+            4,
+            0,
             100.0,
-            int16_samples(vec![7, 7, 7, 8]),
+            int16_samples({
+                let mut values = vec![7, 7, 7, 8];
+                values.extend(10..106);
+                values
+            }),
             11,
             "session-a",
             MiniSeedVersion::V3,
@@ -2072,40 +2239,66 @@ mod tests {
     #[test]
     fn stuck_run_crosses_contiguous_records_but_gap_resets_it() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("STUCK", &[("HHZ", 100.0)])?;
+        // ADR-0034: a window is one second, so records that must land in
+        // *different* windows are placed in different seconds. The property
+        // under test is unchanged -- a stuck run continues across a record
+        // boundary and a gap resets it -- but a boundary between windows is now
+        // where a run has to survive, which is the harder case and the one a
+        // real stream presents.
+        //
+        // Filler counts up, so it contributes no run of its own; the runs in
+        // this test are only the deliberate 7s.
+        let filler = |count: i32| (0..count).collect::<Vec<i32>>();
+
+        // Ends with a run of two 7s.
+        let mut first_samples = filler(98);
+        first_samples.extend_from_slice(&[7, 7]);
         let first = normalized_record(
             &metadata,
             "STUCK",
             "HHZ",
             3,
-            400_000_000,
+            0,
             100.0,
-            integer_samples(vec![7, 7]),
+            integer_samples(first_samples),
             30,
             "session-a",
             MiniSeedVersion::V3,
             0,
         )?;
+
+        // Starts exactly where the first ended, so its leading 7 extends the
+        // run to three across the window boundary.
+        let mut second_samples = vec![7, 8];
+        second_samples.extend(filler(98));
         let second = normalized_record(
             &metadata,
             "STUCK",
             "HHZ",
-            3,
-            420_000_000,
+            4,
+            0,
             100.0,
-            integer_samples(vec![7, 8]),
+            integer_samples(second_samples),
             31,
             "session-a",
             MiniSeedVersion::V3,
             0,
         )?;
+
+        // A whole window is skipped. Continuity is measured between windows
+        // now, so a gap that resets a stream is one that leaves a window
+        // undelivered; a shortfall *inside* a window is incomplete coverage,
+        // which is a different fact and is reported separately.
+        let mut gap_samples = vec![7, 7];
+        gap_samples.extend(filler(98));
         let after_gap = normalized_record(
             &metadata,
             "STUCK",
             "HHZ",
-            3,
-            500_000_000,
+            6,
+            0,
             100.0,
-            integer_samples(vec![7, 7]),
+            integer_samples(gap_samples),
             32,
             "session-a",
             MiniSeedVersion::V3,
@@ -2135,7 +2328,7 @@ mod tests {
             HealthContinuity::Reset { ref reasons }
                 if reasons.iter().any(|reason| matches!(
                     reason,
-                    HealthResetReason::Gap { duration_nanos: 60_000_000 }
+                    HealthResetReason::Gap { duration_nanos: 1_000_000_000 }
                 ))
         ));
         assert!(matches!(
@@ -2157,22 +2350,24 @@ mod tests {
             "SPIKE",
             "HHZ",
             3,
-            400_000_000,
+            0,
             100.0,
-            integer_samples(baseline_pattern(20)),
+            integer_samples(baseline_pattern(100)),
             40,
             "session-a",
             MiniSeedVersion::V3,
             0,
         )?;
-        let mut pending_values = baseline_pattern(20);
-        pending_values[19] = 10_000;
+        // The spike sits on the window's last sample, so confirming it requires
+        // the next window -- which is the causality this test exists to hold.
+        let mut pending_values = baseline_pattern(100);
+        pending_values[99] = 10_000;
         let pending = normalized_record(
             &metadata,
             "SPIKE",
             "HHZ",
-            3,
-            600_000_000,
+            4,
+            0,
             100.0,
             integer_samples(pending_values),
             41,
@@ -2184,10 +2379,10 @@ mod tests {
             &metadata,
             "SPIKE",
             "HHZ",
-            3,
-            800_000_000,
+            5,
+            0,
             100.0,
-            integer_samples(baseline_pattern(20)),
+            integer_samples(baseline_pattern(100)),
             42,
             "session-a",
             MiniSeedVersion::V3,
@@ -2219,23 +2414,26 @@ mod tests {
     #[test]
     fn prior_record_noise_baseline_is_causal_bounded_and_adaptive() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("NOISE", &[("HHZ", 100.0)])?;
+        // One record per window, contiguous. The baseline is built from prior
+        // *records*, and under ADR-0034 a record that is to be assessed on its
+        // own must fill a window of its own.
         let specs = [
-            (3, 400_000_000, alternating(-10, 10, 20)),
-            (3, 600_000_000, alternating(-10, 10, 20)),
-            (3, 800_000_000, alternating(-10, 10, 20)),
-            (4, 0, alternating(-1_000, 1_000, 20)),
-            (4, 200_000_000, alternating(-1, 1, 20)),
+            (3, alternating(-10, 10, 100)),
+            (4, alternating(-10, 10, 100)),
+            (5, alternating(-10, 10, 100)),
+            (6, alternating(-1_000, 1_000, 100)),
+            (7, alternating(-1, 1, 100)),
         ];
         let records = specs
             .into_iter()
             .enumerate()
-            .map(|(index, (second, nanosecond, values))| {
+            .map(|(index, (second, values))| {
                 normalized_record(
                     &metadata,
                     "NOISE",
                     "HHZ",
                     second,
-                    nanosecond,
+                    0,
                     100.0,
                     integer_samples(values),
                     50 + u64::try_from(index)?,
@@ -2360,9 +2558,12 @@ mod tests {
                     "GROUP",
                     channel,
                     3,
-                    400_000_000,
+                    0,
                     100.0,
-                    integer_samples(baseline_pattern(20)),
+                    // A complete window: the test asserts the window is
+                    // eligible, and eligibility now requires every component to
+                    // cover every sample of it.
+                    integer_samples(baseline_pattern(100)),
                     70 + u64::try_from(index)?,
                     "session-a",
                     MiniSeedVersion::V3,
@@ -2450,9 +2651,9 @@ mod tests {
             "RESET",
             "HHZ",
             3,
-            400_000_000,
+            0,
             100.0,
-            integer_samples(baseline_pattern(20)),
+            integer_samples(baseline_pattern(100)),
             90,
             "session-a",
             MiniSeedVersion::V3,
@@ -2462,10 +2663,10 @@ mod tests {
             &metadata,
             "RESET",
             "HHZ",
-            3,
-            600_000_000,
+            4,
+            0,
             100.0,
-            integer_samples(baseline_pattern(20)),
+            integer_samples(baseline_pattern(100)),
             91,
             "session-a",
             MiniSeedVersion::V3,
