@@ -1,0 +1,39 @@
+//! Causal single-station detection records and bounded candidate detector state.
+//!
+//! This crate implements what planning document 03 section 5 lane C item 1 and
+//! the completion matrix's SC-SP-01 permit in parallel with DSP Gate A: the
+//! detector and picker record contracts, bounded detector state, and synthetic
+//! invariants.
+//!
+//! It deliberately does **not** do three things.
+//!
+//! It does not select the baseline. Document 08 section 5.1 requires that
+//! choice to come from a narrow development-only comparison among interpretable
+//! methods, and that comparison needs the primary development corpus and Gate A.
+//! What is here is one such method, implemented so the comparison has something
+//! to compare.
+//!
+//! It does not tune on real data. Lane C item 3 forbids it until Gate A passes,
+//! and every threshold in [`recursive_sta_lta::Config::unselected`] is a
+//! placeholder that says so on every record it produces.
+//!
+//! It does not declare events. A candidate is a threshold crossing on one
+//! stream. Association, location, magnitude, and any decision to tell a person
+//! anything are later iterations behind their own gates.
+
+pub mod candidate;
+pub mod pick;
+pub mod recursive_sta_lta;
+
+pub use candidate::{
+    CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
+    Eligibility, EligibilityReason, InputCondition, InputLineage, StreamIdentity,
+};
+pub use pick::{
+    ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick,
+    PickConfidence, PickState, PickerIdentity, Polarity,
+};
+pub use recursive_sta_lta::{
+    Config as StaLtaConfig, DETECTOR, DETECTOR_VERSION, Detector as StaLtaDetector, Onset, Phase,
+    ResetReason, Step, ThresholdBasis, Thresholds, Windows,
+};

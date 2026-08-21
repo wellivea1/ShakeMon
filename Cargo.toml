@@ -8,6 +8,7 @@ members = [
   "crates/eew-backend",
   "crates/eew-capture",
   "crates/eew-core",
+  "crates/eew-detect",
   "crates/eew-domain",
   "crates/eew-ingest",
   "crates/eew-products",
@@ -29,6 +30,7 @@ clap = { version = "4.5", features = ["derive"] }
 eew-backend = { version = "=0.1.0", path = "crates/eew-backend" }
 eew-capture = { version = "=0.1.0", path = "crates/eew-capture" }
 eew-core = { version = "=0.1.0", path = "crates/eew-core" }
+eew-detect = { version = "=0.1.0", path = "crates/eew-detect" }
 eew-domain = { version = "=0.1.0", path = "crates/eew-domain" }
 eew-ingest = { version = "=0.1.0", path = "crates/eew-ingest" }
 eew-products = { version = "=0.1.0", path = "crates/eew-products" }
