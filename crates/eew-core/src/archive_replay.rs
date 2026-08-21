@@ -8,7 +8,7 @@
 //! schedule for the production detector-input pipeline. It does not model
 //! transport latency and cannot produce a warning-time claim.
 
-use std::{cmp::Ordering, collections::BTreeSet};
+use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
 
 use eew_domain::{
     ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp,
@@ -147,7 +147,10 @@ pub struct CausalArchiveReplayPlanSummary {
 /// A verified and canonically ordered finite archive plan.
 #[derive(Debug)]
 pub struct CausalArchiveReplayPlan {
-    records: Vec<NormalizedWaveformRecord>,
+    /// One allocation per admitted record. Planning wraps each record once, so
+    /// the assembler's fan-out across windows shares it rather than copying
+    /// decoded and physical sample buffers per window.
+    records: Vec<Arc<NormalizedWaveformRecord>>,
     summary: CausalArchiveReplayPlanSummary,
 }
 
@@ -180,7 +183,7 @@ impl CausalArchiveReplayPlan {
     pub(crate) fn into_parts(
         self,
     ) -> (
-        Vec<NormalizedWaveformRecord>,
+        Vec<Arc<NormalizedWaveformRecord>>,
         CausalArchiveReplayPlanSummary,
     ) {
         (self.records, self.summary)
@@ -374,7 +377,8 @@ pub fn plan_causal_archive_replay(
     let schedule_sha256 = hash_serializable(b"eew-causal-archive-replay-schedule-v1\0", &schedule)?;
 
     Ok(CausalArchiveReplayPlan {
-        records,
+        // One allocation per admitted record, made once here.
+        records: records.into_iter().map(Arc::new).collect(),
         summary: CausalArchiveReplayPlanSummary {
             ordering_identity: CAUSAL_ARCHIVE_REPLAY_ORDERING_IDENTITY,
             clock_identity: CAUSAL_ARCHIVE_REPLAY_CLOCK_IDENTITY,

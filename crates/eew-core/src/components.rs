@@ -5,7 +5,10 @@
 //! explicit component, geometry, continuity, and eligibility states. It does not
 //! remove instrument response, filter samples, or estimate station noise.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 use eew_domain::{
     ContentHash, EndpointId, MonotonicTimestamp, ProviderId, TransportSessionId, UtcTimestamp,
@@ -281,7 +284,14 @@ struct WindowKey {
 /// rewrites a source record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComponentSampleSlice {
-    record: NormalizedWaveformRecord,
+    /// Shared immutable evidence.
+    ///
+    /// ADR-0034 calls a slice a semantic reference into an immutable record.
+    /// It held the record by value instead, so a record covering eight windows
+    /// existed eight times, decoded and physical sample buffers included, and
+    /// grouping and representative selection cloned it again. Cloning a slice
+    /// now copies a pointer and four small fields.
+    record: Arc<NormalizedWaveformRecord>,
     observed_grid: SampleGrid,
     source_first_index: u32,
     window_first_index: u32,
@@ -291,7 +301,14 @@ pub struct ComponentSampleSlice {
 impl ComponentSampleSlice {
     /// The immutable record the samples come from.
     #[must_use]
-    pub const fn record(&self) -> &NormalizedWaveformRecord {
+    pub fn record(&self) -> &NormalizedWaveformRecord {
+        &self.record
+    }
+
+    /// The shared handle, for a consumer that needs to retain the record or
+    /// compare backing allocations rather than compare contents.
+    #[must_use]
+    pub const fn shared_record(&self) -> &Arc<NormalizedWaveformRecord> {
         &self.record
     }
 
@@ -508,8 +525,10 @@ struct PendingWindow {
     first_observed_at: MonotonicTimestamp,
     /// `None` under coverage-watermark release, where no deadline exists.
     deadline: Option<MonotonicTimestamp>,
+    /// The window's contributions. The contributing records are reachable
+    /// through these; a parallel vector of records was a second deep copy of
+    /// evidence the slices already held.
     slices: Vec<ComponentSampleSlice>,
-    records: Vec<NormalizedWaveformRecord>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -1004,17 +1023,38 @@ pub struct AssembledComponentWindowSummary {
 /// An emitted interval retaining every normalized record unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssembledComponentWindow {
-    records: Vec<NormalizedWaveformRecord>,
+    contributors: Vec<Arc<NormalizedWaveformRecord>>,
+    representatives: Vec<Arc<NormalizedWaveformRecord>>,
     slices: Vec<ComponentSampleSlice>,
     channels: Vec<ComponentChannelWindow>,
     summary: AssembledComponentWindowSummary,
 }
 
 impl AssembledComponentWindow {
-    /// Every record contributing to this window, retained whole as evidence.
+    /// Every record contributing to this window, once each, in a deterministic
+    /// order: canonical source, then capture record id.
+    ///
+    /// This used to promise exactly that and return one representative per
+    /// channel instead. A channel reached through two records reported one, so
+    /// a consumer counting evidence undercounted it, and the documentation was
+    /// the thing that was wrong rather than the caller. Where one record per
+    /// channel is genuinely what is wanted, [`Self::representative_records`]
+    /// says so in its name.
     #[must_use]
-    pub fn records(&self) -> &[NormalizedWaveformRecord] {
-        &self.records
+    pub fn records(&self) -> &[Arc<NormalizedWaveformRecord>] {
+        &self.contributors
+    }
+
+    /// One record per channel: the one whose timing basis the channel's
+    /// processing summary was built from.
+    ///
+    /// Not evidence of what contributed. It names which record's timestamp,
+    /// metadata epoch and response the channel's continuity was measured
+    /// against, which is a different question from which records supplied the
+    /// samples.
+    #[must_use]
+    pub fn representative_records(&self) -> &[Arc<NormalizedWaveformRecord>] {
+        &self.representatives
     }
 
     /// The window's channels, one per canonical source, in source order.
@@ -1058,8 +1098,25 @@ pub struct ComponentAssemblyStatistics {
     pub eligible_windows: u64,
     pub degraded_windows: u64,
     pub ineligible_windows: u64,
+    /// Unique records still referenced by at least one pending window.
+    ///
+    /// One backing allocation each. A record covering eight windows counts once
+    /// here and eight times in [`Self::pending_slice_references`], and the gap
+    /// between the two numbers is the amplification this accounting exists to
+    /// make visible.
     pub pending_records: usize,
     pub pending_windows: usize,
+    /// Slices held across every pending window: pointer plus four small fields
+    /// each, not a record each.
+    pub pending_slice_references: usize,
+    /// Decoded samples reachable from the retained unique records, counted once
+    /// per record rather than once per reference.
+    pub retained_record_samples: usize,
+    /// Rough retained payload, from those samples at eight bytes each.
+    ///
+    /// An estimate and labelled one: it counts the decoded sample buffers,
+    /// which dominate, and not the per-record metadata and identity strings.
+    pub estimated_retained_sample_bytes: usize,
     pub tracked_groups: usize,
     pub tracked_streams: usize,
 }
@@ -1236,6 +1293,19 @@ impl ComponentAssembler {
 
     #[must_use]
     pub fn statistics(&self) -> ComponentAssemblyStatistics {
+        // Counted once per unique backing record. Summing over slices instead
+        // would report the amplification this refactor removed as if it were
+        // still there.
+        let mut counted = BTreeSet::new();
+        let mut retained_samples = 0_usize;
+        for window in self.pending.values() {
+            for slice in &window.slices {
+                if counted.insert(slice.record.capture().record_id.as_str()) {
+                    retained_samples =
+                        retained_samples.saturating_add(slice.record.original_samples().len());
+                }
+            }
+        }
         ComponentAssemblyStatistics {
             schema_version: "eew.component-assembly.statistics/1",
             input_records: self.counters.input_records,
@@ -1250,6 +1320,13 @@ impl ComponentAssembler {
             ineligible_windows: self.counters.ineligible_windows,
             pending_records: self.pending_record_window_refs.len(),
             pending_windows: self.pending.len(),
+            pending_slice_references: self
+                .pending
+                .values()
+                .map(|window| window.slices.len())
+                .sum(),
+            retained_record_samples: retained_samples,
+            estimated_retained_sample_bytes: retained_samples.saturating_mul(size_of::<f64>()),
             tracked_groups: self.tracked_groups.len(),
             tracked_streams: self.tracked_streams.len(),
         }
@@ -1258,7 +1335,7 @@ impl ComponentAssembler {
     /// Admits one record at an explicit monotonic processing-clock instant.
     pub fn ingest(
         &mut self,
-        record: &NormalizedWaveformRecord,
+        record: &Arc<NormalizedWaveformRecord>,
         observed_at: MonotonicTimestamp,
     ) -> Result<ComponentIngestResult, ComponentAssemblyError> {
         bump(&mut self.counters.input_records)?;
@@ -1406,22 +1483,16 @@ impl ComponentAssembler {
                 first_observed_at: observed_at,
                 deadline,
                 slices: Vec::new(),
-                records: Vec::new(),
             });
             window.slices.push(ComponentSampleSlice {
-                record: record.clone(),
+                // A pointer clone. The record itself was allocated once, at
+                // admission, and every window it reaches shares that one copy.
+                record: Arc::clone(record),
                 observed_grid: grid,
                 source_first_index: contribution.source_first_index,
                 window_first_index: contribution.window_first_index,
                 count: contribution.count,
             });
-            if !window
-                .records
-                .iter()
-                .any(|held| held.capture().record_id == capture_record_id)
-            {
-                window.records.push(record.clone());
-            }
         }
         let previous = self
             .pending_record_window_refs
@@ -1626,8 +1697,12 @@ impl ComponentAssembler {
                 .pending
                 .remove(&key)
                 .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
-            for record in &window.records {
-                let record_id = &record.capture().record_id;
+            let contributing_ids = window
+                .slices
+                .iter()
+                .map(|slice| slice.record.capture().record_id.clone())
+                .collect::<BTreeSet<_>>();
+            for record_id in &contributing_ids {
                 let remove = {
                     let references = self
                         .pending_record_window_refs
@@ -2153,11 +2228,23 @@ impl ComponentAssembler {
                         .cmp(&right.record.capture().record_id)
                 })
         });
-        window.records.sort_by(|left, right| {
+        // Every unique contributing record, once each. The slices are already
+        // sorted by canonical source and then by window position, so walking
+        // them and skipping repeats gives the deterministic contributor order
+        // without a second sort or a second deep copy.
+        let mut contributors: Vec<Arc<NormalizedWaveformRecord>> = Vec::new();
+        let mut seen_contributors = BTreeSet::new();
+        for slice in &window.slices {
+            if seen_contributors.insert(slice.record.capture().record_id.clone()) {
+                contributors.push(Arc::clone(&slice.record));
+            }
+        }
+        contributors.sort_by(|left, right| {
             canonical_source(left)
                 .cmp(canonical_source(right))
                 .then_with(|| left.capture().record_id.cmp(&right.capture().record_id))
         });
+
         // Group the slices by channel. A channel reaching a window through two
         // records is a record boundary inside the window, not a duplicate
         // source, so it must not be treated as a conflict.
@@ -2196,7 +2283,7 @@ impl ComponentAssembler {
                     slice.record().capture().record_id
                         == processing.representative_capture_record_id
                 })
-                .map(|slice| slice.record().clone())
+                .map(|slice| Arc::clone(slice.shared_record()))
                 .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
             let last_record =
                 causal_last_record(&slices).ok_or(ComponentAssemblyError::PendingStateInvariant)?;
@@ -2282,7 +2369,8 @@ impl ComponentAssembler {
             qualification: "component assembly and continuity only; not response removal, signal health, scientific accuracy, or operational qualification",
         };
         Ok(AssembledComponentWindow {
-            records: representatives,
+            contributors,
+            representatives,
             slices: window.slices,
             channels,
             summary,
@@ -2445,7 +2533,7 @@ fn compare_sample_times(
 }
 
 fn evaluate_quality(
-    records: &[NormalizedWaveformRecord],
+    records: &[Arc<NormalizedWaveformRecord>],
     components: &[ComponentRecordSummary],
     channels: &[ComponentChannelWindow],
 ) -> (ComponentEligibility, Vec<ComponentQualityReason>) {
@@ -2514,7 +2602,11 @@ fn evaluate_quality(
     // ordinary, and where they claim the same samples that is an overlap the
     // first record owns. A runtime check for a state the type cannot represent
     // is a claim that something is being verified when nothing is.
-    let unique = records.iter().zip(components).collect::<Vec<_>>();
+    let unique = records
+        .iter()
+        .map(Arc::as_ref)
+        .zip(components)
+        .collect::<Vec<_>>();
     let vertical_count = unique
         .iter()
         .filter(|(_, summary)| summary.orientation_class == ComponentOrientationClass::Vertical)
@@ -2895,7 +2987,7 @@ mod tests {
         samples: Vec<i32>,
         sequence: u64,
         session: &str,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         normalized_record_in_second(
             metadata,
             station,
@@ -2920,7 +3012,7 @@ mod tests {
         samples: Vec<i32>,
         sequence: u64,
         session: &str,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         normalized_record_with_samples_in_second(
             metadata,
             station,
@@ -2947,7 +3039,7 @@ mod tests {
         samples: Samples,
         sequence: u64,
         session: &str,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let bytes = encode(
             &MseedRecord::new_v3()
                 .with_nslc("XF", station, "00", channel)
@@ -2990,12 +3082,12 @@ mod tests {
             manifest_file: format!("{sequence}.eewm.json"),
             payload_size_bytes: u64::try_from(bytes.len())?,
         };
-        Ok(normalize_admitted_waveform(
+        Ok(Arc::new(normalize_admitted_waveform(
             admitted,
             raw_transport,
             receipt,
             &[metadata],
-        )?)
+        )?))
     }
 
     fn zne_specs() -> [ChannelSpec; 3] {
@@ -3182,7 +3274,7 @@ mod tests {
         start_nanosecond: u32,
         sequence_base: u64,
         session: &str,
-    ) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+    ) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
         ["HHZ", "HHN", "HHE"]
             .into_iter()
             .enumerate()
@@ -3208,7 +3300,7 @@ mod tests {
         start_nanosecond: u32,
         sequence_base: u64,
         session: &str,
-    ) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+    ) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
         ["HHZ", "HHN", "HHE"]
             .into_iter()
             .enumerate()
@@ -3229,7 +3321,7 @@ mod tests {
 
     fn ingest_all(
         assembler: &mut ComponentAssembler,
-        records: &[NormalizedWaveformRecord],
+        records: &[Arc<NormalizedWaveformRecord>],
         first_observed_nanos: u64,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
         let mut emitted = Vec::new();
@@ -3271,7 +3363,7 @@ mod tests {
             window
                 .records()
                 .iter()
-                .map(canonical_source)
+                .map(|record| canonical_source(record))
                 .collect::<Vec<_>>(),
             [
                 "FDSN:XF_DIF01_00_H_H_E",

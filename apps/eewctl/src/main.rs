@@ -930,11 +930,13 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let mut coherence_windows = Vec::new();
             let mut health_observation_times = Vec::new();
             for capture in &verified {
-                let normalized = normalize_verified_seedlink_capture(
+                // One allocation per admitted record; the assembler's fan-out
+                // across covered windows shares it.
+                let normalized = Arc::new(normalize_verified_seedlink_capture(
                     capture,
                     (*seedlink_protocol).into(),
                     &[&metadata],
-                )?;
+                )?);
                 let arrival = capture.record().metadata().arrival_utc().utc().unix_nanos();
                 let observed_nanos = u64::try_from(
                     arrival

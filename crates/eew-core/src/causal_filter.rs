@@ -1331,6 +1331,8 @@ fn bump_by(value: &mut u64, amount: u64) -> Result<(), CausalPassbandError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use std::error::Error;
 
     use eew_capture::CaptureReceipt;
@@ -1490,7 +1492,7 @@ mod tests {
         samples: TestSamples,
         sequence: u64,
         session: &str,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         normalized_record_in_second(
             metadata,
             station,
@@ -1520,7 +1522,7 @@ mod tests {
         samples: TestSamples,
         sequence: u64,
         session: &str,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let record = MseedRecord::new_v3()
             .with_nslc("XF", station, "00", channel)
             .with_start_time(NanoTime {
@@ -1568,12 +1570,12 @@ mod tests {
             manifest_file: format!("{sequence}.eewm.json"),
             payload_size_bytes: u64::try_from(bytes.len())?,
         };
-        Ok(normalize_admitted_waveform(
+        Ok(Arc::new(normalize_admitted_waveform(
             admitted,
             raw_transport,
             receipt,
             &[metadata],
-        )?)
+        )?))
     }
 
     fn assembler(reorder_window_nanos: u64) -> Result<ComponentAssembler, Box<dyn Error>> {
@@ -1590,7 +1592,7 @@ mod tests {
 
     fn emit_one(
         assembler: &mut ComponentAssembler,
-        record: &NormalizedWaveformRecord,
+        record: &Arc<NormalizedWaveformRecord>,
         clock_nanos: u64,
     ) -> Result<AssembledComponentWindow, Box<dyn Error>> {
         let mut emitted = assembler

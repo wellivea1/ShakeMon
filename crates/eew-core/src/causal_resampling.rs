@@ -1642,6 +1642,8 @@ fn bump_by(counter: &mut u64, amount: usize) -> Result<(), CausalResamplingError
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use std::{error::Error, f64::consts::PI};
 
     use eew_capture::CaptureReceipt;
@@ -1828,7 +1830,7 @@ mod tests {
         nanosecond: u32,
         samples: Vec<f64>,
         sequence: u64,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let record = MseedRecord::new_v3()
             .with_nslc("XF", "DIF01", "00", "HHZ")
             .with_start_time(NanoTime {
@@ -1853,7 +1855,7 @@ mod tests {
         microsecond_correction: i8,
         samples: Vec<f64>,
         sequence: u64,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let record = MseedRecord::new()
             .with_nslc("XF", "DIF01", "00", "HHZ")
             .with_start_time(NanoTime {
@@ -1881,7 +1883,7 @@ mod tests {
         metadata: &eew_ingest::AdmittedStationXmlSnapshot,
         bytes: Vec<u8>,
         sequence: u64,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
         let subscription = "SEEDLINK:XF_DIF01:00HH?.D";
         let raw_transport = RawRecordMetadata::new(
@@ -1909,12 +1911,12 @@ mod tests {
             manifest_file: format!("{sequence}.eewm.json"),
             payload_size_bytes: u64::try_from(bytes.len())?,
         };
-        Ok(normalize_admitted_waveform(
+        Ok(Arc::new(normalize_admitted_waveform(
             admitted,
             raw_transport,
             receipt,
             &[metadata],
-        )?)
+        )?))
     }
 
     fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
@@ -1925,7 +1927,7 @@ mod tests {
 
     fn emit_one(
         assembler: &mut ComponentAssembler,
-        record: &NormalizedWaveformRecord,
+        record: &Arc<NormalizedWaveformRecord>,
         clock_nanos: u64,
     ) -> Result<AssembledComponentWindow, Box<dyn Error>> {
         let mut emitted = assembler
@@ -1939,7 +1941,7 @@ mod tests {
         assembler: &mut ComponentAssembler,
         health: &mut WaveformHealthAnalyzer,
         correction: &mut CausalResponseCorrectionAnalyzer,
-        record: &NormalizedWaveformRecord,
+        record: &Arc<NormalizedWaveformRecord>,
         clock_nanos: u64,
     ) -> Result<CausalResponseCorrectionComponentWindow, Box<dyn Error>> {
         let window = emit_one(assembler, record, clock_nanos)?;

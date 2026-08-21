@@ -53,7 +53,7 @@
 //! Helpers are shared with [`crate::chain_invariance_tests`] so both modules
 //! drive the identical chain construction.
 
-use std::{collections::BTreeMap, error::Error};
+use std::{collections::BTreeMap, error::Error, sync::Arc};
 
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -85,7 +85,7 @@ fn records_at_spans(
     spans: &[(usize, usize)],
     session: &str,
     first_sequence: u64,
-) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
     let mut records = Vec::new();
     let mut sequence = first_sequence;
     for (first_sample_index, length) in spans {
@@ -117,7 +117,7 @@ struct StageContinuity {
 /// Run the corrected and resampled chain, returning per-window continuity and
 /// the concatenated resampled values keyed by canonical source.
 fn run_chain_with_continuity(
-    records: &[NormalizedWaveformRecord],
+    records: &[Arc<NormalizedWaveformRecord>],
 ) -> Result<(Vec<StageContinuity>, ChainOutput), Box<dyn Error>> {
     let mut assembler = assembler()?;
     let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
@@ -921,7 +921,7 @@ const SESSION_SECOND_SPANS: [(usize, usize); 2] = [(200, 100), (300, 100)];
 /// new session identity.
 fn session_change_records(
     metadata: &AdmittedStationXmlSnapshot,
-) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
     let waveform = source_waveform(500);
     let mut records = records_at_spans(
         metadata,

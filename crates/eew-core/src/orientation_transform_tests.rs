@@ -1,4 +1,4 @@
-use std::{error::Error, f64::consts::PI};
+use std::{error::Error, f64::consts::PI, sync::Arc};
 
 use eew_capture::CaptureReceipt;
 use eew_domain::{
@@ -303,7 +303,7 @@ fn snapshot_for_station(
 fn normalized_record(
     metadata: &AdmittedStationXmlSnapshot,
     spec: &RecordSpec,
-) -> Result<crate::NormalizedWaveformRecord, Box<dyn Error>> {
+) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
     normalized_record_for_station(metadata, spec, "DIF01")
 }
 
@@ -311,7 +311,7 @@ fn normalized_record_for_station(
     metadata: &AdmittedStationXmlSnapshot,
     spec: &RecordSpec,
     station: &str,
-) -> Result<crate::NormalizedWaveformRecord, Box<dyn Error>> {
+) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
     let record = MseedRecord::new_v3()
         .with_nslc("XF", station, "00", spec.channel)
         .with_start_time(NanoTime {
@@ -353,12 +353,12 @@ fn normalized_record_for_station(
         manifest_file: format!("{}.eewm.json", spec.sequence),
         payload_size_bytes: u64::try_from(bytes.len())?,
     };
-    Ok(normalize_admitted_waveform(
+    Ok(Arc::new(normalize_admitted_waveform(
         admitted,
         raw_transport,
         receipt,
         &[metadata],
-    )?)
+    )?))
 }
 
 fn process_assembled_window(

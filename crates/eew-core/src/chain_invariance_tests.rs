@@ -26,7 +26,7 @@
 //! injected mid-stream state reset: the passband test localizes to the first
 //! record boundary, and the oriented test to the corresponding decimated sample.
 
-use std::{collections::BTreeMap, error::Error};
+use std::{collections::BTreeMap, error::Error, sync::Arc};
 
 use eew_capture::CaptureReceipt;
 use eew_domain::{
@@ -182,7 +182,7 @@ pub(crate) fn normalized_record(
     samples: &[i32],
     sequence: u64,
     session: &str,
-) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
     let record = MseedRecord::new_v3()
         .with_nslc("XF", station, "00", channel)
         .with_start_time(start_time(first_sample_index)?)
@@ -217,12 +217,12 @@ pub(crate) fn normalized_record(
         manifest_file: format!("{sequence}.eewm.json"),
         payload_size_bytes: u64::try_from(bytes.len())?,
     };
-    Ok(normalize_admitted_waveform(
+    Ok(Arc::new(normalize_admitted_waveform(
         admitted,
         raw_transport,
         receipt,
         &[metadata],
-    )?)
+    )?))
 }
 
 /// Split a waveform into records according to a packetization plan.
@@ -237,7 +237,7 @@ fn records_for_plan(
     plan: &[usize],
     session: &str,
     first_sequence: u64,
-) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
     assert_eq!(
         plan.iter().sum::<usize>(),
         waveform.len(),
@@ -289,7 +289,7 @@ pub(crate) fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
 }
 
 /// Run the consumed chain over an already-ordered record stream.
-fn run_chain(records: &[NormalizedWaveformRecord]) -> Result<ChainOutput, Box<dyn Error>> {
+fn run_chain(records: &[Arc<NormalizedWaveformRecord>]) -> Result<ChainOutput, Box<dyn Error>> {
     let mut assembler = assembler()?;
     let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
     let mut filter = CausalPassbandAnalyzer::new(filter_config()?);
@@ -517,7 +517,7 @@ fn appending_later_records_does_not_change_earlier_output() -> Result<(), Box<dy
 /// starts rather than to absolute time would still look correct in any
 /// single-record test.
 fn run_oriented_chain(
-    records: &[NormalizedWaveformRecord],
+    records: &[Arc<NormalizedWaveformRecord>],
 ) -> Result<Vec<CanonicalZneVector>, Box<dyn Error>> {
     let mut assembler = assembler()?;
     let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());

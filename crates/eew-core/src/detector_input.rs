@@ -7,6 +7,8 @@
 //! emits one typed detector-input frame. It does not detect earthquakes, pick
 //! phases, estimate a source, or issue an alert.
 
+use std::sync::Arc;
+
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use serde::Serialize;
 use thiserror::Error;
@@ -456,7 +458,7 @@ impl DetectorInputPipeline {
     /// reading records when any emitted detector frame became observable.
     pub fn ingest(
         &mut self,
-        record: &NormalizedWaveformRecord,
+        record: &Arc<NormalizedWaveformRecord>,
         clock: &dyn Clock,
     ) -> Result<DetectorInputIngestResult, DetectorInputPipelineError> {
         let started = self.begin_call(clock)?;

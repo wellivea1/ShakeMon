@@ -5,7 +5,7 @@
 //! runtime cannot silently diverge from the chain that receives Gate A evidence.
 //! They remain class-5 synthetic engineering evidence and do not close Gate A.
 
-use std::error::Error;
+use std::{error::Error, sync::Arc};
 
 use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use eew_ingest::AdmittedStationXmlSnapshot;
@@ -59,7 +59,7 @@ fn records_for_plan(
     plan: &[usize],
     session: &str,
     first_sequence: u64,
-) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
     assert_eq!(
         plan.iter().sum::<usize>(),
         waveform.len(),
@@ -95,7 +95,7 @@ fn records_at_spans(
     spans: &[(usize, usize)],
     session: &str,
     first_sequence: u64,
-) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
     let mut records = Vec::new();
     let mut sequence = first_sequence;
     for (first_sample_index, length) in spans {
@@ -118,7 +118,7 @@ fn records_at_spans(
 }
 
 fn run_product(
-    records: &[NormalizedWaveformRecord],
+    records: &[Arc<NormalizedWaveformRecord>],
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let clock = manual_clock()?;
     let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
@@ -686,7 +686,7 @@ struct ObservedProductRun {
 }
 
 fn run_product_observing(
-    records: &[NormalizedWaveformRecord],
+    records: &[Arc<NormalizedWaveformRecord>],
 ) -> Result<ObservedProductRun, Box<dyn Error>> {
     let clock = manual_clock()?;
     let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
@@ -767,7 +767,7 @@ fn a_late_record_leaves_no_trace_on_composed_output() -> Result<(), Box<dyn Erro
         900,
     )?;
 
-    let finalize = |extra: Option<&[NormalizedWaveformRecord]>| -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let finalize = |extra: Option<&[Arc<NormalizedWaveformRecord>]>| -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
         let clock = manual_clock()?;
         let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
         let mut frames = Vec::new();
@@ -819,7 +819,7 @@ fn a_late_record_leaves_no_trace_on_composed_output() -> Result<(), Box<dyn Erro
 /// with fewer components than expected, so these tests must push the deadline
 /// rather than relying on the final flush alone.
 fn run_product_finalized(
-    records: &[NormalizedWaveformRecord],
+    records: &[Arc<NormalizedWaveformRecord>],
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let clock = manual_clock()?;
     let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
@@ -840,10 +840,10 @@ fn run_product_finalized(
 
 /// Drop every record for one channel within one span.
 fn without_channel_in_span(
-    records: &[NormalizedWaveformRecord],
+    records: &[Arc<NormalizedWaveformRecord>],
     dropped_channel: &str,
     dropped_span_index: usize,
-) -> Vec<NormalizedWaveformRecord> {
+) -> Vec<Arc<NormalizedWaveformRecord>> {
     records
         .iter()
         .enumerate()
@@ -1113,8 +1113,8 @@ fn polarity_inversion_negates_canonical_output_and_preserves_the_grid() -> Resul
 /// No state persistence exists, so a restart is a cold start by construction.
 /// The documented behavior is that the new instance begins from zero state.
 fn run_product_with_restart(
-    before: &[NormalizedWaveformRecord],
-    after: &[NormalizedWaveformRecord],
+    before: &[Arc<NormalizedWaveformRecord>],
+    after: &[Arc<NormalizedWaveformRecord>],
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let clock = manual_clock()?;
     let mut frames = Vec::new();
@@ -1263,7 +1263,7 @@ fn records_per_component(
     spans: &[(usize, usize)],
     session: &str,
     first_sequence: u64,
-) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
     let mut records = Vec::new();
     let mut sequence = first_sequence;
     for (first_sample_index, length) in spans {

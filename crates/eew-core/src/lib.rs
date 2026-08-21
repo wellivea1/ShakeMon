@@ -38,6 +38,8 @@ mod orientation_transform;
 #[cfg(test)]
 mod orientation_transform_tests;
 mod pipeline;
+#[cfg(test)]
+mod record_ownership_tests;
 mod replay;
 mod response_correction;
 mod runtime;

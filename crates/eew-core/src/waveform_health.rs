@@ -1825,6 +1825,8 @@ fn bump(value: &mut u64) -> Result<(), WaveformHealthError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use std::error::Error;
 
     use eew_capture::CaptureReceipt;
@@ -1938,7 +1940,7 @@ mod tests {
         session: &str,
         version: MiniSeedVersion,
         data_quality_flags: u8,
-    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let record = match version {
             MiniSeedVersion::V2 => MseedRecord::new(),
             MiniSeedVersion::V3 => MseedRecord::new_v3(),
@@ -1992,12 +1994,12 @@ mod tests {
             manifest_file: format!("{sequence}.eewm.json"),
             payload_size_bytes: u64::try_from(bytes.len())?,
         };
-        Ok(normalize_admitted_waveform(
+        Ok(Arc::new(normalize_admitted_waveform(
             admitted,
             raw_transport,
             receipt,
             &[metadata],
-        )?)
+        )?))
     }
 
     fn integer_samples(values: Vec<i32>) -> TestSamples {
@@ -2029,7 +2031,7 @@ mod tests {
     fn assess_one(
         analyzer: &mut WaveformHealthAnalyzer,
         assembler: &mut ComponentAssembler,
-        record: &NormalizedWaveformRecord,
+        record: &Arc<NormalizedWaveformRecord>,
         clock_nanos: u64,
     ) -> Result<HealthAssessedComponentWindowSummary, Box<dyn Error>> {
         let mut emitted = assembler
