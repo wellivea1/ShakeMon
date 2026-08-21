@@ -19,7 +19,60 @@ use eew_products::{
     rupture::FaultPatch,
     source::{SourceGeometry, SourceRevision},
 };
-use eew_protocol::{ProductEnvelope, ProductKind as EnvelopeKind};
+use eew_protocol::{
+    Lifecycle, OpaqueId, ProductEnvelope, ProductKind as EnvelopeKind, ProtocolTimestamp, Revision,
+};
+
+/// One product the backend holds, as this console can describe it.
+///
+/// Every kind is recorded here, including the ones no view draws yet. Campaign
+/// section 9.1 asks that the client accept the full product set without another
+/// architecture; this is what makes that true, because a kind arriving for the
+/// first time is described rather than dropped, and gains a typed view when one
+/// exists rather than gaining a place to exist.
+///
+/// It carries no payload. A console that stored the scientific content of a
+/// product it cannot interpret would be one refactor away from drawing it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldProduct {
+    pub product_id: OpaqueId,
+    pub kind: EnvelopeKind,
+    /// The payload's own contract version, which this console does not parse.
+    pub payload_schema_version: String,
+    pub revision: Revision,
+    pub lifecycle: Lifecycle,
+    /// The component that produced it. Two components publishing the same kind
+    /// is disagreement, and it is visible here rather than resolved silently.
+    pub producer: String,
+    pub effective_utc: ProtocolTimestamp,
+    pub expiry_utc: Option<ProtocolTimestamp>,
+    /// Why it was cancelled or expired, when it was.
+    pub status_reason: Option<String>,
+    /// Whether a typed view in this console drew it.
+    ///
+    /// False covers two different situations that look identical on a map:
+    /// a kind this console has no view for, and a payload that would not
+    /// decode. Both mean the product exists and is not on the screen, which is
+    /// what a reader needs to know.
+    pub drawn: bool,
+}
+
+impl HeldProduct {
+    fn of(envelope: &ProductEnvelope, drawn: bool) -> Self {
+        Self {
+            product_id: envelope.product_id.clone(),
+            kind: envelope.product_kind,
+            payload_schema_version: envelope.payload_schema_version.clone(),
+            revision: envelope.revision,
+            lifecycle: envelope.lifecycle,
+            producer: envelope.producer.component.clone(),
+            effective_utc: envelope.effective_utc,
+            expiry_utc: envelope.expiry_utc,
+            status_reason: envelope.status_reason.clone(),
+            drawn,
+        }
+    }
+}
 
 /// The typed products of one coherent backend state.
 ///
@@ -45,6 +98,11 @@ pub struct Projected {
     /// Counted rather than discarded silently: a console that quietly drew
     /// less than it was sent would look like a backend that sent less.
     undecodable: Vec<EnvelopeKind>,
+    /// Every product the backend holds, whatever its kind or lifecycle.
+    ///
+    /// The typed fields above are what this console can draw. This is what it
+    /// was sent, and the difference between the two is itself information.
+    ledger: Vec<HeldProduct>,
 }
 
 impl Projected {
@@ -57,103 +115,183 @@ impl Projected {
     pub fn from_envelopes(envelopes: &[ProductEnvelope]) -> Self {
         let mut projected = Self::default();
         for envelope in envelopes {
-            if !envelope.lifecycle.is_current() {
-                continue;
-            }
-            match envelope.product_kind {
-                EnvelopeKind::ArrivalField => {
-                    match serde_json::from_value::<ArrivalField>(envelope.payload.clone()) {
-                        Ok(field) => projected.arrival_fields.push(field),
-                        Err(_) => projected.undecodable.push(envelope.product_kind),
+            // Recorded whatever happens to it. A withdrawn product is not drawn
+            // -- that would present a retracted value as a live one -- but a
+            // console that dropped it here could only show its absence, and an
+            // absence with no reason is indistinguishable from a product that
+            // was never sent.
+            let drawn = envelope.lifecycle.is_current() && projected.draw(envelope);
+            projected.ledger.push(HeldProduct::of(envelope, drawn));
+        }
+        projected.finish()
+    }
+
+    /// Absorbs one current envelope into the typed products, if a view takes it.
+    ///
+    /// Returns whether one did. A `false` here is not an error: most kinds this
+    /// system will eventually publish have no view in this console yet, and
+    /// saying so is the point of the ledger.
+    fn draw(&mut self, envelope: &ProductEnvelope) -> bool {
+        /// Decodes a payload, recording the kind when it will not decode.
+        macro_rules! decode {
+            ($type:ty) => {
+                match serde_json::from_value::<$type>(envelope.payload.clone()) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        self.undecodable.push(envelope.product_kind);
+                        return false;
                     }
                 }
-                EnvelopeKind::GroundMotionGrid => {
-                    match serde_json::from_value::<GroundMotionGrid>(envelope.payload.clone()) {
-                        Ok(motion) => {
-                            projected.grid.get_or_insert_with(|| motion.grid.clone());
-                            projected.motions.push(motion);
-                        }
-                        Err(_) => projected.undecodable.push(envelope.product_kind),
-                    }
-                }
-                EnvelopeKind::StationGroundMotion => {
-                    match serde_json::from_value::<StationObservation>(envelope.payload.clone()) {
-                        Ok(station) => projected.stations.push(station),
-                        Err(_) => projected.undecodable.push(envelope.product_kind),
-                    }
-                }
-                EnvelopeKind::WaveformViewport => {
-                    match serde_json::from_value::<WaveformViewport>(envelope.payload.clone()) {
-                        Ok(viewport) => {
-                            projected
-                                .viewports
-                                .insert(viewport.canonical_source.clone(), viewport);
-                        }
-                        Err(_) => projected.undecodable.push(envelope.product_kind),
-                    }
-                }
-                // The session travels as its own schema rather than a typed
-                // product: what a console shows about it is provenance, and
-                // giving it a Rust type here would mean this crate had an
-                // opinion about a contract the backend owns.
-                EnvelopeKind::HistoricalSession => {
-                    projected.session = Some(envelope.payload.clone());
-                }
-                EnvelopeKind::SourceRevision => {
-                    match serde_json::from_value::<SourceRevision>(envelope.payload.clone()) {
-                        Ok(source) => {
-                            // Which kind of source this is comes from its own
-                            // geometry, not from where it arrived or what it is
-                            // called. An external reviewed answer and a system
-                            // one must never be told apart by a naming
-                            // convention that a refactor could break.
-                            if matches!(
-                                source.geometry,
-                                SourceGeometry::ExternalReviewedSource { .. }
-                            ) {
-                                projected.external = Some(source);
-                            } else {
-                                projected.hypocenter = source.geometry.hypocenter().cloned();
-                            }
-                        }
-                        Err(_) => projected.undecodable.push(envelope.product_kind),
-                    }
-                }
-                EnvelopeKind::RuptureProgress => {
-                    match serde_json::from_value::<Vec<FaultPatch>>(envelope.payload.clone()) {
-                        Ok(patches) => projected.patches = patches,
-                        Err(_) => projected.undecodable.push(envelope.product_kind),
-                    }
-                }
-                // Every other kind is carried by the reducer and not drawn on
-                // the map. Service health, feed health, and session state are
-                // status rather than geography.
-                _ => {}
-            }
+            };
         }
 
+        match envelope.product_kind {
+            EnvelopeKind::ArrivalField => {
+                self.arrival_fields.push(decode!(ArrivalField));
+            }
+            EnvelopeKind::GroundMotionGrid => {
+                let motion = decode!(GroundMotionGrid);
+                self.grid.get_or_insert_with(|| motion.grid.clone());
+                self.motions.push(motion);
+            }
+            EnvelopeKind::StationGroundMotion => {
+                self.stations.push(decode!(StationObservation));
+            }
+            EnvelopeKind::WaveformViewport => {
+                let viewport = decode!(WaveformViewport);
+                self.viewports
+                    .insert(viewport.canonical_source.clone(), viewport);
+            }
+            // The session travels as its own schema rather than a typed
+            // product: what a console shows about it is provenance, and
+            // giving it a Rust type here would mean this crate had an
+            // opinion about a contract the backend owns.
+            EnvelopeKind::HistoricalSession => {
+                self.session = Some(envelope.payload.clone());
+            }
+            EnvelopeKind::SourceRevision => {
+                let source = decode!(SourceRevision);
+                // Which kind of source this is comes from its own geometry,
+                // not from where it arrived or what it is called. An external
+                // reviewed answer and a system one must never be told apart by
+                // a naming convention that a refactor could break.
+                if matches!(
+                    source.geometry,
+                    SourceGeometry::ExternalReviewedSource { .. }
+                ) {
+                    self.external = Some(source);
+                } else {
+                    self.hypocenter = source.geometry.hypocenter().cloned();
+                }
+            }
+            EnvelopeKind::RuptureProgress => {
+                self.patches = decode!(Vec<FaultPatch>);
+            }
+            // Accepted and recorded, with no view yet. These are the kinds
+            // campaign section 9.1 requires the client to hold: detections,
+            // picks, hypotheses, magnitude state, intensity, and experimental
+            // decisions, plus the health kinds that are status rather than
+            // geography. A product that arrives here is listed with its
+            // revision and lifecycle, which is what "accepted without another
+            // architecture" has to mean before there is science to draw.
+            EnvelopeKind::ServiceHealth
+            | EnvelopeKind::FeedHealth
+            | EnvelopeKind::StationState
+            | EnvelopeKind::ChannelState
+            | EnvelopeKind::DetectionObservation
+            | EnvelopeKind::PhasePick
+            | EnvelopeKind::EventHypothesis
+            | EnvelopeKind::IntensityGrid
+            | EnvelopeKind::ExperimentalDecision
+            | EnvelopeKind::DiagnosticEvent => return false,
+        }
+        true
+    }
+
+    /// Orders the typed products and settles the map extent.
+    fn finish(mut self) -> Self {
         // Arrival fields in a stable display order, so a map does not reorder
         // itself because a delta arrived in a different sequence.
-        projected
-            .arrival_fields
+        self.arrival_fields
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
-        projected
-            .stations
+        self.stations
             .sort_by(|left, right| left.station_id.cmp(&right.station_id));
-        projected
-            .motions
+        self.motions
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
+        // The ledger in a stable order too, so a list of what exists does not
+        // reshuffle between frames.
+        self.ledger.sort_by(|left, right| {
+            (left.kind, &left.product_id, left.revision).cmp(&(
+                right.kind,
+                &right.product_id,
+                right.revision,
+            ))
+        });
 
         // The grid comes from whatever product defines one. An arrival field
         // will do when no motion grid has arrived yet, so the map has an extent
         // as soon as anything geographic does.
-        if projected.grid.is_none() {
-            projected.grid = projected
-                .arrival_fields
-                .first()
-                .map(|field| field.grid.clone());
+        if self.grid.is_none() {
+            self.grid = self.arrival_fields.first().map(|field| field.grid.clone());
         }
-        projected
+        self
+    }
+
+    /// Products that are current: active or final.
+    #[must_use]
+    pub fn current(&self) -> Vec<&HeldProduct> {
+        self.ledger
+            .iter()
+            .filter(|held| held.lifecycle.is_current())
+            .collect()
+    }
+
+    /// Products the producer withdrew, with the reason it gave.
+    ///
+    /// Kept visible. A value that was on the screen and then was not is a
+    /// different event from a value that never arrived, and only the producer
+    /// can say which happened.
+    #[must_use]
+    pub fn withdrawn(&self) -> Vec<&HeldProduct> {
+        self.ledger
+            .iter()
+            .filter(|held| !held.lifecycle.is_current())
+            .collect()
+    }
+
+    /// Current products this console holds but does not draw.
+    ///
+    /// The gap between what the backend published and what is on the screen.
+    /// Section 9.1's product set arrives here until a view exists for it.
+    #[must_use]
+    pub fn undrawn(&self) -> Vec<&HeldProduct> {
+        self.ledger
+            .iter()
+            .filter(|held| held.lifecycle.is_current() && !held.drawn)
+            .collect()
+    }
+
+    /// Whether two producers published the same kind in this state.
+    ///
+    /// Disagreement is a thing to show, not to resolve. This console has no
+    /// basis for preferring one component's answer over another's, and picking
+    /// silently would hide that a choice was made at all.
+    #[must_use]
+    pub fn contested_kinds(&self) -> Vec<EnvelopeKind> {
+        let mut seen: std::collections::BTreeMap<EnvelopeKind, std::collections::BTreeSet<&str>> =
+            std::collections::BTreeMap::new();
+        for held in self
+            .ledger
+            .iter()
+            .filter(|held| held.lifecycle.is_current())
+        {
+            seen.entry(held.kind)
+                .or_default()
+                .insert(held.producer.as_str());
+        }
+        seen.into_iter()
+            .filter_map(|(kind, producers)| (producers.len() > 1).then_some(kind))
+            .collect()
     }
 
     /// The grid every drawn product is defined on.
@@ -351,6 +489,20 @@ mod tests {
         }
     }
 
+    /// The same envelope with a chosen revision and producing component.
+    fn revised(
+        product_id: &str,
+        kind: ProductKind,
+        lifecycle: Lifecycle,
+        revision: u64,
+        producer: &str,
+    ) -> ProductEnvelope {
+        let mut envelope = envelope(product_id, kind, lifecycle, serde_json::json!({}));
+        envelope.revision = Revision::new(revision).expect("positive revision");
+        envelope.producer.component = producer.to_owned();
+        envelope
+    }
+
     fn station(id_text: &str) -> serde_json::Value {
         serde_json::json!({
             "observation_id": format!("obs-{id_text}"),
@@ -453,5 +605,201 @@ mod tests {
         // it is not on the map.
         assert_eq!(projected.undecodable_count(), 0);
         assert!(projected.grid().is_none());
+    }
+
+    // Campaign section 9.1: the client accepts the full product set with fixture
+    // streams exercising revision, cancellation, disagreement, and expiry. None
+    // of these products can be produced yet; what is under test is that the
+    // client holds them and describes them rather than dropping them.
+
+    #[test]
+    fn every_product_kind_is_accepted_and_accounted_for() {
+        let kinds = [
+            ProductKind::ServiceHealth,
+            ProductKind::FeedHealth,
+            ProductKind::StationState,
+            ProductKind::ChannelState,
+            ProductKind::DetectionObservation,
+            ProductKind::PhasePick,
+            ProductKind::EventHypothesis,
+            ProductKind::IntensityGrid,
+            ProductKind::ExperimentalDecision,
+            ProductKind::DiagnosticEvent,
+        ];
+        let envelopes: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                revised(
+                    &format!("product.{index}"),
+                    *kind,
+                    Lifecycle::Active,
+                    1,
+                    "detector",
+                )
+            })
+            .collect();
+        let projected = Projected::from_envelopes(&envelopes);
+
+        // Held, every one. A kind that vanished here would be a kind the first
+        // real product of which arrives to silence.
+        assert_eq!(projected.current().len(), kinds.len());
+        // And honestly labelled: none of these has a view, and none pretended to.
+        assert_eq!(projected.undrawn().len(), kinds.len());
+        // Nothing failed to decode -- there was nothing to decode.
+        assert_eq!(projected.undecodable_count(), 0);
+    }
+
+    #[test]
+    fn a_revision_is_held_beside_the_one_it_supersedes() {
+        // A coherent state carries one revision per identity; a client that
+        // received both must show both rather than pick, because which is
+        // current is the backend's statement and not an inference from order.
+        let envelopes = [
+            revised(
+                "event.1",
+                ProductKind::EventHypothesis,
+                Lifecycle::Active,
+                1,
+                "detector",
+            ),
+            revised(
+                "event.1",
+                ProductKind::EventHypothesis,
+                Lifecycle::Active,
+                3,
+                "detector",
+            ),
+        ];
+        let projected = Projected::from_envelopes(&envelopes);
+        let held = projected.current();
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].revision.get(), 1);
+        assert_eq!(held[1].revision.get(), 3);
+    }
+
+    #[test]
+    fn a_cancelled_product_keeps_its_reason_and_is_not_drawn() {
+        let mut cancelled = envelope(
+            "station.a",
+            ProductKind::StationGroundMotion,
+            Lifecycle::Cancelled,
+            station("station.a"),
+        );
+        cancelled.status_reason = Some("the contributing channel was excluded".to_owned());
+        let projected = Projected::from_envelopes(&[cancelled]);
+
+        // Not on the map: drawing a withdrawn value presents a retraction as
+        // a live measurement.
+        assert!(projected.stations().is_empty());
+        // But not silent either. The absence has a reason attached to it.
+        let withdrawn = projected.withdrawn();
+        assert_eq!(withdrawn.len(), 1);
+        assert!(!withdrawn[0].drawn);
+        assert_eq!(
+            withdrawn[0].status_reason.as_deref(),
+            Some("the contributing channel was excluded")
+        );
+        assert!(projected.current().is_empty());
+    }
+
+    #[test]
+    fn an_expired_product_is_separated_from_one_that_never_arrived() {
+        let expired = envelope(
+            "decision.1",
+            ProductKind::ExperimentalDecision,
+            Lifecycle::Expired,
+            serde_json::json!({}),
+        );
+        let projected = Projected::from_envelopes(&[expired]);
+        assert_eq!(projected.withdrawn().len(), 1);
+        assert_eq!(projected.withdrawn()[0].lifecycle, Lifecycle::Expired);
+
+        // The distinction the ledger exists to preserve.
+        let never_arrived = Projected::from_envelopes(&[]);
+        assert!(never_arrived.withdrawn().is_empty());
+        assert!(never_arrived.current().is_empty());
+    }
+
+    #[test]
+    fn two_producers_of_one_kind_are_both_held_and_named_as_disagreeing() {
+        let envelopes = [
+            revised(
+                "source.a",
+                ProductKind::EventHypothesis,
+                Lifecycle::Active,
+                1,
+                "detector.baseline",
+            ),
+            revised(
+                "source.b",
+                ProductKind::EventHypothesis,
+                Lifecycle::Active,
+                1,
+                "detector.challenger",
+            ),
+        ];
+        let projected = Projected::from_envelopes(&envelopes);
+
+        // Neither is discarded. This console has no basis for preferring one
+        // component's answer to another's, and a silent choice would hide that
+        // a choice was made at all.
+        assert_eq!(projected.current().len(), 2);
+        assert_eq!(
+            projected.contested_kinds(),
+            vec![ProductKind::EventHypothesis]
+        );
+    }
+
+    #[test]
+    fn one_producer_of_a_kind_is_not_a_disagreement() {
+        let envelopes = [
+            revised(
+                "source.a",
+                ProductKind::EventHypothesis,
+                Lifecycle::Active,
+                1,
+                "detector",
+            ),
+            revised(
+                "source.b",
+                ProductKind::EventHypothesis,
+                Lifecycle::Active,
+                1,
+                "detector",
+            ),
+        ];
+        assert!(
+            Projected::from_envelopes(&envelopes)
+                .contested_kinds()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_product_does_not_count_as_a_disagreement() {
+        // Otherwise a cancelled answer would keep contesting a live one for as
+        // long as the backend retained it.
+        let envelopes = [
+            revised(
+                "source.a",
+                ProductKind::EventHypothesis,
+                Lifecycle::Active,
+                1,
+                "detector.baseline",
+            ),
+            revised(
+                "source.b",
+                ProductKind::EventHypothesis,
+                Lifecycle::Cancelled,
+                1,
+                "detector.challenger",
+            ),
+        ];
+        assert!(
+            Projected::from_envelopes(&envelopes)
+                .contested_kinds()
+                .is_empty()
+        );
     }
 }

@@ -265,6 +265,131 @@ pub fn products(
         });
         index += usize::from(COLUMNS);
     }
+
+    ui.add_space(rhythm::SECTION_GAP);
+    product_ledger(ui, projected);
+}
+
+/// Every product the backend holds, drawn or not.
+///
+/// The panels above show what this console can render. This shows what it was
+/// sent. Campaign section 9.1 requires the client to accept the whole product
+/// set — detections, picks, hypotheses, magnitude state, intensity, and
+/// experimental decisions — before any of it can be produced; a kind that
+/// arrives with no view is listed here rather than dropped, so the first real
+/// one is visible on the day it appears instead of silently absent.
+fn product_ledger(ui: &mut Ui, projected: &Projected) {
+    section(ui, "Products held");
+    let current = projected.current();
+    if current.is_empty() {
+        note(ui, "The backend holds no current product.");
+    } else {
+        for held in &current {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(kind_label(held.kind))
+                            .size(theme::SMALL_PT)
+                            .color(paint(neutral::TEXT_PRIMARY)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Said on every row, because "not drawn" is the state a
+                        // reader is most likely to mistake for "not sent".
+                        if held.drawn {
+                            chip(ui, "drawn", Tone::Info);
+                        } else {
+                            chip(ui, "held, no view", Tone::Warn);
+                        }
+                    });
+                });
+                ui.add_space(rhythm::LABEL_GAP);
+                field(ui, "Product", held.product_id.as_str());
+                field(ui, "Revision", &held.revision.get().to_string());
+                field(ui, "Lifecycle", lifecycle_label(held.lifecycle));
+                field(ui, "Producer", &held.producer);
+                field(ui, "Payload schema", &held.payload_schema_version);
+            });
+            ui.add_space(rhythm::LABEL_GAP);
+        }
+    }
+
+    // Disagreement is shown, never resolved. This console has no basis for
+    // preferring one component's answer to another's, and choosing quietly
+    // would hide that a choice was made.
+    let contested = projected.contested_kinds();
+    if !contested.is_empty() {
+        ui.add_space(rhythm::LABEL_GAP);
+        note(
+            ui,
+            &format!(
+                "More than one producer published: {}. Both are held; this console does not \
+                 choose between them.",
+                contested
+                    .iter()
+                    .map(|kind| kind_label(*kind))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+
+    let withdrawn = projected.withdrawn();
+    if !withdrawn.is_empty() {
+        section(ui, "Withdrawn");
+        note(
+            ui,
+            "Retained with the producer's reason. A value that was on the screen \
+             and then was not is a different event from one that never arrived.",
+        );
+        ui.add_space(rhythm::LABEL_GAP);
+        for held in withdrawn {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(kind_label(held.kind))
+                            .size(theme::SMALL_PT)
+                            .color(paint(neutral::TEXT_PRIMARY)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        chip(ui, lifecycle_label(held.lifecycle), Tone::Fail);
+                    });
+                });
+                ui.add_space(rhythm::LABEL_GAP);
+                field(ui, "Product", held.product_id.as_str());
+                field(ui, "Revision", &held.revision.get().to_string());
+                field(
+                    ui,
+                    "Reason",
+                    held.status_reason.as_deref().unwrap_or(format::UNAVAILABLE),
+                );
+            });
+            ui.add_space(rhythm::LABEL_GAP);
+        }
+    }
+}
+
+fn kind_label(kind: eew_protocol::ProductKind) -> String {
+    format!("{kind:?}")
+        .chars()
+        .enumerate()
+        .flat_map(|(index, character)| {
+            if character.is_uppercase() && index > 0 {
+                vec![' ', character]
+            } else {
+                vec![character]
+            }
+        })
+        .collect::<String>()
+        .to_uppercase()
+}
+
+const fn lifecycle_label(lifecycle: eew_protocol::Lifecycle) -> &'static str {
+    match lifecycle {
+        eew_protocol::Lifecycle::Active => "active",
+        eew_protocol::Lifecycle::Final => "final",
+        eew_protocol::Lifecycle::Cancelled => "cancelled",
+        eew_protocol::Lifecycle::Expired => "expired",
+    }
 }
 
 /// Height reserved under a thumbnail for its heading and statistics.

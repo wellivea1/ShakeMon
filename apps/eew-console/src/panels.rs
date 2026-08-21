@@ -607,6 +607,17 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             ),
         );
     }
+    let undrawn = projected.undrawn().len();
+    if undrawn > 0 {
+        // A kind this console holds but has no view for. Distinct from the
+        // line above: nothing failed, there is simply no panel yet, and a
+        // reader comparing the map with the product count needs to know which
+        // of the two it is.
+        note(
+            ui,
+            &format!("{undrawn} held product(s) have no view yet. See Products."),
+        );
+    }
 
     section(ui, "Replay");
     match projected.grid() {
