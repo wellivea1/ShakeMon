@@ -167,6 +167,19 @@ impl Revision {
         Ok(Self(value))
     }
 
+    /// The next revision, when one is representable.
+    ///
+    /// `None` at the ceiling rather than wrapping: a revision that went
+    /// backwards would be refused by every consumer as a stale duplicate,
+    /// which is a confusing way to learn that a counter overflowed.
+    #[must_use]
+    pub const fn next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0

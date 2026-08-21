@@ -140,6 +140,12 @@ pub struct BackendView {
     pub received_at: Instant,
     /// The journal position the console has applied.
     pub sequence: u64,
+    /// The stream this position is a position in.
+    ///
+    /// A sequence without its epoch is not a position: the same number means a
+    /// different place in a different stream, and a replay discontinuity starts
+    /// a new one (ADR-0042).
+    pub stream_epoch: Option<String>,
     /// What the backend called itself, so a restart is visible.
     pub service_instance_id: Option<String>,
     /// The qualification the backend stated.
@@ -158,6 +164,7 @@ impl Default for BackendView {
             clock: None,
             received_at: Instant::now(),
             sequence: 0,
+            stream_epoch: None,
             service_instance_id: None,
             qualification: None,
             pending_commands: 0,
@@ -504,12 +511,14 @@ fn apply(
     match message {
         LogicalMessage::Snapshot(snapshot) => {
             let qualification = snapshot.qualification.clone();
+            let epoch = snapshot.stream_epoch.as_str().to_owned();
             reducer
                 .apply_snapshot(&snapshot)
                 .map_err(|error| error.to_string())?;
             publish(view, reducer, service_instance_id, |view| {
                 view.connection = Connection::Compatible;
                 view.qualification = qualification;
+                view.stream_epoch = Some(epoch);
             });
         }
         LogicalMessage::Delta(delta) => match reducer.apply_delta(&delta) {

@@ -91,6 +91,8 @@ pub struct Projected {
     viewports: std::collections::BTreeMap<String, WaveformViewport>,
     /// The open historical session, when one has been published.
     session: Option<serde_json::Value>,
+    /// What the input link is doing, when the backend has said.
+    feed: Option<eew_backend::FeedHealth>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
     /// Products whose payload could not be decoded, by kind.
@@ -194,8 +196,13 @@ impl Projected {
             // geography. A product that arrives here is listed with its
             // revision and lifecycle, which is what "accepted without another
             // architecture" has to mean before there is science to draw.
+            // The input link, typed: campaign section 9.2 requires it visible,
+            // and a panel that has to reach into an untyped payload for every
+            // field would drift from the contract without failing.
+            EnvelopeKind::FeedHealth => {
+                self.feed = Some(decode!(eew_backend::FeedHealth));
+            }
             EnvelopeKind::ServiceHealth
-            | EnvelopeKind::FeedHealth
             | EnvelopeKind::StationState
             | EnvelopeKind::ChannelState
             | EnvelopeKind::DetectionObservation
@@ -365,6 +372,12 @@ impl Projected {
     #[must_use]
     pub fn viewport(&self, canonical_source: &str) -> Option<&WaveformViewport> {
         self.viewports.get(canonical_source)
+    }
+
+    /// What the input link is doing, when the backend has said.
+    #[must_use]
+    pub const fn feed(&self) -> Option<&eew_backend::FeedHealth> {
+        self.feed.as_ref()
     }
 
     /// The open session's descriptor, as the backend published it.
@@ -614,9 +627,10 @@ mod tests {
 
     #[test]
     fn every_product_kind_is_accepted_and_accounted_for() {
+        // FeedHealth is deliberately absent: campaign section 9.2 gave it a
+        // typed view, so it is drawn rather than merely held.
         let kinds = [
             ProductKind::ServiceHealth,
-            ProductKind::FeedHealth,
             ProductKind::StationState,
             ProductKind::ChannelState,
             ProductKind::DetectionObservation,
@@ -801,5 +815,59 @@ mod tests {
                 .contested_kinds()
                 .is_empty()
         );
+    }
+
+    // Campaign section 9.2: live-shadow state is visible before there is live
+    // input, and is fixture-tested rather than waiting for a provider.
+
+    #[test]
+    fn the_input_link_is_projected_when_the_backend_describes_it() {
+        let health = eew_backend::FeedHealth::bundled();
+        let envelope = envelope(
+            "feed.health",
+            ProductKind::FeedHealth,
+            Lifecycle::Active,
+            serde_json::to_value(&health).expect("serializable"),
+        );
+        let projected = Projected::from_envelopes(&[envelope]);
+        let feed = projected.feed().expect("the link is projected");
+
+        // The bundled fixture is not a connected provider, and the panel must
+        // not be able to say it is.
+        assert_eq!(feed.link_state, eew_backend::LinkState::NotConfigured);
+        assert_eq!(feed.source_kind, eew_backend::SourceKind::BundledFixture);
+        assert_eq!(feed.latency_basis, eew_backend::LatencyBasis::Unavailable);
+        assert!(feed.latency.is_empty());
+    }
+
+    #[test]
+    fn a_feed_with_an_unreadable_payload_is_counted_rather_than_assumed_healthy() {
+        // The failure mode this guards: a link whose state could not be read
+        // defaulting to "connected" and putting a green chip over an unknown.
+        let envelope = envelope(
+            "feed.health",
+            ProductKind::FeedHealth,
+            Lifecycle::Active,
+            serde_json::json!({ "schema_version": "eew.product.feed-health/1" }),
+        );
+        let projected = Projected::from_envelopes(&[envelope]);
+        assert!(projected.feed().is_none());
+        assert_eq!(projected.undecodable_count(), 1);
+    }
+
+    #[test]
+    fn a_withdrawn_feed_does_not_keep_describing_the_link() {
+        let health = eew_backend::FeedHealth::bundled();
+        let envelope = envelope(
+            "feed.health",
+            ProductKind::FeedHealth,
+            Lifecycle::Cancelled,
+            serde_json::to_value(&health).expect("serializable"),
+        );
+        let projected = Projected::from_envelopes(&[envelope]);
+        // Retracted, so it is not the current state -- but it is still on the
+        // record with its reason, rather than the panel silently emptying.
+        assert!(projected.feed().is_none());
+        assert_eq!(projected.withdrawn().len(), 1);
     }
 }

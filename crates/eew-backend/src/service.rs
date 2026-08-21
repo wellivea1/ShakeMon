@@ -18,7 +18,7 @@ use eew_protocol::{
     BackendMode, Capabilities, Change, ClockRunState, ClockState, Command, CommandResult,
     CommandStatus, CommandType, DELTA_SCHEMA, Delta, ErrorCategory, Limits, Operation,
     PROTOCOL_VERSION, ProducerIdentity, ProductStore, ProtocolTimestamp, Rate, Recoverability,
-    RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Snapshot, TypedError,
+    Revision, RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Snapshot, TypedError,
 };
 
 use crate::{
@@ -94,6 +94,13 @@ pub struct BackendService {
     session: Option<OpenSession>,
     /// Products present at every position in the current archive stream.
     archive_baseline: Vec<eew_protocol::ProductEnvelope>,
+    /// The state of the input link, republished on every stream.
+    ///
+    /// Held rather than scheduled: it describes the link, not a moment in a
+    /// replay, so it belongs at every position of every stream including the
+    /// first one a client sees.
+    feed: eew_protocol::ProductEnvelope,
+    feed_revision: Revision,
     /// Command results by command id, so a retry is answered rather than rerun.
     completed: BTreeMap<eew_protocol::OpaqueId, CompletedCommand>,
     completed_order: VecDeque<eew_protocol::OpaqueId>,
@@ -125,6 +132,7 @@ impl BackendService {
             limits.journal_capacity as usize,
         )?;
         let scenario = BundledScenario::build(&producer, origin)?;
+        let feed_producer = producer.clone();
         let mut service = Self {
             service_instance_id,
             stream_epoch,
@@ -142,11 +150,25 @@ impl BackendService {
             rate: Rate::ORIGINAL,
             session: None,
             archive_baseline: Vec::new(),
+            feed: crate::scenario::feed_envelope(
+                &feed_producer,
+                origin,
+                Revision::FIRST,
+                &crate::feed::FeedHealth::bundled(),
+            )?,
+            feed_revision: Revision::FIRST,
             completed: BTreeMap::new(),
             completed_order: VecDeque::new(),
             message_counter: 0,
             pending_resnapshot: false,
         };
+        // The input link, before anything derived from it. A client connecting
+        // to a fresh daemon that never opens a session or seeks would otherwise
+        // never be told what the input is, which is the one thing section 9.2
+        // exists to make visible.
+        service
+            .store
+            .apply(Operation::Upsert, service.feed.clone())?;
         // The state at position zero exists as soon as the scenario is loaded.
         // Advancing publishes what falls due *after* the current position, so
         // without this the demo's opening products -- the service saying it is
@@ -443,6 +465,7 @@ impl BackendService {
                 self.session = None;
                 self.archive_baseline.clear();
                 self.origin = self.demo_origin;
+                self.revise_feed(&crate::feed::FeedHealth::bundled())?;
                 self.reset_stream(0)?;
                 None
             }
@@ -584,6 +607,20 @@ impl BackendService {
         self.publish(due)
     }
 
+    /// Replaces the held feed health with a new revision of it.
+    ///
+    /// The identity is stable and the revision advances, so a client sees the
+    /// link change rather than one link disappearing and another arriving.
+    fn revise_feed(&mut self, health: &crate::feed::FeedHealth) -> Result<(), BackendError> {
+        let next = self
+            .feed_revision
+            .next()
+            .ok_or(BackendError::StreamEpochExhausted)?;
+        self.feed = crate::scenario::feed_envelope(&self.producer, self.origin, next, health)?;
+        self.feed_revision = next;
+        Ok(())
+    }
+
     fn reset_stream(&mut self, position_ns: u64) -> Result<(), BackendError> {
         self.stream_generation = self
             .stream_generation
@@ -599,6 +636,9 @@ impl BackendService {
             self.limits.journal_capacity as usize,
         )?;
         let mut next_store = ProductStore::new(journal);
+        // First, so a client always knows what the input is before it is told
+        // anything derived from it.
+        next_store.apply(Operation::Upsert, self.feed.clone())?;
         let target = position_ns.min(self.replay_duration_ns());
         if self.mode == BackendMode::OfflineDemo {
             for scheduled in self.scenario.due_through(target) {
@@ -757,11 +797,31 @@ impl BackendService {
             .into_iter()
             .map(|(_operation, envelope)| envelope)
             .collect();
+        // What the input now is. Counted from what actually admitted: a
+        // channel the descriptor names and the archive did not deliver is
+        // silent, and a feed panel that omitted it would show a complete
+        // station set for a session missing a component.
+        let delivering = u32::try_from(
+            descriptor
+                .channels
+                .iter()
+                .filter(|source| !archive.runs_for(source).is_empty())
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let newest_data_utc = archive
+            .newest_data_nanos()
+            .and_then(|nanos| eew_domain::UtcTimestamp::from_unix_nanos(nanos).ok())
+            .and_then(|instant| ProtocolTimestamp::from_utc(instant).render().ok());
+        let health = crate::feed::FeedHealth::archive(&descriptor, delivering, newest_data_utc);
+
         self.mode = BackendMode::ArchiveReplay;
         self.session = Some(OpenSession { verified, archive });
         self.archive_baseline = archive_baseline;
         self.origin = session_origin;
         self.rate = Rate::ORIGINAL;
+        self.revise_feed(&health)
+            .map_err(|error| error.to_string())?;
         self.reset_stream(0).map_err(|error| error.to_string())?;
         Ok(None)
     }
