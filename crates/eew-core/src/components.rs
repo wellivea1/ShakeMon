@@ -1020,6 +1020,43 @@ pub struct AssembledComponentWindowSummary {
     pub qualification: &'static str,
 }
 
+impl AssembledComponentWindowSummary {
+    /// Whether this window is missing samples the interval requires.
+    ///
+    /// Deliberately narrower than "the window is unusable". A window whose
+    /// geometry is oblique, whose units disagree, or whose rates conflict has
+    /// all of its samples: the causal history built from them is intact, and
+    /// the next window continues a stream that never stopped. A window missing
+    /// samples does not, and any history carried across it bridges a hole its
+    /// own contributors never saw.
+    ///
+    /// Only the first distinction earns a station barrier, and separating them
+    /// here is what keeps the barrier from firing on conditions a reset cannot
+    /// fix.
+    #[must_use]
+    pub fn coverage_is_incomplete(&self) -> bool {
+        self.quality_reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                ComponentQualityReason::IncompleteSampleCoverage { .. }
+                    | ComponentQualityReason::IncompleteComponentCount { .. }
+                    | ComponentQualityReason::MissingVertical { .. }
+                    | ComponentQualityReason::UnexpectedHorizontalCount { .. }
+                    | ComponentQualityReason::GapInsideWindow { .. }
+            )
+        })
+    }
+
+    /// The canonical sources whose causal history a station barrier clears.
+    #[must_use]
+    pub fn barrier_sources(&self) -> std::collections::BTreeSet<String> {
+        self.components
+            .iter()
+            .map(|component| component.normalization.canonical_source.clone())
+            .collect()
+    }
+}
+
 /// An emitted interval retaining every normalized record unchanged.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssembledComponentWindow {

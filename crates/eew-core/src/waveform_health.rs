@@ -631,6 +631,35 @@ impl WaveformHealthAnalyzer {
     }
 
     /// Explicitly clears causal history after prior observations were emitted.
+    /// Discards the causal history of exactly these canonical sources.
+    ///
+    /// The station-local half of the incomplete-window barrier. Every stateful
+    /// stage of the product path exposes this shape so one incomplete station
+    /// window clears that station and nothing else: a global reset would make
+    /// every station's science depend on the least reliable station in the
+    /// network.
+    ///
+    /// Returns how many streams were forgotten, which is zero when none of the
+    /// named sources had history yet.
+    pub fn reset_sources(
+        &mut self,
+        sources: &std::collections::BTreeSet<String>,
+    ) -> Result<usize, WaveformHealthError> {
+        let matched: Vec<_> = self
+            .streams
+            .keys()
+            .filter(|key| sources.contains(&key.canonical_source))
+            .cloned()
+            .collect();
+        for key in &matched {
+            self.streams.remove(key);
+        }
+        if !matched.is_empty() {
+            bump(&mut self.counters.explicit_resets)?;
+        }
+        Ok(matched.len())
+    }
+
     pub fn reset(&mut self) -> Result<(), WaveformHealthError> {
         self.streams.clear();
         bump(&mut self.counters.explicit_resets)

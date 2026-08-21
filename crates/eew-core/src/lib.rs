@@ -33,6 +33,8 @@ mod doctor;
 mod fixture;
 mod health;
 mod health_aggregation;
+#[cfg(test)]
+mod incomplete_window_barrier_tests;
 mod normalization;
 mod orientation_transform;
 #[cfg(test)]

@@ -14,12 +14,12 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
-    AssembledComponentWindow, CanonicalOrientationAnalyzer, CanonicalOrientationBasis,
-    CanonicalOrientationComponentWindow, CanonicalOrientationConfig, CanonicalOrientationError,
-    CanonicalOrientationStatistics, CanonicalOrientationValidity, CanonicalZneSamples,
-    CausalPassbandConfig, CausalResamplingAnalyzer, CausalResamplingComponentWindow,
-    CausalResamplingConfig, CausalResamplingError, CausalResamplingStatistics,
-    CausalResponseCorrectionAnalyzer, CausalResponseCorrectionError,
+    AssembledComponentWindow, AssembledComponentWindowSummary, CanonicalOrientationAnalyzer,
+    CanonicalOrientationBasis, CanonicalOrientationComponentWindow, CanonicalOrientationConfig,
+    CanonicalOrientationError, CanonicalOrientationStatistics, CanonicalOrientationValidity,
+    CanonicalZneSamples, CausalPassbandConfig, CausalResamplingAnalyzer,
+    CausalResamplingComponentWindow, CausalResamplingConfig, CausalResamplingError,
+    CausalResamplingStatistics, CausalResponseCorrectionAnalyzer, CausalResponseCorrectionError,
     CausalResponseCorrectionStatistics, Clock, ClockError, ClockReading, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
     ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceError,
@@ -330,6 +330,12 @@ pub struct DetectorInputPipelineStatistics {
     pub available_frames: u64,
     pub unavailable_frames: u64,
     pub hard_failures: u64,
+    /// Windows whose missing coverage cleared their station's causal history.
+    ///
+    /// Not a failure count. It is how often the chain refused to carry state
+    /// across a hole, and a run with none of them on real input is a run whose
+    /// input never lost a sample.
+    pub station_barriers: u64,
     pub component_assembly: ComponentAssemblyStatistics,
     pub waveform_health: WaveformHealthStatistics,
     pub response_correction: CausalResponseCorrectionStatistics,
@@ -344,6 +350,7 @@ struct Counters {
     available_frames: u64,
     unavailable_frames: u64,
     hard_failures: u64,
+    station_barriers: u64,
 }
 
 struct ProcessedWindow {
@@ -555,6 +562,7 @@ impl DetectorInputPipeline {
             available_frames: self.counters.available_frames,
             unavailable_frames: self.counters.unavailable_frames,
             hard_failures: self.counters.hard_failures,
+            station_barriers: self.counters.station_barriers,
             component_assembly: self.assembler.statistics(),
             waveform_health: self.health.statistics(),
             response_correction: self.correction.statistics(),
@@ -610,6 +618,21 @@ impl DetectorInputPipeline {
             let resampling = self.resampling.process_window(&corrected)?;
             let orientation = self.orientation.process_window(&resampling)?;
             let component_coherence = self.coherence.process_window(&orientation)?;
+
+            // The station-local barrier, applied after this window's stages ran
+            // and before the next window's do.
+            //
+            // The order is the point. The incomplete window still produces a
+            // complete diagnostic frame, so a reader can see what was missing;
+            // the state its partial samples advanced is then discarded, so the
+            // next window begins from the same place a fresh stream would. Any
+            // history carried across the hole would filter the next window as
+            // though the stream had been continuous, and nothing downstream
+            // could tell.
+            if window.summary().coverage_is_incomplete() {
+                self.apply_station_barrier(window.summary())?;
+            }
+
             processed.push(ProcessedWindow {
                 component_window: window,
                 resampling,
@@ -712,6 +735,30 @@ impl DetectorInputPipeline {
             .checked_add(unavailable)
             .ok_or(DetectorInputPipelineError::CounterOverflow)?;
         Ok(frames)
+    }
+
+    /// Clears one station's causal history across every stateful stage.
+    ///
+    /// The canonical orientation transform is absent from this list because it
+    /// is stateless: it derives its direction rows from the StationXML geometry
+    /// of the window it is given and retains nothing between windows. Listing
+    /// it anyway would suggest state exists that a future change could then
+    /// quietly add without anyone noticing this call did nothing.
+    fn apply_station_barrier(
+        &mut self,
+        summary: &AssembledComponentWindowSummary,
+    ) -> Result<(), DetectorInputPipelineError> {
+        let sources = summary.barrier_sources();
+        self.health.reset_sources(&sources)?;
+        self.correction.reset_sources(&sources)?;
+        self.resampling.reset_sources(&sources)?;
+        self.coherence.reset_group(&summary.group)?;
+        self.counters.station_barriers = self
+            .counters
+            .station_barriers
+            .checked_add(1)
+            .ok_or(DetectorInputPipelineError::CounterOverflow)?;
+        Ok(())
     }
 
     fn record_hard_failure(&mut self) -> Result<(), DetectorInputPipelineError> {

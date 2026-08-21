@@ -494,6 +494,23 @@ impl ComponentCoherenceAnalyzer {
         }
     }
 
+    /// Discards one component group's retained rolling window.
+    ///
+    /// The station-local half of the incomplete-window barrier. This analyzer
+    /// keys its state by group rather than by stream, so its barrier is
+    /// group-shaped where the per-stream stages take a set of sources; the
+    /// effect is the same and the scope is the same station.
+    pub fn reset_group(
+        &mut self,
+        group: &ComponentGroupKey,
+    ) -> Result<bool, ComponentCoherenceError> {
+        let removed = self.groups.remove(group).is_some();
+        if removed {
+            bump(&mut self.counters.explicit_resets)?;
+        }
+        Ok(removed)
+    }
+
     /// Clears all retained rolling windows. A later continuous input reports
     /// `analyzer_state_missing`, matching the other causal analyzers.
     pub fn reset(&mut self) -> Result<(), ComponentCoherenceError> {
