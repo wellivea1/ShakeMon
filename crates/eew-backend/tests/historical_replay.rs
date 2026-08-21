@@ -441,21 +441,21 @@ fn opening_a_session_starts_a_new_stream_the_client_must_follow() -> Result<(), 
     let epoch = epoch_after_open(&opened)?;
     assert_ne!(epoch, OPENING_EPOCH);
 
-    // Everything the console can now see came from this session. This
-    // descriptor names no external reviewed source, so the session itself is
-    // the whole of it.
+    // Everything the console can now see came from this session: the session
+    // itself, and the state of the input it came from. This descriptor names no
+    // external reviewed source, so that is the whole of it.
     let snapshot = opened
         .snapshot
         .as_ref()
         .ok_or("a snapshot accompanies it")?;
-    let kinds: Vec<_> = snapshot
+    let kinds: std::collections::BTreeSet<_> = snapshot
         .products
         .iter()
         .map(|product| product.product_kind)
         .collect();
     assert_eq!(
         kinds,
-        vec![ProductKind::HistoricalSession],
+        std::collections::BTreeSet::from([ProductKind::FeedHealth, ProductKind::HistoricalSession]),
         "the demo's products must not survive into an archive session"
     );
 

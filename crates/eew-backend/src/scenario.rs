@@ -554,6 +554,38 @@ pub fn diagnostic_envelope(
     )
 }
 
+/// The product that carries the state of the input link.
+///
+/// Published whether or not anything is attached. A console with no feed-health
+/// product cannot tell "no provider is configured" from "the panel has not been
+/// written", and campaign section 9.2 exists to make the first of those a state
+/// the user can read.
+///
+/// # Errors
+///
+/// Returns [`BackendError`] when an identifier is not usable or the health will
+/// not serialize.
+pub fn feed_envelope(
+    producer: &ProducerIdentity,
+    origin: ProtocolTimestamp,
+    revision: Revision,
+    health: &crate::feed::FeedHealth,
+) -> Result<ProductEnvelope, BackendError> {
+    envelope(
+        producer,
+        origin,
+        "feed.health",
+        ProductKind::FeedHealth,
+        crate::feed::FEED_HEALTH_SCHEMA,
+        revision,
+        Lifecycle::Active,
+        Vec::new(),
+        serde_json::to_value(health).map_err(|_| BackendError::ScenarioUnavailable {
+            part: "feed health",
+        })?,
+    )
+}
+
 /// The product that carries one channel's waveform viewport.
 ///
 /// # Errors

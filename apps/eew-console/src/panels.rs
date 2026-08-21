@@ -12,6 +12,7 @@ use crate::{
     projection::Projected,
     theme::{self, Tone, chip, field, field_coloured, note, paint, rule, section, swatch},
 };
+use eew_backend::{ClockQuality, LatencyBasis, LinkState, SourceKind};
 use eew_products::{
     grid::Grid,
     ground_motion::{CellQuality, GroundMotionGrid, ProductKind},
@@ -607,6 +608,15 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             ),
         );
     }
+    field(
+        ui,
+        "Stream",
+        backend
+            .stream_epoch
+            .as_deref()
+            .unwrap_or(format::UNAVAILABLE),
+    );
+    live_shadow(ui, projected, backend);
     let undrawn = projected.undrawn().len();
     if undrawn > 0 {
         // A kind this console holds but has no view for. Distinct from the
@@ -658,6 +668,162 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         // No product, so no claim about one. The console does not name a model
         // it has not been sent.
         None => note(ui, "No ground-motion product has been published."),
+    }
+}
+
+/// The input link, and the ages measured against it.
+///
+/// Campaign section 9.2: provider state, data age, processing age, clock
+/// quality, latency decomposition, and station eligibility, visible before
+/// there is live input rather than after. What it shows today is that nothing
+/// is attached, which is a state a reader can act on; an empty panel is not.
+///
+/// Ages are computed against the **backend's** clock, never the host's. An age
+/// derived from a different clock than the data is this process's opinion, not
+/// a measurement, and ADR-0043 put the clock on the backend for that reason.
+fn live_shadow(ui: &mut Ui, projected: &Projected, backend: &BackendView) {
+    section(ui, "Input");
+    let Some(feed) = projected.feed() else {
+        // Distinct from "not configured": the backend has not spoken yet.
+        note(ui, "The backend has not described its input.");
+        return;
+    };
+
+    let (link, tone) = match feed.link_state {
+        LinkState::Connected => ("connected", Tone::Info),
+        LinkState::Reconnecting => ("reconnecting", Tone::Warn),
+        LinkState::Lost => ("lost", Tone::Fail),
+        // Not a failure. This system has no live provider, and a warning chip
+        // here would report a fault where there is a design boundary.
+        LinkState::NotConfigured => ("no live provider", Tone::Warn),
+    };
+    ui.horizontal(|ui| {
+        chip(ui, link, tone);
+    });
+    field(
+        ui,
+        "Source",
+        match feed.source_kind {
+            SourceKind::None => "none",
+            SourceKind::BundledFixture => "bundled fixture",
+            SourceKind::Archive => "verified archive",
+            SourceKind::LiveStream => "live stream",
+        },
+    );
+
+    field(
+        ui,
+        "Data age",
+        &age(feed.newest_data_utc.as_deref(), backend),
+    );
+    field(
+        ui,
+        "Product age",
+        &age(feed.newest_product_utc.as_deref(), backend),
+    );
+    field(
+        ui,
+        "Clock",
+        match feed.clock_quality {
+            ClockQuality::ReplayExact => "replay, exact",
+            ClockQuality::Disciplined => "disciplined",
+            ClockQuality::HostUnqualified => "host, unqualified",
+        },
+    );
+
+    // Every component, named, whether or not it has a value. A decomposition
+    // that hid its absent parts would look complete.
+    field(
+        ui,
+        "Latency basis",
+        match feed.latency_basis {
+            LatencyBasis::Unavailable => "not measured",
+            LatencyBasis::Captured => "captured",
+            LatencyBasis::Modeled => "modeled",
+        },
+    );
+    for (label, value) in [
+        ("Transport", feed.latency.transport_ms),
+        ("Recordization", feed.latency.recordization_ms),
+        ("Admission", feed.latency.admission_ms),
+        ("Processing", feed.latency.processing_ms),
+    ] {
+        field(
+            ui,
+            label,
+            &value.map_or_else(
+                || format::UNAVAILABLE.to_owned(),
+                |milliseconds| format!("{milliseconds:.1} ms"),
+            ),
+        );
+    }
+
+    let census = feed.stations;
+    field(
+        ui,
+        "Channels",
+        // Short, because the rail is narrow and a truncated value hides the
+        // number it exists to show. The label already carries the noun.
+        &format!("{} of {}", census.delivering, census.named),
+    );
+    if census.silent > 0 {
+        // Named and delivering nothing. Said plainly, because a station set
+        // that looks complete while a component is missing is the failure this
+        // count exists to prevent.
+        note(
+            ui,
+            &format!("{} named channel(s) delivered nothing.", census.silent),
+        );
+    }
+    if census.degraded > 0 {
+        note(
+            ui,
+            &format!("{} channel(s) are delivering degraded.", census.degraded),
+        );
+    }
+}
+
+/// Whole nanoseconds as seconds, for display.
+///
+/// Ages are read to a tenth of a second, so the conversion is exact for any
+/// span this panel can show. It is bounded rather than trusted: a clock and a
+/// data instant that disagree by centuries would otherwise print a number with
+/// no meaning instead of being clamped to one.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the span is clamped to a displayable range before conversion"
+)]
+fn seconds(nanos: i64) -> f64 {
+    nanos.clamp(-86_400_000_000_000, 86_400_000_000_000) as f64 / 1.0e9
+}
+
+/// How far an instant is from the backend's clock, and on which side.
+///
+/// A replay cursor starts before all of its material, so the newest sample is
+/// routinely *ahead* of the clock. That is not an age, and printing it as a
+/// negative one would invite a reader to compare it with a live feed's age as
+/// though the two meant the same thing. Which side it is on is said in words.
+///
+/// `None` for either side gives "unavailable" rather than a number: an age
+/// against a clock nobody stated is not an age.
+fn age(instant: Option<&str>, backend: &BackendView) -> String {
+    let Some(text) = instant else {
+        return format::UNAVAILABLE.to_owned();
+    };
+    let (Some(clock), Ok(parsed)) = (
+        backend.clock.and_then(|clock| clock.data_time_utc),
+        eew_protocol::ProtocolTimestamp::parse(text),
+    ) else {
+        return format::UNAVAILABLE.to_owned();
+    };
+    let Some(nanos) = clock.unix_nanos().checked_sub(parsed.unix_nanos()) else {
+        return format::UNAVAILABLE.to_owned();
+    };
+    let elapsed = seconds(nanos);
+    if elapsed < 0.0 {
+        format!("{:.1} s ahead", -elapsed)
+    } else {
+        format!("{elapsed:.1} s old")
     }
 }
 

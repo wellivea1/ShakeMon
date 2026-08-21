@@ -54,6 +54,21 @@ impl ArchiveRead {
         self.runs.keys().map(String::as_str).collect()
     }
 
+    /// The newest instant any admitted sample covers.
+    ///
+    /// The basis for data age. It is the end of the latest run rather than the
+    /// start: a run that began an hour ago and covers the last second is not
+    /// an hour old, and reporting its start would make a current feed look
+    /// stale.
+    #[must_use]
+    pub fn newest_data_nanos(&self) -> Option<i64> {
+        self.runs
+            .values()
+            .flatten()
+            .filter_map(SampleRun::end_exclusive_nanos)
+            .max()
+    }
+
     /// How many records were admitted.
     #[must_use]
     pub const fn records_read(&self) -> usize {
