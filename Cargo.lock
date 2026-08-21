@@ -1172,6 +1172,7 @@ dependencies = [
  "eew-detect",
  "eew-domain",
  "eew-ingest",
+ "eew-protocol",
  "miniseed-rs",
  "serde",
  "serde_json",

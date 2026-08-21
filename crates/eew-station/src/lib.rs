@@ -34,6 +34,8 @@
 //! on one station and a pick is a refined arrival time on one station, and
 //! neither is an event.
 
+pub mod envelope;
+
 use std::collections::BTreeMap;
 
 use eew_core::{
