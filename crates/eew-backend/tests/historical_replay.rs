@@ -1,15 +1,17 @@
-//! Opening a real historical session and drawing from it.
+//! Opening a synthetic archive session and drawing from it.
 //!
-//! The fixture is synthesised here rather than checked in: real miniSEED
-//! records encoded at test time, written to a scratch directory, and referenced
-//! by a session descriptor with their true digests. No provider bytes enter the
-//! repository, and the path a user takes — verify, open, ask for a viewport —
-//! is the path these run.
+//! The fixture is synthesised here rather than checked in: structurally valid
+//! miniSEED records encoded at test time, written to a scratch directory, and
+//! referenced by a session descriptor with their true digests. It is component
+//! evidence, not a historical waveform or H1 acceptance result. No provider
+//! bytes enter the repository, and the path a user takes — verify, open, ask
+//! for a viewport — is the path these tests exercise.
 
 use std::{error::Error, fs, path::PathBuf};
 
 use eew_backend::{
-    BackendService, FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession, ReferenceKind,
+    BackendService, ExternalReference, FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession,
+    ReferenceKind,
 };
 use eew_protocol::{
     BuildIdentity, COMMAND_SCHEMA, Command, CommandArguments, CommandStatus, CommandType, Limits,
@@ -72,6 +74,13 @@ fn channel_object(channel: &str, records: u8) -> Result<Vec<u8>, Box<dyn Error>>
 }
 
 fn write_session(scratch: &Scratch) -> Result<PathBuf, Box<dyn Error>> {
+    write_session_with(scratch, None)
+}
+
+fn write_session_with(
+    scratch: &Scratch,
+    external_reference: Option<ExternalReference>,
+) -> Result<PathBuf, Box<dyn Error>> {
     let mut files = Vec::new();
     let mut channels = Vec::new();
     for channel in ["HHZ", "HHN", "HHE"] {
@@ -100,14 +109,14 @@ fn write_session(scratch: &Scratch) -> Result<PathBuf, Box<dyn Error>> {
     let descriptor = HistoricalSession {
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
         session_id: "session.test.replay".to_owned(),
-        evidence_class: "historical_scientific_replay".to_owned(),
+        evidence_class: "synthetic_fault_injection".to_owned(),
         provider: "test-provider".to_owned(),
         endpoint: "test-endpoint".to_owned(),
         start_unix_nanos: ORIGIN_NANOS,
         end_exclusive_unix_nanos: ORIGIN_NANOS + 6_000_000_000,
         channels,
         files,
-        external_reference: None,
+        external_reference,
     };
     let path = scratch.directory.join("session.json");
     fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
@@ -148,7 +157,26 @@ fn service() -> Result<BackendService, Box<dyn Error>> {
     )?)
 }
 
+/// The epoch a client believes in before it has been told otherwise.
+const OPENING_EPOCH: &str = "epoch.test";
+
 fn command(
+    id_text: &str,
+    command_type: CommandType,
+    arguments: CommandArguments,
+) -> Result<Command, Box<dyn Error>> {
+    command_in(OPENING_EPOCH, id_text, command_type, arguments)
+}
+
+/// One command addressed to a named stream epoch.
+///
+/// Opening a session starts a new epoch, because the products from the previous
+/// one do not belong to the new session. A client learns the new epoch from the
+/// snapshot that accompanies the transition and addresses everything after it
+/// to that epoch; a test that kept using the opening epoch would be checking
+/// the epoch guard rather than the behaviour it names.
+fn command_in(
+    epoch: &str,
     id_text: &str,
     command_type: CommandType,
     arguments: CommandArguments,
@@ -161,10 +189,21 @@ fn command(
         generated_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
         client_instance_id: id("console.1")?,
         expected_service_instance_id: id("service.test")?,
-        expected_stream_epoch: id("epoch.test")?,
+        expected_stream_epoch: id(epoch)?,
         command_type,
         arguments,
     })
+}
+
+/// The epoch the backend moved to when it opened a session.
+fn epoch_after_open(outcome: &eew_backend::CommandOutcome) -> Result<String, Box<dyn Error>> {
+    Ok(outcome
+        .snapshot
+        .as_ref()
+        .ok_or("opening a session must hand back a coherent snapshot")?
+        .stream_epoch
+        .as_str()
+        .to_owned())
 }
 
 #[test]
@@ -177,7 +216,7 @@ fn a_verified_session_opens_and_publishes_what_it_holds() -> Result<(), Box<dyn 
         "c.open",
         CommandType::OpenVerifiedReplay,
         CommandArguments {
-            session_id: Some(id(&descriptor.display().to_string())?),
+            descriptor_path: Some(descriptor.display().to_string()),
             ..CommandArguments::default()
         },
     )?)?;
@@ -202,24 +241,26 @@ fn a_verified_session_opens_and_publishes_what_it_holds() -> Result<(), Box<dyn 
     // stronger one than the material supports.
     assert_eq!(
         session.payload["evidence_class"].as_str(),
-        Some("historical_scientific_replay")
+        Some("synthetic_fault_injection")
     );
     Ok(())
 }
 
 #[test]
-fn a_viewport_over_real_records_is_bounded_and_says_what_it_is() -> Result<(), Box<dyn Error>> {
+fn a_viewport_over_synthetic_valid_records_is_bounded_and_says_what_it_is()
+-> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("viewport")?;
     let descriptor = write_session(&scratch)?;
     let mut service = service()?;
-    service.handle(&command(
+    let opened = service.handle(&command(
         "c.open",
         CommandType::OpenVerifiedReplay,
         CommandArguments {
-            session_id: Some(id(&descriptor.display().to_string())?),
+            descriptor_path: Some(descriptor.display().to_string()),
             ..CommandArguments::default()
         },
     )?)?;
+    let epoch = epoch_after_open(&opened)?;
 
     let request = WaveformViewportRequest {
         request_id: id("viewport.1")?,
@@ -233,7 +274,8 @@ fn a_viewport_over_real_records_is_bounded_and_says_what_it_is() -> Result<(), B
         )?),
         maximum_points: 120,
     };
-    let outcome = service.handle(&command(
+    let outcome = service.handle(&command_in(
+        &epoch,
         "c.viewport",
         CommandType::RequestWaveformViewport,
         CommandArguments {
@@ -270,7 +312,8 @@ fn a_viewport_over_real_records_is_bounded_and_says_what_it_is() -> Result<(), B
     assert_eq!(published.payload["units"].as_str(), Some("counts"));
 
     // Asking again revises the same product rather than creating a second.
-    let repeat = service.handle(&command(
+    let repeat = service.handle(&command_in(
+        &epoch,
         "c.viewport.2",
         CommandType::RequestWaveformViewport,
         CommandArguments {
@@ -297,16 +340,18 @@ fn a_viewport_for_a_channel_the_session_does_not_carry_is_refused() -> Result<()
     let scratch = Scratch::new("unknown")?;
     let descriptor = write_session(&scratch)?;
     let mut service = service()?;
-    service.handle(&command(
+    let opened = service.handle(&command(
         "c.open",
         CommandType::OpenVerifiedReplay,
         CommandArguments {
-            session_id: Some(id(&descriptor.display().to_string())?),
+            descriptor_path: Some(descriptor.display().to_string()),
             ..CommandArguments::default()
         },
     )?)?;
+    let epoch = epoch_after_open(&opened)?;
 
-    let outcome = service.handle(&command(
+    let outcome = service.handle(&command_in(
+        &epoch,
         "c.viewport",
         CommandType::RequestWaveformViewport,
         CommandArguments {
@@ -350,7 +395,7 @@ fn a_session_whose_file_changed_is_refused_before_anything_is_drawn() -> Result<
         "c.open",
         CommandType::OpenVerifiedReplay,
         CommandArguments {
-            session_id: Some(id(&descriptor_path.display().to_string())?),
+            descriptor_path: Some(descriptor_path.display().to_string()),
             ..CommandArguments::default()
         },
     )?)?;
@@ -367,5 +412,134 @@ fn a_session_whose_file_changed_is_refused_before_anything_is_drawn() -> Result<
     // And nothing was opened: a session that failed verification must not be
     // half-open, with some channels readable and others not.
     assert!(service.session().is_none());
+    Ok(())
+}
+
+#[test]
+fn opening_a_session_starts_a_new_stream_the_client_must_follow() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("epoch")?;
+    let descriptor = write_session(&scratch)?;
+    let mut service = service()?;
+
+    let opened = service.handle(&command(
+        "c.open",
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(descriptor.display().to_string()),
+            ..CommandArguments::default()
+        },
+    )?)?;
+    assert_eq!(opened.result.status, CommandStatus::Completed);
+
+    // The demo's products do not belong to this session, so the transition is a
+    // new stream rather than more of the old one. A delta would have asked the
+    // client to reconcile two unrelated worlds.
+    assert!(
+        opened.delta.is_none(),
+        "a session change is a discontinuity, not an increment"
+    );
+    let epoch = epoch_after_open(&opened)?;
+    assert_ne!(epoch, OPENING_EPOCH);
+
+    // Everything the console can now see came from this session. This
+    // descriptor names no external reviewed source, so the session itself is
+    // the whole of it.
+    let snapshot = opened
+        .snapshot
+        .as_ref()
+        .ok_or("a snapshot accompanies it")?;
+    let kinds: Vec<_> = snapshot
+        .products
+        .iter()
+        .map(|product| product.product_kind)
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![ProductKind::HistoricalSession],
+        "the demo's products must not survive into an archive session"
+    );
+
+    // A client that kept addressing the old epoch is refused rather than
+    // served: its commands were written against state that no longer exists.
+    let stale = service.handle(&command(
+        "c.stale",
+        CommandType::Play,
+        CommandArguments::default(),
+    )?)?;
+    assert_eq!(stale.result.status, CommandStatus::Rejected);
+
+    // The same command in the new epoch is accepted.
+    let current = service.handle(&command_in(
+        &epoch,
+        "c.current",
+        CommandType::Play,
+        CommandArguments::default(),
+    )?)?;
+    assert_eq!(current.result.status, CommandStatus::Completed);
+    Ok(())
+}
+
+#[test]
+fn an_external_reviewed_source_is_told_apart_by_its_geometry() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("external")?;
+    // A reference with an authority named for what it is and values that could
+    // not be mistaken for a catalogue entry. What is under test is the
+    // distinction, not the numbers: this system must never present someone
+    // else's reviewed answer as its own, and must never present its own as
+    // reviewed.
+    let descriptor = write_session_with(
+        &scratch,
+        Some(ExternalReference {
+            authority: "TEST-AUTHORITY".to_owned(),
+            event_id: "test.reference".to_owned(),
+            origin_unix_nanos: ORIGIN_NANOS + 3_000_000_000,
+            latitude_degrees: 12.5,
+            longitude_degrees: 34.5,
+            depth_km: 7.0,
+            magnitude: Some(4.2),
+            magnitude_scale: Some("Mw".to_owned()),
+        }),
+    )?;
+    let mut service = service()?;
+    service.handle(&command(
+        "c.open",
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(descriptor.display().to_string()),
+            ..CommandArguments::default()
+        },
+    )?)?;
+
+    let published = service
+        .store()
+        .products()
+        .into_iter()
+        .find(|product| product.product_kind == ProductKind::SourceRevision)
+        .ok_or("the external reference must be published")?;
+
+    // The geometry variant carries the distinction, not the product's name. A
+    // console that told the two apart by a naming convention would start
+    // presenting a catalogue answer as a detection the first time one changed.
+    let geometry = &published.payload["geometry"];
+    assert_eq!(
+        geometry["representation"].as_str(),
+        Some("external_reviewed_source"),
+        "an external answer must not be shaped like this system's own"
+    );
+    assert_eq!(geometry["provider"].as_str(), Some("TEST-AUTHORITY"));
+
+    // The session's evidence class travels with it. A reviewed reference does
+    // not upgrade the material it sits beside.
+    assert_eq!(
+        published.payload["evidence_class"].as_str(),
+        Some("synthetic_fault_injection")
+    );
+
+    // Final, because this system does not revise another authority's answer.
+    assert_eq!(published.lifecycle, eew_protocol::Lifecycle::Final);
+
+    // The authority's magnitude with the authority's scale. A value without its
+    // scale is a number that cannot be compared with anything.
+    assert_eq!(published.payload["magnitude"]["scale"].as_str(), Some("Mw"));
     Ok(())
 }

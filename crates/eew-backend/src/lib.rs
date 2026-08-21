@@ -17,6 +17,7 @@
 //! carries the qualification.
 
 pub mod archive;
+pub mod demo_session;
 pub mod demo_stations;
 pub mod diagnostics;
 pub mod frame;
@@ -54,12 +55,26 @@ pub enum BackendError {
     ScenarioUnavailable { part: &'static str },
     #[error("{path} could not be read: {reason}")]
     ArchiveUnreadable { path: String, reason: String },
+    #[error("verified bytes for {path} were already consumed")]
+    VerifiedBytesConsumed { path: String },
+    #[error("{path} declared {declared} but contains {observed}")]
+    ArchiveSourceMismatch {
+        path: String,
+        declared: String,
+        observed: String,
+    },
+    #[error("the verified archive contains no admitted samples for {canonical_source}")]
+    ArchiveChannelEmpty { canonical_source: String },
+    #[error("the verified historical session became invalid: {reason}")]
+    HistoricalSessionInvalid { reason: String },
     #[error("identity: {0}")]
     Identity(#[from] IdentityError),
     #[error("journal: {0}")]
     Journal(#[from] JournalError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    #[error("stream epoch generation exhausted")]
+    StreamEpochExhausted,
 }
 
 /// Builds one protocol identifier, naming the field for the error.

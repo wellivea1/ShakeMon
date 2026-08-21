@@ -15,15 +15,41 @@
 use std::{error::Error, fs, path::PathBuf};
 
 use eew_protocol::{
-    ClientHello, ClientReducer, Command, CommandResult, Delta, Limits, ProtocolErrorMessage,
-    Recovery, ReducerError, Sequence, ServerHello, Snapshot,
+    COMMAND_RESULT_SCHEMA, COMMAND_SCHEMA, ClientHello, ClientReducer, Command, CommandArguments,
+    CommandArtifact, CommandResult, CommandStatus, CommandType, Delta, Limits, LogicalMessage,
+    OpaqueId, PROTOCOL_VERSION, ProtocolErrorMessage, ProtocolTimestamp, Rate, Recovery,
+    ReducerError, Sequence, ServerHello, Sha256Hex, Snapshot, WaveformRepresentation,
+    WaveformViewportRequest,
 };
+use jsonschema::{Draft, JSONSchema};
 use serde_json::Value;
 
 fn vectors() -> Result<Value, Box<dyn Error>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../schemas/local-client/v1/conformance-vectors.json");
     Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn schema() -> Result<Value, Box<dyn Error>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/local-client/v1/protocol.schema.json");
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+fn schema_accepts(definition: &str, instance: &Value) -> Result<bool, Box<dyn Error>> {
+    let mut selected = schema()?;
+    let object = selected
+        .as_object_mut()
+        .ok_or("protocol schema is not an object")?;
+    object.insert(
+        "$ref".to_owned(),
+        Value::String(format!("#/$defs/{definition}")),
+    );
+    let compiled = JSONSchema::options()
+        .with_draft(Draft::Draft202012)
+        .compile(&selected)
+        .map_err(|error| error.to_string())?;
+    Ok(compiled.is_valid(instance))
 }
 
 /// The limits the published vectors are written against.
@@ -76,8 +102,12 @@ fn check(definition: &str, instance: &Value) -> Result<(), String> {
             .map_err(|error| error.to_string())
             .and_then(|delta| delta.validate(limits()).map_err(|error| error.to_string())),
         "command" => serde_json::from_value::<Command>(instance.clone())
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
+            .map_err(|error| error.to_string())
+            .and_then(|command| {
+                command
+                    .validate(limits())
+                    .map_err(|error| error.to_string())
+            }),
         "command_result" => serde_json::from_value::<CommandResult>(instance.clone())
             .map_err(|error| error.to_string())
             .and_then(|result| result.validate().map_err(|error| error.to_string())),
@@ -109,6 +139,12 @@ fn every_conformance_fixture_lands_on_its_expected_side() -> Result<(), Box<dyn 
             .as_bool()
             .ok_or("expected_valid is not a boolean")?;
         let outcome = check(definition, field(fixture, "instance")?);
+        let schema_valid = schema_accepts(definition, field(fixture, "instance")?)?;
+
+        assert_eq!(
+            schema_valid, expected_valid,
+            "{id} disagrees with the canonical JSON Schema"
+        );
 
         if expected_valid {
             positive += 1;
@@ -215,5 +251,199 @@ fn a_reducer_refuses_a_delta_before_it_has_a_snapshot() -> Result<(), Box<dyn Er
         reducer.apply_delta(&delta),
         Err(ReducerError::NotInitialized)
     ));
+    Ok(())
+}
+
+fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
+    Ok(OpaqueId::new("conformance", value)?)
+}
+
+fn command(
+    command_type: CommandType,
+    arguments: CommandArguments,
+) -> Result<Command, Box<dyn Error>> {
+    Ok(Command {
+        schema_version: COMMAND_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: id("message.command")?,
+        command_id: id("command.1")?,
+        generated_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+        client_instance_id: id("client.1")?,
+        expected_service_instance_id: id("service.1")?,
+        expected_stream_epoch: id("epoch.1")?,
+        command_type,
+        arguments,
+    })
+}
+
+#[test]
+fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn Error>> {
+    let empty = CommandArguments::default();
+    let commands = vec![
+        command(CommandType::Play, empty.clone())?,
+        command(CommandType::Pause, empty.clone())?,
+        command(CommandType::Reset, empty.clone())?,
+        command(CommandType::RequestResnapshot, empty.clone())?,
+        command(CommandType::Disconnect, empty.clone())?,
+        command(CommandType::ExportDiagnostics, empty.clone())?,
+        command(
+            CommandType::RequestCatchUp,
+            CommandArguments {
+                after_sequence: Some(Sequence::new(42)),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::LoadBundledScenario,
+            CommandArguments {
+                scenario_id: Some(id("bundled.demo")?),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some("C:\\sessions\\event one.json".to_owned()),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::Step,
+            CommandArguments {
+                step_duration_ns: Some(100_000_000),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::Seek,
+            CommandArguments {
+                seek_position_ns: Some(1_000_000_000),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::SetRate,
+            CommandArguments {
+                rate: Some(Rate::new(4, 1)?),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::RequestWaveformViewport,
+            CommandArguments {
+                viewport: Some(WaveformViewportRequest {
+                    request_id: id("viewport.1")?,
+                    canonical_source: "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                    representation: WaveformRepresentation::RawCounts,
+                    start_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                    end_utc: ProtocolTimestamp::parse("2026-08-20T00:00:10Z")?,
+                    maximum_points: 1_024,
+                }),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::SelectSite,
+            CommandArguments {
+                site_id: Some(id("site.demo")?),
+                ..empty
+            },
+        )?,
+    ];
+
+    for command in commands {
+        command.validate(limits())?;
+        let value = serde_json::to_value(&command)?;
+        assert!(
+            schema_accepts("command", &value)?,
+            "{:?} serialized outside the canonical schema: {value}",
+            command.command_type
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tagged_rust_wire_messages_match_the_logical_message_schema() -> Result<(), Box<dyn Error>> {
+    let vectors = vectors()?;
+    let fixtures = field(&vectors, "fixtures")?
+        .as_array()
+        .ok_or("fixtures is not an array")?;
+    let mut covered = std::collections::BTreeSet::new();
+    for fixture in fixtures {
+        if field(fixture, "expected_valid")?.as_bool() != Some(true) {
+            continue;
+        }
+        let definition = text(fixture, "definition")?;
+        let instance = field(fixture, "instance")?.clone();
+        let message = match definition {
+            "hello" => match instance.get("direction").and_then(Value::as_str) {
+                Some("client_to_server") => {
+                    LogicalMessage::ClientHello(Box::new(serde_json::from_value(instance)?))
+                }
+                Some("server_to_client") => {
+                    LogicalMessage::ServerHello(Box::new(serde_json::from_value(instance)?))
+                }
+                other => return Err(format!("unknown hello direction: {other:?}").into()),
+            },
+            "snapshot" => LogicalMessage::Snapshot(Box::new(serde_json::from_value(instance)?)),
+            "delta" => LogicalMessage::Delta(Box::new(serde_json::from_value(instance)?)),
+            "command" => LogicalMessage::Command(Box::new(serde_json::from_value(instance)?)),
+            "command_result" => {
+                LogicalMessage::CommandResult(Box::new(serde_json::from_value(instance)?))
+            }
+            "protocol_error" => {
+                LogicalMessage::ProtocolError(Box::new(serde_json::from_value(instance)?))
+            }
+            other => return Err(format!("unknown definition: {other}").into()),
+        };
+        let value = serde_json::to_value(message)?;
+        assert!(
+            schema_accepts("logical_message", &value)?,
+            "tagged Rust {definition} is outside the canonical schema: {value}"
+        );
+        covered.insert(definition);
+    }
+    assert_eq!(
+        covered,
+        std::collections::BTreeSet::from([
+            "hello",
+            "snapshot",
+            "delta",
+            "command",
+            "command_result",
+            "protocol_error",
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_rust_command_artifact_matches_the_canonical_result_schema() -> Result<(), Box<dyn Error>> {
+    let result = CommandResult {
+        schema_version: COMMAND_RESULT_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: id("message.result")?,
+        generated_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+        service_instance_id: id("service.1")?,
+        stream_epoch: id("epoch.1")?,
+        command_id: id("command.1")?,
+        status: CommandStatus::Completed,
+        resulting_sequence: Some(Sequence::new(42)),
+        error: None,
+        artifact: Some(CommandArtifact {
+            kind: "diagnostic_bundle".to_owned(),
+            id: id("diagnostic.bundle.1")?,
+            sha256: Some(Sha256Hex::parse(&"a".repeat(64))?),
+        }),
+    };
+    result.validate()?;
+    let value = serde_json::to_value(&result)?;
+    assert!(
+        schema_accepts("command_result", &value)?,
+        "the Rust artifact is outside the canonical result schema: {value}"
+    );
+    let wire = serde_json::to_value(LogicalMessage::CommandResult(Box::new(result)))?;
+    assert!(schema_accepts("logical_message", &wire)?);
     Ok(())
 }

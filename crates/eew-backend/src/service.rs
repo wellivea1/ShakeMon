@@ -9,7 +9,10 @@
 //! seek; it may not tell the service what time it is. That asymmetry is the
 //! reason a console cannot drift from the backend it is drawing.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+};
 
 use eew_protocol::{
     BackendMode, Capabilities, Change, ClockRunState, ClockState, Command, CommandResult,
@@ -57,17 +60,31 @@ pub struct CommandOutcome {
     pub result: CommandResult,
     /// The delta the command produced, when it changed anything.
     pub delta: Option<Delta>,
+    /// A new coherent stream after a discontinuous replay transition.
+    pub snapshot: Option<Snapshot>,
 }
+
+#[derive(Clone, Debug)]
+struct CompletedCommand {
+    command: Command,
+    outcome: CommandOutcome,
+}
+
+/// Completed command identities retained for idempotent retries.
+const MAX_COMPLETED_COMMANDS: usize = 4_096;
 
 /// The authoritative backend.
 pub struct BackendService {
     service_instance_id: eew_protocol::OpaqueId,
     stream_epoch: eew_protocol::OpaqueId,
+    stream_epoch_prefix: String,
+    stream_generation: u64,
     mode: BackendMode,
     producer: ProducerIdentity,
     limits: Limits,
     store: ProductStore,
     scenario: BundledScenario,
+    demo_origin: ProtocolTimestamp,
     origin: ProtocolTimestamp,
     /// Replay position, in nanoseconds from the start of the scenario.
     position_ns: u64,
@@ -75,10 +92,14 @@ pub struct BackendService {
     rate: Rate,
     /// The open historical session, when one has been verified.
     session: Option<OpenSession>,
+    /// Products present at every position in the current archive stream.
+    archive_baseline: Vec<eew_protocol::ProductEnvelope>,
     /// Command results by command id, so a retry is answered rather than rerun.
-    completed: BTreeMap<eew_protocol::OpaqueId, CommandResult>,
+    completed: BTreeMap<eew_protocol::OpaqueId, CompletedCommand>,
+    completed_order: VecDeque<eew_protocol::OpaqueId>,
     /// Commands superseded before they ran, kept so the client can be told.
     message_counter: u64,
+    pending_resnapshot: bool,
 }
 
 impl BackendService {
@@ -96,6 +117,7 @@ impl BackendService {
         limits: Limits,
     ) -> Result<Self, BackendError> {
         let service_instance_id = identity(service_instance_id)?;
+        let stream_epoch_prefix = stream_epoch.to_owned();
         let stream_epoch = identity(stream_epoch)?;
         let journal = RevisionJournal::new(
             service_instance_id.clone(),
@@ -106,18 +128,24 @@ impl BackendService {
         let mut service = Self {
             service_instance_id,
             stream_epoch,
+            stream_epoch_prefix,
+            stream_generation: 0,
             mode: BackendMode::OfflineDemo,
             producer,
             limits,
             store: ProductStore::new(journal),
             scenario,
+            demo_origin: origin,
             origin,
             position_ns: 0,
             run_state: ClockRunState::Paused,
             rate: Rate::ORIGINAL,
             session: None,
+            archive_baseline: Vec::new(),
             completed: BTreeMap::new(),
+            completed_order: VecDeque::new(),
             message_counter: 0,
+            pending_resnapshot: false,
         };
         // The state at position zero exists as soon as the scenario is loaded.
         // Advancing publishes what falls due *after* the current position, so
@@ -161,8 +189,12 @@ impl BackendService {
             product_schema_versions: vec![
                 "eew.product.service-health/1".to_owned(),
                 "eew.product.station-observation/1".to_owned(),
+                "eew.product.source-revision/1".to_owned(),
                 "eew.product.arrival-field/1".to_owned(),
                 "eew.product.ground-motion-grid/1".to_owned(),
+                crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
+                crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
+                crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
             ],
             commands: vec![
                 CommandType::LoadBundledScenario,
@@ -172,10 +204,14 @@ impl BackendService {
                 CommandType::Seek,
                 CommandType::Reset,
                 CommandType::SetRate,
+                CommandType::OpenVerifiedReplay,
+                CommandType::RequestWaveformViewport,
+                CommandType::ExportDiagnostics,
+                CommandType::RequestCatchUp,
                 CommandType::RequestResnapshot,
                 CommandType::Disconnect,
             ],
-            modes: vec![BackendMode::OfflineDemo],
+            modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
         }
     }
@@ -183,10 +219,19 @@ impl BackendService {
     /// The clock as the client should see it.
     #[must_use]
     pub fn clock(&self) -> ClockState {
+        let data_time_utc = if self.mode == BackendMode::ArchiveReplay {
+            i64::try_from(self.position_ns)
+                .ok()
+                .and_then(|position| self.origin.unix_nanos().checked_add(position))
+                .and_then(|instant| eew_domain::UtcTimestamp::from_unix_nanos(instant).ok())
+                .map(ProtocolTimestamp::from_utc)
+        } else {
+            None
+        };
         ClockState {
             state: self.run_state,
             observed_at_utc: self.origin,
-            data_time_utc: None,
+            data_time_utc,
             replay_position_ns: Some(self.position_ns),
             clock_uncertainty_ns: CLOCK_UNCERTAINTY_NS,
             rate: self.rate,
@@ -225,18 +270,22 @@ impl BackendService {
     /// Returns [`BackendError`] when a scheduled product is refused by the
     /// store, which would mean the scenario contradicts itself.
     pub fn advance_to(&mut self, position_ns: u64) -> Result<Option<Delta>, BackendError> {
-        let target = position_ns.min(crate::scenario::DURATION_NS);
+        let duration = self.replay_duration_ns();
+        let target = position_ns.min(duration);
         if target <= self.position_ns {
             return Ok(None);
         }
-        let due: Vec<_> = self
-            .scenario
-            .due_between(self.position_ns, target)
-            .into_iter()
-            .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
-            .collect();
+        let due: Vec<_> = if self.mode == BackendMode::OfflineDemo {
+            self.scenario
+                .due_between(self.position_ns, target)
+                .into_iter()
+                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.position_ns = target;
-        if self.position_ns >= crate::scenario::DURATION_NS {
+        if self.position_ns >= duration {
             // The scenario is over. Saying so is the backend's job; a console
             // that inferred it from the position would be computing time.
             self.run_state = ClockRunState::Paused;
@@ -293,13 +342,27 @@ impl BackendService {
     /// the client got wrong comes back as a rejected result, because that is
     /// information the client needs rather than a fault in the backend.
     pub fn handle(&mut self, command: &Command) -> Result<CommandOutcome, BackendError> {
+        if let Err(reason) = command.validate(self.limits) {
+            return Ok(self.reject(
+                command,
+                ErrorCategory::MalformedMessage,
+                &reason.to_string(),
+                Recoverability::RetrySameConnection,
+            ));
+        }
         // A retry of a command already answered gets the same answer. Running
         // it twice would make a doubled seek move twice as far.
         if let Some(previous) = self.completed.get(&command.command_id) {
-            return Ok(CommandOutcome {
-                result: previous.clone(),
-                delta: None,
-            });
+            return if same_command(&previous.command, command) {
+                Ok(previous.outcome.clone())
+            } else {
+                Ok(self.rejection(
+                    command,
+                    ErrorCategory::MalformedMessage,
+                    "the command identity was already used for different content",
+                    Recoverability::Fatal,
+                ))
+            };
         }
 
         if command.expected_service_instance_id != self.service_instance_id {
@@ -322,16 +385,22 @@ impl BackendService {
         let delta = match command.command_type {
             CommandType::Play => {
                 self.run_state = ClockRunState::Running;
-                None
+                Some(self.clock_delta())
             }
             CommandType::Pause => {
                 self.run_state = ClockRunState::Paused;
-                None
+                Some(self.clock_delta())
             }
             CommandType::Step => {
+                // The run state is left alone. A step says how far to move,
+                // not whether the clock is running: the console's animation is
+                // a step every frame, and a step that paused would stop the
+                // replay it was asked to advance. Reaching the end still
+                // pauses, because that is the replay ending rather than the
+                // step deciding. A user taking manual control pauses first.
                 let step = command.arguments.step_duration_ns.unwrap_or(1_000_000_000);
-                self.run_state = ClockRunState::Paused;
                 self.advance_to(self.position_ns.saturating_add(step))?
+                    .or_else(|| Some(self.clock_delta()))
             }
             CommandType::Seek => {
                 let Some(position) = command.arguments.seek_position_ns else {
@@ -342,9 +411,13 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
-                self.seek_to(position)?
+                let delta = self.seek_to(position)?;
+                self.with_clock_if_continuous(delta)
             }
-            CommandType::Reset => self.seek_to(0)?,
+            CommandType::Reset => {
+                let delta = self.seek_to(0)?;
+                self.with_clock_if_continuous(delta)
+            }
             CommandType::SetRate => {
                 let Some(rate) = command.arguments.rate else {
                     return Ok(self.reject(
@@ -363,15 +436,43 @@ impl BackendService {
                     ));
                 }
                 self.rate = rate;
+                Some(self.clock_delta())
+            }
+            CommandType::LoadBundledScenario => {
+                self.mode = BackendMode::OfflineDemo;
+                self.session = None;
+                self.archive_baseline.clear();
+                self.origin = self.demo_origin;
+                self.reset_stream(0)?;
                 None
             }
-            CommandType::LoadBundledScenario => self.seek_to(0)?,
+            CommandType::RequestCatchUp => {
+                let Some(after) = command.arguments.after_sequence else {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::MalformedMessage,
+                        "catch-up requires the client's applied sequence",
+                        Recoverability::RetrySameConnection,
+                    ));
+                };
+                match self.catch_up(after) {
+                    Ok(delta) => delta,
+                    Err(reason) => {
+                        return Ok(self.reject(
+                            command,
+                            ErrorCategory::SequenceGap,
+                            &reason,
+                            Recoverability::RequestResnapshot,
+                        ));
+                    }
+                }
+            }
             // Answered by the connection rather than the state machine: a
             // resnapshot is a message, not a mutation, and disconnecting is
             // not something the store has an opinion about.
             CommandType::RequestResnapshot | CommandType::Disconnect => None,
             CommandType::OpenVerifiedReplay => {
-                let Some(path) = command.arguments.session_id.as_ref() else {
+                let Some(path) = command.arguments.descriptor_path.as_ref() else {
                     return Ok(self.reject(
                         command,
                         ErrorCategory::CommandRejected,
@@ -379,7 +480,7 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
-                match self.open_session(Path::new(path.as_str())) {
+                match self.open_session(Path::new(path)) {
                     Ok(delta) => delta,
                     // A refused session is information the user needs -- which
                     // file, and what was wrong with it -- not a backend fault.
@@ -442,10 +543,19 @@ impl BackendService {
             }
         };
 
+        let snapshot = if std::mem::take(&mut self.pending_resnapshot) {
+            Some(self.snapshot())
+        } else {
+            None
+        };
         let result = self.completed_result(command, delta.as_ref().map(|delta| delta.sequence));
-        self.completed
-            .insert(command.command_id.clone(), result.clone());
-        Ok(CommandOutcome { result, delta })
+        let outcome = CommandOutcome {
+            result,
+            delta,
+            snapshot,
+        };
+        self.remember(command, &outcome);
+        Ok(outcome)
     }
 
     /// Moves the replay position, republishing from the start when going back.
@@ -456,15 +566,141 @@ impl BackendService {
     /// everything scheduled at or before it. The store's idempotency makes
     /// that cost nothing when the products are already held.
     fn seek_to(&mut self, position_ns: u64) -> Result<Option<Delta>, BackendError> {
-        let target = position_ns.min(crate::scenario::DURATION_NS);
-        let due: Vec<_> = self
-            .scenario
-            .due_through(target)
-            .into_iter()
-            .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
-            .collect();
+        let target = position_ns.min(self.replay_duration_ns());
+        if target < self.position_ns {
+            self.reset_stream(target)?;
+            return Ok(None);
+        }
+        let due: Vec<_> = if self.mode == BackendMode::OfflineDemo {
+            self.scenario
+                .due_through(target)
+                .into_iter()
+                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.position_ns = target;
         self.publish(due)
+    }
+
+    fn reset_stream(&mut self, position_ns: u64) -> Result<(), BackendError> {
+        self.stream_generation = self
+            .stream_generation
+            .checked_add(1)
+            .ok_or(BackendError::StreamEpochExhausted)?;
+        let next_epoch = identity(&format!(
+            "{}.{}",
+            self.stream_epoch_prefix, self.stream_generation
+        ))?;
+        let journal = RevisionJournal::new(
+            self.service_instance_id.clone(),
+            next_epoch.clone(),
+            self.limits.journal_capacity as usize,
+        )?;
+        let mut next_store = ProductStore::new(journal);
+        let target = position_ns.min(self.replay_duration_ns());
+        if self.mode == BackendMode::OfflineDemo {
+            for scheduled in self.scenario.due_through(target) {
+                next_store.apply(scheduled.operation, scheduled.envelope.clone())?;
+            }
+        } else {
+            for envelope in &self.archive_baseline {
+                next_store.apply(Operation::Upsert, envelope.clone())?;
+            }
+        }
+        self.stream_epoch = next_epoch;
+        self.store = next_store;
+        self.position_ns = target;
+        self.run_state = ClockRunState::Paused;
+        self.completed.clear();
+        self.completed_order.clear();
+        self.pending_resnapshot = true;
+        Ok(())
+    }
+
+    fn replay_duration_ns(&self) -> u64 {
+        self.session
+            .as_ref()
+            .map_or(crate::scenario::DURATION_NS, |open| {
+                let descriptor = open.verified.descriptor();
+                u64::try_from(
+                    descriptor
+                        .end_exclusive_unix_nanos
+                        .saturating_sub(descriptor.start_unix_nanos),
+                )
+                .unwrap_or(u64::MAX)
+            })
+    }
+
+    fn catch_up(&mut self, after: Sequence) -> Result<Option<Delta>, String> {
+        let (sequence, changes) = {
+            let entries = self
+                .store
+                .journal()
+                .entries_after(after)
+                .map_err(|error| error.to_string())?;
+            if entries.len() > self.limits.maximum_delta_changes as usize {
+                return Err(format!(
+                    "catch-up needs {} changes, over the {} change limit",
+                    entries.len(),
+                    self.limits.maximum_delta_changes
+                ));
+            }
+            let sequence = entries.last().map_or(after, |entry| entry.sequence);
+            let changes = entries
+                .into_iter()
+                .map(|entry| Change {
+                    operation: entry.operation,
+                    product: entry.product.clone(),
+                })
+                .collect::<Vec<_>>();
+            (sequence, changes)
+        };
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let message_id = self.next_message_id("catch-up");
+        Ok(Some(Delta {
+            schema_version: DELTA_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            message_id,
+            generated_utc: self.origin,
+            service_instance_id: self.service_instance_id.clone(),
+            stream_epoch: self.stream_epoch.clone(),
+            previous_sequence: after,
+            sequence,
+            clock: self.clock(),
+            coalesced: false,
+            coalesced_from_sequence: None,
+            changes,
+        }))
+    }
+
+    fn clock_delta(&mut self) -> Delta {
+        let sequence = self.store.sequence();
+        Delta {
+            schema_version: DELTA_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            message_id: self.next_message_id("clock"),
+            generated_utc: self.origin,
+            service_instance_id: self.service_instance_id.clone(),
+            stream_epoch: self.stream_epoch.clone(),
+            previous_sequence: sequence,
+            sequence,
+            clock: self.clock(),
+            coalesced: false,
+            coalesced_from_sequence: None,
+            changes: Vec::new(),
+        }
+    }
+
+    fn with_clock_if_continuous(&mut self, delta: Option<Delta>) -> Option<Delta> {
+        if self.pending_resnapshot {
+            None
+        } else {
+            delta.or_else(|| Some(self.clock_delta()))
+        }
     }
 
     /// The open session, when one has been verified.
@@ -479,17 +715,20 @@ impl BackendService {
     /// error type because it goes straight to a user: what they need is which
     /// file and what was wrong with it, not a variant to match on.
     fn open_session(&mut self, path: &Path) -> Result<Option<Delta>, String> {
-        let verified =
+        let mut verified =
             crate::historical::verify_file_path(path).map_err(|error| error.to_string())?;
-        let archive = crate::archive::read_session(&verified).map_err(|error| error.to_string())?;
+        let archive =
+            crate::archive::read_session(&mut verified).map_err(|error| error.to_string())?;
 
         let descriptor = verified.descriptor().clone();
+        let (session_start, _) = verified.span().map_err(|error| error.to_string())?;
+        let session_origin = ProtocolTimestamp::from_utc(session_start);
         // The session is published as a product so a console can show what is
         // open, what it was verified against, and what it actually held --
         // including the records that would not admit.
         let envelope = crate::scenario::session_envelope(
             &self.producer,
-            self.origin,
+            session_origin,
             &descriptor,
             archive.records_read(),
             archive.refused_count(),
@@ -506,7 +745,7 @@ impl BackendService {
                 Operation::Upsert,
                 crate::scenario::external_reference_envelope(
                     &self.producer,
-                    self.origin,
+                    session_origin,
                     reference,
                     &descriptor.evidence_class,
                 )
@@ -514,9 +753,17 @@ impl BackendService {
             ));
         }
 
+        let archive_baseline = batch
+            .into_iter()
+            .map(|(_operation, envelope)| envelope)
+            .collect();
         self.mode = BackendMode::ArchiveReplay;
         self.session = Some(OpenSession { verified, archive });
-        self.publish(batch).map_err(|error| error.to_string())
+        self.archive_baseline = archive_baseline;
+        self.origin = session_origin;
+        self.rate = Rate::ORIGINAL;
+        self.reset_stream(0).map_err(|error| error.to_string())?;
+        Ok(None)
     }
 
     /// Builds one bounded viewport from the open session.
@@ -531,6 +778,17 @@ impl BackendService {
         let Some(session) = &self.session else {
             return Err("no historical session is open".to_owned());
         };
+        if request.representation != crate::waveform::Representation::RawCounts {
+            return Err(format!(
+                "{:?} is unavailable; this archive exposes admitted raw counts only",
+                request.representation
+            ));
+        }
+        let (session_start, session_end) =
+            session.verified.span().map_err(|error| error.to_string())?;
+        if request.start_utc < session_start || request.end_exclusive_utc > session_end {
+            return Err("the requested viewport lies outside the verified session span".to_owned());
+        }
         let runs = session.archive.runs_for(&request.canonical_source);
         if runs.is_empty() {
             // Named channels that hold nothing are refused by session
@@ -621,6 +879,18 @@ impl BackendService {
         message: &str,
         recoverability: Recoverability,
     ) -> CommandOutcome {
+        let outcome = self.rejection(command, category, message, recoverability);
+        self.remember(command, &outcome);
+        outcome
+    }
+
+    fn rejection(
+        &mut self,
+        command: &Command,
+        category: ErrorCategory,
+        message: &str,
+        recoverability: Recoverability,
+    ) -> CommandOutcome {
         let message_id = self.next_message_id("result");
         let result = CommandResult {
             schema_version: eew_protocol::COMMAND_RESULT_SCHEMA.to_owned(),
@@ -640,13 +910,26 @@ impl BackendService {
             }),
             artifact: None,
         };
-        // Recorded like any other answer: a client that retries a rejected
-        // command deserves the same rejection, not a second evaluation.
-        self.completed
-            .insert(command.command_id.clone(), result.clone());
         CommandOutcome {
             result,
             delta: None,
+            snapshot: None,
+        }
+    }
+
+    fn remember(&mut self, command: &Command, outcome: &CommandOutcome) {
+        self.completed_order.push_back(command.command_id.clone());
+        self.completed.insert(
+            command.command_id.clone(),
+            CompletedCommand {
+                command: command.clone(),
+                outcome: outcome.clone(),
+            },
+        );
+        while self.completed_order.len() > MAX_COMPLETED_COMMANDS {
+            if let Some(expired) = self.completed_order.pop_front() {
+                self.completed.remove(&expired);
+            }
         }
     }
 
@@ -691,9 +974,20 @@ impl BackendService {
     }
 }
 
+fn same_command(left: &Command, right: &Command) -> bool {
+    left.schema_version == right.schema_version
+        && left.protocol_version == right.protocol_version
+        && left.command_id == right.command_id
+        && left.client_instance_id == right.client_instance_id
+        && left.expected_service_instance_id == right.expected_service_instance_id
+        && left.expected_stream_epoch == right.expected_stream_epoch
+        && left.command_type == right.command_type
+        && left.arguments == right.arguments
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BackendService, CLOCK_UNCERTAINTY_NS, QUALIFICATION};
+    use super::{BackendService, CLOCK_UNCERTAINTY_NS, MAX_COMPLETED_COMMANDS, QUALIFICATION};
     use crate::{
         identity,
         scenario::DURATION_NS,
@@ -701,7 +995,7 @@ mod tests {
     };
     use eew_protocol::{
         COMMAND_SCHEMA, ClientReducer, ClockRunState, Command, CommandArguments, CommandStatus,
-        CommandType, ErrorCategory, PROTOCOL_VERSION, Rate,
+        CommandType, ErrorCategory, PROTOCOL_VERSION, Rate, Recoverability, Sequence,
     };
 
     fn service() -> BackendService {
@@ -795,19 +1089,167 @@ mod tests {
                 ..CommandArguments::default()
             },
         );
-        service.handle(&step).expect("handled");
+        let first = service.handle(&step).expect("handled");
         let after_first = service.position_ns();
         assert_eq!(after_first, 2_000_000_000);
 
         // The same command id again, as a client would resend after a timeout.
         let repeat = service.handle(&step).expect("handled");
         assert_eq!(repeat.result.status, CommandStatus::Completed);
-        assert!(repeat.delta.is_none());
+        assert_eq!(repeat, first, "a retry receives the same complete outcome");
         assert_eq!(
             service.position_ns(),
             after_first,
             "a resent step must not step again"
         );
+    }
+
+    #[test]
+    fn stepping_does_not_stop_a_running_replay() {
+        let mut service = service();
+        service
+            .handle(&command(
+                "c.play",
+                CommandType::Play,
+                CommandArguments::default(),
+            ))
+            .expect("handled");
+        assert_eq!(service.run_state(), ClockRunState::Running);
+
+        // The console advances a running replay by stepping once per frame. A
+        // step that paused would stop the replay after a single frame, which is
+        // exactly what it looked like: the clock moved 0.07 s and stopped.
+        service
+            .handle(&command(
+                "c.tick",
+                CommandType::Step,
+                CommandArguments {
+                    step_duration_ns: Some(16_000_000),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(service.run_state(), ClockRunState::Running);
+        assert_eq!(service.position_ns(), 16_000_000);
+    }
+
+    #[test]
+    fn reaching_the_end_pauses_even_though_a_step_does_not() {
+        let mut service = service();
+        service
+            .handle(&command(
+                "c.play",
+                CommandType::Play,
+                CommandArguments::default(),
+            ))
+            .expect("handled");
+        service
+            .handle(&command(
+                "c.tick",
+                CommandType::Step,
+                CommandArguments {
+                    step_duration_ns: Some(DURATION_NS),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+
+        // The replay ending is the backend's to know, and it says so rather
+        // than leaving a console stepping past the end for ever.
+        assert_eq!(service.position_ns(), DURATION_NS);
+        assert_eq!(service.run_state(), ClockRunState::Paused);
+    }
+
+    #[test]
+    fn reusing_a_command_id_for_different_content_is_rejected() {
+        let mut service = service();
+        let play = command("c.same", CommandType::Play, CommandArguments::default());
+        let pause = command("c.same", CommandType::Pause, CommandArguments::default());
+        assert_eq!(
+            service.handle(&play).expect("handled").result.status,
+            CommandStatus::Completed
+        );
+        let conflicting = service.handle(&pause).expect("handled");
+        assert_eq!(conflicting.result.status, CommandStatus::Rejected);
+        assert_eq!(
+            conflicting.result.error.expect("reason").category,
+            ErrorCategory::MalformedMessage
+        );
+        assert_eq!(service.run_state(), ClockRunState::Running);
+    }
+
+    #[test]
+    fn completed_command_deduplication_is_bounded() {
+        let mut service = service();
+        for index in 0..=MAX_COMPLETED_COMMANDS {
+            let command = command(
+                &format!("c.pause.{index}"),
+                CommandType::Pause,
+                CommandArguments::default(),
+            );
+            service.handle(&command).expect("handled");
+        }
+        assert_eq!(service.completed.len(), MAX_COMPLETED_COMMANDS);
+        assert_eq!(service.completed_order.len(), MAX_COMPLETED_COMMANDS);
+        assert!(
+            !service
+                .completed
+                .contains_key(&identity("c.pause.0").expect("valid"))
+        );
+    }
+
+    #[test]
+    fn catch_up_replays_retained_changes_without_mutating_the_journal() {
+        let mut service = service();
+        let opening = service.sequence();
+        service.advance_to(DURATION_NS).expect("advanced");
+        let final_sequence = service.sequence();
+
+        let outcome = service
+            .handle(&command(
+                "c.catch-up",
+                CommandType::RequestCatchUp,
+                CommandArguments {
+                    after_sequence: Some(opening),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        let delta = outcome.delta.expect("retained changes");
+        assert_eq!(delta.previous_sequence, opening);
+        assert_eq!(delta.sequence, final_sequence);
+        assert_eq!(service.sequence(), final_sequence);
+        assert!(!delta.changes.is_empty());
+    }
+
+    #[test]
+    fn catch_up_outside_retention_requests_a_resnapshot() {
+        let mut constrained = limits();
+        constrained.journal_capacity = 2;
+        let mut service = BackendService::new(
+            "service.demo.1",
+            "epoch.demo.1",
+            producer(),
+            origin(),
+            constrained,
+        )
+        .expect("service");
+        service.advance_to(DURATION_NS).expect("advanced");
+
+        let outcome = service
+            .handle(&command(
+                "c.catch-up",
+                CommandType::RequestCatchUp,
+                CommandArguments {
+                    after_sequence: Some(Sequence::ORIGIN),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(outcome.result.status, CommandStatus::Rejected);
+        let error = outcome.result.error.expect("typed recovery");
+        assert_eq!(error.category, ErrorCategory::SequenceGap);
+        assert_eq!(error.recoverability, Recoverability::RequestResnapshot);
     }
 
     #[test]
@@ -985,13 +1427,12 @@ mod tests {
     }
 
     #[test]
-    fn a_backwards_seek_re_establishes_state_without_unmaking_history() {
+    fn a_backwards_seek_starts_a_new_coherent_stream_without_future_products() {
         let mut service = service();
         service.advance_to(DURATION_NS).expect("advanced");
-        let at_end = service.sequence();
-        let products_at_end = service.store().products().len();
+        let epoch_at_end = service.store().journal().stream_epoch().clone();
 
-        service
+        let outcome = service
             .handle(&command(
                 "c.rewind",
                 CommandType::Seek,
@@ -1003,9 +1444,16 @@ mod tests {
             .expect("handled");
 
         assert_eq!(service.position_ns(), 0);
-        // The journal did not go backwards, and the products already held were
-        // not republished: the store's idempotency absorbs the re-establish.
-        assert_eq!(service.sequence(), at_end);
-        assert_eq!(service.store().products().len(), products_at_end);
+        assert!(outcome.delta.is_none());
+        let snapshot = outcome.snapshot.expect("a discontinuity resnapshots");
+        assert_ne!(snapshot.stream_epoch, epoch_at_end);
+        assert!(
+            snapshot
+                .products
+                .iter()
+                .all(|product| product.product_kind != eew_protocol::ProductKind::SourceRevision),
+            "a product scheduled in the future must not survive a rewind"
+        );
+        assert_eq!(snapshot.sequence, service.sequence());
     }
 }

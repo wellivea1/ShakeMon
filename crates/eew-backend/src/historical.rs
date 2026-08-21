@@ -12,7 +12,9 @@
 //! something, and they have no way to know which part was real.
 
 use std::{
+    collections::BTreeSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -28,6 +30,14 @@ pub const HISTORICAL_SESSION_SCHEMA: &str = "eew.historical-session/1";
 /// A bound on work the caller can ask for. A day of 100 Hz data for one channel
 /// is a few megabytes; this allows two orders of magnitude more.
 pub const MAX_REFERENCED_FILE_BYTES: u64 = 1_073_741_824;
+/// Maximum descriptor size before JSON parsing.
+pub const MAX_SESSION_DESCRIPTOR_BYTES: u64 = 1_048_576;
+/// Maximum references retained by one session.
+pub const MAX_REFERENCED_FILES: usize = 256;
+/// Maximum verified bytes retained between verification and admission.
+pub const MAX_TOTAL_REFERENCED_BYTES: u64 = 536_870_912;
+/// Maximum channels named by one descriptor.
+pub const MAX_SESSION_CHANNELS: usize = 1_024;
 
 /// What a referenced file is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,6 +53,7 @@ pub enum ReferenceKind {
 
 /// One file the session depends on.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileReference {
     pub kind: ReferenceKind,
     /// Where the file is, on the machine opening the session.
@@ -60,6 +71,7 @@ pub struct FileReference {
 
 /// A user-supplied historical session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoricalSession {
     pub schema_version: String,
     /// Stable identity for this session.
@@ -88,6 +100,7 @@ pub struct HistoricalSession {
 
 /// A reviewed catalogue entry supplied by the user.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExternalReference {
     /// The authority that reviewed it.
     pub authority: String,
@@ -117,6 +130,12 @@ pub enum SessionError {
     NoChannels,
     #[error("the session names no files")]
     NoFiles,
+    #[error("the session names {observed} files, over the {maximum} file limit")]
+    TooManyFiles { observed: usize, maximum: usize },
+    #[error("the session names {observed} channels, over the {maximum} channel limit")]
+    TooManyChannels { observed: usize, maximum: usize },
+    #[error("evidence class {observed} is not supported by this archive descriptor")]
+    UnsupportedEvidenceClass { observed: String },
     #[error("the session span ends at or before it starts")]
     EmptySpan,
     #[error("the session span is outside the supported instant range")]
@@ -129,6 +148,18 @@ pub enum SessionError {
         observed: u64,
         maximum: u64,
     },
+    #[error("verified references total {observed} bytes, over the {maximum} byte limit")]
+    TotalFilesTooLarge { observed: u64, maximum: u64 },
+    #[error("the session repeats referenced path {path}")]
+    DuplicateFile { path: PathBuf },
+    #[error("the session repeats channel {canonical_source}")]
+    DuplicateChannel { canonical_source: String },
+    #[error("{path} has an invalid SHA-256 digest: {reason}")]
+    InvalidDigest { path: PathBuf, reason: &'static str },
+    #[error("waveform reference {path} must name exactly one canonical source")]
+    WaveformWithoutSource { path: PathBuf },
+    #[error("non-waveform reference {path} must not claim a canonical source")]
+    UnexpectedFileSource { path: PathBuf },
     #[error("{path} could not be read: {reason}")]
     UnreadableFile { path: PathBuf, reason: String },
     #[error("{path} hashes to {observed}, not the {expected} the session names")]
@@ -144,6 +175,12 @@ pub enum SessionError {
     },
     #[error("the session names no station metadata")]
     NoMetadata,
+    #[error("the session descriptor {path} is {observed} bytes, over the {maximum} byte limit")]
+    DescriptorTooLarge {
+        path: PathBuf,
+        observed: u64,
+        maximum: u64,
+    },
 }
 
 /// A session whose every reference has been checked.
@@ -162,6 +199,7 @@ pub struct VerifiedSession {
 pub struct VerifiedFile {
     pub reference: FileReference,
     pub size_bytes: u64,
+    verified_bytes: Option<Vec<u8>>,
 }
 
 impl VerifiedSession {
@@ -173,6 +211,10 @@ impl VerifiedSession {
     #[must_use]
     pub fn files(&self) -> &[VerifiedFile] {
         &self.verified
+    }
+
+    pub(crate) fn files_mut(&mut self) -> &mut [VerifiedFile] {
+        &mut self.verified
     }
 
     /// The session span as validated timestamps.
@@ -202,6 +244,12 @@ impl VerifiedSession {
     }
 }
 
+impl VerifiedFile {
+    pub(crate) fn take_verified_bytes(&mut self) -> Option<Vec<u8>> {
+        self.verified_bytes.take()
+    }
+}
+
 /// Reads and verifies a session descriptor.
 ///
 /// # Errors
@@ -221,6 +269,26 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     if descriptor.files.is_empty() {
         return Err(SessionError::NoFiles);
     }
+    if descriptor.files.len() > MAX_REFERENCED_FILES {
+        return Err(SessionError::TooManyFiles {
+            observed: descriptor.files.len(),
+            maximum: MAX_REFERENCED_FILES,
+        });
+    }
+    if descriptor.channels.len() > MAX_SESSION_CHANNELS {
+        return Err(SessionError::TooManyChannels {
+            observed: descriptor.channels.len(),
+            maximum: MAX_SESSION_CHANNELS,
+        });
+    }
+    if !matches!(
+        descriptor.evidence_class.as_str(),
+        "historical_scientific_replay" | "synthetic_fault_injection"
+    ) {
+        return Err(SessionError::UnsupportedEvidenceClass {
+            observed: descriptor.evidence_class.clone(),
+        });
+    }
     if descriptor.end_exclusive_unix_nanos <= descriptor.start_unix_nanos {
         return Err(SessionError::EmptySpan);
     }
@@ -228,6 +296,42 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
         .map_err(|_| SessionError::SpanOutOfRange)?;
     UtcTimestamp::from_unix_nanos(descriptor.end_exclusive_unix_nanos)
         .map_err(|_| SessionError::SpanOutOfRange)?;
+
+    let mut channel_set = BTreeSet::new();
+    for source in &descriptor.channels {
+        if !channel_set.insert(source.clone()) {
+            return Err(SessionError::DuplicateChannel {
+                canonical_source: source.clone(),
+            });
+        }
+    }
+    let mut path_set = BTreeSet::new();
+    for reference in &descriptor.files {
+        if !path_set.insert(reference.path.clone()) {
+            return Err(SessionError::DuplicateFile {
+                path: reference.path.clone(),
+            });
+        }
+        eew_protocol::Sha256Hex::parse(&reference.sha256).map_err(|reason| {
+            SessionError::InvalidDigest {
+                path: reference.path.clone(),
+                reason,
+            }
+        })?;
+        match (reference.kind, reference.canonical_source.as_ref()) {
+            (ReferenceKind::WaveformObject, None) => {
+                return Err(SessionError::WaveformWithoutSource {
+                    path: reference.path.clone(),
+                });
+            }
+            (ReferenceKind::StationMetadata | ReferenceKind::CaptureReceipt, Some(_)) => {
+                return Err(SessionError::UnexpectedFileSource {
+                    path: reference.path.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
 
     // Metadata is required. Waveforms without the instrument response that
     // produced them are counts of an unknown thing.
@@ -254,8 +358,17 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     }
 
     let mut verified = Vec::with_capacity(descriptor.files.len());
+    let mut total_bytes = 0_u64;
     for reference in &descriptor.files {
-        verified.push(verify_file(reference)?);
+        let file = verify_file(reference)?;
+        total_bytes = total_bytes.saturating_add(file.size_bytes);
+        if total_bytes > MAX_TOTAL_REFERENCED_BYTES {
+            return Err(SessionError::TotalFilesTooLarge {
+                observed: total_bytes,
+                maximum: MAX_TOTAL_REFERENCED_BYTES,
+            });
+        }
+        verified.push(file);
     }
     Ok(VerifiedSession {
         descriptor,
@@ -270,15 +383,35 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
 /// Returns [`SessionError`] when the descriptor cannot be read, is not the
 /// expected schema, or fails verification.
 pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
-    let text = fs::read_to_string(path).map_err(|error| SessionError::UnreadableFile {
+    let metadata = fs::metadata(path).map_err(|_| SessionError::MissingFile {
         path: path.to_path_buf(),
-        reason: error.to_string(),
     })?;
-    let descriptor: HistoricalSession =
-        serde_json::from_str(&text).map_err(|error| SessionError::UnreadableFile {
+    if metadata.len() > MAX_SESSION_DESCRIPTOR_BYTES {
+        return Err(SessionError::DescriptorTooLarge {
+            path: path.to_path_buf(),
+            observed: metadata.len(),
+            maximum: MAX_SESSION_DESCRIPTOR_BYTES,
+        });
+    }
+    let bytes = read_bounded(path, MAX_SESSION_DESCRIPTOR_BYTES)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SESSION_DESCRIPTOR_BYTES {
+        return Err(SessionError::DescriptorTooLarge {
+            path: path.to_path_buf(),
+            observed: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            maximum: MAX_SESSION_DESCRIPTOR_BYTES,
+        });
+    }
+    let mut descriptor: HistoricalSession =
+        serde_json::from_slice(&bytes).map_err(|error| SessionError::UnreadableFile {
             path: path.to_path_buf(),
             reason: error.to_string(),
         })?;
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    for reference in &mut descriptor.files {
+        if reference.path.is_relative() {
+            reference.path = base.join(&reference.path);
+        }
+    }
     verify(descriptor)
 }
 
@@ -294,12 +427,17 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
             maximum: MAX_REFERENCED_FILE_BYTES,
         });
     }
-    let bytes = fs::read(&reference.path).map_err(|error| SessionError::UnreadableFile {
-        path: reference.path.clone(),
-        reason: error.to_string(),
-    })?;
+    let bytes = read_bounded(&reference.path, MAX_REFERENCED_FILE_BYTES)?;
+    let observed_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if observed_size > MAX_REFERENCED_FILE_BYTES {
+        return Err(SessionError::FileTooLarge {
+            path: reference.path.clone(),
+            observed: observed_size,
+            maximum: MAX_REFERENCED_FILE_BYTES,
+        });
+    }
     let observed = hex(&Sha256::digest(&bytes));
-    if observed != reference.sha256.to_lowercase() {
+    if observed != reference.sha256 {
         return Err(SessionError::ContentChanged {
             path: reference.path.clone(),
             expected: reference.sha256.clone(),
@@ -308,8 +446,24 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
     }
     Ok(VerifiedFile {
         reference: reference.clone(),
-        size_bytes,
+        size_bytes: observed_size,
+        verified_bytes: Some(bytes),
     })
+}
+
+fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, SessionError> {
+    let file = fs::File::open(path).map_err(|error| SessionError::UnreadableFile {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(maximum.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| SessionError::UnreadableFile {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+    Ok(bytes)
 }
 
 fn hex(bytes: &[u8]) -> String {

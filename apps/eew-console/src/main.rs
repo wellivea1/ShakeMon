@@ -212,6 +212,19 @@ fn nanos(seconds: f64) -> u64 {
     (seconds.clamp(0.0, SECONDS_PER_HOUR) * 1.0e9).round() as u64
 }
 
+/// Whole nanoseconds back to seconds, bounded.
+///
+/// The inverse of [`nanos`], and bounded the same way: a descriptor naming a
+/// span longer than the transport can draw is clamped rather than allowed to
+/// size a scrubber nobody can use.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the span is clamped to a drawable range before conversion"
+)]
+fn seconds(nanoseconds: i64) -> f64 {
+    (nanoseconds.max(0) as f64 / 1.0e9).clamp(0.0, SECONDS_PER_HOUR)
+}
+
 /// How many output columns a window of `width` pixels can show.
 ///
 /// One column per pixel, bounded by what the backend will answer. Asking for
@@ -235,10 +248,12 @@ fn nanos_points(width: f32) -> u32 {
 /// this process would have to learn and then keep in step with.
 const SECONDS_PER_HOUR: f64 = 3_600.0;
 
-/// The span the transport scrubber covers, in seconds.
+/// The span the transport scrubber covers when the bundled demo is loaded.
 ///
-/// Presentation only. The backend owns where the replay actually ends, and the
-/// scrubber's extent is a control affordance rather than a claim about it.
+/// The demo's own length. An open session names its span instead: a scrubber
+/// that showed forty seconds for a twenty-second session would put the end of
+/// the data in the middle of the bar, and a reader would take the empty half
+/// for missing records.
 const REPLAY_WINDOW_S: f64 = 40.0;
 
 /// A session descriptor named on the command line, if one was.
@@ -371,6 +386,24 @@ impl Console {
         self.backend.position_s().unwrap_or(0.0)
     }
 
+    /// How long the loaded replay runs, in seconds.
+    ///
+    /// Taken from the open session's own span rather than assumed. The backend
+    /// clamps the position to the same span, so a scrubber sized from anything
+    /// else would stop moving before its end and leave a reader wondering which
+    /// of the two was wrong.
+    fn replay_duration_s(&self) -> f64 {
+        self.projected
+            .session()
+            .and_then(|session| {
+                let start = session.get("start_unix_nanos")?.as_i64()?;
+                let end = session.get("end_exclusive_unix_nanos")?.as_i64()?;
+                let span = end.checked_sub(start)?;
+                (span > 0).then(|| seconds(span))
+            })
+            .unwrap_or(REPLAY_WINDOW_S)
+    }
+
     /// Builds the current inspection, preferring a held target over a hover.
     fn inspection(&self) -> Option<Inspection> {
         let focus = match (self.pinned, self.hovered) {
@@ -397,6 +430,13 @@ impl Console {
         let step_ns = nanos(delta_s.abs());
         if step_ns == 0 {
             return;
+        }
+        // Reaching for a step control is taking manual control, so the clock
+        // stops first. The step itself does not pause: the animation below
+        // advances by stepping every frame, and a step that paused would stop
+        // the replay it was asked to advance.
+        if self.backend.is_playing() {
+            self.client.request(client::Request::Pause);
         }
         if delta_s >= 0.0 {
             self.client.request(client::Request::StepForward(step_ns));
@@ -528,7 +568,12 @@ impl eframe::App for Console {
             client::Connection::CatchingUp | client::Connection::Resnapshotting
         ) && !self.recovery_requested
         {
-            self.client.request(client::Request::Resnapshot);
+            let request = if matches!(self.backend.connection, client::Connection::CatchingUp) {
+                client::Request::CatchUp(self.backend.sequence)
+            } else {
+                client::Request::Resnapshot
+            };
+            self.client.request(request);
             self.recovery_requested = true;
             ctx.request_repaint();
         }
@@ -659,13 +704,14 @@ impl Console {
                         )
                     },
                 );
+                let duration_s = self.replay_duration_s();
                 let mut scrub_s = self.clock_s();
                 let event = panels::transport(
                     ui,
                     panels::Transport {
                         clock_s: &mut scrub_s,
                         playing: self.backend.is_playing(),
-                        duration_s: REPLAY_WINDOW_S,
+                        duration_s,
                         caption: &caption,
                     },
                 );

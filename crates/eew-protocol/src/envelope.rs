@@ -100,10 +100,26 @@ impl Operation {
             Self::Expire => Some(Lifecycle::Expired),
         }
     }
+
+    /// Whether an envelope lifecycle is compatible with this operation.
+    ///
+    /// `upsert` may introduce an active product or an already-final external
+    /// fact. It may never manufacture a cancellation or expiry for an identity
+    /// that did not previously exist.
+    #[must_use]
+    pub const fn permits_lifecycle(self, lifecycle: Lifecycle) -> bool {
+        match self {
+            Self::Upsert => matches!(lifecycle, Lifecycle::Active | Lifecycle::Final),
+            Self::Finalize => matches!(lifecycle, Lifecycle::Final),
+            Self::Cancel => matches!(lifecycle, Lifecycle::Cancelled),
+            Self::Expire => matches!(lifecycle, Lifecycle::Expired),
+        }
+    }
 }
 
 /// The build a product came from.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildIdentity {
     pub build_id: OpaqueId,
     pub commit_sha: String,
@@ -114,6 +130,7 @@ pub struct BuildIdentity {
 
 /// Which component, from which build and configuration, produced a product.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProducerIdentity {
     pub component: String,
     pub build: BuildIdentity,
@@ -142,6 +159,7 @@ pub enum LineageKind {
 
 /// One input a product was derived from.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LineageReference {
     pub kind: LineageKind,
     pub id: OpaqueId,
@@ -156,6 +174,7 @@ pub struct LineageReference {
 /// implementations that assume different rules will disagree about identical
 /// products without either being able to see why.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonicalContent {
     pub canonicalization: String,
     pub sha256: Sha256Hex,
@@ -167,8 +186,13 @@ pub const CANONICALIZATION: &str = "eew.canonical-json/1";
 /// Longest accepted status reason.
 pub const MAX_STATUS_REASON_BYTES: usize = 512;
 
+/// Wire bounds for build identity text, shared with the canonical schema.
+pub const MAX_BUILD_VERSION_BYTES: usize = 64;
+pub const MAX_BUILD_TARGET_BYTES: usize = 128;
+
 /// One product, as it travels between backend and client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProductEnvelope {
     pub schema_version: String,
     pub product_id: OpaqueId,
@@ -205,8 +229,62 @@ pub enum EnvelopeError {
     StatusReasonTooLong { observed: usize, maximum: usize },
     #[error("canonicalization {observed} is not supported")]
     UnsupportedCanonicalization { observed: String },
+    #[error("build commit SHA must be exactly 40 lowercase hexadecimal characters")]
+    InvalidCommitSha,
+    #[error("build {field} is {observed} bytes, outside 1..={maximum}")]
+    InvalidBuildText {
+        field: &'static str,
+        observed: usize,
+        maximum: usize,
+    },
     #[error("identity: {0}")]
     Identity(#[from] IdentityError),
+}
+
+impl BuildIdentity {
+    /// Checks the build fields that JSON Schema constrains beyond their Rust
+    /// representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvelopeError`] when this identity would serialize outside
+    /// the canonical local-client schema.
+    pub fn validate(&self) -> Result<(), EnvelopeError> {
+        if self.commit_sha.len() != 40
+            || !self
+                .commit_sha
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return Err(EnvelopeError::InvalidCommitSha);
+        }
+        for (field, value, maximum) in [
+            ("version", self.version.as_str(), MAX_BUILD_VERSION_BYTES),
+            ("target", self.target.as_str(), MAX_BUILD_TARGET_BYTES),
+        ] {
+            if value.is_empty() || value.len() > maximum {
+                return Err(EnvelopeError::InvalidBuildText {
+                    field,
+                    observed: value.len(),
+                    maximum,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ProducerIdentity {
+    /// Checks the producer fields against their language-neutral wire bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvelopeError`] when the component or build identity is not
+    /// representable by the canonical schema.
+    pub fn validate(&self) -> Result<(), EnvelopeError> {
+        OpaqueId::new("producer component", &self.component)?;
+        self.build.validate()
+    }
 }
 
 impl ProductEnvelope {
@@ -225,6 +303,7 @@ impl ProductEnvelope {
                 observed: self.schema_version.clone(),
             });
         }
+        self.producer.validate()?;
         if let Some(expiry) = self.expiry_utc
             && expiry < self.effective_utc
         {
@@ -264,7 +343,8 @@ impl ProductEnvelope {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lifecycle, Operation, ProductKind};
+    use super::{BuildIdentity, EnvelopeError, Lifecycle, Operation, ProductKind};
+    use crate::OpaqueId;
 
     #[test]
     fn only_an_active_product_accepts_a_further_revision() {
@@ -310,5 +390,22 @@ mod tests {
         assert_eq!(parsed, ProductKind::HistoricalSession);
         // An unknown kind is refused, not mapped onto a neighbour.
         assert!(serde_json::from_str::<ProductKind>("\"tsunami_forecast\"").is_err());
+    }
+
+    #[test]
+    fn a_build_identity_uses_the_schema_commit_shape() {
+        let mut build = BuildIdentity {
+            build_id: OpaqueId::new("test", "build.test").expect("valid"),
+            commit_sha: "0".repeat(40),
+            version: "0.1.0".to_owned(),
+            target: "x86_64-pc-windows-msvc".to_owned(),
+            dirty: false,
+        };
+        assert!(build.validate().is_ok());
+
+        build.commit_sha = "unknown".to_owned();
+        assert_eq!(build.validate(), Err(EnvelopeError::InvalidCommitSha));
+        build.commit_sha = "A".repeat(40);
+        assert_eq!(build.validate(), Err(EnvelopeError::InvalidCommitSha));
     }
 }

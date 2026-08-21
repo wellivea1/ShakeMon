@@ -30,9 +30,6 @@ pub struct RedactedFile {
     /// codes, campaign names, and people's names all end up in filenames.
     pub extension: String,
     pub size_bytes: u64,
-    /// The digest the session named. Already public in the descriptor, and it
-    /// is what makes a report reproducible against the same material.
-    pub sha256: String,
 }
 
 /// A bundle safe to attach to a report.
@@ -64,25 +61,18 @@ pub struct DiagnosticBundle {
 /// The open session as a diagnostic may describe it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RedactedSession {
-    pub session_id: String,
     pub evidence_class: String,
-    pub provider: String,
-    pub endpoint: String,
     pub start_unix_nanos: i64,
     pub end_exclusive_unix_nanos: i64,
     pub channel_count: usize,
     pub files: Vec<RedactedFile>,
     pub records_read: usize,
     pub records_refused: usize,
-    /// Why records were refused, by reason.
-    ///
-    /// The reasons are this project's own error text, not provider content.
-    pub refusal_reasons: Vec<(String, usize)>,
 }
 
 /// What this bundle promises about itself.
 pub const REDACTION_STATEMENT: &str = "no waveform samples, no station metadata, no credentials, \
-     no user names, no filesystem paths";
+     no user names, no filesystem paths, no provider endpoints, no user-supplied identifiers";
 
 /// Builds a redacted bundle from the backend's current state.
 #[must_use]
@@ -100,10 +90,7 @@ pub fn bundle(service: &BackendService) -> DiagnosticBundle {
     let session = service.session().map(|open| {
         let descriptor = open.verified.descriptor();
         RedactedSession {
-            session_id: descriptor.session_id.clone(),
             evidence_class: descriptor.evidence_class.clone(),
-            provider: descriptor.provider.clone(),
-            endpoint: descriptor.endpoint.clone(),
             start_unix_nanos: descriptor.start_unix_nanos,
             end_exclusive_unix_nanos: descriptor.end_exclusive_unix_nanos,
             // The count, not the names. A channel list is a station list, and a
@@ -117,17 +104,10 @@ pub fn bundle(service: &BackendService) -> DiagnosticBundle {
                     kind: file.reference.kind,
                     extension: extension_of(&file.reference.path),
                     size_bytes: file.size_bytes,
-                    sha256: file.reference.sha256.clone(),
                 })
                 .collect(),
             records_read: open.archive.records_read(),
             records_refused: open.archive.refused_count(),
-            refusal_reasons: open
-                .archive
-                .refused()
-                .iter()
-                .map(|(reason, count)| (reason.clone(), *count))
-                .collect(),
         }
     });
 

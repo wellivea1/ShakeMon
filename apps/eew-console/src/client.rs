@@ -12,13 +12,14 @@
 //! and never blocks.
 
 use std::{
+    process,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, Sender, TryRecvError, channel},
+        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
@@ -27,6 +28,20 @@ use eew_protocol::{
     CommandArguments, CommandStatus, CommandType, Limits, LogicalMessage, OpaqueId,
     PROTOCOL_VERSION, ProtocolTimestamp, Recovery, ReducerState,
 };
+use tokio::io::AsyncRead;
+
+/// User requests waiting for the connection worker.
+const REQUEST_CAPACITY: usize = 64;
+/// Decoded backend frames waiting for the connection worker.
+const INCOMING_CAPACITY: usize = 8;
+/// Requests drained per pass, so a resize storm cannot starve backend replies.
+const REQUEST_BURST: usize = 16;
+
+#[derive(Debug)]
+struct QueuedRequest {
+    id: u64,
+    request: Request,
+}
 
 /// How the console describes its relationship with the backend.
 ///
@@ -92,6 +107,8 @@ pub enum Request {
     Reset,
     /// Ask for a fresh coherent snapshot after a gap.
     Resnapshot,
+    /// Ask for journal entries after this applied sequence.
+    CatchUp(u64),
     /// Ask the backend to verify and open a session descriptor.
     ///
     /// The path travels to the backend rather than the file's contents: the
@@ -203,9 +220,9 @@ const fn as_f64(value: u64) -> f64 {
 /// The console's half of the connection.
 pub struct BackendClient {
     view: Arc<Mutex<BackendView>>,
-    requests: Sender<Request>,
+    requests: SyncSender<QueuedRequest>,
     /// Counts requests, so each command carries a distinct identity.
-    issued: Arc<AtomicU64>,
+    issued: AtomicU64,
 }
 
 impl BackendClient {
@@ -217,13 +234,13 @@ impl BackendClient {
     #[must_use]
     pub fn connect(endpoint: String) -> Self {
         let view = Arc::new(Mutex::new(BackendView::default()));
-        let (requests, incoming) = channel();
-        let issued = Arc::new(AtomicU64::new(0));
+        let (requests, incoming) = sync_channel(REQUEST_CAPACITY);
+        let issued = AtomicU64::new(0);
         let worker_view = Arc::clone(&view);
-        let worker_issued = Arc::clone(&issued);
+        let client_instance_id = new_client_instance_id();
         thread::Builder::new()
             .name("eew-console-backend".to_owned())
-            .spawn(move || run_worker(&endpoint, &worker_view, &incoming, &worker_issued))
+            .spawn(move || run_worker(&endpoint, &worker_view, &incoming, &client_instance_id))
             .map_or_else(
                 |error| {
                     set_failed(
@@ -254,9 +271,22 @@ impl BackendClient {
     /// Never blocks and never fails visibly: a request that cannot be queued
     /// means the connection is gone, which the view already says.
     pub fn request(&self, request: Request) {
-        self.issued.fetch_add(1, Ordering::Relaxed);
-        if self.requests.send(request).is_err() {
-            set_failed(&self.view, "the backend connection is gone".to_owned());
+        let id = self
+            .issued
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        match self.requests.try_send(QueuedRequest { id, request }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                if let Ok(mut view) = self.view.lock() {
+                    view.last_command_error = Some(format!(
+                        "the bounded backend request queue is full ({REQUEST_CAPACITY})"
+                    ));
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                set_failed(&self.view, "the backend connection is gone".to_owned());
+            }
         }
     }
 }
@@ -271,8 +301,8 @@ fn set_failed(view: &Arc<Mutex<BackendView>>, detail: String) {
 fn run_worker(
     endpoint: &str,
     view: &Arc<Mutex<BackendView>>,
-    requests: &Receiver<Request>,
-    issued: &Arc<AtomicU64>,
+    requests: &Receiver<QueuedRequest>,
+    client_instance_id: &str,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -286,18 +316,10 @@ fn run_worker(
     };
     runtime.block_on(async {
         loop {
-            match session(endpoint, view, requests, issued).await {
+            match session(endpoint, view, requests, client_instance_id).await {
                 Ok(()) => {}
                 Err(detail) => {
-                    if let Ok(mut view) = view.lock() {
-                        // The last coherent view is kept and frozen. Discarding
-                        // it would leave an operator with nothing to read at the
-                        // moment they most need to know what was true.
-                        view.connection = Connection::Disconnected {
-                            since: Instant::now(),
-                        };
-                        let _ = detail;
-                    }
+                    record_session_loss(view, detail);
                 }
             }
             // Reconnect, rather than leaving the console dark. Bounded so a
@@ -307,20 +329,45 @@ fn run_worker(
     });
 }
 
+fn record_session_loss(view: &Arc<Mutex<BackendView>>, detail: String) {
+    if let Ok(mut view) = view.lock() {
+        // The last coherent view is kept and frozen. Discarding it would leave
+        // an operator with nothing to read at the moment they most need to know
+        // what was true. A protocol incompatibility is also preserved: calling
+        // it a routine disconnect would hide the action the operator needs.
+        if !matches!(
+            view.connection,
+            Connection::Incompatible { .. } | Connection::BackendFailed { .. }
+        ) {
+            view.connection = Connection::Disconnected {
+                since: Instant::now(),
+            };
+        }
+        view.pending_commands = 0;
+        if view.last_command_error.is_none() {
+            view.last_command_error = Some(detail);
+        }
+    }
+}
+
 /// One connection, from handshake to loss.
 async fn session(
     endpoint: &str,
     view: &Arc<Mutex<BackendView>>,
-    requests: &Receiver<Request>,
-    issued: &Arc<AtomicU64>,
+    requests: &Receiver<QueuedRequest>,
+    client_instance_id: &str,
 ) -> Result<(), String> {
     let mut stream = connect_stream(endpoint).await?;
+    if let Ok(mut view) = view.lock() {
+        view.connection = Connection::Connecting;
+        view.pending_commands = 0;
+    }
     let mut reducer = ClientReducer::new(client_limits());
 
     let hello = client_hello(
-        "console.1",
+        client_instance_id,
         console_build(),
-        ProtocolTimestamp::parse("2026-08-20T00:00:00Z").map_err(|error| error.to_string())?,
+        now_timestamp()?,
         u64::from(DEFAULT_MAX_FRAME_BYTES),
     )
     .map_err(|error| error.to_string())?;
@@ -335,8 +382,9 @@ async fn session(
     let server: LogicalMessage = read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES)
         .await
         .map_err(|error| error.to_string())?;
-    let (service_instance_id, stream_epoch) = match server {
+    let (service_instance_id, mut stream_epoch) = match server {
         LogicalMessage::ServerHello(hello) => {
+            hello.validate().map_err(|error| error.to_string())?;
             if hello.selected_protocol_version != PROTOCOL_VERSION {
                 let detail = format!(
                     "the backend selected {}, which this console does not speak",
@@ -363,46 +411,82 @@ async fn session(
         _ => return Err("the backend did not begin with a hello".to_owned()),
     };
 
-    loop {
-        // Anything the user asked for since the last pass, sent before waiting
-        // on the backend so a control never appears to do nothing.
-        while let Some(request) = next_request(requests)? {
-            let command = build_command(
-                request,
-                issued.load(Ordering::Relaxed),
+    let (reader, mut writer) = tokio::io::split(stream);
+    let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(INCOMING_CAPACITY);
+    let reader_task = tokio::spawn(read_pump(reader, incoming_tx));
+
+    let outcome = 'connection: loop {
+        // A bounded burst of user requests before waiting on the backend. The
+        // burst cap prevents a resize storm from starving replies indefinitely.
+        for _ in 0..REQUEST_BURST {
+            let Some(queued) = (match next_request(requests) {
+                Ok(queued) => queued,
+                Err(error) => break 'connection Err(error),
+            }) else {
+                break;
+            };
+            let command = match build_command(
+                queued.request,
+                queued.id,
                 &service_instance_id,
                 &stream_epoch,
-            )?;
-            write_frame(
-                &mut stream,
+                client_instance_id,
+            ) {
+                Ok(command) => command,
+                Err(error) => break 'connection Err(error),
+            };
+            if let Err(error) = write_frame(
+                &mut writer,
                 &LogicalMessage::Command(Box::new(command)),
                 DEFAULT_MAX_FRAME_BYTES,
             )
             .await
-            .map_err(|error| error.to_string())?;
+            {
+                break 'connection Err(error.to_string());
+            }
             if let Ok(mut view) = view.lock() {
                 view.pending_commands = view.pending_commands.saturating_add(1);
             }
         }
 
-        let message: LogicalMessage = match tokio::time::timeout(
-            Duration::from_millis(50),
-            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES),
-        )
-        .await
-        {
-            // Nothing arrived in this window. That is ordinary: the backend
-            // only speaks when something changed.
-            Err(_elapsed) => continue,
-            Ok(Ok(message)) => message,
-            Ok(Err(error)) => return Err(error.to_string()),
+        let message = tokio::select! {
+            message = incoming_rx.recv() => match message {
+                Some(Ok(message)) => message,
+                Some(Err(error)) => break Err(error),
+                None => break Err("the backend reader stopped".to_owned()),
+            },
+            () = tokio::time::sleep(Duration::from_millis(10)) => continue,
         };
 
-        apply(message, &mut reducer, view, &service_instance_id)?;
+        if let LogicalMessage::Snapshot(snapshot) = &message {
+            stream_epoch = snapshot.stream_epoch.clone();
+        }
+        if let Err(error) = apply(message, &mut reducer, view, &service_instance_id) {
+            break Err(error);
+        }
+    };
+    reader_task.abort();
+    outcome
+}
+
+async fn read_pump<R>(
+    mut reader: R,
+    incoming: tokio::sync::mpsc::Sender<Result<LogicalMessage, String>>,
+) where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let message = read_frame(&mut reader, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .map_err(|error| error.to_string());
+        let finished = message.is_err();
+        if incoming.send(message).await.is_err() || finished {
+            return;
+        }
     }
 }
 
-fn next_request(requests: &Receiver<Request>) -> Result<Option<Request>, String> {
+fn next_request(requests: &Receiver<QueuedRequest>) -> Result<Option<QueuedRequest>, String> {
     match requests.try_recv() {
         Ok(request) => Ok(Some(request)),
         Err(TryRecvError::Empty) => Ok(None),
@@ -452,23 +536,79 @@ fn apply(
             }
         },
         LogicalMessage::CommandResult(result) => {
+            result.validate().map_err(|error| error.to_string())?;
+            if result.service_instance_id != *service_instance_id {
+                return Err("a command result came from a different service instance".to_owned());
+            }
+            if reducer
+                .stream_epoch()
+                .is_some_and(|epoch| *epoch != result.stream_epoch)
+            {
+                return Err("a command result came from a different stream epoch".to_owned());
+            }
             let failed = matches!(
                 result.status,
                 CommandStatus::Rejected | CommandStatus::Failed
             );
             let detail = result.error.as_ref().map(|error| error.message.clone());
+            let recoverability = result.error.as_ref().map(|error| error.recoverability);
             publish(view, reducer, service_instance_id, |view| {
                 view.pending_commands = view.pending_commands.saturating_sub(1);
                 if failed {
                     view.last_command_error = detail;
                 }
+                view.connection = match recoverability {
+                    Some(eew_protocol::Recoverability::RequestResnapshot) => {
+                        Connection::Resnapshotting
+                    }
+                    Some(eew_protocol::Recoverability::Reconnect) => Connection::Disconnected {
+                        since: Instant::now(),
+                    },
+                    Some(eew_protocol::Recoverability::Fatal) => Connection::Incompatible {
+                        detail: view
+                            .last_command_error
+                            .clone()
+                            .unwrap_or_else(|| "the backend reported a fatal error".to_owned()),
+                    },
+                    Some(eew_protocol::Recoverability::RetrySameConnection) | None => {
+                        view.connection.clone()
+                    }
+                };
             });
+            if matches!(
+                recoverability,
+                Some(eew_protocol::Recoverability::Reconnect | eew_protocol::Recoverability::Fatal)
+            ) {
+                return Err("the backend required the connection to end".to_owned());
+            }
         }
         LogicalMessage::ProtocolError(error) => {
             let detail = error.error.message.clone();
+            if error
+                .service_instance_id
+                .as_ref()
+                .is_some_and(|observed| observed != service_instance_id)
+            {
+                return Err("a protocol error came from a different service instance".to_owned());
+            }
+            let recoverability = error.error.recoverability;
             publish(view, reducer, service_instance_id, |view| {
-                view.last_command_error = Some(detail);
+                view.last_command_error = Some(detail.clone());
+                view.connection = match recoverability {
+                    eew_protocol::Recoverability::RetrySameConnection => view.connection.clone(),
+                    eew_protocol::Recoverability::RequestResnapshot => Connection::Resnapshotting,
+                    eew_protocol::Recoverability::Reconnect => Connection::Disconnected {
+                        since: Instant::now(),
+                    },
+                    eew_protocol::Recoverability::Fatal => Connection::Incompatible { detail },
+                };
             });
+            if matches!(
+                recoverability,
+                eew_protocol::Recoverability::Reconnect | eew_protocol::Recoverability::Fatal
+            ) {
+                return Err("the backend required the connection to end".to_owned());
+            }
         }
         LogicalMessage::ClientHello(_)
         | LogicalMessage::ServerHello(_)
@@ -504,6 +644,7 @@ fn build_command(
     counter: u64,
     service_instance_id: &OpaqueId,
     stream_epoch: &OpaqueId,
+    client_instance_id: &str,
 ) -> Result<Command, String> {
     let identity = |value: String| {
         OpaqueId::new("console identifier", value).map_err(|error| error.to_string())
@@ -527,10 +668,17 @@ fn build_command(
         ),
         Request::Reset => (CommandType::Reset, CommandArguments::default()),
         Request::Resnapshot => (CommandType::RequestResnapshot, CommandArguments::default()),
+        Request::CatchUp(after) => (
+            CommandType::RequestCatchUp,
+            CommandArguments {
+                after_sequence: Some(eew_protocol::Sequence::new(after)),
+                ..CommandArguments::default()
+            },
+        ),
         Request::OpenSession(path) => (
             CommandType::OpenVerifiedReplay,
             CommandArguments {
-                session_id: Some(identity(path)?),
+                descriptor_path: Some(path),
                 ..CommandArguments::default()
             },
         ),
@@ -559,14 +707,31 @@ fn build_command(
         protocol_version: PROTOCOL_VERSION.to_owned(),
         message_id: identity(format!("message.console.{counter}"))?,
         command_id: identity(format!("command.console.{counter}"))?,
-        generated_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")
-            .map_err(|error| error.to_string())?,
-        client_instance_id: identity("console.1".to_owned())?,
+        generated_utc: now_timestamp()?,
+        client_instance_id: identity(client_instance_id.to_owned())?,
         expected_service_instance_id: service_instance_id.clone(),
         expected_stream_epoch: stream_epoch.clone(),
         command_type,
         arguments,
     })
+}
+
+fn now_timestamp() -> Result<ProtocolTimestamp, String> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("the host UTC clock is before 1970: {error}"))?;
+    let nanos = i64::try_from(elapsed.as_nanos())
+        .map_err(|_| "the host UTC clock is outside the supported range".to_owned())?;
+    timestamp(nanos)
+}
+
+fn new_client_instance_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("console.{}.{}.{}", process::id(), nanos, nonce)
 }
 
 /// A protocol timestamp from whole nanoseconds.
@@ -587,16 +752,25 @@ const fn client_limits() -> Limits {
 }
 
 fn console_build() -> BuildIdentity {
+    let (commit_sha, dirty) = build_commit_identity();
     BuildIdentity {
         build_id: OpaqueId::new("build_id", format!("build.{}", env!("CARGO_PKG_VERSION")))
             .unwrap_or_else(|_| fallback_identity()),
-        commit_sha: option_env!("EEW_COMMIT_SHA")
-            .unwrap_or("unknown")
-            .to_owned(),
+        commit_sha,
         version: env!("CARGO_PKG_VERSION").to_owned(),
         target: std::env::consts::ARCH.to_owned(),
-        dirty: false,
+        dirty,
     }
+}
+
+fn build_commit_identity() -> (String, bool) {
+    let commit = option_env!("EEW_COMMIT_SHA").filter(|value| {
+        value.len() == 40
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    });
+    commit.map_or_else(|| ("0".repeat(40), true), |value| (value.to_owned(), false))
 }
 
 /// A build identity that always exists, so a hello is never unsendable.
@@ -628,9 +802,18 @@ async fn connect_stream(endpoint: &str) -> Result<tokio::net::UnixStream, String
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendView, Connection, as_f64};
-    use eew_protocol::{ClockRunState, ClockState, ProtocolTimestamp, Rate};
-    use std::time::Instant;
+    use super::{
+        BackendClient, BackendView, Connection, Request, as_f64, build_command, console_build,
+        read_pump, record_session_loss,
+    };
+    use eew_protocol::{
+        ClockRunState, ClockState, CommandType, LogicalMessage, OpaqueId, ProtocolTimestamp, Rate,
+    };
+    use std::{
+        sync::{Arc, Mutex, atomic::AtomicU64, mpsc::sync_channel},
+        time::Instant,
+    };
+    use tokio::io::AsyncWriteExt;
 
     fn clock(state: ClockRunState, position_ns: u64, uncertainty_ns: u64) -> ClockState {
         ClockState {
@@ -726,5 +909,96 @@ mod tests {
     fn whole_and_fractional_seconds_convert_exactly() {
         assert!((as_f64(40) - 40.0).abs() < f64::EPSILON);
         assert!((as_f64(0) - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn queued_requests_get_distinct_command_identities() {
+        let service = OpaqueId::new("test", "service.1").expect("valid");
+        let epoch = OpaqueId::new("test", "epoch.1").expect("valid");
+        let first =
+            build_command(Request::Play, 1, &service, &epoch, "console.test").expect("command");
+        let second =
+            build_command(Request::Pause, 2, &service, &epoch, "console.test").expect("command");
+        assert_ne!(first.command_id, second.command_id);
+        assert_ne!(first.message_id, second.message_id);
+        assert_eq!(first.command_type, CommandType::Play);
+        assert_eq!(second.command_type, CommandType::Pause);
+    }
+
+    #[test]
+    fn the_runtime_build_identity_is_valid_on_an_unstamped_local_build() {
+        assert!(console_build().validate().is_ok());
+    }
+
+    #[test]
+    fn a_session_loss_does_not_hide_a_protocol_incompatibility() {
+        let view = Arc::new(Mutex::new(BackendView {
+            connection: Connection::Incompatible {
+                detail: "unsupported protocol".to_owned(),
+            },
+            pending_commands: 3,
+            ..BackendView::default()
+        }));
+        record_session_loss(&view, "connection closed".to_owned());
+        let view = view.lock().expect("view");
+        assert!(matches!(view.connection, Connection::Incompatible { .. }));
+        assert_eq!(view.pending_commands, 0);
+    }
+
+    #[test]
+    fn the_gui_request_queue_is_bounded_and_reports_saturation() {
+        let (requests, incoming) = sync_channel(1);
+        let view = Arc::new(Mutex::new(BackendView::default()));
+        let client = BackendClient {
+            view: Arc::clone(&view),
+            requests,
+            issued: AtomicU64::new(0),
+        };
+        client.request(Request::Play);
+        client.request(Request::Pause);
+
+        let queued = incoming.try_recv().expect("the first request is retained");
+        assert_eq!(queued.id, 1);
+        assert!(matches!(queued.request, Request::Play));
+        let detail = view
+            .lock()
+            .expect("view")
+            .last_command_error
+            .clone()
+            .expect("saturation is visible");
+        assert!(detail.contains("bounded backend request queue is full"));
+    }
+
+    #[tokio::test]
+    async fn fragmented_frames_survive_delays_longer_than_the_old_poll_timeout() {
+        let service = OpaqueId::new("test", "service.1").expect("valid");
+        let epoch = OpaqueId::new("test", "epoch.1").expect("valid");
+        let message = LogicalMessage::Command(Box::new(
+            build_command(Request::Play, 1, &service, &epoch, "console.test").expect("command"),
+        ));
+        let body = serde_json::to_vec(&message).expect("serializable");
+        let mut frame = u32::try_from(body.len())
+            .expect("small frame")
+            .to_be_bytes()
+            .to_vec();
+        frame.extend_from_slice(&body);
+
+        let (mut writer, reader) = tokio::io::duplex(1 << 16);
+        let (incoming, mut received) = tokio::sync::mpsc::channel(1);
+        let pump = tokio::spawn(read_pump(reader, incoming));
+        writer.write_all(&frame[..2]).await.expect("partial header");
+        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+        writer
+            .write_all(&frame[2..])
+            .await
+            .expect("remaining frame");
+
+        let decoded = tokio::time::timeout(std::time::Duration::from_secs(1), received.recv())
+            .await
+            .expect("reader made progress")
+            .expect("reader remained attached")
+            .expect("frame decoded");
+        assert_eq!(decoded, message);
+        pump.abort();
     }
 }

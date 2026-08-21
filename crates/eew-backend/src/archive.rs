@@ -9,13 +9,13 @@
 //! `physical_scaled` that was actually counts would be a silent unit change of
 //! exactly the kind this project refuses. What is offered is what was admitted.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::collections::BTreeMap;
 
 use eew_ingest::{MiniSeedLimits, MiniSeedSamples, admit_miniseed};
 
 use crate::{
     BackendError,
-    historical::{ReferenceKind, VerifiedSession},
+    historical::{ReferenceKind, VerifiedFile, VerifiedSession},
     waveform::SampleRun,
 };
 
@@ -80,23 +80,48 @@ impl ArchiveRead {
 /// Returns [`BackendError`] when a referenced file cannot be read. A record
 /// that will not admit is counted rather than fatal: one bad record in a day of
 /// data should not cost the day.
-pub fn read_session(session: &VerifiedSession) -> Result<ArchiveRead, BackendError> {
+pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, BackendError> {
+    let (session_start, session_end) =
+        session
+            .span()
+            .map_err(|error| BackendError::HistoricalSessionInvalid {
+                reason: error.to_string(),
+            })?;
+    let declared_channels = session.descriptor().channels.clone();
     let mut read = ArchiveRead::default();
-    for file in session.files() {
-        if file.reference.kind != ReferenceKind::WaveformObject {
-            continue;
+    for file in session.files_mut() {
+        let bytes =
+            file.take_verified_bytes()
+                .ok_or_else(|| BackendError::VerifiedBytesConsumed {
+                    path: file.reference.path.display().to_string(),
+                })?;
+        if file.reference.kind == ReferenceKind::WaveformObject {
+            read_object(file, &bytes, session_start, session_end, &mut read)?;
         }
-        read_object(&file.reference.path, &mut read)?;
+    }
+    for canonical_source in declared_channels {
+        if read.runs_for(&canonical_source).is_empty() {
+            return Err(BackendError::ArchiveChannelEmpty { canonical_source });
+        }
     }
     Ok(read)
 }
 
-fn read_object(path: &Path, read: &mut ArchiveRead) -> Result<(), BackendError> {
-    let bytes = fs::read(path).map_err(|error| BackendError::ArchiveUnreadable {
-        path: path.display().to_string(),
-        reason: error.to_string(),
+fn read_object(
+    file: &VerifiedFile,
+    bytes: &[u8],
+    session_start: eew_domain::UtcTimestamp,
+    session_end: eew_domain::UtcTimestamp,
+    read: &mut ArchiveRead,
+) -> Result<(), BackendError> {
+    let declared_source = file.reference.canonical_source.as_deref().ok_or_else(|| {
+        BackendError::ArchiveSourceMismatch {
+            path: file.reference.path.display().to_string(),
+            declared: "no canonical source".to_owned(),
+            observed: "waveform bytes".to_owned(),
+        }
     })?;
-    let mut walker = eew_core::ArchiveRecordWalker::new(&bytes);
+    let mut walker = eew_core::ArchiveRecordWalker::new(bytes);
     let mut taken = 0_usize;
     while let Some(next) = walker.next_record() {
         if taken >= MAX_RECORDS_PER_OBJECT {
@@ -119,16 +144,31 @@ fn read_object(path: &Path, read: &mut ArchiveRead) -> Result<(), BackendError> 
         match admit_miniseed(record_bytes, MiniSeedLimits::default()) {
             Ok(admitted) => {
                 let source = admitted.source().source().canonical().to_owned();
+                if source != declared_source {
+                    return Err(BackendError::ArchiveSourceMismatch {
+                        path: file.reference.path.display().to_string(),
+                        declared: declared_source.to_owned(),
+                        observed: source,
+                    });
+                }
                 let values = counts_of(admitted.samples());
                 if values.is_empty() {
                     continue;
                 }
-                read.records_read += 1;
-                read.runs.entry(source).or_default().push(SampleRun {
+                let run = SampleRun {
                     start_utc: admitted.start_time_utc(),
                     sample_rate_hz: admitted.effective_sample_rate_hz(),
                     values,
-                });
+                };
+                if run.start_utc >= session_end
+                    || run
+                        .end_exclusive_nanos()
+                        .is_some_and(|end| end <= session_start.unix_nanos())
+                {
+                    continue;
+                }
+                read.records_read += 1;
+                read.runs.entry(source).or_default().push(run);
             }
             Err(error) => {
                 *read.refused.entry(error.to_string()).or_default() += 1;

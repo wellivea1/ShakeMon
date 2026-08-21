@@ -49,6 +49,7 @@
               "request_waveform_viewport",
               "select_site",
               "export_diagnostics",
+              "request_catch_up",
               "request_resnapshot",
               "disconnect"
             ],
@@ -203,6 +204,25 @@
             {
               "properties": {
                 "arguments": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "after_sequence": {
+                      "$ref": "#/$defs/sequence"
+                    }
+                  },
+                  "required": [
+                    "after_sequence"
+                  ],
+                  "type": "object"
+                },
+                "command_type": {
+                  "const": "request_catch_up"
+                }
+              }
+            },
+            {
+              "properties": {
+                "arguments": {
                   "maxProperties": 0,
                   "type": "object"
                 },
@@ -235,12 +255,14 @@
                 "arguments": {
                   "additionalProperties": false,
                   "properties": {
-                    "replay_reference_id": {
-                      "$ref": "#/$defs/opaque_id"
+                    "descriptor_path": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
                     }
                   },
                   "required": [
-                    "replay_reference_id"
+                    "descriptor_path"
                   ],
                   "type": "object"
                 },
@@ -254,17 +276,14 @@
                 "arguments": {
                   "additionalProperties": false,
                   "properties": {
-                    "delta_ns": {
+                    "step_duration_ns": {
                       "maximum": 9007199254740991,
-                      "minimum": -9007199254740991,
-                      "not": {
-                        "const": 0
-                      },
+                      "minimum": 1,
                       "type": "integer"
                     }
                   },
                   "required": [
-                    "delta_ns"
+                    "step_duration_ns"
                   ],
                   "type": "object"
                 },
@@ -278,12 +297,12 @@
                 "arguments": {
                   "additionalProperties": false,
                   "properties": {
-                    "position_ns": {
+                    "seek_position_ns": {
                       "$ref": "#/$defs/nonnegative_duration_ns"
                     }
                   },
                   "required": [
-                    "position_ns"
+                    "seek_position_ns"
                   ],
                   "type": "object"
                 },
@@ -316,42 +335,50 @@
                 "arguments": {
                   "additionalProperties": false,
                   "properties": {
-                    "components": {
-                      "items": {
-                        "maxLength": 16,
-                        "minLength": 1,
-                        "type": "string"
+                    "viewport": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "canonical_source": {
+                          "maxLength": 300,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "end_utc": {
+                          "$ref": "#/$defs/utc_timestamp"
+                        },
+                        "maximum_points": {
+                          "maximum": 262144,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "request_id": {
+                          "$ref": "#/$defs/opaque_id"
+                        },
+                        "representation": {
+                          "enum": [
+                            "raw_counts",
+                            "physical_scaled",
+                            "response_corrected"
+                          ],
+                          "type": "string"
+                        },
+                        "start_utc": {
+                          "$ref": "#/$defs/utc_timestamp"
+                        }
                       },
-                      "maxItems": 8,
-                      "minItems": 1,
-                      "type": "array",
-                      "uniqueItems": true
-                    },
-                    "end_utc": {
-                      "$ref": "#/$defs/utc_timestamp"
-                    },
-                    "pixel_width": {
-                      "maximum": 16384,
-                      "minimum": 1,
-                      "type": "integer"
-                    },
-                    "request_id": {
-                      "$ref": "#/$defs/opaque_id"
-                    },
-                    "start_utc": {
-                      "$ref": "#/$defs/utc_timestamp"
-                    },
-                    "station_id": {
-                      "$ref": "#/$defs/opaque_id"
+                      "required": [
+                        "request_id",
+                        "canonical_source",
+                        "representation",
+                        "start_utc",
+                        "end_utc",
+                        "maximum_points"
+                      ],
+                      "type": "object"
                     }
                   },
                   "required": [
-                    "request_id",
-                    "station_id",
-                    "start_utc",
-                    "end_utc",
-                    "pixel_width",
-                    "components"
+                    "viewport"
                   ],
                   "type": "object"
                 },
@@ -382,19 +409,7 @@
             {
               "properties": {
                 "arguments": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "include_waveform_excerpts": {
-                      "const": false
-                    },
-                    "redaction_profile": {
-                      "const": "default_redacted"
-                    }
-                  },
-                  "required": [
-                    "redaction_profile",
-                    "include_waveform_excerpts"
-                  ],
+                  "maxProperties": 0,
                   "type": "object"
                 },
                 "command_type": {
@@ -428,6 +443,7 @@
             "request_waveform_viewport",
             "select_site",
             "export_diagnostics",
+            "request_catch_up",
             "request_resnapshot",
             "disconnect"
           ],
@@ -444,6 +460,9 @@
         },
         "message_id": {
           "$ref": "#/$defs/opaque_id"
+        },
+        "message_type": {
+          "const": "command"
         },
         "protocol_version": {
           "$ref": "#/$defs/protocol_version"
@@ -512,29 +531,29 @@
             {
               "additionalProperties": false,
               "properties": {
-                "artifact_id": {
+                "id": {
                   "$ref": "#/$defs/opaque_id"
                 },
-                "bytes": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "display_name": {
-                  "maxLength": 255,
+                "kind": {
+                  "maxLength": 128,
                   "minLength": 1,
-                  "pattern": "^[^/\\\\]+$",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
                   "type": "string"
                 },
                 "sha256": {
-                  "$ref": "#/$defs/sha256"
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
-                "artifact_id",
-                "display_name",
-                "bytes",
-                "sha256"
+                "kind",
+                "id"
               ],
               "type": "object"
             },
@@ -561,6 +580,9 @@
         },
         "message_id": {
           "$ref": "#/$defs/opaque_id"
+        },
+        "message_type": {
+          "const": "command_result"
         },
         "protocol_version": {
           "$ref": "#/$defs/protocol_version"
@@ -804,6 +826,9 @@
         "message_id": {
           "$ref": "#/$defs/opaque_id"
         },
+        "message_type": {
+          "const": "delta"
+        },
         "previous_sequence": {
           "$ref": "#/$defs/sequence"
         },
@@ -863,6 +888,9 @@
             "message_id": {
               "$ref": "#/$defs/opaque_id"
             },
+            "message_type": {
+              "const": "client_hello"
+            },
             "protocol_version": {
               "$ref": "#/$defs/protocol_version"
             },
@@ -919,6 +947,9 @@
             },
             "message_id": {
               "$ref": "#/$defs/opaque_id"
+            },
+            "message_type": {
+              "const": "server_hello"
             },
             "mode": {
               "$ref": "#/$defs/mode"
@@ -1046,22 +1077,101 @@
       "description": "Logical message union only. Transport and framing are deliberately not selected here.",
       "oneOf": [
         {
-          "$ref": "#/$defs/hello"
+          "allOf": [
+            {
+              "$ref": "#/$defs/hello"
+            },
+            {
+              "required": [
+                "message_type"
+              ]
+            }
+          ]
         },
         {
-          "$ref": "#/$defs/snapshot"
+          "allOf": [
+            {
+              "$ref": "#/$defs/snapshot"
+            },
+            {
+              "properties": {
+                "message_type": {
+                  "const": "snapshot"
+                }
+              },
+              "required": [
+                "message_type"
+              ]
+            }
+          ]
         },
         {
-          "$ref": "#/$defs/delta"
+          "allOf": [
+            {
+              "$ref": "#/$defs/delta"
+            },
+            {
+              "properties": {
+                "message_type": {
+                  "const": "delta"
+                }
+              },
+              "required": [
+                "message_type"
+              ]
+            }
+          ]
         },
         {
-          "$ref": "#/$defs/command"
+          "allOf": [
+            {
+              "$ref": "#/$defs/command"
+            },
+            {
+              "properties": {
+                "message_type": {
+                  "const": "command"
+                }
+              },
+              "required": [
+                "message_type"
+              ]
+            }
+          ]
         },
         {
-          "$ref": "#/$defs/command_result"
+          "allOf": [
+            {
+              "$ref": "#/$defs/command_result"
+            },
+            {
+              "properties": {
+                "message_type": {
+                  "const": "command_result"
+                }
+              },
+              "required": [
+                "message_type"
+              ]
+            }
+          ]
         },
         {
-          "$ref": "#/$defs/protocol_error"
+          "allOf": [
+            {
+              "$ref": "#/$defs/protocol_error"
+            },
+            {
+              "properties": {
+                "message_type": {
+                  "const": "protocol_error"
+                }
+              },
+              "required": [
+                "message_type"
+              ]
+            }
+          ]
         }
       ]
     },
@@ -1256,6 +1366,9 @@
         "message_id": {
           "$ref": "#/$defs/opaque_id"
         },
+        "message_type": {
+          "const": "protocol_error"
+        },
         "protocol_version": {
           "$ref": "#/$defs/protocol_version"
         },
@@ -1420,6 +1533,9 @@
         },
         "message_id": {
           "$ref": "#/$defs/opaque_id"
+        },
+        "message_type": {
+          "const": "snapshot"
         },
         "mode": {
           "$ref": "#/$defs/mode"
