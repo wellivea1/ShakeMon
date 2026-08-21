@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod a11y;
+mod alerts;
 mod client;
 mod glyphs;
 mod paint;
@@ -305,6 +306,14 @@ struct Console {
     backend: client::BackendView,
     /// That state, projected into the products the scene builder draws.
     projected: projection::Projected,
+    /// The local notification router.
+    ///
+    /// A consumer of decision products, never a producer of them. It decides
+    /// how an alert is presented on this machine and nothing about whether one
+    /// exists (campaign section 9.3).
+    alerts: alerts::Router,
+    /// What the router last said to show.
+    presentations: Vec<alerts::Presentation>,
     /// A session descriptor to open once the backend is reachable.
     ///
     /// Taken once and cleared, so a reconnect does not reopen it: the backend
@@ -354,6 +363,8 @@ impl Default for Console {
             client: client::BackendClient::connect(backend_endpoint()),
             backend: client::BackendView::default(),
             projected: projection::Projected::default(),
+            alerts: alerts::Router::new(alerts::Preferences::default()),
+            presentations: Vec::new(),
             pending_session: session_argument(),
             selected_channel: None,
             requested_window: None,
@@ -550,6 +561,38 @@ impl eframe::App for Console {
         // a map that disagree by one delta.
         self.backend = self.client.view();
         self.projected = projection::Projected::from_envelopes(&self.backend.products);
+
+        // The router sees the same coherent state everything else does. A feed
+        // is stale when the console is not following the backend, or when the
+        // backend says its own input is not current: an alert drawn over either
+        // must not read as a live one.
+        let feed_stale = !self.backend.connection.is_current()
+            || self
+                .projected
+                .feed()
+                .is_some_and(|feed| !matches!(feed.link_state, eew_backend::LinkState::Connected));
+        for action in self.alerts.observe(
+            &self.backend.products,
+            self.backend.service_instance_id.as_deref(),
+            feed_stale,
+        ) {
+            match action {
+                alerts::Action::Present(presentation) => {
+                    // Replacement, not accumulation: five revisions of one
+                    // decision are one event, and a stack of five is a user
+                    // scrolling to find which is current.
+                    self.presentations.retain(|held| held.id != presentation.id);
+                    self.presentations.push(presentation);
+                }
+                alerts::Action::Withdraw { id, .. } => {
+                    self.presentations.retain(|held| held.id != id);
+                }
+                // Audio is not delivered in this build. The gate is closed, so
+                // the router never emits these; matching them here keeps the
+                // decision explicit rather than a missing arm.
+                alerts::Action::StartAudio { .. } | alerts::Action::StopAudio { .. } => {}
+            }
+        }
 
         // A session named on the command line is opened once, as soon as there
         // is a backend to ask. Doing it here rather than at construction is
@@ -759,6 +802,13 @@ impl Console {
                     .show(ui, |ui| {
                         panels::external_reference(ui, &self.projected);
                         panels::status_rail(ui, &self.backend, &self.projected);
+                        if let Some(id) = panels::alerts(ui, &mut self.alerts, &self.presentations)
+                        {
+                            // Local acknowledgement. It silences and marks; it
+                            // does not cancel, because a user having seen a
+                            // warning has not made it stop being true.
+                            let _silenced = self.alerts.acknowledge(&id);
+                        }
                     });
             });
     }

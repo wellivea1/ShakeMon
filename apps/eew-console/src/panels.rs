@@ -671,6 +671,99 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     }
 }
 
+/// Local alerts, and the local preferences that govern them.
+///
+/// Campaign section 9.3. Everything on this panel is presentation: whether a
+/// notification appears, whether a sound plays, whether the user has
+/// acknowledged one. None of it issues, updates, downgrades, cancels, or
+/// expires a decision, and there is no control here that could.
+pub fn alerts(
+    ui: &mut Ui,
+    router: &mut crate::alerts::Router,
+    presentations: &[crate::alerts::Presentation],
+) -> Option<eew_protocol::OpaqueId> {
+    use crate::alerts::Gate;
+
+    section(ui, "Alerts");
+    if router.gate() == Gate::Inert {
+        // Said before anything else on the panel. A user who took this for a
+        // working alerting system would be relying on something that is
+        // deliberately not delivering.
+        note(
+            ui,
+            "Local alert delivery is inert. It is enabled only after L1 and the \
+             applicable C3 decision profile pass.",
+        );
+    }
+
+    let mut acknowledged = None;
+    if presentations.is_empty() {
+        note(ui, "No decision products have been published.");
+    }
+    for presentation in presentations {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(presentation.level.label().to_uppercase())
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_PRIMARY)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if presentation.feed_stale {
+                        chip(ui, "input not current", Tone::Warn);
+                    }
+                });
+            });
+            // Never optional, never a preference. A local notification that
+            // reached a user without saying what produced it would be
+            // indistinguishable from an official warning.
+            note(ui, presentation.label);
+            ui.add_space(rhythm::LABEL_GAP);
+            ui.label(
+                RichText::new(&presentation.headline)
+                    .size(theme::BODY_PT)
+                    .color(paint(neutral::TEXT_PRIMARY)),
+            );
+            ui.add_space(rhythm::LABEL_GAP);
+            field(ui, "Revision", &presentation.revision.get().to_string());
+            if router.is_acknowledged(&presentation.id) {
+                note(ui, "Acknowledged on this machine.");
+            } else if ui.button("Acknowledge").clicked() {
+                acknowledged = Some(presentation.id.clone());
+            }
+        });
+        ui.add_space(rhythm::LABEL_GAP);
+    }
+
+    section(ui, "Alert preferences");
+    let mut preferences = router.preferences();
+    let mut changed = false;
+    changed |= ui
+        .checkbox(
+            &mut preferences.desktop_notifications,
+            "Desktop notifications",
+        )
+        .changed();
+    changed |= ui.checkbox(&mut preferences.audio, "Sound").changed();
+    changed |= ui.checkbox(&mut preferences.snoozed, "Snooze").changed();
+    changed |= ui
+        .add(egui::Slider::new(&mut preferences.volume_percent, 0..=100).text("Volume"))
+        .changed();
+    if changed {
+        // The actions are dropped rather than applied: no audio is delivered in
+        // this build. Calling through anyway keeps the router's state correct
+        // for the day it is, instead of a second code path appearing then.
+        let _silenced = router.set_preferences(preferences);
+    }
+    // A visible equivalent is always present, so a user who cannot hear the
+    // sound is not relying on it.
+    note(
+        ui,
+        "Every alert is shown here whether or not it is audible.",
+    );
+    acknowledged
+}
+
 /// The input link, and the ages measured against it.
 ///
 /// Campaign section 9.2: provider state, data age, processing age, clock
