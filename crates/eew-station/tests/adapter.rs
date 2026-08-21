@@ -43,6 +43,8 @@ const LOCATION: &str = "00";
 const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
 const RATE_HZ: f64 = 100.0;
 const SAMPLE_PERIOD_NANOS: u64 = 10_000_000;
+/// One assembly window at the instrument rate.
+const SAMPLES_PER_SECOND: usize = 100;
 
 struct Archive {
     _directory: tempfile::TempDir,
@@ -62,16 +64,24 @@ impl Archive {
     fn record(
         &self,
         metadata: &AdmittedStationXmlSnapshot,
+        station: &str,
         channel: &str,
         first_sample_index: usize,
         samples: &[i32],
         ordinal: u64,
     ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
-        let bytes = record_bytes(channel, first_sample_index, samples)?;
+        let bytes = record_bytes(station, channel, first_sample_index, samples)?;
         let origin = ArchiveOrigin {
             provider: "test-archive".to_owned(),
             endpoint: "test-bucket".to_owned(),
-            object_key: format!("{channel}-{first_sample_index}.ms"),
+            // The count is part of the key because two packetizations of the
+            // same signal produce different bytes at the same start index, and
+            // the capture writer refuses to file two payloads under one
+            // identity -- correctly.
+            object_key: format!(
+                "{station}-{channel}-{first_sample_index}-{}.ms",
+                samples.len()
+            ),
             receipt_sha256: "a".repeat(64),
         };
         Ok(Arc::new(normalize_archive_record(
@@ -109,12 +119,13 @@ fn start_time(sample_index: usize) -> Result<NanoTime, Box<dyn Error>> {
 }
 
 fn record_bytes(
+    station: &str,
     channel: &str,
     first_sample_index: usize,
     samples: &[i32],
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let record = MseedRecord::new_v3()
-        .with_nslc(NETWORK, STATION, LOCATION, channel)
+        .with_nslc(NETWORK, station, LOCATION, channel)
         .with_start_time(start_time(first_sample_index)?)
         .with_sample_rate(RATE_HZ)
         .with_encoding(EncodingFormat::Int32)
@@ -164,7 +175,7 @@ fn channel_xml(channel: &str) -> String {
     )
 }
 
-fn snapshot() -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+fn snapshot(station: &str) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
     let channels = CHANNELS.map(channel_xml).join("");
     let document = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -172,7 +183,7 @@ fn snapshot() -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
   <Source>adapter</Source>
   <Created>2026-08-21T00:00:00Z</Created>
   <Network code="{NETWORK}" startDate="2026-01-01T00:00:00Z">
-    <Station code="{STATION}" startDate="2026-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2026-01-01T00:00:00Z">
       <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
       <Site><Name>Adapter</Name></Site>{channels}
     </Station>
@@ -240,6 +251,18 @@ fn waveform(count: usize, onset: usize) -> [Vec<i32>; 3] {
     [vertical, north, east]
 }
 
+/// A clock the adapter can measure its own compute against.
+///
+/// The same shape the waveform chain uses. Sharing the clock domain is what
+/// makes the preprocessing time already on a frame and the adapter's own
+/// compute time comparable at all.
+fn manual_clock() -> Result<ManualClock, Box<dyn Error>> {
+    Ok(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    ))
+}
+
 fn pipeline_config() -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
     Ok(DetectorInputPipelineConfig::new(
         ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
@@ -258,6 +281,16 @@ fn frames(
     traces: &[Vec<i32>; 3],
     window_samples: usize,
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    frames_for(archive, &[(metadata, STATION)], traces, window_samples)
+}
+
+/// The chain over one or more stations sharing one delivery order.
+fn frames_for(
+    archive: &Archive,
+    stations: &[(&AdmittedStationXmlSnapshot, &str)],
+    traces: &[Vec<i32>; 3],
+    window_samples: usize,
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let clock = ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
         MonotonicTimestamp::from_nanos(0),
@@ -267,22 +300,39 @@ fn frames(
     let mut ordinal = 0;
     let total = traces[0].len();
     let mut first = 0;
+    let mut advanced_through = 0;
     while first < total {
         let end = (first + window_samples).min(total);
-        for (channel, trace) in CHANNELS.iter().zip(traces) {
-            let record = archive.record(metadata, channel, first, &trace[first..end], ordinal)?;
-            ordinal += 1;
-            produced.extend(pipeline.ingest(&record, &clock)?.into_frames());
-            clock.advance(DurationNanos::from_nanos(1))?;
+        for (metadata, station) in stations {
+            for (channel, trace) in CHANNELS.iter().zip(traces) {
+                let record = archive.record(
+                    metadata,
+                    station,
+                    channel,
+                    first,
+                    &trace[first..end],
+                    ordinal,
+                )?;
+                ordinal += 1;
+                produced.extend(pipeline.ingest(&record, &clock)?.into_frames());
+                clock.advance(DurationNanos::from_nanos(1))?;
+            }
         }
-        // The records covered this much real time, so the bounded reorder
-        // deadline expires between windows exactly as it would on a live feed.
-        // Holding the clock still instead makes every window pending at once,
-        // which is a property of the test harness rather than of the chain.
-        let covered = u64::try_from(end - first)?
-            .checked_mul(SAMPLE_PERIOD_NANOS)
-            .ok_or("record duration overflow")?;
-        clock.advance(DurationNanos::from_nanos(covered))?;
+        // Advance only on a whole-window boundary.
+        //
+        // The bounded reorder deadline is 250 ms, so advancing by the duration
+        // of a half-window record expires it before the window's second half
+        // arrives, and the window is emitted half-covered. That is the harness
+        // delivering records later than the wall clock says they exist, not the
+        // chain misbehaving -- so the clock waits until a window's records have
+        // all been handed over, exactly as a live feed's would.
+        if end.is_multiple_of(SAMPLES_PER_SECOND) {
+            let covered = u64::try_from(end - advanced_through)?
+                .checked_mul(SAMPLE_PERIOD_NANOS)
+                .ok_or("record duration overflow")?;
+            clock.advance(DurationNanos::from_nanos(covered))?;
+            advanced_through = end;
+        }
         first = end;
     }
     clock.advance(DurationNanos::from_nanos(500_000_000))?;
@@ -314,16 +364,18 @@ fn processor() -> Result<Processor, Box<dyn Error>> {
 #[test]
 fn a_frame_reaches_the_detector_and_produces_a_candidate() -> Result<(), Box<dyn Error>> {
     let archive = Archive::new()?;
-    let metadata = snapshot()?;
+    let metadata = snapshot(STATION)?;
     let traces = waveform(3_000, WARMUP_SAMPLES);
     let produced = frames(&archive, &metadata, &traces, 100)?;
     assert!(!produced.is_empty(), "the chain produced no frames");
 
     let mut processor = processor()?;
+
+    let clock = manual_clock()?;
     let mut candidates = Vec::new();
     let mut picks = Vec::new();
     for frame in &produced {
-        let outcome = processor.observe(frame)?;
+        let outcome = processor.observe(frame, &clock)?;
         candidates.extend(outcome.candidates().to_vec());
         picks.extend(outcome.picks().to_vec());
     }
@@ -344,14 +396,16 @@ fn a_candidate_carries_the_lineage_the_contract_asks_for() -> Result<(), Box<dyn
     // The failure mode a seam test exists for: a field carried across with the
     // right type and the wrong meaning, or quietly defaulted.
     let archive = Archive::new()?;
-    let metadata = snapshot()?;
+    let metadata = snapshot(STATION)?;
     let traces = waveform(3_000, WARMUP_SAMPLES);
     let produced = frames(&archive, &metadata, &traces, 100)?;
 
     let mut processor = processor()?;
+
+    let clock = manual_clock()?;
     let mut candidates = Vec::new();
     for frame in &produced {
-        candidates.extend(processor.observe(frame)?.candidates().to_vec());
+        candidates.extend(processor.observe(frame, &clock)?.candidates().to_vec());
     }
     let candidate = candidates.first().ok_or("no candidate to inspect")?;
 
@@ -381,12 +435,34 @@ fn a_candidate_carries_the_lineage_the_contract_asks_for() -> Result<(), Box<dyn
     assert!(!candidate.lineage.pipeline_identity.is_empty());
     assert!(candidate.lineage.source_reference.is_some());
 
-    // Latency is decomposed, and the parts this adapter did not measure are
-    // absent rather than zero.
+    // Latency is decomposed into the parts that were separately measured, and
+    // the part that was not is absent rather than zero. Nothing queues frames
+    // on the way in, so there is no queue time to report and reporting a zero
+    // would claim one was measured.
     assert!(candidate.latency.observation_wait_nanos.is_some());
     assert!(candidate.latency.preprocessing_nanos.is_some());
+    assert!(
+        candidate.latency.compute_nanos.is_some(),
+        "the adapter did not report its own compute time"
+    );
     assert_eq!(candidate.latency.queue_nanos, None);
-    assert_eq!(candidate.latency.compute_nanos, None);
+
+    // Every stage the samples passed through is named, not just the composed
+    // pipeline. A consumer comparing two runs needs to know which stage
+    // changed.
+    for stage in [
+        "causal-waveform-health",
+        "pz-correction",
+        "decimator",
+        "zne",
+        "component-correlation",
+    ] {
+        assert!(
+            candidate.lineage.pipeline_identity.contains(stage),
+            "the {stage} stage identity did not cross the seam: {}",
+            candidate.lineage.pipeline_identity
+        );
+    }
 
     assert!(!candidate.declares_event);
     assert!(!candidate.warning_capability);
@@ -401,14 +477,16 @@ fn the_onset_reported_is_the_first_crossing_not_the_moment_of_decision()
     // Section 5.1's rule, checked across the seam rather than inside the
     // detector: a stronger signal must not produce a later onset.
     let archive = Archive::new()?;
-    let metadata = snapshot()?;
+    let metadata = snapshot(STATION)?;
     let traces = waveform(3_000, WARMUP_SAMPLES);
     let produced = frames(&archive, &metadata, &traces, 100)?;
 
     let mut processor = processor()?;
+
+    let clock = manual_clock()?;
     let mut candidates = Vec::new();
     for frame in &produced {
-        candidates.extend(processor.observe(frame)?.candidates().to_vec());
+        candidates.extend(processor.observe(frame, &clock)?.candidates().to_vec());
     }
     let candidate = candidates.first().ok_or("no candidate to inspect")?;
     assert!(
@@ -423,15 +501,17 @@ fn the_onset_reported_is_the_first_crossing_not_the_moment_of_decision()
 fn a_pick_names_the_candidate_it_refines_and_claims_no_more_than_it_can()
 -> Result<(), Box<dyn Error>> {
     let archive = Archive::new()?;
-    let metadata = snapshot()?;
+    let metadata = snapshot(STATION)?;
     let traces = waveform(3_000, WARMUP_SAMPLES);
     let produced = frames(&archive, &metadata, &traces, 100)?;
 
     let mut processor = processor()?;
+
+    let clock = manual_clock()?;
     let mut candidate_ids = Vec::new();
     let mut picks = Vec::new();
     for frame in &produced {
-        let outcome = processor.observe(frame)?;
+        let outcome = processor.observe(frame, &clock)?;
         candidate_ids.extend(
             outcome
                 .candidates()
@@ -473,7 +553,7 @@ fn a_second_arrival_is_not_picked_as_a_p() -> Result<(), Box<dyn Error>> {
     // rule across the seam by remembering the stream's history rather than
     // asking the picker fresh each time.
     let archive = Archive::new()?;
-    let metadata = snapshot()?;
+    let metadata = snapshot(STATION)?;
     let mut traces = waveform(4_000, WARMUP_SAMPLES);
     // A second arrival, well after the first has decayed.
     let second = waveform(4_000, 3_000);
@@ -485,9 +565,11 @@ fn a_second_arrival_is_not_picked_as_a_p() -> Result<(), Box<dyn Error>> {
     let produced = frames(&archive, &metadata, &traces, 100)?;
 
     let mut processor = processor()?;
+
+    let clock = manual_clock()?;
     let mut picks = Vec::new();
     for frame in &produced {
-        picks.extend(processor.observe(frame)?.picks().to_vec());
+        picks.extend(processor.observe(frame, &clock)?.picks().to_vec());
     }
     let p_picks = picks
         .iter()
@@ -507,15 +589,17 @@ fn a_frame_without_canonical_output_resets_the_station() -> Result<(), Box<dyn E
     // estimate across the same hole, or the detector's threshold after the gap
     // is a threshold learned before it.
     let archive = Archive::new()?;
-    let metadata = snapshot()?;
+    let metadata = snapshot(STATION)?;
     let traces = waveform(3_000, WARMUP_SAMPLES);
     let mut produced = frames(&archive, &metadata, &traces, 100)?;
     assert!(produced.len() > 4);
 
     let mut contiguous = processor()?;
+
+    let clock = manual_clock()?;
     let mut saw_reset = false;
     for frame in &mut produced {
-        let outcome = contiguous.observe(frame)?;
+        let outcome = contiguous.observe(frame, &clock)?;
         if outcome
             .resets()
             .contains(&FrameResetReason::TimeDiscontinuity)
@@ -529,12 +613,13 @@ fn a_frame_without_canonical_output_resets_the_station() -> Result<(), Box<dyn E
 
     // Now feed the same frames again to a fresh processor with a hole in them.
     let mut gapped = processor()?;
+    let clock = manual_clock()?;
     let mut reasons = Vec::new();
     for (index, frame) in produced.iter().enumerate() {
         if index == 3 {
             continue;
         }
-        reasons.extend(gapped.observe(frame)?.resets().to_vec());
+        reasons.extend(gapped.observe(frame, &clock)?.resets().to_vec());
     }
     assert!(
         reasons.contains(&FrameResetReason::TimeDiscontinuity),
@@ -555,7 +640,7 @@ fn a_later_arrival_reaches_the_s_path_rather_than_being_dropped() -> Result<(), 
     // and calling it one would be exactly the fabricated claim these records
     // exist to prevent.
     let archive = Archive::new()?;
-    let metadata = snapshot()?;
+    let metadata = snapshot(STATION)?;
     let mut traces = waveform(4_000, WARMUP_SAMPLES);
     let second = waveform(4_000, 3_000);
     for (index, trace) in traces.iter_mut().enumerate() {
@@ -566,9 +651,11 @@ fn a_later_arrival_reaches_the_s_path_rather_than_being_dropped() -> Result<(), 
     let produced = frames(&archive, &metadata, &traces, 100)?;
 
     let mut processor = processor()?;
+
+    let clock = manual_clock()?;
     let mut picks = Vec::new();
     for frame in &produced {
-        picks.extend(processor.observe(frame)?.picks().to_vec());
+        picks.extend(processor.observe(frame, &clock)?.picks().to_vec());
     }
     assert!(picks.len() >= 2, "only {} arrival was picked", picks.len());
 
@@ -629,4 +716,94 @@ fn an_unusable_configuration_is_refused_before_any_frame_is_read() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn legal_packetizations_of_one_signal_produce_the_same_picks() -> Result<(), Box<dyn Error>> {
+    // Section 8.3's packetization property, at the seam rather than inside the
+    // waveform chain. The chain already proves the *frames* are invariant; what
+    // this proves is that the adapter's own state -- the sample counter its
+    // onsets are indexed against, the refinement ring, the polarization
+    // covariance -- is driven by the frames and not by how many records built
+    // them.
+    let metadata = snapshot(STATION)?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+
+    let mut runs = Vec::new();
+    for window_samples in [50_usize, 100, 250] {
+        // A fresh archive per run. The capture writer files records by
+        // provider, endpoint and ordinal, and every run restarts its ordinals
+        // -- so sharing one archive asks it to store two different payloads
+        // under one identity, which it refuses. Correctly.
+        let archive = Archive::new()?;
+        let produced = frames(&archive, &metadata, &traces, window_samples)?;
+        let mut processor = processor()?;
+        let clock = manual_clock()?;
+        let mut onsets = Vec::new();
+        for frame in &produced {
+            for pick in processor.observe(frame, &clock)?.picks() {
+                onsets.push((pick.family, pick.onset_utc, pick.polarity));
+            }
+        }
+        assert!(
+            !onsets.is_empty(),
+            "packetization of {window_samples} produced no pick"
+        );
+        runs.push((window_samples, onsets));
+    }
+
+    let (first_size, first) = runs.first().ok_or("no runs")?;
+    for (size, onsets) in runs.iter().skip(1) {
+        assert_eq!(
+            onsets, first,
+            "packetization {size} disagreed with {first_size} about the picks"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn one_station_reaching_the_detector_does_not_disturb_another() -> Result<(), Box<dyn Error>> {
+    // Section 8.3's station-isolation property. One processor tracks many
+    // stations, and a shared detector or a shared refinement ring would make
+    // every station's picks depend on its neighbours' traffic.
+    let alone = snapshot(STATION)?;
+    let neighbour = snapshot("ADP02")?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+
+    // One archive each, for the reason above.
+    let solo_archive = Archive::new()?;
+    let solo_frames = frames_for(&solo_archive, &[(&alone, STATION)], &traces, 100)?;
+    let shared_archive = Archive::new()?;
+    let shared_frames = frames_for(
+        &shared_archive,
+        &[(&alone, STATION), (&neighbour, "ADP02")],
+        &traces,
+        100,
+    )?;
+
+    let picks_for =
+        |produced: &[DetectorInputFrame], station: &str| -> Result<Vec<_>, Box<dyn Error>> {
+            let mut processor = processor()?;
+            let clock = manual_clock()?;
+            let mut picks = Vec::new();
+            for frame in produced {
+                let is_wanted = frame.component_window().summary().group.station() == station;
+                for pick in processor.observe(frame, &clock)?.picks() {
+                    if is_wanted {
+                        picks.push((pick.family, pick.onset_utc, pick.polarity));
+                    }
+                }
+            }
+            Ok(picks)
+        };
+
+    let solo = picks_for(&solo_frames, STATION)?;
+    let shared = picks_for(&shared_frames, STATION)?;
+    assert!(!solo.is_empty(), "the lone station produced no pick");
+    assert_eq!(
+        solo, shared,
+        "a neighbouring station changed this station's picks"
+    );
+    Ok(())
 }

@@ -36,7 +36,9 @@
 
 use std::collections::BTreeMap;
 
-use eew_core::{ComponentEligibility, ComponentGroupKey, DetectorInputFrame, PhysicalUnit};
+use eew_core::{
+    Clock, ClockError, ComponentEligibility, ComponentGroupKey, DetectorInputFrame, PhysicalUnit,
+};
 use eew_detect::{
     AmplitudeEvolution, ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
     candidate::{
@@ -161,6 +163,13 @@ pub enum StationError {
     CounterOverflow,
     #[error("identity could not be serialized: {message}")]
     IdentitySerialization { message: String },
+    #[error("the processing clock moved backwards from {previous_nanos} to {current_nanos}")]
+    ProcessingClockMovedBackwards {
+        previous_nanos: u64,
+        current_nanos: u64,
+    },
+    #[error(transparent)]
+    Clock(#[from] ClockError),
 }
 
 /// Why one station's causal state was cleared.
@@ -444,7 +453,15 @@ where
     /// Returns [`StationError`] on a bound or an unusable rate. A frame that
     /// carries no usable samples is not an error: it resets the station and
     /// says so in [`FrameOutcome::resets`].
-    pub fn observe(&mut self, frame: &DetectorInputFrame) -> Result<FrameOutcome, StationError> {
+    pub fn observe(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+    ) -> Result<FrameOutcome, StationError> {
+        // The same injected monotonic clock the waveform chain used, so this
+        // adapter's compute time and the preprocessing time already on the
+        // frame are measured against one clock rather than two.
+        let started = clock.now()?;
         bump(&mut self.counters.frames_observed)?;
         let summary = frame.component_window().summary();
         let group = summary.group.clone();
@@ -563,6 +580,19 @@ where
             bump(&mut self.counters.candidates)?;
         }
 
+        let completed = clock.now()?;
+        let compute_nanos = completed
+            .monotonic
+            .nanos()
+            .checked_sub(started.monotonic.nanos())
+            .ok_or(StationError::ProcessingClockMovedBackwards {
+                previous_nanos: started.monotonic.nanos(),
+                current_nanos: completed.monotonic.nanos(),
+            })?;
+        for candidate in &mut outcome.candidates {
+            candidate.latency.compute_nanos = Some(compute_nanos);
+        }
+
         outcome.picks = self.refine_pending(&group)?;
         for pick in &outcome.picks {
             bump(&mut self.counters.picks)?;
@@ -645,9 +675,13 @@ where
             peak_characteristic_value: onset.peak_value,
             eligibility,
             eligibility_reasons: reasons,
-            condition: input_condition(component_summary, phase == Phase::Warmup),
+            condition: input_condition(frame, phase == Phase::Warmup),
             lineage: InputLineage {
-                pipeline_identity: summary.pipeline_identity.to_owned(),
+                pipeline_identity: format!(
+                    "{} [{}]",
+                    summary.pipeline_identity,
+                    stage_identities(frame)
+                ),
                 unit: frame
                     .unit()
                     .map(|unit| unit.stationxml_symbol().to_owned())
@@ -664,9 +698,12 @@ where
             latency: CandidateLatency {
                 observation_wait_nanos: Some(summary.observation_wait_nanos),
                 preprocessing_nanos: Some(summary.processing_duration_nanos),
-                // Not measured here. A number this adapter invented would be
-                // indistinguishable from one it measured.
+                // Not measured here: nothing queues frames on the way in, and
+                // a number this adapter invented would be indistinguishable
+                // from one it measured.
                 queue_nanos: None,
+                // Filled in once the whole frame has been consumed, since that
+                // is when this adapter's own compute for it is known.
                 compute_nanos: None,
             },
             declares_event: false,
@@ -1036,14 +1073,16 @@ fn eligibility_of(component: ComponentEligibility) -> Eligibility {
 
 /// What the frame said about its own input, as flags rather than a grade.
 ///
-/// Only the two this adapter can actually observe are set. Clipping,
-/// saturation and warmup are health's to report and are not restated here: a
-/// paraphrase would drift from the thing it paraphrased, and a `false` this
-/// adapter never looked at reads exactly like a `false` it checked.
-fn input_condition(
-    summary: &eew_core::AssembledComponentWindowSummary,
-    warming_up: bool,
-) -> InputCondition {
+/// Every flag is read from the frame. Clipping and saturation come from the
+/// health stage's own assessments rather than being left `false`, because a
+/// `false` this adapter never looked at reads exactly like a `false` it
+/// checked, and a detector consuming a clipped station has to be able to tell.
+///
+/// A flag is set when *any* component of the station reports it. A station
+/// whose vertical is clipped is a clipped station for a three-component
+/// detector, whichever channel it was.
+fn input_condition(frame: &DetectorInputFrame, warming_up: bool) -> InputCondition {
+    let summary = frame.component_window().summary();
     let mut gap = false;
     let mut overlap = false;
     for component in &summary.components {
@@ -1055,14 +1094,57 @@ fn input_condition(
             }
         }
     }
+
+    let health = &frame
+        .component_coherence()
+        .summary()
+        .orientation_window
+        .resampling_window
+        .correction_window
+        .health_assessed_window;
+    let clipped = health.channels.iter().any(|channel| {
+        matches!(
+            channel.clipping,
+            eew_core::RepeatedRailAssessment::Detected { .. }
+        )
+    });
+    let saturated = health.channels.iter().any(|channel| {
+        matches!(
+            channel.saturation,
+            eew_core::EncodingRailAssessment::Contact { .. }
+        )
+    });
+
     InputCondition {
         gap,
         overlap,
-        clipped: false,
-        saturated: false,
+        clipped,
+        saturated,
         warming_up,
         degraded: summary.eligibility != ComponentEligibility::Eligible,
     }
+}
+
+/// The identity of every stage the samples passed through, in order.
+///
+/// Section 8.2 asks for the response, filter, resampling and orientation
+/// identities, not just the composed pipeline's. A consumer comparing two runs
+/// needs to know which stage changed; a single composed identity says only that
+/// something did.
+fn stage_identities(frame: &DetectorInputFrame) -> String {
+    let coherence = frame.component_coherence().summary();
+    let orientation = &coherence.orientation_window;
+    let resampling = &orientation.resampling_window;
+    let correction = &resampling.correction_window;
+    let health = &correction.health_assessed_window;
+    [
+        health.analyzer_identity,
+        correction.correction_identity,
+        resampling.resampling_identity,
+        orientation.orientation_identity,
+        coherence.coherence_identity,
+    ]
+    .join(" -> ")
 }
 
 fn stream_identity(
