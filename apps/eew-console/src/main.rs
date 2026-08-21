@@ -274,7 +274,7 @@ fn session_argument() -> Option<String> {
 
 /// Where the console looks for its backend.
 ///
-/// The platform-local endpoint from ADR-0036, overridable for a developer
+/// The platform-local endpoint from ADR-0043, overridable for a developer
 /// running a second daemon. There is no network default: a console that could
 /// be pointed at a host would be a console that could be pointed at the wrong
 /// one.
@@ -582,7 +582,7 @@ impl eframe::App for Console {
         }
 
         // Original-time replay is this loop asking for one frame's worth of
-        // replay, sized by the backend's own rate (ADR-0036). The backend still
+        // replay, sized by the backend's own rate (ADR-0043). The backend still
         // decides where the position lands, so two runs at different frame
         // rates reach the same positions rather than drifting apart.
         //
