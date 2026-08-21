@@ -208,6 +208,12 @@ enum WaveformCommand {
         /// Maximum normalized records retained pending a component deadline.
         #[arg(long, default_value_t = 4_096)]
         max_pending_records: usize,
+        /// Maximum component windows retained pending their deadlines.
+        #[arg(long, default_value_t = 4_096)]
+        max_pending_windows: usize,
+        /// Maximum one normalized record may fan out across.
+        #[arg(long, default_value_t = 64)]
+        max_windows_per_record: usize,
         /// Explicit high-pass cutoff in hertz; requires both other filter options.
         #[arg(
             long,
@@ -236,7 +242,7 @@ enum WaveformCommand {
             ]
         )]
         correct_response: bool,
-        /// Causally downsample corrected values to this exact integer-Hz UTC grid.
+        /// Causally downsample corrected values at this exact integer-Hz station-local rate.
         #[arg(long, requires = "correct_response")]
         resample_hz: Option<u32>,
         /// Transform a complete supported resampled triad to metadata-derived Z(up)/N/E.
@@ -409,7 +415,7 @@ struct ComponentAssemblyOutput {
     derived_sample_values_displayed: bool,
     all_records_response_removed: bool,
     all_resampled_records_response_removed: bool,
-    all_resampled_records_on_target_grid: bool,
+    all_resampled_records_on_declared_target_grid: bool,
     all_orientation_windows_available: bool,
     all_orientation_windows_have_valid_samples: bool,
     all_coherence_windows_available: bool,
@@ -778,6 +784,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     max_records,
                     max_span_seconds,
                     max_pending_records,
+                    max_pending_windows,
+                    max_windows_per_record,
                     filter_high_pass_hz,
                     filter_low_pass_hz,
                     filter_warmup_millis,
@@ -893,6 +901,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let assembler_config = ComponentAssemblyConfig::new(
                 reorder_window_nanos,
                 *max_pending_records,
+                *max_pending_windows,
+                *max_windows_per_record,
                 1_024,
                 3_072,
                 *max_records,
@@ -1082,13 +1092,13 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                             .iter()
                             .all(|window| window.all_available_channels_response_removed)
                 });
-            let all_resampled_records_on_target_grid =
+            let all_resampled_records_on_declared_target_grid =
                 resampling_statistics.as_ref().is_some_and(|statistics| {
                     statistics.available_records > 0
                         && statistics.unavailable_records == 0
                         && resampled_windows
                             .iter()
-                            .all(|window| window.all_available_channels_on_target_grid)
+                            .all(|window| window.all_available_channels_on_declared_target_grid)
                 });
             let all_orientation_windows_available =
                 orientation_statistics.as_ref().is_some_and(|statistics| {
@@ -1110,7 +1120,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.unavailable_windows == 0
                 });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/8",
+                schema_version: "eewctl.waveform.assemble/12",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -1145,7 +1155,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 derived_sample_values_displayed: false,
                 all_records_response_removed,
                 all_resampled_records_response_removed,
-                all_resampled_records_on_target_grid,
+                all_resampled_records_on_declared_target_grid,
                 all_orientation_windows_available,
                 all_orientation_windows_have_valid_samples,
                 all_coherence_windows_available,
@@ -1181,12 +1191,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     || "causal resampling not requested".to_owned(),
                     |statistics| {
                         format!(
-                            "causal resampling {} available, {} unavailable, {} without valid post-filter-history samples; all available records response removed: {}; all available records on target UTC grid: {}",
+                            "causal resampling {} available, {} unavailable, {} without valid post-filter-history samples; all available records response removed: {}; all available records on their declared station-local target grid: {}",
                             statistics.available_records,
                             statistics.unavailable_records,
                             statistics.records_without_valid_samples,
                             if output.all_resampled_records_response_removed { "yes" } else { "no" },
-                            if output.all_resampled_records_on_target_grid { "yes" } else { "no" },
+                            if output.all_resampled_records_on_declared_target_grid { "yes" } else { "no" },
                         )
                     },
                 );
@@ -2154,6 +2164,8 @@ enabled = false
                     max_records: 3,
                     max_span_seconds: 1,
                     max_pending_records: 3,
+                    max_pending_windows: 3,
+                    max_windows_per_record: 1,
                     filter_high_pass_hz: Some(0.5),
                     filter_low_pass_hz: Some(20.0),
                     filter_warmup_millis: Some(100),

@@ -98,6 +98,60 @@ impl DetectorInputPipelineConfig {
 /// capture, metadata, time-grid, unit, basis, and hash lineage. Keeping one
 /// canonical nested summary avoids two independently serialized copies of the
 /// same upstream evidence.
+/// The residual instrument delay every channel of a frame agrees on.
+///
+/// Walks the nested summaries to each channel's exact response-correction
+/// design. The design's residual includes the bounded full-response
+/// equalization delay as well as the datalogger's declared timestamp
+/// correction. Returns `None` unless every channel carries a design and all
+/// three report the same residual, because a disagreement means the frame is
+/// not describing one instrument timing basis.
+fn agreed_residual_delay_nanos(summary: &ComponentCoherenceWindowSummary) -> Option<i64> {
+    let channels = &summary
+        .orientation_window
+        .resampling_window
+        .correction_window
+        .channels;
+    agreed_residual_delay_nanos_from_seconds(channels.iter().map(|channel| {
+        channel
+            .design
+            .as_ref()
+            .map(|design| design.known_residual_delay_seconds)
+    }))
+}
+
+fn agreed_residual_delay_nanos_from_seconds(
+    delays: impl IntoIterator<Item = Option<f64>>,
+) -> Option<i64> {
+    let mut agreed: Option<i64> = None;
+    for seconds in delays {
+        let nanos = residual_delay_nanos(seconds?)?;
+        match agreed {
+            Some(previous) if previous != nanos => return None,
+            _ => agreed = Some(nanos),
+        }
+    }
+    agreed
+}
+
+/// Seconds to whole nanoseconds, refusing anything a detector could not use.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is bounded to one second and rounded before conversion"
+)]
+fn residual_delay_nanos(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    let nanos = (seconds * 1e9).round();
+    // A residual beyond a second is not a residual; the profile's tolerance is
+    // a thousand times tighter, so this only guards against a broken input.
+    if nanos.abs() > 1e9 {
+        return None;
+    }
+    Some(nanos as i64)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DetectorInputFrameSummary {
     pub schema_version: &'static str,
@@ -123,6 +177,20 @@ pub struct DetectorInputFrameSummary {
     /// separate decomposition that section requires is not yet emitted, and this
     /// field should not be reported under that heading without it.
     pub observation_wait_nanos: u64,
+    /// Constant instrument delay still present in this frame's samples.
+    ///
+    /// ADR-0035 and ADR-0038. The digitizer's filter chain delays the signal,
+    /// the datalogger corrects timestamps by its declared amount, and the
+    /// bounded full-response equalizer deliberately adds a registered causal
+    /// delay. The exact correction design records what remains. It is reported
+    /// here only when every contributing channel agrees, so a consumer
+    /// subtracting it is subtracting something true of the whole frame rather
+    /// than of one component.
+    ///
+    /// `None` when a channel carries no measured chain, or when the channels
+    /// disagree: there is no single number to report, and reporting one anyway
+    /// would misdate two thirds of the frame.
+    pub instrument_residual_delay_nanos: Option<i64>,
     pub component_coherence: ComponentCoherenceWindowSummary,
     pub resampled_component_values_retained: bool,
     pub canonical_values_retained: bool,
@@ -533,7 +601,7 @@ impl DetectorInputPipeline {
             let component_coherence_summary = window.component_coherence.summary().clone();
             let orientation_summary = &component_coherence_summary.orientation_window;
             let summary = DetectorInputFrameSummary {
-                schema_version: "eew.detector-input-frame.summary/1",
+                schema_version: "eew.detector-input-frame.summary/4",
                 pipeline_identity: DETECTOR_INPUT_PIPELINE_IDENTITY,
                 processing_started_at_utc: started.utc.utc(),
                 processing_started_at_monotonic: started.monotonic,
@@ -542,6 +610,9 @@ impl DetectorInputPipeline {
                 processing_duration_nanos,
                 first_observed_at_monotonic: component_window.first_observed_at,
                 observation_wait_nanos,
+                instrument_residual_delay_nanos: agreed_residual_delay_nanos(
+                    &component_coherence_summary,
+                ),
                 resampled_component_values_retained: orientation_summary
                     .resampled_component_values_retained,
                 canonical_values_retained: component_coherence_summary.canonical_values_retained,
@@ -606,7 +677,10 @@ mod tests {
 
     use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 
-    use super::{DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError};
+    use super::{
+        DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
+        agreed_residual_delay_nanos_from_seconds,
+    };
     use crate::{
         CANONICAL_ORIENTATION_IDENTITY, COMPONENT_COHERENCE_IDENTITY, CanonicalOrientationConfig,
         CanonicalZneSamples, CausalResamplingConfig, Clock, ClockError, ClockReading,
@@ -620,7 +694,7 @@ mod tests {
         maximum_orientation_samples: usize,
     ) -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
         Ok(DetectorInputPipelineConfig::new(
-            ComponentAssemblyConfig::new(250_000_000, 64, 32, 128, 512)?,
+            ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
             WaveformHealthConfig::default(),
             filter_config()?,
             CausalResamplingConfig::new(50, 64, 32, 4_096, 4_096)?,
@@ -676,9 +750,28 @@ mod tests {
     }
 
     #[test]
+    fn full_response_equalization_delay_is_the_reported_instrument_residual() {
+        assert_eq!(
+            agreed_residual_delay_nanos_from_seconds([Some(0.05), Some(0.05), Some(0.05)]),
+            Some(50_000_000)
+        );
+        assert_eq!(
+            agreed_residual_delay_nanos_from_seconds([Some(0.05), Some(0.04), Some(0.05)]),
+            None
+        );
+        assert_eq!(
+            agreed_residual_delay_nanos_from_seconds([Some(0.05), None, Some(0.05)]),
+            None
+        );
+    }
+
+    #[test]
     fn emits_one_typed_frame_with_complete_product_lineage() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("CHN01")?;
-        let waveform = source_waveform(200);
+        // One window's worth. ADR-0034 makes a two-hundred-sample record cover
+        // two windows and so emit two frames, and this test is about what one
+        // frame carries, not about how a record is cut.
+        let waveform = source_waveform(100);
         let clock = ScriptedClock::new(
             [0_u64, 1, 2, 3, 4, 5, 6, 9]
                 .into_iter()
@@ -730,6 +823,13 @@ mod tests {
             frame.summary().component_coherence.coherence_identity,
             COMPONENT_COHERENCE_IDENTITY
         );
+
+        // ADR-0035. The fixture's response has no digital chain, so the frame
+        // reports a residual of exactly zero -- which is a measurement, not an
+        // absence. `None` is reserved for a frame whose channels carry no
+        // measured chain or disagree about it, and the two must not be
+        // confused: zero means nothing is left over, `None` means nobody knows.
+        assert_eq!(frame.summary().instrument_residual_delay_nanos, Some(0));
         assert_eq!(frame.summary().processing_started_at_monotonic.nanos(), 6);
         assert_eq!(frame.summary().processing_completed_at_monotonic.nanos(), 9);
         assert_eq!(frame.summary().observation_wait_nanos, 9);
@@ -862,7 +962,10 @@ mod tests {
     #[test]
     fn processing_duration_uses_the_injected_monotonic_clock() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("CHN01")?;
-        let waveform = source_waveform(200);
+        // One window's worth. ADR-0034 makes a two-hundred-sample record cover
+        // two windows and so emit two frames, and this test is about what one
+        // frame carries, not about how a record is cut.
+        let waveform = source_waveform(100);
         let ingest_clock = manual_clock()?;
         let mut pipeline = DetectorInputPipeline::new(config(4_096)?);
 

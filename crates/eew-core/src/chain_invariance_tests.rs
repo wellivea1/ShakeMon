@@ -280,6 +280,8 @@ pub(crate) fn assembler() -> Result<ComponentAssembler, Box<dyn Error>> {
     Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
         250_000_000,
         64,
+        256,
+        64,
         32,
         128,
         512,

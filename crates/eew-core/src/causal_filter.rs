@@ -16,8 +16,8 @@ use thiserror::Error;
 use crate::{
     AssembledComponentWindow, ComponentRecordSummary, HealthAssessedComponentWindowSummary,
     HealthUseRecommendation, InstrumentSensitivityBasis, MetadataContinuity, NonPhysicalReason,
-    NormalizedWaveformRecord, PhysicalSampleState, PhysicalUnit, RateContinuity, SampleContinuity,
-    SessionContinuity, WaveformHealthLevel,
+    NormalizedWaveformRecord, PhysicalSampleState, PhysicalUnit, RateContinuity,
+    ResponseContinuity, SampleContinuity, SessionContinuity, WaveformHealthLevel,
 };
 
 pub const CAUSAL_PASSBAND_FILTER_IDENTITY: &str = "eew-core/causal-butterworth-passband/1";
@@ -350,6 +350,16 @@ fn section_response(
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PassbandUnavailableReason {
+    ComponentProcessingBasisUnavailable {
+        reset_count: usize,
+    },
+    /// Some of the channel's contributing records carry no physical samples.
+    ///
+    /// A channel reaches a window through one or more records (ADR-0034). If
+    /// any of them is non-physical the channel's window cannot be assembled,
+    /// and a partly physical window must not be filtered as though it were
+    /// whole.
+    PartialPhysicalCoverage,
     PhysicalInputUnavailable {
         detail: NonPhysicalReason,
     },
@@ -375,11 +385,13 @@ pub enum PassbandResetReason {
     ConflictingDuplicateSource,
     MetadataEpochChanged,
     MetadataSnapshotChanged,
+    ResponseChanged,
     SampleRateChanged,
     ExactCoefficientRateChanged,
     TransportSessionChanged,
     PhysicalInputUnavailable,
     PassbandUnavailable,
+    ComponentProcessingBasisReset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -730,18 +742,26 @@ impl CausalPassbandAnalyzer {
         health: &HealthAssessedComponentWindowSummary,
     ) -> Result<CausalPassbandComponentWindow, CausalPassbandError> {
         if window.summary() != &health.component_window
-            || window.records().len() != window.summary().components.len()
-            || window.records().len() != health.channels.len()
+            || window.channels().len() != window.summary().components.len()
+            || window.channels().len() != health.channels.len()
         {
             return Err(CausalPassbandError::WindowSummaryMismatch);
         }
-        let mut channels = Vec::with_capacity(window.records().len());
-        for ((record, component), channel_health) in window
-            .records()
+        let mut channels = Vec::with_capacity(window.channels().len());
+        for ((channel, component), channel_health) in window
+            .channels()
             .iter()
             .zip(&window.summary().components)
             .zip(&health.channels)
         {
+            // ADR-0034: iterate channels, not records. A record spanning
+            // several windows contributes to each of them, so processing it
+            // whole once per window would run its samples once per window --
+            // which produced three times the samples on a 300-sample record
+            // across three windows.
+            let record = channel
+                .representative()
+                .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
             if component.normalization.capture_record_id != record.capture().record_id
                 || channel_health.capture_record_id != record.capture().record_id
                 || component.normalization.canonical_source != canonical_source(record)
@@ -749,7 +769,7 @@ impl CausalPassbandAnalyzer {
             {
                 return Err(CausalPassbandError::WindowSummaryMismatch);
             }
-            channels.push(self.process_record(record, component, channel_health)?);
+            channels.push(self.process_channel(channel, component, channel_health)?);
         }
         let available_channels = channels
             .iter()
@@ -802,21 +822,77 @@ impl CausalPassbandAnalyzer {
         Ok(CausalPassbandComponentWindow { channels, summary })
     }
 
-    fn process_record(
+    fn process_channel(
         &mut self,
-        record: &NormalizedWaveformRecord,
+        channel: &crate::ComponentChannelWindow,
         component: &ComponentRecordSummary,
         health: &crate::ChannelWaveformHealthSummary,
     ) -> Result<CausalPassbandChannel, CausalPassbandError> {
+        let record = channel
+            .representative()
+            .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
         let key = stream_key(record);
         let sample_rate_hz = record.admitted_miniseed().effective_sample_rate_hz();
         let had_state = self.streams.contains_key(&key);
         let (mut continuity, reset_existing) =
             filter_continuity(component, self.streams.get(&key), sample_rate_hz);
 
-        let physical = match record.physical() {
-            PhysicalSampleState::Available(samples) => samples,
-            PhysicalSampleState::Unavailable { reason } => {
+        if !channel.continuous_processing_eligible() {
+            if had_state {
+                self.streams.remove(&key);
+                continuity = append_reset_reason(
+                    continuity,
+                    PassbandResetReason::ComponentProcessingBasisReset,
+                );
+                bump(&mut self.counters.state_resets)?;
+            } else {
+                continuity = append_reset_reason(
+                    continuity,
+                    PassbandResetReason::ComponentProcessingBasisReset,
+                );
+            }
+            bump(&mut self.counters.input_records)?;
+            bump(&mut self.counters.unavailable_records)?;
+            return Ok(unavailable_channel(
+                record,
+                health,
+                continuity,
+                PassbandUnavailableReason::ComponentProcessingBasisUnavailable {
+                    reset_count: channel.processing().reset_reasons.len(),
+                },
+                None,
+                None,
+            ));
+        }
+
+        // The channel's samples for *this window*, concatenated across however
+        // many records contributed to it. Component assembly has already
+        // proven that no timing, metadata, response, rate, session, or encoding
+        // reset lies inside the materialized interval.
+        let window_values = channel.physical_values();
+        let physical = match (record.physical(), &window_values) {
+            (PhysicalSampleState::Available(samples), Some(_)) => samples,
+            (PhysicalSampleState::Available(_), None) => {
+                if had_state {
+                    self.streams.remove(&key);
+                    continuity = append_reset_reason(
+                        continuity,
+                        PassbandResetReason::PhysicalInputUnavailable,
+                    );
+                    bump(&mut self.counters.state_resets)?;
+                }
+                bump(&mut self.counters.input_records)?;
+                bump(&mut self.counters.unavailable_records)?;
+                return Ok(unavailable_channel(
+                    record,
+                    health,
+                    continuity,
+                    PassbandUnavailableReason::PartialPhysicalCoverage,
+                    None,
+                    None,
+                ));
+            }
+            (PhysicalSampleState::Unavailable { reason }, _) => {
                 if had_state {
                     self.streams.remove(&key);
                     continuity = append_reset_reason(
@@ -839,8 +915,11 @@ impl CausalPassbandAnalyzer {
                 ));
             }
         };
+        let values: &[f64] = window_values
+            .as_deref()
+            .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
 
-        let sample_count = physical.values().len();
+        let sample_count = values.len();
         if sample_count > self.config.max_samples_per_record {
             return Err(CausalPassbandError::SampleCapacityExceeded {
                 actual: sample_count,
@@ -850,7 +929,7 @@ impl CausalPassbandAnalyzer {
         let input_hash = physical_value_hash(
             b"eew-causal-passband-input-sample-bits-v1\0",
             physical.unit(),
-            physical.values(),
+            values,
             None,
         );
         let design = match CausalPassbandDesign::for_sample_rate(self.config, sample_rate_hz) {
@@ -897,7 +976,7 @@ impl CausalPassbandAnalyzer {
         }
         let samples_before_record = state.processed_samples;
         let mut output = Vec::with_capacity(sample_count);
-        for (sample_index, input) in physical.values().iter().copied().enumerate() {
+        for (sample_index, input) in values.iter().copied().enumerate() {
             if !input.is_finite() {
                 return Err(CausalPassbandError::NonFiniteInput { sample_index });
             }
@@ -1066,6 +1145,10 @@ fn filter_continuity(
             )
             && matches!(component.rate_continuity, RateContinuity::FirstObserved)
             && matches!(
+                component.response_continuity,
+                ResponseContinuity::FirstObserved
+            )
+            && matches!(
                 component.session_continuity,
                 SessionContinuity::FirstObserved
             );
@@ -1121,6 +1204,15 @@ fn filter_continuity(
             reasons.push(PassbandResetReason::SampleRateChanged);
         }
     }
+    match component.response_continuity {
+        ResponseContinuity::FirstObserved => {
+            reasons.push(PassbandResetReason::AssemblerFirstObservation);
+        }
+        ResponseContinuity::Unchanged => {}
+        ResponseContinuity::Changed { .. } => {
+            reasons.push(PassbandResetReason::ResponseChanged);
+        }
+    }
     if previous.design.sample_rate_hz.to_bits() != current_rate_hz.to_bits() {
         reasons.push(PassbandResetReason::ExactCoefficientRateChanged);
     }
@@ -1170,11 +1262,13 @@ fn reset_reason_order(reason: &PassbandResetReason) -> u8 {
         PassbandResetReason::ConflictingDuplicateSource => 4,
         PassbandResetReason::MetadataEpochChanged => 5,
         PassbandResetReason::MetadataSnapshotChanged => 6,
-        PassbandResetReason::SampleRateChanged => 7,
-        PassbandResetReason::ExactCoefficientRateChanged => 8,
-        PassbandResetReason::TransportSessionChanged => 9,
-        PassbandResetReason::PhysicalInputUnavailable => 10,
-        PassbandResetReason::PassbandUnavailable => 11,
+        PassbandResetReason::ResponseChanged => 7,
+        PassbandResetReason::SampleRateChanged => 8,
+        PassbandResetReason::ExactCoefficientRateChanged => 9,
+        PassbandResetReason::TransportSessionChanged => 10,
+        PassbandResetReason::PhysicalInputUnavailable => 11,
+        PassbandResetReason::PassbandUnavailable => 12,
+        PassbandResetReason::ComponentProcessingBasisReset => 13,
     }
 }
 
@@ -1397,6 +1491,36 @@ mod tests {
         sequence: u64,
         session: &str,
     ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        normalized_record_in_second(
+            metadata,
+            station,
+            channel,
+            3,
+            nanosecond,
+            sample_rate_hz,
+            samples,
+            sequence,
+            session,
+        )
+    }
+
+    /// A record in a chosen second.
+    ///
+    /// Windows are one second (ADR-0034), so a test needing records in
+    /// different windows moves the second; varying only the nanosecond keeps
+    /// them inside one window.
+    #[allow(clippy::too_many_arguments)]
+    fn normalized_record_in_second(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        station: &str,
+        channel: &str,
+        second: u8,
+        nanosecond: u32,
+        sample_rate_hz: f64,
+        samples: TestSamples,
+        sequence: u64,
+        session: &str,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
         let record = MseedRecord::new_v3()
             .with_nslc("XF", station, "00", channel)
             .with_start_time(NanoTime {
@@ -1404,7 +1528,7 @@ mod tests {
                 day: 226,
                 hour: 1,
                 minute: 2,
-                second: 3,
+                second,
                 nanosecond,
             })
             .with_sample_rate(sample_rate_hz);
@@ -1456,6 +1580,8 @@ mod tests {
         Ok(ComponentAssembler::new(ComponentAssemblyConfig::new(
             reorder_window_nanos,
             24,
+            64,
+            16,
             16,
             48,
             128,
@@ -1652,29 +1778,36 @@ mod tests {
     #[test]
     fn contiguous_records_carry_filter_state_and_explicit_warmup() -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("CARRY", &[("HHZ", 100.0)], true)?;
+        // Two contiguous records, one window each. A window is one second
+        // (ADR-0034), so records that must be assessed separately are a second
+        // apart and a hundred samples long.
         let first = normalized_record(
             &metadata,
             "CARRY",
             "HHZ",
             0,
             100.0,
-            TestSamples::Integer(pattern(20, 0)),
+            TestSamples::Integer(pattern(100, 0)),
             1,
             "session-a",
         )?;
-        let second = normalized_record(
+        let second = normalized_record_in_second(
             &metadata,
             "CARRY",
             "HHZ",
-            200_000_000,
+            4,
+            0,
             100.0,
-            TestSamples::Integer(pattern(20, 1)),
+            TestSamples::Integer(pattern(100, 1)),
             2,
             "session-a",
         )?;
         let mut components = assembler(0)?;
         let mut health = WaveformHealthAnalyzer::new(Default::default());
-        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 300_000_000)?);
+        // Warmup of 1.5 s, which is longer than one window. The property under
+        // test is that warmup carries across records, and a warmup shorter than
+        // a window would now complete inside the first one and stop testing it.
+        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 1_500_000_000)?);
 
         let first_window = emit_one(&mut components, &first, 1)?;
         let first_health = health_for(&mut health, &first_window)?;
@@ -1684,9 +1817,9 @@ mod tests {
         assert_eq!(
             first_summary.validity,
             Some(PassbandValidity {
-                required_warmup_samples: 30,
+                required_warmup_samples: 150,
                 samples_before_record: 0,
-                samples_after_record: 20,
+                samples_after_record: 100,
                 valid_from_sample_index: None,
             })
         );
@@ -1699,10 +1832,10 @@ mod tests {
         assert_eq!(
             second_summary.validity,
             Some(PassbandValidity {
-                required_warmup_samples: 30,
-                samples_before_record: 20,
-                samples_after_record: 40,
-                valid_from_sample_index: Some(10),
+                required_warmup_samples: 150,
+                samples_before_record: 100,
+                samples_after_record: 200,
+                valid_from_sample_index: Some(50),
             })
         );
         let design = second_summary.design.ok_or("missing design")?;
@@ -1733,7 +1866,8 @@ mod tests {
                 .basis()
                 .response_removed
         );
-        assert_eq!(filter.statistics().filtered_samples, 40);
+        // Two hundred: a hundred samples in each of the two windows.
+        assert_eq!(filter.statistics().filtered_samples, 200);
         filter.reset()?;
         assert_eq!(filter.statistics().tracked_streams, 0);
         assert_eq!(filter.statistics().explicit_resets, 1);
@@ -1749,17 +1883,20 @@ mod tests {
             "HHZ",
             0,
             100.0,
-            TestSamples::Integer(pattern(20, 0)),
+            TestSamples::Integer(pattern(100, 0)),
             10,
             "session-a",
         )?;
-        let after_gap = normalized_record(
+        // A whole window is skipped. Continuity is measured between windows
+        // now, so the gap that discards state is an undelivered window.
+        let after_gap = normalized_record_in_second(
             &metadata,
             "GAPF",
             "HHZ",
-            300_000_000,
+            5,
+            0,
             100.0,
-            TestSamples::Integer(pattern(20, 4)),
+            TestSamples::Integer(pattern(100, 4)),
             11,
             "session-a",
         )?;
@@ -1777,7 +1914,7 @@ mod tests {
             filtered.channels()[0].summary().continuity,
             PassbandContinuity::Reset {
                 reasons: vec![PassbandResetReason::Gap {
-                    duration_nanos: 100_000_000,
+                    duration_nanos: 1_000_000_000,
                 }],
             }
         );
@@ -1809,34 +1946,39 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let good_metadata = snapshot("NOCAL", &[("HHZ", 100.0)], true)?;
         let bad_metadata = snapshot("NOCAL", &[("HHZ", 100.0)], false)?;
+        // Good, then uncalibrated, then good again -- one window each, so each
+        // is assessed on its own.
         let records = [
-            normalized_record(
+            normalized_record_in_second(
                 &good_metadata,
                 "NOCAL",
                 "HHZ",
+                3,
                 0,
                 100.0,
-                TestSamples::Integer(pattern(20, 0)),
+                TestSamples::Integer(pattern(100, 0)),
                 20,
                 "session-a",
             )?,
-            normalized_record(
+            normalized_record_in_second(
                 &bad_metadata,
                 "NOCAL",
                 "HHZ",
-                200_000_000,
+                4,
+                0,
                 100.0,
-                TestSamples::Integer(pattern(20, 0)),
+                TestSamples::Integer(pattern(100, 0)),
                 21,
                 "session-a",
             )?,
-            normalized_record(
+            normalized_record_in_second(
                 &good_metadata,
                 "NOCAL",
                 "HHZ",
-                400_000_000,
+                5,
+                0,
                 100.0,
-                TestSamples::Integer(pattern(20, 0)),
+                TestSamples::Integer(pattern(100, 0)),
                 22,
                 "session-a",
             )?,

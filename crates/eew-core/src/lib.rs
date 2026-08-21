@@ -5,6 +5,10 @@
 
 mod acquisition;
 mod archive_ingest;
+mod archive_replay;
+#[cfg(test)]
+mod archive_replay_tests;
+mod bounded_response_equalizer;
 mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
@@ -19,6 +23,8 @@ mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
 mod detector_input_timing;
+mod digital_chain_profile;
+mod digital_chain_target;
 mod doctor;
 mod fixture;
 mod health;
@@ -41,6 +47,31 @@ pub use acquisition::{
 pub use archive_ingest::{
     ArchiveCaptureOutcome, ArchiveIngestError, ArchiveOrigin, ArchiveRecordWalker,
     CapturedArchiveRecord, capture_archive_record, normalize_archive_record,
+};
+pub use archive_replay::{
+    CAUSAL_ARCHIVE_REPLAY_CLOCK_IDENTITY, CAUSAL_ARCHIVE_REPLAY_IDENTITY,
+    CAUSAL_ARCHIVE_REPLAY_ORDERING_IDENTITY, CAUSAL_ARCHIVE_REPLAY_SUMMARY_SCHEMA,
+    CausalArchiveDetectorInputReplayResult, CausalArchiveDetectorInputReplaySummary,
+    CausalArchiveReplayError, CausalArchiveReplayGroupOutputSummary, CausalArchiveReplayLimits,
+    CausalArchiveReplayPlan, CausalArchiveReplayPlanSummary, CausalArchiveReplayScheduleEntry,
+    MAX_CAUSAL_ARCHIVE_REPLAY_OUTPUT_FRAMES, MAX_CAUSAL_ARCHIVE_REPLAY_RECORDS,
+    MAX_CAUSAL_ARCHIVE_REPLAY_SPAN_NANOS, plan_causal_archive_replay,
+    run_causal_archive_detector_input_replay,
+};
+pub use bounded_response_equalizer::{
+    BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY, BOUNDED_FULL_RESPONSE_EXTREMA_SEMANTICS,
+    BOUNDED_FULL_RESPONSE_IDENTITY, BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY,
+    BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection,
+    BoundedResponseResolutionCheck, BoundedResponseValidation, FULL_RESPONSE_DESIGN_POINTS,
+    FULL_RESPONSE_MAX_DELAY_ERROR_SECONDS, FULL_RESPONSE_MAX_DELAY_SPREAD_SECONDS,
+    FULL_RESPONSE_MAX_FIR_GAIN, FULL_RESPONSE_MAX_FIR_L1, FULL_RESPONSE_MAX_MAGNITUDE_ERROR,
+    FULL_RESPONSE_MAX_RESOLUTION_DELAY_DELTA_SECONDS, FULL_RESPONSE_MAX_RESOLUTION_MAGNITUDE_DELTA,
+    FULL_RESPONSE_MAX_SOS, FULL_RESPONSE_MAX_TAPS, FULL_RESPONSE_MAX_TRANSIENT_GUARD_FRACTION,
+    FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION, FULL_RESPONSE_MINIMUM_STARTUP_SECONDS,
+    FULL_RESPONSE_RMS_MAGNITUDE_ERROR, FULL_RESPONSE_TARGET_DELAY_SAMPLES,
+    FULL_RESPONSE_TARGET_HIGH_PASS_ORDER, FULL_RESPONSE_TARGET_LOW_PASS_ORDER,
+    FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES, FULL_RESPONSE_TRANSIENT_SAMPLES,
+    FULL_RESPONSE_VALIDATION_POINTS, ResponseRootKind,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,
@@ -84,11 +115,14 @@ pub use component_coherence::{
 pub use components::{
     AssembledComponentWindow, AssembledComponentWindowSummary, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
-    ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult,
-    ComponentInputDisposition, ComponentInputObservation, ComponentOrientationClass,
-    ComponentQualityReason, ComponentRecordSummary, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
+    ComponentChannelProcessingSummary, ComponentChannelWindow, ComponentEligibility,
+    ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult, ComponentInputDisposition,
+    ComponentInputObservation, ComponentOrientationClass, ComponentProcessingResetReason,
+    ComponentQualityReason, ComponentRecordSummary, ComponentSampleSlice,
+    ComponentSliceBoundarySummary, ComponentSliceTimingObservation, ComponentTimingAlignment,
+    ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
     MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
-    RateContinuity, SampleContinuity, SessionContinuity,
+    RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity,
 };
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
@@ -103,6 +137,19 @@ pub use detector_input::{
 pub use detector_input_timing::{
     DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,
     DetectorInputTimingError,
+};
+pub use digital_chain_profile::{
+    DIGITAL_CHAIN_EVALUATION_IDENTITY, DIGITAL_CHAIN_EXTREMA_SEMANTICS,
+    DIGITAL_CHAIN_PROFILE_IDENTITY, DigitalChainProfile, DigitalChainRejection,
+    DigitalChainResolutionCheck, DigitalChainStageProfile, DigitalChainTolerances,
+    DigitalChainVerdict, EVALUATION_POINTS, MAX_DIGITAL_CHAIN_COEFFICIENTS,
+    MAX_DIGITAL_CHAIN_COEFFICIENTS_PER_STAGE, MAX_DIGITAL_CHAIN_STAGES,
+    MAX_RESOLUTION_DELAY_DELTA_SECONDS, MAX_RESOLUTION_MAGNITUDE_DELTA, RESOLUTION_CHECK_POINTS,
+    assess_digital_chain, measure_digital_chain,
+};
+pub use digital_chain_target::{
+    DigitalChainTarget, DigitalChainTargetRejection, EPOCH_BOUND_DIGITAL_CHAIN_ASSESSMENT_SCHEMA,
+    EpochBoundDigitalChainAssessment, assess_epoch_bound_digital_chain,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 pub use fixture::{
@@ -172,7 +219,7 @@ pub use response_correction::{
     CausalResponseCorrectionError, CausalResponseCorrectionFrequencyResponse,
     CausalResponseCorrectionSamples, CausalResponseCorrectionStatistics,
     MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
-    ResponseCorrectionContinuity, ResponseCorrectionResetReason,
+    ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionResetReason,
     ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseRoot,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
@@ -191,8 +238,9 @@ pub use waveform_health::{
     HealthAssessedComponentWindowSummary, HealthContinuity, HealthResetReason,
     HealthUseRecommendation, MAX_SPIKE_WINDOW_SAMPLES, NoiseUnavailableReason,
     RailUnavailableReason, RepeatedRailAssessment, StationWaveformHealthSummary, StuckAssessment,
-    WAVEFORM_HEALTH_ANALYZER_IDENTITY, WaveformHealthAnalyzer, WaveformHealthConfig,
-    WaveformHealthError, WaveformHealthLevel, WaveformHealthReason, WaveformHealthStatistics,
+    WAVEFORM_HEALTH_ANALYZER_IDENTITY, WaveformHealthAnalyzer, WaveformHealthAvailability,
+    WaveformHealthConfig, WaveformHealthError, WaveformHealthLevel, WaveformHealthReason,
+    WaveformHealthStatistics, WaveformHealthUnavailableReason,
 };
 
 /// Stable machine-readable identifier for the currently authorized release stage.

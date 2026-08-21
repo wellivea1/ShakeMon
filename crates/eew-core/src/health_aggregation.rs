@@ -16,7 +16,7 @@ use thiserror::Error;
 use crate::{
     ComponentCoherenceAvailability, ComponentCoherenceWindowSummary, ComponentEligibility,
     ComponentGroupKey, HealthAssessedComponentWindowSummary, HealthUseRecommendation,
-    WAVEFORM_HEALTH_ANALYZER_IDENTITY, WaveformHealthLevel,
+    WAVEFORM_HEALTH_ANALYZER_IDENTITY, WaveformHealthAvailability, WaveformHealthLevel,
 };
 
 /// Stable identity for this aggregation boundary.
@@ -1163,11 +1163,11 @@ fn validate_dependency_identifier(
 fn validate_health_summary(
     health: &HealthAssessedComponentWindowSummary,
 ) -> Result<(), StationProviderHealthAggregationError> {
-    if health.schema_version != "eew.health-assessed-component-window.summary/1"
+    if health.schema_version != "eew.health-assessed-component-window.summary/2"
         || health.analyzer_identity != WAVEFORM_HEALTH_ANALYZER_IDENTITY
         || health.channels.len() != health.component_window.component_count
-        || health.component_window.schema_version != "eew.component-window.summary/1"
-        || health.component_window.assembler_identity != "eew-core/component-assembler/1"
+        || health.component_window.schema_version != "eew.component-window.summary/2"
+        || health.component_window.assembler_identity != "eew-core/component-assembler/2"
         || health.component_window.components.len() != health.component_window.component_count
         || health.component_window.record_start_utc
             >= health.component_window.record_end_exclusive_utc
@@ -1209,7 +1209,7 @@ fn validate_health_summary(
         .iter()
         .zip(&health.component_window.components)
     {
-        if channel.schema_version != "eew.channel-waveform-health.summary/1"
+        if channel.schema_version != "eew.channel-waveform-health.summary/2"
             || channel.analyzer_identity != WAVEFORM_HEALTH_ANALYZER_IDENTITY
             || channel.capture_record_id != component.normalization.capture_record_id
             || channel.canonical_source != component.normalization.canonical_source
@@ -1217,6 +1217,18 @@ fn validate_health_summary(
             || channel.sample_values_displayed
             || !channel.experimental
             || channel.warning_capability
+        {
+            return Err(StationProviderHealthAggregationError::HealthSummaryMismatch);
+        }
+        let processing_eligible = component.processing.continuous_processing_eligible;
+        if matches!(channel.availability, WaveformHealthAvailability::Available)
+            != processing_eligible
+            || matches!(
+                channel.availability,
+                WaveformHealthAvailability::Unavailable { .. }
+            ) && (channel.level != WaveformHealthLevel::Ineligible
+                || channel.detection_recommendation != HealthUseRecommendation::Exclude
+                || channel.amplitude_recommendation != HealthUseRecommendation::Exclude)
         {
             return Err(StationProviderHealthAggregationError::HealthSummaryMismatch);
         }
