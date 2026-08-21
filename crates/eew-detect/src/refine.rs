@@ -257,6 +257,23 @@ impl Window {
         self.latest_index = 0;
     }
 
+    /// The retained sample at one absolute index, if it is still retained.
+    ///
+    /// Exposed so a caller that already drives this window can read the samples
+    /// it holds rather than keeping a second ring of the same values. A first-
+    /// motion measurement needs exactly the samples around a refined onset,
+    /// which is what this window is for; duplicating them would double the
+    /// retention and let the two copies disagree.
+    #[must_use]
+    pub fn value_at(&self, index: u64) -> Option<f64> {
+        if self.filled == 0 || index > self.latest_index || index < self.oldest_index() {
+            return None;
+        }
+        let back = usize::try_from(self.latest_index.saturating_sub(index)).ok()?;
+        let position = self.filled.checked_sub(1)?.checked_sub(back)?;
+        self.ordered().get(position).copied()
+    }
+
     /// The retained samples in time order, oldest first.
     fn ordered(&self) -> Vec<f64> {
         if self.filled < self.samples.len() {

@@ -1,0 +1,583 @@
+//! The seam between the waveform chain and the detector, driven end to end.
+//!
+//! Every other test in this repository exercises one side. `eew-core`'s tests
+//! prove the frame is right; `eew-detect`'s prove the detector and the pickers
+//! are right against evidence handed to them directly. Neither can see the
+//! thing that goes wrong at a seam: a value carried across it with the right
+//! type and the wrong meaning.
+//!
+//! So these run real miniSEED bytes through admission, assembly, health,
+//! response correction, resampling, orientation, coherence, the detector, the
+//! refinement and the P path, and check what comes out the far end.
+//!
+//! The signal is synthetic. Planning document 13's rule applies in full: this
+//! establishes engineering behaviour and nothing whatever about natural-event
+//! accuracy. No threshold here was selected against data, and every record the
+//! adapter emits says so.
+
+use std::{error::Error, sync::Arc};
+
+use eew_capture::{CaptureWriter, FilesystemCaptureStorage};
+use eew_core::{
+    ArchiveOrigin, CanonicalOrientationConfig, CausalResamplingConfig, ComponentAssemblyConfig,
+    ComponentCoherenceConfig, DetectorInputFrame, DetectorInputPipeline,
+    DetectorInputPipelineConfig, ManualClock, NormalizedWaveformRecord, WaveformHealthConfig,
+    normalize_archive_record,
+};
+use eew_detect::{
+    ThresholdBasis,
+    pick::{PhaseFamily, PickState},
+    recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector},
+};
+use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+use eew_ingest::{
+    AdmittedStationXmlSnapshot, MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance,
+    admit_stationxml,
+};
+use eew_station::{FrameResetReason, StationError, StationProcessor, StationProcessorConfig};
+use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+
+const NETWORK: &str = "XF";
+const STATION: &str = "ADP01";
+const LOCATION: &str = "00";
+const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
+const RATE_HZ: f64 = 100.0;
+const SAMPLE_PERIOD_NANOS: u64 = 10_000_000;
+
+struct Archive {
+    _directory: tempfile::TempDir,
+    writer: CaptureWriter,
+}
+
+impl Archive {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let storage = FilesystemCaptureStorage::new(directory.path().to_path_buf())?;
+        Ok(Self {
+            writer: CaptureWriter::new(Arc::new(storage)),
+            _directory: directory,
+        })
+    }
+
+    fn record(
+        &self,
+        metadata: &AdmittedStationXmlSnapshot,
+        channel: &str,
+        first_sample_index: usize,
+        samples: &[i32],
+        ordinal: u64,
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
+        let bytes = record_bytes(channel, first_sample_index, samples)?;
+        let origin = ArchiveOrigin {
+            provider: "test-archive".to_owned(),
+            endpoint: "test-bucket".to_owned(),
+            object_key: format!("{channel}-{first_sample_index}.ms"),
+            receipt_sha256: "a".repeat(64),
+        };
+        Ok(Arc::new(normalize_archive_record(
+            &self.writer,
+            &origin,
+            &bytes,
+            ordinal,
+            MiniSeedLimits::default(),
+            &[metadata],
+        )?))
+    }
+}
+
+fn start_time(sample_index: usize) -> Result<NanoTime, Box<dyn Error>> {
+    let offset_nanos = u64::try_from(sample_index)?
+        .checked_mul(SAMPLE_PERIOD_NANOS)
+        .ok_or("offset overflow")?;
+    let absolute_second = 3_u64
+        .checked_add(offset_nanos / 1_000_000_000)
+        .ok_or("second overflow")?;
+    let minute = 2_u64
+        .checked_add(absolute_second / 60)
+        .ok_or("minute overflow")?;
+    if minute >= 60 {
+        return Err("record crossed an hour boundary".into());
+    }
+    Ok(NanoTime {
+        year: 2026,
+        day: 226,
+        hour: 1,
+        minute: u8::try_from(minute)?,
+        second: u8::try_from(absolute_second % 60)?,
+        nanosecond: u32::try_from(offset_nanos % 1_000_000_000)?,
+    })
+}
+
+fn record_bytes(
+    channel: &str,
+    first_sample_index: usize,
+    samples: &[i32],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let record = MseedRecord::new_v3()
+        .with_nslc(NETWORK, STATION, LOCATION, channel)
+        .with_start_time(start_time(first_sample_index)?)
+        .with_sample_rate(RATE_HZ)
+        .with_encoding(EncodingFormat::Int32)
+        .with_samples(Samples::Int(samples.to_vec()));
+    Ok(encode(&record)?)
+}
+
+/// A two-origin-zero, two-stable-pole velocity response.
+///
+/// The one analog family ADR-0038 registers as causally correctable. A bare
+/// instrument sensitivity is not enough: the response-correction stage refuses
+/// an unregistered chain rather than inventing one, so a fixture without poles
+/// and zeros produces frames with no canonical output at all — which is what
+/// the first version of this test measured.
+fn channel_xml(channel: &str) -> String {
+    let (azimuth, dip) = match channel {
+        "HHZ" => (0.0, -90.0),
+        "HHN" => (0.0, 0.0),
+        _ => (90.0, 0.0),
+    };
+    format!(
+        r#"<Channel code="{channel}" locationCode="{LOCATION}" startDate="2026-01-01T00:00:00Z">
+  <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip>
+  <SampleRate>{RATE_HZ}</SampleRate>
+  <Response>
+    <InstrumentSensitivity><Value>2000</Value><Frequency>10</Frequency>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+    </InstrumentSensitivity>
+    <Stage number="1"><PolesZeros>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1.0007860909905932</NormalizationFactor>
+      <NormalizationFrequency>10</NormalizationFrequency>
+      <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Pole number="2"><Real>-8.884</Real><Imaginary>-8.887</Imaginary></Pole>
+      <Pole number="3"><Real>-8.884</Real><Imaginary>8.887</Imaginary></Pole>
+    </PolesZeros><StageGain><Value>2</Value><Frequency>10</Frequency></StageGain></Stage>
+    <Stage number="2"><PolesZeros>
+      <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency>
+    </PolesZeros><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>
+  </Response>
+</Channel>"#
+    )
+}
+
+fn snapshot() -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let channels = CHANNELS.map(channel_xml).join("");
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>adapter</Source>
+  <Created>2026-08-21T00:00:00Z</Created>
+  <Network code="{NETWORK}" startDate="2026-01-01T00:00:00Z">
+    <Station code="{STATION}" startDate="2026-01-01T00:00:00Z">
+      <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
+      <Site><Name>Adapter</Name></Site>{channels}
+    </Station>
+  </Network>
+</FDSNStationXML>"#
+    );
+    let provenance = StationXmlSnapshotProvenance::new(
+        eew_domain::ProviderId::new("adapter-provider")?,
+        eew_domain::EndpointId::new("adapter-endpoint")?,
+        eew_domain::TransportSessionId::new("adapter-session")?,
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+        "https://example.invalid/stationxml",
+    )?;
+    Ok(admit_stationxml(
+        document.as_bytes(),
+        provenance,
+        StationXmlLimits::default(),
+    )?)
+}
+
+/// Samples before an onset must outlast the detector's warmup.
+///
+/// `Config::unselected` warms up for ten seconds; at 100 Hz that is a thousand
+/// samples, and an arrival inside it can never trigger however large it is.
+const WARMUP_SAMPLES: usize = 1_500;
+
+/// Quiet noise, then a steep, impulsive, vertically polarized arrival.
+///
+/// Shaped for the P path on purpose: the motion is linear, steeply inclined,
+/// and grows on every component. That is the arrival the path is supposed to
+/// name, and building one lets the negative cases below mean something.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "a synthetic fixture whose sample counts and amplitudes are small constants"
+)]
+fn waveform(count: usize, onset: usize) -> [Vec<i32>; 3] {
+    let mut vertical = Vec::with_capacity(count);
+    let mut north = Vec::with_capacity(count);
+    let mut east = Vec::with_capacity(count);
+    for index in 0..count {
+        let noise = match index % 5 {
+            0 => 2,
+            1 => -1,
+            2 => 1,
+            3 => -2,
+            _ => 0,
+        };
+        if index < onset {
+            vertical.push(noise);
+            north.push(noise);
+            east.push(-noise);
+        } else {
+            let age = index - onset;
+            // A decaying oscillation, large on the vertical and small but
+            // present on the horizontals: linear, steep, growing everywhere.
+            let envelope = 400.0 * (-(age as f64) / 60.0).exp();
+            let phase = (age as f64) * 0.7;
+            let swing = envelope * phase.sin();
+            vertical.push(swing as i32 + noise);
+            north.push((swing * 0.12) as i32 + noise);
+            east.push((swing * 0.09) as i32 - noise);
+        }
+    }
+    [vertical, north, east]
+}
+
+fn pipeline_config() -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
+    Ok(DetectorInputPipelineConfig::new(
+        ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
+        WaveformHealthConfig::default(),
+        eew_core::CausalPassbandConfig::new(0.5, 20.0, 1_000_000, 64, 4_096)?,
+        CausalResamplingConfig::new(50, 64, 32, 4_096, 4_096)?,
+        CanonicalOrientationConfig::bounded(),
+        ComponentCoherenceConfig::new(2, 32, 32, 4_096)?,
+    ))
+}
+
+/// Runs the waveform chain and returns the frames a detector would consume.
+fn frames(
+    archive: &Archive,
+    metadata: &AdmittedStationXmlSnapshot,
+    traces: &[Vec<i32>; 3],
+    window_samples: usize,
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let clock = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    );
+    let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
+    let mut produced = Vec::new();
+    let mut ordinal = 0;
+    let total = traces[0].len();
+    let mut first = 0;
+    while first < total {
+        let end = (first + window_samples).min(total);
+        for (channel, trace) in CHANNELS.iter().zip(traces) {
+            let record = archive.record(metadata, channel, first, &trace[first..end], ordinal)?;
+            ordinal += 1;
+            produced.extend(pipeline.ingest(&record, &clock)?.into_frames());
+            clock.advance(DurationNanos::from_nanos(1))?;
+        }
+        // The records covered this much real time, so the bounded reorder
+        // deadline expires between windows exactly as it would on a live feed.
+        // Holding the clock still instead makes every window pending at once,
+        // which is a property of the test harness rather than of the chain.
+        let covered = u64::try_from(end - first)?
+            .checked_mul(SAMPLE_PERIOD_NANOS)
+            .ok_or("record duration overflow")?;
+        clock.advance(DurationNanos::from_nanos(covered))?;
+        first = end;
+    }
+    clock.advance(DurationNanos::from_nanos(500_000_000))?;
+    produced.extend(pipeline.advance(&clock)?);
+    produced.extend(pipeline.finish(&clock)?);
+    assert!(!pipeline.is_poisoned(), "the waveform chain poisoned");
+    Ok(produced)
+}
+
+/// Builds one detector at whatever rate the station's frames arrive at.
+fn build_detector(rate_hz: f64) -> Result<StaLtaDetector, StationError> {
+    StaLtaDetector::new(StaLtaConfig::unselected(), rate_hz).map_err(|error| {
+        StationError::UnusableDetector {
+            rate_hz,
+            detail: error.to_string(),
+        }
+    })
+}
+
+type Processor = StationProcessor<StaLtaDetector, fn(f64) -> Result<StaLtaDetector, StationError>>;
+
+fn processor() -> Result<Processor, Box<dyn Error>> {
+    Ok(StationProcessor::new(
+        StationProcessorConfig::unselected(),
+        build_detector as fn(f64) -> Result<StaLtaDetector, StationError>,
+    )?)
+}
+
+#[test]
+fn a_frame_reaches_the_detector_and_produces_a_candidate() -> Result<(), Box<dyn Error>> {
+    let archive = Archive::new()?;
+    let metadata = snapshot()?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+    let produced = frames(&archive, &metadata, &traces, 100)?;
+    assert!(!produced.is_empty(), "the chain produced no frames");
+
+    let mut processor = processor()?;
+    let mut candidates = Vec::new();
+    let mut picks = Vec::new();
+    for frame in &produced {
+        let outcome = processor.observe(frame)?;
+        candidates.extend(outcome.candidates().to_vec());
+        picks.extend(outcome.picks().to_vec());
+    }
+
+    assert!(
+        !candidates.is_empty(),
+        "a clear arrival produced no candidate; the seam is not carrying samples"
+    );
+    let statistics = processor.statistics();
+    assert!(statistics.samples_observed > 0);
+    assert_eq!(statistics.tracked_stations, 1);
+    let _ = picks;
+    Ok(())
+}
+
+#[test]
+fn a_candidate_carries_the_lineage_the_contract_asks_for() -> Result<(), Box<dyn Error>> {
+    // The failure mode a seam test exists for: a field carried across with the
+    // right type and the wrong meaning, or quietly defaulted.
+    let archive = Archive::new()?;
+    let metadata = snapshot()?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+    let produced = frames(&archive, &metadata, &traces, 100)?;
+
+    let mut processor = processor()?;
+    let mut candidates = Vec::new();
+    for frame in &produced {
+        candidates.extend(processor.observe(frame)?.candidates().to_vec());
+    }
+    let candidate = candidates.first().ok_or("no candidate to inspect")?;
+
+    assert_eq!(candidate.stream.network, NETWORK);
+    assert_eq!(candidate.stream.station, STATION);
+    assert!(candidate.stream.canonical_source.contains(STATION));
+    assert!(
+        !candidate.stream.metadata_epoch.is_empty(),
+        "the metadata epoch did not cross the seam"
+    );
+    assert_eq!(
+        candidate.stream.component, None,
+        "a composed three-component representation is not a named component"
+    );
+
+    // The detector ran at the resampled rate, not the instrument rate. Carrying
+    // the instrument's 100 Hz here would misstate every duration computed from
+    // it downstream.
+    assert!(
+        (candidate.lineage.sample_rate_hz - 50.0).abs() < f64::EPSILON,
+        "the detector's rate was reported as {}",
+        candidate.lineage.sample_rate_hz
+    );
+    assert!(candidate.lineage.response_corrected);
+    assert!(candidate.lineage.canonical_orientation);
+    assert!(!candidate.lineage.unit.is_empty());
+    assert!(!candidate.lineage.pipeline_identity.is_empty());
+    assert!(candidate.lineage.source_reference.is_some());
+
+    // Latency is decomposed, and the parts this adapter did not measure are
+    // absent rather than zero.
+    assert!(candidate.latency.observation_wait_nanos.is_some());
+    assert!(candidate.latency.preprocessing_nanos.is_some());
+    assert_eq!(candidate.latency.queue_nanos, None);
+    assert_eq!(candidate.latency.compute_nanos, None);
+
+    assert!(!candidate.declares_event);
+    assert!(!candidate.warning_capability);
+    assert!(candidate.experimental);
+    candidate.validate()?;
+    Ok(())
+}
+
+#[test]
+fn the_onset_reported_is_the_first_crossing_not_the_moment_of_decision()
+-> Result<(), Box<dyn Error>> {
+    // Section 5.1's rule, checked across the seam rather than inside the
+    // detector: a stronger signal must not produce a later onset.
+    let archive = Archive::new()?;
+    let metadata = snapshot()?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+    let produced = frames(&archive, &metadata, &traces, 100)?;
+
+    let mut processor = processor()?;
+    let mut candidates = Vec::new();
+    for frame in &produced {
+        candidates.extend(processor.observe(frame)?.candidates().to_vec());
+    }
+    let candidate = candidates.first().ok_or("no candidate to inspect")?;
+    assert!(
+        candidate.first_crossing_utc <= candidate.latest_sample_utc,
+        "the crossing was reported after the sample that decided it"
+    );
+    assert!(candidate.first_sample_utc <= candidate.first_crossing_utc);
+    Ok(())
+}
+
+#[test]
+fn a_pick_names_the_candidate_it_refines_and_claims_no_more_than_it_can()
+-> Result<(), Box<dyn Error>> {
+    let archive = Archive::new()?;
+    let metadata = snapshot()?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+    let produced = frames(&archive, &metadata, &traces, 100)?;
+
+    let mut processor = processor()?;
+    let mut candidate_ids = Vec::new();
+    let mut picks = Vec::new();
+    for frame in &produced {
+        let outcome = processor.observe(frame)?;
+        candidate_ids.extend(
+            outcome
+                .candidates()
+                .iter()
+                .map(|candidate| candidate.candidate_id.clone()),
+        );
+        picks.extend(outcome.picks().to_vec());
+    }
+
+    assert!(
+        !picks.is_empty(),
+        "the refinement window never filled, so nothing was picked"
+    );
+    for pick in &picks {
+        assert!(
+            candidate_ids.contains(&pick.candidate_id),
+            "a pick named a candidate that was never emitted"
+        );
+        assert!(!pick.warning_capability);
+        assert!(pick.experimental);
+        assert_eq!(pick.state, PickState::Refined);
+        // The refinement wait is observation, not compute, and it is reported.
+        assert!(pick.refinement_wait_nanos.is_some_and(|wait| wait > 0));
+        // An indeterminate family may not carry a detailed code; this path
+        // never emits one either way.
+        assert_eq!(pick.detailed_phase, None);
+        assert!(matches!(
+            pick.family,
+            PhaseFamily::P | PhaseFamily::Indeterminate
+        ));
+        pick.validate()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_arrival_is_not_picked_as_a_p() -> Result<(), Box<dyn Error>> {
+    // The P path declines a later arrival, and the adapter has to carry that
+    // rule across the seam by remembering the stream's history rather than
+    // asking the picker fresh each time.
+    let archive = Archive::new()?;
+    let metadata = snapshot()?;
+    let mut traces = waveform(4_000, WARMUP_SAMPLES);
+    // A second arrival, well after the first has decayed.
+    let second = waveform(4_000, 3_000);
+    for (index, trace) in traces.iter_mut().enumerate() {
+        for sample in 3_000..4_000 {
+            trace[sample] = trace[sample].saturating_add(second[index][sample]);
+        }
+    }
+    let produced = frames(&archive, &metadata, &traces, 100)?;
+
+    let mut processor = processor()?;
+    let mut picks = Vec::new();
+    for frame in &produced {
+        picks.extend(processor.observe(frame)?.picks().to_vec());
+    }
+    let p_picks = picks
+        .iter()
+        .filter(|pick| pick.family == PhaseFamily::P)
+        .count();
+    assert!(
+        p_picks <= 1,
+        "{p_picks} arrivals were declared P on one continuous stream"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_frame_without_canonical_output_resets_the_station() -> Result<(), Box<dyn Error>> {
+    // The barrier, carried across the seam. `eew-core` refuses to carry filter
+    // memory across a hole; this side must refuse to carry a background
+    // estimate across the same hole, or the detector's threshold after the gap
+    // is a threshold learned before it.
+    let archive = Archive::new()?;
+    let metadata = snapshot()?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+    let mut produced = frames(&archive, &metadata, &traces, 100)?;
+    assert!(produced.len() > 4);
+
+    let mut contiguous = processor()?;
+    let mut saw_reset = false;
+    for frame in &mut produced {
+        let outcome = contiguous.observe(frame)?;
+        if outcome
+            .resets()
+            .contains(&FrameResetReason::TimeDiscontinuity)
+        {
+            saw_reset = true;
+        }
+    }
+    // A contiguous run resets exactly once, on its first frame.
+    assert!(!saw_reset, "a contiguous run reported a discontinuity");
+    assert_eq!(contiguous.statistics().resets, 1);
+
+    // Now feed the same frames again to a fresh processor with a hole in them.
+    let mut gapped = processor()?;
+    let mut reasons = Vec::new();
+    for (index, frame) in produced.iter().enumerate() {
+        if index == 3 {
+            continue;
+        }
+        reasons.extend(gapped.observe(frame)?.resets().to_vec());
+    }
+    assert!(
+        reasons.contains(&FrameResetReason::TimeDiscontinuity),
+        "a skipped frame did not reset the station: {reasons:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn nothing_the_adapter_emits_claims_a_selected_threshold() -> Result<(), Box<dyn Error>> {
+    // ADR-0044. The detector's basis travels onto every candidate through its
+    // threshold version, and the placeholder set says what it is.
+    let detector = build_detector(50.0)?;
+    assert_eq!(
+        eew_detect::CandidateDetector::threshold_basis(&detector),
+        ThresholdBasis::Unselected
+    );
+    assert_eq!(
+        StationProcessorConfig::unselected().p_thresholds.basis,
+        ThresholdBasis::Unselected
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unusable_configuration_is_refused_before_any_frame_is_read() {
+    let mut config = StationProcessorConfig::unselected();
+    config.polarization_seconds = 0.0;
+    assert!(
+        StationProcessor::new(
+            config,
+            build_detector as fn(f64) -> Result<StaLtaDetector, StationError>
+        )
+        .is_err()
+    );
+
+    let mut config = StationProcessorConfig::unselected();
+    config.p_thresholds.maximum_horizontality = 1.0;
+    assert!(
+        StationProcessor::new(
+            config,
+            build_detector as fn(f64) -> Result<StaLtaDetector, StationError>
+        )
+        .is_err()
+    );
+}

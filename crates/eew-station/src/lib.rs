@@ -1,0 +1,1030 @@
+//! Station-level scientific processing: detector-input frames in, candidates
+//! and phase picks out.
+//!
+//! `eew-core` produces a [`DetectorInputFrame`] and nothing consumed it.
+//! `eew-detect` consumes samples and nothing produced them for it. The two
+//! halves had never met, and this is where they do.
+//!
+//! ## Why a separate crate
+//!
+//! The obvious alternative is to have `eew-detect` read frames directly. That
+//! would make the detector depend on the entire waveform stack — miniSEED
+//! admission, StationXML, response correction, resampling, orientation — so a
+//! change to any of them would be a change to the detector's dependency graph,
+//! and a second detector method could not be reviewed without it. `eew-detect`
+//! stays a crate about detection, `eew-core` stays a crate about waveforms, and
+//! the join lives here, where it is allowed to know about both.
+//!
+//! ## What crosses the seam
+//!
+//! Everything the detection record contract asks for, carried rather than
+//! reconstructed: canonical source, network, station, provider, metadata epoch,
+//! the physical unit, the sample rate the detector actually ran at, whether the
+//! representation was response-corrected and canonically oriented, why state
+//! was last reset, and the separate latency components the frame already
+//! measured. Anything this could not carry is `None` rather than a plausible
+//! default.
+//!
+//! ## What it does not do
+//!
+//! It selects nothing. Thresholds arrive from the caller and carry their own
+//! [`eew_detect::ThresholdBasis`]; the placeholder sets say `Unselected` and
+//! ADR-0044 records why no other value is available yet. It does not associate, locate,
+//! estimate a magnitude, or issue anything. A candidate is a threshold crossing
+//! on one station and a pick is a refined arrival time on one station, and
+//! neither is an event.
+
+use std::collections::BTreeMap;
+
+use eew_core::{ComponentEligibility, ComponentGroupKey, DetectorInputFrame, PhysicalUnit};
+use eew_detect::{
+    ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
+    candidate::{
+        CandidateLatency, DetectionCandidate, DetectorIdentity, Eligibility, EligibilityReason,
+        InputCondition, InputLineage, StreamIdentity,
+    },
+    p_pick::{self, Thresholds as PThresholds},
+    pick::{OnsetUncertainty, PhaseFamily, PhasePick, PickConfidence, PickState, PickerIdentity},
+    polarization::{Covariance, Zne},
+    refine::{self, Window as RefinementWindow},
+    s_pick::AmplitudeEvolution,
+};
+use eew_domain::UtcTimestamp;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+/// Stable identity of this adapter.
+pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/1";
+
+/// Compiled ceiling on stations one processor tracks at once.
+pub const MAX_TRACKED_STATIONS: usize = 4_096;
+/// Compiled ceiling on candidates awaiting refinement per station.
+///
+/// One is enough for the P path, which declines a second arrival anyway, but a
+/// hard number belongs here rather than in an assumption.
+pub const MAX_PENDING_CANDIDATES: usize = 8;
+
+/// Caller-owned configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StationProcessorConfig {
+    pub refinement: refine::Config,
+    /// Rolling span the polarization covariance is measured over.
+    pub polarization_seconds: f64,
+    pub p_thresholds: PThresholds,
+    pub max_tracked_stations: usize,
+    pub max_pending_candidates: usize,
+}
+
+impl StationProcessorConfig {
+    /// Placeholder values, declared as such.
+    ///
+    /// Every threshold here is a conventional magnitude rather than a value
+    /// this project measured, and [`Self::p_thresholds`] says so on its face.
+    #[must_use]
+    pub fn unselected() -> Self {
+        Self {
+            refinement: refine::Config::unselected(),
+            polarization_seconds: 1.0,
+            p_thresholds: PThresholds::unselected(),
+            max_tracked_stations: MAX_TRACKED_STATIONS,
+            max_pending_candidates: MAX_PENDING_CANDIDATES,
+        }
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`StationError`] when a bound is outside its compiled ceiling or
+    /// a threshold set could not separate anything.
+    pub fn validate(&self) -> Result<(), StationError> {
+        if !(1..=MAX_TRACKED_STATIONS).contains(&self.max_tracked_stations) {
+            return Err(StationError::InvalidBound {
+                bound: "max_tracked_stations",
+                actual: self.max_tracked_stations,
+                maximum: MAX_TRACKED_STATIONS,
+            });
+        }
+        if !(1..=MAX_PENDING_CANDIDATES).contains(&self.max_pending_candidates) {
+            return Err(StationError::InvalidBound {
+                bound: "max_pending_candidates",
+                actual: self.max_pending_candidates,
+                maximum: MAX_PENDING_CANDIDATES,
+            });
+        }
+        if !self.polarization_seconds.is_finite() || self.polarization_seconds <= 0.0 {
+            return Err(StationError::InvalidPolarizationSpan {
+                seconds: self.polarization_seconds,
+            });
+        }
+        self.p_thresholds
+            .validate()
+            .map_err(|error| StationError::UnusableThresholds {
+                detail: error.to_string(),
+            })?;
+        Ok(())
+    }
+}
+
+/// Why the processor refused.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum StationError {
+    #[error("{bound} is {actual}; 1..={maximum} is required")]
+    InvalidBound {
+        bound: &'static str,
+        actual: usize,
+        maximum: usize,
+    },
+    #[error("a polarization span of {seconds} seconds is not usable")]
+    InvalidPolarizationSpan { seconds: f64 },
+    #[error("the configured thresholds cannot separate anything: {detail}")]
+    UnusableThresholds { detail: String },
+    #[error("station capacity {capacity} is full")]
+    StationCapacityExceeded { capacity: usize },
+    #[error("pending-candidate capacity {capacity} is full for {station}")]
+    PendingCapacityExceeded { capacity: usize, station: String },
+    #[error("the refinement window could not be built at {rate_hz} Hz: {detail}")]
+    UnusableRefinementWindow { rate_hz: f64, detail: String },
+    #[error("the detector could not be built at {rate_hz} Hz: {detail}")]
+    UnusableDetector { rate_hz: f64, detail: String },
+    #[error("station processing counter overflow")]
+    CounterOverflow,
+    #[error("identity could not be serialized: {message}")]
+    IdentitySerialization { message: String },
+}
+
+/// Why one station's causal state was cleared.
+///
+/// Distinct from [`ResetReason`], which is the detector's own vocabulary. This
+/// says what the *frame* showed; the detector is told the nearest thing it can
+/// express, and both are recorded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameResetReason {
+    /// Nothing has been seen for this station yet.
+    FirstFrame,
+    /// The frame's samples do not continue the previous frame's.
+    TimeDiscontinuity,
+    /// The station's sample rate changed.
+    SampleRateChanged,
+    /// The admitted metadata epoch changed.
+    MetadataEpochChanged,
+    /// The physical unit changed.
+    UnitChanged,
+    /// The frame carried no canonical samples.
+    ///
+    /// Includes the case `eew-core`'s station barrier already handled upstream:
+    /// this side must clear its own state too, or the detector would carry a
+    /// background estimate across a hole the waveform chain refused to carry
+    /// filter memory across.
+    NoCanonicalOutput,
+}
+
+impl FrameResetReason {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstFrame => "first_frame",
+            Self::TimeDiscontinuity => "time_discontinuity",
+            Self::SampleRateChanged => "sample_rate_changed",
+            Self::MetadataEpochChanged => "metadata_epoch_changed",
+            Self::UnitChanged => "unit_changed",
+            Self::NoCanonicalOutput => "no_canonical_output",
+        }
+    }
+
+    /// The nearest thing the detector's own vocabulary can express.
+    #[must_use]
+    pub const fn detector_reason(self) -> ResetReason {
+        match self {
+            Self::FirstFrame => ResetReason::FirstObservation,
+            Self::TimeDiscontinuity | Self::NoCanonicalOutput => ResetReason::Discontinuity,
+            Self::SampleRateChanged => ResetReason::SampleRateChanged,
+            Self::MetadataEpochChanged | Self::UnitChanged => ResetReason::MetadataEpochChanged,
+        }
+    }
+}
+
+/// What one frame produced.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameOutcome {
+    candidates: Vec<DetectionCandidate>,
+    picks: Vec<PhasePick>,
+    resets: Vec<FrameResetReason>,
+}
+
+impl FrameOutcome {
+    #[must_use]
+    pub fn candidates(&self) -> &[DetectionCandidate] {
+        &self.candidates
+    }
+
+    #[must_use]
+    pub fn picks(&self) -> &[PhasePick] {
+        &self.picks
+    }
+
+    /// Why this frame cleared the station's causal state, if it did.
+    #[must_use]
+    pub fn resets(&self) -> &[FrameResetReason] {
+        &self.resets
+    }
+}
+
+/// Bounded counters over one processor's lifetime.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct StationProcessorStatistics {
+    pub schema_version: &'static str,
+    pub processor_identity: &'static str,
+    pub frames_observed: u64,
+    pub frames_without_canonical_output: u64,
+    pub samples_observed: u64,
+    pub candidates: u64,
+    pub picks: u64,
+    pub p_picks: u64,
+    pub indeterminate_picks: u64,
+    pub declined_picks: u64,
+    pub resets: u64,
+    pub tracked_stations: usize,
+    pub pending_candidates: usize,
+}
+
+/// A candidate waiting for enough post-onset signal to be refined.
+///
+/// Deliberately narrow. Stream identity, eligibility, lineage and reset reasons
+/// all live on the candidate this names, and a pick names the candidate — so
+/// holding a second copy here would create two records of the same facts that
+/// could later disagree.
+#[derive(Clone, Debug)]
+struct PendingCandidate {
+    candidate_id: String,
+    first_crossing_index: u64,
+    sample_rate_hz: f64,
+    /// The instant sample zero of the state fell on, so a refined onset index
+    /// can be turned back into a UTC instant.
+    state_start_utc: UtcTimestamp,
+}
+
+/// Per-sample energy, retained only as far back as refinement can reach.
+#[derive(Clone, Debug)]
+struct EnergyRing {
+    vertical: Vec<f64>,
+    horizontal: Vec<f64>,
+    next: usize,
+    filled: usize,
+    latest_index: u64,
+}
+
+impl EnergyRing {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(3);
+        Self {
+            vertical: vec![0.0; capacity],
+            horizontal: vec![0.0; capacity],
+            next: 0,
+            filled: 0,
+            latest_index: 0,
+        }
+    }
+
+    fn push(&mut self, index: u64, vertical: f64, horizontal: f64) {
+        let slot = self.next;
+        self.vertical[slot] = vertical;
+        self.horizontal[slot] = horizontal;
+        self.next = if slot + 1 == self.vertical.len() {
+            0
+        } else {
+            slot + 1
+        };
+        if self.filled < self.vertical.len() {
+            self.filled += 1;
+        }
+        self.latest_index = index;
+    }
+
+    fn clear(&mut self) {
+        self.next = 0;
+        self.filled = 0;
+        self.latest_index = 0;
+    }
+
+    fn oldest_index(&self) -> u64 {
+        let retained = u64::try_from(self.filled.saturating_sub(1)).unwrap_or(u64::MAX);
+        self.latest_index.saturating_sub(retained)
+    }
+
+    /// Mean square either side of a split, over what is retained.
+    ///
+    /// Returns `None` when either side is empty: a growth ratio computed from
+    /// no samples is a number with no measurement behind it.
+    fn split_energy(&self, split_index: u64) -> Option<(f64, f64, f64, f64)> {
+        if self.filled == 0 || split_index <= self.oldest_index() || split_index > self.latest_index
+        {
+            return None;
+        }
+        let capacity = self.vertical.len();
+        let start = if self.filled < capacity { 0 } else { self.next };
+        let mut before = (0.0_f64, 0.0_f64, 0_u32);
+        let mut after = (0.0_f64, 0.0_f64, 0_u32);
+        for offset in 0..self.filled {
+            let slot = (start + offset) % capacity;
+            let index = self.oldest_index().saturating_add(offset as u64);
+            let bucket = if index < split_index {
+                &mut before
+            } else {
+                &mut after
+            };
+            bucket.0 += self.vertical[slot];
+            bucket.1 += self.horizontal[slot];
+            bucket.2 = bucket.2.saturating_add(1);
+        }
+        if before.2 == 0 || after.2 == 0 {
+            return None;
+        }
+        let before_count = f64::from(before.2);
+        let after_count = f64::from(after.2);
+        Some((
+            before.0 / before_count,
+            before.1 / before_count,
+            after.0 / after_count,
+            after.1 / after_count,
+        ))
+    }
+}
+
+/// One station's causal state.
+#[derive(Debug)]
+struct StationState<D> {
+    detector: D,
+    refinement: RefinementWindow,
+    covariance: Covariance,
+    energy: EnergyRing,
+    /// Absolute sample counter since the last reset.
+    sample_index: u64,
+    /// The instant sample zero of the current state fell on.
+    ///
+    /// The detector's history begins here, which is usually many frames before
+    /// the frame a crossing lands in. Deriving a candidate's first sample time
+    /// from the *current* frame instead reports the detector as having been
+    /// built from one frame of signal, and puts the first crossing outside the
+    /// range the record says it came from.
+    state_start_utc: Option<UtcTimestamp>,
+    /// The instant the next sample must start at for the stream to be continuous.
+    next_expected_utc: Option<UtcTimestamp>,
+    sample_rate_hz: Option<u32>,
+    unit: Option<PhysicalUnit>,
+    metadata_epoch: Option<String>,
+    history: ArrivalHistory,
+    pending: Vec<PendingCandidate>,
+    last_reset: FrameResetReason,
+}
+
+/// Drives one detector and one picker per station over detector-input frames.
+///
+/// The detector is built per station, at the rate that station's frames
+/// actually arrive at. A detector constructed once at a rate chosen in advance
+/// would be running windows of the wrong length the moment a stream resampled
+/// to something else, and nothing would say so.
+#[derive(Debug)]
+pub struct StationProcessor<D, F> {
+    config: StationProcessorConfig,
+    make_detector: F,
+    stations: BTreeMap<ComponentGroupKey, StationState<D>>,
+    counters: StationProcessorStatistics,
+}
+
+impl<D, F> StationProcessor<D, F>
+where
+    D: CandidateDetector,
+    F: Fn(f64) -> Result<D, StationError>,
+{
+    /// # Errors
+    ///
+    /// Returns [`StationError`] when the configuration is unusable.
+    pub fn new(config: StationProcessorConfig, make_detector: F) -> Result<Self, StationError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            make_detector,
+            stations: BTreeMap::new(),
+            counters: StationProcessorStatistics {
+                schema_version: "eew.station-processor.statistics/1",
+                processor_identity: STATION_PROCESSOR_IDENTITY,
+                ..StationProcessorStatistics::default()
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn statistics(&self) -> StationProcessorStatistics {
+        let mut statistics = self.counters.clone();
+        statistics.tracked_stations = self.stations.len();
+        statistics.pending_candidates = self
+            .stations
+            .values()
+            .map(|station| station.pending.len())
+            .sum();
+        statistics
+    }
+
+    /// Consumes one detector-input frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StationError`] on a bound or an unusable rate. A frame that
+    /// carries no usable samples is not an error: it resets the station and
+    /// says so in [`FrameOutcome::resets`].
+    pub fn observe(&mut self, frame: &DetectorInputFrame) -> Result<FrameOutcome, StationError> {
+        bump(&mut self.counters.frames_observed)?;
+        let summary = frame.component_window().summary();
+        let group = summary.group.clone();
+
+        let Some(canonical) = frame.canonical() else {
+            bump(&mut self.counters.frames_without_canonical_output)?;
+            let mut outcome = FrameOutcome::default();
+            if let Some(station) = self.stations.get_mut(&group) {
+                station.reset(FrameResetReason::NoCanonicalOutput);
+                outcome.resets.push(FrameResetReason::NoCanonicalOutput);
+                bump(&mut self.counters.resets)?;
+            }
+            return Ok(outcome);
+        };
+        let Some(start_utc) = canonical.output_start_utc() else {
+            bump(&mut self.counters.frames_without_canonical_output)?;
+            return Ok(FrameOutcome::default());
+        };
+        let basis = canonical.basis();
+        let rate_hz = basis.target_sample_rate_hz;
+        let unit = canonical.unit();
+        let epoch = summary
+            .components
+            .first()
+            .map(|component| component.normalization.metadata_epoch_sha256.clone())
+            .unwrap_or_default();
+
+        if !self.stations.contains_key(&group) {
+            if self.stations.len() >= self.config.max_tracked_stations {
+                return Err(StationError::StationCapacityExceeded {
+                    capacity: self.config.max_tracked_stations,
+                });
+            }
+            let detector = (self.make_detector)(f64::from(rate_hz))?;
+            let state = StationState::new(detector, &self.config, f64::from(rate_hz))?;
+            self.stations.insert(group.clone(), state);
+        }
+
+        // Reasons are collected before any sample is consumed, so a frame that
+        // both resets and produces a candidate reports the reset that preceded
+        // the candidate rather than one discovered afterwards.
+        let mut outcome = FrameOutcome::default();
+        {
+            let station = self
+                .stations
+                .get_mut(&group)
+                .ok_or(StationError::CounterOverflow)?;
+            for reason in station.reset_reasons(start_utc, rate_hz, unit, &epoch) {
+                station.reset(reason);
+                outcome.resets.push(reason);
+                bump(&mut self.counters.resets)?;
+            }
+            station.sample_rate_hz = Some(rate_hz);
+            station.unit = Some(unit);
+            station.metadata_epoch = Some(epoch.clone());
+        }
+
+        let stream = stream_identity(summary, unit.stationxml_symbol(), &epoch);
+        let eligibility = eligibility_of(summary.eligibility);
+
+        // One pass over the frame's canonical vectors.
+        let mut crossings = Vec::new();
+        {
+            let station = self
+                .stations
+                .get_mut(&group)
+                .ok_or(StationError::CounterOverflow)?;
+            for vector in canonical.values() {
+                let index = station.sample_index;
+                if station.state_start_utc.is_none() {
+                    station.state_start_utc = Some(start_utc);
+                }
+                station.covariance.push(Zne {
+                    vertical: vector.z_up,
+                    north: vector.north,
+                    east: vector.east,
+                });
+                station.refinement.push(index, vector.z_up);
+                station.energy.push(
+                    index,
+                    vector.z_up * vector.z_up,
+                    vector
+                        .north
+                        .mul_add(vector.north, vector.east * vector.east),
+                );
+                let step = station.detector.observe(vector.z_up, eligibility);
+                if let Some(onset) = step.candidate {
+                    crossings.push((index, onset, step.phase));
+                }
+                station.sample_index = station.sample_index.saturating_add(1);
+                bump(&mut self.counters.samples_observed)?;
+            }
+            station.next_expected_utc = canonical.output_end_exclusive_utc();
+        }
+
+        for (index, onset, phase) in crossings {
+            let candidate =
+                self.build_candidate(&group, &stream, frame, index, onset, phase, eligibility)?;
+            let station = self
+                .stations
+                .get_mut(&group)
+                .ok_or(StationError::CounterOverflow)?;
+            if station.pending.len() >= self.config.max_pending_candidates {
+                return Err(StationError::PendingCapacityExceeded {
+                    capacity: self.config.max_pending_candidates,
+                    station: stream.canonical_source.clone(),
+                });
+            }
+            station.pending.push(PendingCandidate {
+                candidate_id: candidate.candidate_id.clone(),
+                first_crossing_index: onset.first_crossing_index,
+                sample_rate_hz: f64::from(rate_hz),
+                state_start_utc: station.state_start_utc.unwrap_or(start_utc),
+            });
+            outcome.candidates.push(candidate);
+            bump(&mut self.counters.candidates)?;
+        }
+
+        outcome.picks = self.refine_pending(&group)?;
+        for pick in &outcome.picks {
+            bump(&mut self.counters.picks)?;
+            match pick.family {
+                PhaseFamily::P => bump(&mut self.counters.p_picks)?,
+                PhaseFamily::Indeterminate => bump(&mut self.counters.indeterminate_picks)?,
+                PhaseFamily::S => {}
+            }
+        }
+        Ok(outcome)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one record built from explicit inputs; bundling them would hide what it carries"
+    )]
+    fn build_candidate(
+        &mut self,
+        group: &ComponentGroupKey,
+        stream: &StreamIdentity,
+        frame: &DetectorInputFrame,
+        index: u64,
+        onset: eew_detect::Onset,
+        phase: Phase,
+        eligibility: Eligibility,
+    ) -> Result<DetectionCandidate, StationError> {
+        let station = self
+            .stations
+            .get(group)
+            .ok_or(StationError::CounterOverflow)?;
+        let summary = frame.summary();
+        let rate_hz = f64::from(
+            frame
+                .target_sample_rate_hz()
+                .ok_or(StationError::CounterOverflow)?,
+        );
+        // The state's own origin, the sample that decided, and the crossing
+        // between them. All three are indices into one counter that resets when
+        // the state does, so the record's own range check has something true to
+        // verify against.
+        let origin = station
+            .state_start_utc
+            .ok_or(StationError::CounterOverflow)?;
+        let first_sample_utc = origin;
+        let latest_sample_utc = sample_instant(origin, index, rate_hz);
+        let first_crossing_utc = sample_instant(origin, onset.first_crossing_index, rate_hz);
+        let component_summary = frame.component_window().summary();
+        let candidate_id =
+            candidate_identity(stream, first_crossing_utc, onset.first_crossing_value)?;
+
+        let mut reasons = station.detector.eligibility_reasons();
+        match component_summary.eligibility {
+            ComponentEligibility::Eligible => {}
+            ComponentEligibility::Degraded => reasons.push(EligibilityReason::HealthDegraded),
+            ComponentEligibility::Ineligible => reasons.push(EligibilityReason::HealthExcluded),
+        }
+        if phase == Phase::Warmup {
+            reasons.push(EligibilityReason::NoiseWarmup {
+                samples_remaining: 0,
+            });
+        }
+
+        Ok(DetectionCandidate {
+            schema_version: "eew.detection-candidate/1",
+            candidate_id,
+            stream: stream.clone(),
+            detector: DetectorIdentity {
+                detector: station.detector.detector().to_owned(),
+                detector_version: station.detector.detector_version().to_owned(),
+                configuration_sha256: configuration_identity(&self.config)?,
+                threshold_version: station.detector.threshold_version().to_owned(),
+            },
+            first_sample_utc,
+            latest_sample_utc,
+            created_at_utc: summary.processing_completed_at_utc,
+            created_at_monotonic: summary.processing_completed_at_monotonic,
+            first_crossing_utc,
+            characteristic_value: onset.first_crossing_value,
+            threshold: onset.threshold,
+            peak_characteristic_value: onset.peak_value,
+            eligibility,
+            eligibility_reasons: reasons,
+            condition: input_condition(component_summary, phase == Phase::Warmup),
+            lineage: InputLineage {
+                pipeline_identity: summary.pipeline_identity.to_owned(),
+                unit: frame
+                    .unit()
+                    .map(|unit| unit.stationxml_symbol().to_owned())
+                    .unwrap_or_default(),
+                response_corrected: true,
+                sample_rate_hz: rate_hz,
+                canonical_orientation: true,
+                reset_reasons: vec![station.last_reset.as_str().to_owned()],
+                source_reference: component_summary
+                    .components
+                    .first()
+                    .map(|component| component.normalization.capture_record_id.clone()),
+            },
+            latency: CandidateLatency {
+                observation_wait_nanos: Some(summary.observation_wait_nanos),
+                preprocessing_nanos: Some(summary.processing_duration_nanos),
+                // Not measured here. A number this adapter invented would be
+                // indistinguishable from one it measured.
+                queue_nanos: None,
+                compute_nanos: None,
+            },
+            declares_event: false,
+            experimental: true,
+            warning_capability: false,
+        })
+    }
+
+    /// Refines every pending candidate whose post-onset window has filled.
+    fn refine_pending(
+        &mut self,
+        group: &ComponentGroupKey,
+    ) -> Result<Vec<PhasePick>, StationError> {
+        let mut picks = Vec::new();
+        let mut still_pending = Vec::new();
+        let Some(station) = self.stations.get_mut(group) else {
+            return Ok(picks);
+        };
+        let pending = std::mem::take(&mut station.pending);
+        for candidate in pending {
+            let refinement = station
+                .refinement
+                .refine(&self.config.refinement, candidate.first_crossing_index);
+            if let Err(refine::Refused::WindowIncomplete { .. }) = refinement {
+                // Not a decision yet. The observation wait has not elapsed, and
+                // saying how much is left is more useful than a guess.
+                still_pending.push(candidate);
+                continue;
+            }
+
+            let polarization = station.covariance.measure();
+            let evolution = station
+                .energy
+                .split_energy(candidate.first_crossing_index)
+                .map_or(
+                    AmplitudeEvolution {
+                        horizontal_growth: 1.0,
+                        vertical_growth: 1.0,
+                    },
+                    |(before_v, before_h, after_v, after_h)| AmplitudeEvolution {
+                        horizontal_growth: growth_ratio(before_h, after_h),
+                        vertical_growth: growth_ratio(before_v, after_v),
+                    },
+                );
+            let first_motion = refinement.as_ref().ok().and_then(|refined| {
+                let amplitude = station.refinement.value_at(refined.onset_index)?;
+                let background = station
+                    .energy
+                    .split_energy(candidate.first_crossing_index)
+                    .map(|(before_v, _, _, _)| before_v.sqrt())?;
+                Some(FirstMotion {
+                    vertical_amplitude: amplitude,
+                    background_amplitude: background,
+                })
+            });
+
+            let outcome = p_pick::assess(
+                &self.config.p_thresholds,
+                true,
+                station.history,
+                polarization,
+                refinement,
+                evolution,
+                first_motion,
+            );
+            match p_pick::family_of(&outcome) {
+                Some(family) => {
+                    let support = match &outcome {
+                        p_pick::Outcome::P(support) | p_pick::Outcome::Indeterminate(support) => {
+                            *support
+                        }
+                        p_pick::Outcome::Rejected(_) => continue,
+                    };
+                    let onset_utc = sample_instant(
+                        candidate.state_start_utc,
+                        support.refinement.onset_index,
+                        candidate.sample_rate_hz,
+                    );
+                    picks.push(build_pick(&candidate, family, onset_utc, &support));
+                    station.history = ArrivalHistory::Subsequent {
+                        previous_onset_index: support.refinement.onset_index,
+                    };
+                }
+                None => {
+                    self.counters.declined_picks = self.counters.declined_picks.saturating_add(1);
+                }
+            }
+        }
+        if let Some(station) = self.stations.get_mut(group) {
+            station.pending = still_pending;
+        }
+        Ok(picks)
+    }
+}
+
+fn build_pick(
+    candidate: &PendingCandidate,
+    family: PhaseFamily,
+    onset_utc: UtcTimestamp,
+    support: &eew_detect::PSupport,
+) -> PhasePick {
+    let quality = support.quality;
+    let polarity = support.polarity;
+    let evidence = support.evidence;
+    let observation_wait_samples = support.refinement.observation_wait_samples;
+    let sample_rate_hz = candidate.sample_rate_hz;
+    PhasePick {
+        schema_version: "eew.phase-pick/1",
+        pick_id: format!("{}::p", candidate.candidate_id),
+        candidate_id: candidate.candidate_id.clone(),
+        picker: PickerIdentity {
+            algorithm: p_pick::PICKER.to_owned(),
+            algorithm_version: p_pick::PICKER_VERSION.to_owned(),
+            // No model, so no training provenance. Absent rather than empty:
+            // an empty string would read as "trained on nothing".
+            model_id: None,
+            training_provenance: None,
+            matching_version: "unselected/1".to_owned(),
+            debounce_version: "unselected/1".to_owned(),
+            threshold_version: "unselected/1".to_owned(),
+        },
+        family,
+        // Only a family is claimed. A detailed code from this evidence would be
+        // a guess, and section 3.2 forbids one on an indeterminate family
+        // outright.
+        detailed_phase: None,
+        onset_utc,
+        uncertainty: OnsetUncertainty::Categorical { quality },
+        confidence: PickConfidence {
+            score: 0.0,
+            calibration_version: None,
+        },
+        polarity,
+        evidence,
+        state: PickState::Refined,
+        state_reason: None,
+        refinement_wait_nanos: Some(samples_to_nanos(observation_wait_samples, sample_rate_hz)),
+        experimental: true,
+        warning_capability: false,
+    }
+}
+
+impl<D: CandidateDetector> StationState<D> {
+    fn new(
+        detector: D,
+        config: &StationProcessorConfig,
+        rate_hz: f64,
+    ) -> Result<Self, StationError> {
+        let refinement = RefinementWindow::new(&config.refinement, rate_hz).map_err(|error| {
+            StationError::UnusableRefinementWindow {
+                rate_hz,
+                detail: error.to_string(),
+            }
+        })?;
+        let covariance =
+            Covariance::new(config.polarization_seconds, rate_hz).map_err(|error| {
+                StationError::UnusableRefinementWindow {
+                    rate_hz,
+                    detail: format!("{error:?}"),
+                }
+            })?;
+        let capacity = refinement.capacity();
+        Ok(Self {
+            detector,
+            refinement,
+            covariance,
+            energy: EnergyRing::new(capacity),
+            sample_index: 0,
+            state_start_utc: None,
+            next_expected_utc: None,
+            sample_rate_hz: None,
+            unit: None,
+            metadata_epoch: None,
+            history: ArrivalHistory::First,
+            pending: Vec::new(),
+            last_reset: FrameResetReason::FirstFrame,
+        })
+    }
+
+    /// Every reason this frame breaks continuity with the last one.
+    ///
+    /// All of them, not the first: a station that changed epoch *and* skipped
+    /// time has two things wrong with it, and reporting one would leave the
+    /// other invisible.
+    fn reset_reasons(
+        &self,
+        start_utc: UtcTimestamp,
+        rate_hz: u32,
+        unit: PhysicalUnit,
+        epoch: &str,
+    ) -> Vec<FrameResetReason> {
+        let mut reasons = Vec::new();
+        match self.next_expected_utc {
+            None => reasons.push(FrameResetReason::FirstFrame),
+            Some(expected) if expected != start_utc => {
+                reasons.push(FrameResetReason::TimeDiscontinuity);
+            }
+            Some(_) => {}
+        }
+        if self
+            .sample_rate_hz
+            .is_some_and(|previous| previous != rate_hz)
+        {
+            reasons.push(FrameResetReason::SampleRateChanged);
+        }
+        if self.unit.is_some_and(|previous| previous != unit) {
+            reasons.push(FrameResetReason::UnitChanged);
+        }
+        if self
+            .metadata_epoch
+            .as_ref()
+            .is_some_and(|previous| previous != epoch)
+        {
+            reasons.push(FrameResetReason::MetadataEpochChanged);
+        }
+        reasons
+    }
+
+    fn reset(&mut self, reason: FrameResetReason) {
+        self.detector.reset(reason.detector_reason());
+        self.refinement.clear();
+        self.covariance.clear();
+        self.energy.clear();
+        self.sample_index = 0;
+        self.state_start_utc = None;
+        self.next_expected_utc = None;
+        self.pending.clear();
+        // The arrival history resets with the state: after a discontinuity the
+        // next arrival is the first one this stream has seen, which is what
+        // makes it eligible to be a P again.
+        self.history = ArrivalHistory::First;
+        self.last_reset = reason;
+    }
+}
+
+fn growth_ratio(before: f64, after: f64) -> f64 {
+    if before <= 0.0 {
+        return if after > 0.0 { f64::INFINITY } else { 1.0 };
+    }
+    after / before
+}
+
+fn samples_to_nanos(samples: u64, rate_hz: f64) -> u64 {
+    if !rate_hz.is_finite() || rate_hz <= 0.0 {
+        return 0;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "sample counts are bounded by the retained window"
+    )]
+    let nanos = (samples as f64 / rate_hz * 1e9).round();
+    if nanos.is_finite() && nanos >= 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked finite and non-negative immediately above"
+        )]
+        let value = nanos as u64;
+        value
+    } else {
+        0
+    }
+}
+
+/// The instant one absolute sample index falls on.
+///
+/// `origin` is the instant of index zero of the current state, so this stays
+/// correct across every frame that state spans rather than only the one in
+/// hand.
+fn sample_instant(origin: UtcTimestamp, index: u64, rate_hz: f64) -> UtcTimestamp {
+    let nanos = samples_to_nanos(index, rate_hz);
+    let absolute = origin
+        .unix_nanos()
+        .saturating_add(i64::try_from(nanos).unwrap_or(i64::MAX));
+    UtcTimestamp::from_unix_nanos(absolute).unwrap_or(origin)
+}
+
+fn eligibility_of(component: ComponentEligibility) -> Eligibility {
+    match component {
+        ComponentEligibility::Eligible => Eligibility::Eligible,
+        // Usable for detection, not for learning the background. The
+        // distinction planning document 08 section 5.1 requires, and the reason
+        // a degraded station does not teach the detector that its own fault is
+        // the new normal.
+        ComponentEligibility::Degraded => Eligibility::DetectOnly,
+        ComponentEligibility::Ineligible => Eligibility::Excluded,
+    }
+}
+
+/// What the frame said about its own input, as flags rather than a grade.
+///
+/// Only the two this adapter can actually observe are set. Clipping,
+/// saturation and warmup are health's to report and are not restated here: a
+/// paraphrase would drift from the thing it paraphrased, and a `false` this
+/// adapter never looked at reads exactly like a `false` it checked.
+fn input_condition(
+    summary: &eew_core::AssembledComponentWindowSummary,
+    warming_up: bool,
+) -> InputCondition {
+    let mut gap = false;
+    let mut overlap = false;
+    for component in &summary.components {
+        for boundary in &component.processing.within_window_boundaries {
+            match boundary.sample_continuity {
+                eew_core::SampleContinuity::Gap { .. } => gap = true,
+                eew_core::SampleContinuity::Overlap { .. } => overlap = true,
+                _ => {}
+            }
+        }
+    }
+    InputCondition {
+        gap,
+        overlap,
+        clipped: false,
+        saturated: false,
+        warming_up,
+        degraded: summary.eligibility != ComponentEligibility::Eligible,
+    }
+}
+
+fn stream_identity(
+    summary: &eew_core::AssembledComponentWindowSummary,
+    unit: &str,
+    epoch: &str,
+) -> StreamIdentity {
+    let _ = unit;
+    StreamIdentity {
+        canonical_source: summary
+            .components
+            .first()
+            .map(|component| component.normalization.canonical_source.clone())
+            .unwrap_or_default(),
+        network: summary.group.network().to_owned(),
+        station: summary.group.station().to_owned(),
+        provider: summary.group.waveform_provider().as_str().to_owned(),
+        metadata_epoch: epoch.to_owned(),
+        // Deliberately absent. The detector read a composed three-component
+        // representation, which is a different claim from reading a named
+        // component, and the contract has a shape for saying so.
+        component: None,
+    }
+}
+
+fn candidate_identity(
+    stream: &StreamIdentity,
+    first_crossing_utc: UtcTimestamp,
+    value: f64,
+) -> Result<String, StationError> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"eew-station-candidate-v1\0");
+    hasher.update(stream.canonical_source.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(first_crossing_utc.unix_nanos().to_le_bytes());
+    hasher.update(value.to_le_bytes());
+    Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
+}
+
+fn configuration_identity(config: &StationProcessorConfig) -> Result<String, StationError> {
+    let rendered = serde_json::to_vec(&(&config.p_thresholds, config.polarization_seconds))
+        .map_err(|error| StationError::IdentitySerialization {
+            message: error.to_string(),
+        })?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"eew-station-configuration-v1\0");
+    hasher.update(rendered);
+    Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
+}
+
+fn bump(value: &mut u64) -> Result<(), StationError> {
+    *value = value.checked_add(1).ok_or(StationError::CounterOverflow)?;
+    Ok(())
+}

@@ -216,7 +216,7 @@ pub enum Rejected {
     /// event, a converted phase, or a coda peak, and this evidence does not
     /// separate them — so it says which of those it cannot rule out rather than
     /// picking one.
-    NotFirstArrival { previous_onset_index: usize },
+    NotFirstArrival { previous_onset_index: u64 },
 }
 
 /// What the path concluded.
@@ -249,7 +249,7 @@ pub enum ArrivalHistory {
     /// Nothing has been picked since the last reset.
     First,
     /// An arrival was already picked, at this sample index.
-    Subsequent { previous_onset_index: usize },
+    Subsequent { previous_onset_index: u64 },
 }
 
 /// Assesses one arrival on one station's three components.
