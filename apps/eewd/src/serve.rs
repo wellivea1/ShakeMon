@@ -1,6 +1,6 @@
 //! `eewd serve`: the headless backend a console connects to.
 //!
-//! One authority, one endpoint. ADR-0036 chose a length-prefixed frame over a
+//! One authority, one endpoint. ADR-0043 chose a length-prefixed frame over a
 //! platform-local pipe — a named pipe on Windows, a Unix-domain socket
 //! elsewhere — so nothing is reachable from the network and access is governed
 //! by ordinary filesystem permissions rather than by an authentication layer
@@ -67,7 +67,7 @@ pub async fn run(endpoint: String, service_instance_id: Option<String>) -> Resul
         };
         // One client at a time in this iteration. The session holds no global
         // state, so serving several is a matter of handing each a handle to the
-        // service rather than a redesign (ADR-0036).
+        // service rather than a redesign (ADR-0043).
         match ClientSession::handshake(stream, &mut service).await {
             Ok(mut session) => {
                 tracing::info!(
