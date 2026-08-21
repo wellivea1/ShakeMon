@@ -950,10 +950,10 @@ fn the_station_barrier_applies_on_the_coverage_path_too() -> Result<(), Box<dyn 
     );
     // And the incomplete interval is reported rather than quietly absent.
     assert!(
-        result.decisions().iter().any(|decision| matches!(
-            decision.outcome,
-            CoverageWindowOutcome::Unavailable(_)
-        )),
+        result
+            .decisions()
+            .iter()
+            .any(|decision| matches!(decision.outcome, CoverageWindowOutcome::Unavailable(_))),
         "no decision reported the incomplete interval"
     );
     Ok(())

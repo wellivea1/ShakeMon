@@ -24,6 +24,7 @@
 pub mod baer_kradolfer;
 pub mod candidate;
 pub mod detector;
+pub mod p_pick;
 pub mod pick;
 pub mod polarization;
 pub mod recursive_sta_lta;
@@ -39,6 +40,9 @@ pub use candidate::{
     Eligibility, EligibilityReason, InputCondition, InputLineage, StreamIdentity,
 };
 pub use detector::{CandidateDetector, Onset, Phase, ResetReason, Step, ThresholdBasis};
+pub use p_pick::{
+    ArrivalHistory, FirstMotion, Outcome as POutcome, Rejected as PRejected, Support as PSupport,
+};
 pub use pick::{
     ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick,
     PickConfidence, PickState, PickerIdentity, Polarity,
