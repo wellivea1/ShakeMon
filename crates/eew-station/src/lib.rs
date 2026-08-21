@@ -38,16 +38,19 @@ use std::collections::BTreeMap;
 
 use eew_core::{ComponentEligibility, ComponentGroupKey, DetectorInputFrame, PhysicalUnit};
 use eew_detect::{
-    ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
+    AmplitudeEvolution, ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
     candidate::{
         CandidateLatency, DetectionCandidate, DetectorIdentity, Eligibility, EligibilityReason,
         InputCondition, InputLineage, StreamIdentity,
     },
     p_pick::{self, Thresholds as PThresholds},
-    pick::{OnsetUncertainty, PhaseFamily, PhasePick, PickConfidence, PickState, PickerIdentity},
+    pick::{
+        ComponentEvidence, OnsetQuality, OnsetUncertainty, PhaseFamily, PhasePick, PickConfidence,
+        PickState, PickerIdentity, Polarity,
+    },
     polarization::{Covariance, Zne},
-    refine::{self, Window as RefinementWindow},
-    s_pick::AmplitudeEvolution,
+    refine::{self, Refinement, Window as RefinementWindow},
+    s_pick::{self, Thresholds as SThresholds},
 };
 use eew_domain::UtcTimestamp;
 use serde::Serialize;
@@ -72,6 +75,8 @@ pub struct StationProcessorConfig {
     /// Rolling span the polarization covariance is measured over.
     pub polarization_seconds: f64,
     pub p_thresholds: PThresholds,
+    /// Thresholds for the S path, which sees the arrivals the P path declines.
+    pub s_thresholds: SThresholds,
     pub max_tracked_stations: usize,
     pub max_pending_candidates: usize,
 }
@@ -87,6 +92,7 @@ impl StationProcessorConfig {
             refinement: refine::Config::unselected(),
             polarization_seconds: 1.0,
             p_thresholds: PThresholds::unselected(),
+            s_thresholds: SThresholds::unselected(),
             max_tracked_stations: MAX_TRACKED_STATIONS,
             max_pending_candidates: MAX_PENDING_CANDIDATES,
         }
@@ -117,6 +123,11 @@ impl StationProcessorConfig {
             });
         }
         self.p_thresholds
+            .validate()
+            .map_err(|error| StationError::UnusableThresholds {
+                detail: error.to_string(),
+            })?;
+        self.s_thresholds
             .validate()
             .map_err(|error| StationError::UnusableThresholds {
                 detail: error.to_string(),
@@ -712,31 +723,24 @@ where
                 })
             });
 
-            let outcome = p_pick::assess(
-                &self.config.p_thresholds,
-                true,
+            let determination = determine(
+                &self.config,
                 station.history,
                 polarization,
                 refinement,
                 evolution,
                 first_motion,
             );
-            match p_pick::family_of(&outcome) {
-                Some(family) => {
-                    let support = match &outcome {
-                        p_pick::Outcome::P(support) | p_pick::Outcome::Indeterminate(support) => {
-                            *support
-                        }
-                        p_pick::Outcome::Rejected(_) => continue,
-                    };
+            match determination {
+                Some(determination) => {
                     let onset_utc = sample_instant(
                         candidate.state_start_utc,
-                        support.refinement.onset_index,
+                        determination.refinement.onset_index,
                         candidate.sample_rate_hz,
                     );
-                    picks.push(build_pick(&candidate, family, onset_utc, &support));
+                    picks.push(build_pick(&candidate, onset_utc, &determination));
                     station.history = ArrivalHistory::Subsequent {
-                        previous_onset_index: support.refinement.onset_index,
+                        previous_onset_index: determination.refinement.onset_index,
                     };
                 }
                 None => {
@@ -751,24 +755,109 @@ where
     }
 }
 
+/// What one arrival turned out to be, from whichever path could name it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Determination {
+    family: PhaseFamily,
+    picker: &'static str,
+    picker_version: &'static str,
+    refinement: Refinement,
+    quality: OnsetQuality,
+    polarity: Polarity,
+    evidence: ComponentEvidence,
+}
+
+/// Asks the P path first, then the S path, and only for the right arrivals.
+///
+/// The two paths are not alternatives to try until one says yes. The P path
+/// declines a later arrival outright, because a P is the first arrival and this
+/// evidence cannot separate a second event from a converted or later phase —
+/// and a *later* arrival is exactly where an S can be. So the S path is asked
+/// precisely when the P path declined for that one reason, on the same
+/// evidence, and never as a second opinion on an arrival the P path judged on
+/// its merits.
+///
+/// Returning `None` is a complete answer: the arrival was real enough to
+/// produce a candidate, and neither path can name it.
+fn determine(
+    config: &StationProcessorConfig,
+    history: ArrivalHistory,
+    polarization: Result<
+        eew_detect::polarization::Polarization,
+        eew_detect::PolarizationUnavailable,
+    >,
+    refinement: Result<Refinement, refine::Refused>,
+    evolution: AmplitudeEvolution,
+    first_motion: Option<FirstMotion>,
+) -> Option<Determination> {
+    let p = p_pick::assess(
+        &config.p_thresholds,
+        true,
+        history,
+        polarization,
+        refinement,
+        evolution,
+        first_motion,
+    );
+    match p {
+        p_pick::Outcome::P(support) | p_pick::Outcome::Indeterminate(support) => {
+            let family = p_pick::family_of(&p)?;
+            Some(Determination {
+                family,
+                picker: p_pick::PICKER,
+                picker_version: p_pick::PICKER_VERSION,
+                refinement: support.refinement,
+                quality: support.quality,
+                polarity: support.polarity,
+                evidence: support.evidence,
+            })
+        }
+        p_pick::Outcome::Rejected(p_pick::Rejected::NotFirstArrival { .. }) => {
+            let s = s_pick::assess(
+                &config.s_thresholds,
+                true,
+                polarization,
+                refinement,
+                evolution,
+            );
+            let support = match &s {
+                s_pick::Outcome::S(support) | s_pick::Outcome::Indeterminate(support) => *support,
+                s_pick::Outcome::Rejected(_) => return None,
+            };
+            Some(Determination {
+                family: s_pick::family_of(&s)?,
+                picker: s_pick::PICKER,
+                picker_version: s_pick::PICKER_VERSION,
+                refinement: support.refinement,
+                quality: support.quality,
+                // The S path measures no first motion, and says so rather than
+                // reporting `Undetermined`, which would mean it looked.
+                polarity: Polarity::NotSupported,
+                evidence: support.evidence,
+            })
+        }
+        p_pick::Outcome::Rejected(_) => None,
+    }
+}
+
 fn build_pick(
     candidate: &PendingCandidate,
-    family: PhaseFamily,
     onset_utc: UtcTimestamp,
-    support: &eew_detect::PSupport,
+    determination: &Determination,
 ) -> PhasePick {
-    let quality = support.quality;
-    let polarity = support.polarity;
-    let evidence = support.evidence;
-    let observation_wait_samples = support.refinement.observation_wait_samples;
+    let family = determination.family;
+    let quality = determination.quality;
+    let polarity = determination.polarity;
+    let evidence = determination.evidence;
+    let observation_wait_samples = determination.refinement.observation_wait_samples;
     let sample_rate_hz = candidate.sample_rate_hz;
     PhasePick {
         schema_version: "eew.phase-pick/1",
-        pick_id: format!("{}::p", candidate.candidate_id),
+        pick_id: format!("{}::{}", candidate.candidate_id, determination.picker),
         candidate_id: candidate.candidate_id.clone(),
         picker: PickerIdentity {
-            algorithm: p_pick::PICKER.to_owned(),
-            algorithm_version: p_pick::PICKER_VERSION.to_owned(),
+            algorithm: determination.picker.to_owned(),
+            algorithm_version: determination.picker_version.to_owned(),
             // No model, so no training provenance. Absent rather than empty:
             // an empty string would read as "trained on nothing".
             model_id: None,

@@ -544,6 +544,55 @@ fn a_frame_without_canonical_output_resets_the_station() -> Result<(), Box<dyn E
 }
 
 #[test]
+fn a_later_arrival_reaches_the_s_path_rather_than_being_dropped() -> Result<(), Box<dyn Error>> {
+    // The two paths are not alternatives tried until one says yes. The P path
+    // declines a later arrival because a P is the first arrival; a later
+    // arrival is exactly where an S can be, so the same evidence goes to the S
+    // path and nowhere else.
+    //
+    // What this asserts is the routing, not the classification: whether the
+    // synthetic second arrival looks like an S is a property of the fixture,
+    // and calling it one would be exactly the fabricated claim these records
+    // exist to prevent.
+    let archive = Archive::new()?;
+    let metadata = snapshot()?;
+    let mut traces = waveform(4_000, WARMUP_SAMPLES);
+    let second = waveform(4_000, 3_000);
+    for (index, trace) in traces.iter_mut().enumerate() {
+        for sample in 3_000..4_000 {
+            trace[sample] = trace[sample].saturating_add(second[index][sample]);
+        }
+    }
+    let produced = frames(&archive, &metadata, &traces, 100)?;
+
+    let mut processor = processor()?;
+    let mut picks = Vec::new();
+    for frame in &produced {
+        picks.extend(processor.observe(frame)?.picks().to_vec());
+    }
+    assert!(picks.len() >= 2, "only {} arrival was picked", picks.len());
+
+    // The first pick came from the P path; every later one from the S path.
+    let first = picks.first().ok_or("no first pick")?;
+    assert_eq!(first.picker.algorithm, "three-component-p");
+    for later in picks.iter().skip(1) {
+        assert_eq!(
+            later.picker.algorithm, "three-component-s",
+            "a later arrival was judged by the P path"
+        );
+        // The S path measures no first motion and says so, rather than
+        // reporting Undetermined, which would mean it looked.
+        assert_eq!(later.polarity, eew_detect::pick::Polarity::NotSupported);
+        assert_ne!(
+            later.pick_id, first.pick_id,
+            "two arrivals shared a pick identity"
+        );
+        later.validate()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn nothing_the_adapter_emits_claims_a_selected_threshold() -> Result<(), Box<dyn Error>> {
     // ADR-0044. The detector's basis travels onto every candidate through its
     // threshold version, and the placeholder set says what it is.
