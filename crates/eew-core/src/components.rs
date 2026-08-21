@@ -39,6 +39,13 @@ pub const MAX_COMPONENT_RECORDS_PER_WINDOW: usize = 48;
 pub const COMPONENT_ORIENTATION_TOLERANCE_DEGREES: f64 = 5.0;
 
 const COMPONENT_ASSEMBLER_IDENTITY: &str = "eew-core/component-assembler/2";
+/// Window identity emitted under coverage-watermark release, ADR-0041 decision 1.
+///
+/// A separate identity rather than a flag on the existing one, because the two
+/// kinds of window are decided by different rules and a consumer must not be
+/// able to average them together without noticing.
+pub const COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY: &str =
+    "eew.coverage-watermark-component-window/1";
 
 /// Fixed resource bounds for one assembler instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -174,6 +181,17 @@ pub struct ComponentGroupKey {
 }
 
 impl ComponentGroupKey {
+    /// The group a record belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ComponentAssemblyError::UnsupportedChannelCode`] when the
+    /// channel code is not three alphanumeric characters, because the family
+    /// that names the group is its first two.
+    pub fn for_record(record: &NormalizedWaveformRecord) -> Result<Self, ComponentAssemblyError> {
+        Self::from_record(record)
+    }
+
     fn from_record(record: &NormalizedWaveformRecord) -> Result<Self, ComponentAssemblyError> {
         let waveform = record.admitted_miniseed().source();
         let channel = waveform.channel();
@@ -488,7 +506,8 @@ impl ComponentChannelWindow {
 #[derive(Clone, Debug)]
 struct PendingWindow {
     first_observed_at: MonotonicTimestamp,
-    deadline: MonotonicTimestamp,
+    /// `None` under coverage-watermark release, where no deadline exists.
+    deadline: Option<MonotonicTimestamp>,
     slices: Vec<ComponentSampleSlice>,
     records: Vec<NormalizedWaveformRecord>,
 }
@@ -543,6 +562,36 @@ pub struct ComponentInputObservation {
 pub enum ComponentEmissionReason {
     Deadline,
     FinalFlush,
+    /// An external coverage watermark decided the window, ADR-0041 decision 5.
+    ///
+    /// No deadline was applied and none was passed. ADR-0041 decision 9 keeps
+    /// the 250 ms component deadline exactly where it was, so a window emitted
+    /// for this reason must never be counted as one that met it.
+    CoverageWatermark,
+}
+
+/// Which rule releases a pending interval.
+///
+/// Chosen once, at construction, and never mixed within one assembler. A live
+/// feed cannot know when coverage will complete, so it waits a bounded time and
+/// emits what it has; a finite archive can know exactly, so waiting a wall-clock
+/// interval only discards windows whose components ended at unrelated instants.
+/// Both rules are correct for their input and neither is correct for the other's,
+/// which is why this is a policy rather than a heuristic.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentReleasePolicy {
+    /// The bounded reorder deadline expires. ADR-0040, and the default.
+    #[default]
+    Deadline,
+    /// Only [`ComponentAssembler::release_through`] emits, ADR-0041.
+    ///
+    /// The monotonic clock still orders processing and still refuses to move
+    /// backwards; it simply no longer decides. Pending windows carry no
+    /// deadline at all under this policy rather than carrying one that is
+    /// never applied, because a recorded deadline that nothing enforces is the
+    /// kind of field that gets subtracted later.
+    CoverageWatermark,
 }
 
 /// Geometry class derived from admitted StationXML azimuth and dip.
@@ -934,7 +983,12 @@ pub struct AssembledComponentWindowSummary {
     pub record_end_exclusive_utc: UtcTimestamp,
     pub processing_clock_identity: &'static str,
     pub first_observed_at: MonotonicTimestamp,
-    pub deadline: MonotonicTimestamp,
+    /// The instant the bounded reorder wait expired, under deadline release.
+    ///
+    /// `None` under coverage-watermark release: no deadline governed the
+    /// window, and reporting the one that would have applied would let a reader
+    /// subtract a wait that was never waited.
+    pub deadline: Option<MonotonicTimestamp>,
     pub emission_reason: ComponentEmissionReason,
     pub eligibility: ComponentEligibility,
     pub quality_reasons: Vec<ComponentQualityReason>,
@@ -1111,6 +1165,10 @@ pub enum ComponentAssemblyError {
     TrackedStreamCapacityExceeded { capacity: usize },
     #[error("component time arithmetic overflow")]
     TimeArithmeticOverflow,
+    #[error(
+        "release_through requires coverage-watermark release; this assembler releases by deadline"
+    )]
+    ReleaseAgainstDeadlinePolicy,
     #[error("component statistics counter overflow")]
     CounterOverflow,
     #[error("component pending-state invariant failed")]
@@ -1123,6 +1181,7 @@ pub enum ComponentAssemblyError {
 #[derive(Debug)]
 pub struct ComponentAssembler {
     config: ComponentAssemblyConfig,
+    release_policy: ComponentReleasePolicy,
     last_processing_time: Option<MonotonicTimestamp>,
     pending: BTreeMap<WindowKey, PendingWindow>,
     /// Number of pending windows that still retain each unique capture record.
@@ -1139,8 +1198,19 @@ pub struct ComponentAssembler {
 impl ComponentAssembler {
     #[must_use]
     pub fn new(config: ComponentAssemblyConfig) -> Self {
+        Self::with_release_policy(config, ComponentReleasePolicy::Deadline)
+    }
+
+    /// Constructs an assembler whose pending intervals are released by an
+    /// explicit rule.
+    #[must_use]
+    pub fn with_release_policy(
+        config: ComponentAssemblyConfig,
+        release_policy: ComponentReleasePolicy,
+    ) -> Self {
         Self {
             config,
+            release_policy,
             last_processing_time: None,
             pending: BTreeMap::new(),
             pending_record_window_refs: BTreeMap::new(),
@@ -1157,6 +1227,11 @@ impl ComponentAssembler {
     #[must_use]
     pub const fn config(&self) -> ComponentAssemblyConfig {
         self.config
+    }
+
+    #[must_use]
+    pub const fn release_policy(&self) -> ComponentReleasePolicy {
+        self.release_policy
     }
 
     #[must_use]
@@ -1258,12 +1333,17 @@ impl ComponentAssembler {
             });
         }
 
-        let deadline_nanos = observed_at
-            .nanos()
-            .checked_add(self.config.reorder_window_nanos)
-            .ok_or(ComponentAssemblyError::DeadlineOverflow {
-                observed_nanos: observed_at.nanos(),
-            })?;
+        let deadline = match self.release_policy {
+            ComponentReleasePolicy::Deadline => Some(MonotonicTimestamp::from_nanos(
+                observed_at
+                    .nanos()
+                    .checked_add(self.config.reorder_window_nanos)
+                    .ok_or(ComponentAssemblyError::DeadlineOverflow {
+                        observed_nanos: observed_at.nanos(),
+                    })?,
+            )),
+            ComponentReleasePolicy::CoverageWatermark => None,
+        };
 
         // Build and validate the complete mutation plan before changing any
         // pending window. A later full window must not leave earlier target
@@ -1324,7 +1404,7 @@ impl ComponentAssembler {
         for (key, contribution) in planned {
             let window = self.pending.entry(key).or_insert_with(|| PendingWindow {
                 first_observed_at: observed_at,
-                deadline: MonotonicTimestamp::from_nanos(deadline_nanos),
+                deadline,
                 slices: Vec::new(),
                 records: Vec::new(),
             });
@@ -1351,7 +1431,9 @@ impl ComponentAssembler {
         self.tracked_streams.insert(stream_key(record));
         self.counters.accepted_records = accepted_records;
 
-        if self.config.reorder_window_nanos == 0 {
+        if self.release_policy == ComponentReleasePolicy::Deadline
+            && self.config.reorder_window_nanos == 0
+        {
             emitted.append(&mut self.flush_ready(observed_at)?);
         }
         Ok(ComponentIngestResult {
@@ -1421,6 +1503,47 @@ impl ComponentAssembler {
         self.flush_keys(keys, ComponentEmissionReason::FinalFlush)
     }
 
+    /// Emits one group's retained intervals through an externally decided window.
+    ///
+    /// ADR-0041 decision 5: a station's windows are decided at the minimum
+    /// observation watermark of its expected streams, in event-time order, and
+    /// exactly once. The caller owns the watermark because only the caller knows
+    /// what it is waiting for; this owns the assembly, so the two rules produce
+    /// the same window contents from the same records.
+    ///
+    /// Scoped to one group on purpose. A watermark is a station's property, and
+    /// releasing every group at one instant would let a slow station hold a fast
+    /// one back — the exact coupling ADR-0041's per-group watermark removes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ComponentAssemblyError::ReleaseAgainstDeadlinePolicy`] when the
+    /// assembler releases by deadline. Mixing the two rules in one assembler
+    /// would emit some windows on coverage and some on a wall clock, and nothing
+    /// downstream could tell which was which.
+    pub fn release_through(
+        &mut self,
+        group: &ComponentGroupKey,
+        through: WindowIndex,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        if self.release_policy != ComponentReleasePolicy::CoverageWatermark {
+            return Err(ComponentAssemblyError::ReleaseAgainstDeadlinePolicy);
+        }
+        let keys = self
+            .pending
+            .keys()
+            .filter(|key| &key.group == group && key.window <= through)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.flush_keys(keys, ComponentEmissionReason::CoverageWatermark)
+    }
+
+    /// Whether any interval of a group is still retained undecided.
+    #[must_use]
+    pub fn has_pending(&self, group: &ComponentGroupKey) -> bool {
+        self.pending.keys().any(|key| &key.group == group)
+    }
+
     /// Explicitly clears all continuity/deduplication state while preserving counters.
     ///
     /// A caller must surface this reset because records seen before it can no longer
@@ -1479,10 +1602,13 @@ impl ComponentAssembler {
         &mut self,
         now: MonotonicTimestamp,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        if self.release_policy != ComponentReleasePolicy::Deadline {
+            return Ok(Vec::new());
+        }
         let keys = self
             .pending
             .iter()
-            .filter(|(_, window)| window.deadline <= now)
+            .filter(|(_, window)| window.deadline.is_some_and(|deadline| deadline <= now))
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         self.flush_keys(keys, ComponentEmissionReason::Deadline)
@@ -2131,7 +2257,12 @@ impl ComponentAssembler {
             evaluate_quality(&representatives, &components, &channels);
         let summary = AssembledComponentWindowSummary {
             schema_version: "eew.component-window.summary/2",
-            assembler_identity: COMPONENT_ASSEMBLER_IDENTITY,
+            assembler_identity: match self.release_policy {
+                ComponentReleasePolicy::Deadline => COMPONENT_ASSEMBLER_IDENTITY,
+                ComponentReleasePolicy::CoverageWatermark => {
+                    COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY
+                }
+            },
             group: key.group,
             window_timing_basis,
             record_start_utc: window_start_utc,

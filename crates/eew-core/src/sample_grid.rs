@@ -241,6 +241,27 @@ impl WindowIndex {
     }
 
     /// The next window.
+    /// The window at an explicit ordinal on a grid.
+    ///
+    /// The ordinal is only meaningful together with the grid that produced it,
+    /// so this is for a caller iterating a range it already obtained from one.
+    #[must_use]
+    pub const fn from_index(index: i64) -> Self {
+        Self(index)
+    }
+
+    /// The window immediately before this one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SampleGridError::InstantOutOfRange`] at the representable floor.
+    pub fn previous(self) -> Result<Self, SampleGridError> {
+        self.0
+            .checked_sub(1)
+            .map(Self)
+            .ok_or(SampleGridError::InstantOutOfRange { unix_nanos: self.0 })
+    }
+
     pub fn next(self) -> Result<Self, SampleGridError> {
         self.0
             .checked_add(1)

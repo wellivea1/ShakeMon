@@ -20,6 +20,9 @@ mod component_coherence;
 mod components;
 mod config;
 mod coverage_frontier;
+mod coverage_watermark;
+#[cfg(test)]
+mod coverage_watermark_tests;
 mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
@@ -114,12 +117,13 @@ pub use component_coherence::{
     MAX_COMPONENT_COHERENCE_TRACKED_GROUPS,
 };
 pub use components::{
-    AssembledComponentWindow, AssembledComponentWindowSummary, ComponentAssembler,
-    ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
-    ComponentChannelProcessingSummary, ComponentChannelWindow, ComponentEligibility,
-    ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult, ComponentInputDisposition,
-    ComponentInputObservation, ComponentOrientationClass, ComponentProcessingResetReason,
-    ComponentQualityReason, ComponentRecordSummary, ComponentSampleSlice,
+    AssembledComponentWindow, AssembledComponentWindowSummary,
+    COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY, ComponentAssembler, ComponentAssemblyConfig,
+    ComponentAssemblyError, ComponentAssemblyStatistics, ComponentChannelProcessingSummary,
+    ComponentChannelWindow, ComponentEligibility, ComponentEmissionReason, ComponentGroupKey,
+    ComponentIngestResult, ComponentInputDisposition, ComponentInputObservation,
+    ComponentOrientationClass, ComponentProcessingResetReason, ComponentQualityReason,
+    ComponentRecordSummary, ComponentReleasePolicy, ComponentSampleSlice,
     ComponentSliceBoundarySummary, ComponentSliceTimingObservation, ComponentTimingAlignment,
     ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
     MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
@@ -137,6 +141,12 @@ pub use coverage_frontier::{
     ExpectedStreamSummary, FrontierAdvance, FrontierError, GroupWatermarkSummary,
     MAX_EXPECTED_GROUPS, MAX_EXPECTED_STREAMS, StreamFrontierSummary, StreamFrontiers,
     StreamObservation,
+};
+pub use coverage_watermark::{
+    COVERAGE_WATERMARK_REPLAY_IDENTITY, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA,
+    CoverageContribution, CoverageGroupSummary, CoverageUnavailable, CoverageWatermarkError,
+    CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary, CoverageWatermarkStager,
+    CoverageWindowDecision, CoverageWindowOutcome, MissingComponent, run_coverage_watermark_replay,
 };
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
@@ -233,8 +243,8 @@ pub use response_correction::{
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 pub use sample_grid::{
-    GridSampleRate, MAX_SAMPLE_RATE_HZ, SampleGridError, SampleSpan, WINDOW_DURATION_NANOS,
-    WindowCoverage, WindowIndex,
+    GridSampleRate, MAX_SAMPLE_RATE_HZ, SampleGrid, SampleGridError, SampleSpan,
+    WINDOW_DURATION_NANOS, WindowCoverage, WindowIndex,
 };
 pub use waveform_health::{
     CausalNoiseState, CausalSpikeAssessment, ChannelWaveformHealthSummary,

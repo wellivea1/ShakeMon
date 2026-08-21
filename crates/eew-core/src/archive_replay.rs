@@ -171,6 +171,20 @@ impl CausalArchiveReplayPlan {
     pub fn len(&self) -> usize {
         self.records.len()
     }
+
+    /// The verified records and their plan, for a runner in this crate.
+    ///
+    /// Kept crate-internal: a plan's validation is the reason it can be trusted,
+    /// and handing the records out publicly would let a caller assemble one
+    /// without it.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<NormalizedWaveformRecord>,
+        CausalArchiveReplayPlanSummary,
+    ) {
+        (self.records, self.summary)
+    }
 }
 
 /// Value-free result of one complete archive-to-detector-input execution.

@@ -22,8 +22,9 @@ use crate::{
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
     ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceError,
     ComponentCoherenceStatistics, ComponentCoherenceWindow, ComponentCoherenceWindowSummary,
-    ComponentInputObservation, NormalizedWaveformRecord, PhysicalUnit, WaveformHealthAnalyzer,
-    WaveformHealthConfig, WaveformHealthError, WaveformHealthStatistics,
+    ComponentGroupKey, ComponentInputObservation, ComponentReleasePolicy, NormalizedWaveformRecord,
+    PhysicalUnit, WaveformHealthAnalyzer, WaveformHealthConfig, WaveformHealthError,
+    WaveformHealthStatistics, WindowIndex,
 };
 
 /// Stable identity for the first product-owned detector-input composition.
@@ -406,8 +407,28 @@ pub struct DetectorInputPipeline {
 impl DetectorInputPipeline {
     #[must_use]
     pub fn new(config: DetectorInputPipelineConfig) -> Self {
+        Self::with_release_policy(config, ComponentReleasePolicy::Deadline)
+    }
+
+    /// Constructs a composition whose component intervals are released by an
+    /// explicit rule.
+    ///
+    /// This is the seam ADR-0041 decision 8 asks for. Both release rules run the
+    /// same health, response-correction, resampling, orientation and coherence
+    /// stages in the same order, because they run the same struct: the successor
+    /// changes when a window is decided and nothing about what is then done to
+    /// it. A second pipeline implementing "the same" chain for coverage-decided
+    /// windows would be one refactor away from no longer being the same.
+    #[must_use]
+    pub fn with_release_policy(
+        config: DetectorInputPipelineConfig,
+        release_policy: ComponentReleasePolicy,
+    ) -> Self {
         Self {
-            assembler: ComponentAssembler::new(config.component_assembly()),
+            assembler: ComponentAssembler::with_release_policy(
+                config.component_assembly(),
+                release_policy,
+            ),
             health: WaveformHealthAnalyzer::new(config.waveform_health()),
             correction: CausalResponseCorrectionAnalyzer::new(config.response_correction()),
             resampling: CausalResamplingAnalyzer::new(config.resampling()),
@@ -468,6 +489,40 @@ impl DetectorInputPipeline {
             }
         };
         self.process_emitted(windows, clock, started)
+    }
+
+    /// Processes one group's intervals through an externally decided window.
+    ///
+    /// The coverage-watermark counterpart to [`Self::advance`]: the caller's
+    /// watermark decides which intervals are ready, and everything after that
+    /// decision is the same chain the deadline path runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DetectorInputPipelineError`] when the composition is poisoned,
+    /// the processing clock moved backwards, this pipeline releases by deadline,
+    /// or a downstream stage failed.
+    pub fn release_through(
+        &mut self,
+        group: &ComponentGroupKey,
+        through: WindowIndex,
+        clock: &dyn Clock,
+    ) -> Result<Vec<DetectorInputFrame>, DetectorInputPipelineError> {
+        let started = self.begin_call(clock)?;
+        let windows = match self.assembler.release_through(group, through) {
+            Ok(windows) => windows,
+            Err(error) => {
+                self.record_hard_failure()?;
+                return Err(error.into());
+            }
+        };
+        self.process_emitted(windows, clock, started)
+    }
+
+    /// Whether any interval of a group is still retained undecided.
+    #[must_use]
+    pub fn has_pending(&self, group: &ComponentGroupKey) -> bool {
+        self.assembler.has_pending(group)
     }
 
     /// Flushes every pending component interval. The injected clock records both
