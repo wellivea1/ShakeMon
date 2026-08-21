@@ -39,10 +39,26 @@ use egui::{CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle};
 use theme::{Tone, chip, paint};
 use views::View;
 
+/// When the process started, for the cold-start measurement.
+///
+/// Set before anything else in `main`. Timing from the point the app struct is
+/// built would omit window creation, font installation, and GPU setup, which is
+/// most of what a cold start actually costs.
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() -> eframe::Result<()> {
+    let _started = PROCESS_START.get_or_init(std::time::Instant::now);
+    // A measurement run uses the size the budget is written against, so the
+    // number answers the question planning document 14 asks rather than a
+    // neighbouring one.
+    let size = if frame_report_argument().is_some() {
+        [1280.0, 800.0]
+    } else {
+        [1440.0, 900.0]
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size(size)
             .with_min_inner_size([
                 chrome::MAP_MIN_W + chrome::RAIL_COLLAPSED_W + NAV_RAIL_W,
                 chrome::MAP_MIN_H + chrome::DISCLAIMER_H + chrome::APP_BAR_H + chrome::TIMELINE_H,
@@ -56,9 +72,113 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             install_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(Console::default()))
+            Ok(Box::new(Console::new(&cc.egui_ctx)))
         }),
     )
+}
+
+/// Frame CPU times, collected when the console is asked to measure itself.
+///
+/// Bounded by construction: it collects exactly the number of frames it was
+/// asked for and then reports and exits. An accumulator that grew for as long
+/// as the console ran would be the unbounded backlog section 11 forbids.
+struct FrameReport {
+    /// Seconds of CPU per frame, as eframe measured them.
+    samples: Vec<f32>,
+    wanted: usize,
+    /// Frames to discard before measuring.
+    ///
+    /// The first frames build font atlases and upload textures once. Including
+    /// them would report a start-up cost as a steady-state frame time.
+    warmup: usize,
+    first_frame: Option<std::time::Duration>,
+    /// Whether the report has already been written.
+    ///
+    /// A close request is not instant, so frames keep arriving after it. Two
+    /// reports of one run would be two answers to one question.
+    reported: bool,
+}
+
+impl FrameReport {
+    /// Frames discarded before measurement begins.
+    const WARMUP: usize = 60;
+
+    fn new(wanted: usize) -> Self {
+        Self {
+            samples: Vec::with_capacity(wanted),
+            wanted,
+            warmup: Self::WARMUP,
+            first_frame: None,
+            reported: false,
+        }
+    }
+
+    /// Records one frame. Returns true when the report is complete.
+    fn record(&mut self, cpu_seconds: Option<f32>) -> bool {
+        if self.reported {
+            return false;
+        }
+        if self.first_frame.is_none() {
+            self.first_frame = PROCESS_START.get().map(std::time::Instant::elapsed);
+        }
+        if self.warmup > 0 {
+            self.warmup -= 1;
+            return false;
+        }
+        if let Some(seconds) = cpu_seconds {
+            self.samples.push(seconds);
+        }
+        if self.samples.len() < self.wanted {
+            return false;
+        }
+        self.reported = true;
+        true
+    }
+
+    /// Writes the distribution as JSON.
+    ///
+    /// A dropped write is not reported: the caller is a measurement run whose
+    /// output has already gone nowhere if the stream is closed, and there is
+    /// nothing useful to do about it from inside a frame callback.
+    fn write(&self, out: &mut impl std::io::Write) {
+        drop(writeln!(out, "{}", self.render()));
+        drop(out.flush());
+    }
+
+    /// The distribution, as JSON.
+    fn render(&self) -> String {
+        let mut sorted = self.samples.clone();
+        sorted.sort_by(f32::total_cmp);
+        let at = |fraction: f64| -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the sample count is bounded by the requested frame count"
+            )]
+            let index =
+                ((fraction * sorted.len() as f64).ceil().max(1.0) as usize).min(sorted.len()) - 1;
+            f64::from(sorted[index]) * 1000.0
+        };
+        serde_json::json!({
+            "schema_version": "eew.frame-report/1",
+            "frames_measured": sorted.len(),
+            "warmup_frames_discarded": Self::WARMUP,
+            "frame_cpu_ms": {
+                "p50": at(0.50),
+                "p95": at(0.95),
+                "max": sorted.last().map_or(0.0, |value| f64::from(*value) * 1000.0),
+            },
+            "viewport": "1280x800",
+            "cold_start_to_first_frame_ms": self
+                .first_frame
+                .map(|elapsed| elapsed.as_secs_f64() * 1000.0),
+        })
+        .to_string()
+    }
 }
 
 /// Width of the destination rail.
@@ -273,6 +393,22 @@ fn session_argument() -> Option<String> {
     None
 }
 
+/// How many frames to measure before reporting and exiting, if asked.
+///
+/// `--frame-report <N>`. Campaign section 11 asks for a frame-time
+/// distribution at the required display sizes, and planning document 14 budgets
+/// 8 ms at 1280x800. A number for that has to come from this renderer drawing
+/// these panels; anything else would be a claim about a program nobody ran.
+fn frame_report_argument() -> Option<usize> {
+    let mut arguments = std::env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--frame-report" {
+            return arguments.next().and_then(|value| value.parse().ok());
+        }
+    }
+    None
+}
+
 /// Where the console looks for its backend.
 ///
 /// The platform-local endpoint from ADR-0043, overridable for a developer
@@ -306,6 +442,12 @@ struct Console {
     backend: client::BackendView,
     /// That state, projected into the products the scene builder draws.
     projected: projection::Projected,
+    /// Frame CPU times, when the console was asked to measure itself.
+    ///
+    /// `None` in an ordinary run: a console that always accumulated a vector of
+    /// frame times would itself be an unbounded backlog, which is the thing
+    /// section 11 forbids.
+    frame_report: Option<FrameReport>,
     /// The local notification router.
     ///
     /// A consumer of decision products, never a producer of them. It decides
@@ -357,12 +499,21 @@ struct Console {
     map_viewport: VizRect,
 }
 
-impl Default for Console {
-    fn default() -> Self {
+impl Console {
+    /// Builds the console against the context it will draw into.
+    ///
+    /// The context rather than nothing: the connection worker uses it to ask
+    /// for a frame when the backend says something, which is what lets a paused
+    /// console draw nothing at all until there is something to draw.
+    fn new(context: &egui::Context) -> Self {
         Self {
-            client: client::BackendClient::connect(backend_endpoint()),
+            client: client::BackendClient::connect(
+                backend_endpoint(),
+                client::Wake::new(context.clone()),
+            ),
             backend: client::BackendView::default(),
             projected: projection::Projected::default(),
+            frame_report: frame_report_argument().map(FrameReport::new),
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
             pending_session: session_argument(),
@@ -553,7 +704,21 @@ fn parse_binding(keys: &str) -> Option<(egui::Key, bool)> {
 }
 
 impl eframe::App for Console {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Measured before anything else this frame does, so the report covers
+        // the frame the console actually drew rather than the one after it.
+        if let Some(report) = self.frame_report.as_mut() {
+            if report.record(frame.info().cpu_usage) {
+                // A measurement run reports and stops. It is not a mode the
+                // console can be left in. Written through a handle rather than
+                // `println!`, which this crate denies: a GUI that printed would
+                // be writing to a stream nobody is reading.
+                report.write(&mut std::io::stdout());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            // Measuring a reactive renderer requires frames to measure.
+            ctx.request_repaint();
+        }
         self.handle_keys(ctx);
 
         // The backend's answer for this frame, taken once so every panel in it
@@ -645,9 +810,13 @@ impl eframe::App for Console {
                 }
             }
         }
-        // Repaint while connected, so a delta arriving between frames is drawn
-        // rather than waiting for the next input event.
-        if self.backend.connection.is_current() {
+        // Animation needs frames, so a running clock asks for the next one.
+        // Nothing else does: a delta arriving between frames wakes the console
+        // from the connection worker, which is what makes a paused console cost
+        // nothing. Repainting merely because a backend is connected burned
+        // about four percent of a core doing nothing, which planning document
+        // 14 section 11 forbids.
+        if self.backend.is_playing() && self.backend.connection.is_current() {
             ctx.request_repaint();
         }
 

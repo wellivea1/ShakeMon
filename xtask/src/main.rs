@@ -13,6 +13,7 @@ mod completion_status;
 mod fuzz_smoke;
 mod gates;
 mod miniseed_differential;
+mod perf;
 mod provenance;
 mod provider_audit;
 mod stationxml_fuzz;
@@ -52,6 +53,7 @@ fn run() -> Result<(), TaskError> {
         "provenance" => provenance::run(&root, arguments),
         "workload" => workload::run(&root, arguments),
         "gates" => gates::run(&root, arguments),
+        "perf" => perf::run(&root, arguments),
         "miniseed-differential" => miniseed_differential::run(&root, arguments),
         _ => Err(TaskError::Usage),
     }
@@ -257,6 +259,7 @@ enum TaskError {
     Completion(String),
     CompletionIncomplete,
     Differential(String),
+    Perf(String),
 }
 
 impl TaskError {
@@ -271,6 +274,7 @@ impl TaskError {
             | Self::Fuzz(_)
             | Self::Completion(_)
             | Self::Differential(_)
+            | Self::Perf(_)
             | Self::CompletionIncomplete => 1,
         }
     }
@@ -303,6 +307,7 @@ impl fmt::Display for TaskError {
             Self::Fuzz(message) => formatter.write_str(message),
             Self::Completion(message) => formatter.write_str(message),
             Self::Differential(message) => formatter.write_str(message),
+            Self::Perf(message) => formatter.write_str(message),
             Self::CompletionIncomplete => {
                 formatter.write_str("software completion contract is not satisfied")
             }

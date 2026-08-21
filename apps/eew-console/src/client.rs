@@ -16,7 +16,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -224,10 +223,30 @@ const fn as_f64(value: u64) -> f64 {
     value as f64
 }
 
+/// How the worker asks the UI for a frame.
+///
+/// The console is reactive: it draws on input, on animation, and when the
+/// backend has actually said something. Repainting continuously while merely
+/// connected is the idle burn planning document 14 section 11 forbids, and it
+/// costs about four percent of a core doing nothing.
+#[derive(Clone)]
+pub struct Wake(egui::Context);
+
+impl Wake {
+    #[must_use]
+    pub const fn new(context: egui::Context) -> Self {
+        Self(context)
+    }
+
+    fn request(&self) {
+        self.0.request_repaint();
+    }
+}
+
 /// The console's half of the connection.
 pub struct BackendClient {
     view: Arc<Mutex<BackendView>>,
-    requests: SyncSender<QueuedRequest>,
+    requests: tokio::sync::mpsc::Sender<QueuedRequest>,
     /// Counts requests, so each command carries a distinct identity.
     issued: AtomicU64,
 }
@@ -239,15 +258,24 @@ impl BackendClient {
     /// than a blank one, which is the honest thing to show while there is
     /// nothing to say.
     #[must_use]
-    pub fn connect(endpoint: String) -> Self {
+    pub fn connect(endpoint: String, wake: Wake) -> Self {
         let view = Arc::new(Mutex::new(BackendView::default()));
-        let (requests, incoming) = sync_channel(REQUEST_CAPACITY);
+        let (requests, incoming) = tokio::sync::mpsc::channel(REQUEST_CAPACITY);
         let issued = AtomicU64::new(0);
         let worker_view = Arc::clone(&view);
         let client_instance_id = new_client_instance_id();
         thread::Builder::new()
             .name("eew-console-backend".to_owned())
-            .spawn(move || run_worker(&endpoint, &worker_view, &incoming, &client_instance_id))
+            .spawn(move || {
+                let mut incoming = incoming;
+                run_worker(
+                    &endpoint,
+                    &worker_view,
+                    &mut incoming,
+                    &client_instance_id,
+                    &wake,
+                );
+            })
             .map_or_else(
                 |error| {
                     set_failed(
@@ -284,14 +312,14 @@ impl BackendClient {
             .saturating_add(1);
         match self.requests.try_send(QueuedRequest { id, request }) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 if let Ok(mut view) = self.view.lock() {
                     view.last_command_error = Some(format!(
                         "the bounded backend request queue is full ({REQUEST_CAPACITY})"
                     ));
                 }
             }
-            Err(TrySendError::Disconnected(_)) => {
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 set_failed(&self.view, "the backend connection is gone".to_owned());
             }
         }
@@ -308,8 +336,9 @@ fn set_failed(view: &Arc<Mutex<BackendView>>, detail: String) {
 fn run_worker(
     endpoint: &str,
     view: &Arc<Mutex<BackendView>>,
-    requests: &Receiver<QueuedRequest>,
+    requests: &mut tokio::sync::mpsc::Receiver<QueuedRequest>,
     client_instance_id: &str,
+    wake: &Wake,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -323,10 +352,13 @@ fn run_worker(
     };
     runtime.block_on(async {
         loop {
-            match session(endpoint, view, requests, client_instance_id).await {
+            match session(endpoint, view, requests, client_instance_id, wake).await {
                 Ok(()) => {}
                 Err(detail) => {
                     record_session_loss(view, detail);
+                    // The connection state changed, so the console has
+                    // something new to draw even though no input arrived.
+                    wake.request();
                 }
             }
             // Reconnect, rather than leaving the console dark. Bounded so a
@@ -361,8 +393,9 @@ fn record_session_loss(view: &Arc<Mutex<BackendView>>, detail: String) {
 async fn session(
     endpoint: &str,
     view: &Arc<Mutex<BackendView>>,
-    requests: &Receiver<QueuedRequest>,
+    requests: &mut tokio::sync::mpsc::Receiver<QueuedRequest>,
     client_instance_id: &str,
+    wake: &Wake,
 ) -> Result<(), String> {
     let mut stream = connect_stream(endpoint).await?;
     if let Ok(mut view) = view.lock() {
@@ -422,14 +455,20 @@ async fn session(
     let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(INCOMING_CAPACITY);
     let reader_task = tokio::spawn(read_pump(reader, incoming_tx));
 
+    // A request taken from the wait below, to be written on the next pass.
+    let mut pending: Option<QueuedRequest> = None;
     let outcome = 'connection: loop {
         // A bounded burst of user requests before waiting on the backend. The
         // burst cap prevents a resize storm from starving replies indefinitely.
         for _ in 0..REQUEST_BURST {
-            let Some(queued) = (match next_request(requests) {
-                Ok(queued) => queued,
-                Err(error) => break 'connection Err(error),
-            }) else {
+            let queued = match pending.take() {
+                Some(queued) => Some(queued),
+                None => match next_request(requests) {
+                    Ok(queued) => queued,
+                    Err(error) => break 'connection Err(error),
+                },
+            };
+            let Some(queued) = queued else {
                 break;
             };
             let command = match build_command(
@@ -456,19 +495,30 @@ async fn session(
             }
         }
 
+        // Waits on both sides rather than polling one of them on a timer. A
+        // ten-millisecond poll woke this thread a hundred times a second for as
+        // long as the console ran, which is the idle burn planning document 14
+        // section 11 forbids -- and it did it whether or not anything was
+        // happening.
         let message = tokio::select! {
             message = incoming_rx.recv() => match message {
                 Some(Ok(message)) => message,
                 Some(Err(error)) => break Err(error),
                 None => break Err("the backend reader stopped".to_owned()),
             },
-            () = tokio::time::sleep(Duration::from_millis(10)) => continue,
+            queued = requests.recv() => {
+                let Some(queued) = queued else {
+                    break Err("the console closed the connection".to_owned());
+                };
+                pending = Some(queued);
+                continue;
+            }
         };
 
         if let LogicalMessage::Snapshot(snapshot) = &message {
             stream_epoch = snapshot.stream_epoch.clone();
         }
-        if let Err(error) = apply(message, &mut reducer, view, &service_instance_id) {
+        if let Err(error) = apply(message, &mut reducer, view, &service_instance_id, wake) {
             break Err(error);
         }
     };
@@ -493,16 +543,35 @@ async fn read_pump<R>(
     }
 }
 
-fn next_request(requests: &Receiver<QueuedRequest>) -> Result<Option<QueuedRequest>, String> {
+fn next_request(
+    requests: &mut tokio::sync::mpsc::Receiver<QueuedRequest>,
+) -> Result<Option<QueuedRequest>, String> {
     match requests.try_recv() {
         Ok(request) => Ok(Some(request)),
-        Err(TryRecvError::Empty) => Ok(None),
-        Err(TryRecvError::Disconnected) => Err("the console closed the connection".to_owned()),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(None),
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            Err("the console closed the connection".to_owned())
+        }
     }
 }
 
 /// Applies one backend message to the reducer and publishes the result.
 fn apply(
+    message: LogicalMessage,
+    reducer: &mut ClientReducer,
+    view: &Arc<Mutex<BackendView>>,
+    service_instance_id: &OpaqueId,
+    wake: &Wake,
+) -> Result<(), String> {
+    // Anything that reaches here changed what the console would draw, so it
+    // asks for exactly one frame. This is the whole of the console's repaint
+    // policy besides input and animation.
+    let outcome = apply_message(message, reducer, view, service_instance_id);
+    wake.request();
+    outcome
+}
+
+fn apply_message(
     message: LogicalMessage,
     reducer: &mut ClientReducer,
     view: &Arc<Mutex<BackendView>>,
@@ -819,7 +888,7 @@ mod tests {
         ClockRunState, ClockState, CommandType, LogicalMessage, OpaqueId, ProtocolTimestamp, Rate,
     };
     use std::{
-        sync::{Arc, Mutex, atomic::AtomicU64, mpsc::sync_channel},
+        sync::{Arc, Mutex, atomic::AtomicU64},
         time::Instant,
     };
     use tokio::io::AsyncWriteExt;
@@ -956,7 +1025,7 @@ mod tests {
 
     #[test]
     fn the_gui_request_queue_is_bounded_and_reports_saturation() {
-        let (requests, incoming) = sync_channel(1);
+        let (requests, mut incoming) = tokio::sync::mpsc::channel(1);
         let view = Arc::new(Mutex::new(BackendView::default()));
         let client = BackendClient {
             view: Arc::clone(&view),
