@@ -241,6 +241,15 @@ impl Router {
         self.acknowledged.contains(id)
     }
 
+    /// How many acknowledgements are retained.
+    ///
+    /// Test-only: it exists so the bound campaign section 11 requires is
+    /// asserted rather than argued.
+    #[cfg(test)]
+    fn acknowledged_len(&self) -> usize {
+        self.acknowledged.len()
+    }
+
     /// What the router is showing.
     ///
     /// Test-only: the console keeps its own presentation list, built from the
@@ -309,6 +318,15 @@ impl Router {
                 reason: "the backend no longer holds this decision".to_owned(),
             });
         }
+
+        // An acknowledgement outlives nothing. It means "I have seen this
+        // alert", and once the alert is gone there is nothing left to have
+        // seen. Retaining them would grow this set for as long as the console
+        // ran, which campaign section 11 does not permit, and would silence a
+        // decision identity that was re-issued later -- a new event, and one a
+        // user has not acknowledged.
+        self.acknowledged
+            .retain(|id| self.presented.contains_key(id));
         actions
     }
 
@@ -862,5 +880,83 @@ mod tests {
         let actions = after.observe(&state, Some("service.1"), false);
         assert_eq!(present(&actions).len(), 1);
         assert!(!after.is_acknowledged(&id("decision.1")));
+    }
+
+    #[test]
+    fn acknowledgements_do_not_outlive_the_alerts_they_acknowledge() {
+        let mut router = live_router(Preferences::default());
+        router.observe(
+            &[decision("decision.1", 1, Lifecycle::Active, "warning")],
+            Some("service.1"),
+            false,
+        );
+        router.acknowledge(&id("decision.1"));
+        assert!(router.is_acknowledged(&id("decision.1")));
+
+        // Withdrawn. The acknowledgement is meaningless now: there is nothing
+        // left to have seen, and campaign section 11 permits no backlog that
+        // grows for as long as the console runs.
+        router.observe(
+            &[decision("decision.1", 2, Lifecycle::Cancelled, "warning")],
+            Some("service.1"),
+            false,
+        );
+        assert!(!router.is_acknowledged(&id("decision.1")));
+        assert_eq!(router.acknowledged_len(), 0);
+    }
+
+    #[test]
+    fn a_reissued_decision_is_a_new_event_a_user_has_not_acknowledged() {
+        let mut router = live_router(Preferences {
+            audio: true,
+            volume_percent: 70,
+            ..Preferences::default()
+        });
+        router.observe(
+            &[decision("decision.1", 1, Lifecycle::Active, "warning")],
+            Some("service.1"),
+            false,
+        );
+        router.acknowledge(&id("decision.1"));
+        router.observe(
+            &[decision("decision.1", 2, Lifecycle::Cancelled, "warning")],
+            Some("service.1"),
+            false,
+        );
+
+        // The same identity, issued again. It sounds, because a user who
+        // acknowledged the previous one has not acknowledged this one.
+        let actions = router.observe(
+            &[decision("decision.1", 3, Lifecycle::Active, "warning")],
+            Some("service.1"),
+            false,
+        );
+        assert!(actions.contains(&Action::StartAudio {
+            id: id("decision.1"),
+            volume_percent: 70,
+        }));
+    }
+
+    #[test]
+    fn the_acknowledgement_set_stays_bounded_by_what_is_presented() {
+        let mut router = live_router(Preferences::default());
+        for index in 0..500_u64 {
+            let name = format!("decision.{index}");
+            router.observe(
+                &[decision(&name, 1, Lifecycle::Active, "warning")],
+                Some("service.1"),
+                false,
+            );
+            router.acknowledge(&id(&name));
+            // Each one withdrawn before the next arrives, as a stream of short
+            // decisions would be.
+            router.observe(
+                &[decision(&name, 2, Lifecycle::Expired, "warning")],
+                Some("service.1"),
+                false,
+            );
+        }
+        assert_eq!(router.acknowledged_len(), 0);
+        assert!(router.presented_ids().is_empty());
     }
 }
