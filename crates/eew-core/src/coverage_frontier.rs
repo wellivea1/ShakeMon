@@ -956,6 +956,43 @@ impl CoverageFrontiers {
         Ok(recorded)
     }
 
+    /// Records one barrier on every declared stream in exactly one group.
+    ///
+    /// Historical EOF is station-local: a longer unrelated station cannot
+    /// extend the interval a shorter station is asked to decide. The all-stream
+    /// form remains available for callers whose barrier instant is genuinely
+    /// common to the complete registry.
+    pub(crate) fn barrier_group_counted(
+        &mut self,
+        group: &ExpectedGroupIdentity,
+        through: UtcTimestamp,
+        reason: BarrierReason,
+    ) -> Result<u64, FrontierError> {
+        let identities = self
+            .registry
+            .group_streams(group)
+            .map(|streams| streams.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut recorded = 0_u64;
+        for identity in identities {
+            let Some(frontiers) = self.frontiers.get_mut(&identity) else {
+                continue;
+            };
+            let already_past = frontiers
+                .observed_through()
+                .is_some_and(|observed| observed.unix_nanos() > through.unix_nanos());
+            if already_past {
+                continue;
+            }
+            frontiers.observe(StreamObservation::Barrier {
+                through_utc: through,
+                reason,
+            })?;
+            recorded = recorded.saturating_add(1);
+        }
+        Ok(recorded)
+    }
+
     /// The instant through which a group may decide windows.
     ///
     /// The minimum `observed_through` of every expected stream, per ADR-0041

@@ -149,8 +149,9 @@ pub use coverage_frontier::{
     StreamObservation,
 };
 pub use coverage_watermark::{
-    COVERAGE_WATERMARK_REPLAY_IDENTITY, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA,
-    COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V2,
+    COVERAGE_WATERMARK_REPLAY_IDENTITY, COVERAGE_WATERMARK_REPLAY_IDENTITY_V1,
+    COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1,
+    COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V2, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V3,
     CoverageBarrierReasonCount, CoverageContribution, CoverageGroupSummary, CoverageUnavailable,
     CoverageWatermarkError, CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary,
     CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,

@@ -12,14 +12,15 @@
 //! ```text
 //! cargo run -p eew-core --example gate_a_coverage -- \
 //!   <corpus-root> \
-//!   <stationxml-object> <vertical-object> <north-horizontal-object> <east-horizontal-object> \
-//!   [<stationxml-object> <vertical-object> <north-horizontal-object> <east-horizontal-object> ...]
+//!   <stationxml-object> <phase-nanos> <vertical-object> <north-horizontal-object> <east-horizontal-object> \
+//!   [<stationxml-object> <phase-nanos> <vertical-object> <north-horizontal-object> <east-horizontal-object> ...]
 //! ```
 //!
 //! Object arguments are receipt-relative paths without the `.ms` suffix for
-//! waveform objects. Roles are supplied by argument position and checked
-//! against exact StationXML geometry. They are never inferred from a channel
-//! suffix or runtime arrival order.
+//! waveform objects. The station-local phase is explicit frozen configuration,
+//! not inferred from the first record. Roles are supplied by argument position
+//! and checked against exact StationXML geometry. They are never inferred from
+//! a channel suffix or runtime arrival order.
 //!
 //! `EEW_GATE_A_RESULT_PATH` is mandatory and must name a new absolute file
 //! outside every Git worktree. The result is written atomically without
@@ -59,7 +60,9 @@ use sha2::{Digest, Sha256};
 
 const MAX_RECORDS_PER_CHANNEL: u64 = 400;
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
-const RESULT_SCHEMA: &str = "eew.gate-a-coverage-stage-1/1";
+// Version 1 inferred the declared phase from the first record and is retained
+// only in the immutable failed-attempt output; version 2 requires configuration.
+const RESULT_SCHEMA: &str = "eew.gate-a-coverage-stage-1/2";
 const ACQUISITION_RECEIPT_FILE: &str = "acquisition-receipt-smoke.json";
 const ACQUISITION_RECEIPT_SCHEMA: &str = "eew.scedc-corpus-plan.acquisition-receipt/1";
 const ACQUISITION_RECEIPT_SHA256: &str =
@@ -74,6 +77,7 @@ const EDGE_FIXED_SECONDS: u64 = 60;
 #[derive(Debug)]
 struct StationInput {
     stationxml_object: String,
+    phase_nanos: i64,
     vertical_object: String,
     north_horizontal_object: String,
     east_horizontal_object: String,
@@ -198,6 +202,7 @@ struct StationStageOneSummary {
     frames: u64,
     available_frames: u64,
     unavailable_frames: u64,
+    undecidable_eof_frames: u64,
     eligible_frames: u64,
     degraded_frames: u64,
     ineligible_frames: u64,
@@ -303,7 +308,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             station_registrations.push(register_stream(role, &object_records)?);
             all_records.extend(object_records);
         }
-        freeze_station_registry(&mut station_registrations)?;
+        freeze_station_registry(&mut station_registrations, station_input.phase_nanos)?;
         registrations.extend(station_registrations);
     }
 
@@ -580,7 +585,10 @@ fn validate_horizontal_assignment(
     Ok(())
 }
 
-fn freeze_station_registry(registrations: &mut [RegisteredStream]) -> Result<(), Box<dyn Error>> {
+fn freeze_station_registry(
+    registrations: &mut [RegisteredStream],
+    declared_phase_nanos: i64,
+) -> Result<(), Box<dyn Error>> {
     if registrations.len() != 3 {
         return Err("each frozen station registry must contain exactly three streams".into());
     }
@@ -599,30 +607,24 @@ fn freeze_station_registry(registrations: &mut [RegisteredStream]) -> Result<(),
     if groups.len() != 1 || snapshots.len() != 1 || roles.len() != 3 {
         return Err("station streams do not form one exact three-role metadata group".into());
     }
-    let selected_phase = registrations
-        .iter()
-        .min_by(|left, right| {
-            left.summary
-                .timing_quantum_nanos
-                .cmp(&right.summary.timing_quantum_nanos)
-                .then_with(|| {
-                    left.summary
-                        .observed_phase_nanos
-                        .cmp(&right.summary.observed_phase_nanos)
-                })
-                .then_with(|| left.summary.fdsn.cmp(&right.summary.fdsn))
-        })
-        .map(|registration| registration.summary.observed_phase_nanos)
-        .ok_or("station registry has no timing reference")?;
+    validate_declared_phase(declared_phase_nanos)?;
     for registration in registrations.iter_mut() {
-        registration.expected.phase_nanos = selected_phase;
-        registration.summary.phase_nanos = selected_phase;
+        registration.expected.phase_nanos = declared_phase_nanos;
+        registration.summary.phase_nanos = declared_phase_nanos;
     }
     let summaries = registrations
         .iter()
         .map(|registration| registration.summary.clone())
         .collect::<Vec<_>>();
     validate_horizontal_assignment(&summaries)
+}
+
+fn validate_declared_phase(phase_nanos: i64) -> Result<(), Box<dyn Error>> {
+    let period = 1_000_000_000_i64 / i64::from(NATIVE_SAMPLE_RATE_HZ);
+    if !(0..period).contains(&phase_nanos) {
+        return Err("declared station phase is outside one frozen sample period".into());
+    }
+    Ok(())
 }
 
 fn summarize_stations(
@@ -778,6 +780,7 @@ fn summarize_stations(
                     .frames
                     .checked_sub(group.available_frames)
                     .ok_or("available frame count exceeds total")?,
+                undecidable_eof_frames: group.undecidable_eof_frames,
                 eligible_frames,
                 degraded_frames,
                 ineligible_frames,
@@ -1117,7 +1120,7 @@ fn summarize_object(
 fn deterministic_hash<T: Serialize>(value: &T) -> Result<String, Box<dyn Error>> {
     let bytes = serde_json::to_vec(value)?;
     let mut hasher = Sha256::new();
-    hasher.update(b"eew-gate-a-coverage-stage-1-deterministic-summary-v1\0");
+    hasher.update(b"eew-gate-a-coverage-stage-1-deterministic-summary-v2\0");
     hasher.update(bytes);
     Ok(hasher
         .finalize()
@@ -1175,26 +1178,33 @@ fn parse_arguments() -> Result<(PathBuf, Vec<StationInput>), Box<dyn Error>> {
     let mut arguments = std::env::args().skip(1);
     let root = arguments.next().ok_or_else(usage)?;
     let remaining = arguments.collect::<Vec<_>>();
-    if remaining.len() < 4 || remaining.len() % 4 != 0 {
+    if remaining.len() < 5 || remaining.len() % 5 != 0 {
         return Err(usage().into());
     }
     let station_inputs = remaining
-        .chunks_exact(4)
-        .map(|fields| StationInput {
-            stationxml_object: fields[0].clone(),
-            vertical_object: fields[1].clone(),
-            north_horizontal_object: fields[2].clone(),
-            east_horizontal_object: fields[3].clone(),
+        .chunks_exact(5)
+        .map(|fields| -> Result<StationInput, Box<dyn Error>> {
+            let phase_nanos = fields[1]
+                .parse()
+                .map_err(|_| "station phase must be an integer nanosecond offset")?;
+            validate_declared_phase(phase_nanos)?;
+            Ok(StationInput {
+                stationxml_object: fields[0].clone(),
+                phase_nanos,
+                vertical_object: fields[2].clone(),
+                north_horizontal_object: fields[3].clone(),
+                east_horizontal_object: fields[4].clone(),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok((PathBuf::from(root), station_inputs))
 }
 
 fn usage() -> String {
     concat!(
         "usage: gate_a_coverage <corpus-root> ",
-        "<stationxml-object> <vertical-object> <north-horizontal-object> ",
-        "<east-horizontal-object> [<stationxml-object> <vertical-object> ",
+        "<stationxml-object> <phase-nanos> <vertical-object> <north-horizontal-object> ",
+        "<east-horizontal-object> [<stationxml-object> <phase-nanos> <vertical-object> ",
         "<north-horizontal-object> <east-horizontal-object> ...]"
     )
     .to_owned()
@@ -1312,6 +1322,14 @@ mod tests {
     fn frame_group_labels_use_the_fdsn_empty_location_convention() {
         assert_eq!(group_label("CI", "GSC", "", "HN"), "CI.GSC.--.HN");
         assert_eq!(group_label("CI", "PASC", "00", "HH"), "CI.PASC.00.HH");
+    }
+
+    #[test]
+    fn declared_station_phase_is_explicit_and_within_one_native_period() {
+        assert!(validate_declared_phase(0).is_ok());
+        assert!(validate_declared_phase(9_999_999).is_ok());
+        assert!(validate_declared_phase(-1).is_err());
+        assert!(validate_declared_phase(10_000_000).is_err());
     }
 
     #[test]

@@ -560,6 +560,67 @@ fn a_stalled_station_cannot_hold_back_a_healthy_one() -> Result<(), Box<dyn Erro
 }
 
 #[test]
+fn a_longer_station_cannot_extend_a_shorter_stations_eof_denominator() -> Result<(), Box<dyn Error>>
+{
+    let archive = TestArchive::new()?;
+    let short_metadata = snapshot("SHORT")?;
+    let long_metadata = snapshot("LONG")?;
+    let short_records = station_records(&archive, &short_metadata, "SHORT", 350, 100, 0)?;
+    let long_records = station_records(&archive, &long_metadata, "LONG", 950, 100, 1_000)?;
+
+    let isolated = run(
+        short_records.clone(),
+        registry_for(&short_metadata, &["SHORT"])?,
+    )?;
+
+    let mut declared = Vec::new();
+    for (metadata, station) in [(&short_metadata, "SHORT"), (&long_metadata, "LONG")] {
+        for (channel, role) in CHANNELS.iter().zip(roles()) {
+            declared.push(ExpectedStream {
+                identity: ExpectedStreamIdentity::new(NETWORK, station, LOCATION, channel)?,
+                role,
+                metadata_snapshot_sha256: metadata.raw_sha256(),
+                metadata_epoch_id: epoch_sha256(metadata, station, channel)?,
+                sample_rate_hz: 100,
+                phase_nanos: 0,
+                timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
+            });
+        }
+    }
+    let mut combined_records = short_records;
+    combined_records.extend(long_records);
+    let combined = run(combined_records, ExpectedStreamRegistry::new(declared)?)?;
+
+    let short_group = ExpectedStreamIdentity::new(NETWORK, "SHORT", LOCATION, "HHZ")?
+        .group()
+        .label();
+    let station_decisions = |result: &CoverageWatermarkReplayResult| {
+        result
+            .decisions()
+            .iter()
+            .filter(|decision| decision.group == short_group)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(station_decisions(&isolated), station_decisions(&combined));
+
+    let isolated_group = isolated
+        .summary()
+        .groups
+        .iter()
+        .find(|group| group.group == short_group)
+        .ok_or("isolated run omitted the short station")?;
+    let combined_group = combined
+        .summary()
+        .groups
+        .iter()
+        .find(|group| group.group == short_group)
+        .ok_or("combined run omitted the short station")?;
+    assert_eq!(isolated_group, combined_group);
+    Ok(())
+}
+
+#[test]
 fn a_prefix_of_the_input_decides_a_prefix_of_the_windows() -> Result<(), Box<dyn Error>> {
     // The causal property. Nothing a later record carries may change a decision
     // an earlier state already took, so the decisions of a shorter run must be
@@ -760,6 +821,20 @@ fn end_of_input_decides_every_retained_window_exactly_once() -> Result<(), Box<d
     assert_eq!(
         result.summary().decided_windows,
         u64::try_from(result.decisions().len())?
+    );
+    assert_eq!(result.summary().undecidable_eof_frames, 1);
+    assert_eq!(
+        u64::try_from(result.frames().len())?,
+        result
+            .summary()
+            .groups
+            .iter()
+            .map(|group| group.frames)
+            .sum::<u64>()
+    );
+    assert_eq!(
+        result.summary().pipeline_statistics.emitted_frames,
+        u64::try_from(result.frames().len())? + result.summary().undecidable_eof_frames
     );
     Ok(())
 }

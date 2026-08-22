@@ -55,9 +55,14 @@ use crate::{
     NormalizedWaveformRecord, SampleGrid, SampleGridError, StreamObservation, WindowIndex,
 };
 
-/// Stable identity of the historical coverage-watermark runner, ADR-0041.
-pub const COVERAGE_WATERMARK_REPLAY_IDENTITY: &str =
+/// Historical version-1 identity of the coverage-watermark runner, ADR-0041.
+pub const COVERAGE_WATERMARK_REPLAY_IDENTITY_V1: &str =
     "eew-core/causal-coverage-watermark-detector-input-replay/1";
+/// Current runner identity. Version 2 closes EOF at each declared group's own
+/// last registered availability rather than extending it to an unrelated
+/// station's final record.
+pub const COVERAGE_WATERMARK_REPLAY_IDENTITY: &str =
+    "eew-core/causal-coverage-watermark-detector-input-replay/2";
 /// Value-free result schema emitted by the runner, ADR-0041 decision 1.
 pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1: &str =
     "eew.causal-coverage-watermark-replay.summary/1";
@@ -65,12 +70,16 @@ pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1: &str =
 /// rather than letting the final EOF barrier erase an earlier basis mismatch.
 pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V2: &str =
     "eew.causal-coverage-watermark-replay.summary/2";
-/// Current result schema. Version 3 makes the already accepted
+/// Version 3 makes the already accepted
 /// representational-precision phase contract explicit: a record within the
 /// declared timing precision advances coverage on the declared grid, while its
 /// exact observed residual remains in the downstream component summary.
-pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA: &str =
+pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V3: &str =
     "eew.causal-coverage-watermark-replay.summary/3";
+/// Current result schema. Version 4 reports station-local EOF behavior from
+/// runner version 2.
+pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA: &str =
+    "eew.causal-coverage-watermark-replay.summary/4";
 
 /// One typed barrier observation and its exact denominator.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -153,6 +162,10 @@ pub struct CoverageGroupSummary {
     pub unavailable_windows: u64,
     pub frames: u64,
     pub available_frames: u64,
+    /// Downstream frames drained at EOF for a partial interval the station's
+    /// own observation frontier could not decide. They are counted but never
+    /// exposed as coverage-decided scientific frames.
+    pub undecidable_eof_frames: u64,
     pub scientific_output_sha256: String,
     /// Largest observed `release_availability - window_end` for this group.
     pub maximum_recordization_wait_nanos: i64,
@@ -171,6 +184,8 @@ pub struct CoverageWatermarkReplaySummary {
     pub decided_windows: u64,
     pub coverage_ready_windows: u64,
     pub unavailable_windows: u64,
+    /// Sum of per-group partial EOF frames drained without a coverage decision.
+    pub undecidable_eof_frames: u64,
     /// Records whose FDSN identity is not in the registry. They are admitted to
     /// no frontier and can decide nothing; a run with many of them is a run
     /// whose registry describes a different station than its input.
@@ -257,6 +272,8 @@ pub enum CoverageWatermarkError {
     SummarySerialization { message: String },
     #[error("coverage-watermark replay count cannot be represented")]
     CountOverflow,
+    #[error("a downstream EOF frame did not match any declared expected group")]
+    ResidualFrameWithoutExpectedGroup,
     #[error(transparent)]
     Frontier(#[from] FrontierError),
     #[error(transparent)]
@@ -276,6 +293,7 @@ struct GroupCounters {
     unavailable: u64,
     frames: u64,
     available_frames: u64,
+    undecidable_eof_frames: u64,
     maximum_wait_nanos: i64,
     maximum_spread_nanos: u64,
 }
@@ -599,8 +617,11 @@ pub fn run_coverage_watermark_replay(
     let mut frames = Vec::new();
     let mut decisions = Vec::new();
     let mut barrier_reasons: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut group_last_record_indices = BTreeMap::new();
 
-    for (record, scheduled) in records.iter().zip(&plan_summary.schedule) {
+    for (record_index, (record, scheduled)) in
+        records.iter().zip(&plan_summary.schedule).enumerate()
+    {
         // The monotonic clock advances with availability, exactly as the
         // ADR-0040 runner's does. It orders processing; it no longer decides.
         let scheduled_nanos = scheduled.scheduled_monotonic.nanos();
@@ -640,6 +661,7 @@ pub fn run_coverage_watermark_replay(
         }
 
         let group = identity.group();
+        group_last_record_indices.insert(group.clone(), record_index);
         decide_group(
             &mut stager,
             &group,
@@ -656,35 +678,58 @@ pub fn run_coverage_watermark_replay(
     // whose third component never arrived would end the run still pending, and
     // a station that never appears in a denominator is a station that cannot be
     // reported missing.
-    if let Some(last) = records.last() {
-        let availability = plan_summary.last_availability_utc;
-        let eof_barriers = stager
-            .frontiers
-            .barrier_all_counted(availability, BarrierReason::EndOfInput)?;
-        increment_barrier_reason(
-            &mut barrier_reasons,
-            BarrierReason::EndOfInput,
-            eof_barriers,
-        );
+    if !records.is_empty() {
         let groups: Vec<ExpectedGroupIdentity> = stager.grids.keys().cloned().collect();
         for group in groups {
-            decide_group(
-                &mut stager,
+            let group_record = group_last_record_indices
+                .get(&group)
+                .and_then(|index| records.get(*index));
+            let availability = group_record.map_or(plan_summary.last_availability_utc, |record| {
+                record_availability(record)
+            });
+            let eof_barriers = stager.frontiers.barrier_group_counted(
                 &group,
-                last,
                 availability,
-                &clock,
-                &mut frames,
-                &mut decisions,
+                BarrierReason::EndOfInput,
             )?;
+            increment_barrier_reason(
+                &mut barrier_reasons,
+                BarrierReason::EndOfInput,
+                eof_barriers,
+            );
+            if let Some(last) = group_record {
+                decide_group(
+                    &mut stager,
+                    &group,
+                    last,
+                    availability,
+                    &clock,
+                    &mut frames,
+                    &mut decisions,
+                )?;
+            }
         }
     }
 
-    // Anything still retained had no watermark that reached it. Flushing it
-    // through the shared chain keeps the assembler empty at exit; the windows
-    // are already recorded as decided or were never decidable.
+    // Anything still retained had no station-local watermark that reached its
+    // window end. Drain it to leave the shared pipeline empty, but count rather
+    // than expose those frames: they have no coverage decision and therefore
+    // cannot become scientific output.
     let residual = stager.pipeline.finish(&clock)?;
-    frames.extend(residual);
+    let undecidable_eof_frames =
+        u64::try_from(residual.len()).map_err(|_| CoverageWatermarkError::CountOverflow)?;
+    for frame in residual {
+        let component_group = &frame.component_window().summary().group;
+        let expected_group = stager
+            .group_keys
+            .iter()
+            .find_map(|(expected, registered)| {
+                (registered == component_group).then(|| expected.clone())
+            })
+            .ok_or(CoverageWatermarkError::ResidualFrameWithoutExpectedGroup)?;
+        let counters = stager.counters.entry(expected_group).or_default();
+        counters.undecidable_eof_frames = counters.undecidable_eof_frames.saturating_add(1);
+    }
 
     let final_clock = clock.now()?;
     let groups = stager.group_summaries()?;
@@ -696,7 +741,7 @@ pub fn run_coverage_watermark_replay(
         .sum();
     let unavailable_windows = groups.iter().map(|group| group.unavailable_windows).sum();
     let decision_summary_sha256 =
-        hash_serializable(b"eew-coverage-watermark-decisions-v1\0", &decisions)?;
+        hash_serializable(b"eew-coverage-watermark-decisions-v2\0", &decisions)?;
 
     let summary = CoverageWatermarkReplaySummary {
         schema_version: COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA,
@@ -707,6 +752,7 @@ pub fn run_coverage_watermark_replay(
         decided_windows,
         coverage_ready_windows,
         unavailable_windows,
+        undecidable_eof_frames,
         unregistered_records: stager.unregistered_records,
         barrier_reasons: barrier_reasons
             .into_iter()
@@ -967,6 +1013,7 @@ impl CoverageWatermarkStager {
                     unavailable_windows: counters.unavailable,
                     frames: counters.frames,
                     available_frames: counters.available_frames,
+                    undecidable_eof_frames: counters.undecidable_eof_frames,
                     scientific_output_sha256,
                     maximum_recordization_wait_nanos: counters.maximum_wait_nanos,
                     maximum_component_availability_spread_nanos: counters.maximum_spread_nanos,
