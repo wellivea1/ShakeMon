@@ -667,7 +667,7 @@ fn validate_source(source: &ContextSourceManifest) -> Result<(), ContextAdmissio
     )
 }
 
-fn validate_rights(rights: &ContextRightsManifest) -> Result<(), ContextAdmissionError> {
+pub(crate) fn validate_rights(rights: &ContextRightsManifest) -> Result<(), ContextAdmissionError> {
     validate_text(
         "source.rights.license_expression",
         &rights.license_expression,
@@ -1008,7 +1008,7 @@ fn validate_build(
     Ok(())
 }
 
-fn validate_identifier(
+pub(crate) fn validate_identifier(
     field: &'static str,
     value: &str,
     maximum: usize,
@@ -1035,7 +1035,7 @@ fn validate_identifier(
     Ok(())
 }
 
-fn validate_text(
+pub(crate) fn validate_text(
     field: &'static str,
     value: &str,
     maximum: usize,
@@ -1054,7 +1054,10 @@ fn validate_text(
     Ok(())
 }
 
-fn validate_https_url(field: &'static str, value: &str) -> Result<(), ContextAdmissionError> {
+pub(crate) fn validate_https_url(
+    field: &'static str,
+    value: &str,
+) -> Result<(), ContextAdmissionError> {
     validate_text(field, value, MAX_URL_BYTES, false)?;
     let Some(remainder) = value.strip_prefix("https://") else {
         return Err(ContextAdmissionError::InvalidField {
@@ -1078,7 +1081,10 @@ fn validate_https_url(field: &'static str, value: &str) -> Result<(), ContextAdm
     Ok(())
 }
 
-fn validate_sha256(field: &'static str, value: &str) -> Result<(), ContextAdmissionError> {
+pub(crate) fn validate_sha256(
+    field: &'static str,
+    value: &str,
+) -> Result<(), ContextAdmissionError> {
     if value.len() != 64
         || !value
             .bytes()
@@ -1093,6 +1099,13 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), ContextAdmiss
 }
 
 fn validate_relative_path(value: &str) -> Result<(), ContextAdmissionError> {
+    validate_relative_path_field("package.location.relative_path", value)
+}
+
+pub(crate) fn validate_relative_path_field(
+    field: &'static str,
+    value: &str,
+) -> Result<(), ContextAdmissionError> {
     if value.is_empty()
         || value.len() > MAX_PATH_BYTES
         || value.starts_with('/')
@@ -1102,7 +1115,7 @@ fn validate_relative_path(value: &str) -> Result<(), ContextAdmissionError> {
         || value.chars().any(char::is_control)
     {
         return Err(ContextAdmissionError::InvalidField {
-            field: "package.location.relative_path",
+            field,
             requirement: "must be a bounded portable relative file path",
         });
     }
@@ -1114,7 +1127,7 @@ fn validate_relative_path(value: &str) -> Result<(), ContextAdmissionError> {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         {
             return Err(ContextAdmissionError::InvalidField {
-                field: "package.location.relative_path",
+                field,
                 requirement: "must contain only safe non-empty relative components",
             });
         }
@@ -1136,7 +1149,7 @@ fn validate_zoom_range(
     Ok(())
 }
 
-fn validate_bounded_text_collection(
+pub(crate) fn validate_bounded_text_collection(
     field: &'static str,
     values: &[String],
     maximum_count: usize,
@@ -1162,7 +1175,10 @@ fn validate_bounded_text_collection(
     Ok(())
 }
 
-fn parse_utc(field: &'static str, value: &str) -> Result<OffsetDateTime, ContextAdmissionError> {
+pub(crate) fn parse_utc(
+    field: &'static str,
+    value: &str,
+) -> Result<OffsetDateTime, ContextAdmissionError> {
     validate_text(field, value, MAX_VERSION_BYTES, false)?;
     let parsed = OffsetDateTime::parse(value, &Rfc3339).map_err(|_| {
         ContextAdmissionError::InvalidField {
@@ -1249,14 +1265,14 @@ fn require_policy_limit(
     Ok(())
 }
 
-fn usize_as_u64(value: usize) -> Result<u64, ContextAdmissionError> {
+pub(crate) fn usize_as_u64(value: usize) -> Result<u64, ContextAdmissionError> {
     u64::try_from(value).map_err(|_| ContextAdmissionError::InvalidField {
         field: "collection_length",
         requirement: "must fit an unsigned 64-bit count",
     })
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 

@@ -38,6 +38,15 @@ impl ContextAdmissionErrorCategory {
 /// Typed failure returned before cartographic context can be trusted.
 #[derive(Debug, Error)]
 pub enum ContextAdmissionError {
+    /// A source-inventory byte envelope exceeded the pre-parse ceiling.
+    #[error("context source inventory has {actual} bytes; maximum is {maximum}")]
+    SourceInventoryTooLarge {
+        /// Exact observed byte count.
+        actual: usize,
+        /// Configured byte ceiling.
+        maximum: usize,
+    },
+
     /// The byte envelope exceeded the caller's pre-parse ceiling.
     #[error("context manifest has {actual} bytes; maximum is {maximum}")]
     ManifestTooLarge {
@@ -58,7 +67,7 @@ pub enum ContextAdmissionError {
     },
 
     /// The manifest named a schema this reader does not implement.
-    #[error("unsupported context manifest schema `{found}`; supported schema is `{supported}`")]
+    #[error("unsupported context schema `{found}`; supported schema is `{supported}`")]
     UnsupportedSchema {
         /// Version observed in the input.
         found: String,
@@ -67,7 +76,7 @@ pub enum ContextAdmissionError {
     },
 
     /// One field violated a stable validation rule.
-    #[error("context manifest field `{field}` {requirement}")]
+    #[error("context field `{field}` {requirement}")]
     InvalidField {
         /// Stable dotted field name.
         field: &'static str,
@@ -115,8 +124,86 @@ pub enum ContextAdmissionError {
         observed: String,
     },
 
+    /// The caller did not supply every and only the admitted source artifacts.
+    #[error("context source artifact count mismatch: expected {expected}, observed {observed}")]
+    SourceArtifactCountMismatch {
+        /// Number of artifacts declared by the inventory.
+        expected: usize,
+        /// Number of artifacts supplied to verification.
+        observed: usize,
+    },
+
+    /// One admitted source artifact was absent from the supplied snapshot.
+    #[error("missing context source artifact `{id}`")]
+    MissingSourceArtifact {
+        /// Stable artifact identity.
+        id: String,
+    },
+
+    /// The supplied snapshot contained an artifact the inventory did not admit.
+    #[error("unexpected context source artifact `{id}`")]
+    UnexpectedSourceArtifact {
+        /// Stable artifact identity.
+        id: String,
+    },
+
+    /// A supplied artifact path disagreed with the admitted portable path.
+    #[error(
+        "context source artifact `{id}` path mismatch: expected `{expected}`, observed `{observed}`"
+    )]
+    SourceArtifactPathMismatch {
+        /// Stable artifact identity.
+        id: String,
+        /// Admitted relative path.
+        expected: String,
+        /// Supplied relative path.
+        observed: String,
+    },
+
+    /// Actual source-artifact length disagreed with the admitted inventory.
+    #[error("context source artifact `{id}` has {observed} bytes; inventory declares {expected}")]
+    SourceArtifactSizeMismatch {
+        /// Stable artifact identity.
+        id: String,
+        /// Exact admitted size.
+        expected: u64,
+        /// Exact observed size.
+        observed: u64,
+    },
+
+    /// Actual source-artifact hash disagreed with the admitted inventory.
+    #[error(
+        "context source artifact `{id}` SHA-256 mismatch: expected {expected}, observed {observed}"
+    )]
+    SourceArtifactHashMismatch {
+        /// Stable artifact identity.
+        id: String,
+        /// Admitted lower-case SHA-256.
+        expected: String,
+        /// Observed lower-case SHA-256.
+        observed: String,
+    },
+
+    /// Exact inventory JSON bytes disagreed with the caller's pinned identity.
+    #[error("context source inventory SHA-256 mismatch: expected {expected}, observed {observed}")]
+    SourceInventoryHashMismatch {
+        /// Caller-pinned lower-case SHA-256.
+        expected: String,
+        /// Observed lower-case SHA-256.
+        observed: String,
+    },
+
+    /// The complete framed source snapshot disagreed with the pinned identity.
+    #[error("context source snapshot SHA-256 mismatch: expected {expected}, observed {observed}")]
+    SourceSnapshotHashMismatch {
+        /// Pinned lower-case SHA-256.
+        expected: String,
+        /// Observed lower-case SHA-256.
+        observed: String,
+    },
+
     /// A supposedly stable collection contained a duplicate identity.
-    #[error("context manifest field `{field}` contains duplicate value `{value}`")]
+    #[error("context field `{field}` contains duplicate value `{value}`")]
     DuplicateValue {
         /// Collection with the duplicate.
         field: &'static str,
@@ -125,7 +212,7 @@ pub enum ContextAdmissionError {
     },
 
     /// A style or other cross-reference named no declared value.
-    #[error("context manifest field `{field}` references undeclared value `{value}`")]
+    #[error("context field `{field}` references undeclared value `{value}`")]
     MissingReference {
         /// Cross-reference field.
         field: &'static str,
@@ -150,17 +237,24 @@ impl ContextAdmissionError {
     #[must_use]
     pub const fn category(&self) -> ContextAdmissionErrorCategory {
         match self {
-            Self::ManifestTooLarge { .. } | Self::Json { .. } => {
-                ContextAdmissionErrorCategory::Parse
-            }
+            Self::SourceInventoryTooLarge { .. }
+            | Self::ManifestTooLarge { .. }
+            | Self::Json { .. } => ContextAdmissionErrorCategory::Parse,
             Self::UnsupportedSchema { .. } => ContextAdmissionErrorCategory::UnsupportedVersion,
             Self::InvalidField { .. }
             | Self::DuplicateValue { .. }
             | Self::MissingReference { .. } => ContextAdmissionErrorCategory::Validation,
             Self::ResourceLimit { .. } => ContextAdmissionErrorCategory::ResourceLimit,
-            Self::PackageSizeMismatch { .. } | Self::PackageHashMismatch { .. } => {
-                ContextAdmissionErrorCategory::Integrity
-            }
+            Self::PackageSizeMismatch { .. }
+            | Self::PackageHashMismatch { .. }
+            | Self::SourceArtifactCountMismatch { .. }
+            | Self::MissingSourceArtifact { .. }
+            | Self::UnexpectedSourceArtifact { .. }
+            | Self::SourceArtifactPathMismatch { .. }
+            | Self::SourceArtifactSizeMismatch { .. }
+            | Self::SourceArtifactHashMismatch { .. }
+            | Self::SourceInventoryHashMismatch { .. }
+            | Self::SourceSnapshotHashMismatch { .. } => ContextAdmissionErrorCategory::Integrity,
             Self::UnsupportedValue { .. } => ContextAdmissionErrorCategory::UnsupportedProfile,
             Self::RightsNotAllowed { .. } => ContextAdmissionErrorCategory::Rights,
         }
