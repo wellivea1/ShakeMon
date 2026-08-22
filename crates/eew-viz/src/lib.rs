@@ -12,6 +12,8 @@
 
 pub mod camera;
 pub mod color;
+pub mod contours;
+pub mod fields;
 pub mod format;
 pub mod inspect;
 pub mod keymap;
