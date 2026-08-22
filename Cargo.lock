@@ -1145,6 +1145,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "eew-map-context"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.20",
+ "time",
+]
+
+[[package]]
 name = "eew-products"
 version = "0.1.0"
 dependencies = [
@@ -5090,6 +5103,7 @@ dependencies = [
  "eew-core",
  "eew-domain",
  "eew-ingest",
+ "eew-map-context",
  "eew-protocol",
  "hex",
  "httparse",

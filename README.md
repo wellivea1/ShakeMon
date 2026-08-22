@@ -93,6 +93,12 @@ warning time, provider latency, availability, or operational qualification.
   arrival contours, rupture/station/pin marks, and graticule/scale chrome have
   separate modules; the existing `map` exports remain as a compatibility
   facade.
+- `crates/eew-map-context` owns the versioned, bounded source/style/package
+  manifest admission boundary for future GIS context. It admits only an
+  explicitly allowlisted local format/style pair with exact hashes, CRS/bounds,
+  rights/attribution, provenance, safe relative paths, and caller-selected hard
+  resource ceilings. It performs no file or network I/O; a separate verifier
+  checks exact package size/hash, but no geographic feature is decoded yet.
 - `crates/eew-backend` owns replay time, verified historical sessions, product
   state, the revision journal, bounded waveform viewports, and synthetic
   detector/picker publication through the same ledger a client consumes.

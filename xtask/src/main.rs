@@ -10,6 +10,7 @@ use std::{
 mod alpha;
 mod capture_fuzz;
 mod completion_status;
+mod context_manifest_fuzz;
 mod fuzz_smoke;
 mod gates;
 mod miniseed_differential;

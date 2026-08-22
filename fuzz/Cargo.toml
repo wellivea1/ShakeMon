@@ -12,6 +12,7 @@ cargo-fuzz = true
 eew-capture = { version = "=0.1.0", path = "../crates/eew-capture" }
 eew-domain = { version = "=0.1.0", path = "../crates/eew-domain" }
 eew-ingest = { version = "=0.1.0", path = "../crates/eew-ingest" }
+eew-map-context = { version = "=0.1.0", path = "../crates/eew-map-context" }
 httparse = "=1.10.1"
 libfuzzer-sys = "=0.4.13"
 quick-xml = { version = "=0.41.0", default-features = false }
@@ -29,6 +30,13 @@ bench = false
 [[bin]]
 name = "capture_manifest"
 path = "fuzz_targets/capture_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "context_manifest"
+path = "fuzz_targets/context_manifest.rs"
 test = false
 doc = false
 bench = false
