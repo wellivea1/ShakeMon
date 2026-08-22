@@ -44,13 +44,13 @@ use eew_core::{
 use eew_detect::{
     AmplitudeEvolution, ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
     candidate::{
-        CandidateLatency, DetectionCandidate, DetectorIdentity, Eligibility, EligibilityReason,
-        InputCondition, InputLineage, StreamIdentity,
+        CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
+        Eligibility, EligibilityReason, InputCondition, InputLineage, StreamIdentity,
     },
     p_pick::{self, Thresholds as PThresholds},
     pick::{
-        ComponentEvidence, OnsetQuality, OnsetUncertainty, PhaseFamily, PhasePick, PickConfidence,
-        PickState, PickerIdentity, Polarity,
+        ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily,
+        PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
     },
     polarization::{Covariance, Zne},
     refine::{self, Refinement, Window as RefinementWindow},
@@ -658,7 +658,7 @@ where
         }
 
         Ok(DetectionCandidate {
-            schema_version: "eew.detection-candidate/1",
+            schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
             candidate_id,
             stream: stream.clone(),
             detector: DetectorIdentity {
@@ -666,6 +666,7 @@ where
                 detector_version: station.detector.detector_version().to_owned(),
                 configuration_sha256: configuration_identity(&self.config)?,
                 threshold_version: station.detector.threshold_version().to_owned(),
+                threshold_basis: Some(station.detector.threshold_basis()),
             },
             first_sample_utc,
             latest_sample_utc,
@@ -777,7 +778,12 @@ where
                         determination.refinement.onset_index,
                         candidate.sample_rate_hz,
                     );
-                    picks.push(build_pick(&candidate, onset_utc, &determination));
+                    picks.push(build_pick(
+                        &candidate,
+                        onset_utc,
+                        &determination,
+                        &self.config.refinement,
+                    ));
                     station.history = ArrivalHistory::Subsequent {
                         previous_onset_index: determination.refinement.onset_index,
                     };
@@ -795,7 +801,7 @@ where
 }
 
 /// What one arrival turned out to be, from whichever path could name it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Determination {
     family: PhaseFamily,
     picker: &'static str,
@@ -804,6 +810,8 @@ struct Determination {
     quality: OnsetQuality,
     polarity: Polarity,
     evidence: ComponentEvidence,
+    threshold_basis: eew_detect::ThresholdBasis,
+    threshold_version: String,
 }
 
 /// Asks the P path first, then the S path, and only for the right arrivals.
@@ -849,6 +857,8 @@ fn determine(
                 quality: support.quality,
                 polarity: support.polarity,
                 evidence: support.evidence,
+                threshold_basis: config.p_thresholds.basis,
+                threshold_version: config.p_thresholds.version.clone(),
             })
         }
         p_pick::Outcome::Rejected(p_pick::Rejected::NotFirstArrival { .. }) => {
@@ -873,6 +883,8 @@ fn determine(
                 // reporting `Undetermined`, which would mean it looked.
                 polarity: Polarity::NotSupported,
                 evidence: support.evidence,
+                threshold_basis: config.s_thresholds.basis,
+                threshold_version: config.s_thresholds.version.clone(),
             })
         }
         p_pick::Outcome::Rejected(_) => None,
@@ -883,6 +895,7 @@ fn build_pick(
     candidate: &PendingCandidate,
     onset_utc: UtcTimestamp,
     determination: &Determination,
+    refinement: &refine::Config,
 ) -> PhasePick {
     let family = determination.family;
     let quality = determination.quality;
@@ -891,7 +904,7 @@ fn build_pick(
     let observation_wait_samples = determination.refinement.observation_wait_samples;
     let sample_rate_hz = candidate.sample_rate_hz;
     PhasePick {
-        schema_version: "eew.phase-pick/1",
+        schema_version: PHASE_PICK_SCHEMA.to_owned(),
         pick_id: format!("{}::{}", candidate.candidate_id, determination.picker),
         candidate_id: candidate.candidate_id.clone(),
         picker: PickerIdentity {
@@ -903,7 +916,14 @@ fn build_pick(
             training_provenance: None,
             matching_version: "unselected/1".to_owned(),
             debounce_version: "unselected/1".to_owned(),
-            threshold_version: "unselected/1".to_owned(),
+            threshold_version: determination.threshold_version.clone(),
+            threshold_basis: Some(determination.threshold_basis),
+            refiner: Some(RefinerIdentity {
+                algorithm: refine::METHOD.to_owned(),
+                algorithm_version: refine::METHOD_VERSION.to_owned(),
+                configuration_version: refinement.version.clone(),
+                threshold_basis: Some(refinement.basis),
+            }),
         },
         family,
         // Only a family is claimed. A detailed code from this evidence would be
@@ -1169,6 +1189,11 @@ fn stream_identity(
         // representation, which is a different claim from reading a named
         // component, and the contract has a shape for saying so.
         component: None,
+        contributing_sources: summary
+            .components
+            .iter()
+            .map(|component| component.normalization.canonical_source.clone())
+            .collect(),
     }
 }
 
@@ -1178,12 +1203,44 @@ fn candidate_identity(
     value: f64,
 ) -> Result<String, StationError> {
     let mut hasher = Sha256::new();
-    hasher.update(b"eew-station-candidate-v1\0");
-    hasher.update(stream.canonical_source.as_bytes());
-    hasher.update(b"\0");
+    hasher.update(b"eew-station-candidate-v2\0");
+    for field in [
+        stream.canonical_source.as_str(),
+        stream.network.as_str(),
+        stream.station.as_str(),
+        stream.provider.as_str(),
+        stream.metadata_epoch.as_str(),
+    ] {
+        hash_identity_text(&mut hasher, field)?;
+    }
+    match stream.component.as_deref() {
+        Some(component) => {
+            hasher.update([1]);
+            hash_identity_text(&mut hasher, component)?;
+        }
+        None => hasher.update([0]),
+    }
+    let source_count = u64::try_from(stream.contributing_sources.len()).map_err(|_| {
+        StationError::IdentitySerialization {
+            message: "contributing-source count does not fit u64".to_owned(),
+        }
+    })?;
+    hasher.update(source_count.to_le_bytes());
+    for source in &stream.contributing_sources {
+        hash_identity_text(&mut hasher, source)?;
+    }
     hasher.update(first_crossing_utc.unix_nanos().to_le_bytes());
     hasher.update(value.to_le_bytes());
     Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
+}
+
+fn hash_identity_text(hasher: &mut Sha256, value: &str) -> Result<(), StationError> {
+    let length = u64::try_from(value.len()).map_err(|_| StationError::IdentitySerialization {
+        message: "identity field length does not fit u64".to_owned(),
+    })?;
+    hasher.update(length.to_le_bytes());
+    hasher.update(value.as_bytes());
+    Ok(())
 }
 
 fn configuration_identity(config: &StationProcessorConfig) -> Result<String, StationError> {
@@ -1200,4 +1257,54 @@ fn configuration_identity(config: &StationProcessorConfig) -> Result<String, Sta
 fn bump(value: &mut u64) -> Result<(), StationError> {
     *value = value.checked_add(1).ok_or(StationError::CounterOverflow)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate_identity;
+    use eew_detect::StreamIdentity;
+    use eew_domain::UtcTimestamp;
+
+    fn stream() -> StreamIdentity {
+        StreamIdentity {
+            canonical_source: "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+            network: "XF".to_owned(),
+            station: "TEST".to_owned(),
+            provider: "fixture".to_owned(),
+            metadata_epoch: "epoch.1".to_owned(),
+            component: None,
+            contributing_sources: vec![
+                "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                "FDSN:XF_TEST_00_H_H_N".to_owned(),
+                "FDSN:XF_TEST_00_H_H_E".to_owned(),
+            ],
+        }
+    }
+
+    #[test]
+    fn candidate_identity_binds_the_complete_station_representation() {
+        let crossing = UtcTimestamp::from_unix_nanos(1_000).expect("valid fixture time");
+        let original = candidate_identity(&stream(), crossing, 5.0).expect("identity");
+        assert_eq!(
+            candidate_identity(&stream(), crossing, 5.0).expect("identity"),
+            original,
+            "identical evidence remains deterministic"
+        );
+
+        let mut different_epoch = stream();
+        different_epoch.metadata_epoch = "epoch.2".to_owned();
+        assert_ne!(
+            candidate_identity(&different_epoch, crossing, 5.0).expect("identity"),
+            original,
+            "metadata epoch is part of the candidate identity"
+        );
+
+        let mut different_components = stream();
+        different_components.contributing_sources[2] = "FDSN:XF_TEST_10_H_H_E".to_owned();
+        assert_ne!(
+            candidate_identity(&different_components, crossing, 5.0).expect("identity"),
+            original,
+            "the exact contributing-source set is part of the candidate identity"
+        );
+    }
 }

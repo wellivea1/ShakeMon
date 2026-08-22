@@ -585,7 +585,7 @@ fn apply_message(
                 .apply_snapshot(&snapshot)
                 .map_err(|error| error.to_string())?;
             publish(view, reducer, service_instance_id, |view| {
-                view.connection = Connection::Compatible;
+                mark_snapshot_compatible(view);
                 view.qualification = qualification;
                 view.stream_epoch = Some(epoch);
             });
@@ -695,6 +695,18 @@ fn apply_message(
         }
     }
     Ok(())
+}
+
+/// Marks the first coherent state of a connection.
+///
+/// A connection failure is shown through `last_command_error` while the
+/// console is disconnected. Once a new snapshot has been accepted, that
+/// detail describes a session that is no longer current and must not remain
+/// beside a CONNECTED badge. Command failures from the prior session are stale
+/// for the same reason: commands are scoped to its service and stream epoch.
+fn mark_snapshot_compatible(view: &mut BackendView) {
+    view.connection = Connection::Compatible;
+    view.last_command_error = None;
 }
 
 /// Copies the reducer's state into the shared view.
@@ -882,7 +894,7 @@ async fn connect_stream(endpoint: &str) -> Result<tokio::net::UnixStream, String
 mod tests {
     use super::{
         BackendClient, BackendView, Connection, Request, as_f64, build_command, console_build,
-        read_pump, record_session_loss,
+        mark_snapshot_compatible, read_pump, record_session_loss,
     };
     use eew_protocol::{
         ClockRunState, ClockState, CommandType, LogicalMessage, OpaqueId, ProtocolTimestamp, Rate,
@@ -1021,6 +1033,22 @@ mod tests {
         let view = view.lock().expect("view");
         assert!(matches!(view.connection, Connection::Incompatible { .. }));
         assert_eq!(view.pending_commands, 0);
+    }
+
+    #[test]
+    fn a_coherent_reconnect_clears_the_prior_session_error() {
+        let mut view = BackendView {
+            connection: Connection::Disconnected {
+                since: Instant::now(),
+            },
+            last_command_error: Some("the old endpoint was not open".to_owned()),
+            ..BackendView::default()
+        };
+
+        mark_snapshot_compatible(&mut view);
+
+        assert_eq!(view.connection, Connection::Compatible);
+        assert_eq!(view.last_command_error, None);
     }
 
     #[test]

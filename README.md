@@ -11,12 +11,15 @@ session.
 
 Those detector thresholds are deliberately **unselected**. No real-data method
 comparison, tuning, accuracy, warning-time, or operational-latency claim has
-passed its scientific gate, and the console does not yet render the detection
-and pick products the backend can publish. Association, location, magnitude,
-ground-motion/intensity production, scientific alert decisions, public feeds,
-and protective automation remain absent. Nothing here provides earthquake
-warnings or is qualified for safety decisions. The authorized release stage is
-**R0 - offline research** for project researchers and research operators.
+passed its scientific gate. The console can inspect validated station
+detection/pick products in Products and Stations and can align their retained
+crossing/onset times to waveform lanes only through schema-2 exact contributing
+source identities; it does not turn them into an event. Association, location,
+magnitude, ground-motion/intensity production, scientific alert decisions,
+public feeds, and protective automation remain absent. Nothing here provides
+earthquake warnings or is qualified for safety decisions. The authorized
+release stage is **R0 - offline research** for project researchers and research
+operators.
 Use official native alerts as the primary source where available.
 
 The implemented path is deliberately non-scientific:
@@ -69,15 +72,38 @@ warning time, provider latency, availability, or operational qualification.
   integer downsampling of corrected physical samples, plus a bounded
   StationXML direction-cosine transform to separately typed Z(up)/N/E vectors
   and bounded observation-only centered zero-lag component correlations.
-- `crates/eew-detect` defines bounded candidate and phase-pick records, two
-  interpretable causal candidate methods with unselected thresholds, AIC onset
-  refinement, and explicit P/S assessment outcomes for engineering tests.
+- `crates/eew-products` owns the versioned source, arrival, ground-motion,
+  detection-candidate, and phase-pick contracts shared by producers and
+  clients, including compatible readers for released station-product schemas.
+- `crates/eew-detect` implements two interpretable causal candidate methods
+  with unselected thresholds, AIC onset refinement, and explicit P/S assessment
+  outcomes for engineering tests; its released record paths remain compatible
+  re-exports of the neutral product contracts.
 - `crates/eew-station` connects detector-input frames to those narrow scientific
   components while preserving reset, timing, unit, health, and processing
   lineage, and builds protocol product envelopes without selecting a method.
 - `crates/eew-protocol` defines the versioned snapshot/delta, command, product,
   lifecycle, journal, and client-reducer contract used across the local process
   boundary.
+- `crates/eew-viz` owns pure deterministic rendering primitives and the
+  client-local regional `MapCameraState`/display transform. The fitted fallback
+  keeps one ground scale, validates CRS/viewport/DPI bounds, refuses unsupported
+  antimeridian and high-latitude extents explicitly, and has no map-package,
+  cache, network, geocoder, or scientific-authority path. Scalar fields,
+  arrival contours, rupture/station/pin marks, and graticule/scale chrome have
+  separate modules; the existing `map` exports remain as a compatibility
+  facade.
+- `crates/eew-map-context` owns the versioned, bounded source/style/package
+  manifest admission boundary for future GIS context. It admits only an
+  explicitly allowlisted local format/style pair with exact hashes, CRS/bounds,
+  rights/attribution, provenance, safe relative paths, and caller-selected hard
+  resource ceilings. It performs no file or network I/O; a separate verifier
+  checks exact package size/hash, but no geographic feature is decoded yet. A
+  separate source-inventory contract pins Natural Earth Vector `v5.1.2` commit
+  `f1890d9f152c896d250a77557a5751a93d494776`, five 1:110m GeoJSON inputs,
+  the upstream terms file, per-file hashes, retained attributes, theme-version
+  differences, and deterministic build parameters. No Natural Earth payload or
+  derived context package is committed in this milestone.
 - `crates/eew-backend` owns replay time, verified historical sessions, product
   state, the revision journal, bounded waveform viewports, and synthetic
   detector/picker publication through the same ledger a client consumes.
@@ -90,8 +116,12 @@ warning time, provider latency, availability, or operational qualification.
   explicitly enabled, retains a no-connect dry-run mode, and serves the local
   authoritative backend used by the console.
 - `apps/eew-console` is the native client projection for deterministic and
-  verified historical playback. It consumes backend products and owns only
-  presentation preferences; it does not author scientific state.
+  verified historical playback. Its Products and Stations views render
+  validated station detection and phase-pick products with lifecycle,
+  threshold, input, and picker provenance while refusing unsupported payload
+  schemas. It retains the fitted map camera as presentation-only state and
+  exposes its profile, scale, and typed refusal text accessibly. It does not
+  associate, estimate, warn, or author scientific state.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced
@@ -566,6 +596,17 @@ The command reports every implemented, partial, unimplemented, externally
 blocked, superseded, and invalid/stale matrix row. It exits nonzero until all
 required software rows are implemented; operational qualification remains a
 separate prospective and independent-review gate.
+
+Verify a separately downloaded copy of the six files named by
+`assets/map-context/natural-earth-v5.1.2/source-inventory.json` with:
+
+```text
+cargo xtask map-context verify-natural-earth --source-dir <directory>
+```
+
+The verifier performs no download. It refuses missing, path-escaped, size-
+mismatched, hash-mismatched, or wrong-snapshot inputs and prints a
+path-free receipt for the exact framed source snapshot.
 
 The underlying Rust checks are:
 

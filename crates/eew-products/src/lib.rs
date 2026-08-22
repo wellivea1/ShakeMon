@@ -20,10 +20,12 @@
 #![forbid(unsafe_code)]
 
 pub mod arrival;
+pub mod detection;
 pub mod geometry;
 pub mod grid;
 pub mod ground_motion;
 pub mod intensity;
+pub mod phase_pick;
 pub mod rupture;
 pub mod source;
 

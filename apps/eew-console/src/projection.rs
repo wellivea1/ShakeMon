@@ -13,9 +13,11 @@
 use eew_backend::WaveformViewport;
 use eew_products::{
     arrival::ArrivalField,
+    detection::DetectionCandidate,
     geometry::GeoPoint,
     grid::Grid,
     ground_motion::{GroundMotionGrid, ProductKind, StationObservation},
+    phase_pick::PhasePick,
     rupture::FaultPatch,
     source::{SourceGeometry, SourceRevision},
 };
@@ -55,10 +57,12 @@ pub struct HeldProduct {
     /// decode. Both mean the product exists and is not on the screen, which is
     /// what a reader needs to know.
     pub drawn: bool,
+    /// The console recognized the kind but refused its payload or schema.
+    pub decode_failed: bool,
 }
 
 impl HeldProduct {
-    fn of(envelope: &ProductEnvelope, drawn: bool) -> Self {
+    fn of(envelope: &ProductEnvelope, drawn: bool, decode_failed: bool) -> Self {
         Self {
             product_id: envelope.product_id.clone(),
             kind: envelope.product_kind,
@@ -70,6 +74,33 @@ impl HeldProduct {
             expiry_utc: envelope.expiry_utc,
             status_reason: envelope.status_reason.clone(),
             drawn,
+            decode_failed,
+        }
+    }
+}
+
+/// One validated station product with its envelope lifecycle and provenance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StationProduct<T> {
+    pub product_id: OpaqueId,
+    pub revision: Revision,
+    pub lifecycle: Lifecycle,
+    pub producer: String,
+    pub created_utc: ProtocolTimestamp,
+    pub effective_utc: ProtocolTimestamp,
+    pub payload: T,
+}
+
+impl<T> StationProduct<T> {
+    fn of(envelope: &ProductEnvelope, payload: T) -> Self {
+        Self {
+            product_id: envelope.product_id.clone(),
+            revision: envelope.revision,
+            lifecycle: envelope.lifecycle,
+            producer: envelope.producer.component.clone(),
+            created_utc: envelope.created_utc,
+            effective_utc: envelope.effective_utc,
+            payload,
         }
     }
 }
@@ -86,6 +117,8 @@ pub struct Projected {
     arrival_fields: Vec<ArrivalField>,
     motions: Vec<GroundMotionGrid>,
     stations: Vec<StationObservation>,
+    detections: Vec<StationProduct<DetectionCandidate>>,
+    picks: Vec<StationProduct<PhasePick>>,
     hypocenter: Option<GeoPoint>,
     /// Waveform viewports, by the channel they carry.
     viewports: std::collections::BTreeMap<String, WaveformViewport>,
@@ -122,8 +155,12 @@ impl Projected {
             // console that dropped it here could only show its absence, and an
             // absence with no reason is indistinguishable from a product that
             // was never sent.
+            let undecodable_before = projected.undecodable.len();
             let drawn = envelope.lifecycle.is_current() && projected.draw(envelope);
-            projected.ledger.push(HeldProduct::of(envelope, drawn));
+            let decode_failed = projected.undecodable.len() > undecodable_before;
+            projected
+                .ledger
+                .push(HeldProduct::of(envelope, drawn, decode_failed));
         }
         projected.finish()
     }
@@ -202,11 +239,30 @@ impl Projected {
             EnvelopeKind::FeedHealth => {
                 self.feed = Some(decode!(eew_backend::FeedHealth));
             }
+            EnvelopeKind::DetectionObservation => {
+                let candidate = decode!(DetectionCandidate);
+                if candidate.schema_version != envelope.payload_schema_version
+                    || candidate.validate().is_err()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.detections
+                    .push(StationProduct::of(envelope, candidate));
+            }
+            EnvelopeKind::PhasePick => {
+                let pick = decode!(PhasePick);
+                if pick.schema_version != envelope.payload_schema_version
+                    || pick.validate().is_err()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.picks.push(StationProduct::of(envelope, pick));
+            }
             EnvelopeKind::ServiceHealth
             | EnvelopeKind::StationState
             | EnvelopeKind::ChannelState
-            | EnvelopeKind::DetectionObservation
-            | EnvelopeKind::PhasePick
             | EnvelopeKind::EventHypothesis
             | EnvelopeKind::IntensityGrid
             | EnvelopeKind::ExperimentalDecision
@@ -225,6 +281,36 @@ impl Projected {
             .sort_by(|left, right| left.station_id.cmp(&right.station_id));
         self.motions
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
+        self.detections.sort_by(|left, right| {
+            (
+                &left.payload.stream.network,
+                &left.payload.stream.station,
+                left.payload.first_crossing_utc,
+                &left.product_id,
+                left.revision,
+            )
+                .cmp(&(
+                    &right.payload.stream.network,
+                    &right.payload.stream.station,
+                    right.payload.first_crossing_utc,
+                    &right.product_id,
+                    right.revision,
+                ))
+        });
+        self.picks.sort_by(|left, right| {
+            (
+                left.payload.onset_utc,
+                &left.payload.candidate_id,
+                &left.product_id,
+                left.revision,
+            )
+                .cmp(&(
+                    right.payload.onset_utc,
+                    &right.payload.candidate_id,
+                    &right.product_id,
+                    right.revision,
+                ))
+        });
         // The ledger in a stable order too, so a list of what exists does not
         // reshuffle between frames.
         self.ledger.sort_by(|left, right| {
@@ -274,7 +360,7 @@ impl Projected {
     pub fn undrawn(&self) -> Vec<&HeldProduct> {
         self.ledger
             .iter()
-            .filter(|held| held.lifecycle.is_current() && !held.drawn)
+            .filter(|held| held.lifecycle.is_current() && !held.drawn && !held.decode_failed)
             .collect()
     }
 
@@ -317,6 +403,18 @@ impl Projected {
     #[must_use]
     pub fn stations(&self) -> &[StationObservation] {
         &self.stations
+    }
+
+    /// Validated current station detection observations in stable order.
+    #[must_use]
+    pub fn detections(&self) -> &[StationProduct<DetectionCandidate>] {
+        &self.detections
+    }
+
+    /// Validated current phase picks in stable order.
+    #[must_use]
+    pub fn picks(&self) -> &[StationProduct<PhasePick>] {
+        &self.picks
     }
 
     /// Arrival fields, in display order.
@@ -418,6 +516,13 @@ impl Projected {
 /// the thing those tests are meant to exercise.
 #[cfg(test)]
 pub(crate) fn bundled_for_tests() -> Projected {
+    bundled_at_for_tests(eew_backend::DURATION_NS)
+}
+
+/// The bundled scenario projected at one replay offset, for synchronization
+/// tests that must prove products do not appear before backend publication.
+#[cfg(test)]
+pub(crate) fn bundled_at_for_tests(at_ns: u64) -> Projected {
     use eew_protocol::{BuildIdentity, Limits, OpaqueId, ProducerIdentity, Sha256Hex};
 
     let identity = |value: &str| OpaqueId::new("test", value).expect("a valid fixture identity");
@@ -448,8 +553,8 @@ pub(crate) fn bundled_for_tests() -> Projected {
     )
     .expect("the bundled service opens");
     service
-        .advance_to(eew_backend::DURATION_NS)
-        .expect("the scenario plays through");
+        .advance_to(at_ns)
+        .expect("the scenario plays to the requested offset");
     let envelopes: Vec<_> = service.store().products().into_iter().cloned().collect();
     Projected::from_envelopes(&envelopes)
 }
@@ -457,6 +562,19 @@ pub(crate) fn bundled_for_tests() -> Projected {
 #[cfg(test)]
 mod tests {
     use super::Projected;
+    use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+    use eew_products::{
+        detection::{
+            CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
+            DetectionCandidate, DetectorIdentity, Eligibility, InputCondition, InputLineage,
+            StreamIdentity, ThresholdBasis,
+        },
+        phase_pick::{
+            ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA,
+            PHASE_PICK_SCHEMA_V1, PhaseFamily, PhasePick, PickConfidence, PickState,
+            PickerIdentity, Polarity, RefinerIdentity,
+        },
+    };
     use eew_protocol::{
         BuildIdentity, Lifecycle, OpaqueId, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
         ProductEnvelope, ProductKind, ProtocolTimestamp, Revision, Sha256Hex,
@@ -531,6 +649,131 @@ mod tests {
             "clipped": false,
             "quality": "ok"
         })
+    }
+
+    fn detection_candidate() -> DetectionCandidate {
+        let origin =
+            UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000).expect("valid fixture time");
+        DetectionCandidate {
+            schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
+            candidate_id: "candidate.console".to_owned(),
+            stream: StreamIdentity {
+                canonical_source: "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                network: "XF".to_owned(),
+                station: "TEST".to_owned(),
+                provider: "fixture".to_owned(),
+                metadata_epoch: "epoch.fixture".to_owned(),
+                component: None,
+                contributing_sources: vec![
+                    "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                    "FDSN:XF_TEST_00_H_H_N".to_owned(),
+                    "FDSN:XF_TEST_00_H_H_E".to_owned(),
+                ],
+            },
+            detector: DetectorIdentity {
+                detector: "recursive-sta-lta".to_owned(),
+                detector_version: "eew-detect/recursive-sta-lta/1".to_owned(),
+                configuration_sha256: "a".repeat(64),
+                threshold_version: "unselected/1".to_owned(),
+                threshold_basis: Some(ThresholdBasis::Unselected),
+            },
+            first_sample_utc: origin,
+            latest_sample_utc: origin,
+            created_at_utc: origin,
+            created_at_monotonic: MonotonicTimestamp::from_nanos(0),
+            first_crossing_utc: origin,
+            characteristic_value: 5.0,
+            threshold: 4.0,
+            peak_characteristic_value: 6.0,
+            eligibility: Eligibility::Eligible,
+            eligibility_reasons: Vec::new(),
+            condition: InputCondition::default(),
+            lineage: InputLineage {
+                pipeline_identity: "eew-core/causal-detector-input-pipeline/1".to_owned(),
+                unit: "M/S".to_owned(),
+                response_corrected: true,
+                sample_rate_hz: 50.0,
+                canonical_orientation: true,
+                reset_reasons: vec!["first_frame".to_owned()],
+                source_reference: None,
+            },
+            latency: CandidateLatency::default(),
+            declares_event: false,
+            experimental: true,
+            warning_capability: false,
+        }
+    }
+
+    fn phase_pick() -> PhasePick {
+        let origin =
+            UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000).expect("valid fixture time");
+        PhasePick {
+            schema_version: PHASE_PICK_SCHEMA.to_owned(),
+            pick_id: "pick.console".to_owned(),
+            candidate_id: "candidate.console".to_owned(),
+            picker: PickerIdentity {
+                algorithm: "three-component-p".to_owned(),
+                algorithm_version: "eew-detect/three-component-p/1".to_owned(),
+                model_id: None,
+                training_provenance: None,
+                matching_version: "unselected/1".to_owned(),
+                debounce_version: "unselected/1".to_owned(),
+                threshold_version: "unselected/1".to_owned(),
+                threshold_basis: Some(ThresholdBasis::Unselected),
+                refiner: Some(RefinerIdentity {
+                    algorithm: "aic-maeda".to_owned(),
+                    algorithm_version: "eew-detect/aic-maeda/1".to_owned(),
+                    configuration_version: "unselected/1".to_owned(),
+                    threshold_basis: Some(ThresholdBasis::Unselected),
+                }),
+            },
+            family: PhaseFamily::P,
+            detailed_phase: None,
+            onset_utc: origin,
+            uncertainty: OnsetUncertainty::Categorical {
+                quality: OnsetQuality::Impulsive,
+            },
+            confidence: PickConfidence {
+                score: 0.0,
+                calibration_version: None,
+            },
+            polarity: Polarity::Undetermined,
+            evidence: ComponentEvidence {
+                vertical_available: true,
+                horizontal_available: true,
+                polarization_used: true,
+                amplitude_evolution_used: true,
+            },
+            state: PickState::Refined,
+            state_reason: None,
+            refinement_wait_nanos: Some(500_000_000),
+            experimental: true,
+            warning_capability: false,
+        }
+    }
+
+    fn detection_envelope(product_id: &str) -> ProductEnvelope {
+        let candidate = detection_candidate();
+        let mut envelope = envelope(
+            product_id,
+            ProductKind::DetectionObservation,
+            Lifecycle::Active,
+            serde_json::to_value(&candidate).expect("serializable candidate"),
+        );
+        envelope.payload_schema_version = candidate.schema_version;
+        envelope
+    }
+
+    fn pick_envelope(product_id: &str) -> ProductEnvelope {
+        let pick = phase_pick();
+        let mut envelope = envelope(
+            product_id,
+            ProductKind::PhasePick,
+            Lifecycle::Active,
+            serde_json::to_value(&pick).expect("serializable pick"),
+        );
+        envelope.payload_schema_version = pick.schema_version;
+        envelope
     }
 
     #[test]
@@ -643,14 +886,18 @@ mod tests {
         let envelopes: Vec<_> = kinds
             .iter()
             .enumerate()
-            .map(|(index, kind)| {
-                revised(
+            .map(|(index, kind)| match kind {
+                ProductKind::DetectionObservation => {
+                    detection_envelope(&format!("product.{index}"))
+                }
+                ProductKind::PhasePick => pick_envelope(&format!("product.{index}")),
+                _ => revised(
                     &format!("product.{index}"),
                     *kind,
                     Lifecycle::Active,
                     1,
                     "detector",
-                )
+                ),
             })
             .collect();
         let projected = Projected::from_envelopes(&envelopes);
@@ -658,10 +905,110 @@ mod tests {
         // Held, every one. A kind that vanished here would be a kind the first
         // real product of which arrives to silence.
         assert_eq!(projected.current().len(), kinds.len());
-        // And honestly labelled: none of these has a view, and none pretended to.
-        assert_eq!(projected.undrawn().len(), kinds.len());
-        // Nothing failed to decode -- there was nothing to decode.
+        // Detection and pick payloads have typed views; the remaining kinds are
+        // held without pretending that a view exists.
+        assert_eq!(projected.undrawn().len(), kinds.len() - 2);
+        assert_eq!(projected.detections().len(), 1);
+        assert_eq!(projected.picks().len(), 1);
+        // Every recognized payload was valid.
         assert_eq!(projected.undecodable_count(), 0);
+    }
+
+    #[test]
+    fn station_products_are_decoded_without_creating_an_event() {
+        let projected = Projected::from_envelopes(&[
+            pick_envelope("pick.console"),
+            detection_envelope("detection.console"),
+        ]);
+        assert_eq!(projected.detections().len(), 1);
+        assert_eq!(projected.picks().len(), 1);
+        let candidate = &projected.detections()[0].payload;
+        assert!(!candidate.declares_event);
+        assert!(!candidate.warning_capability);
+        assert_eq!(
+            candidate.detector.threshold_basis,
+            Some(ThresholdBasis::Unselected)
+        );
+        assert_eq!(
+            projected.picks()[0].payload.candidate_id,
+            candidate.candidate_id
+        );
+        assert!(projected.stations().is_empty());
+        assert!(projected.grid().is_none());
+        assert!(projected.hypocenter().is_none());
+        assert!(projected.current().iter().all(|held| held.drawn));
+    }
+
+    #[test]
+    fn station_products_keep_publication_and_scientific_effective_clocks_separate() {
+        let mut envelope = detection_envelope("detection.clocks");
+        envelope.created_utc =
+            ProtocolTimestamp::parse("2026-08-20T00:00:02Z").expect("valid creation time");
+        envelope.effective_utc =
+            ProtocolTimestamp::parse("2026-08-20T00:00:01.5Z").expect("valid effective time");
+
+        let projected = Projected::from_envelopes(&[envelope]);
+        let product = &projected.detections()[0];
+        assert_eq!(product.created_utc.to_string(), "2026-08-20T00:00:02Z");
+        assert_eq!(product.effective_utc.to_string(), "2026-08-20T00:00:01.5Z");
+    }
+
+    #[test]
+    fn unknown_or_invalid_station_payloads_are_refused_not_partially_drawn() {
+        let mut unknown = detection_envelope("detection.unknown");
+        unknown.payload_schema_version = "eew.detection-candidate/99".to_owned();
+        let mut missing_basis = detection_envelope("detection.missing-basis");
+        missing_basis.payload["detector"]
+            .as_object_mut()
+            .expect("detector object")
+            .remove("threshold_basis");
+
+        let projected = Projected::from_envelopes(&[unknown, missing_basis]);
+        assert!(projected.detections().is_empty());
+        assert_eq!(projected.undecodable_count(), 2);
+        assert!(projected.undrawn().is_empty());
+        assert!(projected.current().iter().all(|held| held.decode_failed));
+    }
+
+    #[test]
+    fn immutable_version_one_station_payloads_remain_visible_with_missing_provenance() {
+        let mut detection = detection_envelope("detection.v1");
+        detection.payload_schema_version = DETECTION_CANDIDATE_SCHEMA_V1.to_owned();
+        detection.payload["schema_version"] =
+            serde_json::Value::String(DETECTION_CANDIDATE_SCHEMA_V1.to_owned());
+        detection.payload["detector"]
+            .as_object_mut()
+            .expect("detector object")
+            .remove("threshold_basis");
+        detection.payload["stream"]
+            .as_object_mut()
+            .expect("stream object")
+            .remove("contributing_sources");
+
+        let mut pick = pick_envelope("pick.v1");
+        pick.payload_schema_version = PHASE_PICK_SCHEMA_V1.to_owned();
+        pick.payload["schema_version"] = serde_json::Value::String(PHASE_PICK_SCHEMA_V1.to_owned());
+        let picker = pick.payload["picker"]
+            .as_object_mut()
+            .expect("picker object");
+        picker.remove("threshold_basis");
+        picker.remove("refiner");
+
+        let projected = Projected::from_envelopes(&[detection, pick]);
+        assert_eq!(projected.undecodable_count(), 0);
+        assert_eq!(
+            projected.detections()[0].payload.detector.threshold_basis,
+            None
+        );
+        assert!(
+            projected.detections()[0]
+                .payload
+                .stream
+                .contributing_sources
+                .is_empty()
+        );
+        assert_eq!(projected.picks()[0].payload.picker.threshold_basis, None);
+        assert_eq!(projected.picks()[0].payload.picker.refiner, None);
     }
 
     #[test]
@@ -715,6 +1062,22 @@ mod tests {
             Some("the contributing channel was excluded")
         );
         assert!(projected.current().is_empty());
+    }
+
+    #[test]
+    fn withdrawn_station_products_never_reach_waveform_marker_inputs() {
+        let mut detection = detection_envelope("detection.withdrawn");
+        detection.lifecycle = Lifecycle::Cancelled;
+        detection.status_reason = Some("candidate superseded".to_owned());
+        let mut pick = pick_envelope("pick.withdrawn");
+        pick.lifecycle = Lifecycle::Expired;
+        pick.status_reason = Some("pick validity elapsed".to_owned());
+
+        let projected = Projected::from_envelopes(&[detection, pick]);
+        assert!(projected.detections().is_empty());
+        assert!(projected.picks().is_empty());
+        assert_eq!(projected.withdrawn().len(), 2);
+        assert!(projected.withdrawn().iter().all(|held| !held.drawn));
     }
 
     #[test]

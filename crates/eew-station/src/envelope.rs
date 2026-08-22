@@ -80,7 +80,7 @@ pub fn candidate_envelope(
         ProtocolTimestamp::from_utc(candidate.first_crossing_utc),
         &candidate_product_id(candidate),
         ProductKind::DetectionObservation,
-        candidate.schema_version,
+        &candidate.schema_version,
         revision,
         lineage,
         serde_json::to_value(candidate).map_err(|error| StationError::IdentitySerialization {
@@ -114,7 +114,7 @@ pub fn pick_envelope(
         ProtocolTimestamp::from_utc(pick.onset_utc),
         &pick_product_id(pick),
         ProductKind::PhasePick,
-        pick.schema_version,
+        &pick.schema_version,
         revision,
         lineage,
         serde_json::to_value(pick).map_err(|error| StationError::IdentitySerialization {
