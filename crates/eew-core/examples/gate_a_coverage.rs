@@ -812,13 +812,17 @@ fn summarize_stations(
 
 fn frame_group(frame: &DetectorInputFrame) -> String {
     let group = &frame.component_window().summary().group;
-    format!(
-        "{}.{}.{}.{}",
+    group_label(
         group.network(),
         group.station(),
         group.location(),
-        group.channel_family()
+        group.channel_family(),
     )
+}
+
+fn group_label(network: &str, station: &str, location: &str, channel_family: &str) -> String {
+    let location = if location.is_empty() { "--" } else { location };
+    format!("{}.{}.{}.{}", network, station, location, channel_family)
 }
 
 fn frame_metric(frame: &DetectorInputFrame) -> Result<FrameMetric, Box<dyn Error>> {
@@ -1302,6 +1306,12 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn frame_group_labels_use_the_fdsn_empty_location_convention() {
+        assert_eq!(group_label("CI", "GSC", "", "HN"), "CI.GSC.--.HN");
+        assert_eq!(group_label("CI", "PASC", "00", "HH"), "CI.PASC.00.HH");
     }
 
     #[test]
