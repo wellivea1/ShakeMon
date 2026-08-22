@@ -1,0 +1,139 @@
+{
+  "schema_version": "eew.map-context.manifest/1",
+  "manifest_id": "natural-earth-110m-v5.1.2-context-v1",
+  "source": {
+    "id": "natural-earth-vector",
+    "name": "Natural Earth Vector",
+    "data_version": "v5.1.2@f1890d9f152c896d250a77557a5751a93d494776",
+    "snapshot_sha256": "85fbf5ab8e96ddb2f49c9acce1dad8d35b7c9b1a59a52709ae22ce8042b67cf0",
+    "canonical_url": "https://github.com/nvkelso/natural-earth-vector",
+    "retrieved_at_utc": "2026-08-22T21:22:51Z",
+    "rights": {
+      "license_expression": "LicenseRef-Natural-Earth-Public-Domain",
+      "terms_url": "https://www.naturalearthdata.com/about/terms-of-use/",
+      "attribution": "Made with Natural Earth.",
+      "redistribution": "allowed",
+      "cache": "allowed",
+      "notice": "Natural Earth states that all raster and vector map data distributed from its website are in the public domain; citation is retained voluntarily."
+    },
+    "citations": [
+      "Made with Natural Earth.",
+      "Natural Earth Vector v5.1.2 commit f1890d9f152c896d250a77557a5751a93d494776"
+    ]
+  },
+  "style": {
+    "id": "eew.context.muted",
+    "version": 1,
+    "definition_sha256": "d4abec7a09b4772b4eac7b683b19efe296415eed3e4c6c06b0230b606f28baab",
+    "layer_order": [
+      "land",
+      "lakes",
+      "coastline",
+      "admin-boundaries",
+      "places"
+    ]
+  },
+  "package": {
+    "format_id": "eew.context.quantized-json",
+    "format_version": 1,
+    "location": {
+      "kind": "bundled_file",
+      "relative_path": "context-v1.json"
+    },
+    "sha256": "245164375c795425ec7e439a6377e85f44bba9a7e8deca3b7b6f422fbb2c6bc7",
+    "bytes": 417285,
+    "compression": "none"
+  },
+  "spatial": {
+    "crs": "EPSG:4326",
+    "axis_order": "longitude_latitude",
+    "datum": "WGS84",
+    "bounds": {
+      "west_longitude_deg": -180.0,
+      "south_latitude_deg": -90.0,
+      "east_longitude_deg": 180.0,
+      "north_latitude_deg": 83.64513
+    },
+    "antimeridian": "no_wrap",
+    "tile_matrix": "none",
+    "min_zoom": 0,
+    "max_zoom": 10
+  },
+  "layers": [
+    {
+      "id": "land",
+      "kind": "land",
+      "min_zoom": 0,
+      "max_zoom": 10,
+      "attributes": []
+    },
+    {
+      "id": "lakes",
+      "kind": "water",
+      "min_zoom": 0,
+      "max_zoom": 10,
+      "attributes": []
+    },
+    {
+      "id": "coastline",
+      "kind": "coastline",
+      "min_zoom": 0,
+      "max_zoom": 10,
+      "attributes": []
+    },
+    {
+      "id": "admin-boundaries",
+      "kind": "administrative_boundary",
+      "min_zoom": 0,
+      "max_zoom": 10,
+      "attributes": [
+        "FEATURECLA",
+        "MIN_ZOOM",
+        "NE_ID"
+      ]
+    },
+    {
+      "id": "places",
+      "kind": "place",
+      "min_zoom": 0,
+      "max_zoom": 10,
+      "attributes": [
+        "featurecla",
+        "min_zoom",
+        "name",
+        "ne_id",
+        "scalerank"
+      ]
+    }
+  ],
+  "resources": {
+    "max_package_bytes": 417285,
+    "max_decompressed_bytes": 417285,
+    "max_features": 859,
+    "max_points": 14087,
+    "max_label_candidates": 243,
+    "max_storage_bytes": 417285,
+    "max_network_requests": 0,
+    "max_network_bytes": 0
+  },
+  "build": {
+    "generator_id": "eew.context.natural-earth-110m",
+    "generator_version": "1",
+    "generated_at_utc": "2026-08-22T22:36:23Z",
+    "parameters_sha256": "82ae8a25b5dcbbbbda5bb6b73e16378fc1c81ec68e9a7bc83fcbe0931862c6c5"
+  },
+  "known_limitations": [
+    "Natural Earth 1:110m is schematic small-scale context and is not suitable for local boundary, shoreline, or distance decisions.",
+    "The boundary source contains claim, disputed, indefinite, indeterminant-frontier, line-of-control, and international classes; FEATURECLA is retained so a renderer cannot silently style them all as settled official boundaries.",
+    "Names and political geography reflect the exact 2022 source snapshot and may be outdated, disputed, or inconsistent with an official local authority.",
+    "The Natural Earth 110m land webpage currently labels the theme 4.0.0 while VERSION.txt at the pinned v5.1.2 commit reports 4.1.0; commit and byte hashes are authoritative for this inventory.",
+    "No roads, faults, terrain, population surface, administrative level 1, detailed islands, or site-specific features are included.",
+    "This recipe emits an untiled low-detail local context package and does not define or invoke a renderer.",
+    "Natural Earth 1:110m geometry is schematic and cannot support local boundary, shoreline, or distance decisions.",
+    "The source names and political geography are contextual data, not project endorsement or official authority.",
+    "No network retrieval or alternate source is permitted during verification or generation.",
+    "This file defines semantic roles and ordering only; renderer token values and physical-display acceptance remain a later GIS-1 milestone.",
+    "Administrative line patterns preserve source disagreement classes but do not resolve or endorse political claims.",
+    "Context labels always yield to scientific products, monitored sites, and observed stations."
+  ]
+}

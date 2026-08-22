@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Bounded GIS context manifests and admission for the experimental EEW console"
+description = "Bounded GIS context manifests, admission, and quantized decoding for the experimental EEW console"
 
 [dependencies]
 hex.workspace = true

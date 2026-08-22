@@ -8,7 +8,7 @@ use std::{
 use eew_map_context::{
     AdmittedContextSourceInventory, ContextSourceAdmissionPolicy, ContextSourceArtifactInput,
     ContextSourceBuildIdentity, ContextSourceIdentity, ContextSourceLimits,
-    HARD_MAX_SOURCE_INVENTORY_BYTES, admit_context_source_inventory,
+    HARD_MAX_SOURCE_INVENTORY_BYTES, VerifiedContextSourceSnapshot, admit_context_source_inventory,
     verify_context_source_artifacts,
 };
 
@@ -24,25 +24,64 @@ pub(crate) fn run(
     mut arguments: impl Iterator<Item = OsString>,
 ) -> Result<(), TaskError> {
     let operation = arguments.next().ok_or_else(usage)?;
-    if operation != "verify-natural-earth" {
-        return Err(usage());
-    }
-    let mut source_directory = None;
-    while let Some(argument) = arguments.next() {
-        if argument == "--source-dir" && source_directory.is_none() {
-            source_directory = Some(PathBuf::from(arguments.next().ok_or_else(usage)?));
-        } else {
-            return Err(usage());
+    match operation.to_string_lossy().as_ref() {
+        "verify-natural-earth" => {
+            let source_directory = parse_one_directory(&mut arguments, "--source-dir")?;
+            verify_natural_earth(root, &source_directory)
         }
+        "build-natural-earth" => {
+            let (source_directory, output_directory) = parse_build_directories(&mut arguments)?;
+            with_verified_natural_earth(root, &source_directory, |verified| {
+                crate::map_context_package::build_natural_earth(root, &output_directory, verified)
+            })
+        }
+        "verify-bundled-natural-earth" if arguments.next().is_none() => {
+            crate::map_context_package::verify_bundled_natural_earth(root)
+        }
+        _ => Err(usage()),
     }
-    let source_directory = source_directory.ok_or_else(usage)?;
-    verify_natural_earth(root, &source_directory)
 }
 
 fn usage() -> TaskError {
     TaskError::MapContext(
-        "usage: cargo xtask map-context verify-natural-earth --source-dir <directory>".to_owned(),
+        "usage: cargo xtask map-context <verify-natural-earth --source-dir DIR|build-natural-earth --source-dir DIR --output-dir DIR|verify-bundled-natural-earth>"
+            .to_owned(),
     )
+}
+
+fn parse_one_directory(
+    arguments: &mut impl Iterator<Item = OsString>,
+    flag: &str,
+) -> Result<PathBuf, TaskError> {
+    let observed_flag = arguments.next().ok_or_else(usage)?;
+    if observed_flag != flag {
+        return Err(usage());
+    }
+    let directory = PathBuf::from(arguments.next().ok_or_else(usage)?);
+    if arguments.next().is_some() {
+        return Err(usage());
+    }
+    Ok(directory)
+}
+
+fn parse_build_directories(
+    arguments: &mut impl Iterator<Item = OsString>,
+) -> Result<(PathBuf, PathBuf), TaskError> {
+    let mut source_directory = None;
+    let mut output_directory = None;
+    while let Some(argument) = arguments.next() {
+        if argument == "--source-dir" && source_directory.is_none() {
+            source_directory = Some(PathBuf::from(arguments.next().ok_or_else(usage)?));
+        } else if argument == "--output-dir" && output_directory.is_none() {
+            output_directory = Some(PathBuf::from(arguments.next().ok_or_else(usage)?));
+        } else {
+            return Err(usage());
+        }
+    }
+    Ok((
+        source_directory.ok_or_else(usage)?,
+        output_directory.ok_or_else(usage)?,
+    ))
 }
 
 fn pinned_policy() -> Result<ContextSourceAdmissionPolicy, TaskError> {
@@ -67,6 +106,20 @@ fn pinned_policy() -> Result<ContextSourceAdmissionPolicy, TaskError> {
 }
 
 fn verify_natural_earth(root: &Path, source_directory: &Path) -> Result<(), TaskError> {
+    with_verified_natural_earth(root, source_directory, |verified| {
+        let rendered = serde_json::to_string_pretty(verified.receipt()).map_err(|source| {
+            TaskError::MapContext(format!("could not serialize source verification: {source}"))
+        })?;
+        writeln!(io::stdout().lock(), "{rendered}")
+            .map_err(|source| TaskError::Io("write map-context source verification", source))
+    })
+}
+
+pub(crate) fn with_verified_natural_earth<T>(
+    root: &Path,
+    source_directory: &Path,
+    action: impl FnOnce(&VerifiedContextSourceSnapshot<'_>) -> Result<T, TaskError>,
+) -> Result<T, TaskError> {
     let inventory_path = root.join(INVENTORY_PATH);
     let metadata = fs::metadata(&inventory_path).map_err(|source| {
         TaskError::MapContext(format!(
@@ -96,11 +149,7 @@ fn verify_natural_earth(root: &Path, source_directory: &Path) -> Result<(), Task
         .collect::<Vec<_>>();
     let verified = verify_context_source_artifacts(&admitted, &inputs)
         .map_err(|error| TaskError::MapContext(format!("source bytes refused: {error}")))?;
-    let rendered = serde_json::to_string_pretty(verified.receipt()).map_err(|source| {
-        TaskError::MapContext(format!("could not serialize source verification: {source}"))
-    })?;
-    writeln!(io::stdout().lock(), "{rendered}")
-        .map_err(|source| TaskError::Io("write map-context source verification", source))
+    action(&verified)
 }
 
 #[derive(Debug)]

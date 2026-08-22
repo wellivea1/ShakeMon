@@ -31,14 +31,20 @@ not included or linked into platform components; libmseed retains its
 Apache-2.0 license. The tracked oracle source and synthetic corpus are
 project-authored material under the project license.
 
-Natural Earth Vector release v5.1.2 is pinned as the intended source for a
-future low-detail cartographic context artifact. Natural Earth states that the
+Natural Earth Vector release v5.1.2 is the pinned source for the bundled
+low-detail cartographic context package. Natural Earth states that the
 raster and vector map data distributed from its website are in the public
 domain and may be modified and redistributed; attribution is not required. The
 project nevertheless retains the citation "Made with Natural Earth." The
 tracked source inventory contains URLs, exact identities, rights metadata, and
-build parameters only. No Natural Earth source payload or derived map package
-is included at this milestone.
+build parameters. The upstream GeoJSON and terms payloads are not included.
+`assets/map-context/natural-earth-v5.1.2/context-v1.json` is a deterministic
+derived package of the five pinned 1:110m data inputs; the package manifest,
+semantic style, and build recipe retain exact hashes, provenance, limitations,
+and attribution. The derived data remains subject to Natural Earth's public-
+domain statement; project-authored format, generator, manifest, style, and test
+material remain under the project license. No renderer or official-boundary
+endorsement is included by the package.
 
 SciPy 1.18.0 and NumPy 2.5.2 are used only as offline differential references
 for project-authored synthetic causal-passband, response-correction, and

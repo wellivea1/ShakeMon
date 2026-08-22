@@ -1,0 +1,158 @@
+{
+  "schema_version": "eew.context.natural-earth-build/1",
+  "generator": {
+    "id": "eew.context.natural-earth-110m",
+    "version": 1,
+    "generated_at_utc": "2026-08-22T22:36:23Z"
+  },
+  "source": {
+    "inventory_relative_path": "source-inventory.json",
+    "inventory_sha256": "85fbf5ab8e96ddb2f49c9acce1dad8d35b7c9b1a59a52709ae22ce8042b67cf0",
+    "snapshot_sha256": "5df79026a0156aa7fbef76eeaa920eb9f04d509d3b2b417499e5dc6de0d4e2ee"
+  },
+  "style": {
+    "definition_relative_path": "style-v1.json",
+    "id": "eew.context.muted",
+    "version": 1,
+    "definition_sha256": "d4abec7a09b4772b4eac7b683b19efe296415eed3e4c6c06b0230b606f28baab"
+  },
+  "output": {
+    "manifest_id": "natural-earth-110m-v5.1.2-context-v1",
+    "manifest_relative_path": "manifest-v1.json",
+    "package_relative_path": "context-v1.json",
+    "format_id": "eew.context.quantized-json",
+    "format_version": 1,
+    "compression": "none"
+  },
+  "coordinates": {
+    "crs": "EPSG:4326",
+    "axis_order": "longitude_latitude",
+    "datum": "WGS84",
+    "encoding": "signed_microdegrees",
+    "scale_per_degree": 1000000,
+    "quantization": "nearest_integer_halves_away_from_zero",
+    "antimeridian": "no_wrap",
+    "tile_matrix": "none"
+  },
+  "ordering": {
+    "layers": "recipe_order",
+    "features": "source_feature_index_ascending",
+    "geometry_parts": "source_order",
+    "polygon_rings": "source_order",
+    "attributes": "utf8_key_ascending"
+  },
+  "serialization": {
+    "encoding": "utf-8",
+    "json_numbers": "serde_json_locked_workspace_version",
+    "package_layout": "compact",
+    "package_trailing_newline": false,
+    "manifest_layout": "pretty_two_space",
+    "manifest_trailing_newline": true,
+    "style_layout": "pretty_two_space",
+    "style_trailing_newline": true
+  },
+  "layers": [
+    {
+      "id": "land",
+      "kind": "land",
+      "source_artifact_id": "land",
+      "geometry_types": [
+        "Polygon"
+      ],
+      "retained_attributes": [],
+      "min_zoom": 0,
+      "max_zoom": 10
+    },
+    {
+      "id": "lakes",
+      "kind": "water",
+      "source_artifact_id": "lakes",
+      "geometry_types": [
+        "Polygon"
+      ],
+      "retained_attributes": [],
+      "min_zoom": 0,
+      "max_zoom": 10
+    },
+    {
+      "id": "coastline",
+      "kind": "coastline",
+      "source_artifact_id": "coastline",
+      "geometry_types": [
+        "LineString"
+      ],
+      "retained_attributes": [],
+      "min_zoom": 0,
+      "max_zoom": 10
+    },
+    {
+      "id": "admin-boundaries",
+      "kind": "administrative_boundary",
+      "source_artifact_id": "admin-boundaries",
+      "geometry_types": [
+        "LineString",
+        "MultiLineString"
+      ],
+      "retained_attributes": [
+        "FEATURECLA",
+        "MIN_ZOOM",
+        "NE_ID"
+      ],
+      "min_zoom": 0,
+      "max_zoom": 10
+    },
+    {
+      "id": "places",
+      "kind": "place",
+      "source_artifact_id": "places",
+      "geometry_types": [
+        "Point"
+      ],
+      "retained_attributes": [
+        "featurecla",
+        "min_zoom",
+        "name",
+        "ne_id",
+        "scalerank"
+      ],
+      "min_zoom": 0,
+      "max_zoom": 10
+    }
+  ],
+  "boundary_classes": [
+    "International boundary (verify)",
+    "Claim boundary",
+    "Disputed (please verify)",
+    "Indefinite (please verify)",
+    "Indeterminant frontier",
+    "Line of control (please verify)"
+  ],
+  "labels": {
+    "layer_id": "places",
+    "candidate_rule": "nonempty_name",
+    "text_attribute": "name",
+    "rank_attribute": "scalerank",
+    "minimum_zoom_attribute": "min_zoom"
+  },
+  "expected_counts": {
+    "features": 859,
+    "points": 14087,
+    "label_candidates": 243
+  },
+  "failure_policy": {
+    "unsupported_geometry": "refuse",
+    "third_coordinate": "refuse",
+    "null_geometry": "refuse",
+    "missing_or_null_retained_attribute": "refuse",
+    "unknown_boundary_class": "refuse",
+    "nonfinite_number": "refuse",
+    "output_exists": "refuse",
+    "source_failure_fallback": "none"
+  },
+  "known_limitations": [
+    "This recipe emits an untiled low-detail local context package and does not define or invoke a renderer.",
+    "Natural Earth 1:110m geometry is schematic and cannot support local boundary, shoreline, or distance decisions.",
+    "The source names and political geography are contextual data, not project endorsement or official authority.",
+    "No network retrieval or alternate source is permitted during verification or generation."
+  ]
+}
