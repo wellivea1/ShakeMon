@@ -1116,7 +1116,6 @@ impl Console {
     /// requested channels of its own choosing would be asking about material
     /// that may not exist in the open session.
     fn waveforms(&mut self, ui: &mut egui::Ui) {
-        let available = ui.available_rect_before_wrap();
         let channels = self.projected.session_channels();
 
         if channels.is_empty() {
@@ -1137,7 +1136,7 @@ impl Console {
 
         // One request per channel per window, and only when the window changed.
         // Asking every frame would turn a resize into a request storm.
-        self.request_viewports(&channels, available.width());
+        self.request_viewports(&channels, ui.available_width());
 
         let traces: Vec<waveform_view::Trace<'_>> = channels
             .iter()
@@ -1159,12 +1158,8 @@ impl Console {
             return;
         }
 
-        let plot = VizRect::new(
-            available.min.x,
-            available.min.y,
-            available.width(),
-            waveform_view::required_height(traces.len()).max(available.height()),
-        );
+        let markers =
+            waveform_view::project_markers(self.projected.detections(), self.projected.picks());
         let cursor = self.backend.clock.and_then(|clock| {
             clock
                 .replay_position_ns
@@ -1178,20 +1173,55 @@ impl Console {
                     })
                 })
         });
-        // A click in a lane selects that channel's station, so a selection made
-        // here is the same selection the map and the table show. The reference
-        // designs put the station's identity on its own card beside its trace;
-        // the lane header does the same job in the reserved inset.
-        let response = ui.allocate_rect(available, egui::Sense::click());
-        if let (true, Some(position)) = (response.clicked(), response.interact_pointer_pos()) {
-            let lane = waveform_view::lane_at(position.y - available.min.y);
-            self.selected_channel = lane
-                .and_then(|lane| traces.get(lane))
-                .map(|trace| trace.canonical_source.to_owned());
-        }
+        let marker_status = waveform_view::marker_status_text(&markers, &traces, cursor);
+        ui.label(
+            RichText::new(format!("WAVEFORM MARKERS \u{2014} {marker_status}"))
+                .size(theme::SMALL_PT)
+                .color(paint(if markers.notices().is_empty() {
+                    neutral::TEXT_SECONDARY
+                } else {
+                    status::WARN
+                })),
+        );
+        ui.add_space(rhythm::LABEL_GAP);
 
-        let scene = waveform_view::build(&traces, plot, cursor, self.selected_channel.as_deref());
+        let available = ui.available_rect_before_wrap();
+
+        let plot = VizRect::new(
+            available.min.x,
+            available.min.y,
+            available.width(),
+            waveform_view::required_height(traces.len()).max(available.height()),
+        );
+        // Reserve the canvas, then give each lane its own named interaction.
+        // Painter-only lanes otherwise emit no AccessKit nodes, and one canvas
+        // node cannot tell a keyboard or screen-reader user which channel its
+        // marker belongs to.
+        let focused_lane = waveform_view::interact_lanes(
+            ui,
+            available,
+            &traces,
+            &markers,
+            cursor,
+            &mut self.selected_channel,
+        );
+
+        let scene = waveform_view::build(
+            &traces,
+            &markers,
+            plot,
+            cursor,
+            self.selected_channel.as_deref(),
+        );
         paint::paint_scene(ui.painter(), &scene);
+        if let Some(rect) = focused_lane {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                0.0,
+                egui::Stroke::new(2.0_f32, paint(neutral::ACCENT)),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         // A provenance strip along the bottom, as the reference consoles put
         // projection, sources, and version along theirs. Every surface in this
@@ -1269,6 +1299,23 @@ impl Console {
                     paint(status::WARN),
                 );
             }
+            let visible = markers.visible_for(trace, cursor);
+            let detections = visible
+                .iter()
+                .filter(|marker| matches!(marker.kind, waveform_view::MarkerKind::Detection { .. }))
+                .count();
+            let picks = visible.len().saturating_sub(detections);
+            painter.text(
+                egui::pos2(available.min.x + 8.0, top + 52.0),
+                egui::Align2::LEFT_TOP,
+                format!("{detections} crossing \u{b7} {picks} pick onset"),
+                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                paint(if visible.is_empty() {
+                    neutral::TEXT_TERTIARY
+                } else {
+                    status::INFO
+                }),
+            );
         }
     }
 

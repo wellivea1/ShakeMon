@@ -11,12 +11,15 @@ session.
 
 Those detector thresholds are deliberately **unselected**. No real-data method
 comparison, tuning, accuracy, warning-time, or operational-latency claim has
-passed its scientific gate, and the console does not yet render the detection
-and pick products the backend can publish. Association, location, magnitude,
-ground-motion/intensity production, scientific alert decisions, public feeds,
-and protective automation remain absent. Nothing here provides earthquake
-warnings or is qualified for safety decisions. The authorized release stage is
-**R0 - offline research** for project researchers and research operators.
+passed its scientific gate. The console can inspect validated station
+detection/pick products in Products and Stations and can align their retained
+crossing/onset times to waveform lanes only through schema-2 exact contributing
+source identities; it does not turn them into an event. Association, location,
+magnitude, ground-motion/intensity production, scientific alert decisions,
+public feeds, and protective automation remain absent. Nothing here provides
+earthquake warnings or is qualified for safety decisions. The authorized
+release stage is **R0 - offline research** for project researchers and research
+operators.
 Use official native alerts as the primary source where available.
 
 The implemented path is deliberately non-scientific:

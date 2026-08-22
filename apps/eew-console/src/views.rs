@@ -1169,7 +1169,18 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     // would be believed.
     note(
         ui,
-        if projected.session().is_some() {
+        if projected.session().is_some()
+            && (!projected.detections().is_empty() || !projected.picks().is_empty())
+        {
+            "The waveform lanes in this run are raw counts admitted from the \
+             archive named above. Their markers are separately published \
+             experimental station candidate/pick observations joined only by \
+             exact contributor and candidate identity; they do not make the \
+             trace physical or declare an event. No magnitude or ground-motion \
+             product has been produced, nothing has been validated against \
+             reviewed results, no product is operationally qualified, and the \
+             system has no warning capability."
+        } else if projected.session().is_some() {
             "The waveforms in this run are raw counts admitted from the archive \
              named above, drawn as recorded. No detector, magnitude, or \
              ground-motion product exists here; nothing has been validated \

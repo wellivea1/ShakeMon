@@ -58,12 +58,13 @@ const HARNESS_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 
 #[cfg(test)]
 mod tests {
-    use super::tree_of;
+    use super::{HARNESS_SIZE, tree_of};
     use crate::{
         panels::{self, Transport},
         projection::{Projected, bundled_for_tests},
         scene,
         views::{self, View},
+        waveform_view,
     };
     use eew_viz::{
         inspect::Hold,
@@ -132,6 +133,44 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn waveform_tree_at_scale(
+        scale: f32,
+        viewport: &eew_backend::WaveformViewport,
+        markers: &waveform_view::MarkerProjection,
+        cursor_unix_nanos: i64,
+    ) -> accesskit::TreeUpdate {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        ctx.set_pixels_per_point(scale);
+        let mut selected = None;
+        let mut update = None;
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(HARNESS_SIZE);
+                    let available = ui.available_rect_before_wrap();
+                    let _focused = waveform_view::interact_lanes(
+                        ui,
+                        available,
+                        &[waveform_view::Trace {
+                            canonical_source: &viewport.canonical_source,
+                            viewport,
+                        }],
+                        markers,
+                        Some(cursor_unix_nanos),
+                        &mut selected,
+                    );
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                update = Some(tree);
+            }
+        }
+        update.expect("a waveform tree at every supported scale")
     }
 
     fn mentions(labels: &[String], needle: &str) -> bool {
@@ -421,6 +460,73 @@ mod tests {
             assert!(
                 stations_text.contains(expected),
                 "the Stations view never states {expected:?}"
+            );
+        }
+    }
+
+    /// The waveform scene is painter output, so marker pixels alone would be
+    /// silent. Each exact lane must expose the same candidate/pick join and
+    /// claim limits through a selectable AccessKit node.
+    #[test]
+    fn exact_waveform_markers_are_readable_on_the_lane_that_carries_them() {
+        let bundled: Projected = bundled_for_tests();
+        let markers = waveform_view::project_markers(bundled.detections(), bundled.picks());
+        let origin = bundled.detections()[0].payload.first_sample_utc;
+        let viewport = eew_backend::build_viewport(
+            &eew_backend::ViewportRequest {
+                canonical_source: "FDSN:XF_DEMO_00_H_H_Z".to_owned(),
+                representation: eew_backend::Representation::RawCounts,
+                start_utc: origin,
+                end_exclusive_utc: eew_domain::UtcTimestamp::from_unix_nanos(
+                    origin.unix_nanos() + 3_000_000_000,
+                )
+                .expect("the end is valid"),
+                maximum_points: 300,
+            },
+            &[eew_backend::SampleRun {
+                start_utc: origin,
+                sample_rate_hz: 100.0,
+                values: (0..300).map(f64::from).collect(),
+            }],
+            None,
+        )
+        .expect("the backend builds the exact fixture viewport");
+        let update = waveform_tree_at_scale(
+            1.0,
+            &viewport,
+            &markers,
+            origin.unix_nanos() + 3_000_000_000,
+        );
+        let text = readable(&update);
+        for expected in [
+            "fdsn:xf_demo_00_h_h_z",
+            "bundled.synthetic.candidate.1",
+            "bundled.synthetic.pick.1",
+            "first crossing",
+            "refined p-family pick",
+            "threshold basis unselected",
+            "no event association",
+            "no warning capability",
+        ] {
+            assert!(
+                text.contains(expected),
+                "the waveform lane never states {expected:?}: {text}"
+            );
+        }
+
+        for scale in [1.25_f32, 1.5] {
+            let scaled = waveform_tree_at_scale(
+                scale,
+                &viewport,
+                &markers,
+                origin.unix_nanos() + 3_000_000_000,
+            );
+            let scaled_text = readable(&scaled);
+            assert!(
+                scaled_text.contains("bundled.synthetic.candidate.1")
+                    && scaled_text.contains("bundled.synthetic.pick.1")
+                    && scaled_text.contains("no warning capability"),
+                "the exact lane or its scope was dropped at UI scale {scale}: {scaled_text}"
             );
         }
     }
