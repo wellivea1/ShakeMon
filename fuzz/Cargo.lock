@@ -172,6 +172,7 @@ dependencies = [
  "eew-capture",
  "eew-domain",
  "eew-ingest",
+ "eew-map-context",
  "httparse",
  "libfuzzer-sys",
  "quick-xml",
@@ -199,6 +200,18 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "eew-map-context"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
 ]
 
 [[package]]
