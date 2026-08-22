@@ -18,13 +18,14 @@ use eew_products::{
     ground_motion::{CellQuality, GroundMotionGrid, ProductKind},
 };
 use eew_viz::{
+    camera::DisplayTransform,
     format,
     inspect::{CellValue, Inspection, ProductRow, StationRow, compass},
     keymap::{Action, Group, bindings_in},
     layers::{Basis, Layer, LayerSet},
     layout::rhythm,
     legend::{Legend, Surface},
-    map::{Projection, SCALE_TICK_PX, ScaleBar, graticule_lines},
+    map::{SCALE_TICK_PX, ScaleBar, graticule_lines},
     ramp::Measure,
     tokens::{neutral, status},
 };
@@ -1147,7 +1148,7 @@ pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
 /// identity chip.
 pub fn graticule_labels(
     painter: &egui::Painter,
-    projection: &Projection,
+    projection: &DisplayTransform,
     grid: &Grid,
     viewport: egui::Rect,
     reserved_right: f32,

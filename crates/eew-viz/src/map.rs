@@ -13,7 +13,6 @@
 
 use eew_products::{
     arrival::{ArrivalField, Phase},
-    geometry::GeoPoint,
     grid::Grid,
     ground_motion::{CellQuality, GroundMotionGrid, StationObservation},
     rupture::{FaultPatch, PatchState, patch_states},
@@ -22,209 +21,13 @@ use eew_products::{
 use std::collections::HashMap;
 
 use crate::{
+    camera::DisplayTransform,
     color::Rgb,
     layout::Rect,
     ramp::{self, Measure},
     raster::{Command, Point, Scene},
     tokens::{casing, map, neutral},
 };
-
-/// Maps geographic positions onto a viewport rectangle.
-///
-/// The projection is a plain linear mapping of the grid's own bounds, which
-/// matches how the grid product defines its cells. Latitude increases upward
-/// on the map and downward in screen coordinates, so the vertical axis is
-/// inverted here once rather than at every call site.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Projection {
-    min_latitude_deg: f64,
-    max_latitude_deg: f64,
-    min_longitude_deg: f64,
-    max_longitude_deg: f64,
-    /// The region the grid is drawn into, after fitting to preserve scale.
-    content: Rect,
-    /// The region offered by the caller. Kept so furniture can be placed
-    /// against the frame the reader sees.
-    viewport: Rect,
-}
-
-impl Projection {
-    /// Builds a projection covering a grid's full extent, at one scale.
-    ///
-    /// The grid is fitted into the viewport with the *same* kilometres per
-    /// pixel on both axes, and the leftover width or height is left blank.
-    ///
-    /// It first stretched the grid's degree extent to fill the viewport
-    /// independently on each axis, which put roughly 4.6 px/km east-west
-    /// against 2.6 px/km north-south on a wide window. Every wavefront came out
-    /// an ellipse, the scale bar was true only horizontally, and any judgement
-    /// of how far away a front was depended on which direction the reader
-    /// happened to look. A map with two scales has no scale.
-    #[must_use]
-    pub fn for_grid(grid: &Grid, viewport: Rect) -> Self {
-        let (width_km, height_km) = extent_km(grid);
-        let content = if width_km > 0.0 && height_km > 0.0 && viewport.is_positive() {
-            let scale =
-                (f64::from(viewport.width) / width_km).min(f64::from(viewport.height) / height_km);
-            let width = narrow(width_km * scale);
-            let height = narrow(height_km * scale);
-            Rect::new(
-                viewport.x + (viewport.width - width) / 2.0,
-                viewport.y + (viewport.height - height) / 2.0,
-                width,
-                height,
-            )
-        } else {
-            viewport
-        };
-        Self {
-            min_latitude_deg: grid.min_latitude_deg(),
-            max_latitude_deg: grid.max_latitude_deg(),
-            min_longitude_deg: grid.min_longitude_deg(),
-            max_longitude_deg: grid.max_longitude_deg(),
-            content,
-            viewport,
-        }
-    }
-
-    /// The region the grid actually occupies.
-    ///
-    /// Smaller than the viewport whenever the two aspect ratios differ. Map
-    /// furniture that marks where the data stops belongs against this rect.
-    #[must_use]
-    pub const fn content(&self) -> Rect {
-        self.content
-    }
-
-    /// The full region offered to the projection.
-    #[must_use]
-    pub const fn viewport(&self) -> Rect {
-        self.viewport
-    }
-
-    /// Projects a geographic position to a screen point.
-    #[must_use]
-    pub fn project(&self, latitude_deg: f64, longitude_deg: f64) -> Point {
-        let longitude_span = self.max_longitude_deg - self.min_longitude_deg;
-        let latitude_span = self.max_latitude_deg - self.min_latitude_deg;
-        let horizontal = if longitude_span == 0.0 {
-            0.0
-        } else {
-            (longitude_deg - self.min_longitude_deg) / longitude_span
-        };
-        // Inverted: the northern bound is the top of the viewport.
-        let vertical = if latitude_span == 0.0 {
-            0.0
-        } else {
-            (self.max_latitude_deg - latitude_deg) / latitude_span
-        };
-        Point::new(
-            self.content.x + narrow(horizontal) * self.content.width,
-            self.content.y + narrow(vertical) * self.content.height,
-        )
-    }
-
-    /// Projects a geographic point.
-    #[must_use]
-    pub fn project_point(&self, point: &GeoPoint) -> Point {
-        self.project(point.latitude_deg(), point.longitude_deg())
-    }
-
-    /// Inverts the projection: a screen point back to a geographic position.
-    ///
-    /// The forward mapping is linear and total, so the inverse is too. Points
-    /// outside the viewport invert to positions outside the grid bounds rather
-    /// than being clamped, because clamping would let a click beside the map
-    /// silently report a cell inside it.
-    #[must_use]
-    pub fn unproject(&self, point: Point) -> (f64, f64) {
-        let horizontal = if self.content.width == 0.0 {
-            0.0
-        } else {
-            f64::from((point.x - self.content.x) / self.content.width)
-        };
-        let vertical = if self.content.height == 0.0 {
-            0.0
-        } else {
-            f64::from((point.y - self.content.y) / self.content.height)
-        };
-        let longitude =
-            self.min_longitude_deg + horizontal * (self.max_longitude_deg - self.min_longitude_deg);
-        let latitude =
-            self.max_latitude_deg - vertical * (self.max_latitude_deg - self.min_latitude_deg);
-        (latitude, longitude)
-    }
-
-    /// The grid cell under a screen point, if the point is over the grid.
-    ///
-    /// Returns `None` outside the grid. A probe that fell off the edge must
-    /// report nothing rather than the nearest cell: the nearest cell is a
-    /// different place, and the reader would have no way to tell.
-    #[must_use]
-    pub fn cell_at(&self, grid: &Grid, point: Point) -> Option<(u32, u32)> {
-        let (latitude, longitude) = self.unproject(point);
-        if latitude < grid.min_latitude_deg()
-            || latitude > grid.max_latitude_deg()
-            || longitude < grid.min_longitude_deg()
-            || longitude > grid.max_longitude_deg()
-        {
-            return None;
-        }
-        let rows = f64::from(grid.rows());
-        let columns = f64::from(grid.columns());
-        let latitude_span = grid.max_latitude_deg() - grid.min_latitude_deg();
-        let longitude_span = grid.max_longitude_deg() - grid.min_longitude_deg();
-        if latitude_span <= 0.0 || longitude_span <= 0.0 {
-            return None;
-        }
-        // Row 0 is the northern edge, matching `Grid::cell_center`.
-        let row = ((grid.max_latitude_deg() - latitude) / latitude_span * rows).floor();
-        let column = ((longitude - grid.min_longitude_deg()) / longitude_span * columns).floor();
-        let row = clamp_index(row, grid.rows())?;
-        let column = clamp_index(column, grid.columns())?;
-        Some((row, column))
-    }
-
-    /// Size of one grid cell in screen pixels.
-    #[must_use]
-    pub fn cell_size(&self, grid: &Grid) -> (f32, f32) {
-        (
-            self.content.width / narrow_u32(grid.columns()),
-            self.content.height / narrow_u32(grid.rows()),
-        )
-    }
-}
-
-/// The grid's extent in kilometres, east-west and north-south.
-///
-/// East-west is measured along the grid's centre parallel, which is where a
-/// single-scale fit is exact. Away from that parallel a linear longitude
-/// mapping compresses slightly; over a region this size the error is under a
-/// percent and is the accepted cost of a rectilinear grid.
-fn extent_km(grid: &Grid) -> (f64, f64) {
-    let centre_latitude = f64::midpoint(grid.min_latitude_deg(), grid.max_latitude_deg());
-    let west = GeoPoint::new(centre_latitude, grid.min_longitude_deg(), 0.0);
-    let east = GeoPoint::new(centre_latitude, grid.max_longitude_deg(), 0.0);
-    let south = GeoPoint::new(
-        grid.min_latitude_deg(),
-        f64::midpoint(grid.min_longitude_deg(), grid.max_longitude_deg()),
-        0.0,
-    );
-    let north = GeoPoint::new(
-        grid.max_latitude_deg(),
-        f64::midpoint(grid.min_longitude_deg(), grid.max_longitude_deg()),
-        0.0,
-    );
-    match (west, east, south, north) {
-        (Ok(west), Ok(east), Ok(south), Ok(north)) => (
-            eew_products::geometry::great_circle_km(&west, &east),
-            eew_products::geometry::great_circle_km(&south, &north),
-        ),
-        // A grid whose own bounds will not construct as points cannot be
-        // measured; the caller falls back to filling the viewport.
-        _ => (0.0, 0.0),
-    }
-}
 
 /// Narrows a normalized fraction to `f32`.
 ///
@@ -245,24 +48,6 @@ fn narrow(value: f64) -> f32 {
 )]
 fn narrow_u32(value: u32) -> f32 {
     value as f32
-}
-
-/// Converts a floating cell index to a valid index, or `None`.
-///
-/// The value arrives from a division that is in range by construction, so the
-/// only work here is the final boundary: a point exactly on the far edge maps
-/// to `count`, which is one past the last cell.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is bounds-checked against the axis length before conversion"
-)]
-fn clamp_index(value: f64, count: u32) -> Option<u32> {
-    if value < 0.0 || count == 0 {
-        return None;
-    }
-    let index = value as u32;
-    Some(index.min(count - 1))
 }
 
 /// How long a cell may be before it reads as aging or stale, section 5.6.
@@ -340,7 +125,7 @@ pub const AGING_DESATURATION: f64 = 0.30;
 /// explicitly declines to make.
 pub fn push_ground_motion_grid(
     scene: &mut Scene,
-    projection: &Projection,
+    projection: &DisplayTransform,
     grid: &GroundMotionGrid,
     measure: Measure,
     options: &FieldOptions,
@@ -364,8 +149,8 @@ pub fn push_ground_motion_grid(
             };
 
             let origin = Point::new(
-                projection.content.x + narrow_u32(column) * cell_width,
-                projection.content.y + narrow_u32(row) * cell_height,
+                projection.content().x + narrow_u32(column) * cell_width,
+                projection.content().y + narrow_u32(row) * cell_height,
             );
 
             let (position, _clamped) = ramp::normalise(measure, *value);
@@ -440,7 +225,7 @@ pub fn push_ground_motion_grid(
 /// revision, and it creates no value the product did not already carry.
 pub fn push_arrival_front(
     scene: &mut Scene,
-    projection: &Projection,
+    projection: &DisplayTransform,
     field: &ArrivalField,
     now_s: f64,
 ) {
@@ -486,7 +271,7 @@ pub fn push_arrival_front(
 /// Draws the band between the earliest and latest arrival surfaces.
 pub fn push_arrival_band(
     scene: &mut Scene,
-    projection: &Projection,
+    projection: &DisplayTransform,
     field: &ArrivalField,
     now_s: f64,
 ) {
@@ -502,8 +287,8 @@ pub fn push_arrival_band(
             };
             if *earliest <= now_s && now_s <= *latest {
                 scene.push(Command::FilledRect {
-                    x: projection.content.x + narrow_u32(column) * cell_width,
-                    y: projection.content.y + narrow_u32(row) * cell_height,
+                    x: projection.content().x + narrow_u32(column) * cell_width,
+                    y: projection.content().y + narrow_u32(row) * cell_height,
                     width: cell_width + 0.5,
                     height: cell_height + 0.5,
                     colour,
@@ -722,7 +507,7 @@ pub const PATCH_UNCERTAIN_ALPHA: f32 = 0.5;
 /// and a seismic wavefront are never visually conflatable.
 pub fn push_rupture(
     scene: &mut Scene,
-    projection: &Projection,
+    projection: &DisplayTransform,
     patches: &[FaultPatch],
     elapsed_s: f64,
 ) {
@@ -787,7 +572,7 @@ pub const STATION_RADIUS_PX: f32 = 6.0;
 /// colour scale across different measures would invite a false comparison.
 pub fn push_stations(
     scene: &mut Scene,
-    projection: &Projection,
+    projection: &DisplayTransform,
     observations: &[StationObservation],
     surface_measure: Option<Measure>,
 ) {
@@ -925,7 +710,7 @@ pub const CORNER_TICK_PX: f32 = 12.0;
 /// region is displayed. A graticule aligned to the data would encode the data's
 /// extent rather than the coordinate system, which is the opposite of what a
 /// reference frame is for.
-pub fn push_graticule(scene: &mut Scene, projection: &Projection, grid: &Grid) {
+pub fn push_graticule(scene: &mut Scene, projection: &DisplayTransform, grid: &Grid) {
     let (parallels, meridians) = graticule_lines(grid);
 
     for latitude in parallels {
@@ -951,7 +736,7 @@ pub fn push_graticule(scene: &mut Scene, projection: &Projection, grid: &Grid) {
         });
     }
 
-    push_corner_ticks(scene, projection.content);
+    push_corner_ticks(scene, projection.content());
 }
 
 /// The parallels and meridians a graticule draws over a grid.
@@ -1037,24 +822,21 @@ const SCALE_STEPS_KM: [f64; 12] = [
 /// Fraction of the map width a scale bar aims to occupy.
 const SCALE_TARGET_FRACTION: f32 = 0.18;
 
-/// Draws a scale bar in the map's lower-left corner, section 6.4.
+/// Draws a scale bar in the map's lower-right corner, section 6.4.
 ///
 /// Returns what it drew so the caller can label it; the geometry lives in the
 /// scene, and only the text is left to the windowing layer.
-pub fn push_scale_bar(scene: &mut Scene, projection: &Projection, grid: &Grid) -> Option<ScaleBar> {
-    let viewport = projection.content;
+pub fn push_scale_bar(scene: &mut Scene, projection: &DisplayTransform) -> Option<ScaleBar> {
+    let viewport = projection.content();
     if !viewport.is_positive() {
         return None;
     }
-    // Kilometres per pixel, measured along the grid's centre parallel.
-    let centre_latitude = f64::midpoint(grid.min_latitude_deg(), grid.max_latitude_deg());
-    let west = GeoPoint::new(centre_latitude, grid.min_longitude_deg(), 0.0).ok()?;
-    let east = GeoPoint::new(centre_latitude, grid.max_longitude_deg(), 0.0).ok()?;
-    let span_km = great_circle(&west, &east);
-    if span_km <= 0.0 {
+    // The pure display transform owns scale. Measuring the product grid again
+    // here would make the bar disagree as soon as the camera pans or zooms.
+    let km_per_pixel = projection.kilometres_per_logical_pixel();
+    if !km_per_pixel.is_finite() || km_per_pixel <= 0.0 {
         return None;
     }
-    let km_per_pixel = span_km / f64::from(viewport.width);
 
     let target_km = f64::from(viewport.width * SCALE_TARGET_FRACTION) * km_per_pixel;
     let length_km = *SCALE_STEPS_KM
@@ -1123,12 +905,6 @@ const fn rhythm_inset() -> f32 {
     crate::layout::rhythm::SECTION_GAP
 }
 
-/// Great-circle distance, re-exported locally so the scale bar does not need
-/// the products crate's path at every use.
-fn great_circle(a: &GeoPoint, b: &GeoPoint) -> f64 {
-    eew_products::geometry::great_circle_km(a, b)
-}
-
 /// Length of one arm of a pin bracket, in pixels.
 pub const PIN_ARM_PX: f32 = 7.0;
 
@@ -1136,10 +912,16 @@ pub const PIN_ARM_PX: f32 = 7.0;
 ///
 /// Brackets rather than a filled highlight: a fill would sit between the reader
 /// and the cell's own colour, which is the value they pinned it to read.
-pub fn push_pin(scene: &mut Scene, projection: &Projection, grid: &Grid, row: u32, column: u32) {
+pub fn push_pin(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    grid: &Grid,
+    row: u32,
+    column: u32,
+) {
     let (cell_width, cell_height) = projection.cell_size(grid);
-    let left = projection.content.x + narrow_u32(column) * cell_width;
-    let top = projection.content.y + narrow_u32(row) * cell_height;
+    let left = projection.content().x + narrow_u32(column) * cell_width;
+    let top = projection.content().y + narrow_u32(row) * cell_height;
     let right = left + cell_width;
     let bottom = top + cell_height;
     let arm = PIN_ARM_PX.min(cell_width / 2.0).min(cell_height / 2.0);
@@ -1165,8 +947,10 @@ pub fn push_pin(scene: &mut Scene, projection: &Projection, grid: &Grid, row: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::{GeographicBounds, extent_km};
     use eew_products::{
         arrival::{ArrivalFieldRequest, VelocityModel, finite_fault_arrival_field},
+        geometry::GeoPoint,
         ground_motion::{Causality, ProductKind},
         rupture::RectangularFault,
     };
@@ -1200,8 +984,8 @@ mod tests {
         Rect::new(0.0, 0.0, 400.0, 400.0)
     }
 
-    fn projection() -> Projection {
-        Projection::for_grid(&grid(), viewport())
+    fn projection() -> DisplayTransform {
+        DisplayTransform::fit_grid(&grid(), viewport(), 1.0).expect("supported projection")
     }
 
     fn blank() -> Scene {
@@ -1258,7 +1042,8 @@ mod tests {
 
     #[test]
     fn the_projection_honours_a_viewport_offset() {
-        let offset = Projection::for_grid(&grid(), Rect::new(50.0, 20.0, 200.0, 100.0));
+        let offset = DisplayTransform::fit_grid(&grid(), Rect::new(50.0, 20.0, 200.0, 100.0), 1.0)
+            .expect("supported projection");
         let content = offset.content();
         let corner = offset.project(36.0, -118.0);
         assert!((corner.x - content.x).abs() < 1e-4);
@@ -1277,7 +1062,8 @@ mod tests {
         assert!((height * narrow_u32(grid.rows()) - content.height).abs() < 1e-4);
         // And a cell covers the same ground each way, which is the whole point
         // of the single-scale fit.
-        let (width_km, height_km) = extent_km(&grid);
+        let bounds = GeographicBounds::from_grid(&grid).expect("supported bounds");
+        let (width_km, height_km) = extent_km(bounds).expect("measurable bounds");
         let across = width_km / f64::from(grid.columns());
         let down = height_km / f64::from(grid.rows());
         let km_per_pixel_across = across / f64::from(width);
@@ -1538,7 +1324,7 @@ mod tests {
         let mut scene = Scene::new(240, 240, neutral::CANVAS);
         push_arrival_front(
             &mut scene,
-            &Projection::for_grid(&grid, viewport),
+            &DisplayTransform::fit_grid(&grid, viewport, 1.0).expect("supported projection"),
             &field,
             level,
         );
@@ -1954,8 +1740,10 @@ mod tests {
             Rect::new(0.0, 0.0, 400.0, 900.0),
             Rect::new(12.0, 34.0, 640.0, 640.0),
         ] {
-            let projection = Projection::for_grid(&grid, viewport);
-            let (width_km, height_km) = extent_km(&grid);
+            let projection =
+                DisplayTransform::fit_grid(&grid, viewport, 1.0).expect("supported projection");
+            let bounds = GeographicBounds::from_grid(&grid).expect("supported bounds");
+            let (width_km, height_km) = extent_km(bounds).expect("measurable bounds");
             let content = projection.content();
             let horizontal = width_km / f64::from(content.width);
             let vertical = height_km / f64::from(content.height);
@@ -1974,7 +1762,8 @@ mod tests {
     fn the_fitted_content_is_centred_inside_the_viewport() {
         let grid = Grid::new("square", 34.3, 37.3, -119.1, -116.1, 30, 30).expect("valid grid");
         let viewport = Rect::new(20.0, 40.0, 1200.0, 600.0);
-        let projection = Projection::for_grid(&grid, viewport);
+        let projection =
+            DisplayTransform::fit_grid(&grid, viewport, 1.0).expect("supported projection");
         let content = projection.content();
         assert!(content.width <= viewport.width + 0.01);
         assert!(content.height <= viewport.height + 0.01);
@@ -2004,7 +1793,8 @@ mod tests {
             .collect();
 
         let viewport = Rect::new(0.0, 0.0, 1255.0, 860.0);
-        let projection = Projection::for_grid(&grid, viewport);
+        let projection =
+            DisplayTransform::fit_grid(&grid, viewport, 1.0).expect("supported projection");
         let segments = isochrone_segments(&grid, &values, 100.0);
         assert!(!segments.is_empty(), "the level must cross the field");
 
@@ -2034,7 +1824,8 @@ mod tests {
         // Bounds deliberately off-step in both axes.
         let grid = Grid::new("off-step", 35.13, 36.37, -118.21, -117.09, 8, 8).expect("valid grid");
         let viewport = Rect::new(0.0, 0.0, 224.0, 248.0);
-        let projection = Projection::for_grid(&grid, viewport);
+        let projection =
+            DisplayTransform::fit_grid(&grid, viewport, 1.0).expect("supported projection");
         let mut scene = Scene::new(224, 248, neutral::CANVAS);
         push_graticule(&mut scene, &projection, &grid);
 
@@ -2084,7 +1875,8 @@ mod tests {
     fn the_pin_is_drawn_as_four_cased_brackets() {
         let grid = Grid::new("pin", 35.0, 36.0, -118.0, -117.0, 10, 10).expect("valid grid");
         let viewport = Rect::new(0.0, 0.0, 200.0, 200.0);
-        let projection = Projection::for_grid(&grid, viewport);
+        let projection =
+            DisplayTransform::fit_grid(&grid, viewport, 1.0).expect("supported projection");
         let mut scene = Scene::new(200, 200, neutral::CANVAS);
         push_pin(&mut scene, &projection, &grid, 3, 4);
 
@@ -2113,7 +1905,8 @@ mod tests {
     fn the_pin_brackets_enclose_the_cell_they_name() {
         let grid = Grid::new("pin", 35.0, 36.0, -118.0, -117.0, 10, 10).expect("valid grid");
         let viewport = Rect::new(0.0, 0.0, 200.0, 200.0);
-        let projection = Projection::for_grid(&grid, viewport);
+        let projection =
+            DisplayTransform::fit_grid(&grid, viewport, 1.0).expect("supported projection");
         let (row, column) = (3, 4);
         let mut scene = Scene::new(200, 200, neutral::CANVAS);
         push_pin(&mut scene, &projection, &grid, row, column);

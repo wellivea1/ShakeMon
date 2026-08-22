@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod camera;
 pub mod color;
 pub mod format;
 pub mod inspect;

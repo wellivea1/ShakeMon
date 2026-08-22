@@ -18,7 +18,7 @@
 //! run. A source prediction that no observation has yet revised is a fact
 //! about the system's state, and it is only visible if the empty row is drawn.
 
-use crate::{format, map::Projection, raster::Point};
+use crate::{camera::DisplayTransform, format, raster::Point};
 use eew_products::{
     arrival::{ArrivalField, Phase},
     geometry::{GeoPoint, great_circle_km},
@@ -293,7 +293,7 @@ pub const STATION_PICK_RADIUS_PX: f32 = 12.0;
 #[must_use]
 pub fn probe(
     subject: &Subject<'_>,
-    projection: &Projection,
+    projection: &DisplayTransform,
     point: Point,
     hold: Hold,
 ) -> Option<Inspection> {
@@ -439,7 +439,7 @@ fn present_row(grid: &GroundMotionGrid, index: usize, dominant: ProductKind) -> 
 
 fn nearest_station(
     subject: &Subject<'_>,
-    projection: &Projection,
+    projection: &DisplayTransform,
     point: Point,
     target: &Target,
 ) -> Option<StationRow> {
@@ -575,8 +575,9 @@ mod tests {
         Grid::new("probe-test", 35.0, 36.0, -118.0, -117.0, 10, 10).expect("valid grid")
     }
 
-    fn projection(grid: &Grid) -> Projection {
-        Projection::for_grid(grid, Rect::new(0.0, 0.0, 200.0, 200.0))
+    fn projection(grid: &Grid) -> DisplayTransform {
+        DisplayTransform::fit_grid(grid, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0)
+            .expect("supported projection")
     }
 
     fn motion(grid: &Grid, kind: ProductKind, missing_index: Option<usize>) -> GroundMotionGrid {

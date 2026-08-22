@@ -85,6 +85,11 @@ warning time, provider latency, availability, or operational qualification.
 - `crates/eew-protocol` defines the versioned snapshot/delta, command, product,
   lifecycle, journal, and client-reducer contract used across the local process
   boundary.
+- `crates/eew-viz` owns pure deterministic rendering primitives and the
+  client-local regional `MapCameraState`/display transform. The fitted fallback
+  keeps one ground scale, validates CRS/viewport/DPI bounds, refuses unsupported
+  antimeridian and high-latitude extents explicitly, and has no map-package,
+  cache, network, geocoder, or scientific-authority path.
 - `crates/eew-backend` owns replay time, verified historical sessions, product
   state, the revision journal, bounded waveform viewports, and synthetic
   detector/picker publication through the same ledger a client consumes.
@@ -100,8 +105,9 @@ warning time, provider latency, availability, or operational qualification.
   verified historical playback. Its Products and Stations views render
   validated station detection and phase-pick products with lifecycle,
   threshold, input, and picker provenance while refusing unsupported payload
-  schemas. It owns only presentation preferences and does not associate,
-  estimate, warn, or author scientific state.
+  schemas. It retains the fitted map camera as presentation-only state and
+  exposes its profile, scale, and typed refusal text accessibly. It does not
+  associate, estimate, warn, or author scientific state.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced

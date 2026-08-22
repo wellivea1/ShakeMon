@@ -10,11 +10,12 @@
 
 use eew_products::arrival::Phase;
 use eew_viz::{
+    camera::{CameraError, DisplayProjectionProfile, DisplayTransform, MapCameraState},
     inspect::{Hold, Inspection, Subject, probe},
     layers::{Layer, LayerSet},
     layout::Rect,
     map::{
-        FieldOptions, Projection, ScaleBar, push_arrival_band, push_arrival_front, push_graticule,
+        FieldOptions, ScaleBar, push_arrival_band, push_arrival_front, push_graticule,
         push_ground_motion_grid, push_pin, push_rupture, push_scale_bar, push_stations,
     },
     ramp::Measure,
@@ -52,24 +53,74 @@ fn pixels(value: f32) -> u32 {
     value.clamp(1.0, 16_384.0) as u32
 }
 
-/// The projection used for a viewport, when there is an extent to project.
-#[must_use]
-pub fn map_projection(projected: &Projected, viewport: Rect) -> Option<Projection> {
+/// Fits the current product extent into a client-local camera.
+pub fn fitted_camera(
+    projected: &Projected,
+    viewport: Rect,
+    dpi_scale: f32,
+) -> Result<Option<MapCameraState>, CameraError> {
     projected
         .grid()
-        .map(|grid| Projection::for_grid(grid, viewport))
+        .map(|grid| MapCameraState::fit_grid(grid, viewport, dpi_scale))
+        .transpose()
+}
+
+/// Display transform for the retained client-local camera.
+#[must_use]
+pub fn map_projection(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+) -> Option<DisplayTransform> {
+    projected
+        .grid()
+        .zip(camera)
+        .and_then(|(grid, camera)| camera.display_transform(grid).ok())
+}
+
+/// Textual equivalent of the client-local camera state.
+///
+/// The map canvas is pixels. This label makes its display profile, target,
+/// scale, no-basemap state, and any typed refusal reachable without looking at
+/// those pixels. Scientific cell/source/station details remain in the inspector.
+#[must_use]
+pub fn camera_status_text(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+    error: Option<CameraError>,
+) -> String {
+    if let Some(error) = error {
+        return format!("Scientific map unavailable. {error}. No basemap was requested.");
+    }
+    if projected.grid().is_none() {
+        return "Scientific map. No geographic product has been published; no basemap was requested."
+            .to_owned();
+    }
+    let Some(camera) = camera.copied() else {
+        return "Scientific map unavailable. The client-local camera is not initialized."
+            .to_owned();
+    };
+    let profile = match camera.profile() {
+        DisplayProjectionProfile::RegionalFitted => "regional fitted EPSG:4326",
+    };
+    format!(
+        "Scientific map. {profile} display; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; DPI scale {:.2}; no basemap; camera state is presentation only.",
+        camera.center_latitude_deg(),
+        camera.center_longitude_deg(),
+        camera.kilometres_per_logical_pixel(),
+        camera.dpi_scale()
+    )
 }
 
 /// Inspects a point on the map, or reports that there is nothing to inspect.
 #[must_use]
 pub fn inspect(
     projected: &Projected,
-    viewport: Rect,
+    camera: Option<&MapCameraState>,
     clock_s: f64,
     focus: &Focus,
 ) -> Option<Inspection> {
     let grid = projected.grid()?;
-    let projection = Projection::for_grid(grid, viewport);
+    let projection = map_projection(projected, camera)?;
     let arrivals = projected.arrival_fields();
     let motions = projected.motions();
     let subject = Subject {
@@ -94,6 +145,7 @@ pub fn inspect(
 #[must_use]
 pub fn build(
     projected: &Projected,
+    camera: Option<&MapCameraState>,
     viewport: Rect,
     clock_s: f64,
     measure: Measure,
@@ -111,7 +163,9 @@ pub fn build(
     let Some(grid) = projected.grid() else {
         return scene;
     };
-    let projection = Projection::for_grid(grid, viewport);
+    let Some(projection) = map_projection(projected, camera) else {
+        return scene;
+    };
 
     if layers.is_on(Layer::Field)
         && let Some(motion) = projected.dominant_motion()
@@ -168,31 +222,61 @@ pub fn build(
     if layers.is_on(Layer::Graticule) {
         // Last, and in a corner: the bar states the map's scale and must never
         // be the thing a data mark happens to cover.
-        push_scale_bar(&mut scene, &projection, grid);
+        push_scale_bar(&mut scene, &projection);
     }
     scene
 }
 
+/// Builds a fitted scene for secondary surfaces and deterministic tests.
+///
+/// The main map retains its camera in [`crate::Console`]. Product thumbnails
+/// have no independent interaction state, so explicitly fitting their own
+/// viewport is the correct presentation contract.
+pub fn build_fitted(
+    projected: &Projected,
+    viewport: Rect,
+    dpi_scale: f32,
+    clock_s: f64,
+    measure: Measure,
+    layers: &LayerSet,
+    pinned: Option<(u32, u32)>,
+) -> Result<Scene, CameraError> {
+    let camera = fitted_camera(projected, viewport, dpi_scale)?;
+    Ok(build(
+        projected,
+        camera.as_ref(),
+        viewport,
+        clock_s,
+        measure,
+        layers,
+        pinned,
+    ))
+}
+
 /// The scale bar the map draws, so the caller can label it.
 #[must_use]
-pub fn scale_bar(projected: &Projected, viewport: Rect) -> Option<ScaleBar> {
-    let grid = projected.grid()?;
+pub fn scale_bar(projected: &Projected, camera: Option<&MapCameraState>) -> Option<ScaleBar> {
     let mut discard = Scene::new(1, 1, neutral::CANVAS);
-    push_scale_bar(&mut discard, &Projection::for_grid(grid, viewport), grid)
+    push_scale_bar(&mut discard, &map_projection(projected, camera)?)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build, map_projection, pixels, scale_bar};
-    use crate::projection::Projected;
+    use super::{
+        CameraError, build, camera_status_text, fitted_camera, map_projection, pixels, scale_bar,
+    };
+    use crate::projection::{Projected, bundled_for_tests};
     use eew_viz::{layers::LayerSet, layout::Rect, ramp::Measure};
 
     #[test]
     fn a_console_with_nothing_published_draws_an_empty_canvas() {
         let projected = Projected::default();
         let viewport = Rect::new(0.0, 0.0, 320.0, 240.0);
+        let camera =
+            fitted_camera(&projected, viewport, 1.0).expect("an empty projection is valid");
         let scene = build(
             &projected,
+            camera.as_ref(),
             viewport,
             0.0,
             Measure::Pga,
@@ -203,8 +287,8 @@ mod tests {
         // published, drawn as though somebody had.
         assert_eq!(scene.width(), 320);
         assert_eq!(scene.height(), 240);
-        assert!(map_projection(&projected, viewport).is_none());
-        assert!(scale_bar(&projected, viewport).is_none());
+        assert!(map_projection(&projected, camera.as_ref()).is_none());
+        assert!(scale_bar(&projected, camera.as_ref()).is_none());
     }
 
     #[test]
@@ -214,5 +298,33 @@ mod tests {
         assert_eq!(pixels(0.4), 1);
         assert_eq!(pixels(1_000_000.0), 16_384);
         assert_eq!(pixels(640.0), 640);
+    }
+
+    #[test]
+    fn camera_state_and_refusal_have_textual_equivalents() {
+        let projected = bundled_for_tests();
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.25)
+            .expect("supported camera")
+            .expect("bundled geography");
+        let ready = camera_status_text(&projected, Some(&camera), None);
+        for expected in [
+            "regional fitted EPSG:4326",
+            "center latitude",
+            "kilometres per logical pixel",
+            "DPI scale 1.25",
+            "no basemap",
+            "presentation only",
+        ] {
+            assert!(
+                ready.contains(expected),
+                "missing {expected:?} in {ready:?}"
+            );
+        }
+
+        let refused =
+            camera_status_text(&projected, None, Some(CameraError::AntimeridianUnsupported));
+        assert!(refused.contains("antimeridian"));
+        assert!(refused.contains("No basemap was requested"));
     }
 }
