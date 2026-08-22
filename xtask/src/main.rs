@@ -11,8 +11,10 @@ mod alpha;
 mod capture_fuzz;
 mod completion_status;
 mod context_manifest_fuzz;
+mod context_source_fuzz;
 mod fuzz_smoke;
 mod gates;
+mod map_context_source;
 mod miniseed_differential;
 mod perf;
 mod provenance;
@@ -54,6 +56,7 @@ fn run() -> Result<(), TaskError> {
         "provenance" => provenance::run(&root, arguments),
         "workload" => workload::run(&root, arguments),
         "gates" => gates::run(&root, arguments),
+        "map-context" => map_context_source::run(&root, arguments),
         "perf" => perf::run(&root, arguments),
         "miniseed-differential" => miniseed_differential::run(&root, arguments),
         _ => Err(TaskError::Usage),
@@ -261,6 +264,7 @@ enum TaskError {
     CompletionIncomplete,
     Differential(String),
     Perf(String),
+    MapContext(String),
 }
 
 impl TaskError {
@@ -276,6 +280,7 @@ impl TaskError {
             | Self::Completion(_)
             | Self::Differential(_)
             | Self::Perf(_)
+            | Self::MapContext(_)
             | Self::CompletionIncomplete => 1,
         }
     }
@@ -287,7 +292,7 @@ impl fmt::Display for TaskError {
             Self::Usage => {
                 formatter
                     .write_str("completion status: cargo xtask completion-status [--json]\n")?;
-                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask fuzz smoke | cargo xtask miniseed-differential <generate --output DIR|observe --oracle FILE --libmseed-source DIR --output FILE|verify [--oracle FILE --libmseed-source DIR]> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provider-audit <compare-inventory|compare-inventory-fixture> --registration <internal/audits/registration.json> --output <internal/evidence/reports/file.json> | cargo xtask provider-audit france-doc-clarification-v2 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-doc-clarification-v2-fixture --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provider-audit france-seedlink-identity-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-identity-v1-fixture --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
+                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask fuzz smoke | cargo xtask map-context verify-natural-earth --source-dir DIR | cargo xtask miniseed-differential <generate --output DIR|observe --oracle FILE --libmseed-source DIR --output FILE|verify [--oracle FILE --libmseed-source DIR]> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provider-audit <compare-inventory|compare-inventory-fixture> --registration <internal/audits/registration.json> --output <internal/evidence/reports/file.json> | cargo xtask provider-audit france-doc-clarification-v2 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-doc-clarification-v2-fixture --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provider-audit france-seedlink-identity-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-identity-v1-fixture --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
             }
             Self::WorkspaceRoot => formatter.write_str("could not resolve workspace root"),
             Self::Io(operation, source) => write!(formatter, "{operation}: {source}"),
@@ -309,6 +314,7 @@ impl fmt::Display for TaskError {
             Self::Completion(message) => formatter.write_str(message),
             Self::Differential(message) => formatter.write_str(message),
             Self::Perf(message) => formatter.write_str(message),
+            Self::MapContext(message) => formatter.write_str(message),
             Self::CompletionIncomplete => {
                 formatter.write_str("software completion contract is not satisfied")
             }

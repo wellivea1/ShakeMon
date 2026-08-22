@@ -42,6 +42,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "context_source_inventory"
+path = "fuzz_targets/context_source_inventory.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "provider_audit"
 path = "fuzz_targets/provider_audit.rs"
 test = false

@@ -1,0 +1,160 @@
+{
+  "schema_version": "eew.map-context.source-inventory/1",
+  "inventory_id": "natural-earth-110m-v5.1.2",
+  "source": {
+    "id": "natural-earth-vector",
+    "name": "Natural Earth Vector",
+    "release_tag": "v5.1.2",
+    "release_commit_sha1": "f1890d9f152c896d250a77557a5751a93d494776",
+    "release_url": "https://github.com/nvkelso/natural-earth-vector/releases/tag/v5.1.2",
+    "canonical_url": "https://github.com/nvkelso/natural-earth-vector",
+    "published_at_utc": "2022-05-13T23:24:34Z",
+    "retrieved_at_utc": "2026-08-22T21:22:51Z",
+    "attribution_required": false,
+    "citation": "Made with Natural Earth.",
+    "rights": {
+      "license_expression": "LicenseRef-Natural-Earth-Public-Domain",
+      "terms_url": "https://www.naturalearthdata.com/about/terms-of-use/",
+      "attribution": "Made with Natural Earth.",
+      "redistribution": "allowed",
+      "cache": "allowed",
+      "notice": "Natural Earth states that all raster and vector map data distributed from its website are in the public domain; citation is retained voluntarily."
+    }
+  },
+  "artifacts": [
+    {
+      "id": "terms",
+      "role": "terms",
+      "layer_id": null,
+      "theme_version": null,
+      "relative_path": "LICENSE.md",
+      "upstream_path": "LICENSE.md",
+      "canonical_url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/f1890d9f152c896d250a77557a5751a93d494776/LICENSE.md",
+      "bytes": 4636,
+      "sha256": "2631b5b39b6d1acc56de75235109b5af2dbb4b0ac5a127b6f06185977247fd4b",
+      "git_blob_sha1": "9dfbc3d55a4ab1dd758c253b2ee339888f632889",
+      "geometry_types": [],
+      "retained_attributes": []
+    },
+    {
+      "id": "land",
+      "role": "data",
+      "layer_id": "land",
+      "theme_version": "4.1.0",
+      "relative_path": "ne_110m_land.geojson",
+      "upstream_path": "geojson/ne_110m_land.geojson",
+      "canonical_url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/f1890d9f152c896d250a77557a5751a93d494776/geojson/ne_110m_land.geojson",
+      "bytes": 138160,
+      "sha256": "9e0729ee253ca7d7a5c4ae9395fb1902264c5377c52e224d13dd85010e2835d9",
+      "git_blob_sha1": "04811d72fff2701ec67587e30ad8942675b511e3",
+      "geometry_types": [
+        "Polygon"
+      ],
+      "retained_attributes": []
+    },
+    {
+      "id": "lakes",
+      "role": "data",
+      "layer_id": "lakes",
+      "theme_version": "5.0.0",
+      "relative_path": "ne_110m_lakes.geojson",
+      "upstream_path": "geojson/ne_110m_lakes.geojson",
+      "canonical_url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/f1890d9f152c896d250a77557a5751a93d494776/geojson/ne_110m_lakes.geojson",
+      "bytes": 36648,
+      "sha256": "eb02ecc86c82004fccbf979058bfabbbd6c2d07968c7844d38eb1c9152d2ffc9",
+      "git_blob_sha1": "1225bab890f0b29f19089f9ce36820407ee34913",
+      "geometry_types": [
+        "Polygon"
+      ],
+      "retained_attributes": []
+    },
+    {
+      "id": "coastline",
+      "role": "data",
+      "layer_id": "coastline",
+      "theme_version": "4.1.0",
+      "relative_path": "ne_110m_coastline.geojson",
+      "upstream_path": "geojson/ne_110m_coastline.geojson",
+      "canonical_url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/f1890d9f152c896d250a77557a5751a93d494776/geojson/ne_110m_coastline.geojson",
+      "bytes": 139907,
+      "sha256": "851f581ff5ffb844deed8ae1a9ce22e3c4bb3d74fa342cadb5d8e39b41ae7c3c",
+      "git_blob_sha1": "0dde16b6687ab562b2ca8864bb1b8828b4093c99",
+      "geometry_types": [
+        "LineString"
+      ],
+      "retained_attributes": []
+    },
+    {
+      "id": "admin-boundaries",
+      "role": "data",
+      "layer_id": "admin-boundaries",
+      "theme_version": "5.1.0",
+      "relative_path": "ne_110m_admin_0_boundary_lines_land.geojson",
+      "upstream_path": "geojson/ne_110m_admin_0_boundary_lines_land.geojson",
+      "canonical_url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/f1890d9f152c896d250a77557a5751a93d494776/geojson/ne_110m_admin_0_boundary_lines_land.geojson",
+      "bytes": 340010,
+      "sha256": "d42479fd79552cca4eec7f85fcdca717a790d29ff06be7676f1af0568c6d3f7c",
+      "git_blob_sha1": "7242ec1f6c8b9bbe46cd4982877d7af8afa2c1e0",
+      "geometry_types": [
+        "LineString",
+        "MultiLineString"
+      ],
+      "retained_attributes": [
+        "FEATURECLA",
+        "MIN_ZOOM",
+        "NE_ID"
+      ]
+    },
+    {
+      "id": "places",
+      "role": "data",
+      "layer_id": "places",
+      "theme_version": "5.1.2",
+      "relative_path": "ne_110m_populated_places_simple.geojson",
+      "upstream_path": "geojson/ne_110m_populated_places_simple.geojson",
+      "canonical_url": "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/f1890d9f152c896d250a77557a5751a93d494776/geojson/ne_110m_populated_places_simple.geojson",
+      "bytes": 166071,
+      "sha256": "0dbd25c9ad8bd797ddf164b067f563be5c16be2c002254eb594862377963f9dc",
+      "git_blob_sha1": "f89d94fbb541264c8ae5593b71a269dd3ca6ddbd",
+      "geometry_types": [
+        "Point"
+      ],
+      "retained_attributes": [
+        "featurecla",
+        "min_zoom",
+        "name",
+        "ne_id",
+        "scalerank"
+      ]
+    }
+  ],
+  "source_snapshot_sha256": "5df79026a0156aa7fbef76eeaa920eb9f04d509d3b2b417499e5dc6de0d4e2ee",
+  "build": {
+    "generator_id": "eew.context.natural-earth-110m",
+    "generator_version": 1,
+    "format_id": "eew.context.quantized-json",
+    "format_version": 1,
+    "style_id": "eew.context.muted",
+    "style_version": 1,
+    "crs": "EPSG:4326",
+    "axis_order": "longitude_latitude",
+    "datum": "WGS84",
+    "coordinate_encoding": "signed_microdegrees",
+    "coordinate_scale_per_degree": 1000000,
+    "feature_order": "source_file_then_feature_index",
+    "layer_order": [
+      "land",
+      "lakes",
+      "coastline",
+      "admin-boundaries",
+      "places"
+    ]
+  },
+  "known_limitations": [
+    "Natural Earth 1:110m is schematic small-scale context and is not suitable for local boundary, shoreline, or distance decisions.",
+    "The boundary source contains claim, disputed, indefinite, indeterminant-frontier, line-of-control, and international classes; FEATURECLA is retained so a renderer cannot silently style them all as settled official boundaries.",
+    "Names and political geography reflect the exact 2022 source snapshot and may be outdated, disputed, or inconsistent with an official local authority.",
+    "The Natural Earth 110m land webpage currently labels the theme 4.0.0 while VERSION.txt at the pinned v5.1.2 commit reports 4.1.0; commit and byte hashes are authoritative for this inventory.",
+    "No roads, faults, terrain, population surface, administrative level 1, detailed islands, or site-specific features are included."
+  ]
+}
