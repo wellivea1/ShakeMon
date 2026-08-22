@@ -804,6 +804,12 @@ impl BackendService {
         let descriptor = verified.descriptor().clone();
         let (session_start, _) = verified.span().map_err(|error| error.to_string())?;
         let session_origin = ProtocolTimestamp::from_utc(session_start);
+        // The scientific run is computed before the session envelope so the
+        // value-free availability/refusal state reaches every client in the
+        // same coherent product that says which session is open.
+        let detection =
+            crate::detection::run(&self.producer, session_origin, &descriptor, &archive)
+                .map_err(|error| error.to_string())?;
         // The session is published as a product so a console can show what is
         // open, what it was verified against, and what it actually held --
         // including the records that would not admit.
@@ -813,6 +819,7 @@ impl BackendService {
             &descriptor,
             archive.records_read(),
             archive.refused_count(),
+            detection.summary(),
         )
         .map_err(|error| error.to_string())?;
 
@@ -855,19 +862,6 @@ impl BackendService {
             .and_then(|nanos| eew_domain::UtcTimestamp::from_unix_nanos(nanos).ok())
             .and_then(|instant| ProtocolTimestamp::from_utc(instant).render().ok());
         let health = crate::feed::FeedHealth::archive(&descriptor, delivering, newest_data_utc);
-
-        // The detector path, over the session's own records. Run once at open
-        // and released by replay position, because the frames are a function of
-        // the session and not of where the cursor happens to be.
-        let detection = crate::detection::run(
-            &self.producer,
-            session_origin,
-            archive.normalized().to_vec(),
-            archive.records_beyond_detection_limit(),
-            archive.records_not_normalized(),
-            archive.metadata_refusals().to_vec(),
-        )
-        .map_err(|error| error.to_string())?;
 
         self.mode = BackendMode::ArchiveReplay;
         self.session = Some(OpenSession { verified, archive });

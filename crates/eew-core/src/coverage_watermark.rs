@@ -50,16 +50,27 @@ use crate::{
     ComponentRole, CoverageFrontierSummary, CoverageFrontiers, DetectorInputFrame,
     DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
     DetectorInputPipelineStatistics, ExpectedGroupIdentity, ExpectedStreamIdentity,
-    ExpectedStreamRegistry, FrontierError, GridSampleRate, ManualClock, NormalizedWaveformRecord,
-    SampleGrid, SampleGridError, StreamObservation, WindowIndex,
+    ExpectedStreamRegistry, FrontierAdvance, FrontierError, GridSampleRate, ManualClock,
+    NormalizedWaveformRecord, SampleGrid, SampleGridError, StreamObservation, WindowIndex,
 };
 
 /// Stable identity of the historical coverage-watermark runner, ADR-0041.
 pub const COVERAGE_WATERMARK_REPLAY_IDENTITY: &str =
     "eew-core/causal-coverage-watermark-detector-input-replay/1";
 /// Value-free result schema emitted by the runner, ADR-0041 decision 1.
-pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA: &str =
+pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1: &str =
     "eew.causal-coverage-watermark-replay.summary/1";
+/// Current result schema. Version 2 additively retains every barrier reason,
+/// rather than letting the final EOF barrier erase an earlier basis mismatch.
+pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA: &str =
+    "eew.causal-coverage-watermark-replay.summary/2";
+
+/// One typed barrier observation and its exact denominator.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CoverageBarrierReasonCount {
+    pub reason: String,
+    pub count: u64,
+}
 
 /// One contribution to a decided window, named without its samples.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -157,6 +168,9 @@ pub struct CoverageWatermarkReplaySummary {
     /// no frontier and can decide nothing; a run with many of them is a run
     /// whose registry describes a different station than its input.
     pub unregistered_records: u64,
+    /// Every barrier observed during execution, including reasons later
+    /// followed by EOF. Sorted by the stable snake-case reason string.
+    pub barrier_reasons: Vec<CoverageBarrierReasonCount>,
     pub groups: Vec<CoverageGroupSummary>,
     pub decision_summary_sha256: String,
     pub pipeline_statistics: DetectorInputPipelineStatistics,
@@ -418,6 +432,12 @@ fn observation_for(
             reason: BarrierReason::MetadataSnapshotChanged,
         });
     }
+    if record.metadata().epoch().epoch_sha256().to_hex() != expected.metadata_epoch_id {
+        return Some(StreamObservation::Barrier {
+            through_utc: end_exclusive,
+            reason: BarrierReason::MetadataEpochChanged,
+        });
+    }
     Some(StreamObservation::Coverage {
         start_utc: start,
         end_exclusive_utc: end_exclusive,
@@ -498,6 +518,15 @@ fn hash_serializable<T: Serialize>(
     Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
 }
 
+fn increment_barrier_reason(
+    counts: &mut BTreeMap<&'static str, u64>,
+    reason: BarrierReason,
+    increment: u64,
+) {
+    let count = counts.entry(reason.as_str()).or_default();
+    *count = count.saturating_add(increment);
+}
+
 /// Runs one coverage-watermark execution over a verified ADR-0040 plan.
 ///
 /// The plan's validation is ADR-0041 decision 2: evidence class 4, zero
@@ -526,6 +555,7 @@ pub fn run_coverage_watermark_replay(
     let mut current_monotonic_nanos = 0_u64;
     let mut frames = Vec::new();
     let mut decisions = Vec::new();
+    let mut barrier_reasons: BTreeMap<&'static str, u64> = BTreeMap::new();
 
     for (record, scheduled) in records.iter().zip(&plan_summary.schedule) {
         // The monotonic clock advances with availability, exactly as the
@@ -553,12 +583,18 @@ pub fn run_coverage_watermark_replay(
         };
 
         let covering = matches!(observation, StreamObservation::Coverage { .. });
+        if let StreamObservation::Barrier { reason, .. } = observation {
+            increment_barrier_reason(&mut barrier_reasons, reason, 1);
+        }
         if covering {
             // Admitted before the frontier moves, so that the window the
             // watermark then decides already holds this record's samples.
             stager.pipeline.ingest(record, &clock)?;
         }
-        stager.frontiers.observe(&identity, observation)?;
+        let advance = stager.frontiers.observe(&identity, observation)?;
+        if matches!(advance, Some(FrontierAdvance::GapProven { .. })) {
+            increment_barrier_reason(&mut barrier_reasons, BarrierReason::ProvenGap, 1);
+        }
 
         let group = identity.group();
         decide_group(
@@ -579,9 +615,14 @@ pub fn run_coverage_watermark_replay(
     // reported missing.
     if let Some(last) = records.last() {
         let availability = plan_summary.last_availability_utc;
-        stager
+        let eof_barriers = stager
             .frontiers
-            .barrier_all(availability, BarrierReason::EndOfInput)?;
+            .barrier_all_counted(availability, BarrierReason::EndOfInput)?;
+        increment_barrier_reason(
+            &mut barrier_reasons,
+            BarrierReason::EndOfInput,
+            eof_barriers,
+        );
         let groups: Vec<ExpectedGroupIdentity> = stager.grids.keys().cloned().collect();
         for group in groups {
             decide_group(
@@ -624,6 +665,13 @@ pub fn run_coverage_watermark_replay(
         coverage_ready_windows,
         unavailable_windows,
         unregistered_records: stager.unregistered_records,
+        barrier_reasons: barrier_reasons
+            .into_iter()
+            .map(|(reason, count)| CoverageBarrierReasonCount {
+                reason: reason.to_owned(),
+                count,
+            })
+            .collect(),
         groups,
         decision_summary_sha256,
         pipeline_statistics: stager.pipeline.statistics(),

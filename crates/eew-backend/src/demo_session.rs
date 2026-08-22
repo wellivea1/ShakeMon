@@ -137,6 +137,7 @@ pub fn write(directory: &Path) -> Result<WrittenSession, DemoError> {
         end_exclusive_unix_nanos: ORIGIN_NANOS + i64::from(SECONDS) * 1_000_000_000,
         channels,
         files: references,
+        expected_stream_registry: None,
         external_reference: None,
     };
     let descriptor_path = directory.join("session.json");

@@ -12,7 +12,7 @@
 //! something, and they have no way to know which part was real.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -22,8 +22,13 @@ use eew_domain::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The descriptor's schema version.
-pub const HISTORICAL_SESSION_SCHEMA: &str = "eew.historical-session/1";
+/// The legacy descriptor schema, retained for waveform-only H1 sessions.
+pub const HISTORICAL_SESSION_SCHEMA_V1: &str = "eew.historical-session/1";
+/// The current descriptor schema, which can declare an ADR-0041 stream registry.
+pub const HISTORICAL_SESSION_SCHEMA: &str = "eew.historical-session/2";
+/// The independently versioned stream-registry contract carried by schema 2.
+pub const HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA: &str =
+    "eew.historical-session.expected-stream-registry/1";
 
 /// The largest file this will hash and open.
 ///
@@ -69,6 +74,98 @@ pub struct FileReference {
     pub canonical_source: Option<String>,
 }
 
+/// A bounded, explicitly versioned registry for the scientific replay path.
+///
+/// It is optional at the session level so a legacy or raw-only H1 session can
+/// still open. Absence has an explicit consequence: viewports remain
+/// available, but the backend publishes no scientific products and records why.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalExpectedStreamRegistry {
+    pub schema_version: String,
+    pub streams: Vec<HistoricalExpectedStream>,
+}
+
+/// One provider/session-independent stream declaration.
+///
+/// Every field is stated rather than inferred from arrival order or a channel
+/// suffix. The metadata epoch is its admitted content hash, because the
+/// StationXML model has no weaker human label that uniquely identifies one
+/// exact epoch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalExpectedStream {
+    pub network: String,
+    pub station: String,
+    #[serde(default)]
+    pub location: String,
+    pub channel: String,
+    pub component_group: String,
+    pub component_role: HistoricalComponentRole,
+    pub metadata_snapshot_sha256: String,
+    pub metadata_epoch_sha256: String,
+    pub sample_rate_hz: u32,
+    pub phase_nanos: i64,
+    pub timing_basis: HistoricalTimingBasis,
+    pub requirement: HistoricalStreamRequirement,
+}
+
+/// The declared physical role of a stream inside its component group.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalComponentRole {
+    Vertical,
+    NorthHorizontal,
+    EastHorizontal,
+}
+
+impl HistoricalComponentRole {
+    const fn core(self) -> eew_core::ComponentRole {
+        match self {
+            Self::Vertical => eew_core::ComponentRole::Vertical,
+            Self::NorthHorizontal => eew_core::ComponentRole::NorthHorizontal,
+            Self::EastHorizontal => eew_core::ComponentRole::EastHorizontal,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vertical => "vertical",
+            Self::NorthHorizontal => "north_horizontal",
+            Self::EastHorizontal => "east_horizontal",
+        }
+    }
+}
+
+/// The timestamp representation the declared stream must use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalTimingBasis {
+    MiniSeed2FixedHeader,
+    MiniSeed2Blockette1001,
+    MiniSeed3Nanosecond,
+}
+
+impl HistoricalTimingBasis {
+    const fn core(self) -> eew_ingest::TimingPrecisionBasis {
+        match self {
+            Self::MiniSeed2FixedHeader => eew_ingest::TimingPrecisionBasis::MiniSeed2FixedHeader,
+            Self::MiniSeed2Blockette1001 => {
+                eew_ingest::TimingPrecisionBasis::MiniSeed2Blockette1001
+            }
+            Self::MiniSeed3Nanosecond => eew_ingest::TimingPrecisionBasis::MiniSeed3Nanosecond,
+        }
+    }
+}
+
+/// Whether a declared stream participates in the scientific watermark.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalStreamRequirement {
+    Required,
+    Optional,
+}
+
 /// A user-supplied historical session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +187,13 @@ pub struct HistoricalSession {
     /// The channels the session offers, by canonical source.
     pub channels: Vec<String>,
     pub files: Vec<FileReference>,
+    /// The streams whose declared coverage may drive scientific products.
+    ///
+    /// Optional entries are declared and hash-bound, but they do not become
+    /// dependencies of the ADR-0041 watermark. They remain raw viewport input
+    /// until a separately registered representation consumes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_stream_registry: Option<HistoricalExpectedStreamRegistry>,
     /// An external reviewed event this session is centred on, when there is one.
     ///
     /// A reference, never a detection. What it is called and where it came from
@@ -109,6 +213,283 @@ pub struct HistoricalSession {
     /// like its own source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_source_url: Option<String>,
+}
+
+/// A validated descriptor registry and the exact core registry it authorizes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PreparedExpectedStreamRegistry {
+    pub registry: eew_core::ExpectedStreamRegistry,
+    pub declared_streams: BTreeMap<eew_core::ExpectedStreamIdentity, eew_core::ExpectedStream>,
+    pub optional_identities: BTreeSet<eew_core::ExpectedStreamIdentity>,
+    pub required_streams: usize,
+    pub optional_streams: usize,
+    pub descriptor_registry_sha256: String,
+}
+
+/// Why the descriptor cannot authorize the scientific replay path.
+///
+/// These errors deliberately contain no file path, provider payload, or sample
+/// value. They are safe to retain in the value-free backend run summary.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ScientificRegistryError {
+    #[error("legacy historical-session schema 1 declares no scientific stream registry")]
+    LegacySchema,
+    #[error("the session declares no expected-stream registry")]
+    Missing,
+    #[error("expected-stream registry schema {observed} is not supported")]
+    UnsupportedSchema { observed: String },
+    #[error("the expected-stream registry declares no streams")]
+    Empty,
+    #[error("the expected-stream registry declares {observed} streams, over the {maximum} limit")]
+    TooManyStreams { observed: usize, maximum: usize },
+    #[error("expected stream {index} has an invalid identity: {reason}")]
+    InvalidIdentity { index: usize, reason: String },
+    #[error("expected stream {fdsn} repeats an earlier stream declaration")]
+    DuplicateStream { fdsn: String },
+    #[error("component group {group} declares role {role} more than once")]
+    DuplicateRole { group: String, role: &'static str },
+    #[error("expected stream {fdsn} declares component group {declared}, not {expected}")]
+    ComponentGroupMismatch {
+        fdsn: String,
+        declared: String,
+        expected: String,
+    },
+    #[error("expected stream {fdsn} maps to {canonical_source}, which the session does not list")]
+    ChannelNotDeclared {
+        fdsn: String,
+        canonical_source: String,
+    },
+    #[error("expected stream {fdsn} has an invalid {field}: {reason}")]
+    InvalidHash {
+        fdsn: String,
+        field: &'static str,
+        reason: String,
+    },
+    #[error("required component group {group} does not declare role {role}")]
+    MissingRequiredRole { group: String, role: &'static str },
+    #[error("the expected-stream registry is invalid: {reason}")]
+    InvalidRegistry { reason: String },
+    #[error("the expected-stream registry could not be serialized: {reason}")]
+    Serialization { reason: String },
+}
+
+impl HistoricalSession {
+    /// Validates and freezes the registry that may drive ADR-0041.
+    ///
+    /// A failure here does not invalidate raw waveform playback. The caller
+    /// retains the error in its scientific-run summary and publishes no
+    /// detections or picks.
+    pub(crate) fn prepare_expected_stream_registry(
+        &self,
+    ) -> Result<PreparedExpectedStreamRegistry, ScientificRegistryError> {
+        if self.schema_version == HISTORICAL_SESSION_SCHEMA_V1 {
+            return Err(ScientificRegistryError::LegacySchema);
+        }
+        let declared = self
+            .expected_stream_registry
+            .as_ref()
+            .ok_or(ScientificRegistryError::Missing)?;
+        if declared.schema_version != HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA {
+            return Err(ScientificRegistryError::UnsupportedSchema {
+                observed: declared.schema_version.clone(),
+            });
+        }
+        if declared.streams.is_empty() {
+            return Err(ScientificRegistryError::Empty);
+        }
+        if declared.streams.len() > eew_core::MAX_EXPECTED_STREAMS {
+            return Err(ScientificRegistryError::TooManyStreams {
+                observed: declared.streams.len(),
+                maximum: eew_core::MAX_EXPECTED_STREAMS,
+            });
+        }
+
+        let listed_channels: BTreeSet<&str> = self.channels.iter().map(String::as_str).collect();
+        let mut identities = BTreeSet::new();
+        let mut roles: BTreeMap<String, BTreeSet<HistoricalComponentRole>> = BTreeMap::new();
+        let mut required_groups = BTreeSet::new();
+        let mut required = Vec::new();
+        let mut declared_streams = BTreeMap::new();
+        let mut optional_identities = BTreeSet::new();
+        let mut optional_streams = 0_usize;
+
+        for (index, stream) in declared.streams.iter().enumerate() {
+            validate_uppercase_codes(index, stream)?;
+            let identity = eew_core::ExpectedStreamIdentity::new(
+                &stream.network,
+                &stream.station,
+                &stream.location,
+                &stream.channel,
+            )
+            .map_err(|error| ScientificRegistryError::InvalidIdentity {
+                index,
+                reason: error.to_string(),
+            })?;
+            let fdsn = identity.fdsn();
+            if !identities.insert(identity.clone()) {
+                return Err(ScientificRegistryError::DuplicateStream { fdsn });
+            }
+            let expected_group = identity.group().label();
+            if stream.component_group != expected_group {
+                return Err(ScientificRegistryError::ComponentGroupMismatch {
+                    fdsn,
+                    declared: stream.component_group.clone(),
+                    expected: expected_group,
+                });
+            }
+            if !roles
+                .entry(stream.component_group.clone())
+                .or_default()
+                .insert(stream.component_role)
+            {
+                return Err(ScientificRegistryError::DuplicateRole {
+                    group: stream.component_group.clone(),
+                    role: stream.component_role.as_str(),
+                });
+            }
+
+            let canonical_source = canonical_source(&identity);
+            if !listed_channels.contains(canonical_source.as_str()) {
+                return Err(ScientificRegistryError::ChannelNotDeclared {
+                    fdsn: identity.fdsn(),
+                    canonical_source,
+                });
+            }
+            let snapshot = eew_domain::ContentHash::from_hex(&stream.metadata_snapshot_sha256)
+                .map_err(|error| ScientificRegistryError::InvalidHash {
+                    fdsn: identity.fdsn(),
+                    field: "metadata_snapshot_sha256",
+                    reason: error.to_string(),
+                })?;
+            let epoch = eew_domain::ContentHash::from_hex(&stream.metadata_epoch_sha256).map_err(
+                |error| ScientificRegistryError::InvalidHash {
+                    fdsn: identity.fdsn(),
+                    field: "metadata_epoch_sha256",
+                    reason: error.to_string(),
+                },
+            )?;
+            let expected = eew_core::ExpectedStream {
+                identity,
+                role: stream.component_role.core(),
+                metadata_snapshot_sha256: snapshot,
+                metadata_epoch_id: epoch.to_hex(),
+                sample_rate_hz: stream.sample_rate_hz,
+                phase_nanos: stream.phase_nanos,
+                timing_basis: stream.timing_basis.core(),
+            };
+            declared_streams.insert(expected.identity.clone(), expected.clone());
+            match stream.requirement {
+                HistoricalStreamRequirement::Required => {
+                    required_groups.insert(stream.component_group.clone());
+                    required.push(expected);
+                }
+                HistoricalStreamRequirement::Optional => {
+                    optional_streams = optional_streams.saturating_add(1);
+                    optional_identities.insert(expected.identity);
+                }
+            }
+        }
+
+        for group in required_groups {
+            let declared_roles = roles.get(&group).cloned().unwrap_or_default();
+            for role in [
+                HistoricalComponentRole::Vertical,
+                HistoricalComponentRole::NorthHorizontal,
+                HistoricalComponentRole::EastHorizontal,
+            ] {
+                let required_role = declared.streams.iter().any(|stream| {
+                    stream.component_group == group
+                        && stream.component_role == role
+                        && stream.requirement == HistoricalStreamRequirement::Required
+                });
+                if !required_role || !declared_roles.contains(&role) {
+                    return Err(ScientificRegistryError::MissingRequiredRole {
+                        group,
+                        role: role.as_str(),
+                    });
+                }
+            }
+        }
+
+        let required_streams = required.len();
+        let registry = eew_core::ExpectedStreamRegistry::new(required).map_err(|error| {
+            ScientificRegistryError::InvalidRegistry {
+                reason: error.to_string(),
+            }
+        })?;
+        let descriptor_registry_sha256 = hash_descriptor_registry(declared)?;
+        Ok(PreparedExpectedStreamRegistry {
+            registry,
+            declared_streams,
+            optional_identities,
+            required_streams,
+            optional_streams,
+            descriptor_registry_sha256,
+        })
+    }
+}
+
+fn validate_uppercase_codes(
+    index: usize,
+    stream: &HistoricalExpectedStream,
+) -> Result<(), ScientificRegistryError> {
+    for (field, value, allow_empty) in [
+        ("network", stream.network.as_str(), false),
+        ("station", stream.station.as_str(), false),
+        ("location", stream.location.as_str(), true),
+        ("channel", stream.channel.as_str(), false),
+    ] {
+        if (value.is_empty() && !allow_empty)
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        {
+            return Err(ScientificRegistryError::InvalidIdentity {
+                index,
+                reason: format!("{field} must use the uppercase-alphanumeric waveform profile"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn canonical_source(identity: &eew_core::ExpectedStreamIdentity) -> String {
+    let mut channel = identity.channel().chars();
+    let band = channel.next().unwrap_or_default();
+    let source = channel.next().unwrap_or_default();
+    let subsource = channel.next().unwrap_or_default();
+    format!(
+        "FDSN:{}_{}_{}_{}_{}_{}",
+        identity.network(),
+        identity.station(),
+        identity.location(),
+        band,
+        source,
+        subsource
+    )
+}
+
+fn hash_descriptor_registry(
+    registry: &HistoricalExpectedStreamRegistry,
+) -> Result<String, ScientificRegistryError> {
+    let mut streams: Vec<&HistoricalExpectedStream> = registry.streams.iter().collect();
+    streams.sort_by(|left, right| {
+        left.network
+            .cmp(&right.network)
+            .then_with(|| left.station.cmp(&right.station))
+            .then_with(|| left.location.cmp(&right.location))
+            .then_with(|| left.channel.cmp(&right.channel))
+    });
+    let bytes =
+        serde_json::to_vec(&(registry.schema_version.as_str(), streams)).map_err(|error| {
+            ScientificRegistryError::Serialization {
+                reason: error.to_string(),
+            }
+        })?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"eew-historical-session-expected-stream-registry-v1\0");
+    hasher.update(bytes);
+    Ok(hex(&hasher.finalize()))
 }
 
 /// A reviewed catalogue entry supplied by the user.
@@ -271,7 +652,10 @@ impl VerifiedFile {
 /// in order of cost: the descriptor's own consistency before any file is
 /// touched, existence and size before anything is read, and digests last.
 pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionError> {
-    if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA {
+    if !matches!(
+        descriptor.schema_version.as_str(),
+        HISTORICAL_SESSION_SCHEMA_V1 | HISTORICAL_SESSION_SCHEMA
+    ) {
         return Err(SessionError::UnsupportedSchema {
             observed: descriptor.schema_version.clone(),
         });
@@ -486,8 +870,10 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession, ReferenceKind, SessionError,
-        hex, verify,
+        FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA, HISTORICAL_SESSION_SCHEMA,
+        HISTORICAL_SESSION_SCHEMA_V1, HistoricalComponentRole, HistoricalExpectedStream,
+        HistoricalExpectedStreamRegistry, HistoricalSession, HistoricalStreamRequirement,
+        HistoricalTimingBasis, ReferenceKind, ScientificRegistryError, SessionError, hex, verify,
     };
     use sha2::{Digest, Sha256};
     use std::{fs, path::PathBuf};
@@ -532,6 +918,7 @@ mod tests {
             end_exclusive_unix_nanos: 1_484_006_460_000_000_000,
             channels,
             files,
+            expected_stream_registry: None,
             external_reference: None,
             metadata_source_url: None,
         }
@@ -559,6 +946,9 @@ mod tests {
             ],
             vec!["FDSN:XF_TEST_00_H_H_Z".to_owned()],
         );
+        let mut legacy = descriptor.clone();
+        legacy.schema_version = HISTORICAL_SESSION_SCHEMA_V1.to_owned();
+        assert!(verify(legacy).is_ok(), "schema one must remain openable");
         let verified = verify(descriptor).expect("the session verifies");
         assert_eq!(verified.files().len(), 2);
         assert_eq!(
@@ -566,6 +956,13 @@ mod tests {
             1
         );
         assert!(verified.span().is_ok());
+        assert_eq!(
+            verified
+                .descriptor()
+                .prepare_expected_stream_registry()
+                .expect_err("a raw-only session has no scientific registry"),
+            ScientificRegistryError::Missing
+        );
     }
 
     #[test]
@@ -714,5 +1111,137 @@ mod tests {
         // No waveform bytes anywhere in it: the descriptor names files, and
         // that is what keeps private data out of anything it is pasted into.
         assert!(!text.contains("synthetic waveform bytes"));
+    }
+
+    fn declared_stream(channel: &str, role: HistoricalComponentRole) -> HistoricalExpectedStream {
+        HistoricalExpectedStream {
+            network: "XF".to_owned(),
+            station: "TEST".to_owned(),
+            location: "00".to_owned(),
+            channel: channel.to_owned(),
+            component_group: "XF.TEST.00.HH".to_owned(),
+            component_role: role,
+            metadata_snapshot_sha256: eew_domain::ContentHash::from_bytes([7_u8; 32]).to_hex(),
+            metadata_epoch_sha256: eew_domain::ContentHash::from_bytes([8_u8; 32]).to_hex(),
+            sample_rate_hz: 100,
+            phase_nanos: 0,
+            timing_basis: HistoricalTimingBasis::MiniSeed3Nanosecond,
+            requirement: HistoricalStreamRequirement::Required,
+        }
+    }
+
+    fn declared_registry() -> HistoricalExpectedStreamRegistry {
+        HistoricalExpectedStreamRegistry {
+            schema_version: HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA.to_owned(),
+            streams: vec![
+                declared_stream("HHZ", HistoricalComponentRole::Vertical),
+                declared_stream("HHN", HistoricalComponentRole::NorthHorizontal),
+                declared_stream("HHE", HistoricalComponentRole::EastHorizontal),
+            ],
+        }
+    }
+
+    #[test]
+    fn legacy_schema_one_remains_readable_but_cannot_author_science() {
+        let mut descriptor = session(
+            vec![FileReference {
+                kind: ReferenceKind::WaveformObject,
+                path: PathBuf::from("data.ms"),
+                sha256: "a".repeat(64),
+                canonical_source: Some("FDSN:XF_TEST_00_H_H_Z".to_owned()),
+            }],
+            vec!["FDSN:XF_TEST_00_H_H_Z".to_owned()],
+        );
+        descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V1.to_owned();
+        let text = serde_json::to_string(&descriptor).expect("legacy descriptor serializes");
+        let parsed: HistoricalSession =
+            serde_json::from_str(&text).expect("the new reader accepts schema one JSON");
+        assert_eq!(parsed.schema_version, HISTORICAL_SESSION_SCHEMA_V1);
+        assert_eq!(
+            parsed
+                .prepare_expected_stream_registry()
+                .expect_err("schema one has no scientific registry"),
+            ScientificRegistryError::LegacySchema
+        );
+    }
+
+    #[test]
+    fn a_valid_registry_has_permutation_independent_hashes() {
+        let channels = vec![
+            "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+            "FDSN:XF_TEST_00_H_H_N".to_owned(),
+            "FDSN:XF_TEST_00_H_H_E".to_owned(),
+        ];
+        let mut first = session(Vec::new(), channels.clone());
+        first.expected_stream_registry = Some(declared_registry());
+        let mut second = session(Vec::new(), channels);
+        let mut reversed = declared_registry();
+        reversed.streams.reverse();
+        second.expected_stream_registry = Some(reversed);
+
+        let first = first
+            .prepare_expected_stream_registry()
+            .expect("the first declaration is valid");
+        let second = second
+            .prepare_expected_stream_registry()
+            .expect("the permutation is valid");
+        assert_eq!(first.required_streams, 3);
+        assert_eq!(first.optional_streams, 0);
+        assert_eq!(
+            first.descriptor_registry_sha256,
+            second.descriptor_registry_sha256
+        );
+        assert_eq!(
+            first.registry.summary().registry_sha256,
+            second.registry.summary().registry_sha256
+        );
+    }
+
+    #[test]
+    fn a_required_group_missing_a_declared_role_cannot_author_science() {
+        let mut descriptor = session(
+            Vec::new(),
+            vec![
+                "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                "FDSN:XF_TEST_00_H_H_N".to_owned(),
+            ],
+        );
+        let mut registry = declared_registry();
+        registry.streams.pop();
+        descriptor.expected_stream_registry = Some(registry);
+        assert!(matches!(
+            descriptor.prepare_expected_stream_registry(),
+            Err(ScientificRegistryError::MissingRequiredRole {
+                role: "east_horizontal",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_optional_stream_is_hash_bound_but_does_not_drive_the_watermark() {
+        let mut descriptor = session(
+            Vec::new(),
+            vec![
+                "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                "FDSN:XF_TEST_00_H_H_N".to_owned(),
+                "FDSN:XF_TEST_00_H_H_E".to_owned(),
+                "FDSN:XF_AUX_00_B_H_Z".to_owned(),
+            ],
+        );
+        let mut registry = declared_registry();
+        let mut optional = declared_stream("BHZ", HistoricalComponentRole::Vertical);
+        optional.station = "AUX".to_owned();
+        optional.component_group = "XF.AUX.00.BH".to_owned();
+        optional.requirement = HistoricalStreamRequirement::Optional;
+        registry.streams.push(optional);
+        descriptor.expected_stream_registry = Some(registry);
+
+        let prepared = descriptor
+            .prepare_expected_stream_registry()
+            .expect("the optional stream is a valid declaration");
+        assert_eq!(prepared.required_streams, 3);
+        assert_eq!(prepared.optional_streams, 1);
+        assert_eq!(prepared.registry.len(), 3);
     }
 }

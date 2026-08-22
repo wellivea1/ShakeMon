@@ -144,6 +144,24 @@ const fn roles() -> [ComponentRole; 3] {
     ]
 }
 
+fn epoch_sha256(
+    metadata: &AdmittedStationXmlSnapshot,
+    station: &str,
+    channel: &str,
+) -> Result<String, Box<dyn Error>> {
+    let canonical = format!(
+        "FDSN:{NETWORK}_{station}_{LOCATION}_{}_{}_{}",
+        &channel[0..1],
+        &channel[1..2],
+        &channel[2..3]
+    );
+    let epochs = metadata.catalog().epochs_for_source(&canonical);
+    if epochs.len() != 1 {
+        return Err(format!("{canonical} has {} metadata epochs", epochs.len()).into());
+    }
+    Ok(epochs[0].epoch_sha256().to_hex())
+}
+
 fn registry_for(
     metadata: &AdmittedStationXmlSnapshot,
     stations: &[&str],
@@ -155,7 +173,7 @@ fn registry_for(
                 identity: ExpectedStreamIdentity::new(NETWORK, station, LOCATION, channel)?,
                 role,
                 metadata_snapshot_sha256: metadata.raw_sha256(),
-                metadata_epoch_id: format!("{station}-{channel}"),
+                metadata_epoch_id: epoch_sha256(metadata, station, channel)?,
                 sample_rate_hz: 100,
                 phase_nanos: 0,
                 timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -407,7 +425,7 @@ fn a_stalled_station_cannot_hold_back_a_healthy_one() -> Result<(), Box<dyn Erro
             identity: ExpectedStreamIdentity::new(NETWORK, "FAST", LOCATION, channel)?,
             role,
             metadata_snapshot_sha256: metadata.raw_sha256(),
-            metadata_epoch_id: format!("FAST-{channel}"),
+            metadata_epoch_id: epoch_sha256(&metadata, "FAST", channel)?,
             sample_rate_hz: 100,
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -416,7 +434,7 @@ fn a_stalled_station_cannot_hold_back_a_healthy_one() -> Result<(), Box<dyn Erro
             identity: ExpectedStreamIdentity::new(NETWORK, "SLOW", LOCATION, channel)?,
             role,
             metadata_snapshot_sha256: stalled.raw_sha256(),
-            metadata_epoch_id: format!("SLOW-{channel}"),
+            metadata_epoch_id: epoch_sha256(&stalled, "SLOW", channel)?,
             sample_rate_hz: 100,
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -691,7 +709,7 @@ fn a_group_whose_streams_declare_two_grids_is_refused_before_it_runs() -> Result
             identity: ExpectedStreamIdentity::new(NETWORK, "GRID", LOCATION, channel)?,
             role,
             metadata_snapshot_sha256: metadata.raw_sha256(),
-            metadata_epoch_id: format!("GRID-{channel}"),
+            metadata_epoch_id: epoch_sha256(&metadata, "GRID", channel)?,
             sample_rate_hz: if index == 2 { 50 } else { 100 },
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -879,7 +897,7 @@ fn a_record_that_disagrees_with_its_declaration_becomes_a_barrier() -> Result<()
             role,
             // A snapshot no record carries.
             metadata_snapshot_sha256: eew_domain::ContentHash::from_bytes([9_u8; 32]),
-            metadata_epoch_id: format!("DECL-{channel}"),
+            metadata_epoch_id: epoch_sha256(&metadata, "DECL", channel)?,
             sample_rate_hz: 100,
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -896,6 +914,40 @@ fn a_record_that_disagrees_with_its_declaration_becomes_a_barrier() -> Result<()
         .map(|stream| stream.barriers)
         .sum();
     assert!(barriers > 0, "a disagreeing record raised no barrier");
+    Ok(())
+}
+
+#[test]
+fn a_record_with_the_wrong_declared_metadata_epoch_becomes_a_typed_barrier()
+-> Result<(), Box<dyn Error>> {
+    // The snapshot can be correct while the declared covering epoch is not.
+    // ADR-0041 requires both, so comparing only the snapshot would leave the
+    // epoch field as provenance theatre rather than an enforced basis.
+    let archive = TestArchive::new()?;
+    let metadata = snapshot("EPOCH")?;
+    let records = station_records(&archive, &metadata, "EPOCH", 400, 100, 0)?;
+    let mut declared = Vec::new();
+    for (channel, role) in CHANNELS.iter().zip(roles()) {
+        declared.push(ExpectedStream {
+            identity: ExpectedStreamIdentity::new(NETWORK, "EPOCH", LOCATION, channel)?,
+            role,
+            metadata_snapshot_sha256: metadata.raw_sha256(),
+            metadata_epoch_id: eew_domain::ContentHash::from_bytes([9_u8; 32]).to_hex(),
+            sample_rate_hz: 100,
+            phase_nanos: 0,
+            timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
+        });
+    }
+    let result = run(records, ExpectedStreamRegistry::new(declared)?)?;
+
+    assert!(ready_windows(result.decisions()).is_empty());
+    assert!(
+        result
+            .summary()
+            .barrier_reasons
+            .iter()
+            .any(|reason| reason.reason == "metadata_epoch_changed" && reason.count > 0)
+    );
     Ok(())
 }
 

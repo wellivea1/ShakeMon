@@ -402,6 +402,7 @@ pub fn session_envelope(
     descriptor: &crate::historical::HistoricalSession,
     records_read: usize,
     records_refused: usize,
+    scientific_run: &crate::detection::DetectionRunSummary,
 ) -> Result<ProductEnvelope, BackendError> {
     envelope(
         producer,
@@ -424,6 +425,7 @@ pub fn session_envelope(
             "file_count": descriptor.files.len(),
             "records_read": records_read,
             "records_refused": records_refused,
+            "scientific_run": scientific_run,
             "external_reference": descriptor.external_reference,
         }),
     )

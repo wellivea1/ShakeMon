@@ -184,9 +184,25 @@ Historical archive execution is a separate evidence boundary. It accepts only
 records fixed to `historical_scientific_replay`, requires their synthetic
 arrival UTC to equal the decoded complete-record end, sorts equal end instants
 by immutable identity, maps exact end offsets onto a fresh monotonic clock, and
-performs one explicit EOF flush. Its result retains bounded value-free schedule,
-pipeline, global-output, and station-local scientific hashes. It neither
-pretends archive event time is a captured receipt nor fits a latency model.
+performs one explicit EOF flush. Historical-session schema 1 remains readable
+for waveform-only H1 playback. Schema 2 may additionally carry
+`eew.historical-session.expected-stream-registry/1`, whose bounded entries
+explicitly declare full FDSN identity, component group and role, exact metadata
+snapshot and epoch hashes, sample rate and phase, timing basis, and required or
+optional status. Existing schema-1 sessions migrate by copying their verified
+file references into schema 2 and adding those values from the exact admitted
+metadata plus a reviewed geometry assignment; channel suffixes and arrival
+order are not role or dependency sources.
+
+With a valid required-stream registry, the backend uses the ADR-0041 coverage
+watermark and the same downstream detector-input chain as the deadline path.
+It publishes value-free record, decision, barrier, frame, registry,
+configuration, recordization-wait, and component-spread evidence. Missing or
+invalid registry state leaves admitted raw-count viewports usable but disables
+scientific detections with an explicit reason. Product creation remains at or
+after coverage availability even when the retained observation or pick onset is
+earlier. None of this pretends archive event time is a captured receipt, fits a
+latency model, selects a detector threshold, or establishes warning capability.
 
 One exact verified SeedLink capture can be joined to one local StationXML 1.2
 snapshot through the reference CLI. The framing version and metadata retrieval

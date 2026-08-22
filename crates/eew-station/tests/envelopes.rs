@@ -171,6 +171,22 @@ fn a_candidate_becomes_an_envelope_the_protocol_accepts() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn product_creation_does_not_relabel_the_earlier_observation_time() -> Result<(), Box<dyn Error>> {
+    let candidate = candidate()?;
+    let created =
+        ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(1_786_672_801_000_000_000)?);
+    let envelope = candidate_envelope(&producer()?, created, Revision::new(1)?, &candidate)?;
+
+    assert_eq!(envelope.created_utc, created);
+    assert_eq!(
+        envelope.effective_utc,
+        ProtocolTimestamp::from_utc(candidate.first_crossing_utc)
+    );
+    assert!(envelope.created_utc >= envelope.effective_utc);
+    Ok(())
+}
+
+#[test]
 fn a_pick_names_its_candidate_in_lineage_not_only_in_its_payload() -> Result<(), Box<dyn Error>> {
     // A consumer walking the product graph has to reach the detection without
     // opening the pick, or the graph is not a graph.
