@@ -123,16 +123,17 @@ pub use component_coherence::{
 };
 pub use components::{
     AssembledComponentWindow, AssembledComponentWindowSummary,
-    COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY, ComponentAssembler, ComponentAssemblyConfig,
-    ComponentAssemblyError, ComponentAssemblyStatistics, ComponentChannelProcessingSummary,
-    ComponentChannelWindow, ComponentEligibility, ComponentEmissionReason, ComponentGroupKey,
-    ComponentIngestResult, ComponentInputDisposition, ComponentInputObservation,
-    ComponentOrientationClass, ComponentProcessingResetReason, ComponentQualityReason,
-    ComponentRecordSummary, ComponentReleasePolicy, ComponentSampleSlice,
-    ComponentSliceBoundarySummary, ComponentSliceTimingObservation, ComponentTimingAlignment,
-    ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
-    MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
-    RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity,
+    COMPONENT_ORIENTATION_TOLERANCE_DEGREES, COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY,
+    ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyError,
+    ComponentAssemblyStatistics, ComponentChannelProcessingSummary, ComponentChannelWindow,
+    ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult,
+    ComponentInputDisposition, ComponentInputObservation, ComponentOrientationClass,
+    ComponentProcessingResetReason, ComponentQualityReason, ComponentRecordSummary,
+    ComponentReleasePolicy, ComponentSampleSlice, ComponentSliceBoundarySummary,
+    ComponentSliceTimingObservation, ComponentTimingAlignment, ComponentWindowTimingBasis,
+    DEFAULT_COMPONENT_REORDER_WINDOW_NANOS, MAX_COMPONENT_RECORDS_PER_WINDOW,
+    MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity, RateContinuity, ResponseContinuity,
+    SampleContinuity, SessionContinuity, classify_component_orientation,
 };
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
@@ -148,10 +149,13 @@ pub use coverage_frontier::{
     StreamObservation,
 };
 pub use coverage_watermark::{
-    COVERAGE_WATERMARK_REPLAY_IDENTITY, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA,
-    CoverageContribution, CoverageGroupSummary, CoverageUnavailable, CoverageWatermarkError,
-    CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary, CoverageWatermarkStager,
-    CoverageWindowDecision, CoverageWindowOutcome, MissingComponent, run_coverage_watermark_replay,
+    COVERAGE_WATERMARK_REPLAY_IDENTITY, COVERAGE_WATERMARK_REPLAY_IDENTITY_V1,
+    COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1,
+    COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V2, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V3,
+    CoverageBarrierReasonCount, CoverageContribution, CoverageGroupSummary, CoverageUnavailable,
+    CoverageWatermarkError, CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary,
+    CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,
+    run_coverage_watermark_replay,
 };
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,

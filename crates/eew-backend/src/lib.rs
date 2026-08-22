@@ -42,7 +42,10 @@ pub use feed::{
 };
 pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
 pub use historical::{
-    ExternalReference, FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession, ReferenceKind,
+    ExternalReference, FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA,
+    HISTORICAL_SESSION_SCHEMA, HISTORICAL_SESSION_SCHEMA_V1, HistoricalComponentRole,
+    HistoricalExpectedStream, HistoricalExpectedStreamRegistry, HistoricalSession,
+    HistoricalStreamRequirement, HistoricalTimingBasis, ReferenceKind, ScientificRegistryError,
     VerifiedFile, VerifiedSession,
 };
 pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};

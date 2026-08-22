@@ -221,6 +221,7 @@ pub struct ExpectedStream {
     pub identity: ExpectedStreamIdentity,
     pub role: ComponentRole,
     pub metadata_snapshot_sha256: ContentHash,
+    /// Exact admitted metadata-epoch SHA-256 in canonical lower-case hex.
     pub metadata_epoch_id: String,
     pub sample_rate_hz: u32,
     /// Offset of the sample grid from the whole second, in nanoseconds.
@@ -262,6 +263,8 @@ pub enum ExpectedStreamError {
     },
     #[error("stream {fdsn} declares an empty metadata epoch")]
     EmptyMetadataEpoch { fdsn: String },
+    #[error("stream {fdsn} declares an invalid metadata epoch digest: {reason}")]
+    InvalidMetadataEpoch { fdsn: String, reason: String },
     #[error("expected-stream registry summary could not be serialized: {message}")]
     SummarySerialization { message: String },
 }
@@ -461,6 +464,12 @@ fn validate_stream(stream: &ExpectedStream, fdsn: &str) -> Result<(), ExpectedSt
             fdsn: fdsn.to_owned(),
         });
     }
+    eew_domain::ContentHash::from_hex(&stream.metadata_epoch_id).map_err(|error| {
+        ExpectedStreamError::InvalidMetadataEpoch {
+            fdsn: fdsn.to_owned(),
+            reason: error.to_string(),
+        }
+    })?;
     Ok(())
 }
 
@@ -921,6 +930,16 @@ impl CoverageFrontiers {
         through: UtcTimestamp,
         reason: BarrierReason,
     ) -> Result<(), FrontierError> {
+        self.barrier_all_counted(through, reason).map(|_| ())
+    }
+
+    /// Internal counted form used by the value-free replay summary.
+    pub(crate) fn barrier_all_counted(
+        &mut self,
+        through: UtcTimestamp,
+        reason: BarrierReason,
+    ) -> Result<u64, FrontierError> {
+        let mut recorded = 0_u64;
         for frontiers in self.frontiers.values_mut() {
             let already_past = frontiers
                 .observed_through()
@@ -932,8 +951,46 @@ impl CoverageFrontiers {
                 through_utc: through,
                 reason,
             })?;
+            recorded = recorded.saturating_add(1);
         }
-        Ok(())
+        Ok(recorded)
+    }
+
+    /// Records one barrier on every declared stream in exactly one group.
+    ///
+    /// Historical EOF is station-local: a longer unrelated station cannot
+    /// extend the interval a shorter station is asked to decide. The all-stream
+    /// form remains available for callers whose barrier instant is genuinely
+    /// common to the complete registry.
+    pub(crate) fn barrier_group_counted(
+        &mut self,
+        group: &ExpectedGroupIdentity,
+        through: UtcTimestamp,
+        reason: BarrierReason,
+    ) -> Result<u64, FrontierError> {
+        let identities = self
+            .registry
+            .group_streams(group)
+            .map(|streams| streams.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut recorded = 0_u64;
+        for identity in identities {
+            let Some(frontiers) = self.frontiers.get_mut(&identity) else {
+                continue;
+            };
+            let already_past = frontiers
+                .observed_through()
+                .is_some_and(|observed| observed.unix_nanos() > through.unix_nanos());
+            if already_past {
+                continue;
+            }
+            frontiers.observe(StreamObservation::Barrier {
+                through_utc: through,
+                reason,
+            })?;
+            recorded = recorded.saturating_add(1);
+        }
+        Ok(recorded)
     }
 
     /// The instant through which a group may decide windows.
@@ -1072,7 +1129,7 @@ mod tests {
             identity: ExpectedStreamIdentity::new("CI", "GSC", "", channel)?,
             role,
             metadata_snapshot_sha256: ContentHash::from_bytes([7_u8; 32]),
-            metadata_epoch_id: "epoch-1".to_owned(),
+            metadata_epoch_id: ContentHash::from_bytes([8_u8; 32]).to_hex(),
             sample_rate_hz: 100,
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,

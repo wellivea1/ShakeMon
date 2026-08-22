@@ -7,16 +7,28 @@
 //!
 //! What it emits is `eew-products` payloads inside protocol envelopes, through
 //! the same store and journal that real archive and live products will use.
-//! Nothing here is a detection. Every product carries the synthetic evidence
+//! It includes explicit project-authored station detection/pick fixtures so the
+//! client path can be inspected without opening real detector outcomes. They
+//! are not computed from waveforms, select no threshold, declare no event, and
+//! carry no warning capability. Every product carries the synthetic evidence
 //! class, and the source is labelled as what it is.
 
+use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_products::{
     arrival::{
         ArrivalField, ArrivalFieldRequest, Phase, VelocityModel, finite_fault_arrival_field,
     },
+    detection::{
+        CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
+        Eligibility, InputCondition, InputLineage, StreamIdentity, ThresholdBasis,
+    },
     geometry::GeoPoint,
     grid::Grid,
     ground_motion::{GroundMotionGrid, StationObservation},
+    phase_pick::{
+        ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily,
+        PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
+    },
     rupture::{FaultPatch, RectangularFault},
     source::{
         LifecycleState, MagnitudeEstimate, OriginTimeDistribution, SourceGeometry, SourceRevision,
@@ -26,6 +38,7 @@ use eew_protocol::{
     Lifecycle, LineageKind, LineageReference, Operation, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
     ProductEnvelope, ProductKind, ProtocolTimestamp, Revision,
 };
+use eew_station::envelope::{candidate_envelope, pick_envelope};
 
 use crate::{BackendError, identity};
 
@@ -158,6 +171,38 @@ impl BundledScenario {
                 )?,
             });
         }
+
+        // Explicit fixture station products. They exercise the same
+        // eew-station envelope contract and client reducer as historical
+        // products while making no claim about real detector behavior.
+        let candidate = fixture_candidate(origin)?;
+        schedule.push(ScheduledProduct {
+            at_ns: 2_000_000_000,
+            operation: Operation::Upsert,
+            envelope: candidate_envelope(
+                producer,
+                ProtocolTimestamp::from_utc(candidate.created_at_utc),
+                Revision::FIRST,
+                &candidate,
+            )
+            .map_err(|_| BackendError::ScenarioUnavailable {
+                part: "detection fixture envelope",
+            })?,
+        });
+        let pick = fixture_pick(&candidate)?;
+        schedule.push(ScheduledProduct {
+            at_ns: 2_500_000_000,
+            operation: Operation::Upsert,
+            envelope: pick_envelope(
+                producer,
+                timestamp_after(origin, 2_500_000_000)?,
+                Revision::FIRST,
+                &pick,
+            )
+            .map_err(|_| BackendError::ScenarioUnavailable {
+                part: "phase-pick fixture envelope",
+            })?,
+        });
 
         // The source, before anything derived from it. An arrival field whose
         // source has not been published is a field whose lineage points at
@@ -333,6 +378,141 @@ fn arrival_field(
     })
 }
 
+fn timestamp_after(
+    origin: ProtocolTimestamp,
+    offset_nanos: u64,
+) -> Result<ProtocolTimestamp, BackendError> {
+    let offset = i64::try_from(offset_nanos).map_err(|_| BackendError::ScenarioUnavailable {
+        part: "fixture timestamp",
+    })?;
+    let value =
+        origin
+            .unix_nanos()
+            .checked_add(offset)
+            .ok_or(BackendError::ScenarioUnavailable {
+                part: "fixture timestamp",
+            })?;
+    UtcTimestamp::from_unix_nanos(value)
+        .map(ProtocolTimestamp::from_utc)
+        .map_err(|_| BackendError::ScenarioUnavailable {
+            part: "fixture timestamp",
+        })
+}
+
+fn fixture_candidate(origin: ProtocolTimestamp) -> Result<DetectionCandidate, BackendError> {
+    let first_crossing = timestamp_after(origin, 1_500_000_000)?.utc();
+    let candidate = DetectionCandidate {
+        schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
+        candidate_id: "bundled.synthetic.candidate.1".to_owned(),
+        stream: StreamIdentity {
+            canonical_source: "FDSN:XF_DEMO_00_H_H_Z".to_owned(),
+            network: "XF".to_owned(),
+            station: "DEMO".to_owned(),
+            provider: "bundled-synthetic-fixture".to_owned(),
+            metadata_epoch: "bundled-synthetic-epoch/1".to_owned(),
+            component: None,
+            contributing_sources: vec![
+                "FDSN:XF_DEMO_00_H_H_Z".to_owned(),
+                "FDSN:XF_DEMO_00_H_H_N".to_owned(),
+                "FDSN:XF_DEMO_00_H_H_E".to_owned(),
+            ],
+        },
+        detector: DetectorIdentity {
+            detector: "bundled-synthetic-threshold-crossing".to_owned(),
+            detector_version: "eew-backend/bundled-synthetic-detection/1".to_owned(),
+            configuration_sha256: "0".repeat(64),
+            threshold_version: "unselected/fixture-1".to_owned(),
+            threshold_basis: Some(ThresholdBasis::Unselected),
+        },
+        first_sample_utc: origin.utc(),
+        latest_sample_utc: timestamp_after(origin, 2_000_000_000)?.utc(),
+        created_at_utc: timestamp_after(origin, 2_000_000_000)?.utc(),
+        created_at_monotonic: MonotonicTimestamp::from_nanos(2_000_000_000),
+        first_crossing_utc: first_crossing,
+        characteristic_value: 5.0,
+        threshold: 4.0,
+        peak_characteristic_value: 6.0,
+        eligibility: Eligibility::Eligible,
+        eligibility_reasons: Vec::new(),
+        condition: InputCondition::default(),
+        lineage: InputLineage {
+            pipeline_identity: "bundled-synthetic-detector-input/1".to_owned(),
+            unit: "synthetic normalized unit".to_owned(),
+            response_corrected: false,
+            sample_rate_hz: 50.0,
+            canonical_orientation: true,
+            reset_reasons: vec!["fixture_start".to_owned()],
+            source_reference: None,
+        },
+        latency: CandidateLatency {
+            observation_wait_nanos: Some(500_000_000),
+            preprocessing_nanos: None,
+            queue_nanos: None,
+            compute_nanos: None,
+        },
+        declares_event: false,
+        experimental: true,
+        warning_capability: false,
+    };
+    candidate
+        .validate()
+        .map_err(|_| BackendError::ScenarioUnavailable {
+            part: "detection fixture",
+        })?;
+    Ok(candidate)
+}
+
+fn fixture_pick(candidate: &DetectionCandidate) -> Result<PhasePick, BackendError> {
+    let pick = PhasePick {
+        schema_version: PHASE_PICK_SCHEMA.to_owned(),
+        pick_id: "bundled.synthetic.pick.1".to_owned(),
+        candidate_id: candidate.candidate_id.clone(),
+        picker: PickerIdentity {
+            algorithm: "bundled-synthetic-three-component-p".to_owned(),
+            algorithm_version: "eew-backend/bundled-synthetic-pick/1".to_owned(),
+            model_id: None,
+            training_provenance: None,
+            matching_version: "unselected/fixture-1".to_owned(),
+            debounce_version: "unselected/fixture-1".to_owned(),
+            threshold_version: "unselected/fixture-1".to_owned(),
+            threshold_basis: Some(ThresholdBasis::Unselected),
+            refiner: Some(RefinerIdentity {
+                algorithm: "bundled-synthetic-refiner".to_owned(),
+                algorithm_version: "eew-backend/bundled-synthetic-refiner/1".to_owned(),
+                configuration_version: "unselected/fixture-1".to_owned(),
+                threshold_basis: Some(ThresholdBasis::Unselected),
+            }),
+        },
+        family: PhaseFamily::P,
+        detailed_phase: None,
+        onset_utc: candidate.first_crossing_utc,
+        uncertainty: OnsetUncertainty::Categorical {
+            quality: OnsetQuality::Impulsive,
+        },
+        confidence: PickConfidence {
+            score: 0.0,
+            calibration_version: None,
+        },
+        polarity: Polarity::Undetermined,
+        evidence: ComponentEvidence {
+            vertical_available: true,
+            horizontal_available: true,
+            polarization_used: true,
+            amplitude_evolution_used: true,
+        },
+        state: PickState::Refined,
+        state_reason: None,
+        refinement_wait_nanos: Some(500_000_000),
+        experimental: true,
+        warning_capability: false,
+    };
+    pick.validate()
+        .map_err(|_| BackendError::ScenarioUnavailable {
+            part: "phase-pick fixture",
+        })?;
+    Ok(pick)
+}
+
 fn lineage(kind: LineageKind, id: &str) -> Result<LineageReference, BackendError> {
     Ok(LineageReference {
         kind,
@@ -402,6 +582,7 @@ pub fn session_envelope(
     descriptor: &crate::historical::HistoricalSession,
     records_read: usize,
     records_refused: usize,
+    scientific_run: &crate::detection::DetectionRunSummary,
 ) -> Result<ProductEnvelope, BackendError> {
     envelope(
         producer,
@@ -424,6 +605,7 @@ pub fn session_envelope(
             "file_count": descriptor.files.len(),
             "records_read": records_read,
             "records_refused": records_refused,
+            "scientific_run": scientific_run,
             "external_reference": descriptor.external_reference,
         }),
     )
@@ -618,6 +800,11 @@ pub fn viewport_envelope(
 mod tests {
     use super::{BundledScenario, DURATION_NS};
     use crate::test_support::{origin, producer};
+    use eew_products::{
+        detection::{DetectionCandidate, ThresholdBasis},
+        phase_pick::{PhasePick, PickState},
+    };
+    use eew_protocol::ProductKind;
 
     #[test]
     fn the_scenario_builds_deterministically() {
@@ -667,5 +854,58 @@ mod tests {
             "more products are due by six seconds than by one"
         );
         assert_eq!(scenario.due_through(DURATION_NS).len(), scenario.len());
+    }
+
+    #[test]
+    fn station_fixture_uses_valid_unselected_non_warning_contracts() {
+        let scenario = BundledScenario::build(&producer(), origin()).expect("builds");
+        let scheduled = scenario.due_through(DURATION_NS);
+        let detections: Vec<_> = scheduled
+            .iter()
+            .filter(|item| item.envelope.product_kind == ProductKind::DetectionObservation)
+            .collect();
+        let picks: Vec<_> = scheduled
+            .iter()
+            .filter(|item| item.envelope.product_kind == ProductKind::PhasePick)
+            .collect();
+
+        assert_eq!(detections.len(), 1, "one explicit detection fixture");
+        assert_eq!(picks.len(), 1, "one explicit phase-pick fixture");
+        assert_eq!(detections[0].at_ns, 2_000_000_000);
+        assert_eq!(picks[0].at_ns, 2_500_000_000);
+
+        let candidate: DetectionCandidate =
+            serde_json::from_value(detections[0].envelope.payload.clone())
+                .expect("the fixture is a detection contract");
+        candidate
+            .validate()
+            .expect("the detection fixture validates");
+        assert_eq!(
+            candidate.detector.threshold_basis,
+            Some(ThresholdBasis::Unselected)
+        );
+        assert_eq!(candidate.stream.contributing_sources.len(), 3);
+        assert!(!candidate.declares_event);
+        assert!(candidate.experimental);
+        assert!(!candidate.warning_capability);
+
+        let pick: PhasePick = serde_json::from_value(picks[0].envelope.payload.clone())
+            .expect("the fixture is a phase-pick contract");
+        pick.validate().expect("the phase-pick fixture validates");
+        assert_eq!(pick.candidate_id, candidate.candidate_id);
+        assert_eq!(
+            pick.picker.threshold_basis,
+            Some(ThresholdBasis::Unselected)
+        );
+        assert_eq!(
+            pick.picker
+                .refiner
+                .as_ref()
+                .and_then(|refiner| refiner.threshold_basis),
+            Some(ThresholdBasis::Unselected)
+        );
+        assert_eq!(pick.state, PickState::Refined);
+        assert!(pick.experimental);
+        assert!(!pick.warning_capability);
     }
 }

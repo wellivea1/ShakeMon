@@ -117,6 +117,7 @@ fn write_session_with(
         end_exclusive_unix_nanos: ORIGIN_NANOS + 6_000_000_000,
         channels,
         files,
+        expected_stream_registry: None,
         external_reference,
     };
     let path = scratch.directory.join("session.json");
@@ -243,6 +244,16 @@ fn a_verified_session_opens_and_publishes_what_it_holds() -> Result<(), Box<dyn 
     // Eighteen records read, and none refused: three channels of six.
     assert_eq!(session.payload["records_read"].as_u64(), Some(18));
     assert_eq!(session.payload["records_refused"].as_u64(), Some(0));
+    assert_eq!(
+        session.payload["scientific_run"]["scientific_path_available"].as_bool(),
+        Some(false)
+    );
+    assert!(
+        session.payload["scientific_run"]["scientific_path_unavailable_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("expected-stream registry")),
+        "a raw-only session did not publish why science was unavailable"
+    );
     // The evidence class travels with it, so nothing downstream can claim a
     // stronger one than the material supports.
     assert_eq!(

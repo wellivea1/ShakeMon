@@ -19,6 +19,7 @@ const INVENTORY_SCHEMA: &str = "eew.provenance-inventory/1";
 const CURATED_PATH: &str = "internal/provenance/curated-records-v1.json";
 const INTERNAL_REFERENCE_DIRECTORY: &str = "internal/user sources";
 const REPORT_DIRECTORY: &str = "internal/evidence/reports";
+const INVENTORY_SCOPE: &str = "GPL-3.0-only project workspace, locked Rust dependency graph, curated external dataset/model/provider records, pinned repository tools/actions, generated artifacts, and internal references";
 
 pub(crate) fn run(
     root: &Path,
@@ -97,7 +98,7 @@ pub(crate) fn run(
         schema_version: INVENTORY_SCHEMA.to_owned(),
         generated_at_utc,
         generator: "cargo xtask provenance".to_owned(),
-        inventory_scope: "Iteration 0 R0 GPL-3.0-only project workspace, locked Rust dependency graph, pinned repository tools/actions, synthetic fixture, and audit-only provider boundary".to_owned(),
+        inventory_scope: INVENTORY_SCOPE.to_owned(),
         source_evidence: SourceEvidence {
             cargo_lock: FileEvidence {
                 path: "Cargo.lock".to_owned(),
@@ -944,7 +945,7 @@ struct LicenseFile {
 #[cfg(test)]
 mod tests {
     use super::{
-        LicenseFile, ProvenanceRecord, is_license_file_name, sha256_bytes,
+        INVENTORY_SCOPE, LicenseFile, ProvenanceRecord, is_license_file_name, sha256_bytes,
         sha256_canonical_lf_bytes, validate_records,
     };
     use std::ffi::OsStr;
@@ -980,6 +981,12 @@ mod tests {
             sha256_canonical_lf_bytes(b"first\r\nsecond\r\n"),
             sha256_bytes(b"first\nsecond\n")
         );
+    }
+
+    #[test]
+    fn inventory_scope_names_curated_external_records() {
+        assert!(INVENTORY_SCOPE.contains("curated external dataset/model/provider records"));
+        assert!(INVENTORY_SCOPE.contains("internal references"));
     }
 
     fn sample_record() -> ProvenanceRecord {

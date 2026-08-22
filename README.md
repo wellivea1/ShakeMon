@@ -1,22 +1,25 @@
 # Experimental EEW Groundwork
 
-This repository contains a Rust implementation foundation, auditable synthetic
-and explicitly configured live raw-transport capture paths, and bounded
-SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
-immutable-capture replay, a canonical input ledger, an exact typed
-waveform-to-metadata normalization seam, bounded complete-record-end historical
-archive execution, and bounded three-component assembly
-with explicit continuity, eligibility, causal digital-health, and optional
-causal passband, narrow response-correction, stable causal integer-downsampling,
-metadata-derived canonical-orientation, and observation-only causal component-
-correlation states for an
-experimental open-source earthquake early warning research program.
+This repository contains the Rust implementation foundation for an experimental
+open-source earthquake early-warning research platform. It includes bounded
+SeedLink, miniSEED, and StationXML admission; immutable capture and deterministic
+replay; typed causal waveform processing and station health; an authoritative
+headless backend and versioned local protocol; a native historical-playback
+console; and bounded candidate-detection, onset-refinement, and P/S assessment
+paths that can publish experimental detection and pick products from a verified
+session.
 
-There is no earthquake detector, phase picker, associator, source or magnitude
-estimator, ground-motion model, alert policy, public feed, or user interface.
-Nothing here provides earthquake warnings or is qualified for safety decisions.
-The authorized release stage is **R0 - offline research** for project researchers
-and research operators.
+Those detector thresholds are deliberately **unselected**. No real-data method
+comparison, tuning, accuracy, warning-time, or operational-latency claim has
+passed its scientific gate. The console can inspect validated station
+detection/pick products in Products and Stations and can align their retained
+crossing/onset times to waveform lanes only through schema-2 exact contributing
+source identities; it does not turn them into an event. Association, location,
+magnitude, ground-motion/intensity production, scientific alert decisions,
+public feeds, and protective automation remain absent. Nothing here provides
+earthquake warnings or is qualified for safety decisions. The authorized
+release stage is **R0 - offline research** for project researchers and research
+operators.
 Use official native alerts as the primary source where available.
 
 The implemented path is deliberately non-scientific:
@@ -39,6 +42,9 @@ committed synthetic bytes, a permitted historical archive object, or an explicit
 -> optional stable causal integer downsampling of corrected values on the admitted station-local phase
 -> optional metadata-derived transformation of a complete resampled triad to Z(up)/N/E
 -> optional bounded rolling centered zero-lag correlations among canonical Z/N/E axes
+-> typed detector-input frames with explicit reset, timing, unit, and lineage state
+-> bounded unselected candidate detection, AIC refinement, and P/S assessment
+-> experimental detection/pick envelopes in the authoritative backend ledger
 -> versioned events and JSON result
 -> verified deterministic original-time, accelerated, or stepped replay
 -> canonical input ledger referencing capture hashes without raw payload bytes
@@ -66,13 +72,56 @@ warning time, provider latency, availability, or operational qualification.
   integer downsampling of corrected physical samples, plus a bounded
   StationXML direction-cosine transform to separately typed Z(up)/N/E vectors
   and bounded observation-only centered zero-lag component correlations.
+- `crates/eew-products` owns the versioned source, arrival, ground-motion,
+  detection-candidate, and phase-pick contracts shared by producers and
+  clients, including compatible readers for released station-product schemas.
+- `crates/eew-detect` implements two interpretable causal candidate methods
+  with unselected thresholds, AIC onset refinement, and explicit P/S assessment
+  outcomes for engineering tests; its released record paths remain compatible
+  re-exports of the neutral product contracts.
+- `crates/eew-station` connects detector-input frames to those narrow scientific
+  components while preserving reset, timing, unit, health, and processing
+  lineage, and builds protocol product envelopes without selecting a method.
+- `crates/eew-protocol` defines the versioned snapshot/delta, command, product,
+  lifecycle, journal, and client-reducer contract used across the local process
+  boundary.
+- `crates/eew-viz` owns pure deterministic rendering primitives and the
+  client-local regional `MapCameraState`/display transform. The fitted fallback
+  keeps one ground scale, validates CRS/viewport/DPI bounds, refuses unsupported
+  antimeridian and high-latitude extents explicitly, and has no map-package,
+  cache, network, geocoder, or scientific-authority path. Scalar fields,
+  arrival contours, rupture/station/pin marks, and graticule/scale chrome have
+  separate modules; the existing `map` exports remain as a compatibility
+  facade.
+- `crates/eew-map-context` owns the versioned, bounded source/style/package
+  manifest admission boundary for future GIS context. It admits only an
+  explicitly allowlisted local format/style pair with exact hashes, CRS/bounds,
+  rights/attribution, provenance, safe relative paths, and caller-selected hard
+  resource ceilings. It performs no file or network I/O; a separate verifier
+  checks exact package size/hash, but no geographic feature is decoded yet. A
+  separate source-inventory contract pins Natural Earth Vector `v5.1.2` commit
+  `f1890d9f152c896d250a77557a5751a93d494776`, five 1:110m GeoJSON inputs,
+  the upstream terms file, per-file hashes, retained attributes, theme-version
+  differences, and deterministic build parameters. No Natural Earth payload or
+  derived context package is committed in this milestone.
+- `crates/eew-backend` owns replay time, verified historical sessions, product
+  state, the revision journal, bounded waveform viewports, and synthetic
+  detector/picker publication through the same ledger a client consumes.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
   SeedLink connection/reconnect primitives, and indexes bounded exact
   StationXML 1.2 channel epochs with explicit calibration support and retained
   project-owned poles/zeros, coefficient, FIR, gain, and decimation stages.
 - `apps/eewd` continuously runs the configured SeedLink capture path when
-  explicitly enabled, and retains a no-connect dry-run mode.
+  explicitly enabled, retains a no-connect dry-run mode, and serves the local
+  authoritative backend used by the console.
+- `apps/eew-console` is the native client projection for deterministic and
+  verified historical playback. Its Products and Stations views render
+  validated station detection and phase-pick products with lifecycle,
+  threshold, input, and picker provenance while refusing unsupported payload
+  schemas. It retains the fitted map camera as presentation-only state and
+  exposes its profile, scale, and typed refusal text accessibly. It does not
+  associate, estimate, warn, or author scientific state.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced
@@ -165,9 +214,25 @@ Historical archive execution is a separate evidence boundary. It accepts only
 records fixed to `historical_scientific_replay`, requires their synthetic
 arrival UTC to equal the decoded complete-record end, sorts equal end instants
 by immutable identity, maps exact end offsets onto a fresh monotonic clock, and
-performs one explicit EOF flush. Its result retains bounded value-free schedule,
-pipeline, global-output, and station-local scientific hashes. It neither
-pretends archive event time is a captured receipt nor fits a latency model.
+performs one explicit EOF flush. Historical-session schema 1 remains readable
+for waveform-only H1 playback. Schema 2 may additionally carry
+`eew.historical-session.expected-stream-registry/1`, whose bounded entries
+explicitly declare full FDSN identity, component group and role, exact metadata
+snapshot and epoch hashes, sample rate and phase, timing basis, and required or
+optional status. Existing schema-1 sessions migrate by copying their verified
+file references into schema 2 and adding those values from the exact admitted
+metadata plus a reviewed geometry assignment; channel suffixes and arrival
+order are not role or dependency sources.
+
+With a valid required-stream registry, the backend uses the ADR-0041 coverage
+watermark and the same downstream detector-input chain as the deadline path.
+It publishes value-free record, decision, barrier, frame, registry,
+configuration, recordization-wait, and component-spread evidence. Missing or
+invalid registry state leaves admitted raw-count viewports usable but disables
+scientific detections with an explicit reason. Product creation remains at or
+after coverage availability even when the retained observation or pick onset is
+earlier. None of this pretends archive event time is a captured receipt, fits a
+latency model, selects a detector threshold, or establishes warning capability.
 
 One exact verified SeedLink capture can be joined to one local StationXML 1.2
 snapshot through the reference CLI. The framing version and metadata retrieval
@@ -531,6 +596,17 @@ The command reports every implemented, partial, unimplemented, externally
 blocked, superseded, and invalid/stale matrix row. It exits nonzero until all
 required software rows are implemented; operational qualification remains a
 separate prospective and independent-review gate.
+
+Verify a separately downloaded copy of the six files named by
+`assets/map-context/natural-earth-v5.1.2/source-inventory.json` with:
+
+```text
+cargo xtask map-context verify-natural-earth --source-dir <directory>
+```
+
+The verifier performs no download. It refuses missing, path-escaped, size-
+mismatched, hash-mismatched, or wrong-snapshot inputs and prints a
+path-free receipt for the exact framed source snapshot.
 
 The underlying Rust checks are:
 

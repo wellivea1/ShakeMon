@@ -16,24 +16,7 @@
 
 use serde::Serialize;
 
-/// How a threshold set was arrived at.
-///
-/// On the record because a threshold tuned on protected data and a threshold
-/// someone guessed are not the same object, and a run that could not tell them
-/// apart could report a tuned result as an untuned one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThresholdBasis {
-    /// Not selected against any data. A placeholder that exists so the state
-    /// machine can be exercised.
-    Unselected,
-    /// Chosen against synthetic fixtures only.
-    Synthetic,
-    /// Chosen against the development corpus, after DSP Gate A.
-    Development,
-    /// Frozen for a protected evaluation.
-    ProtectedFrozen,
-}
+pub use eew_products::detection::ThresholdBasis;
 
 /// Why a detector's state was reset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

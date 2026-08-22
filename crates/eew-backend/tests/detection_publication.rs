@@ -18,8 +18,15 @@ use std::{
 };
 
 use eew_backend::{
-    BackendService, FileReference, HISTORICAL_SESSION_SCHEMA, HistoricalSession, ReferenceKind,
+    BackendService, FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA,
+    HISTORICAL_SESSION_SCHEMA, HistoricalComponentRole, HistoricalExpectedStream,
+    HistoricalExpectedStreamRegistry, HistoricalSession, HistoricalStreamRequirement,
+    HistoricalTimingBasis, ReferenceKind,
 };
+use eew_domain::{
+    EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
+};
+use eew_ingest::{StationXmlLimits, StationXmlSnapshotProvenance, admit_stationxml};
 use eew_protocol::{
     BuildIdentity, COMMAND_SCHEMA, Command, CommandArguments, CommandStatus, CommandType, Limits,
     OpaqueId, PROTOCOL_VERSION, ProducerIdentity, ProductKind, ProtocolTimestamp, Sha256Hex,
@@ -31,6 +38,7 @@ const NETWORK: &str = "XF";
 const STATION: &str = "DET01";
 const LOCATION: &str = "00";
 const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
+const METADATA_CHANNELS: [&str; 4] = ["HHZ", "HHN", "HHE", "BHZ"];
 const RATE_HZ: f64 = 100.0;
 /// 2017-01-10T00:00:00Z, the instant the fixture's records begin.
 const ORIGIN_NANOS: i64 = 1_484_006_400_000_000_000;
@@ -130,11 +138,11 @@ fn channel_object(channel: &str, trace: &[i32]) -> Result<Vec<u8>, Box<dyn Error
 /// canonical output: the correction stage refuses an unregistered chain rather
 /// than inventing one.
 fn metadata_document() -> String {
-    let channels: String = CHANNELS
+    let channels: String = METADATA_CHANNELS
         .iter()
         .map(|channel| {
             let (azimuth, dip) = match *channel {
-                "HHZ" => (0.0, -90.0),
+                "HHZ" | "BHZ" => (0.0, -90.0),
                 "HHN" => (0.0, 0.0),
                 _ => (90.0, 0.0),
             };
@@ -182,7 +190,87 @@ fn metadata_document() -> String {
     )
 }
 
+fn admitted_metadata(
+    metadata: &[u8],
+) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let provenance = StationXmlSnapshotProvenance::new(
+        ProviderId::new("test-provider")?,
+        EndpointId::new("test-endpoint")?,
+        TransportSessionId::new("SESSION:session.detection.publication")?,
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?),
+        "https://example.invalid/test/stationxml",
+    )?;
+    Ok(admit_stationxml(
+        metadata,
+        provenance,
+        StationXmlLimits::default(),
+    )?)
+}
+
+fn expected_stream(
+    snapshot: &eew_ingest::AdmittedStationXmlSnapshot,
+    channel: &str,
+    role: HistoricalComponentRole,
+    requirement: HistoricalStreamRequirement,
+) -> Result<HistoricalExpectedStream, Box<dyn Error>> {
+    let canonical = format!(
+        "FDSN:{NETWORK}_{STATION}_{LOCATION}_{}_{}_{}",
+        &channel[0..1],
+        &channel[1..2],
+        &channel[2..3]
+    );
+    let epochs = snapshot.catalog().epochs_for_source(&canonical);
+    if epochs.len() != 1 {
+        return Err(format!("{canonical} has {} admitted metadata epochs", epochs.len()).into());
+    }
+    Ok(HistoricalExpectedStream {
+        network: NETWORK.to_owned(),
+        station: STATION.to_owned(),
+        location: LOCATION.to_owned(),
+        channel: channel.to_owned(),
+        component_group: format!("{NETWORK}.{STATION}.{LOCATION}.{}", &channel[0..2]),
+        component_role: role,
+        metadata_snapshot_sha256: snapshot.raw_sha256().to_hex(),
+        metadata_epoch_sha256: epochs[0].epoch_sha256().to_hex(),
+        sample_rate_hz: 100,
+        phase_nanos: 0,
+        timing_basis: HistoricalTimingBasis::MiniSeed3Nanosecond,
+        requirement,
+    })
+}
+
+fn expected_stream_registry(
+    metadata: &[u8],
+) -> Result<HistoricalExpectedStreamRegistry, Box<dyn Error>> {
+    let snapshot = admitted_metadata(metadata)?;
+    let mut streams = Vec::new();
+    for (channel, role) in CHANNELS.iter().zip([
+        HistoricalComponentRole::Vertical,
+        HistoricalComponentRole::NorthHorizontal,
+        HistoricalComponentRole::EastHorizontal,
+    ]) {
+        streams.push(expected_stream(
+            &snapshot,
+            channel,
+            role,
+            HistoricalStreamRequirement::Required,
+        )?);
+    }
+    Ok(HistoricalExpectedStreamRegistry {
+        schema_version: HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA.to_owned(),
+        streams,
+    })
+}
+
 fn write_session(scratch: &Scratch, declare_metadata_url: bool) -> Result<PathBuf, Box<dyn Error>> {
+    write_session_with_epoch(scratch, declare_metadata_url, None)
+}
+
+fn write_session_with_epoch(
+    scratch: &Scratch,
+    declare_metadata_url: bool,
+    metadata_epoch_override: Option<&str>,
+) -> Result<PathBuf, Box<dyn Error>> {
     let traces = traces();
     let mut files = Vec::new();
     let mut channels = Vec::new();
@@ -200,6 +288,12 @@ fn write_session(scratch: &Scratch, declare_metadata_url: bool) -> Result<PathBu
         });
     }
     let metadata = metadata_document();
+    let mut expected_stream_registry = expected_stream_registry(metadata.as_bytes())?;
+    if let Some(epoch) = metadata_epoch_override {
+        for stream in &mut expected_stream_registry.streams {
+            stream.metadata_epoch_sha256 = epoch.to_owned();
+        }
+    }
     let metadata_path = scratch.directory.join("station.xml");
     fs::write(&metadata_path, metadata.as_bytes())?;
     files.push(FileReference {
@@ -221,11 +315,26 @@ fn write_session(scratch: &Scratch, declare_metadata_url: bool) -> Result<PathBu
         end_exclusive_unix_nanos: ORIGIN_NANOS + i64::try_from(TOTAL_SECONDS)? * 1_000_000_000,
         channels,
         files,
+        expected_stream_registry: Some(expected_stream_registry),
         external_reference: None,
     };
     let path = scratch.directory.join("session.json");
     fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
     Ok(path)
+}
+
+fn permute_descriptor(path: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(path)?)?;
+    descriptor.channels.reverse();
+    descriptor.files.reverse();
+    descriptor
+        .expected_stream_registry
+        .as_mut()
+        .ok_or("the fixture has no expected-stream registry")?
+        .streams
+        .reverse();
+    fs::write(output, serde_json::to_vec_pretty(&descriptor)?)?;
+    Ok(())
 }
 
 fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
@@ -318,19 +427,33 @@ fn open(service: &mut BackendService, descriptor: &Path) -> Result<String, Box<d
 
 /// Seeks to the end of the session, so everything scheduled has been reached.
 fn seek_to_end(service: &mut BackendService, epoch: &str) -> Result<(), Box<dyn Error>> {
+    seek_to(
+        service,
+        epoch,
+        u64::try_from(TOTAL_SECONDS)? * 1_000_000_000,
+    )
+    .map(|_| ())
+}
+
+fn seek_to(
+    service: &mut BackendService,
+    epoch: &str,
+    position_ns: u64,
+) -> Result<String, Box<dyn Error>> {
+    let command_id = format!("c.seek.{position_ns}");
     let outcome = service.handle(&command_in(
         epoch,
-        "c.seek",
+        &command_id,
         CommandType::Seek,
         CommandArguments {
-            seek_position_ns: Some(u64::try_from(TOTAL_SECONDS)? * 1_000_000_000),
+            seek_position_ns: Some(position_ns),
             ..CommandArguments::default()
         },
     )?)?;
     if outcome.result.status != CommandStatus::Completed {
         return Err(format!("seek was rejected: {:?}", outcome.result).into());
     }
-    Ok(())
+    Ok(service.snapshot().stream_epoch.as_str().to_owned())
 }
 
 fn products_of_kind(service: &BackendService, kind: ProductKind) -> usize {
@@ -340,6 +463,23 @@ fn products_of_kind(service: &BackendService, kind: ProductKind) -> usize {
         .into_iter()
         .filter(|product| product.product_kind == kind)
         .count()
+}
+
+fn scientific_products(service: &BackendService) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut products = service
+        .store()
+        .products()
+        .into_iter()
+        .filter(|product| {
+            matches!(
+                product.product_kind,
+                ProductKind::DetectionObservation | ProductKind::PhasePick
+            )
+        })
+        .map(|product| serde_json::to_string(&product))
+        .collect::<Result<Vec<_>, _>>()?;
+    products.sort();
+    Ok(products)
 }
 
 #[test]
@@ -357,6 +497,21 @@ fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), B
         "the session's metadata did not admit: {:?}",
         summary.metadata_refusals
     );
+    assert!(summary.scientific_path_available);
+    assert_eq!(
+        summary.runner_identity,
+        eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY
+    );
+    assert_eq!(summary.records_admitted, 90);
+    assert_eq!(summary.records_refused, 0);
+    assert_eq!(summary.required_streams, 3);
+    assert_eq!(summary.optional_streams, 0);
+    assert!(summary.descriptor_registry_sha256.is_some());
+    assert!(summary.coverage_registry_sha256.is_some());
+    assert!(summary.schedule_sha256.is_some());
+    assert!(summary.windows_decided > 0);
+    assert!(summary.coverage_ready_windows > 0);
+    assert!(!summary.warning_capability);
     assert_eq!(
         summary.records_normalized, 90,
         "three channels, thirty seconds"
@@ -372,14 +527,101 @@ fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), B
         summary.candidates > 0,
         "a clear arrival produced no candidate"
     );
+    let session = service
+        .store()
+        .products()
+        .into_iter()
+        .find(|product| product.product_kind == ProductKind::HistoricalSession)
+        .ok_or("the open session was not published")?;
+    assert_eq!(
+        session.payload["scientific_run"]["runner_identity"].as_str(),
+        Some(eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY)
+    );
+    assert_eq!(
+        session.payload["scientific_run"]["coverage_registry_sha256"].as_str(),
+        summary.coverage_registry_sha256.as_deref()
+    );
+    assert!(
+        !serde_json::to_string(&session.payload)?
+            .contains(&scratch.directory.display().to_string()),
+        "the published scientific summary leaked its local fixture path"
+    );
     Ok(())
 }
 
 #[test]
-fn detections_are_released_where_they_happened_not_when_the_session_opened()
+fn descriptor_and_file_permutations_do_not_change_the_scientific_run() -> Result<(), Box<dyn Error>>
+{
+    let scratch = Scratch::new("eew-detection-publication-permutation")?;
+    let forward = write_session(&scratch, true)?;
+    let reversed = scratch.directory.join("session-reversed.json");
+    permute_descriptor(&forward, &reversed)?;
+
+    let mut first = service()?;
+    let first_epoch = open(&mut first, &forward)?;
+    let mut second = service()?;
+    let second_epoch = open(&mut second, &reversed)?;
+    assert_eq!(first.detection_summary(), second.detection_summary());
+
+    seek_to_end(&mut first, &first_epoch)?;
+    seek_to_end(&mut second, &second_epoch)?;
+    assert_eq!(scientific_products(&first)?, scientific_products(&second)?);
+    Ok(())
+}
+
+#[test]
+fn a_declared_optional_stream_remains_raw_only_and_is_not_unregistered()
 -> Result<(), Box<dyn Error>> {
-    // The reason they are scheduled rather than published at open. A replay
-    // that showed every arrival at position zero would be a list, not a replay.
+    let scratch = Scratch::new("eew-detection-publication-optional")?;
+    let base = write_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&base)?)?;
+
+    let bytes = channel_object("BHZ", &traces()[0])?;
+    let path = scratch.directory.join("BHZ.ms");
+    fs::write(&path, &bytes)?;
+    let canonical = format!("FDSN:{NETWORK}_{STATION}_{LOCATION}_B_H_Z");
+    descriptor.channels.push(canonical.clone());
+    descriptor.files.push(FileReference {
+        kind: ReferenceKind::WaveformObject,
+        path,
+        sha256: hex(&Sha256::digest(&bytes)),
+        canonical_source: Some(canonical),
+    });
+    let snapshot = admitted_metadata(metadata_document().as_bytes())?;
+    descriptor
+        .expected_stream_registry
+        .as_mut()
+        .ok_or("the fixture has no registry")?
+        .streams
+        .push(expected_stream(
+            &snapshot,
+            "BHZ",
+            HistoricalComponentRole::Vertical,
+            HistoricalStreamRequirement::Optional,
+        )?);
+    let optional = scratch.directory.join("session-optional.json");
+    fs::write(&optional, serde_json::to_vec_pretty(&descriptor)?)?;
+
+    let mut service = service()?;
+    open(&mut service, &optional)?;
+    let summary = service
+        .detection_summary()
+        .ok_or("the session opened without a scientific summary")?;
+    assert!(summary.scientific_path_available);
+    assert_eq!(summary.records_admitted, 120);
+    assert_eq!(summary.records_normalized, 120);
+    assert_eq!(summary.optional_streams, 1);
+    assert_eq!(summary.optional_records_ignored, 30);
+    assert_eq!(summary.unregistered_records, 0);
+    Ok(())
+}
+
+#[test]
+fn detections_are_not_released_before_the_records_that_created_them() -> Result<(), Box<dyn Error>>
+{
+    // The observation time is earlier than the complete record availability.
+    // The payload retains that observation time, but the product cannot exist
+    // until the coverage-decided frame has been processed.
     let scratch = Scratch::new("eew-detection-publication-schedule")?;
     let descriptor = write_session(&scratch, true)?;
     let mut service = service()?;
@@ -391,7 +633,18 @@ fn detections_are_released_where_they_happened_not_when_the_session_opened()
         "a detection from second {QUIET_SECONDS} was published at position zero"
     );
 
-    // Seek past the arrival.
+    let epoch = seek_to(
+        &mut service,
+        &epoch,
+        u64::try_from(QUIET_SECONDS)? * 1_000_000_000 + 500_000_000,
+    )?;
+    assert_eq!(
+        products_of_kind(&service, ProductKind::DetectionObservation),
+        0,
+        "a detection was published before its complete record was available"
+    );
+
+    // Seek past the recordization boundary.
     seek_to_end(&mut service, &epoch)?;
     let after_seek = products_of_kind(&service, ProductKind::DetectionObservation);
     assert!(
@@ -415,6 +668,10 @@ fn a_published_detection_carries_its_lineage_and_claims_nothing() -> Result<(), 
         .find(|product| product.product_kind == ProductKind::DetectionObservation)
         .ok_or("no detection was published")?;
     detection.validate()?;
+    assert!(
+        detection.created_utc > detection.effective_utc,
+        "product creation was relabeled as the earlier sample crossing"
+    );
     assert!(
         !detection.lineage.is_empty(),
         "a detection reached a client with no lineage"
@@ -447,6 +704,8 @@ fn a_session_without_declared_metadata_provenance_opens_and_says_why_it_detected
         .ok_or("the session opened without a detection summary")?;
     assert_eq!(summary.candidates, 0);
     assert_eq!(summary.frames_emitted, 0);
+    assert!(!summary.scientific_path_available);
+    assert!(summary.scientific_path_unavailable_reason.is_some());
     assert!(
         !summary.metadata_refusals.is_empty(),
         "no detections and no stated reason"
@@ -459,6 +718,110 @@ fn a_session_without_declared_metadata_provenance_opens_and_says_why_it_detected
     assert!(
         products_of_kind(&service, ProductKind::HistoricalSession) > 0,
         "the session did not open"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_epoch_mismatch_is_published_as_a_barrier_not_as_no_detection() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-detection-publication-epoch-barrier")?;
+    let descriptor = write_session_with_epoch(&scratch, true, Some(&"09".repeat(32)))?;
+    let mut service = service()?;
+    open(&mut service, &descriptor)?;
+
+    let summary = service
+        .detection_summary()
+        .ok_or("the session opened without a detection summary")?;
+    assert!(
+        summary.scientific_path_available,
+        "the valid registry should run even though its records disagree"
+    );
+    assert_eq!(summary.frames_available, 0);
+    assert_eq!(summary.candidates, 0);
+    assert!(
+        summary
+            .barrier_reasons
+            .iter()
+            .any(|reason| reason.reason == "metadata_epoch_changed" && reason.count > 0)
+    );
+    assert!(
+        products_of_kind(&service, ProductKind::HistoricalSession) > 0,
+        "the mismatch incorrectly refused raw playback"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_role_that_disagrees_with_exact_metadata_keeps_raw_playback_and_disables_science()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-detection-publication-role-mismatch")?;
+    let valid = write_session(&scratch, true)?;
+    let mismatched = scratch.directory.join("session-role-mismatch.json");
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&valid)?)?;
+    let streams = &mut descriptor
+        .expected_stream_registry
+        .as_mut()
+        .ok_or("the fixture has no declared stream registry")?
+        .streams;
+    for stream in streams {
+        stream.component_role = match stream.channel.as_str() {
+            "HHZ" => HistoricalComponentRole::EastHorizontal,
+            "HHE" => HistoricalComponentRole::Vertical,
+            _ => stream.component_role,
+        };
+    }
+    fs::write(&mismatched, serde_json::to_vec_pretty(&descriptor)?)?;
+
+    let mut service = service()?;
+    open(&mut service, &mismatched)?;
+    let summary = service
+        .detection_summary()
+        .ok_or("the session opened without a scientific summary")?;
+    assert!(!summary.scientific_path_available);
+    assert!(
+        summary
+            .scientific_path_unavailable_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("exact metadata epoch"))
+    );
+    assert_eq!(summary.candidates, 0);
+    assert!(
+        products_of_kind(&service, ProductKind::HistoricalSession) > 0,
+        "the false role declaration incorrectly refused raw playback"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_invalid_registry_keeps_raw_playback_and_disables_science() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-detection-publication-invalid-registry")?;
+    let valid = write_session(&scratch, true)?;
+    let invalid = scratch.directory.join("session-invalid-registry.json");
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&valid)?)?;
+    descriptor
+        .expected_stream_registry
+        .as_mut()
+        .and_then(|registry| registry.streams.first_mut())
+        .ok_or("the fixture has no declared stream")?
+        .component_group = "XF.WRONG.00.HH".to_owned();
+    fs::write(&invalid, serde_json::to_vec_pretty(&descriptor)?)?;
+
+    let mut service = service()?;
+    open(&mut service, &invalid)?;
+    let summary = service
+        .detection_summary()
+        .ok_or("the session opened without a scientific summary")?;
+    assert!(!summary.scientific_path_available);
+    assert!(
+        summary
+            .scientific_path_unavailable_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("component group"))
+    );
+    assert_eq!(summary.candidates, 0);
+    assert!(
+        products_of_kind(&service, ProductKind::HistoricalSession) > 0,
+        "the invalid scientific registry incorrectly refused raw playback"
     );
     Ok(())
 }
