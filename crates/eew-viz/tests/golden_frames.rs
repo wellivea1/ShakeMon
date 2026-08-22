@@ -50,11 +50,10 @@ use eew_products::{
 use eew_viz::{
     camera::DisplayTransform,
     color::Rgb,
+    contours::{push_arrival_band, push_arrival_front},
+    fields::{FieldOptions, push_ground_motion_grid},
     layout::Rect,
-    map::{
-        FieldOptions, push_arrival_band, push_arrival_front, push_ground_motion_grid, push_rupture,
-        push_stations,
-    },
+    marks::{push_rupture, push_stations},
     ramp::Measure,
     raster::{Frame, Scene, rasterize},
     tokens::neutral,

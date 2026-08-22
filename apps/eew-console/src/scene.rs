@@ -11,13 +11,13 @@
 use eew_products::arrival::Phase;
 use eew_viz::{
     camera::{CameraError, DisplayProjectionProfile, DisplayTransform, MapCameraState},
+    chrome::{ScaleBar, push_graticule, push_scale_bar},
+    contours::{push_arrival_band, push_arrival_front},
+    fields::{FieldOptions, push_ground_motion_grid},
     inspect::{Hold, Inspection, Subject, probe},
     layers::{Layer, LayerSet},
     layout::Rect,
-    map::{
-        FieldOptions, ScaleBar, push_arrival_band, push_arrival_front, push_graticule,
-        push_ground_motion_grid, push_pin, push_rupture, push_scale_bar, push_stations,
-    },
+    marks::{push_pin, push_rupture, push_stations},
     ramp::Measure,
     raster::{Point, Scene},
     tokens::neutral,

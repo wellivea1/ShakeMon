@@ -19,13 +19,13 @@ use eew_products::{
 };
 use eew_viz::{
     camera::DisplayTransform,
+    chrome::{SCALE_TICK_PX, ScaleBar, graticule_lines},
     format,
     inspect::{CellValue, Inspection, ProductRow, StationRow, compass},
     keymap::{Action, Group, bindings_in},
     layers::{Basis, Layer, LayerSet},
     layout::rhythm,
     legend::{Legend, Surface},
-    map::{SCALE_TICK_PX, ScaleBar, graticule_lines},
     ramp::Measure,
     tokens::{neutral, status},
 };
@@ -1141,7 +1141,7 @@ pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
 
 /// Labels the graticule at the map's edges, section 6.4.
 ///
-/// The lines come from `map::graticule_lines`, the same list the scene draws
+/// The lines come from `chrome::graticule_lines`, the same list the scene draws
 /// from, so a label can never name a parallel the map did not draw.
 ///
 /// `reserved_right` is the width kept clear at the top right for the product
