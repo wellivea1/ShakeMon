@@ -13,6 +13,7 @@ eew-capture.workspace = true
 eew-core.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
+eew-map-context.workspace = true
 eew-protocol.workspace = true
 hex.workspace = true
 httparse.workspace = true
