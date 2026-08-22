@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::DomainError;
 
@@ -17,6 +17,16 @@ const MIN_SUPPORTED_METADATA_UTC_NANOS: i64 = -2_208_988_800_000_000_000;
 /// An external UTC/event timestamp represented as Unix-epoch nanoseconds.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct UtcTimestamp(i64);
+
+impl<'de> Deserialize<'de> for UtcTimestamp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = i64::deserialize(deserializer)?;
+        Self::from_unix_nanos(value).map_err(D::Error::custom)
+    }
+}
 
 impl UtcTimestamp {
     /// Validates a UTC timestamp from 1970-01-01 through 2100-01-01 inclusive.
@@ -105,6 +115,15 @@ impl ServerReceiptTimestamp {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct MonotonicTimestamp(u64);
 
+impl<'de> Deserialize<'de> for MonotonicTimestamp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Self::from_nanos(u64::deserialize(deserializer)?))
+    }
+}
+
 impl MonotonicTimestamp {
     /// Constructs a monotonic timestamp relative to its owning process clock.
     #[must_use]
@@ -164,6 +183,18 @@ impl DataAge {
 #[cfg(test)]
 mod tests {
     use super::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+
+    #[test]
+    fn timestamp_readers_preserve_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let utc: UtcTimestamp = serde_json::from_str("123")?;
+        let monotonic: MonotonicTimestamp = serde_json::from_str("456")?;
+        assert_eq!(utc.unix_nanos(), 123);
+        assert_eq!(monotonic.nanos(), 456);
+
+        assert!(serde_json::from_str::<UtcTimestamp>("-1").is_err());
+        assert!(serde_json::from_str::<MonotonicTimestamp>("-1").is_err());
+        Ok(())
+    }
 
     #[test]
     fn monotonic_duration_rejects_reverse_order() {

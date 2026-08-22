@@ -1,28 +1,38 @@
 //! The waveform surface: stacked component traces on one shared time axis.
 //!
 //! A serious instrument display rather than a decorative sparkline. What that
-//! means concretely is that four things are always visible and never inferred:
+//! means concretely is that five things are always visible and never inferred:
 //! which channel a trace is, what its values are in, where it has no data, and
-//! where the replay cursor is. A trace missing any of those is a picture a
-//! reader has to guess at.
+//! where the replay cursor and station-product evidence times are. A trace
+//! missing any of those is a picture a reader has to guess at.
 //!
 //! Everything drawn here came from a backend viewport. The console does not
 //! resample, interpolate across a gap, or convert units — it draws what it was
-//! sent, at the resolution it asked for, and says what that was.
+//! sent, at the resolution it asked for, and says what that was. Candidate and
+//! pick marks are placed only on exact schema-2 contributing-source identities;
+//! no station, suffix, component, or display-order inference is permitted.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use eew_backend::{Reduction, WaveformViewport};
+use eew_products::{
+    detection::{DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, ThresholdBasis},
+    phase_pick::{OnsetUncertainty, PhaseFamily, PhasePick, PickState},
+};
 use eew_viz::{
     layout::Rect,
     raster::{Command, Point, Scene},
-    tokens::{neutral, status},
+    tokens::{map, neutral, status},
 };
+
+use crate::projection::StationProduct;
 
 /// Height of one component's trace lane.
 const LANE_H: f32 = 96.0;
 /// Gap between lanes.
 const LANE_GAP: f32 = 8.0;
 /// Width reserved at the left for the channel label and units.
-const LABEL_W: f32 = 132.0;
+const LABEL_W: f32 = 196.0;
 
 /// Converts a viewport dimension into a whole pixel count.
 #[expect(
@@ -78,6 +88,498 @@ pub struct Trace<'a> {
     pub viewport: &'a WaveformViewport,
 }
 
+/// Why a current station product could not be placed on an exact waveform
+/// lane.
+///
+/// These are presentation refusals, not scientific failures. The product
+/// remains inspectable in Products and Stations; the waveform view simply
+/// declines to invent the missing join.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MarkerNotice {
+    /// Candidate schema 1 did not retain exact contributing channels.
+    ExactSourcesUnavailable { candidate_id: String },
+    /// A pick names no candidate in the current client state.
+    PickCandidateUnavailable {
+        pick_id: String,
+        candidate_id: String,
+    },
+    /// More than one current candidate has the identity named by a pick.
+    PickCandidateAmbiguous {
+        pick_id: String,
+        candidate_id: String,
+        candidate_count: usize,
+    },
+}
+
+/// What one exact waveform-lane marker means.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MarkerKind {
+    /// A detector's retained first threshold crossing.
+    Detection {
+        threshold_basis: Option<ThresholdBasis>,
+    },
+    /// A station-local pick onset, never an event association.
+    Pick {
+        family: PhaseFamily,
+        state: PickState,
+        uncertainty: OnsetUncertainty,
+        threshold_basis: Option<ThresholdBasis>,
+    },
+}
+
+/// One station product projected onto one explicitly contributing channel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaveformMarker {
+    /// Exact canonical source copied from candidate schema 2.
+    pub canonical_source: String,
+    /// Retained evidence time: first crossing or pick onset.
+    pub evidence_unix_nanos: i64,
+    /// Envelope creation time: when the product became publishable. A replay
+    /// cursor before this instant cannot display the marker even when a stale
+    /// client snapshot still contains it.
+    pub available_unix_nanos: i64,
+    /// Stable protocol product identity, distinct from payload observation
+    /// identity and used when counting current products.
+    pub product_id: String,
+    /// Stable station-candidate identity used for the only permitted join.
+    pub candidate_id: String,
+    /// Candidate or pick identity shown by the textual equivalent.
+    pub record_id: String,
+    /// Whether the source payload says it is experimental.
+    pub experimental: bool,
+    pub kind: MarkerKind,
+}
+
+impl WaveformMarker {
+    fn rank(&self) -> u8 {
+        match self.kind {
+            MarkerKind::Detection { .. } => 0,
+            MarkerKind::Pick { .. } => 1,
+        }
+    }
+
+    fn threshold_basis(&self) -> Option<ThresholdBasis> {
+        match self.kind {
+            MarkerKind::Detection { threshold_basis }
+            | MarkerKind::Pick {
+                threshold_basis, ..
+            } => threshold_basis,
+        }
+    }
+}
+
+/// Exact markers plus every join the console refused to guess.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MarkerProjection {
+    markers: Vec<WaveformMarker>,
+    notices: Vec<MarkerNotice>,
+}
+
+impl MarkerProjection {
+    /// Current products whose lane join was withheld.
+    #[must_use]
+    pub fn notices(&self) -> &[MarkerNotice] {
+        &self.notices
+    }
+
+    /// Exact markers visible on one trace at one replay cursor.
+    #[must_use]
+    pub fn visible_for<'a>(
+        &'a self,
+        trace: &Trace<'_>,
+        cursor_unix_nanos: Option<i64>,
+    ) -> Vec<&'a WaveformMarker> {
+        self.markers
+            .iter()
+            .filter(|marker| marker_is_on_trace(marker, trace))
+            .filter(|marker| {
+                cursor_unix_nanos.is_none_or(|cursor| marker.available_unix_nanos <= cursor)
+            })
+            .collect()
+    }
+}
+
+/// Projects current detections and picks onto exact schema-2 contributor
+/// identities.
+///
+/// No fallback uses `canonical_source`, component suffixes, station identity,
+/// or arrival order. A pick must name exactly one current candidate, and that
+/// candidate must carry the current schema's exact contributor list.
+#[must_use]
+pub fn project_markers(
+    detections: &[StationProduct<DetectionCandidate>],
+    picks: &[StationProduct<PhasePick>],
+) -> MarkerProjection {
+    let mut projection = MarkerProjection::default();
+    let mut candidates: BTreeMap<&str, Vec<&StationProduct<DetectionCandidate>>> = BTreeMap::new();
+
+    for detection in detections {
+        let candidate = &detection.payload;
+        candidates
+            .entry(candidate.candidate_id.as_str())
+            .or_default()
+            .push(detection);
+
+        let Some(sources) = exact_sources(candidate) else {
+            projection
+                .notices
+                .push(MarkerNotice::ExactSourcesUnavailable {
+                    candidate_id: candidate.candidate_id.clone(),
+                });
+            continue;
+        };
+        for source in sources {
+            projection.markers.push(WaveformMarker {
+                canonical_source: source.to_owned(),
+                evidence_unix_nanos: candidate.first_crossing_utc.unix_nanos(),
+                available_unix_nanos: detection.created_utc.utc().unix_nanos(),
+                product_id: detection.product_id.as_str().to_owned(),
+                candidate_id: candidate.candidate_id.clone(),
+                record_id: candidate.candidate_id.clone(),
+                experimental: candidate.experimental,
+                kind: MarkerKind::Detection {
+                    threshold_basis: candidate.detector.threshold_basis,
+                },
+            });
+        }
+    }
+
+    for product in picks {
+        let pick = &product.payload;
+        let Some(matching) = candidates.get(pick.candidate_id.as_str()) else {
+            projection
+                .notices
+                .push(MarkerNotice::PickCandidateUnavailable {
+                    pick_id: pick.pick_id.clone(),
+                    candidate_id: pick.candidate_id.clone(),
+                });
+            continue;
+        };
+        let [candidate] = matching.as_slice() else {
+            projection
+                .notices
+                .push(MarkerNotice::PickCandidateAmbiguous {
+                    pick_id: pick.pick_id.clone(),
+                    candidate_id: pick.candidate_id.clone(),
+                    candidate_count: matching.len(),
+                });
+            continue;
+        };
+        let Some(sources) = exact_sources(&candidate.payload) else {
+            projection
+                .notices
+                .push(MarkerNotice::ExactSourcesUnavailable {
+                    candidate_id: pick.candidate_id.clone(),
+                });
+            continue;
+        };
+        for source in sources {
+            projection.markers.push(WaveformMarker {
+                canonical_source: source.to_owned(),
+                evidence_unix_nanos: pick.onset_utc.unix_nanos(),
+                available_unix_nanos: product.created_utc.utc().unix_nanos(),
+                product_id: product.product_id.as_str().to_owned(),
+                candidate_id: pick.candidate_id.clone(),
+                record_id: pick.pick_id.clone(),
+                experimental: pick.experimental,
+                kind: MarkerKind::Pick {
+                    family: pick.family,
+                    state: pick.state,
+                    uncertainty: pick.uncertainty,
+                    threshold_basis: pick.picker.threshold_basis,
+                },
+            });
+        }
+    }
+
+    projection.markers.sort_by(|left, right| {
+        (
+            &left.canonical_source,
+            left.evidence_unix_nanos,
+            left.rank(),
+            &left.product_id,
+            &left.record_id,
+        )
+            .cmp(&(
+                &right.canonical_source,
+                right.evidence_unix_nanos,
+                right.rank(),
+                &right.product_id,
+                &right.record_id,
+            ))
+    });
+    projection
+        .notices
+        .sort_by(|left, right| notice_key(left).cmp(&notice_key(right)));
+    projection
+}
+
+fn exact_sources(candidate: &DetectionCandidate) -> Option<BTreeSet<&str>> {
+    (candidate.schema_version == DETECTION_CANDIDATE_SCHEMA
+        && !candidate.stream.contributing_sources.is_empty())
+    .then(|| {
+        candidate
+            .stream
+            .contributing_sources
+            .iter()
+            .map(String::as_str)
+            .collect()
+    })
+}
+
+fn notice_key(notice: &MarkerNotice) -> (&str, &str, usize) {
+    match notice {
+        MarkerNotice::ExactSourcesUnavailable { candidate_id } => {
+            (candidate_id.as_str(), "exact", 0)
+        }
+        MarkerNotice::PickCandidateUnavailable {
+            pick_id,
+            candidate_id,
+        } => (candidate_id.as_str(), pick_id.as_str(), 0),
+        MarkerNotice::PickCandidateAmbiguous {
+            pick_id,
+            candidate_id,
+            candidate_count,
+        } => (candidate_id.as_str(), pick_id.as_str(), *candidate_count),
+    }
+}
+
+/// Visible explanation of the marker grammar and current replay scope.
+#[must_use]
+pub fn marker_status_text(
+    projection: &MarkerProjection,
+    traces: &[Trace<'_>],
+    cursor_unix_nanos: Option<i64>,
+) -> String {
+    let mut lane_marks = 0_usize;
+    let mut future_marks = 0_usize;
+    let mut records = BTreeSet::new();
+    let mut bases = BTreeSet::new();
+    let mut all_experimental = true;
+
+    for trace in traces {
+        for marker in projection
+            .markers
+            .iter()
+            .filter(|marker| marker_is_on_trace(marker, trace))
+        {
+            if cursor_unix_nanos.is_some_and(|cursor| marker.available_unix_nanos > cursor) {
+                future_marks += 1;
+                continue;
+            }
+            lane_marks += 1;
+            records.insert(marker.product_id.as_str());
+            bases.insert(threshold_basis_label(marker.threshold_basis()));
+            all_experimental &= marker.experimental;
+        }
+    }
+
+    let mut status = if lane_marks == 0 {
+        "No exact station marker is available in these lanes at this replay position.".to_owned()
+    } else {
+        format!(
+            "{lane_marks} exact lane mark(s) from {} current station product(s).",
+            records.len()
+        )
+    };
+    if future_marks > 0 {
+        status.push_str(&format!(
+            " {future_marks} lane mark(s) withheld until their backend publication time."
+        ));
+    }
+    if !projection.notices.is_empty() {
+        status.push_str(&format!(
+            " {} current product mapping(s) withheld because an exact contributor/candidate join is unavailable or ambiguous.",
+            projection.notices.len()
+        ));
+    }
+    if !bases.is_empty() {
+        status.push_str(" Threshold basis: ");
+        status.push_str(&bases.into_iter().collect::<Vec<_>>().join(", "));
+        status.push('.');
+    }
+    if lane_marks > 0 && all_experimental {
+        status.push_str(" Experimental station observations.");
+    } else {
+        status.push_str(" Station observations.");
+    }
+    status.push_str(
+        " No event association. No warning capability. Dashed line = detector first crossing; P triangle, S diamond, or indeterminate bar = pick onset; bracket = numeric onset uncertainty. Exact contributing-source match only.",
+    );
+    status
+}
+
+/// Complete textual equivalent of one waveform lane and its currently visible
+/// markers.
+#[must_use]
+pub fn lane_accessible_label(
+    trace: &Trace<'_>,
+    projection: &MarkerProjection,
+    cursor_unix_nanos: Option<i64>,
+) -> String {
+    let units = trace.viewport.units.as_deref().unwrap_or("unknown units");
+    let reduction = match trace.viewport.reduction {
+        Reduction::ExactSamples => "exact samples",
+        Reduction::MinMaxEnvelope => "min/max envelope",
+    };
+    let mut label = format!(
+        "Waveform {}. {units}; {reduction}; {} gap(s).",
+        trace.canonical_source,
+        trace.viewport.gaps.len()
+    );
+    let visible = projection.visible_for(trace, cursor_unix_nanos);
+    if visible.is_empty() {
+        label.push_str(
+            " No exact detection or phase-pick marker is visible at this replay position.",
+        );
+    }
+    for marker in visible {
+        label.push(' ');
+        match marker.kind {
+            MarkerKind::Detection { threshold_basis } => {
+                label.push_str(&format!(
+                    "Detection product {}; candidate {}; first crossing {}; available {}; threshold basis {}.",
+                    marker.product_id,
+                    marker.record_id,
+                    utc_label(marker.evidence_unix_nanos),
+                    utc_label(marker.available_unix_nanos),
+                    threshold_basis_label(threshold_basis)
+                ));
+            }
+            MarkerKind::Pick {
+                family,
+                state,
+                uncertainty,
+                threshold_basis,
+            } => {
+                label.push_str(&format!(
+                    "{} {} pick product {}; pick {}; candidate {}; onset {}; uncertainty {}; available {}; threshold basis {}.",
+                    pick_state_label(state),
+                    phase_label(family),
+                    marker.product_id,
+                    marker.record_id,
+                    marker.candidate_id,
+                    utc_label(marker.evidence_unix_nanos),
+                    uncertainty_label(uncertainty),
+                    utc_label(marker.available_unix_nanos),
+                    threshold_basis_label(threshold_basis)
+                ));
+            }
+        }
+    }
+    label.push_str(" Station observations; no event association; no warning capability.");
+    label
+}
+
+/// Registers one selectable, named widget per painted lane.
+///
+/// The trace itself is painter output and emits no accessibility node. Keeping
+/// this interaction beside the marker projection makes the visible lane and
+/// its textual equivalent consume the same exact mapping.
+pub fn interact_lanes(
+    ui: &mut egui::Ui,
+    available: egui::Rect,
+    traces: &[Trace<'_>],
+    projection: &MarkerProjection,
+    cursor_unix_nanos: Option<i64>,
+    selected_channel: &mut Option<String>,
+) -> Option<egui::Rect> {
+    let status = marker_status_text(projection, traces, cursor_unix_nanos);
+    let canvas = ui.allocate_rect(available, egui::Sense::hover());
+    canvas.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            format!("Waveform viewport. {status}"),
+        )
+    });
+    let mut focused = None;
+    for (index, trace) in traces.iter().enumerate() {
+        let lane_rect = egui::Rect::from_min_size(
+            egui::pos2(available.min.x, available.min.y + lane_top(index)),
+            egui::vec2(available.width(), lane_height()),
+        );
+        let selected = selected_channel.as_deref() == Some(trace.canonical_source);
+        let response = ui.interact(
+            lane_rect,
+            ui.id().with(("waveform-lane", trace.canonical_source)),
+            egui::Sense::click(),
+        );
+        let accessible = lane_accessible_label(trace, projection, cursor_unix_nanos);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                selected,
+                accessible.clone(),
+            )
+        });
+        if response.clicked() {
+            response.request_focus();
+            *selected_channel = Some(trace.canonical_source.to_owned());
+        }
+        if response.has_focus() {
+            focused = Some(lane_rect);
+        }
+    }
+    focused
+}
+
+fn marker_is_on_trace(marker: &WaveformMarker, trace: &Trace<'_>) -> bool {
+    marker.canonical_source == trace.canonical_source
+        && marker.evidence_unix_nanos >= trace.viewport.requested_start_unix_nanos
+        && marker.evidence_unix_nanos < trace.viewport.requested_end_exclusive_unix_nanos
+}
+
+fn utc_label(unix_nanos: i64) -> String {
+    eew_domain::UtcTimestamp::from_unix_nanos(unix_nanos).map_or_else(
+        |_| format!("UTC nanoseconds {unix_nanos}"),
+        |timestamp| eew_protocol::ProtocolTimestamp::from_utc(timestamp).to_string(),
+    )
+}
+
+const fn threshold_basis_label(basis: Option<ThresholdBasis>) -> &'static str {
+    match basis {
+        Some(ThresholdBasis::Unselected) => "unselected",
+        Some(ThresholdBasis::Synthetic) => "synthetic",
+        Some(ThresholdBasis::Development) => "development",
+        Some(ThresholdBasis::ProtectedFrozen) => "protected frozen",
+        None => "unavailable in payload schema",
+    }
+}
+
+const fn phase_label(family: PhaseFamily) -> &'static str {
+    match family {
+        PhaseFamily::P => "P-family",
+        PhaseFamily::S => "S-family",
+        PhaseFamily::Indeterminate => "indeterminate-phase",
+    }
+}
+
+const fn pick_state_label(state: PickState) -> &'static str {
+    match state {
+        PickState::Preliminary => "Preliminary",
+        PickState::Refined => "Refined",
+        PickState::Retracted => "Retracted",
+        PickState::Expired => "Expired",
+    }
+}
+
+fn uncertainty_label(uncertainty: OnsetUncertainty) -> String {
+    match uncertainty {
+        OnsetUncertainty::StandardDeviationSeconds { seconds } => {
+            format!("standard deviation {seconds:.6} seconds")
+        }
+        OnsetUncertainty::IntervalSeconds { earlier, later } => {
+            format!("minus {earlier:.6}, plus {later:.6} seconds")
+        }
+        OnsetUncertainty::Categorical { quality } => {
+            format!("categorical {}", format!("{quality:?}").to_lowercase())
+        }
+        OnsetUncertainty::Unavailable => "unavailable".to_owned(),
+    }
+}
+
 /// Builds the waveform scene.
 ///
 /// `cursor_unix_nanos` is the backend's replay position. It is drawn only when
@@ -86,6 +588,7 @@ pub struct Trace<'a> {
 #[must_use]
 pub fn build(
     traces: &[Trace<'_>],
+    markers: &MarkerProjection,
     viewport: Rect,
     cursor_unix_nanos: Option<i64>,
     selected: Option<&str>,
@@ -127,6 +630,7 @@ pub fn build(
             top: viewport.y + (LANE_H + LANE_GAP) * as_f32(ratio_usize(index)),
             height: LANE_H,
         };
+        let visible_markers = markers.visible_for(trace, cursor_unix_nanos);
 
         // The lane's own background, so a lane with no data is visibly a lane
         // rather than empty canvas. A selected lane is lifted rather than
@@ -182,6 +686,13 @@ pub fn build(
             }
         }
 
+        // Numeric pick uncertainty is a bounded interval, not a thicker onset
+        // line. Paint its quiet band below the trace, then its bracket after
+        // the trace so both the evidence and the interval remain legible.
+        for marker in &visible_markers {
+            push_uncertainty_band(&mut scene, &lane, trace.viewport, marker, &x_for);
+        }
+
         let (minimum, maximum) = extremes(trace.viewport);
         match trace.viewport.reduction {
             Reduction::ExactSamples => {
@@ -220,6 +731,11 @@ pub fn build(
                 }
             }
         }
+
+        for marker in &visible_markers {
+            push_uncertainty_bracket(&mut scene, &lane, trace.viewport, marker, &x_for);
+            push_marker(&mut scene, &lane, marker, &x_for);
+        }
     }
 
     // The cursor last, over every lane, and only where it belongs.
@@ -240,6 +756,212 @@ pub fn build(
     scene
 }
 
+fn push_uncertainty_band(
+    scene: &mut Scene,
+    lane: &Lane,
+    viewport: &WaveformViewport,
+    marker: &WaveformMarker,
+    x_for: &impl Fn(i64) -> f32,
+) {
+    let Some((start, end)) = uncertainty_bounds(marker) else {
+        return;
+    };
+    let start = start.max(viewport.requested_start_unix_nanos);
+    let end = end.min(viewport.requested_end_exclusive_unix_nanos);
+    if end <= start {
+        return;
+    }
+    let left = x_for(start);
+    let right = x_for(end);
+    if right <= left {
+        return;
+    }
+    scene.push(Command::FilledRect {
+        x: left,
+        y: lane.top,
+        width: right - left,
+        height: lane.height,
+        colour: marker_colour(marker),
+        alpha: 0.14,
+    });
+}
+
+fn push_uncertainty_bracket(
+    scene: &mut Scene,
+    lane: &Lane,
+    viewport: &WaveformViewport,
+    marker: &WaveformMarker,
+    x_for: &impl Fn(i64) -> f32,
+) {
+    let Some((start, end)) = uncertainty_bounds(marker) else {
+        return;
+    };
+    let start = start.max(viewport.requested_start_unix_nanos);
+    let end = end.min(viewport.requested_end_exclusive_unix_nanos);
+    if end <= start {
+        return;
+    }
+    let left = x_for(start);
+    let right = x_for(end);
+    if right <= left {
+        return;
+    }
+    let bottom = lane.top + lane.height - 4.0;
+    scene.push_cased_polyline(
+        vec![
+            Point::new(left, bottom - 5.0),
+            Point::new(left, bottom),
+            Point::new(right, bottom),
+            Point::new(right, bottom - 5.0),
+        ],
+        marker_colour(marker),
+        neutral::CANVAS,
+        None,
+    );
+}
+
+fn push_marker(
+    scene: &mut Scene,
+    lane: &Lane,
+    marker: &WaveformMarker,
+    x_for: &impl Fn(i64) -> f32,
+) {
+    let x = x_for(marker.evidence_unix_nanos);
+    match marker.kind {
+        MarkerKind::Detection { .. } => {
+            scene.push_cased_polyline(
+                vec![
+                    Point::new(x, lane.top + 3.0),
+                    Point::new(x, lane.top + lane.height - 3.0),
+                ],
+                status::INFO,
+                neutral::CANVAS,
+                Some([5.0, 4.0]),
+            );
+        }
+        MarkerKind::Pick { family, state, .. } => {
+            push_pick_marker(scene, lane, x, marker_colour(marker), family, state)
+        }
+    }
+}
+
+fn push_pick_marker(
+    scene: &mut Scene,
+    lane: &Lane,
+    x: f32,
+    colour: eew_viz::color::Rgb,
+    family: PhaseFamily,
+    state: PickState,
+) {
+    let centre_y = lane.top + 11.0;
+    let withdrawn = matches!(state, PickState::Retracted | PickState::Expired);
+    if withdrawn {
+        for points in [
+            vec![
+                Point::new(x - 5.0, centre_y - 5.0),
+                Point::new(x + 5.0, centre_y + 5.0),
+            ],
+            vec![
+                Point::new(x + 5.0, centre_y - 5.0),
+                Point::new(x - 5.0, centre_y + 5.0),
+            ],
+        ] {
+            scene.push_cased_polyline(points, colour, neutral::CANVAS, None);
+        }
+    } else {
+        let points = match family {
+            // Open triangle: P remains recognizable when desaturated.
+            PhaseFamily::P => vec![
+                Point::new(x - 6.0, centre_y + 5.0),
+                Point::new(x, centre_y - 6.0),
+                Point::new(x + 6.0, centre_y + 5.0),
+                Point::new(x - 6.0, centre_y + 5.0),
+            ],
+            // Diamond: no shared outline with the P triangle.
+            PhaseFamily::S => vec![
+                Point::new(x, centre_y - 6.0),
+                Point::new(x + 6.0, centre_y),
+                Point::new(x, centre_y + 6.0),
+                Point::new(x - 6.0, centre_y),
+                Point::new(x, centre_y - 6.0),
+            ],
+            // A horizontal bar is a deliberately non-phase-shaped mark.
+            PhaseFamily::Indeterminate => {
+                vec![Point::new(x - 7.0, centre_y), Point::new(x + 7.0, centre_y)]
+            }
+        };
+        scene.push_cased_polyline(points, colour, neutral::CANVAS, None);
+    }
+
+    scene.push_cased_polyline(
+        vec![
+            Point::new(x, centre_y + 7.0),
+            Point::new(x, lane.top + 30.0),
+        ],
+        colour,
+        neutral::CANVAS,
+        match state {
+            PickState::Preliminary | PickState::Retracted | PickState::Expired => Some([3.0, 3.0]),
+            PickState::Refined => None,
+        },
+    );
+}
+
+fn marker_colour(marker: &WaveformMarker) -> eew_viz::color::Rgb {
+    match marker.kind {
+        MarkerKind::Detection { .. } => status::INFO,
+        MarkerKind::Pick {
+            state: PickState::Retracted | PickState::Expired,
+            ..
+        } => status::FAIL,
+        MarkerKind::Pick {
+            family: PhaseFamily::P,
+            ..
+        } => map::PHASE_P,
+        MarkerKind::Pick {
+            family: PhaseFamily::S,
+            ..
+        } => map::PHASE_S,
+        MarkerKind::Pick {
+            family: PhaseFamily::Indeterminate,
+            ..
+        } => neutral::TEXT_PRIMARY,
+    }
+}
+
+fn uncertainty_bounds(marker: &WaveformMarker) -> Option<(i64, i64)> {
+    let MarkerKind::Pick { uncertainty, .. } = marker.kind else {
+        return None;
+    };
+    let (earlier, later) = match uncertainty {
+        OnsetUncertainty::StandardDeviationSeconds { seconds } => {
+            let nanos = seconds_to_nanos(seconds)?;
+            (nanos, nanos)
+        }
+        OnsetUncertainty::IntervalSeconds { earlier, later } => {
+            (seconds_to_nanos(earlier)?, seconds_to_nanos(later)?)
+        }
+        OnsetUncertainty::Categorical { .. } | OnsetUncertainty::Unavailable => return None,
+    };
+    Some((
+        marker.evidence_unix_nanos.saturating_sub(earlier),
+        marker.evidence_unix_nanos.saturating_add(later),
+    ))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "validated finite seconds are range-checked before integer conversion"
+)]
+fn seconds_to_nanos(seconds: f64) -> Option<i64> {
+    let nanos = seconds * 1.0e9;
+    if !nanos.is_finite() || nanos < 0.0 || nanos > i64::MAX as f64 {
+        return None;
+    }
+    Some(nanos.round() as i64)
+}
+
 /// The height every lane of `count` traces needs.
 #[must_use]
 pub fn required_height(count: usize) -> f32 {
@@ -249,36 +971,10 @@ pub fn required_height(count: usize) -> f32 {
     (LANE_H + LANE_GAP) * as_f32(ratio_usize(count)) - LANE_GAP
 }
 
-/// Which lane a y offset falls in, or `None` past the last one.
-///
-/// The inverse of [`lane_top`], so a click lands in the lane a reader sees. It
-/// is deliberately not tolerant of the gaps between lanes: a click in a gap
-/// selects nothing rather than the nearest lane, because a selection a reader
-/// did not aim at is worse than none.
+/// Height of one selectable waveform lane.
 #[must_use]
-pub fn lane_at(offset: f32) -> Option<usize> {
-    if offset < 0.0 || !offset.is_finite() {
-        return None;
-    }
-    let pitch = LANE_H + LANE_GAP;
-    let index = (offset / pitch).floor();
-    let within = offset - index * pitch;
-    if within > LANE_H {
-        return None;
-    }
-    whole_index(index)
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the value is checked to be finite and non-negative before conversion"
-)]
-fn whole_index(index: f32) -> Option<usize> {
-    if !index.is_finite() || !(0.0..=4096.0).contains(&index) {
-        return None;
-    }
-    Some(index as usize)
+pub const fn lane_height() -> f32 {
+    LANE_H
 }
 
 /// The top of lane `index`.
@@ -348,9 +1044,30 @@ fn ratio_usize(value: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Trace, build, extremes, lane_top, required_height};
+    use super::{
+        MarkerKind, MarkerNotice, MarkerProjection, Trace, build, extremes, interact_lanes,
+        lane_accessible_label, lane_top, marker_status_text, project_markers, required_height,
+    };
+    use crate::projection::StationProduct;
     use eew_backend::{EnvelopeColumn, GapSpan, Reduction, Representation, WaveformViewport};
-    use eew_viz::layout::Rect;
+    use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+    use eew_products::{
+        detection::{
+            CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
+            DetectionCandidate, DetectorIdentity, Eligibility, InputCondition, InputLineage,
+            StreamIdentity, ThresholdBasis,
+        },
+        phase_pick::{
+            ComponentEvidence, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick,
+            PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
+        },
+    };
+    use eew_protocol::{Lifecycle, OpaqueId, ProtocolTimestamp, Revision};
+    use eew_viz::{
+        layout::Rect,
+        raster::{Command, rasterize},
+        tokens::{map, status},
+    };
 
     const ORIGIN: i64 = 1_484_006_400_000_000_000;
 
@@ -389,9 +1106,146 @@ mod tests {
         }
     }
 
+    fn viewport_for(source: &str) -> WaveformViewport {
+        let mut viewport = viewport(Reduction::ExactSamples);
+        viewport.canonical_source = source.to_owned();
+        viewport
+    }
+
+    fn utc(offset: i64) -> UtcTimestamp {
+        UtcTimestamp::from_unix_nanos(ORIGIN + offset).expect("a valid fixture time")
+    }
+
+    fn station_product<T>(id: &str, created_offset: i64, payload: T) -> StationProduct<T> {
+        StationProduct {
+            product_id: OpaqueId::new("test", id).expect("a valid product id"),
+            revision: Revision::FIRST,
+            lifecycle: Lifecycle::Active,
+            producer: "test".to_owned(),
+            created_utc: ProtocolTimestamp::from_utc(utc(created_offset)),
+            effective_utc: ProtocolTimestamp::from_utc(utc(created_offset)),
+            payload,
+        }
+    }
+
+    fn candidate() -> DetectionCandidate {
+        DetectionCandidate {
+            schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
+            candidate_id: "candidate.exact".to_owned(),
+            stream: StreamIdentity {
+                // A composed representation, deliberately not a waveform
+                // lane. Falling back to this value would make the test fail.
+                canonical_source: "REPRESENTATION:XF_DEMO_ZNE".to_owned(),
+                network: "XF".to_owned(),
+                station: "DEMO".to_owned(),
+                provider: "fixture".to_owned(),
+                metadata_epoch: "epoch.fixture".to_owned(),
+                component: None,
+                contributing_sources: vec![
+                    "FDSN:XF_DEMO_00_H_H_Z".to_owned(),
+                    "FDSN:XF_DEMO_00_H_H_N".to_owned(),
+                    // A duplicate cannot create a second lane mark.
+                    "FDSN:XF_DEMO_00_H_H_Z".to_owned(),
+                ],
+            },
+            detector: DetectorIdentity {
+                detector: "recursive-sta-lta".to_owned(),
+                detector_version: "fixture/1".to_owned(),
+                configuration_sha256: "0".repeat(64),
+                threshold_version: "unselected/fixture".to_owned(),
+                threshold_basis: Some(ThresholdBasis::Unselected),
+            },
+            first_sample_utc: utc(0),
+            latest_sample_utc: utc(500_000_000),
+            created_at_utc: utc(600_000_000),
+            created_at_monotonic: MonotonicTimestamp::from_nanos(600_000_000),
+            first_crossing_utc: utc(400_000_000),
+            characteristic_value: 5.0,
+            threshold: 4.0,
+            peak_characteristic_value: 6.0,
+            eligibility: Eligibility::Eligible,
+            eligibility_reasons: Vec::new(),
+            condition: InputCondition::default(),
+            lineage: InputLineage {
+                pipeline_identity: "fixture-pipeline/1".to_owned(),
+                unit: "counts".to_owned(),
+                response_corrected: false,
+                sample_rate_hz: 100.0,
+                canonical_orientation: true,
+                reset_reasons: vec!["fixture_start".to_owned()],
+                source_reference: None,
+            },
+            latency: CandidateLatency::default(),
+            declares_event: false,
+            experimental: true,
+            warning_capability: false,
+        }
+    }
+
+    fn pick() -> PhasePick {
+        PhasePick {
+            schema_version: PHASE_PICK_SCHEMA.to_owned(),
+            pick_id: "pick.exact".to_owned(),
+            candidate_id: "candidate.exact".to_owned(),
+            picker: PickerIdentity {
+                algorithm: "fixture-picker".to_owned(),
+                algorithm_version: "fixture/1".to_owned(),
+                model_id: None,
+                training_provenance: None,
+                matching_version: "unselected/fixture".to_owned(),
+                debounce_version: "unselected/fixture".to_owned(),
+                threshold_version: "unselected/fixture".to_owned(),
+                threshold_basis: Some(ThresholdBasis::Unselected),
+                refiner: Some(RefinerIdentity {
+                    algorithm: "fixture-refiner".to_owned(),
+                    algorithm_version: "fixture/1".to_owned(),
+                    configuration_version: "unselected/fixture".to_owned(),
+                    threshold_basis: Some(ThresholdBasis::Unselected),
+                }),
+            },
+            family: PhaseFamily::P,
+            detailed_phase: None,
+            onset_utc: utc(450_000_000),
+            uncertainty: OnsetUncertainty::IntervalSeconds {
+                earlier: 0.05,
+                later: 0.10,
+            },
+            confidence: PickConfidence {
+                score: 0.0,
+                calibration_version: None,
+            },
+            polarity: Polarity::Undetermined,
+            evidence: ComponentEvidence {
+                vertical_available: true,
+                horizontal_available: true,
+                polarization_used: true,
+                amplitude_evolution_used: true,
+            },
+            state: PickState::Refined,
+            state_reason: None,
+            refinement_wait_nanos: Some(100_000_000),
+            experimental: true,
+            warning_capability: false,
+        }
+    }
+
+    fn exact_projection() -> MarkerProjection {
+        let mut detection = station_product("detection.exact", 600_000_000, candidate());
+        detection.effective_utc = ProtocolTimestamp::from_utc(utc(400_000_000));
+        let mut pick = station_product("pick.exact", 700_000_000, pick());
+        pick.effective_utc = ProtocolTimestamp::from_utc(utc(450_000_000));
+        project_markers(&[detection], &[pick])
+    }
+
     #[test]
     fn nothing_to_draw_produces_an_empty_scene_of_the_right_size() {
-        let scene = build(&[], Rect::new(0.0, 0.0, 800.0, 400.0), None, None);
+        let scene = build(
+            &[],
+            &MarkerProjection::default(),
+            Rect::new(0.0, 0.0, 800.0, 400.0),
+            None,
+            None,
+        );
         assert_eq!(scene.width(), 800);
         assert_eq!(scene.height(), 400);
         assert!(scene.commands().is_empty());
@@ -408,7 +1262,13 @@ mod tests {
             canonical_source: "FDSN:XF_TEST_00_H_H_Z",
             viewport: &with_gap,
         };
-        let scene = build(&[trace], Rect::new(0.0, 0.0, 800.0, 400.0), None, None);
+        let scene = build(
+            &[trace],
+            &MarkerProjection::default(),
+            Rect::new(0.0, 0.0, 800.0, 400.0),
+            None,
+            None,
+        );
 
         let hatches = scene
             .commands()
@@ -435,7 +1295,13 @@ mod tests {
             canonical_source: "FDSN:XF_TEST_00_H_H_Z",
             viewport: &reduced,
         };
-        let scene = build(&[trace], Rect::new(0.0, 0.0, 800.0, 400.0), None, None);
+        let scene = build(
+            &[trace],
+            &MarkerProjection::default(),
+            Rect::new(0.0, 0.0, 800.0, 400.0),
+            None,
+            None,
+        );
         let strokes = scene
             .commands()
             .iter()
@@ -456,12 +1322,14 @@ mod tests {
         };
         let inside = build(
             &[trace()],
+            &MarkerProjection::default(),
             Rect::new(0.0, 0.0, 800.0, 400.0),
             Some(ORIGIN + 500_000_000),
             None,
         );
         let outside = build(
             &[trace()],
+            &MarkerProjection::default(),
             Rect::new(0.0, 0.0, 800.0, 400.0),
             // An hour later: outside the window entirely.
             Some(ORIGIN + 3_600_000_000_000),
@@ -470,6 +1338,391 @@ mod tests {
         // A cursor pinned to an edge would tell a reader the replay is
         // somewhere it is not, so out of range means not drawn at all.
         assert!(inside.commands().len() > outside.commands().len());
+    }
+
+    #[test]
+    fn only_schema_two_exact_contributors_receive_candidate_and_pick_markers() {
+        let projection = exact_projection();
+        let sources: Vec<_> = projection
+            .markers
+            .iter()
+            .map(|marker| marker.canonical_source.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                "FDSN:XF_DEMO_00_H_H_N",
+                "FDSN:XF_DEMO_00_H_H_N",
+                "FDSN:XF_DEMO_00_H_H_Z",
+                "FDSN:XF_DEMO_00_H_H_Z",
+            ]
+        );
+        assert!(
+            projection
+                .markers
+                .iter()
+                .all(|marker| marker.canonical_source != "REPRESENTATION:XF_DEMO_ZNE"),
+            "the composed representation must never be guessed to be a lane"
+        );
+        assert!(projection.notices().is_empty());
+
+        let viewport = viewport_for("FDSN:XF_DEMO_00_H_H_Z");
+        let trace = Trace {
+            canonical_source: &viewport.canonical_source,
+            viewport: &viewport,
+        };
+        let status = marker_status_text(
+            &projection,
+            &[Trace { ..trace }],
+            Some(ORIGIN + 800_000_000),
+        );
+        assert!(status.contains("2 exact lane mark(s) from 2 current station product(s)"));
+        assert!(status.contains("Threshold basis: unselected"));
+        assert!(status.contains("No event association"));
+        assert!(status.contains("No warning capability"));
+
+        let label = lane_accessible_label(&trace, &projection, Some(ORIGIN + 800_000_000));
+        assert!(label.contains("candidate.exact"));
+        assert!(label.contains("pick.exact"));
+        assert!(label.contains("first crossing"));
+        assert!(label.contains("onset"));
+        assert!(label.contains("minus 0.050000, plus 0.100000 seconds"));
+    }
+
+    #[test]
+    fn publication_time_not_visual_peak_or_evidence_time_controls_replay_visibility() {
+        let projection = exact_projection();
+        assert!(
+            projection
+                .markers
+                .iter()
+                .all(|marker| { marker.available_unix_nanos > marker.evidence_unix_nanos })
+        );
+        let viewport = viewport_for("FDSN:XF_DEMO_00_H_H_Z");
+        let trace = Trace {
+            canonical_source: &viewport.canonical_source,
+            viewport: &viewport,
+        };
+
+        // Both retained evidence instants are earlier than 550 ms, but neither
+        // product has been published then.
+        assert!(
+            projection
+                .visible_for(&trace, Some(ORIGIN + 550_000_000))
+                .is_empty()
+        );
+        let candidate_only = projection.visible_for(&trace, Some(ORIGIN + 650_000_000));
+        assert_eq!(candidate_only.len(), 1);
+        assert!(matches!(
+            candidate_only[0].kind,
+            MarkerKind::Detection { .. }
+        ));
+        let both = projection.visible_for(&trace, Some(ORIGIN + 750_000_000));
+        assert_eq!(both.len(), 2);
+        assert!(
+            marker_status_text(&projection, &[trace], Some(ORIGIN + 650_000_000))
+                .contains("1 lane mark(s) withheld until their backend publication time")
+        );
+    }
+
+    #[test]
+    fn backend_replay_snapshots_release_markers_at_their_scheduled_publications() {
+        for (offset, detections, picks, lane_marks) in [
+            (1_999_999_999, 0, 0, 0),
+            (2_000_000_000, 1, 0, 3),
+            (2_500_000_000, 1, 1, 6),
+        ] {
+            let projected = crate::projection::bundled_at_for_tests(offset);
+            let markers = project_markers(projected.detections(), projected.picks());
+            assert_eq!(projected.detections().len(), detections, "offset {offset}");
+            assert_eq!(projected.picks().len(), picks, "offset {offset}");
+            assert_eq!(markers.markers.len(), lane_marks, "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn legacy_candidate_sources_or_missing_candidate_links_are_withheld_not_inferred() {
+        let mut legacy = candidate();
+        legacy.schema_version = DETECTION_CANDIDATE_SCHEMA_V1.to_owned();
+        legacy.stream.contributing_sources.clear();
+        legacy.detector.threshold_basis = None;
+        let detection = station_product("detection.legacy", 600_000_000, legacy);
+        let linked_pick = station_product("pick.linked", 700_000_000, pick());
+        let legacy_projection = project_markers(&[detection], &[linked_pick]);
+        assert!(legacy_projection.markers.is_empty());
+        assert_eq!(legacy_projection.notices().len(), 2);
+        assert!(legacy_projection.notices().iter().all(|notice| matches!(
+            notice,
+            MarkerNotice::ExactSourcesUnavailable { candidate_id }
+                if candidate_id == "candidate.exact"
+        )));
+
+        let mut orphan = pick();
+        orphan.pick_id = "pick.orphan".to_owned();
+        orphan.candidate_id = "candidate.absent".to_owned();
+        let orphan = station_product("pick.orphan", 700_000_000, orphan);
+        let orphan_projection = project_markers(&[], &[orphan]);
+        assert!(orphan_projection.markers.is_empty());
+        assert!(matches!(
+            &orphan_projection.notices()[0],
+            MarkerNotice::PickCandidateUnavailable {
+                pick_id,
+                candidate_id
+            } if pick_id == "pick.orphan" && candidate_id == "candidate.absent"
+        ));
+    }
+
+    #[test]
+    fn a_legacy_pick_can_use_a_current_candidates_exact_sources_without_inventing_provenance() {
+        let detection = station_product("detection.current", 600_000_000, candidate());
+        let mut legacy_pick = pick();
+        legacy_pick.schema_version = eew_products::phase_pick::PHASE_PICK_SCHEMA_V1.to_owned();
+        legacy_pick.picker.threshold_basis = None;
+        legacy_pick.picker.refiner = None;
+        let legacy_pick = station_product("pick.legacy", 700_000_000, legacy_pick);
+        let projection = project_markers(&[detection], &[legacy_pick]);
+        assert_eq!(projection.markers.len(), 4);
+        assert!(projection.notices().is_empty());
+
+        let viewport = viewport_for("FDSN:XF_DEMO_00_H_H_Z");
+        let trace = Trace {
+            canonical_source: &viewport.canonical_source,
+            viewport: &viewport,
+        };
+        let label = lane_accessible_label(&trace, &projection, Some(ORIGIN + 800_000_000));
+        assert!(label.contains("threshold basis unavailable in payload schema"));
+    }
+
+    #[test]
+    fn a_pick_with_an_ambiguous_candidate_identity_is_not_put_on_either_lane_set() {
+        let first = station_product("detection.first", 600_000_000, candidate());
+        let mut second_candidate = candidate();
+        second_candidate.stream.contributing_sources = vec!["FDSN:XF_OTHER_00_H_H_Z".to_owned()];
+        let second = station_product("detection.second", 600_000_000, second_candidate);
+        let pick = station_product("pick.ambiguous", 700_000_000, pick());
+        let projection = project_markers(&[first, second], &[pick]);
+
+        assert!(
+            projection
+                .markers
+                .iter()
+                .all(|marker| matches!(marker.kind, MarkerKind::Detection { .. }))
+        );
+        assert!(matches!(
+            &projection.notices()[0],
+            MarkerNotice::PickCandidateAmbiguous {
+                pick_id,
+                candidate_id,
+                candidate_count: 2
+            } if pick_id == "pick.exact" && candidate_id == "candidate.exact"
+        ));
+    }
+
+    #[test]
+    fn marker_projection_is_deterministic_under_product_arrival_order() {
+        let first_detection = station_product("detection.first", 600_000_000, candidate());
+        let first_pick = station_product("pick.first", 700_000_000, pick());
+        let mut second_candidate = candidate();
+        second_candidate.candidate_id = "candidate.second".to_owned();
+        second_candidate.stream.contributing_sources = vec!["FDSN:XF_DEMO_00_H_H_E".to_owned()];
+        second_candidate.first_crossing_utc = utc(420_000_000);
+        let second_detection = station_product("detection.second", 620_000_000, second_candidate);
+        let mut second_pick_payload = pick();
+        second_pick_payload.pick_id = "pick.second".to_owned();
+        second_pick_payload.candidate_id = "candidate.second".to_owned();
+        second_pick_payload.onset_utc = utc(470_000_000);
+        let second_pick = station_product("pick.second", 720_000_000, second_pick_payload);
+
+        let forward = project_markers(
+            &[first_detection.clone(), second_detection.clone()],
+            &[first_pick.clone(), second_pick.clone()],
+        );
+        let reverse = project_markers(
+            &[second_detection, first_detection],
+            &[second_pick, first_pick],
+        );
+        assert_eq!(forward, reverse);
+    }
+
+    #[test]
+    fn markers_outside_a_lane_window_are_omitted_instead_of_pinned_to_an_edge() {
+        let projection = exact_projection();
+        let mut viewport = viewport_for("FDSN:XF_DEMO_00_H_H_Z");
+        viewport.requested_start_unix_nanos = ORIGIN + 500_000_000;
+        viewport.returned_start_unix_nanos = ORIGIN + 500_000_000;
+        let trace = || Trace {
+            canonical_source: &viewport.canonical_source,
+            viewport: &viewport,
+        };
+        assert!(
+            projection
+                .visible_for(&trace(), Some(ORIGIN + 800_000_000))
+                .is_empty()
+        );
+        let with_markers = build(
+            &[trace()],
+            &projection,
+            Rect::new(0.0, 0.0, 800.0, 200.0),
+            Some(ORIGIN + 800_000_000),
+            None,
+        );
+        let without_markers = build(
+            &[trace()],
+            &MarkerProjection::default(),
+            Rect::new(0.0, 0.0, 800.0, 200.0),
+            Some(ORIGIN + 800_000_000),
+            None,
+        );
+        assert_eq!(with_markers.commands(), without_markers.commands());
+    }
+
+    #[test]
+    fn marker_shapes_uncertainty_and_withdrawal_survive_without_colour() {
+        let detection = station_product("detection.exact", 600_000_000, candidate());
+        let p_pick = station_product("pick.p", 700_000_000, pick());
+        let mut s = pick();
+        s.pick_id = "pick.s".to_owned();
+        s.family = PhaseFamily::S;
+        s.onset_utc = utc(500_000_000);
+        let s_pick = station_product("pick.s", 710_000_000, s);
+        let mut indeterminate = pick();
+        indeterminate.pick_id = "pick.indeterminate".to_owned();
+        indeterminate.family = PhaseFamily::Indeterminate;
+        indeterminate.onset_utc = utc(550_000_000);
+        indeterminate.uncertainty = OnsetUncertainty::Unavailable;
+        let indeterminate_pick = station_product("pick.indeterminate", 720_000_000, indeterminate);
+        let mut retracted = pick();
+        retracted.pick_id = "pick.retracted".to_owned();
+        retracted.onset_utc = utc(580_000_000);
+        retracted.state = PickState::Retracted;
+        retracted.state_reason = Some("fixture withdrawal".to_owned());
+        let retracted_pick = station_product("pick.retracted", 730_000_000, retracted);
+        let projection = project_markers(
+            &[detection],
+            &[p_pick, s_pick, indeterminate_pick, retracted_pick],
+        );
+        let viewport = viewport_for("FDSN:XF_DEMO_00_H_H_Z");
+        let trace = Trace {
+            canonical_source: &viewport.canonical_source,
+            viewport: &viewport,
+        };
+        let scene = build(
+            &[trace],
+            &projection,
+            Rect::new(0.0, 0.0, 800.0, 200.0),
+            Some(ORIGIN + 800_000_000),
+            None,
+        );
+
+        assert!(scene.commands().iter().any(|command| matches!(
+            command,
+            Command::Polyline { points, colour, .. }
+                if *colour == map::PHASE_P && points.len() == 4
+        )));
+        assert!(scene.commands().iter().any(|command| matches!(
+            command,
+            Command::Polyline { points, colour, .. }
+                if *colour == map::PHASE_S && points.len() == 5
+        )));
+        assert!(scene.commands().iter().any(|command| matches!(
+            command,
+            Command::Polyline { colour, .. } if *colour == status::FAIL
+        )));
+        assert!(scene.commands().iter().any(|command| matches!(
+            command,
+            Command::FilledRect { colour, alpha, .. }
+                if *colour == map::PHASE_P && (*alpha - 0.14).abs() < f32::EPSILON
+        )));
+        assert_eq!(
+            rasterize(&scene).digest(),
+            4_849_477_680_294_683_654,
+            "the deterministic marker reference frame changed; review before updating"
+        );
+    }
+
+    #[test]
+    fn clicking_a_painted_lane_requests_keyboard_focus() {
+        let projection = exact_projection();
+        let viewport = viewport_for("FDSN:XF_DEMO_00_H_H_Z");
+        let ctx = egui::Context::default();
+        let mut selected = None;
+
+        fn run_frame(
+            ctx: &egui::Context,
+            input: egui::RawInput,
+            viewport: &WaveformViewport,
+            projection: &MarkerProjection,
+            selected: &mut Option<String>,
+        ) -> (egui::Pos2, egui::Id, Option<egui::Rect>) {
+            let mut result = None;
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(800.0, 200.0));
+                    let available = ui.available_rect_before_wrap();
+                    let click = available.min + egui::vec2(20.0, 20.0);
+                    let expected_id = ui
+                        .id()
+                        .with(("waveform-lane", viewport.canonical_source.as_str()));
+                    let focused_rect = interact_lanes(
+                        ui,
+                        available,
+                        &[Trace {
+                            canonical_source: &viewport.canonical_source,
+                            viewport,
+                        }],
+                        projection,
+                        Some(ORIGIN + 800_000_000),
+                        selected,
+                    );
+                    result = Some((click, expected_id, focused_rect));
+                });
+            });
+            drop(output);
+            result.expect("the central panel runs")
+        }
+
+        let (click, expected_id, _) = run_frame(
+            &ctx,
+            egui::RawInput::default(),
+            &viewport,
+            &projection,
+            &mut selected,
+        );
+        let press = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..egui::RawInput::default()
+        };
+        let _pressed = run_frame(&ctx, press, &viewport, &projection, &mut selected);
+        let release = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..egui::RawInput::default()
+        };
+        let (_, released_id, focused_rect) =
+            run_frame(&ctx, release, &viewport, &projection, &mut selected);
+
+        assert_eq!(selected.as_deref(), Some("FDSN:XF_DEMO_00_H_H_Z"));
+        assert_eq!(released_id, expected_id);
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(expected_id));
+        assert!(
+            focused_rect.is_some(),
+            "focused lanes must return a focus ring"
+        );
     }
 
     #[test]
