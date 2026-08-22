@@ -56,6 +56,15 @@ pub enum ContextAdmissionError {
         maximum: usize,
     },
 
+    /// An immutable style definition exceeded the format-independent ceiling.
+    #[error("context style has {actual} bytes; maximum is {maximum}")]
+    StyleTooLarge {
+        /// Exact observed byte count.
+        actual: usize,
+        /// Hard byte ceiling.
+        maximum: usize,
+    },
+
     /// JSON parsing failed at the untrusted reader boundary.
     #[error("could not parse {stage}: {source}")]
     Json {
@@ -118,6 +127,15 @@ pub enum ContextAdmissionError {
     /// Actual package hash disagreed with the admitted manifest.
     #[error("context package SHA-256 mismatch: expected {expected}, observed {observed}")]
     PackageHashMismatch {
+        /// Admitted lower-case SHA-256.
+        expected: String,
+        /// Observed lower-case SHA-256.
+        observed: String,
+    },
+
+    /// Actual style bytes disagreed with the admitted definition hash.
+    #[error("context style SHA-256 mismatch: expected {expected}, observed {observed}")]
+    StyleHashMismatch {
         /// Admitted lower-case SHA-256.
         expected: String,
         /// Observed lower-case SHA-256.
@@ -239,6 +257,7 @@ impl ContextAdmissionError {
         match self {
             Self::SourceInventoryTooLarge { .. }
             | Self::ManifestTooLarge { .. }
+            | Self::StyleTooLarge { .. }
             | Self::Json { .. } => ContextAdmissionErrorCategory::Parse,
             Self::UnsupportedSchema { .. } => ContextAdmissionErrorCategory::UnsupportedVersion,
             Self::InvalidField { .. }
@@ -247,6 +266,7 @@ impl ContextAdmissionError {
             Self::ResourceLimit { .. } => ContextAdmissionErrorCategory::ResourceLimit,
             Self::PackageSizeMismatch { .. }
             | Self::PackageHashMismatch { .. }
+            | Self::StyleHashMismatch { .. }
             | Self::SourceArtifactCountMismatch { .. }
             | Self::MissingSourceArtifact { .. }
             | Self::UnexpectedSourceArtifact { .. }

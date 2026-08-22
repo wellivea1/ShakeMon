@@ -94,16 +94,20 @@ warning time, provider latency, availability, or operational qualification.
   separate modules; the existing `map` exports remain as a compatibility
   facade.
 - `crates/eew-map-context` owns the versioned, bounded source/style/package
-  manifest admission boundary for future GIS context. It admits only an
+  manifest admission and quantized-JSON decode boundary for local GIS context. It admits only an
   explicitly allowlisted local format/style pair with exact hashes, CRS/bounds,
   rights/attribution, provenance, safe relative paths, and caller-selected hard
-  resource ceilings. It performs no file or network I/O; a separate verifier
-  checks exact package size/hash, but no geographic feature is decoded yet. A
+  resource ceilings. It performs no file or network I/O; separate verifiers
+  check exact style and package bytes before a strict decoder checks source
+  indices, retained attributes, layer/geometry compatibility, closed rings,
+  signed-microdegree bounds, and exact feature/point/label counts. A
   separate source-inventory contract pins Natural Earth Vector `v5.1.2` commit
   `f1890d9f152c896d250a77557a5751a93d494776`, five 1:110m GeoJSON inputs,
   the upstream terms file, per-file hashes, retained attributes, theme-version
-  differences, and deterministic build parameters. No Natural Earth payload or
-  derived context package is committed in this milestone.
+  differences, and deterministic build parameters. The source GeoJSON is not
+  committed; the exact 417,285-byte derived offline package, manifest, semantic
+  style, and build recipe are committed. This milestone does not add a renderer,
+  alter the exact no-basemap fallback, or grant context data scientific authority.
 - `crates/eew-backend` owns replay time, verified historical sessions, product
   state, the revision journal, bounded waveform viewports, and synthetic
   detector/picker publication through the same ledger a client consumes.
@@ -607,6 +611,28 @@ cargo xtask map-context verify-natural-earth --source-dir <directory>
 The verifier performs no download. It refuses missing, path-escaped, size-
 mismatched, hash-mismatched, or wrong-snapshot inputs and prints a
 path-free receipt for the exact framed source snapshot.
+
+Rebuild the derived package into an existing empty output directory with:
+
+```text
+cargo xtask map-context build-natural-earth --source-dir <directory> --output-dir <directory>
+```
+
+Generation accepts only the six verified inputs, performs no download or
+fallback, refuses existing outputs and unsupported geometry or retained values,
+quantizes longitude/latitude to nearest signed microdegrees (halves away from
+zero), preserves source feature/part/ring order, and compares two independent
+in-memory builds before writing. The committed package has SHA-256
+`245164375c795425ec7e439a6377e85f44bba9a7e8deca3b7b6f422fbb2c6bc7`:
+859 features, 14,087 coordinate tuples, 243 label candidates, and exact resource
+ceilings equal to the decoded work.
+
+Verify the committed recipe, style, manifest, package bytes, counts, and bounds
+without the source checkout or network access with:
+
+```text
+cargo xtask map-context verify-bundled-natural-earth
+```
 
 The underlying Rust checks are:
 

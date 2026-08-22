@@ -1,0 +1,99 @@
+{
+  "schema_version": "eew.context.style/1",
+  "id": "eew.context.muted",
+  "version": 1,
+  "layer_order": [
+    "land",
+    "lakes",
+    "coastline",
+    "admin-boundaries",
+    "places"
+  ],
+  "layers": [
+    {
+      "id": "land",
+      "treatment": "fill",
+      "color_role": "context-land",
+      "line_pattern": "none"
+    },
+    {
+      "id": "lakes",
+      "treatment": "fill",
+      "color_role": "context-water",
+      "line_pattern": "none"
+    },
+    {
+      "id": "coastline",
+      "treatment": "stroke",
+      "color_role": "context-coastline",
+      "line_pattern": "solid"
+    },
+    {
+      "id": "admin-boundaries",
+      "treatment": "classed_stroke",
+      "color_role": "context-boundary",
+      "line_pattern": "by_boundary_class"
+    },
+    {
+      "id": "places",
+      "treatment": "label",
+      "color_role": "context-label",
+      "line_pattern": "none"
+    }
+  ],
+  "boundary_classes": [
+    {
+      "source_value": "International boundary (verify)",
+      "semantic": "international",
+      "line_pattern": "solid"
+    },
+    {
+      "source_value": "Claim boundary",
+      "semantic": "claim",
+      "line_pattern": "dashed"
+    },
+    {
+      "source_value": "Disputed (please verify)",
+      "semantic": "disputed",
+      "line_pattern": "dashed"
+    },
+    {
+      "source_value": "Indefinite (please verify)",
+      "semantic": "indefinite",
+      "line_pattern": "dotted"
+    },
+    {
+      "source_value": "Indeterminant frontier",
+      "semantic": "indeterminant_frontier",
+      "line_pattern": "dotted"
+    },
+    {
+      "source_value": "Line of control (please verify)",
+      "semantic": "line_of_control",
+      "line_pattern": "dash_dot"
+    }
+  ],
+  "unknown_boundary_class_policy": "refuse",
+  "labels": {
+    "layer_id": "places",
+    "text_attribute": "name",
+    "rank_attribute": "scalerank",
+    "minimum_zoom_attribute": "min_zoom",
+    "order": [
+      "scalerank_ascending",
+      "min_zoom_ascending",
+      "source_feature_index_ascending"
+    ],
+    "yield_to": [
+      "active_decision",
+      "source",
+      "monitored_site",
+      "station"
+    ]
+  },
+  "known_limitations": [
+    "This file defines semantic roles and ordering only; renderer token values and physical-display acceptance remain a later GIS-1 milestone.",
+    "Administrative line patterns preserve source disagreement classes but do not resolve or endorse political claims.",
+    "Context labels always yield to scientific products, monitored sites, and observed stations."
+  ]
+}

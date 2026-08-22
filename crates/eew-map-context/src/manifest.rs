@@ -13,6 +13,8 @@ pub const ADMISSION_RECEIPT_SCHEMA: &str = "eew.map-context.admission-receipt/1"
 
 /// Hard pre-parse ceiling for one context manifest (64 KiB).
 pub const HARD_MAX_CONTEXT_MANIFEST_BYTES: usize = 64 * 1024;
+/// Hard verification ceiling for one immutable style definition (64 KiB).
+pub const HARD_MAX_CONTEXT_STYLE_BYTES: usize = 64 * 1024;
 /// Hard ceiling for one compressed or uncompressed package (512 MiB).
 pub const HARD_MAX_CONTEXT_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// Hard ceiling for bytes materialized after decoding (1 GiB).
@@ -527,6 +529,27 @@ pub struct VerifiedContextPackage<'a> {
     bytes: &'a [u8],
 }
 
+/// Exact immutable style bytes verified against an admitted manifest.
+#[derive(Debug)]
+pub struct VerifiedContextStyle<'a> {
+    admitted: &'a AdmittedContextManifest,
+    bytes: &'a [u8],
+}
+
+impl VerifiedContextStyle<'_> {
+    /// The manifest and policy result that authorized these bytes.
+    #[must_use]
+    pub const fn admitted_manifest(&self) -> &AdmittedContextManifest {
+        self.admitted
+    }
+
+    /// Exact hash-verified style definition bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
 impl VerifiedContextPackage<'_> {
     /// The manifest and policy result that authorized these bytes.
     #[must_use]
@@ -621,6 +644,32 @@ pub fn verify_context_package_bytes<'a>(
         });
     }
     Ok(VerifiedContextPackage { admitted, bytes })
+}
+
+/// Verifies exact immutable style bytes before a renderer interprets them.
+///
+/// This byte-only gate deliberately does not define renderer tokens. The style
+/// schema and its semantics remain independently versioned, while this gate
+/// ensures the caller cannot silently substitute another definition under an
+/// admitted manifest identity.
+pub fn verify_context_style_bytes<'a>(
+    admitted: &'a AdmittedContextManifest,
+    bytes: &'a [u8],
+) -> Result<VerifiedContextStyle<'a>, ContextAdmissionError> {
+    if bytes.len() > HARD_MAX_CONTEXT_STYLE_BYTES {
+        return Err(ContextAdmissionError::StyleTooLarge {
+            actual: bytes.len(),
+            maximum: HARD_MAX_CONTEXT_STYLE_BYTES,
+        });
+    }
+    let observed = sha256(bytes);
+    if observed != admitted.manifest.style.definition_sha256 {
+        return Err(ContextAdmissionError::StyleHashMismatch {
+            expected: admitted.manifest.style.definition_sha256.clone(),
+            observed,
+        });
+    }
+    Ok(VerifiedContextStyle { admitted, bytes })
 }
 
 fn validate_manifest(
@@ -864,7 +913,7 @@ fn validate_layers(
         )?;
         let mut attributes = BTreeSet::new();
         for attribute in &layer.attributes {
-            validate_identifier("layers[].attributes[]", attribute, MAX_ATTRIBUTE_BYTES)?;
+            validate_attribute(attribute)?;
             if !attributes.insert(attribute.as_str()) {
                 return Err(ContextAdmissionError::DuplicateValue {
                     field: "layers[].attributes",
@@ -898,6 +947,21 @@ fn validate_layers(
         return Err(ContextAdmissionError::MissingReference {
             field: "style.layer_order",
             value: missing.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_attribute(value: &str) -> Result<(), ContextAdmissionError> {
+    if value.is_empty()
+        || value.len() > MAX_ATTRIBUTE_BYTES
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(ContextAdmissionError::InvalidField {
+            field: "layers[].attributes[]",
+            requirement: "must be a bounded ASCII attribute token",
         });
     }
     Ok(())
@@ -1474,6 +1538,29 @@ mod tests {
     }
 
     #[test]
+    fn style_bytes_require_the_exact_hash_and_hard_size_bound() {
+        let style = b"project-authored semantic style";
+        let mut candidate = manifest();
+        candidate.style.definition_sha256 = sha256(style);
+        let manifest_bytes = bytes(&candidate);
+        let admitted = admit_context_manifest(&manifest_bytes, &policy()).expect("manifest");
+        let verified = verify_context_style_bytes(&admitted, style).expect("exact style");
+        assert_eq!(verified.admitted_manifest(), &admitted);
+        assert_eq!(verified.bytes(), style);
+
+        let mut substituted = style.to_vec();
+        substituted[0] ^= 1;
+        assert!(matches!(
+            verify_context_style_bytes(&admitted, &substituted),
+            Err(ContextAdmissionError::StyleHashMismatch { .. })
+        ));
+        assert!(matches!(
+            verify_context_style_bytes(&admitted, &[0; HARD_MAX_CONTEXT_STYLE_BYTES + 1]),
+            Err(ContextAdmissionError::StyleTooLarge { .. })
+        ));
+    }
+
+    #[test]
     fn the_manifest_byte_ceiling_is_checked_before_json() {
         let tight = ContextAdmissionLimits::new(8, 10, 10, 1, 1, 0, 10)
             .expect("tight policy remains under hard maxima");
@@ -1662,6 +1749,14 @@ mod tests {
 
     #[test]
     fn layer_and_style_identities_are_unique_complete_and_bounded() {
+        let mut uppercase_source_attribute = manifest();
+        uppercase_source_attribute.layers[0].attributes = vec!["FEATURECLA".to_owned()];
+        assert!(admit_context_manifest(&bytes(&uppercase_source_attribute), &policy()).is_ok());
+
+        let mut invalid_source_attribute = manifest();
+        invalid_source_attribute.layers[0].attributes = vec!["not-portable".to_owned()];
+        assert!(admit_context_manifest(&bytes(&invalid_source_attribute), &policy()).is_err());
+
         let mut duplicate_layer = manifest();
         duplicate_layer.layers[1].id = "land".to_owned();
         assert!(matches!(

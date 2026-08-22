@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     TaskError, capture_fuzz::exercise_fuzz_input as exercise_capture_fuzz_input,
     context_manifest_fuzz::exercise_fuzz_input as exercise_context_manifest_fuzz_input,
+    context_package_fuzz::exercise_fuzz_input as exercise_context_package_fuzz_input,
     context_source_fuzz::exercise_fuzz_input as exercise_context_source_fuzz_input,
     provider_audit::inventory_compare::http1::exercise_fuzz_input as exercise_http_response_fuzz_input,
     provider_audit::inventory_compare::parser::exercise_fuzz_input as exercise_inventory_text_fuzz_input,
@@ -152,6 +153,18 @@ const CONTEXT_SOURCE_CORPUS_FILES: [&str; 11] = [
     "wrong-commit-url",
     "wrong-snapshot",
 ];
+const CONTEXT_PACKAGE_CORPUS_FILES: [&str; 10] = [
+    "count-drift",
+    "empty-input",
+    "malformed-json",
+    "open-ring",
+    "out-of-bounds",
+    "skipped-index",
+    "third-coordinate",
+    "unknown-field",
+    "unsupported-schema",
+    "valid-package",
+];
 const STATIONXML_CORPUS_FILES: [&str; 6] = [
     "doctype",
     "malformed-root",
@@ -169,7 +182,7 @@ struct TargetSpec {
     exercise: fn(&[u8]),
 }
 
-const TARGETS: [TargetSpec; 8] = [
+const TARGETS: [TargetSpec; 9] = [
     TargetSpec {
         name: "provider_audit",
         corpus_directory: "fuzz/corpus/provider_audit",
@@ -205,6 +218,12 @@ const TARGETS: [TargetSpec; 8] = [
         corpus_directory: "fuzz/corpus/context_manifest",
         expected_files: &CONTEXT_MANIFEST_CORPUS_FILES,
         exercise: exercise_context_manifest_fuzz_input,
+    },
+    TargetSpec {
+        name: "context_package",
+        corpus_directory: "fuzz/corpus/context_package",
+        expected_files: &CONTEXT_PACKAGE_CORPUS_FILES,
+        exercise: exercise_context_package_fuzz_input,
     },
     TargetSpec {
         name: "context_source_inventory",
@@ -259,7 +278,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
     }
 
     Ok(FuzzSmokeReport {
-        schema_version: "eew.fuzz-smoke/7",
+        schema_version: "eew.fuzz-smoke/8",
         targets: reports,
         total_corpus_files,
         total_corpus_bytes,
@@ -268,7 +287,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
         network_access: false,
         raw_provider_data: false,
         external_capture_data: false,
-        external_context_data: false,
+        external_context_data: true,
         sanitizer_instrumented: false,
         interpretation: "deterministic finite smoke coverage; not a substitute for pinned sanitizer fuzz campaigns",
     })
@@ -457,12 +476,12 @@ mod tests {
         let root = super::super::workspace_root().expect("workspace root must resolve in tests");
         let first = run_all_corpora(&root).expect("committed corpora must pass");
         let second = run_all_corpora(&root).expect("committed corpora must repeat");
-        assert_eq!(first.schema_version, "eew.fuzz-smoke/7");
+        assert_eq!(first.schema_version, "eew.fuzz-smoke/8");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
         assert_eq!(first.total_executed_cases, second.total_executed_cases);
         assert!(first.total_executed_cases > first.total_corpus_files as u64);
-        assert!(!first.external_context_data);
+        assert!(first.external_context_data);
     }
 
     #[test]
