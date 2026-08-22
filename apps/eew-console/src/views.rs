@@ -823,13 +823,39 @@ fn product_card(
 
         // The thumbnail is the same scene at a smaller viewport, so it cannot
         // depict something the map would not.
-        let (rect, _) = ui.allocate_exact_size(
+        let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),
         );
         let viewport = VizRect::new(rect.min.x, rect.min.y, rect.width(), rect.height());
-        let scene = crate::scene::build(projected, viewport, clock_s, measure, layers, None);
-        paint_scene(&ui.painter_at(rect), &scene);
+        let thumbnail = crate::scene::build_fitted(
+            projected,
+            viewport,
+            ui.ctx().pixels_per_point(),
+            clock_s,
+            measure,
+            layers,
+            None,
+        );
+        let accessible_thumbnail = match &thumbnail {
+            Ok(_) => "Scientific product map thumbnail. Regional fitted display; no basemap; camera state is presentation only.".to_owned(),
+            Err(error) => format!("Scientific product map thumbnail unavailable. {error}"),
+        };
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_thumbnail.clone())
+        });
+        match thumbnail {
+            Ok(scene) => paint_scene(&ui.painter_at(rect), &scene),
+            Err(error) => {
+                ui.painter_at(rect).text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    error.to_string(),
+                    FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                    paint(neutral::TEXT_SECONDARY),
+                );
+            }
+        }
 
         ui.add_space(rhythm::LABEL_GAP);
         let supported = grid.supported_cell_count();
@@ -870,7 +896,15 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
         note(ui, "No product has been published.");
         return;
     };
-    let projection = crate::scene::map_projection(projected, VizRect::new(0.0, 0.0, 1.0, 1.0));
+    let unit_viewport = VizRect::new(0.0, 0.0, 1.0, 1.0);
+    let camera = match crate::scene::fitted_camera(projected, unit_viewport, 1.0) {
+        Ok(camera) => camera,
+        Err(error) => {
+            note(ui, &error.to_string());
+            return;
+        }
+    };
+    let projection = crate::scene::map_projection(projected, camera.as_ref());
     let Some(projection) = projection else {
         note(ui, "No product has been published.");
         return;
@@ -1169,7 +1203,18 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     // would be believed.
     note(
         ui,
-        if projected.session().is_some() {
+        if projected.session().is_some()
+            && (!projected.detections().is_empty() || !projected.picks().is_empty())
+        {
+            "The waveform lanes in this run are raw counts admitted from the \
+             archive named above. Their markers are separately published \
+             experimental station candidate/pick observations joined only by \
+             exact contributor and candidate identity; they do not make the \
+             trace physical or declare an event. No magnitude or ground-motion \
+             product has been produced, nothing has been validated against \
+             reviewed results, no product is operationally qualified, and the \
+             system has no warning capability."
+        } else if projected.session().is_some() {
             "The waveforms in this run are raw counts admitted from the archive \
              named above, drawn as recorded. No detector, magnitude, or \
              ground-motion product exists here; nothing has been validated \

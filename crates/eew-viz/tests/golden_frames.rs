@@ -48,12 +48,12 @@ use eew_products::{
     rupture::FaultPatch,
 };
 use eew_viz::{
+    camera::DisplayTransform,
     color::Rgb,
+    contours::{push_arrival_band, push_arrival_front},
+    fields::{FieldOptions, push_ground_motion_grid},
     layout::Rect,
-    map::{
-        FieldOptions, Projection, push_arrival_band, push_arrival_front, push_ground_motion_grid,
-        push_rupture, push_stations,
-    },
+    marks::{push_rupture, push_stations},
     ramp::Measure,
     raster::{Frame, Scene, rasterize},
     tokens::neutral,
@@ -351,7 +351,7 @@ fn layer_sets() -> Vec<LayerSet> {
 fn build_scene(vector: &Value, layers: LayerSet, clock_s: f64) -> Fallible<Scene> {
     let reference_grid = read_grid(at(vector, "/arrival_fields/0/grid")?)?;
     let viewport = Rect::new(0.0, 0.0, coordinate(WIDTH), coordinate(HEIGHT));
-    let projection = Projection::for_grid(&reference_grid, viewport);
+    let projection = DisplayTransform::fit_grid(&reference_grid, viewport, 1.0)?;
     let mut scene = Scene::new(WIDTH, HEIGHT, neutral::CANVAS);
 
     if let Some(kind) = layers.field {
@@ -574,7 +574,7 @@ fn the_two_fronts_remain_distinct_without_colour() -> Fallible<()> {
     let render_one = |phase: &str| -> Fallible<Frame> {
         let grid = read_grid(at(&vector, "/arrival_fields/0/grid")?)?;
         let viewport = Rect::new(0.0, 0.0, coordinate(WIDTH), coordinate(HEIGHT));
-        let projection = Projection::for_grid(&grid, viewport);
+        let projection = DisplayTransform::fit_grid(&grid, viewport, 1.0)?;
         let field = read_arrival(&vector, phase, "rectangular_finite_fault")?;
         let mut scene = Scene::new(WIDTH, HEIGHT, neutral::CANVAS);
         // Both fronts drawn at the same level, so only the styling differs.
@@ -641,7 +641,7 @@ fn rupture_progresses_with_the_clock() -> Fallible<()> {
     let vector: Value = serde_json::from_str(VECTOR)?;
     let grid = read_grid(at(&vector, "/arrival_fields/0/grid")?)?;
     let viewport = Rect::new(0.0, 0.0, coordinate(WIDTH), coordinate(HEIGHT));
-    let projection = Projection::for_grid(&grid, viewport);
+    let projection = DisplayTransform::fit_grid(&grid, viewport, 1.0)?;
     let patches = read_patches(&vector)?;
 
     // Rupture alone on the bare canvas, so nothing else contributes pixels.

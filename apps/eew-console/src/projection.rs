@@ -86,6 +86,7 @@ pub struct StationProduct<T> {
     pub revision: Revision,
     pub lifecycle: Lifecycle,
     pub producer: String,
+    pub created_utc: ProtocolTimestamp,
     pub effective_utc: ProtocolTimestamp,
     pub payload: T,
 }
@@ -97,6 +98,7 @@ impl<T> StationProduct<T> {
             revision: envelope.revision,
             lifecycle: envelope.lifecycle,
             producer: envelope.producer.component.clone(),
+            created_utc: envelope.created_utc,
             effective_utc: envelope.effective_utc,
             payload,
         }
@@ -514,6 +516,13 @@ impl Projected {
 /// the thing those tests are meant to exercise.
 #[cfg(test)]
 pub(crate) fn bundled_for_tests() -> Projected {
+    bundled_at_for_tests(eew_backend::DURATION_NS)
+}
+
+/// The bundled scenario projected at one replay offset, for synchronization
+/// tests that must prove products do not appear before backend publication.
+#[cfg(test)]
+pub(crate) fn bundled_at_for_tests(at_ns: u64) -> Projected {
     use eew_protocol::{BuildIdentity, Limits, OpaqueId, ProducerIdentity, Sha256Hex};
 
     let identity = |value: &str| OpaqueId::new("test", value).expect("a valid fixture identity");
@@ -544,8 +553,8 @@ pub(crate) fn bundled_for_tests() -> Projected {
     )
     .expect("the bundled service opens");
     service
-        .advance_to(eew_backend::DURATION_NS)
-        .expect("the scenario plays through");
+        .advance_to(at_ns)
+        .expect("the scenario plays to the requested offset");
     let envelopes: Vec<_> = service.store().products().into_iter().cloned().collect();
     Projected::from_envelopes(&envelopes)
 }
@@ -924,7 +933,24 @@ mod tests {
             projected.picks()[0].payload.candidate_id,
             candidate.candidate_id
         );
+        assert!(projected.stations().is_empty());
+        assert!(projected.grid().is_none());
+        assert!(projected.hypocenter().is_none());
         assert!(projected.current().iter().all(|held| held.drawn));
+    }
+
+    #[test]
+    fn station_products_keep_publication_and_scientific_effective_clocks_separate() {
+        let mut envelope = detection_envelope("detection.clocks");
+        envelope.created_utc =
+            ProtocolTimestamp::parse("2026-08-20T00:00:02Z").expect("valid creation time");
+        envelope.effective_utc =
+            ProtocolTimestamp::parse("2026-08-20T00:00:01.5Z").expect("valid effective time");
+
+        let projected = Projected::from_envelopes(&[envelope]);
+        let product = &projected.detections()[0];
+        assert_eq!(product.created_utc.to_string(), "2026-08-20T00:00:02Z");
+        assert_eq!(product.effective_utc.to_string(), "2026-08-20T00:00:01.5Z");
     }
 
     #[test]
@@ -1036,6 +1062,22 @@ mod tests {
             Some("the contributing channel was excluded")
         );
         assert!(projected.current().is_empty());
+    }
+
+    #[test]
+    fn withdrawn_station_products_never_reach_waveform_marker_inputs() {
+        let mut detection = detection_envelope("detection.withdrawn");
+        detection.lifecycle = Lifecycle::Cancelled;
+        detection.status_reason = Some("candidate superseded".to_owned());
+        let mut pick = pick_envelope("pick.withdrawn");
+        pick.lifecycle = Lifecycle::Expired;
+        pick.status_reason = Some("pick validity elapsed".to_owned());
+
+        let projected = Projected::from_envelopes(&[detection, pick]);
+        assert!(projected.detections().is_empty());
+        assert!(projected.picks().is_empty());
+        assert_eq!(projected.withdrawn().len(), 2);
+        assert!(projected.withdrawn().iter().all(|held| !held.drawn));
     }
 
     #[test]
