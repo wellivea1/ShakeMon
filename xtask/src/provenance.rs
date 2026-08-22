@@ -120,7 +120,7 @@ pub(crate) fn run(
         absence_assertions: AbsenceAssertions {
             scientific_models: "none adopted or implemented".to_owned(),
             model_weights: "none present".to_owned(),
-            external_datasets: "none present; the only payload fixture is project-authored synthetic opaque bytes".to_owned(),
+            external_datasets: "one deterministic Natural Earth-derived 1:110m cartographic context package is bundled with exact source/build/rights provenance; upstream source GeoJSON is absent, and no external scientific dataset is adopted".to_owned(),
             scientific_coefficients: "none present".to_owned(),
             scientific_patent_scope: "none implemented; future method-level patent/FTO review remains mandatory".to_owned(),
         },
