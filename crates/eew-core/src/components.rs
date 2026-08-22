@@ -2359,7 +2359,7 @@ impl ComponentAssembler {
                     .to_owned(),
                 azimuth_degrees: epoch.azimuth_degrees(),
                 dip_degrees: epoch.dip_degrees(),
-                orientation_class: orientation_class(epoch.dip_degrees()),
+                orientation_class: classify_component_orientation(epoch.dip_degrees()),
                 sample_continuity,
                 metadata_continuity,
                 response_continuity,
@@ -2886,7 +2886,10 @@ fn evaluate_continuity(
     }
 }
 
-fn orientation_class(dip_degrees: f64) -> ComponentOrientationClass {
+/// Classifies one admitted StationXML dip under the component-assembly
+/// tolerance used by production eligibility checks.
+#[must_use]
+pub fn classify_component_orientation(dip_degrees: f64) -> ComponentOrientationClass {
     if (dip_degrees.abs() - 90.0).abs() <= COMPONENT_ORIENTATION_TOLERANCE_DEGREES {
         ComponentOrientationClass::Vertical
     } else if dip_degrees.abs() <= COMPONENT_ORIENTATION_TOLERANCE_DEGREES {

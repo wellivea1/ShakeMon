@@ -61,7 +61,7 @@ pub fn pick_product_id(pick: &PhasePick) -> String {
 /// record cannot be serialized.
 pub fn candidate_envelope(
     producer: &ProducerIdentity,
-    effective_utc: ProtocolTimestamp,
+    created_utc: ProtocolTimestamp,
     revision: Revision,
     candidate: &DetectionCandidate,
 ) -> Result<ProductEnvelope, StationError> {
@@ -76,10 +76,11 @@ pub fn candidate_envelope(
     ];
     build(
         producer,
-        effective_utc,
+        created_utc,
+        ProtocolTimestamp::from_utc(candidate.first_crossing_utc),
         &candidate_product_id(candidate),
         ProductKind::DetectionObservation,
-        candidate.schema_version,
+        &candidate.schema_version,
         revision,
         lineage,
         serde_json::to_value(candidate).map_err(|error| StationError::IdentitySerialization {
@@ -96,7 +97,7 @@ pub fn candidate_envelope(
 /// record cannot be serialized.
 pub fn pick_envelope(
     producer: &ProducerIdentity,
-    effective_utc: ProtocolTimestamp,
+    created_utc: ProtocolTimestamp,
     revision: Revision,
     pick: &PhasePick,
 ) -> Result<ProductEnvelope, StationError> {
@@ -109,10 +110,11 @@ pub fn pick_envelope(
     )?];
     build(
         producer,
-        effective_utc,
+        created_utc,
+        ProtocolTimestamp::from_utc(pick.onset_utc),
         &pick_product_id(pick),
         ProductKind::PhasePick,
-        pick.schema_version,
+        &pick.schema_version,
         revision,
         lineage,
         serde_json::to_value(pick).map_err(|error| StationError::IdentitySerialization {
@@ -139,6 +141,7 @@ fn reference(kind: LineageKind, id: &str) -> Result<LineageReference, StationErr
 )]
 fn build(
     producer: &ProducerIdentity,
+    created_utc: ProtocolTimestamp,
     effective_utc: ProtocolTimestamp,
     product_id: &str,
     product_kind: ProductKind,
@@ -161,7 +164,7 @@ fn build(
         // cancellation and expiry belong to an event lifecycle that does not
         // exist yet, and a lifecycle field set from nowhere would imply one.
         lifecycle: Lifecycle::Active,
-        created_utc: effective_utc,
+        created_utc,
         effective_utc,
         expiry_utc: None,
         producer: producer.clone(),

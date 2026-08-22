@@ -42,6 +42,13 @@ struct TestArchive {
     writer: CaptureWriter,
 }
 
+struct PhaseRecordSpec {
+    first_sample_index: usize,
+    sample_count: usize,
+    phase_offset_nanos: u32,
+    ordinal: u64,
+}
+
 impl TestArchive {
     fn new() -> Result<Self, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
@@ -77,11 +84,45 @@ impl TestArchive {
             &[metadata],
         )?)
     }
+
+    fn record_with_phase_offset(
+        &self,
+        metadata: &AdmittedStationXmlSnapshot,
+        station: &str,
+        channel: &str,
+        spec: PhaseRecordSpec,
+    ) -> Result<NormalizedWaveformRecord, Box<dyn Error>> {
+        let bytes = record_bytes_with_phase_offset(
+            station,
+            channel,
+            spec.first_sample_index,
+            spec.sample_count,
+            spec.phase_offset_nanos,
+        )?;
+        let origin = ArchiveOrigin {
+            provider: "test-archive".to_owned(),
+            endpoint: "test-bucket".to_owned(),
+            object_key: format!("{station}-{channel}-{}-phase.ms", spec.first_sample_index),
+            receipt_sha256: "a".repeat(64),
+        };
+        Ok(normalize_archive_record(
+            &self.writer,
+            &origin,
+            &bytes,
+            spec.ordinal,
+            MiniSeedLimits::default(),
+            &[metadata],
+        )?)
+    }
 }
 
-fn start_time(sample_index: usize) -> Result<NanoTime, Box<dyn Error>> {
+fn start_time_with_phase_offset(
+    sample_index: usize,
+    phase_offset_nanos: u32,
+) -> Result<NanoTime, Box<dyn Error>> {
     let offset_nanos = u64::try_from(sample_index)?
         .checked_mul(SAMPLE_PERIOD_NANOS)
+        .and_then(|value| value.checked_add(u64::from(phase_offset_nanos)))
         .ok_or("test start offset overflow")?;
     let absolute_second = 3_u64
         .checked_add(offset_nanos / 1_000_000_000)
@@ -108,6 +149,16 @@ fn record_bytes(
     first_sample_index: usize,
     sample_count: usize,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    record_bytes_with_phase_offset(station, channel, first_sample_index, sample_count, 0)
+}
+
+fn record_bytes_with_phase_offset(
+    station: &str,
+    channel: &str,
+    first_sample_index: usize,
+    sample_count: usize,
+    phase_offset_nanos: u32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut samples = Vec::with_capacity(sample_count);
     for index in 0..sample_count {
         let absolute = first_sample_index
@@ -117,7 +168,10 @@ fn record_bytes(
     }
     let record = MseedRecord::new_v3()
         .with_nslc(NETWORK, station, LOCATION, channel)
-        .with_start_time(start_time(first_sample_index)?)
+        .with_start_time(start_time_with_phase_offset(
+            first_sample_index,
+            phase_offset_nanos,
+        )?)
         .with_sample_rate(SAMPLE_RATE_HZ)
         .with_encoding(EncodingFormat::Int32)
         .with_samples(Samples::Int(samples));
@@ -144,6 +198,24 @@ const fn roles() -> [ComponentRole; 3] {
     ]
 }
 
+fn epoch_sha256(
+    metadata: &AdmittedStationXmlSnapshot,
+    station: &str,
+    channel: &str,
+) -> Result<String, Box<dyn Error>> {
+    let canonical = format!(
+        "FDSN:{NETWORK}_{station}_{LOCATION}_{}_{}_{}",
+        &channel[0..1],
+        &channel[1..2],
+        &channel[2..3]
+    );
+    let epochs = metadata.catalog().epochs_for_source(&canonical);
+    if epochs.len() != 1 {
+        return Err(format!("{canonical} has {} metadata epochs", epochs.len()).into());
+    }
+    Ok(epochs[0].epoch_sha256().to_hex())
+}
+
 fn registry_for(
     metadata: &AdmittedStationXmlSnapshot,
     stations: &[&str],
@@ -155,7 +227,7 @@ fn registry_for(
                 identity: ExpectedStreamIdentity::new(NETWORK, station, LOCATION, channel)?,
                 role,
                 metadata_snapshot_sha256: metadata.raw_sha256(),
-                metadata_epoch_id: format!("{station}-{channel}"),
+                metadata_epoch_id: epoch_sha256(metadata, station, channel)?,
                 sample_rate_hz: 100,
                 phase_nanos: 0,
                 timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -198,6 +270,43 @@ fn station_records(
             ordinal = ordinal.checked_add(1).ok_or("test ordinal overflow")?;
             index = index.checked_add(count).ok_or("test index overflow")?;
         }
+    }
+    Ok(records)
+}
+
+fn phase_shifted_station_records(
+    archive: &TestArchive,
+    metadata: &AdmittedStationXmlSnapshot,
+    station: &str,
+    later_phase_offset_nanos: u32,
+) -> Result<Vec<NormalizedWaveformRecord>, Box<dyn Error>> {
+    let mut records = Vec::new();
+    let mut ordinal = 0_u64;
+    for channel in CHANNELS {
+        records.push(archive.record_with_phase_offset(
+            metadata,
+            station,
+            channel,
+            PhaseRecordSpec {
+                first_sample_index: 0,
+                sample_count: 200,
+                phase_offset_nanos: 0,
+                ordinal,
+            },
+        )?);
+        ordinal = ordinal.checked_add(1).ok_or("test ordinal overflow")?;
+        records.push(archive.record_with_phase_offset(
+            metadata,
+            station,
+            channel,
+            PhaseRecordSpec {
+                first_sample_index: 200,
+                sample_count: 200,
+                phase_offset_nanos: later_phase_offset_nanos,
+                ordinal,
+            },
+        )?);
+        ordinal = ordinal.checked_add(1).ok_or("test ordinal overflow")?;
     }
     Ok(records)
 }
@@ -407,7 +516,7 @@ fn a_stalled_station_cannot_hold_back_a_healthy_one() -> Result<(), Box<dyn Erro
             identity: ExpectedStreamIdentity::new(NETWORK, "FAST", LOCATION, channel)?,
             role,
             metadata_snapshot_sha256: metadata.raw_sha256(),
-            metadata_epoch_id: format!("FAST-{channel}"),
+            metadata_epoch_id: epoch_sha256(&metadata, "FAST", channel)?,
             sample_rate_hz: 100,
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -416,7 +525,7 @@ fn a_stalled_station_cannot_hold_back_a_healthy_one() -> Result<(), Box<dyn Erro
             identity: ExpectedStreamIdentity::new(NETWORK, "SLOW", LOCATION, channel)?,
             role,
             metadata_snapshot_sha256: stalled.raw_sha256(),
-            metadata_epoch_id: format!("SLOW-{channel}"),
+            metadata_epoch_id: epoch_sha256(&stalled, "SLOW", channel)?,
             sample_rate_hz: 100,
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -447,6 +556,67 @@ fn a_stalled_station_cannot_hold_back_a_healthy_one() -> Result<(), Box<dyn Erro
     // And the stalled station is decided at end of input rather than silently
     // dropped, so it still appears in the denominator.
     assert!(slow.unavailable_windows > 0);
+    Ok(())
+}
+
+#[test]
+fn a_longer_station_cannot_extend_a_shorter_stations_eof_denominator() -> Result<(), Box<dyn Error>>
+{
+    let archive = TestArchive::new()?;
+    let short_metadata = snapshot("SHORT")?;
+    let long_metadata = snapshot("LONG")?;
+    let short_records = station_records(&archive, &short_metadata, "SHORT", 350, 100, 0)?;
+    let long_records = station_records(&archive, &long_metadata, "LONG", 950, 100, 1_000)?;
+
+    let isolated = run(
+        short_records.clone(),
+        registry_for(&short_metadata, &["SHORT"])?,
+    )?;
+
+    let mut declared = Vec::new();
+    for (metadata, station) in [(&short_metadata, "SHORT"), (&long_metadata, "LONG")] {
+        for (channel, role) in CHANNELS.iter().zip(roles()) {
+            declared.push(ExpectedStream {
+                identity: ExpectedStreamIdentity::new(NETWORK, station, LOCATION, channel)?,
+                role,
+                metadata_snapshot_sha256: metadata.raw_sha256(),
+                metadata_epoch_id: epoch_sha256(metadata, station, channel)?,
+                sample_rate_hz: 100,
+                phase_nanos: 0,
+                timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
+            });
+        }
+    }
+    let mut combined_records = short_records;
+    combined_records.extend(long_records);
+    let combined = run(combined_records, ExpectedStreamRegistry::new(declared)?)?;
+
+    let short_group = ExpectedStreamIdentity::new(NETWORK, "SHORT", LOCATION, "HHZ")?
+        .group()
+        .label();
+    let station_decisions = |result: &CoverageWatermarkReplayResult| {
+        result
+            .decisions()
+            .iter()
+            .filter(|decision| decision.group == short_group)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(station_decisions(&isolated), station_decisions(&combined));
+
+    let isolated_group = isolated
+        .summary()
+        .groups
+        .iter()
+        .find(|group| group.group == short_group)
+        .ok_or("isolated run omitted the short station")?;
+    let combined_group = combined
+        .summary()
+        .groups
+        .iter()
+        .find(|group| group.group == short_group)
+        .ok_or("combined run omitted the short station")?;
+    assert_eq!(isolated_group, combined_group);
     Ok(())
 }
 
@@ -652,6 +822,20 @@ fn end_of_input_decides_every_retained_window_exactly_once() -> Result<(), Box<d
         result.summary().decided_windows,
         u64::try_from(result.decisions().len())?
     );
+    assert_eq!(result.summary().undecidable_eof_frames, 1);
+    assert_eq!(
+        u64::try_from(result.frames().len())?,
+        result
+            .summary()
+            .groups
+            .iter()
+            .map(|group| group.frames)
+            .sum::<u64>()
+    );
+    assert_eq!(
+        result.summary().pipeline_statistics.emitted_frames,
+        u64::try_from(result.frames().len())? + result.summary().undecidable_eof_frames
+    );
     Ok(())
 }
 
@@ -691,7 +875,7 @@ fn a_group_whose_streams_declare_two_grids_is_refused_before_it_runs() -> Result
             identity: ExpectedStreamIdentity::new(NETWORK, "GRID", LOCATION, channel)?,
             role,
             metadata_snapshot_sha256: metadata.raw_sha256(),
-            metadata_epoch_id: format!("GRID-{channel}"),
+            metadata_epoch_id: epoch_sha256(&metadata, "GRID", channel)?,
             sample_rate_hz: if index == 2 { 50 } else { 100 },
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -879,7 +1063,7 @@ fn a_record_that_disagrees_with_its_declaration_becomes_a_barrier() -> Result<()
             role,
             // A snapshot no record carries.
             metadata_snapshot_sha256: eew_domain::ContentHash::from_bytes([9_u8; 32]),
-            metadata_epoch_id: format!("DECL-{channel}"),
+            metadata_epoch_id: epoch_sha256(&metadata, "DECL", channel)?,
             sample_rate_hz: 100,
             phase_nanos: 0,
             timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
@@ -896,6 +1080,86 @@ fn a_record_that_disagrees_with_its_declaration_becomes_a_barrier() -> Result<()
         .map(|stream| stream.barriers)
         .sum();
     assert!(barriers > 0, "a disagreeing record raised no barrier");
+    Ok(())
+}
+
+#[test]
+fn a_record_with_the_wrong_declared_metadata_epoch_becomes_a_typed_barrier()
+-> Result<(), Box<dyn Error>> {
+    // The snapshot can be correct while the declared covering epoch is not.
+    // ADR-0041 requires both, so comparing only the snapshot would leave the
+    // epoch field as provenance theatre rather than an enforced basis.
+    let archive = TestArchive::new()?;
+    let metadata = snapshot("EPOCH")?;
+    let records = station_records(&archive, &metadata, "EPOCH", 400, 100, 0)?;
+    let mut declared = Vec::new();
+    for (channel, role) in CHANNELS.iter().zip(roles()) {
+        declared.push(ExpectedStream {
+            identity: ExpectedStreamIdentity::new(NETWORK, "EPOCH", LOCATION, channel)?,
+            role,
+            metadata_snapshot_sha256: metadata.raw_sha256(),
+            metadata_epoch_id: eew_domain::ContentHash::from_bytes([9_u8; 32]).to_hex(),
+            sample_rate_hz: 100,
+            phase_nanos: 0,
+            timing_basis: TimingPrecisionBasis::MiniSeed3Nanosecond,
+        });
+    }
+    let result = run(records, ExpectedStreamRegistry::new(declared)?)?;
+
+    assert!(ready_windows(result.decisions()).is_empty());
+    assert!(
+        result
+            .summary()
+            .barrier_reasons
+            .iter()
+            .any(|reason| reason.reason == "metadata_epoch_changed" && reason.count > 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_phase_change_inside_declared_precision_advances_the_declared_grid()
+-> Result<(), Box<dyn Error>> {
+    let archive = TestArchive::new()?;
+    let metadata = snapshot("PHASE")?;
+    let records = phase_shifted_station_records(&archive, &metadata, "PHASE", 1)?;
+    let result = run(records, registry_for(&metadata, &["PHASE"])?)?;
+
+    assert_eq!(result.summary().coverage_ready_windows, 4);
+    assert!(
+        !result
+            .summary()
+            .barrier_reasons
+            .iter()
+            .any(|reason| reason.reason == "phase_mismatch")
+    );
+    assert!(result.frames().iter().any(|frame| {
+        frame
+            .component_window()
+            .summary()
+            .window_timing_basis
+            .phase_nanos
+            == 1
+    }));
+    Ok(())
+}
+
+#[test]
+fn a_phase_change_outside_declared_precision_remains_a_typed_barrier() -> Result<(), Box<dyn Error>>
+{
+    let archive = TestArchive::new()?;
+    let metadata = snapshot("PHBAD")?;
+    let records = phase_shifted_station_records(&archive, &metadata, "PHBAD", 4)?;
+    let result = run(records, registry_for(&metadata, &["PHBAD"])?)?;
+
+    assert!(
+        result
+            .summary()
+            .barrier_reasons
+            .iter()
+            .any(|reason| reason.reason == "phase_mismatch" && reason.count == 3)
+    );
+    assert!(result.summary().unavailable_windows > 0);
     Ok(())
 }
 

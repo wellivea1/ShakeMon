@@ -6,7 +6,7 @@
 //! console could show a healthy station whose detector path had never run.
 //!
 //! This is that path. The session's own StationXML is admitted, its records are
-//! normalized against it, the registered ADR-0040 archive runner produces
+//! normalized against it, the registered ADR-0041 coverage-watermark runner produces
 //! detector-input frames, and [`eew_station::StationProcessor`] turns those
 //! into candidates and picks. Each one becomes a product scheduled at its own
 //! instant, so replaying the session releases detections where they happened
@@ -14,18 +14,12 @@
 //!
 //! ## What the counts are for
 //!
-//! [`DetectionRun::summary`] reports frames emitted and frames available. On a
-//! real archive slice those numbers are frequently 2,742 and **zero**: archive
-//! records are whole-record objects whose ends have nothing to do with each
-//! other, and the ADR-0040 component deadline is 250 ms. A console that showed
-//! no detections without saying that would look like a console whose detector
-//! found nothing, which is a different claim entirely.
-//!
-//! ADR-0041's coverage-watermark runner is the successor that answers the
-//! question this one cannot. It requires an expected-stream registry naming
-//! each stream's component role, and a session descriptor does not declare
-//! roles — so wiring it here needs a descriptor change first, and deriving the
-//! role from the channel suffix is exactly what ADR-0041 decision 3 forbids.
+//! [`DetectionRun::summary`] reports the complete value-free ADR-0041 run state,
+//! including the registry and configuration hashes, coverage decisions,
+//! barriers, recordization wait, and component spread. A legacy or invalid
+//! descriptor still opens for raw-count viewports, but this module emits no
+//! scientific product and records the exact registry refusal instead of
+//! pretending the detector ran and found nothing.
 //!
 //! ## What this does not do
 //!
@@ -38,7 +32,7 @@ use std::sync::Arc;
 
 use eew_core::{
     ArchiveOrigin, CausalArchiveReplayLimits, NormalizedWaveformRecord, plan_causal_archive_replay,
-    run_causal_archive_detector_input_replay,
+    run_coverage_watermark_replay,
 };
 use eew_detect::recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector};
 use eew_ingest::{
@@ -51,6 +45,7 @@ use eew_station::{
     envelope::{candidate_envelope, pick_envelope},
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::{
     BackendError,
@@ -66,11 +61,24 @@ use crate::{
 /// one from all of it.
 pub const MAX_DETECTION_RECORDS: usize = 20_000;
 
+/// One reason attached to unavailable coverage decisions, with its denominator.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BarrierReasonCount {
+    pub reason: String,
+    pub count: u64,
+}
+
 /// What one detection run found, without any sample values.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DetectionRunSummary {
     pub schema_version: &'static str,
     pub runner_identity: &'static str,
+    /// True only when the ADR-0041 runner completed successfully.
+    pub scientific_path_available: bool,
+    /// Why raw viewports opened without a scientific run.
+    pub scientific_path_unavailable_reason: Option<String>,
+    pub records_admitted: u64,
+    pub records_refused: u64,
     pub records_normalized: u64,
     /// Records the session held that this run did not read.
     ///
@@ -87,6 +95,24 @@ pub struct DetectionRunSummary {
     /// rather than counted, because "no detections" and "no readable metadata"
     /// need different responses.
     pub metadata_refusals: Vec<String>,
+    pub required_streams: u64,
+    pub optional_streams: u64,
+    /// Records from declared optional streams retained for raw viewports and
+    /// deliberately excluded from the required scientific watermark.
+    pub optional_records_ignored: u64,
+    /// Hash of every descriptor declaration, including optional status.
+    pub descriptor_registry_sha256: Option<String>,
+    /// Hash of the required streams that actually drive the watermark.
+    pub coverage_registry_sha256: Option<String>,
+    pub configuration_sha256: String,
+    pub schedule_sha256: Option<String>,
+    pub windows_decided: u64,
+    pub coverage_ready_windows: u64,
+    pub unavailable_windows: u64,
+    pub unregistered_records: u64,
+    pub barrier_reasons: Vec<BarrierReasonCount>,
+    pub maximum_recordization_wait_nanos: i64,
+    pub maximum_component_availability_spread_nanos: u64,
     pub frames_emitted: u64,
     /// Frames carrying canonical three-component samples a detector can read.
     ///
@@ -95,6 +121,24 @@ pub struct DetectionRunSummary {
     pub frames_available: u64,
     pub candidates: u64,
     pub picks: u64,
+    pub warning_capability: bool,
+    pub qualification: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct RunContext {
+    records_admitted: u64,
+    records_refused: u64,
+    records_normalized: u64,
+    records_beyond_limit: u64,
+    records_not_normalized: u64,
+    metadata_refusals: Vec<String>,
+    required_streams: u64,
+    optional_streams: u64,
+    optional_records_ignored: u64,
+    descriptor_registry_sha256: Option<String>,
+    coverage_registry_sha256: Option<String>,
+    configuration_sha256: String,
 }
 
 /// The detections a session produced, and what the run itself did.
@@ -116,22 +160,45 @@ impl DetectionRun {
         &self.summary
     }
 
-    /// An empty run, and what explains it.
+    /// A raw-only session, and what prevented its scientific path.
     #[must_use]
-    pub fn empty(reason_records: u64, metadata_refusals: Vec<String>) -> Self {
+    fn unavailable(context: RunContext, reason: String) -> Self {
         Self {
             scheduled: Vec::new(),
             summary: DetectionRunSummary {
-                schema_version: "eew.detection-run.summary/1",
-                runner_identity: eew_core::CAUSAL_ARCHIVE_REPLAY_IDENTITY,
-                records_normalized: 0,
-                records_beyond_limit: 0,
-                records_not_normalized: reason_records,
-                metadata_refusals,
+                schema_version: "eew.detection-run.summary/2",
+                runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
+                scientific_path_available: false,
+                scientific_path_unavailable_reason: Some(reason),
+                records_admitted: context.records_admitted,
+                records_refused: context.records_refused,
+                records_normalized: context.records_normalized,
+                records_beyond_limit: context.records_beyond_limit,
+                records_not_normalized: context.records_not_normalized,
+                metadata_refusals: context.metadata_refusals,
+                required_streams: context.required_streams,
+                optional_streams: context.optional_streams,
+                optional_records_ignored: context.optional_records_ignored,
+                descriptor_registry_sha256: context.descriptor_registry_sha256,
+                coverage_registry_sha256: context.coverage_registry_sha256,
+                configuration_sha256: context.configuration_sha256,
+                schedule_sha256: None,
+                windows_decided: 0,
+                coverage_ready_windows: 0,
+                unavailable_windows: 0,
+                unregistered_records: 0,
+                barrier_reasons: Vec::new(),
+                maximum_recordization_wait_nanos: 0,
+                maximum_component_availability_spread_nanos: 0,
                 frames_emitted: 0,
                 frames_available: 0,
                 candidates: 0,
                 picks: 0,
+                warning_capability: false,
+                qualification: concat!(
+                    "experimental historical scientific replay only; no detector selection, ",
+                    "warning capability, live latency, or operational qualification",
+                ),
             },
         }
     }
@@ -177,16 +244,18 @@ pub fn admit_session_metadata(
             .push("the session declares no metadata source URL".to_owned());
         return Ok(metadata);
     };
+    let mut metadata_index = 0_usize;
     for file in session.files_mut() {
         if file.reference.kind != ReferenceKind::StationMetadata {
             continue;
         }
+        let reference = format!("station metadata reference {metadata_index}");
+        metadata_index = metadata_index.saturating_add(1);
         let bytes =
             file.take_verified_bytes()
                 .ok_or_else(|| BackendError::VerifiedBytesConsumed {
-                    path: file.reference.path.display().to_string(),
+                    path: reference.clone(),
                 })?;
-        let path = file.reference.path.display().to_string();
         let provenance = StationXmlSnapshotProvenance::new(
             eew_domain::ProviderId::new(descriptor.provider.as_str()).map_err(|error| {
                 BackendError::HistoricalSessionInvalid {
@@ -216,13 +285,13 @@ pub fn admit_session_metadata(
         let provenance = match provenance {
             Ok(provenance) => provenance,
             Err(error) => {
-                metadata.refusals.push(format!("{path}: {error}"));
+                metadata.refusals.push(format!("{reference}: {error}"));
                 continue;
             }
         };
         match admit_stationxml(&bytes, provenance, StationXmlLimits::default()) {
             Ok(snapshot) => metadata.snapshots.push(snapshot),
-            Err(error) => metadata.refusals.push(format!("{path}: {error}")),
+            Err(error) => metadata.refusals.push(format!("{reference}: {error}")),
         }
     }
     Ok(metadata)
@@ -241,28 +310,82 @@ pub fn admit_session_metadata(
 pub fn run(
     producer: &ProducerIdentity,
     session_origin: ProtocolTimestamp,
-    records: Vec<Arc<NormalizedWaveformRecord>>,
-    records_beyond_limit: u64,
-    records_not_normalized: u64,
-    metadata_refusals: Vec<String>,
+    descriptor: &crate::historical::HistoricalSession,
+    archive: &crate::archive::ArchiveRead,
 ) -> Result<DetectionRun, BackendError> {
-    if records.is_empty() {
-        let mut run = DetectionRun::empty(records_not_normalized, metadata_refusals);
-        run.summary.records_beyond_limit = records_beyond_limit;
-        return Ok(run);
-    }
+    let records: Vec<Arc<NormalizedWaveformRecord>> = archive.normalized().to_vec();
+    let records_admitted = u64::try_from(archive.records_read()).unwrap_or(u64::MAX);
+    let records_refused = u64::try_from(archive.refused_count()).unwrap_or(u64::MAX);
+    let records_beyond_limit = archive.records_beyond_detection_limit();
+    let records_not_normalized = archive.records_not_normalized();
+    let config = detector_input_config()?;
+    let configuration_sha256 = hash_configuration(&config)?;
     let records_normalized = u64::try_from(records.len()).unwrap_or(u64::MAX);
+    let mut context = RunContext {
+        records_admitted,
+        records_refused,
+        records_normalized,
+        records_beyond_limit,
+        records_not_normalized,
+        metadata_refusals: archive.metadata_refusals().to_vec(),
+        required_streams: 0,
+        optional_streams: 0,
+        optional_records_ignored: 0,
+        descriptor_registry_sha256: None,
+        coverage_registry_sha256: None,
+        configuration_sha256,
+    };
+    let prepared = match descriptor.prepare_expected_stream_registry() {
+        Ok(prepared) => prepared,
+        Err(error) => return Ok(DetectionRun::unavailable(context, error.to_string())),
+    };
+    context.required_streams = u64::try_from(prepared.required_streams).unwrap_or(u64::MAX);
+    context.optional_streams = u64::try_from(prepared.optional_streams).unwrap_or(u64::MAX);
+    context.descriptor_registry_sha256 = Some(prepared.descriptor_registry_sha256.clone());
+    context.coverage_registry_sha256 = Some(prepared.registry.summary().registry_sha256.clone());
+    if let Err(reason) = validate_declared_geometry(&prepared, &records) {
+        return Ok(DetectionRun::unavailable(context, reason));
+    }
+    if records_beyond_limit != 0 {
+        return Ok(DetectionRun::unavailable(
+            context,
+            concat!(
+                "the session exceeded the bounded scientific record limit; ",
+                "prefix execution is prohibited"
+            )
+            .to_owned(),
+        ));
+    }
+    if records.is_empty() {
+        return Ok(DetectionRun::unavailable(
+            context,
+            "the session contained no normalized scientific records".to_owned(),
+        ));
+    }
     let limits = CausalArchiveReplayLimits::default();
-    let owned: Vec<NormalizedWaveformRecord> = records
-        .into_iter()
-        .map(|record| (*record).clone())
-        .collect();
+    let mut owned = Vec::with_capacity(records.len());
+    for record in records {
+        if normalized_identity(&record)
+            .is_some_and(|identity| prepared.optional_identities.contains(&identity))
+        {
+            context.optional_records_ignored = context.optional_records_ignored.saturating_add(1);
+        } else {
+            owned.push((*record).clone());
+        }
+    }
+    if owned.is_empty() {
+        return Ok(DetectionRun::unavailable(
+            context,
+            "the session contained no normalized required-stream records".to_owned(),
+        ));
+    }
     let plan = plan_causal_archive_replay(owned, limits).map_err(|error| {
         BackendError::HistoricalSessionInvalid {
             reason: format!("the session's records could not be planned: {error}"),
         }
     })?;
-    let result = run_causal_archive_detector_input_replay(plan, detector_input_config()?).map_err(
+    let schedule_sha256 = plan.summary().schedule_sha256.clone();
+    let result = run_coverage_watermark_replay(plan, prepared.registry, config, limits).map_err(
         |error| BackendError::HistoricalSessionInvalid {
             reason: format!("the session's records could not be replayed: {error}"),
         },
@@ -280,18 +403,17 @@ pub fn run(
     let mut picks = 0_u64;
     let session_start_nanos = session_origin.utc().unix_nanos();
     for frame in result.frames() {
+        let created_utc = frame.summary().processing_completed_at_utc;
+        let scheduled_at_ns = offset_ns(session_start_nanos, created_utc.unix_nanos());
         let outcome = processor.observe(frame, &clock).map_err(station_failed)?;
         for candidate in outcome.candidates() {
             candidates = candidates.saturating_add(1);
             scheduled.push(ScheduledProduct {
-                at_ns: offset_ns(
-                    session_start_nanos,
-                    candidate.first_crossing_utc.unix_nanos(),
-                ),
+                at_ns: scheduled_at_ns,
                 operation: Operation::Upsert,
                 envelope: candidate_envelope(
                     producer,
-                    protocol_instant(candidate.first_crossing_utc)?,
+                    protocol_instant(created_utc)?,
                     Revision::new(1).map_err(|error| BackendError::HistoricalSessionInvalid {
                         reason: error.to_string(),
                     })?,
@@ -303,11 +425,11 @@ pub fn run(
         for pick in outcome.picks() {
             picks = picks.saturating_add(1);
             scheduled.push(ScheduledProduct {
-                at_ns: offset_ns(session_start_nanos, pick.onset_utc.unix_nanos()),
+                at_ns: scheduled_at_ns,
                 operation: Operation::Upsert,
                 envelope: pick_envelope(
                     producer,
-                    protocol_instant(pick.onset_utc)?,
+                    protocol_instant(created_utc)?,
                     Revision::new(1).map_err(|error| BackendError::HistoricalSessionInvalid {
                         reason: error.to_string(),
                     })?,
@@ -321,22 +443,136 @@ pub fn run(
     // rather than in the order the frames were processed.
     scheduled.sort_by_key(|product| product.at_ns);
 
-    let statistics = result.summary().pipeline_statistics.clone();
+    let replay = result.summary();
+    let statistics = replay.pipeline_statistics.clone();
+    let maximum_recordization_wait_nanos = replay
+        .groups
+        .iter()
+        .map(|group| group.maximum_recordization_wait_nanos)
+        .max()
+        .unwrap_or(0);
+    let maximum_component_availability_spread_nanos = replay
+        .groups
+        .iter()
+        .map(|group| group.maximum_component_availability_spread_nanos)
+        .max()
+        .unwrap_or(0);
     Ok(DetectionRun {
         scheduled,
         summary: DetectionRunSummary {
-            schema_version: "eew.detection-run.summary/1",
-            runner_identity: eew_core::CAUSAL_ARCHIVE_REPLAY_IDENTITY,
-            records_normalized,
-            records_beyond_limit,
-            records_not_normalized,
-            metadata_refusals,
+            schema_version: "eew.detection-run.summary/2",
+            runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
+            scientific_path_available: true,
+            scientific_path_unavailable_reason: None,
+            records_admitted: context.records_admitted,
+            records_refused: context.records_refused,
+            records_normalized: context.records_normalized,
+            records_beyond_limit: context.records_beyond_limit,
+            records_not_normalized: context.records_not_normalized,
+            metadata_refusals: context.metadata_refusals,
+            required_streams: context.required_streams,
+            optional_streams: context.optional_streams,
+            optional_records_ignored: context.optional_records_ignored,
+            descriptor_registry_sha256: context.descriptor_registry_sha256,
+            coverage_registry_sha256: context.coverage_registry_sha256,
+            configuration_sha256: context.configuration_sha256,
+            schedule_sha256: Some(schedule_sha256),
+            windows_decided: replay.decided_windows,
+            coverage_ready_windows: replay.coverage_ready_windows,
+            unavailable_windows: replay.unavailable_windows,
+            unregistered_records: replay.unregistered_records,
+            barrier_reasons: replay
+                .barrier_reasons
+                .iter()
+                .map(|reason| BarrierReasonCount {
+                    reason: reason.reason.clone(),
+                    count: reason.count,
+                })
+                .collect(),
+            maximum_recordization_wait_nanos,
+            maximum_component_availability_spread_nanos,
             frames_emitted: statistics.emitted_frames,
             frames_available: statistics.available_frames,
             candidates,
             picks,
+            warning_capability: false,
+            qualification: concat!(
+                "experimental historical scientific replay only; no detector selection, ",
+                "warning capability, live latency, or operational qualification",
+            ),
         },
     })
+}
+
+fn normalized_identity(
+    record: &NormalizedWaveformRecord,
+) -> Option<eew_core::ExpectedStreamIdentity> {
+    let source = record.admitted_miniseed().source();
+    eew_core::ExpectedStreamIdentity::new(
+        source.network(),
+        source.station(),
+        source.location(),
+        source.channel(),
+    )
+    .ok()
+}
+
+fn validate_declared_geometry(
+    prepared: &crate::historical::PreparedExpectedStreamRegistry,
+    records: &[Arc<NormalizedWaveformRecord>],
+) -> Result<(), String> {
+    for record in records {
+        let Some(identity) = normalized_identity(record) else {
+            continue;
+        };
+        let Some(expected) = prepared.declared_streams.get(&identity) else {
+            continue;
+        };
+        // A basis mismatch belongs to the ADR-0041 typed barrier path. Only a
+        // record on the exact declared snapshot/epoch can validate the role.
+        if record.metadata().snapshot().raw_sha256() != expected.metadata_snapshot_sha256
+            || record.metadata().epoch().epoch_sha256().to_hex() != expected.metadata_epoch_id
+        {
+            continue;
+        }
+        let class =
+            eew_core::classify_component_orientation(record.metadata().epoch().dip_degrees());
+        let compatible = matches!(
+            (expected.role, class),
+            (
+                eew_core::ComponentRole::Vertical,
+                eew_core::ComponentOrientationClass::Vertical
+            ) | (
+                eew_core::ComponentRole::NorthHorizontal | eew_core::ComponentRole::EastHorizontal,
+                eew_core::ComponentOrientationClass::Horizontal
+            )
+        );
+        if !compatible {
+            return Err(format!(
+                "expected stream {} declares role {}, but its exact metadata epoch is {class:?}",
+                identity.fdsn(),
+                expected.role.as_str(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn hash_configuration(
+    config: &eew_core::DetectorInputPipelineConfig,
+) -> Result<String, BackendError> {
+    let bytes =
+        serde_json::to_vec(config).map_err(|error| BackendError::HistoricalSessionInvalid {
+            reason: format!("the detector-input configuration could not be serialized: {error}"),
+        })?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"eew-backend-historical-detector-input-configuration-v1\0");
+    hasher.update(bytes);
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// The origin every session's archive records are read under.

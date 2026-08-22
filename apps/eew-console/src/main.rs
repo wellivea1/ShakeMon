@@ -26,6 +26,7 @@ mod waveform_view;
 
 use eew_viz::{
     DISCLAIMER,
+    camera::{CameraError, MapCameraState},
     inspect::{Hold, Inspection},
     keymap::{Action, BINDINGS},
     layers::{Layer, LayerSet},
@@ -497,6 +498,14 @@ struct Console {
     hovered: Option<Point>,
     /// The map viewport from the last frame, used to convert pointer positions.
     map_viewport: VizRect,
+    /// Client-local camera fitted to the current scientific extent.
+    ///
+    /// This is presentation state only. The backend never receives it and no
+    /// camera change can revise a product or journal entry.
+    map_camera: Option<MapCameraState>,
+    /// Typed reason the current product geometry cannot enter the first
+    /// regional display profile.
+    map_camera_error: Option<CameraError>,
 }
 
 impl Console {
@@ -529,6 +538,8 @@ impl Console {
             pinned: None,
             hovered: None,
             map_viewport: VizRect::new(0.0, 0.0, 1.0, 1.0),
+            map_camera: None,
+            map_camera_error: None,
         }
     }
 }
@@ -579,7 +590,40 @@ impl Console {
             },
             (None, None) => return None,
         };
-        scene::inspect(&self.projected, self.map_viewport, self.clock_s(), &focus)
+        scene::inspect(
+            &self.projected,
+            self.map_camera.as_ref(),
+            self.clock_s(),
+            &focus,
+        )
+    }
+
+    /// Fits presentation state only when the geographic target or viewport
+    /// changes. Reusing the same state avoids resetting later follow/interaction
+    /// fields on every reactive frame.
+    fn ensure_map_camera(&mut self, viewport: VizRect, dpi_scale: f32) {
+        let Some(grid) = self.projected.grid() else {
+            self.map_camera = None;
+            self.map_camera_error = None;
+            return;
+        };
+        if self
+            .map_camera
+            .is_some_and(|camera| camera.is_fitted_for(grid, viewport, dpi_scale))
+        {
+            self.map_camera_error = None;
+            return;
+        }
+        match MapCameraState::fit_grid(grid, viewport, dpi_scale) {
+            Ok(camera) => {
+                self.map_camera = Some(camera);
+                self.map_camera_error = None;
+            }
+            Err(error) => {
+                self.map_camera = None;
+                self.map_camera_error = Some(error);
+            }
+        }
     }
 
     /// Asks the backend to move, in whole nanoseconds.
@@ -726,6 +770,7 @@ impl eframe::App for Console {
         // a map that disagree by one delta.
         self.backend = self.client.view();
         self.projected = projection::Projected::from_envelopes(&self.backend.products);
+        self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
 
         // The router sees the same coherent state everything else does. A feed
         // is stale when the console is not following the backend, or when the
@@ -1116,7 +1161,6 @@ impl Console {
     /// requested channels of its own choosing would be asking about material
     /// that may not exist in the open session.
     fn waveforms(&mut self, ui: &mut egui::Ui) {
-        let available = ui.available_rect_before_wrap();
         let channels = self.projected.session_channels();
 
         if channels.is_empty() {
@@ -1137,7 +1181,7 @@ impl Console {
 
         // One request per channel per window, and only when the window changed.
         // Asking every frame would turn a resize into a request storm.
-        self.request_viewports(&channels, available.width());
+        self.request_viewports(&channels, ui.available_width());
 
         let traces: Vec<waveform_view::Trace<'_>> = channels
             .iter()
@@ -1159,12 +1203,8 @@ impl Console {
             return;
         }
 
-        let plot = VizRect::new(
-            available.min.x,
-            available.min.y,
-            available.width(),
-            waveform_view::required_height(traces.len()).max(available.height()),
-        );
+        let markers =
+            waveform_view::project_markers(self.projected.detections(), self.projected.picks());
         let cursor = self.backend.clock.and_then(|clock| {
             clock
                 .replay_position_ns
@@ -1178,20 +1218,55 @@ impl Console {
                     })
                 })
         });
-        // A click in a lane selects that channel's station, so a selection made
-        // here is the same selection the map and the table show. The reference
-        // designs put the station's identity on its own card beside its trace;
-        // the lane header does the same job in the reserved inset.
-        let response = ui.allocate_rect(available, egui::Sense::click());
-        if let (true, Some(position)) = (response.clicked(), response.interact_pointer_pos()) {
-            let lane = waveform_view::lane_at(position.y - available.min.y);
-            self.selected_channel = lane
-                .and_then(|lane| traces.get(lane))
-                .map(|trace| trace.canonical_source.to_owned());
-        }
+        let marker_status = waveform_view::marker_status_text(&markers, &traces, cursor);
+        ui.label(
+            RichText::new(format!("WAVEFORM MARKERS \u{2014} {marker_status}"))
+                .size(theme::SMALL_PT)
+                .color(paint(if markers.notices().is_empty() {
+                    neutral::TEXT_SECONDARY
+                } else {
+                    status::WARN
+                })),
+        );
+        ui.add_space(rhythm::LABEL_GAP);
 
-        let scene = waveform_view::build(&traces, plot, cursor, self.selected_channel.as_deref());
+        let available = ui.available_rect_before_wrap();
+
+        let plot = VizRect::new(
+            available.min.x,
+            available.min.y,
+            available.width(),
+            waveform_view::required_height(traces.len()).max(available.height()),
+        );
+        // Reserve the canvas, then give each lane its own named interaction.
+        // Painter-only lanes otherwise emit no AccessKit nodes, and one canvas
+        // node cannot tell a keyboard or screen-reader user which channel its
+        // marker belongs to.
+        let focused_lane = waveform_view::interact_lanes(
+            ui,
+            available,
+            &traces,
+            &markers,
+            cursor,
+            &mut self.selected_channel,
+        );
+
+        let scene = waveform_view::build(
+            &traces,
+            &markers,
+            plot,
+            cursor,
+            self.selected_channel.as_deref(),
+        );
         paint::paint_scene(ui.painter(), &scene);
+        if let Some(rect) = focused_lane {
+            ui.painter().rect_stroke(
+                rect.shrink(1.0),
+                0.0,
+                egui::Stroke::new(2.0_f32, paint(neutral::ACCENT)),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         // A provenance strip along the bottom, as the reference consoles put
         // projection, sources, and version along theirs. Every surface in this
@@ -1269,6 +1344,23 @@ impl Console {
                     paint(status::WARN),
                 );
             }
+            let visible = markers.visible_for(trace, cursor);
+            let detections = visible
+                .iter()
+                .filter(|marker| matches!(marker.kind, waveform_view::MarkerKind::Detection { .. }))
+                .count();
+            let picks = visible.len().saturating_sub(detections);
+            painter.text(
+                egui::pos2(available.min.x + 8.0, top + 52.0),
+                egui::Align2::LEFT_TOP,
+                format!("{detections} crossing \u{b7} {picks} pick onset"),
+                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                paint(if visible.is_empty() {
+                    neutral::TEXT_TERTIARY
+                } else {
+                    status::INFO
+                }),
+            );
         }
     }
 
@@ -1314,8 +1406,17 @@ impl Console {
             available.width(),
             available.height(),
         );
+        self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
 
         let response = ui.allocate_rect(available, egui::Sense::click());
+        let accessible_map = scene::camera_status_text(
+            &self.projected,
+            self.map_camera.as_ref(),
+            self.map_camera_error,
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
+        });
         self.hovered = response
             .hover_pos()
             .map(|position| Point::new(position.x, position.y));
@@ -1323,7 +1424,7 @@ impl Console {
             // A click off the grid clears the pin rather than holding a cell
             // the reader did not choose. With nothing published there is no
             // grid at all, and every click clears.
-            self.pinned = scene::map_projection(&self.projected, self.map_viewport)
+            self.pinned = scene::map_projection(&self.projected, self.map_camera.as_ref())
                 .zip(self.projected.grid())
                 .and_then(|(projection, grid)| projection.cell_at(grid, point))
                 .map(|(row, column)| (row, column, point));
@@ -1331,6 +1432,7 @@ impl Console {
 
         let scene = scene::build(
             &self.projected,
+            self.map_camera.as_ref(),
             self.map_viewport,
             self.clock_s(),
             self.measure,
@@ -1343,17 +1445,20 @@ impl Console {
         // they mean opposite things: one is a backend that has published no
         // geography yet, the other is a map drawn over a region where nothing
         // is happening. The map says which.
-        if self.projected.grid().is_none() {
+        if self.projected.grid().is_none() || self.map_camera_error.is_some() {
             ui.painter().text(
                 available.center(),
                 egui::Align2::CENTER_CENTER,
-                match self.backend.connection {
-                    client::Connection::Compatible => {
-                        "No geographic product has been published yet."
-                    }
-                    client::Connection::Connecting => "Connecting to the backend",
-                    _ => "No backend state to draw.",
-                },
+                self.map_camera_error.map_or_else(
+                    || match self.backend.connection {
+                        client::Connection::Compatible => {
+                            "No geographic product has been published yet.".to_owned()
+                        }
+                        client::Connection::Connecting => "Connecting to the backend".to_owned(),
+                        _ => "No backend state to draw.".to_owned(),
+                    },
+                    |error| error.to_string(),
+                ),
                 FontId::new(theme::BODY_PT, FontFamily::Proportional),
                 paint(neutral::TEXT_SECONDARY),
             );
@@ -1369,7 +1474,8 @@ impl Console {
         // Graticule and scale labels first: they belong to the frame, and a
         // chip drawn over them should win.
         if self.layers.is_on(Layer::Graticule)
-            && let Some(projection) = scene::map_projection(&self.projected, self.map_viewport)
+            && let Some(projection) =
+                scene::map_projection(&self.projected, self.map_camera.as_ref())
             && let Some(grid) = self.projected.grid()
         {
             let painter = ui.painter_at(available);
@@ -1388,7 +1494,7 @@ impl Console {
                 data_rect,
                 IDENTITY_CHIP_RESERVE,
             );
-            if let Some(bar) = scene::scale_bar(&self.projected, self.map_viewport) {
+            if let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
                 panels::scale_label(&painter, &bar);
             }
         }

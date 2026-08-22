@@ -9,6 +9,7 @@ description = "Causal single-station detection records and bounded candidate det
 
 [dependencies]
 eew-domain.workspace = true
+eew-products.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

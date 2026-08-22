@@ -12,13 +12,14 @@
 use std::error::Error;
 
 use eew_detect::{
+    ThresholdBasis,
     candidate::{
-        CandidateLatency, DetectionCandidate, DetectorIdentity, Eligibility, InputCondition,
-        InputLineage, StreamIdentity,
+        CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
+        Eligibility, InputCondition, InputLineage, StreamIdentity,
     },
     pick::{
-        ComponentEvidence, OnsetQuality, OnsetUncertainty, PhaseFamily, PhasePick, PickConfidence,
-        PickState, PickerIdentity, Polarity,
+        ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily,
+        PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
     },
 };
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};
@@ -53,7 +54,7 @@ fn origin() -> Result<ProtocolTimestamp, Box<dyn Error>> {
 fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
     let utc = UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?;
     Ok(DetectionCandidate {
-        schema_version: "eew.detection-candidate/1",
+        schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
         candidate_id: "c".repeat(64),
         stream: StreamIdentity {
             canonical_source: "FDSN:XF_ADP01_00_H_H_Z".to_owned(),
@@ -62,12 +63,18 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
             provider: "test-archive".to_owned(),
             metadata_epoch: "e".repeat(64),
             component: None,
+            contributing_sources: vec![
+                "FDSN:XF_ADP01_00_H_H_Z".to_owned(),
+                "FDSN:XF_ADP01_00_H_H_N".to_owned(),
+                "FDSN:XF_ADP01_00_H_H_E".to_owned(),
+            ],
         },
         detector: DetectorIdentity {
             detector: "recursive-sta-lta".to_owned(),
             detector_version: "eew-detect/recursive-sta-lta/1".to_owned(),
             configuration_sha256: "b".repeat(64),
             threshold_version: "unselected/1".to_owned(),
+            threshold_basis: Some(ThresholdBasis::Unselected),
         },
         first_sample_utc: utc,
         latest_sample_utc: utc,
@@ -110,7 +117,7 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
 
 fn pick(candidate: &DetectionCandidate) -> Result<PhasePick, Box<dyn Error>> {
     Ok(PhasePick {
-        schema_version: "eew.phase-pick/1",
+        schema_version: PHASE_PICK_SCHEMA.to_owned(),
         pick_id: format!("{}::three-component-p", candidate.candidate_id),
         candidate_id: candidate.candidate_id.clone(),
         picker: PickerIdentity {
@@ -121,6 +128,13 @@ fn pick(candidate: &DetectionCandidate) -> Result<PhasePick, Box<dyn Error>> {
             matching_version: "unselected/1".to_owned(),
             debounce_version: "unselected/1".to_owned(),
             threshold_version: "unselected/1".to_owned(),
+            threshold_basis: Some(ThresholdBasis::Unselected),
+            refiner: Some(RefinerIdentity {
+                algorithm: eew_detect::refine::METHOD.to_owned(),
+                algorithm_version: eew_detect::refine::METHOD_VERSION.to_owned(),
+                configuration_version: "unselected/1".to_owned(),
+                threshold_basis: Some(ThresholdBasis::Unselected),
+            }),
         },
         family: PhaseFamily::P,
         detailed_phase: None,
@@ -167,6 +181,22 @@ fn a_candidate_becomes_an_envelope_the_protocol_accepts() -> Result<(), Box<dyn 
             .iter()
             .all(|reference| reference.kind == LineageKind::InputLedger)
     );
+    Ok(())
+}
+
+#[test]
+fn product_creation_does_not_relabel_the_earlier_observation_time() -> Result<(), Box<dyn Error>> {
+    let candidate = candidate()?;
+    let created =
+        ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(1_786_672_801_000_000_000)?);
+    let envelope = candidate_envelope(&producer()?, created, Revision::new(1)?, &candidate)?;
+
+    assert_eq!(envelope.created_utc, created);
+    assert_eq!(
+        envelope.effective_utc,
+        ProtocolTimestamp::from_utc(candidate.first_crossing_utc)
+    );
+    assert!(envelope.created_utc >= envelope.effective_utc);
     Ok(())
 }
 

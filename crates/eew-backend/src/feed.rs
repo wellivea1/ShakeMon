@@ -251,6 +251,7 @@ mod tests {
             end_exclusive_unix_nanos: 1_000_000_000,
             channels: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
             files: Vec::new(),
+            expected_stream_registry: None,
             external_reference: None,
             metadata_source_url: None,
         }
