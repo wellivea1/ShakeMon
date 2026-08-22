@@ -301,7 +301,9 @@ mod tests {
     fn the_inspector_states_in_text_what_the_map_shows_in_pixels() {
         let bundled: Projected = bundled_for_tests();
         let viewport = eew_viz::layout::Rect::new(0.0, 0.0, 800.0, 800.0);
-        let content = scene::map_projection(&bundled, viewport)
+        let camera = scene::fitted_camera(&bundled, viewport, 1.0)
+            .expect("the regional camera accepts the bundled extent");
+        let content = scene::map_projection(&bundled, camera.as_ref())
             .expect("the bundled scenario publishes an extent")
             .content();
         let focus = scene::Focus {
@@ -311,8 +313,8 @@ mod tests {
             ),
             hold: Hold::Pinned,
         };
-        let inspection =
-            scene::inspect(&bundled, viewport, 7.5, &focus).expect("a point inside the grid");
+        let inspection = scene::inspect(&bundled, camera.as_ref(), 7.5, &focus)
+            .expect("a point inside the grid");
 
         let update = tree_of(|ui| panels::inspector(ui, Some(&inspection), Measure::Pga));
         let text = readable(&update);

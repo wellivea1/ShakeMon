@@ -11,6 +11,7 @@ members = [
   "crates/eew-detect",
   "crates/eew-domain",
   "crates/eew-ingest",
+  "crates/eew-map-context",
   "crates/eew-products",
   "crates/eew-protocol",
   "crates/eew-station",
@@ -34,6 +35,7 @@ eew-core = { version = "=0.1.0", path = "crates/eew-core" }
 eew-detect = { version = "=0.1.0", path = "crates/eew-detect" }
 eew-domain = { version = "=0.1.0", path = "crates/eew-domain" }
 eew-ingest = { version = "=0.1.0", path = "crates/eew-ingest" }
+eew-map-context = { version = "=0.1.0", path = "crates/eew-map-context" }
 eew-products = { version = "=0.1.0", path = "crates/eew-products" }
 eew-protocol = { version = "=0.1.0", path = "crates/eew-protocol" }
 eew-station = { version = "=0.1.0", path = "crates/eew-station" }

@@ -3,8 +3,8 @@
 //! A legend maintained by hand is a second description of the map, and two
 //! descriptions drift. This one is *computed* from the same constants the
 //! renderer paints with: the ramp stops come from [`ramp::field_colour`], the
-//! phase strokes from [`map::phase_colour`] and [`map::phase_dash`], the hatch
-//! pitches and opacities from the `map` constants, the intensity steps from
+//! phase strokes from [`contours::phase_colour`] and [`contours::phase_dash`],
+//! the hatch pitches and opacities from the `fields` constants, the intensity steps from
 //! [`ramp::mmi_legend`]. Change a painted value and the legend follows in the
 //! same commit, because there is nowhere else for it to be written down.
 //!
@@ -14,8 +14,9 @@
 
 use crate::{
     color::Rgb,
+    contours, fields,
     layers::{Basis, Layer, LayerSet},
-    map, ramp,
+    marks, ramp,
     ramp::Measure,
     tokens::{casing, neutral},
 };
@@ -217,16 +218,16 @@ fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Ent
         Layer::Bands => vec![
             Entry::new(
                 Swatch::Wash {
-                    colour: map::phase_colour(Phase::P),
-                    alpha: map::BAND_ALPHA,
+                    colour: contours::phase_colour(Phase::P),
+                    alpha: contours::BAND_ALPHA,
                 },
                 "P may have arrived",
             )
             .with_note("earliest \u{2264} now \u{2264} latest"),
             Entry::new(
                 Swatch::Wash {
-                    colour: map::phase_colour(Phase::S),
-                    alpha: map::BAND_ALPHA,
+                    colour: contours::phase_colour(Phase::S),
+                    alpha: contours::BAND_ALPHA,
                 },
                 "S may have arrived",
             )
@@ -236,16 +237,16 @@ fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Ent
             Entry::new(
                 Swatch::Patch {
                     colour: crate::tokens::map::RUPTURE,
-                    alpha: map::PATCH_RUPTURED_ALPHA,
-                    half: map::PATCH_HALF_PX,
+                    alpha: marks::PATCH_RUPTURED_ALPHA,
+                    half: marks::PATCH_HALF_PX,
                 },
                 "Ruptured",
             ),
             Entry::new(
                 Swatch::Patch {
                     colour: crate::tokens::map::RUPTURE,
-                    alpha: map::PATCH_UNRUPTURED_ALPHA,
-                    half: map::PATCH_HALF_PX,
+                    alpha: marks::PATCH_UNRUPTURED_ALPHA,
+                    half: marks::PATCH_HALF_PX,
                 },
                 "Not yet reached",
             )
@@ -257,8 +258,8 @@ fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Ent
                 Swatch::Hatch {
                     colour: neutral::TEXT_PRIMARY,
                     rising: true,
-                    pitch: map::EXTRAPOLATION_PITCH,
-                    alpha: map::EXTRAPOLATION_ALPHA,
+                    pitch: fields::EXTRAPOLATION_PITCH,
+                    alpha: fields::EXTRAPOLATION_ALPHA,
                 },
                 "Beyond observational support",
             )
@@ -269,8 +270,8 @@ fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Ent
                 Swatch::Hatch {
                     colour: neutral::TEXT_PRIMARY,
                     rising: false,
-                    pitch: map::STALENESS_PITCH,
-                    alpha: map::STALENESS_ALPHA,
+                    pitch: fields::STALENESS_PITCH,
+                    alpha: fields::STALENESS_ALPHA,
                 },
                 "Stale",
             )
@@ -328,7 +329,7 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
     let mut entries = vec![Entry::new(
         Swatch::Disc {
             colour: ramp::field_colour(0.62),
-            radius: map::STATION_RADIUS_PX,
+            radius: marks::STATION_RADIUS_PX,
         },
         "Station observation",
     )];
@@ -336,7 +337,7 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
         Entry::new(
             Swatch::Disc {
                 colour: ramp::field_colour(0.62),
-                radius: map::STATION_RADIUS_PX,
+                radius: marks::STATION_RADIUS_PX,
             },
             "Filled on the field scale",
         )
@@ -345,7 +346,7 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
         Entry::new(
             Swatch::Disc {
                 colour: neutral::SURFACE_3,
-                radius: map::STATION_RADIUS_PX,
+                radius: marks::STATION_RADIUS_PX,
             },
             "Neutral fill",
         )
@@ -357,8 +358,8 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
 fn phase_entry(phase: Phase) -> Entry {
     Entry::new(
         Swatch::Line {
-            colour: map::phase_colour(phase),
-            dash: map::phase_dash(phase),
+            colour: contours::phase_colour(phase),
+            dash: contours::phase_dash(phase),
             cased: true,
             width: casing::STROKE_PX,
         },
@@ -598,9 +599,9 @@ mod tests {
         let (extrapolation_rising, extrapolation_pitch, extrapolation_alpha) =
             read(&extrapolation).expect("the beyond-support key is hatched");
         let (stale_rising, stale_pitch, _) = read(&stale).expect("the stale key is hatched");
-        assert!((extrapolation_pitch - map::EXTRAPOLATION_PITCH).abs() < f32::EPSILON);
-        assert!((extrapolation_alpha - map::EXTRAPOLATION_ALPHA).abs() < f32::EPSILON);
-        assert!((stale_pitch - map::STALENESS_PITCH).abs() < f32::EPSILON);
+        assert!((extrapolation_pitch - fields::EXTRAPOLATION_PITCH).abs() < f32::EPSILON);
+        assert!((extrapolation_alpha - fields::EXTRAPOLATION_ALPHA).abs() < f32::EPSILON);
+        assert!((stale_pitch - fields::STALENESS_PITCH).abs() < f32::EPSILON);
         assert_ne!(
             extrapolation_rising, stale_rising,
             "the families must run in opposite directions"

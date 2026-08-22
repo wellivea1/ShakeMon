@@ -6,7 +6,7 @@
 //! order, or in which colour.
 //!
 //! Nothing here decides anything. Every colour, width, dash, and ordering
-//! arrives already determined by `eew_viz::map`, which is what keeps the
+//! arrives already determined by the pure `eew_viz` rendering modules, which keeps the
 //! rendered map and the tested scene the same picture.
 
 use eew_viz::{

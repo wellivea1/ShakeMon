@@ -26,6 +26,7 @@ mod waveform_view;
 
 use eew_viz::{
     DISCLAIMER,
+    camera::{CameraError, MapCameraState},
     inspect::{Hold, Inspection},
     keymap::{Action, BINDINGS},
     layers::{Layer, LayerSet},
@@ -497,6 +498,14 @@ struct Console {
     hovered: Option<Point>,
     /// The map viewport from the last frame, used to convert pointer positions.
     map_viewport: VizRect,
+    /// Client-local camera fitted to the current scientific extent.
+    ///
+    /// This is presentation state only. The backend never receives it and no
+    /// camera change can revise a product or journal entry.
+    map_camera: Option<MapCameraState>,
+    /// Typed reason the current product geometry cannot enter the first
+    /// regional display profile.
+    map_camera_error: Option<CameraError>,
 }
 
 impl Console {
@@ -529,6 +538,8 @@ impl Console {
             pinned: None,
             hovered: None,
             map_viewport: VizRect::new(0.0, 0.0, 1.0, 1.0),
+            map_camera: None,
+            map_camera_error: None,
         }
     }
 }
@@ -579,7 +590,40 @@ impl Console {
             },
             (None, None) => return None,
         };
-        scene::inspect(&self.projected, self.map_viewport, self.clock_s(), &focus)
+        scene::inspect(
+            &self.projected,
+            self.map_camera.as_ref(),
+            self.clock_s(),
+            &focus,
+        )
+    }
+
+    /// Fits presentation state only when the geographic target or viewport
+    /// changes. Reusing the same state avoids resetting later follow/interaction
+    /// fields on every reactive frame.
+    fn ensure_map_camera(&mut self, viewport: VizRect, dpi_scale: f32) {
+        let Some(grid) = self.projected.grid() else {
+            self.map_camera = None;
+            self.map_camera_error = None;
+            return;
+        };
+        if self
+            .map_camera
+            .is_some_and(|camera| camera.is_fitted_for(grid, viewport, dpi_scale))
+        {
+            self.map_camera_error = None;
+            return;
+        }
+        match MapCameraState::fit_grid(grid, viewport, dpi_scale) {
+            Ok(camera) => {
+                self.map_camera = Some(camera);
+                self.map_camera_error = None;
+            }
+            Err(error) => {
+                self.map_camera = None;
+                self.map_camera_error = Some(error);
+            }
+        }
     }
 
     /// Asks the backend to move, in whole nanoseconds.
@@ -726,6 +770,7 @@ impl eframe::App for Console {
         // a map that disagree by one delta.
         self.backend = self.client.view();
         self.projected = projection::Projected::from_envelopes(&self.backend.products);
+        self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
 
         // The router sees the same coherent state everything else does. A feed
         // is stale when the console is not following the backend, or when the
@@ -1361,8 +1406,17 @@ impl Console {
             available.width(),
             available.height(),
         );
+        self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
 
         let response = ui.allocate_rect(available, egui::Sense::click());
+        let accessible_map = scene::camera_status_text(
+            &self.projected,
+            self.map_camera.as_ref(),
+            self.map_camera_error,
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
+        });
         self.hovered = response
             .hover_pos()
             .map(|position| Point::new(position.x, position.y));
@@ -1370,7 +1424,7 @@ impl Console {
             // A click off the grid clears the pin rather than holding a cell
             // the reader did not choose. With nothing published there is no
             // grid at all, and every click clears.
-            self.pinned = scene::map_projection(&self.projected, self.map_viewport)
+            self.pinned = scene::map_projection(&self.projected, self.map_camera.as_ref())
                 .zip(self.projected.grid())
                 .and_then(|(projection, grid)| projection.cell_at(grid, point))
                 .map(|(row, column)| (row, column, point));
@@ -1378,6 +1432,7 @@ impl Console {
 
         let scene = scene::build(
             &self.projected,
+            self.map_camera.as_ref(),
             self.map_viewport,
             self.clock_s(),
             self.measure,
@@ -1390,17 +1445,20 @@ impl Console {
         // they mean opposite things: one is a backend that has published no
         // geography yet, the other is a map drawn over a region where nothing
         // is happening. The map says which.
-        if self.projected.grid().is_none() {
+        if self.projected.grid().is_none() || self.map_camera_error.is_some() {
             ui.painter().text(
                 available.center(),
                 egui::Align2::CENTER_CENTER,
-                match self.backend.connection {
-                    client::Connection::Compatible => {
-                        "No geographic product has been published yet."
-                    }
-                    client::Connection::Connecting => "Connecting to the backend",
-                    _ => "No backend state to draw.",
-                },
+                self.map_camera_error.map_or_else(
+                    || match self.backend.connection {
+                        client::Connection::Compatible => {
+                            "No geographic product has been published yet.".to_owned()
+                        }
+                        client::Connection::Connecting => "Connecting to the backend".to_owned(),
+                        _ => "No backend state to draw.".to_owned(),
+                    },
+                    |error| error.to_string(),
+                ),
                 FontId::new(theme::BODY_PT, FontFamily::Proportional),
                 paint(neutral::TEXT_SECONDARY),
             );
@@ -1416,7 +1474,8 @@ impl Console {
         // Graticule and scale labels first: they belong to the frame, and a
         // chip drawn over them should win.
         if self.layers.is_on(Layer::Graticule)
-            && let Some(projection) = scene::map_projection(&self.projected, self.map_viewport)
+            && let Some(projection) =
+                scene::map_projection(&self.projected, self.map_camera.as_ref())
             && let Some(grid) = self.projected.grid()
         {
             let painter = ui.painter_at(available);
@@ -1435,7 +1494,7 @@ impl Console {
                 data_rect,
                 IDENTITY_CHIP_RESERVE,
             );
-            if let Some(bar) = scene::scale_bar(&self.projected, self.map_viewport) {
+            if let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
                 panels::scale_label(&painter, &bar);
             }
         }
