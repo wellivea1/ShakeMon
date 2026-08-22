@@ -89,9 +89,10 @@ warning time, provider latency, availability, or operational qualification.
   client-local regional `MapCameraState`/display transform. The fitted fallback
   keeps one ground scale, validates CRS/viewport/DPI bounds, refuses unsupported
   antimeridian and high-latitude extents explicitly, and has no map-package,
-  cache, network, geocoder, or scientific-authority path. Scalar-field honesty
-  overlays and arrival-contour extraction have separate modules; the existing
-  `map` exports remain as a compatibility facade while GIS-0 proceeds.
+  cache, network, geocoder, or scientific-authority path. Scalar fields,
+  arrival contours, rupture/station/pin marks, and graticule/scale chrome have
+  separate modules; the existing `map` exports remain as a compatibility
+  facade.
 - `crates/eew-backend` owns replay time, verified historical sessions, product
   state, the revision journal, bounded waveform viewports, and synthetic
   detector/picker publication through the same ledger a client consumes.

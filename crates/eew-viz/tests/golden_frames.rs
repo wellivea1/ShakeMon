@@ -53,7 +53,7 @@ use eew_viz::{
     contours::{push_arrival_band, push_arrival_front},
     fields::{FieldOptions, push_ground_motion_grid},
     layout::Rect,
-    map::{push_rupture, push_stations},
+    marks::{push_rupture, push_stations},
     ramp::Measure,
     raster::{Frame, Scene, rasterize},
     tokens::neutral,

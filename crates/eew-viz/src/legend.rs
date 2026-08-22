@@ -16,7 +16,7 @@ use crate::{
     color::Rgb,
     contours, fields,
     layers::{Basis, Layer, LayerSet},
-    map, ramp,
+    marks, ramp,
     ramp::Measure,
     tokens::{casing, neutral},
 };
@@ -237,16 +237,16 @@ fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Ent
             Entry::new(
                 Swatch::Patch {
                     colour: crate::tokens::map::RUPTURE,
-                    alpha: map::PATCH_RUPTURED_ALPHA,
-                    half: map::PATCH_HALF_PX,
+                    alpha: marks::PATCH_RUPTURED_ALPHA,
+                    half: marks::PATCH_HALF_PX,
                 },
                 "Ruptured",
             ),
             Entry::new(
                 Swatch::Patch {
                     colour: crate::tokens::map::RUPTURE,
-                    alpha: map::PATCH_UNRUPTURED_ALPHA,
-                    half: map::PATCH_HALF_PX,
+                    alpha: marks::PATCH_UNRUPTURED_ALPHA,
+                    half: marks::PATCH_HALF_PX,
                 },
                 "Not yet reached",
             )
@@ -329,7 +329,7 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
     let mut entries = vec![Entry::new(
         Swatch::Disc {
             colour: ramp::field_colour(0.62),
-            radius: map::STATION_RADIUS_PX,
+            radius: marks::STATION_RADIUS_PX,
         },
         "Station observation",
     )];
@@ -337,7 +337,7 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
         Entry::new(
             Swatch::Disc {
                 colour: ramp::field_colour(0.62),
-                radius: map::STATION_RADIUS_PX,
+                radius: marks::STATION_RADIUS_PX,
             },
             "Filled on the field scale",
         )
@@ -346,7 +346,7 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
         Entry::new(
             Swatch::Disc {
                 colour: neutral::SURFACE_3,
-                radius: map::STATION_RADIUS_PX,
+                radius: marks::STATION_RADIUS_PX,
             },
             "Neutral fill",
         )

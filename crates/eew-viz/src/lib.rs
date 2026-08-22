@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod camera;
+pub mod chrome;
 pub mod color;
 pub mod contours;
 pub mod fields;
@@ -21,6 +22,7 @@ pub mod layers;
 pub mod layout;
 pub mod legend;
 pub mod map;
+pub mod marks;
 pub mod ramp;
 pub mod raster;
 pub mod tokens;
