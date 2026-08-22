@@ -1,22 +1,22 @@
 # Experimental EEW Groundwork
 
-This repository contains a Rust implementation foundation, auditable synthetic
-and explicitly configured live raw-transport capture paths, and bounded
-SeedLink, miniSEED, and StationXML admission boundaries, plus deterministic
-immutable-capture replay, a canonical input ledger, an exact typed
-waveform-to-metadata normalization seam, bounded complete-record-end historical
-archive execution, and bounded three-component assembly
-with explicit continuity, eligibility, causal digital-health, and optional
-causal passband, narrow response-correction, stable causal integer-downsampling,
-metadata-derived canonical-orientation, and observation-only causal component-
-correlation states for an
-experimental open-source earthquake early warning research program.
+This repository contains the Rust implementation foundation for an experimental
+open-source earthquake early-warning research platform. It includes bounded
+SeedLink, miniSEED, and StationXML admission; immutable capture and deterministic
+replay; typed causal waveform processing and station health; an authoritative
+headless backend and versioned local protocol; a native historical-playback
+console; and bounded candidate-detection, onset-refinement, and P/S assessment
+paths that can publish experimental detection and pick products from a verified
+session.
 
-There is no earthquake detector, phase picker, associator, source or magnitude
-estimator, ground-motion model, alert policy, public feed, or user interface.
-Nothing here provides earthquake warnings or is qualified for safety decisions.
-The authorized release stage is **R0 - offline research** for project researchers
-and research operators.
+Those detector thresholds are deliberately **unselected**. No real-data method
+comparison, tuning, accuracy, warning-time, or operational-latency claim has
+passed its scientific gate, and the console does not yet render the detection
+and pick products the backend can publish. Association, location, magnitude,
+ground-motion/intensity production, scientific alert decisions, public feeds,
+and protective automation remain absent. Nothing here provides earthquake
+warnings or is qualified for safety decisions. The authorized release stage is
+**R0 - offline research** for project researchers and research operators.
 Use official native alerts as the primary source where available.
 
 The implemented path is deliberately non-scientific:
@@ -39,6 +39,9 @@ committed synthetic bytes, a permitted historical archive object, or an explicit
 -> optional stable causal integer downsampling of corrected values on the admitted station-local phase
 -> optional metadata-derived transformation of a complete resampled triad to Z(up)/N/E
 -> optional bounded rolling centered zero-lag correlations among canonical Z/N/E axes
+-> typed detector-input frames with explicit reset, timing, unit, and lineage state
+-> bounded unselected candidate detection, AIC refinement, and P/S assessment
+-> experimental detection/pick envelopes in the authoritative backend ledger
 -> versioned events and JSON result
 -> verified deterministic original-time, accelerated, or stepped replay
 -> canonical input ledger referencing capture hashes without raw payload bytes
@@ -66,13 +69,29 @@ warning time, provider latency, availability, or operational qualification.
   integer downsampling of corrected physical samples, plus a bounded
   StationXML direction-cosine transform to separately typed Z(up)/N/E vectors
   and bounded observation-only centered zero-lag component correlations.
+- `crates/eew-detect` defines bounded candidate and phase-pick records, two
+  interpretable causal candidate methods with unselected thresholds, AIC onset
+  refinement, and explicit P/S assessment outcomes for engineering tests.
+- `crates/eew-station` connects detector-input frames to those narrow scientific
+  components while preserving reset, timing, unit, health, and processing
+  lineage, and builds protocol product envelopes without selecting a method.
+- `crates/eew-protocol` defines the versioned snapshot/delta, command, product,
+  lifecycle, journal, and client-reducer contract used across the local process
+  boundary.
+- `crates/eew-backend` owns replay time, verified historical sessions, product
+  state, the revision journal, bounded waveform viewports, and synthetic
+  detector/picker publication through the same ledger a client consumes.
 - `crates/eew-ingest` preserves complete bounded SeedLink 3/4 frames, admits
   strictly checked miniSEED 2/3 waveform records, provides deadline-bounded
   SeedLink connection/reconnect primitives, and indexes bounded exact
   StationXML 1.2 channel epochs with explicit calibration support and retained
   project-owned poles/zeros, coefficient, FIR, gain, and decimation stages.
 - `apps/eewd` continuously runs the configured SeedLink capture path when
-  explicitly enabled, and retains a no-connect dry-run mode.
+  explicitly enabled, retains a no-connect dry-run mode, and serves the local
+  authoritative backend used by the console.
+- `apps/eew-console` is the native client projection for deterministic and
+  verified historical playback. It consumes backend products and owns only
+  presentation preferences; it does not author scientific state.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced
