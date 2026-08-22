@@ -10,10 +10,11 @@ use std::error::Error;
 use eew_detect::candidate::CandidateError;
 use eew_detect::pick::PickError;
 use eew_detect::{
-    CandidateLatency, ComponentEvidence, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate,
-    DetectorIdentity, Eligibility, EligibilityReason, InputCondition, InputLineage,
-    OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick, PickConfidence, PickState,
-    PickerIdentity, Polarity, StreamIdentity,
+    CandidateLatency, ComponentEvidence, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
+    DetectionCandidate, DetectorIdentity, Eligibility, EligibilityReason, InputCondition,
+    InputLineage, OnsetUncertainty, PHASE_PICK_SCHEMA, PHASE_PICK_SCHEMA_V1, PhaseFamily,
+    PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
+    StreamIdentity, ThresholdBasis,
 };
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 
@@ -25,7 +26,7 @@ fn utc(offset_nanos: i64) -> Result<UtcTimestamp, Box<dyn Error>> {
 
 fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
     Ok(DetectionCandidate {
-        schema_version: DETECTION_CANDIDATE_SCHEMA,
+        schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
         candidate_id: "candidate.1".to_owned(),
         stream: StreamIdentity {
             canonical_source: "FDSN:XF_TEST_00_H_H_Z".to_owned(),
@@ -34,12 +35,14 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
             provider: "test".to_owned(),
             metadata_epoch: "epoch.1".to_owned(),
             component: Some("Z".to_owned()),
+            contributing_sources: vec!["FDSN:XF_TEST_00_H_H_Z".to_owned()],
         },
         detector: DetectorIdentity {
             detector: eew_detect::STA_LTA_DETECTOR.to_owned(),
             detector_version: eew_detect::STA_LTA_DETECTOR_VERSION.to_owned(),
             configuration_sha256: "0".repeat(64),
             threshold_version: "unselected/1".to_owned(),
+            threshold_basis: Some(ThresholdBasis::Unselected),
         },
         first_sample_utc: utc(0)?,
         latest_sample_utc: utc(10_000_000_000)?,
@@ -70,7 +73,7 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
 
 fn pick() -> Result<PhasePick, Box<dyn Error>> {
     Ok(PhasePick {
-        schema_version: PHASE_PICK_SCHEMA,
+        schema_version: PHASE_PICK_SCHEMA.to_owned(),
         pick_id: "pick.1".to_owned(),
         candidate_id: "candidate.1".to_owned(),
         picker: PickerIdentity {
@@ -81,6 +84,13 @@ fn pick() -> Result<PhasePick, Box<dyn Error>> {
             matching_version: "matching/1".to_owned(),
             debounce_version: "debounce/1".to_owned(),
             threshold_version: "unselected/1".to_owned(),
+            threshold_basis: Some(ThresholdBasis::Unselected),
+            refiner: Some(RefinerIdentity {
+                algorithm: eew_detect::refine::METHOD.to_owned(),
+                algorithm_version: eew_detect::refine::METHOD_VERSION.to_owned(),
+                configuration_version: "unselected/1".to_owned(),
+                threshold_basis: Some(ThresholdBasis::Unselected),
+            }),
         },
         family: PhaseFamily::P,
         detailed_phase: None,
@@ -340,5 +350,89 @@ fn both_records_serialize_with_their_schema_and_their_limits() -> Result<(), Box
     assert_eq!(pick["schema_version"].as_str(), Some(PHASE_PICK_SCHEMA));
     assert_eq!(pick["warning_capability"].as_bool(), Some(false));
     assert_eq!(pick["experimental"].as_bool(), Some(true));
+    Ok(())
+}
+
+#[test]
+fn current_records_round_trip_through_the_shared_reader() -> Result<(), Box<dyn Error>> {
+    let candidate = candidate()?;
+    let candidate_round_trip: DetectionCandidate =
+        serde_json::from_value(serde_json::to_value(&candidate)?)?;
+    assert_eq!(candidate_round_trip, candidate);
+    candidate_round_trip.validate()?;
+
+    let pick = pick()?;
+    let pick_round_trip: PhasePick = serde_json::from_value(serde_json::to_value(&pick)?)?;
+    assert_eq!(pick_round_trip, pick);
+    pick_round_trip.validate()?;
+    Ok(())
+}
+
+#[test]
+fn immutable_version_one_payloads_remain_readable() -> Result<(), Box<dyn Error>> {
+    let mut candidate = serde_json::to_value(candidate()?)?;
+    candidate["schema_version"] = serde_json::Value::String(DETECTION_CANDIDATE_SCHEMA_V1.into());
+    candidate["detector"]
+        .as_object_mut()
+        .ok_or("candidate detector must be an object")?
+        .remove("threshold_basis");
+    candidate["stream"]
+        .as_object_mut()
+        .ok_or("candidate stream must be an object")?
+        .remove("contributing_sources");
+    let candidate: DetectionCandidate = serde_json::from_value(candidate)?;
+    candidate.validate()?;
+    assert_eq!(candidate.detector.threshold_basis, None);
+    assert!(candidate.stream.contributing_sources.is_empty());
+
+    let mut pick = serde_json::to_value(pick()?)?;
+    pick["schema_version"] = serde_json::Value::String(PHASE_PICK_SCHEMA_V1.into());
+    let picker = pick["picker"]
+        .as_object_mut()
+        .ok_or("picker identity must be an object")?;
+    picker.remove("threshold_basis");
+    picker.remove("refiner");
+    let pick: PhasePick = serde_json::from_value(pick)?;
+    pick.validate()?;
+    assert_eq!(pick.picker.threshold_basis, None);
+    assert_eq!(pick.picker.refiner, None);
+    Ok(())
+}
+
+#[test]
+fn current_records_require_explicit_selection_provenance() -> Result<(), Box<dyn Error>> {
+    let mut candidate = candidate()?;
+    candidate.detector.threshold_basis = None;
+    assert_eq!(
+        candidate.validate(),
+        Err(CandidateError::MissingThresholdBasis)
+    );
+
+    let mut pick = pick()?;
+    pick.picker.threshold_basis = None;
+    assert_eq!(pick.validate(), Err(PickError::MissingThresholdBasis));
+    pick.picker.threshold_basis = Some(ThresholdBasis::Unselected);
+    pick.picker.refiner = None;
+    assert_eq!(pick.validate(), Err(PickError::MissingRefinerIdentity));
+    Ok(())
+}
+
+#[test]
+fn unknown_record_schemas_are_read_but_never_accepted() -> Result<(), Box<dyn Error>> {
+    let mut candidate = candidate()?;
+    candidate.schema_version = "eew.detection-candidate/99".to_owned();
+    let candidate: DetectionCandidate = serde_json::from_value(serde_json::to_value(candidate)?)?;
+    assert!(matches!(
+        candidate.validate(),
+        Err(CandidateError::UnsupportedSchema { .. })
+    ));
+
+    let mut pick = pick()?;
+    pick.schema_version = "eew.phase-pick/99".to_owned();
+    let pick: PhasePick = serde_json::from_value(serde_json::to_value(pick)?)?;
+    assert!(matches!(
+        pick.validate(),
+        Err(PickError::UnsupportedSchema { .. })
+    ));
     Ok(())
 }

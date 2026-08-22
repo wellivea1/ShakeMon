@@ -20,11 +20,11 @@ use sha2::{Digest, Sha256};
 
 /// The journal hash of a full bundled play-through.
 const EXPECTED_JOURNAL_SHA256: &str =
-    "bfe23bd8083a0488161d90c0753fb3771ca868f32a38ddae2b0e4786c2ac7eb8";
+    "b1352de9f5ca2ada37ae8a0882093f6ae845e9b9b77e0b91f18f392f64edc131";
 
 /// The final-snapshot hash of the same play-through.
 const EXPECTED_FINAL_SNAPSHOT_SHA256: &str =
-    "f318a031b1854085294a3492599a6de72d891879d146a2974df8ff7f41208084";
+    "a92fc52eb7981a6d9b162f4ed411b3bd620a0bb60f773aad0f01c8979e3183c7";
 
 fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
     Ok(OpaqueId::new("test", value)?)

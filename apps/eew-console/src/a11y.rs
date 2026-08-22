@@ -367,6 +367,64 @@ mod tests {
         }
     }
 
+    /// The first product-reachable station slice is not useful if its safety
+    /// boundaries are merely visible pixels. Products and Stations must expose
+    /// the same candidate/pick identity, provenance, and non-warning scope to
+    /// assistive technology.
+    #[test]
+    fn station_detection_and_pick_details_are_readable_in_both_views() {
+        let bundled: Projected = bundled_for_tests();
+        assert_eq!(
+            bundled.detections().len(),
+            1,
+            "the fixture has one candidate"
+        );
+        assert_eq!(bundled.picks().len(), 1, "the fixture has one pick");
+
+        let layers = LayerSet::default();
+        let products_update = tree_of(|ui| {
+            views::products(ui, &bundled, 7.5, Measure::Pga, &layers);
+        });
+        let products_text = readable(&products_update);
+        for expected in [
+            "station detections and phase picks",
+            "station observation",
+            "no event association",
+            "development thresholds",
+            "no warning capability",
+            "bundled.synthetic.candidate.1",
+            "bundled.synthetic.pick.1",
+            "fdsn:xf_demo_00_h_h_z",
+            "metadata epoch",
+            "thresholds unselected",
+            "component evidence",
+            "refiner configuration",
+        ] {
+            assert!(
+                products_text.contains(expected),
+                "the Products view never states {expected:?}"
+            );
+        }
+
+        let stations_update = tree_of(|ui| views::stations(ui, &bundled, 7.5));
+        let stations_text = readable(&stations_update);
+        for expected in [
+            "detection and pick history by station",
+            "no event association",
+            "no warning capability",
+            "xf.demo",
+            "bundled.synthetic.candidate.1",
+            "bundled.synthetic.pick.1",
+            "first crossing",
+            "refined",
+        ] {
+            assert!(
+                stations_text.contains(expected),
+                "the Stations view never states {expected:?}"
+            );
+        }
+    }
+
     /// Section 10: UI scale ×1.0 / ×1.25 / ×1.5 without layout breakage.
     ///
     /// "Without breakage" is made checkable by the reserved-space rule: the

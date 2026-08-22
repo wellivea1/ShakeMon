@@ -2,8 +2,8 @@
 //!
 //! This crate implements what planning document 03 section 5 lane C item 1 and
 //! the completion matrix's SC-SP-01 permit in parallel with DSP Gate A: the
-//! detector and picker record contracts, bounded detector state, and synthetic
-//! invariants.
+//! detector and picker implementations, compatibility paths to the neutral
+//! product contracts, bounded detector state, and synthetic invariants.
 //!
 //! It deliberately does **not** do three things.
 //!
@@ -36,16 +36,17 @@ pub use baer_kradolfer::{
     DETECTOR_VERSION as BAER_KRADOLFER_DETECTOR_VERSION, Detector as BaerKradolferDetector,
 };
 pub use candidate::{
-    CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
-    Eligibility, EligibilityReason, InputCondition, InputLineage, StreamIdentity,
+    CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
+    DetectionCandidate, DetectorIdentity, Eligibility, EligibilityReason, InputCondition,
+    InputLineage, StreamIdentity,
 };
 pub use detector::{CandidateDetector, Onset, Phase, ResetReason, Step, ThresholdBasis};
 pub use p_pick::{
     ArrivalHistory, FirstMotion, Outcome as POutcome, Rejected as PRejected, Support as PSupport,
 };
 pub use pick::{
-    ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick,
-    PickConfidence, PickState, PickerIdentity, Polarity,
+    ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PHASE_PICK_SCHEMA_V1,
+    PhaseFamily, PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
 };
 pub use polarization::{Covariance, Polarization, Unavailable as PolarizationUnavailable, Zne};
 pub use recursive_sta_lta::{

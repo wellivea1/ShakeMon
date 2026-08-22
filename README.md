@@ -69,9 +69,13 @@ warning time, provider latency, availability, or operational qualification.
   integer downsampling of corrected physical samples, plus a bounded
   StationXML direction-cosine transform to separately typed Z(up)/N/E vectors
   and bounded observation-only centered zero-lag component correlations.
-- `crates/eew-detect` defines bounded candidate and phase-pick records, two
-  interpretable causal candidate methods with unselected thresholds, AIC onset
-  refinement, and explicit P/S assessment outcomes for engineering tests.
+- `crates/eew-products` owns the versioned source, arrival, ground-motion,
+  detection-candidate, and phase-pick contracts shared by producers and
+  clients, including compatible readers for released station-product schemas.
+- `crates/eew-detect` implements two interpretable causal candidate methods
+  with unselected thresholds, AIC onset refinement, and explicit P/S assessment
+  outcomes for engineering tests; its released record paths remain compatible
+  re-exports of the neutral product contracts.
 - `crates/eew-station` connects detector-input frames to those narrow scientific
   components while preserving reset, timing, unit, health, and processing
   lineage, and builds protocol product envelopes without selecting a method.
@@ -90,8 +94,11 @@ warning time, provider latency, availability, or operational qualification.
   explicitly enabled, retains a no-connect dry-run mode, and serves the local
   authoritative backend used by the console.
 - `apps/eew-console` is the native client projection for deterministic and
-  verified historical playback. It consumes backend products and owns only
-  presentation preferences; it does not author scientific state.
+  verified historical playback. Its Products and Stations views render
+  validated station detection and phase-pick products with lifecycle,
+  threshold, input, and picker provenance while refusing unsupported payload
+  schemas. It owns only presentation preferences and does not associate,
+  estimate, warn, or author scientific state.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced

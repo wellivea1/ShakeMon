@@ -12,10 +12,14 @@
 use crate::{
     paint::paint_scene,
     panels,
-    projection::Projected,
+    projection::{Projected, StationProduct},
     theme::{self, Tone, chip, field, note, paint, section},
 };
-use eew_products::ground_motion::ProductKind;
+use eew_products::{
+    detection::{DetectionCandidate, Eligibility, ThresholdBasis},
+    ground_motion::ProductKind,
+    phase_pick::{OnsetUncertainty, PhaseFamily, PhasePick, PickState, Polarity},
+};
 use eew_viz::{
     format,
     layers::{Basis, LayerSet},
@@ -267,7 +271,364 @@ pub fn products(
     }
 
     ui.add_space(rhythm::SECTION_GAP);
+    station_product_details(ui, projected);
+    ui.add_space(rhythm::SECTION_GAP);
     product_ledger(ui, projected);
+}
+
+/// Validated station detections and phase picks, without event aggregation.
+fn station_product_details(ui: &mut Ui, projected: &Projected) {
+    section(ui, "Station detections and phase picks");
+    station_product_scope(ui);
+
+    if projected.detections().is_empty() && projected.picks().is_empty() {
+        note(
+            ui,
+            "No current detection or phase-pick product has been published.",
+        );
+        return;
+    }
+
+    for detection in projected.detections() {
+        detection_card(ui, detection);
+        ui.add_space(rhythm::LABEL_GAP);
+    }
+    for pick in projected.picks() {
+        pick_card(ui, pick);
+        ui.add_space(rhythm::LABEL_GAP);
+    }
+}
+
+fn station_product_scope(ui: &mut Ui) {
+    ui.horizontal_wrapped(|ui| {
+        chip(ui, "station observation", Tone::Info);
+        chip(ui, "no event association", Tone::Warn);
+        chip(ui, "development thresholds", Tone::Warn);
+        chip(ui, "no warning capability", Tone::Fail);
+    });
+    note(
+        ui,
+        "These records describe one station representation. The console does not associate, \
+         locate, estimate magnitude, or issue a warning.",
+    );
+    ui.add_space(rhythm::CONTROL_GAP);
+}
+
+fn detection_card(ui: &mut Ui, product: &StationProduct<DetectionCandidate>) {
+    let candidate = &product.payload;
+    theme::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("DETECTION CANDIDATE")
+                    .size(theme::SMALL_PT)
+                    .color(paint(neutral::TEXT_PRIMARY)),
+            );
+            chip(
+                ui,
+                threshold_basis_label(candidate.detector.threshold_basis),
+                threshold_basis_tone(candidate.detector.threshold_basis),
+            );
+            chip(ui, "no event", Tone::Warn);
+            chip(ui, "no warning", Tone::Fail);
+        });
+        ui.add_space(rhythm::LABEL_GAP);
+        field(ui, "Product", product.product_id.as_str());
+        field(ui, "Envelope revision", &product.revision.get().to_string());
+        field(ui, "Envelope lifecycle", lifecycle_label(product.lifecycle));
+        field(ui, "Producer", &product.producer);
+        field(ui, "Candidate", &candidate.candidate_id);
+        field(
+            ui,
+            "Station",
+            &format!("{}.{}", candidate.stream.network, candidate.stream.station),
+        );
+        field(ui, "Stream", &candidate.stream.canonical_source);
+        field(
+            ui,
+            "Contributing sources",
+            &empty_as_unavailable(&candidate.stream.contributing_sources),
+        );
+        field(ui, "Metadata epoch", &candidate.stream.metadata_epoch);
+        field(ui, "First evidence", &utc(candidate.first_sample_utc));
+        field(ui, "Latest evidence", &utc(candidate.latest_sample_utc));
+        field(ui, "First crossing", &utc(candidate.first_crossing_utc));
+        field(ui, "Created", &utc(candidate.created_at_utc));
+        field(ui, "Detector", &candidate.detector.detector);
+        field(ui, "Detector version", &candidate.detector.detector_version);
+        field(
+            ui,
+            "Configuration",
+            &candidate.detector.configuration_sha256,
+        );
+        field(
+            ui,
+            "Threshold version",
+            &candidate.detector.threshold_version,
+        );
+        field(
+            ui,
+            "Characteristic / threshold",
+            &format!(
+                "{:.6} / {:.6}",
+                candidate.characteristic_value, candidate.threshold
+            ),
+        );
+        field(
+            ui,
+            "Peak characteristic",
+            &format!("{:.6}", candidate.peak_characteristic_value),
+        );
+        field(ui, "Eligibility", eligibility_label(candidate.eligibility));
+        field(
+            ui,
+            "Eligibility reasons",
+            &debug_list(&candidate.eligibility_reasons),
+        );
+        field(ui, "Input condition", &condition_label(candidate));
+        field(ui, "Pipeline", &candidate.lineage.pipeline_identity);
+        field(
+            ui,
+            "Representation",
+            &format!(
+                "{} @ {} Hz; response corrected {}; canonical orientation {}",
+                candidate.lineage.unit,
+                candidate.lineage.sample_rate_hz,
+                yes_no(candidate.lineage.response_corrected),
+                yes_no(candidate.lineage.canonical_orientation)
+            ),
+        );
+        field(
+            ui,
+            "Reset lineage",
+            &empty_as_unavailable(&candidate.lineage.reset_reasons),
+        );
+        field(
+            ui,
+            "Observation wait",
+            &duration(candidate.latency.observation_wait_nanos),
+        );
+        field(
+            ui,
+            "Preprocessing",
+            &duration(candidate.latency.preprocessing_nanos),
+        );
+        field(ui, "Queue", &duration(candidate.latency.queue_nanos));
+        field(
+            ui,
+            "Detector compute",
+            &duration(candidate.latency.compute_nanos),
+        );
+    });
+}
+
+fn pick_card(ui: &mut Ui, product: &StationProduct<PhasePick>) {
+    let pick = &product.payload;
+    theme::card(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("PHASE PICK")
+                    .size(theme::SMALL_PT)
+                    .color(paint(neutral::TEXT_PRIMARY)),
+            );
+            chip(ui, phase_label(pick.family), Tone::Info);
+            chip(
+                ui,
+                pick_state_label(pick.state),
+                pick_state_tone(pick.state),
+            );
+            chip(
+                ui,
+                threshold_basis_label(pick.picker.threshold_basis),
+                threshold_basis_tone(pick.picker.threshold_basis),
+            );
+            chip(ui, "no event", Tone::Warn);
+            chip(ui, "no warning", Tone::Fail);
+        });
+        ui.add_space(rhythm::LABEL_GAP);
+        field(ui, "Product", product.product_id.as_str());
+        field(ui, "Envelope revision", &product.revision.get().to_string());
+        field(ui, "Envelope lifecycle", lifecycle_label(product.lifecycle));
+        field(ui, "Producer", &product.producer);
+        field(ui, "Pick", &pick.pick_id);
+        field(ui, "Candidate", &pick.candidate_id);
+        field(ui, "Onset", &utc(pick.onset_utc));
+        field(ui, "Uncertainty", &uncertainty_label(pick.uncertainty));
+        field(ui, "Confidence", &confidence_label(pick));
+        field(ui, "Polarity", polarity_label(pick.polarity));
+        field(ui, "Component evidence", &component_evidence_label(pick));
+        field(ui, "Picker", &pick.picker.algorithm);
+        field(ui, "Picker version", &pick.picker.algorithm_version);
+        field(ui, "Threshold version", &pick.picker.threshold_version);
+        match &pick.picker.refiner {
+            Some(refiner) => {
+                field(ui, "Refiner", &refiner.algorithm);
+                field(ui, "Refiner version", &refiner.algorithm_version);
+                field(ui, "Refiner configuration", &refiner.configuration_version);
+                field(
+                    ui,
+                    "Refiner threshold basis",
+                    threshold_basis_label(refiner.threshold_basis),
+                );
+            }
+            None => field(ui, "Refiner", "unavailable in payload schema"),
+        }
+        field(ui, "Refinement wait", &duration(pick.refinement_wait_nanos));
+        field(
+            ui,
+            "State reason",
+            pick.state_reason.as_deref().unwrap_or(format::UNAVAILABLE),
+        );
+    });
+}
+
+fn utc(timestamp: eew_domain::UtcTimestamp) -> String {
+    eew_protocol::ProtocolTimestamp::from_utc(timestamp).to_string()
+}
+
+const fn threshold_basis_label(basis: Option<ThresholdBasis>) -> &'static str {
+    match basis {
+        Some(ThresholdBasis::Unselected) => "thresholds unselected",
+        Some(ThresholdBasis::Synthetic) => "synthetic thresholds",
+        Some(ThresholdBasis::Development) => "development thresholds",
+        Some(ThresholdBasis::ProtectedFrozen) => "protected-frozen thresholds",
+        None => "threshold basis unavailable",
+    }
+}
+
+const fn threshold_basis_tone(basis: Option<ThresholdBasis>) -> Tone {
+    match basis {
+        Some(ThresholdBasis::ProtectedFrozen) => Tone::Info,
+        Some(
+            ThresholdBasis::Unselected | ThresholdBasis::Synthetic | ThresholdBasis::Development,
+        )
+        | None => Tone::Warn,
+    }
+}
+
+const fn eligibility_label(eligibility: Eligibility) -> &'static str {
+    match eligibility {
+        Eligibility::Eligible => "eligible",
+        Eligibility::DetectOnly => "detect only",
+        Eligibility::Excluded => "excluded",
+    }
+}
+
+fn debug_list<T: std::fmt::Debug>(values: &[T]) -> String {
+    if values.is_empty() {
+        return format::UNAVAILABLE.to_owned();
+    }
+    values
+        .iter()
+        .map(|value| format!("{value:?}").to_lowercase())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn empty_as_unavailable(values: &[String]) -> String {
+    if values.is_empty() {
+        format::UNAVAILABLE.to_owned()
+    } else {
+        values.join(", ")
+    }
+}
+
+fn condition_label(candidate: &DetectionCandidate) -> String {
+    let condition = candidate.condition;
+    let mut labels = Vec::new();
+    for (present, label) in [
+        (condition.gap, "gap"),
+        (condition.overlap, "overlap"),
+        (condition.clipped, "clipped"),
+        (condition.saturated, "saturated"),
+        (condition.warming_up, "warming up"),
+        (condition.degraded, "degraded"),
+    ] {
+        if present {
+            labels.push(label);
+        }
+    }
+    if labels.is_empty() {
+        "nominal".to_owned()
+    } else {
+        labels.join(", ")
+    }
+}
+
+fn duration(nanos: Option<u64>) -> String {
+    nanos.map_or_else(
+        || format::UNAVAILABLE.to_owned(),
+        |value| format!("{value} ns"),
+    )
+}
+
+const fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+const fn phase_label(family: PhaseFamily) -> &'static str {
+    match family {
+        PhaseFamily::P => "P family",
+        PhaseFamily::S => "S family",
+        PhaseFamily::Indeterminate => "phase indeterminate",
+    }
+}
+
+const fn pick_state_label(state: PickState) -> &'static str {
+    match state {
+        PickState::Preliminary => "preliminary",
+        PickState::Refined => "refined",
+        PickState::Retracted => "retracted",
+        PickState::Expired => "expired",
+    }
+}
+
+const fn pick_state_tone(state: PickState) -> Tone {
+    match state {
+        PickState::Preliminary => Tone::Warn,
+        PickState::Refined => Tone::Info,
+        PickState::Retracted | PickState::Expired => Tone::Fail,
+    }
+}
+
+fn uncertainty_label(uncertainty: OnsetUncertainty) -> String {
+    match uncertainty {
+        OnsetUncertainty::StandardDeviationSeconds { seconds } => {
+            format!("standard deviation {seconds:.6} s")
+        }
+        OnsetUncertainty::IntervalSeconds { earlier, later } => {
+            format!("-{earlier:.6} / +{later:.6} s")
+        }
+        OnsetUncertainty::Categorical { quality } => {
+            format!("categorical {}", format!("{quality:?}").to_lowercase())
+        }
+        OnsetUncertainty::Unavailable => "unavailable".to_owned(),
+    }
+}
+
+fn confidence_label(pick: &PhasePick) -> String {
+    match pick.confidence.calibration_version.as_deref() {
+        Some(version) => format!("{:.6}; calibrated {version}", pick.confidence.score),
+        None => format!("{:.6}; uncalibrated score", pick.confidence.score),
+    }
+}
+
+const fn polarity_label(polarity: Polarity) -> &'static str {
+    match polarity {
+        Polarity::Up => "up",
+        Polarity::Down => "down",
+        Polarity::Undetermined => "undetermined",
+        Polarity::NotSupported => "not supported",
+    }
+}
+
+fn component_evidence_label(pick: &PhasePick) -> String {
+    format!(
+        "vertical {}; horizontal {}; polarization {}; amplitude evolution {}",
+        yes_no(pick.evidence.vertical_available),
+        yes_no(pick.evidence.horizontal_available),
+        yes_no(pick.evidence.polarization_used),
+        yes_no(pick.evidence.amplitude_evolution_used)
+    )
 }
 
 /// Every product the backend holds, drawn or not.
@@ -295,7 +656,9 @@ fn product_ledger(ui: &mut Ui, projected: &Projected) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Said on every row, because "not drawn" is the state a
                         // reader is most likely to mistake for "not sent".
-                        if held.drawn {
+                        if held.decode_failed {
+                            chip(ui, "payload refused", Tone::Fail);
+                        } else if held.drawn {
                             chip(ui, "drawn", Tone::Info);
                         } else {
                             chip(ui, "held, no view", Tone::Warn);
@@ -482,7 +845,9 @@ fn product_card(
 
 /// Every station observation, section 8.1's observation surface.
 pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
-    section(ui, "Direct observations");
+    station_detection_history(ui, projected);
+    ui.add_space(rhythm::SECTION_GAP);
+    section(ui, "Ground-motion station observations");
     let stations = projected.stations();
     if stations.is_empty() {
         note(ui, "No station reported in this run.");
@@ -593,6 +958,105 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
              No instrument produced them."
         },
     );
+}
+
+fn station_detection_history(ui: &mut Ui, projected: &Projected) {
+    section(ui, "Detection and pick history by station");
+    station_product_scope(ui);
+    if projected.detections().is_empty() && projected.picks().is_empty() {
+        note(
+            ui,
+            "No station detection or phase-pick history has been published.",
+        );
+        return;
+    }
+
+    for detection in projected.detections() {
+        let candidate = &detection.payload;
+        theme::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}.{}",
+                        candidate.stream.network, candidate.stream.station
+                    ))
+                    .size(theme::BODY_PT)
+                    .color(paint(neutral::TEXT_PRIMARY)),
+                );
+                chip(
+                    ui,
+                    threshold_basis_label(candidate.detector.threshold_basis),
+                    threshold_basis_tone(candidate.detector.threshold_basis),
+                );
+                chip(ui, "no event", Tone::Warn);
+            });
+            field(ui, "Candidate", &candidate.candidate_id);
+            field(ui, "Stream", &candidate.stream.canonical_source);
+            field(ui, "First crossing", &utc(candidate.first_crossing_utc));
+            field(ui, "Detector", &candidate.detector.detector);
+            field(ui, "Eligibility", eligibility_label(candidate.eligibility));
+
+            let matching: Vec<_> = projected
+                .picks()
+                .iter()
+                .filter(|pick| pick.payload.candidate_id == candidate.candidate_id)
+                .collect();
+            if matching.is_empty() {
+                note(ui, "No current phase pick refines this candidate.");
+            } else {
+                for pick in matching {
+                    ui.horizontal_wrapped(|ui| {
+                        chip(ui, phase_label(pick.payload.family), Tone::Info);
+                        chip(
+                            ui,
+                            pick_state_label(pick.payload.state),
+                            pick_state_tone(pick.payload.state),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} at {}",
+                                pick.payload.pick_id,
+                                utc(pick.payload.onset_utc)
+                            ))
+                            .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                            .color(paint(neutral::TEXT_SECONDARY)),
+                        );
+                    });
+                }
+            }
+        });
+        ui.add_space(rhythm::LABEL_GAP);
+    }
+
+    let orphaned: Vec<_> = projected
+        .picks()
+        .iter()
+        .filter(|pick| {
+            !projected
+                .detections()
+                .iter()
+                .any(|candidate| candidate.payload.candidate_id == pick.payload.candidate_id)
+        })
+        .collect();
+    if !orphaned.is_empty() {
+        note(
+            ui,
+            &format!(
+                "{} current phase pick(s) name a candidate absent from this client state. \
+                 They remain visible and are not assigned to a station by inference.",
+                orphaned.len()
+            ),
+        );
+        for pick in orphaned {
+            theme::card(ui, |ui| {
+                field(ui, "Pick", &pick.payload.pick_id);
+                field(ui, "Candidate", &pick.payload.candidate_id);
+                field(ui, "Onset", &utc(pick.payload.onset_utc));
+                field(ui, "Phase", phase_label(pick.payload.family));
+            });
+            ui.add_space(rhythm::LABEL_GAP);
+        }
+    }
 }
 
 /// Product lineage: what exists, what produced it, and under what claim.

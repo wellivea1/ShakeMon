@@ -1104,6 +1104,7 @@ name = "eew-detect"
 version = "0.1.0"
 dependencies = [
  "eew-domain",
+ "eew-products",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -1116,6 +1117,7 @@ dependencies = [
  "hex",
  "proptest",
  "serde",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 
@@ -1146,6 +1148,7 @@ dependencies = [
 name = "eew-products"
 version = "0.1.0"
 dependencies = [
+ "eew-domain",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
