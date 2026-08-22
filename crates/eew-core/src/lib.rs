@@ -150,10 +150,11 @@ pub use coverage_frontier::{
 };
 pub use coverage_watermark::{
     COVERAGE_WATERMARK_REPLAY_IDENTITY, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA,
-    COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1, CoverageBarrierReasonCount, CoverageContribution,
-    CoverageGroupSummary, CoverageUnavailable, CoverageWatermarkError,
-    CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary, CoverageWatermarkStager,
-    CoverageWindowDecision, CoverageWindowOutcome, MissingComponent, run_coverage_watermark_replay,
+    COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1, COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V2,
+    CoverageBarrierReasonCount, CoverageContribution, CoverageGroupSummary, CoverageUnavailable,
+    CoverageWatermarkError, CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary,
+    CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,
+    run_coverage_watermark_replay,
 };
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,

@@ -40,6 +40,7 @@
 use std::collections::BTreeMap;
 
 use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+use eew_ingest::TimingPrecision;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -62,8 +63,14 @@ pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V1: &str =
     "eew.causal-coverage-watermark-replay.summary/1";
 /// Current result schema. Version 2 additively retains every barrier reason,
 /// rather than letting the final EOF barrier erase an earlier basis mismatch.
-pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA: &str =
+pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA_V2: &str =
     "eew.causal-coverage-watermark-replay.summary/2";
+/// Current result schema. Version 3 makes the already accepted
+/// representational-precision phase contract explicit: a record within the
+/// declared timing precision advances coverage on the declared grid, while its
+/// exact observed residual remains in the downstream component summary.
+pub const COVERAGE_WATERMARK_REPLAY_SUMMARY_SCHEMA: &str =
+    "eew.causal-coverage-watermark-replay.summary/3";
 
 /// One typed barrier observation and its exact denominator.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -413,7 +420,14 @@ fn observation_for(
         });
     }
     let period = crate::WINDOW_DURATION_NANOS / i64::from(expected.sample_rate_hz);
-    if start.unix_nanos().rem_euclid(period) != expected.phase_nanos {
+    let observed_phase = start.unix_nanos().rem_euclid(period);
+    let residual = phase_residual_nanos(observed_phase, expected.phase_nanos, period);
+    let declared_precision = TimingPrecision::for_basis(expected.timing_basis);
+    let observed_precision = admitted.timing_precision();
+    let allowed = declared_precision.allowed_boundary_residual_nanos(observed_precision);
+    if residual.unsigned_abs() > allowed
+        || residual.unsigned_abs().saturating_mul(2) >= period.unsigned_abs()
+    {
         return Some(StreamObservation::Barrier {
             through_utc: end_exclusive,
             reason: BarrierReason::PhaseMismatch,
@@ -438,10 +452,39 @@ fn observation_for(
             reason: BarrierReason::MetadataEpochChanged,
         });
     }
-    Some(StreamObservation::Coverage {
-        start_utc: start,
-        end_exclusive_utc: end_exclusive,
-    })
+    // Coverage is measured on the frozen declared grid. A residual inside the
+    // encoded precision is not a different sample index, so snap only the
+    // frontier span; the unchanged record reaches ComponentAssembler, whose
+    // summary retains the exact observed phase/residual and precision.
+    let snapped_start = start
+        .unix_nanos()
+        .checked_sub(residual)
+        .and_then(|nanos| UtcTimestamp::from_unix_nanos(nanos).ok());
+    let snapped_end = end_exclusive
+        .unix_nanos()
+        .checked_sub(residual)
+        .and_then(|nanos| UtcTimestamp::from_unix_nanos(nanos).ok());
+    match (snapped_start, snapped_end) {
+        (Some(start_utc), Some(end_exclusive_utc)) => Some(StreamObservation::Coverage {
+            start_utc,
+            end_exclusive_utc,
+        }),
+        _ => Some(StreamObservation::Barrier {
+            through_utc: end_exclusive,
+            reason: BarrierReason::PhaseMismatch,
+        }),
+    }
+}
+
+fn phase_residual_nanos(observed: i64, declared: i64, period: i64) -> i64 {
+    let direct = observed.saturating_sub(declared);
+    if direct.saturating_mul(2) > period {
+        direct.saturating_sub(period)
+    } else if direct.saturating_mul(2) <= period.saturating_neg() {
+        direct.saturating_add(period)
+    } else {
+        direct
+    }
 }
 
 /// Station-local scientific identity of one frame.
