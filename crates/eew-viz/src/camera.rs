@@ -27,6 +27,25 @@ pub const REGIONAL_LATITUDE_LIMIT_DEG: f64 = 85.0;
 /// scale settings. The UI acceptance scales remain 1.0, 1.25, and 1.5.
 pub const MAX_DPI_SCALE: f32 = 16.0;
 
+/// Largest pointer-derived pan delta admitted in one interaction.
+///
+/// Window integrations can occasionally deliver a large synthetic delta after
+/// focus or device changes. Clamping one event keeps arithmetic and work
+/// bounded while retaining an explicit outcome for the client.
+pub const MAX_CAMERA_PAN_DELTA_LOGICAL_PIXELS: f32 = 16_384.0;
+
+/// Furthest the regional camera may zoom in relative to its fitted scale.
+pub const MAX_CAMERA_ZOOM_IN_FROM_FIT: f64 = 64.0;
+
+/// Furthest the regional camera may zoom out relative to its fitted scale.
+pub const MAX_CAMERA_ZOOM_OUT_FROM_FIT: f64 = 4.0;
+
+/// Smallest zoom factor accepted from one pointer or keyboard event.
+pub const MIN_CAMERA_ZOOM_FACTOR_PER_INTERACTION: f64 = 0.25;
+
+/// Largest zoom factor accepted from one pointer or keyboard event.
+pub const MAX_CAMERA_ZOOM_FACTOR_PER_INTERACTION: f64 = 4.0;
+
 /// Display projection selected by the client-local camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayProjectionProfile {
@@ -69,6 +88,15 @@ impl UserInteractionSequence {
     pub const fn get(self) -> u64 {
         self.0
     }
+}
+
+/// Result of one bounded presentation-only camera interaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CameraInteractionOutcome {
+    /// Whether geographic display geometry changed.
+    pub geometry_changed: bool,
+    /// Whether an input, zoom, anchor, or target was clamped to a hard bound.
+    pub limited: bool,
 }
 
 /// Validated regional EPSG:4326 bounds.
@@ -199,6 +227,12 @@ pub enum CameraError {
     InvalidScale,
     /// A client-local interaction arrived at or before the retained sequence.
     InteractionSequenceRegression,
+    /// A pointer or keyboard interaction contained NaN or infinity.
+    NonFiniteInteraction,
+    /// A zoom factor was zero or negative.
+    InvalidZoomFactor,
+    /// The client-local interaction counter has no successor.
+    InteractionSequenceExhausted,
 }
 
 impl fmt::Display for CameraError {
@@ -222,6 +256,9 @@ impl fmt::Display for CameraError {
             Self::InvalidDpiScale => "map unavailable: DPI scale is outside the supported bound",
             Self::InvalidScale => "map unavailable: geographic scale is not finite and positive",
             Self::InteractionSequenceRegression => "map interaction sequence regressed or repeated",
+            Self::NonFiniteInteraction => "map interaction contains a non-finite value",
+            Self::InvalidZoomFactor => "map zoom factor must be finite and positive",
+            Self::InteractionSequenceExhausted => "map interaction sequence is exhausted",
         })
     }
 }
@@ -238,6 +275,7 @@ pub struct MapCameraState {
     center_latitude_deg: f64,
     center_longitude_deg: f64,
     kilometres_per_logical_pixel: f64,
+    fitted_kilometres_per_logical_pixel: f64,
     kilometres_per_latitude_degree: f64,
     kilometres_per_longitude_degree: f64,
     viewport: Rect,
@@ -276,6 +314,7 @@ impl MapCameraState {
             center_latitude_deg,
             center_longitude_deg,
             kilometres_per_logical_pixel,
+            fitted_kilometres_per_logical_pixel: kilometres_per_logical_pixel,
             kilometres_per_latitude_degree,
             kilometres_per_longitude_degree,
             viewport,
@@ -303,6 +342,12 @@ impl MapCameraState {
     #[must_use]
     pub const fn kilometres_per_logical_pixel(self) -> f64 {
         self.kilometres_per_logical_pixel
+    }
+
+    /// Display zoom relative to the fitted target (`1` is exact fit).
+    #[must_use]
+    pub fn zoom_from_fit(self) -> f64 {
+        self.fitted_kilometres_per_logical_pixel / self.kilometres_per_logical_pixel
     }
 
     /// Ground kilometres represented by one physical display pixel.
@@ -347,6 +392,17 @@ impl MapCameraState {
         self.fitted_bounds
     }
 
+    /// Whether the retained camera target is the exact geometry of this grid.
+    pub fn fitted_target_matches_grid(self, grid: &Grid) -> Result<bool, CameraError> {
+        Ok(self.fitted_bounds == GeographicBounds::from_grid(grid)?)
+    }
+
+    /// Whether viewport and DPI already match this frame.
+    #[must_use]
+    pub fn viewport_matches(self, viewport: Rect, dpi_scale: f32) -> bool {
+        self.viewport == viewport && self.dpi_scale == dpi_scale
+    }
+
     /// Whether this state is still the exact fitted camera for the inputs.
     #[must_use]
     pub fn is_fitted_for(self, grid: &Grid, viewport: Rect, dpi_scale: f32) -> bool {
@@ -356,6 +412,8 @@ impl MapCameraState {
         self.center_latitude_deg == candidate.center_latitude_deg
             && self.center_longitude_deg == candidate.center_longitude_deg
             && self.kilometres_per_logical_pixel == candidate.kilometres_per_logical_pixel
+            && self.fitted_kilometres_per_logical_pixel
+                == candidate.fitted_kilometres_per_logical_pixel
             && self.kilometres_per_latitude_degree == candidate.kilometres_per_latitude_degree
             && self.kilometres_per_longitude_degree == candidate.kilometres_per_longitude_degree
             && self.viewport == candidate.viewport
@@ -383,17 +441,165 @@ impl MapCameraState {
         })
     }
 
+    /// Refits a changed target/viewport while retaining follow and interaction
+    /// history.
+    ///
+    /// This is the automatic-follow path. It does not manufacture a user
+    /// interaction sequence and therefore cannot suspend or resume follow.
+    pub fn refitted_preserving_follow_state(
+        self,
+        grid: &Grid,
+        viewport: Rect,
+        dpi_scale: f32,
+    ) -> Result<Self, CameraError> {
+        let mut fitted = Self::fit_grid(grid, viewport, dpi_scale)?;
+        fitted.follow_mode = self.follow_mode;
+        fitted.last_user_interaction = self.last_user_interaction;
+        Ok(fitted)
+    }
+
+    /// Pans by the logical-pixel delta of the map content.
+    ///
+    /// Positive X/Y correspond to dragging the map right/down. The retained
+    /// centre therefore moves west/north. Pan is limited to one fitted target
+    /// span beyond each target edge and to the regional latitude/longitude
+    /// domain. Any accepted nonzero manual input suspends follow.
+    pub fn pan_by_logical_pixels(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        sequence: UserInteractionSequence,
+    ) -> Result<CameraInteractionOutcome, CameraError> {
+        if !delta_x.is_finite() || !delta_y.is_finite() {
+            return Err(CameraError::NonFiniteInteraction);
+        }
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return Ok(CameraInteractionOutcome::default());
+        }
+        self.validate_user_interaction(sequence)?;
+
+        let bounded_x = delta_x.clamp(
+            -MAX_CAMERA_PAN_DELTA_LOGICAL_PIXELS,
+            MAX_CAMERA_PAN_DELTA_LOGICAL_PIXELS,
+        );
+        let bounded_y = delta_y.clamp(
+            -MAX_CAMERA_PAN_DELTA_LOGICAL_PIXELS,
+            MAX_CAMERA_PAN_DELTA_LOGICAL_PIXELS,
+        );
+        let mut limited = bounded_x != delta_x || bounded_y != delta_y;
+        let mut candidate = *self;
+        let latitude = candidate.center_latitude_deg
+            + f64::from(bounded_y) * candidate.kilometres_per_logical_pixel
+                / candidate.kilometres_per_latitude_degree;
+        let longitude = candidate.center_longitude_deg
+            - f64::from(bounded_x) * candidate.kilometres_per_logical_pixel
+                / candidate.kilometres_per_longitude_degree;
+        let (latitude, longitude, center_limited) = candidate.clamped_center(latitude, longitude);
+        limited |= center_limited;
+        candidate.center_latitude_deg = latitude;
+        candidate.center_longitude_deg = longitude;
+        candidate.record_user_interaction(sequence)?;
+        let geometry_changed = !candidate.same_display_geometry(*self);
+        *self = candidate;
+        Ok(CameraInteractionOutcome {
+            geometry_changed,
+            limited,
+        })
+    }
+
+    /// Zooms around one logical screen anchor.
+    ///
+    /// Factors above one zoom in. The geographic point under the anchor is
+    /// retained unless a regional pan/zoom bound must clamp it. The scale is
+    /// bounded to [`MAX_CAMERA_ZOOM_IN_FROM_FIT`] and
+    /// [`MAX_CAMERA_ZOOM_OUT_FROM_FIT`].
+    pub fn zoom_at_logical_point(
+        &mut self,
+        factor: f64,
+        anchor: Point,
+        sequence: UserInteractionSequence,
+    ) -> Result<CameraInteractionOutcome, CameraError> {
+        if !factor.is_finite() {
+            return Err(CameraError::NonFiniteInteraction);
+        }
+        if factor <= 0.0 {
+            return Err(CameraError::InvalidZoomFactor);
+        }
+        if !anchor.x.is_finite() || !anchor.y.is_finite() {
+            return Err(CameraError::NonFiniteInteraction);
+        }
+        if factor == 1.0 {
+            return Ok(CameraInteractionOutcome::default());
+        }
+        self.validate_user_interaction(sequence)?;
+
+        let bounded_factor = factor.clamp(
+            MIN_CAMERA_ZOOM_FACTOR_PER_INTERACTION,
+            MAX_CAMERA_ZOOM_FACTOR_PER_INTERACTION,
+        );
+        let mut limited = bounded_factor != factor;
+        let minimum_scale = self.fitted_kilometres_per_logical_pixel / MAX_CAMERA_ZOOM_IN_FROM_FIT;
+        let maximum_scale = self.fitted_kilometres_per_logical_pixel * MAX_CAMERA_ZOOM_OUT_FROM_FIT;
+        let requested_scale = self.kilometres_per_logical_pixel / bounded_factor;
+        let scale = requested_scale.clamp(minimum_scale, maximum_scale);
+        limited |= scale != requested_scale;
+
+        let anchor_x = anchor.x.clamp(self.viewport.x, self.viewport.right());
+        let anchor_y = anchor.y.clamp(self.viewport.y, self.viewport.bottom());
+        limited |= anchor_x != anchor.x || anchor_y != anchor.y;
+        let viewport_center_x = self.viewport.x + self.viewport.width / 2.0;
+        let viewport_center_y = self.viewport.y + self.viewport.height / 2.0;
+        let offset_x = f64::from(anchor_x - viewport_center_x);
+        let offset_y = f64::from(anchor_y - viewport_center_y);
+        let anchor_longitude = self.center_longitude_deg
+            + offset_x * self.kilometres_per_logical_pixel / self.kilometres_per_longitude_degree;
+        let anchor_latitude = self.center_latitude_deg
+            - offset_y * self.kilometres_per_logical_pixel / self.kilometres_per_latitude_degree;
+
+        let longitude = anchor_longitude - offset_x * scale / self.kilometres_per_longitude_degree;
+        let latitude = anchor_latitude + offset_y * scale / self.kilometres_per_latitude_degree;
+        let (latitude, longitude, center_limited) = self.clamped_center(latitude, longitude);
+        limited |= center_limited;
+
+        let mut candidate = *self;
+        candidate.center_latitude_deg = latitude;
+        candidate.center_longitude_deg = longitude;
+        candidate.kilometres_per_logical_pixel = scale;
+        candidate.record_user_interaction(sequence)?;
+        let geometry_changed = !candidate.same_display_geometry(*self);
+        *self = candidate;
+        Ok(CameraInteractionOutcome {
+            geometry_changed,
+            limited,
+        })
+    }
+
+    /// Fits all current product geometry and resumes its explicit follow mode.
+    pub fn fit_grid_from_user(
+        &mut self,
+        grid: &Grid,
+        viewport: Rect,
+        dpi_scale: f32,
+        sequence: UserInteractionSequence,
+    ) -> Result<CameraInteractionOutcome, CameraError> {
+        self.validate_user_interaction(sequence)?;
+        let mut candidate = Self::fit_grid(grid, viewport, dpi_scale)?;
+        candidate.last_user_interaction = Some(sequence);
+        candidate.follow_mode = FollowMode::AllProducts;
+        let geometry_changed = !candidate.same_display_geometry(*self);
+        *self = candidate;
+        Ok(CameraInteractionOutcome {
+            geometry_changed,
+            limited: false,
+        })
+    }
+
     /// Records manual interaction and suspends automatic follow atomically.
     pub fn record_user_interaction(
         &mut self,
         sequence: UserInteractionSequence,
     ) -> Result<(), CameraError> {
-        if self
-            .last_user_interaction
-            .is_some_and(|previous| sequence <= previous)
-        {
-            return Err(CameraError::InteractionSequenceRegression);
-        }
+        self.validate_user_interaction(sequence)?;
         self.last_user_interaction = Some(sequence);
         self.follow_mode = FollowMode::None;
         Ok(())
@@ -407,6 +613,49 @@ impl MapCameraState {
     /// Creates the renderer-independent transform for one accepted grid.
     pub fn display_transform(self, grid: &Grid) -> Result<DisplayTransform, CameraError> {
         DisplayTransform::from_camera(grid, self)
+    }
+
+    fn validate_user_interaction(
+        self,
+        sequence: UserInteractionSequence,
+    ) -> Result<(), CameraError> {
+        if self
+            .last_user_interaction
+            .is_some_and(|previous| sequence <= previous)
+        {
+            Err(CameraError::InteractionSequenceRegression)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn clamped_center(self, latitude: f64, longitude: f64) -> (f64, f64, bool) {
+        let latitude_span = self.fitted_bounds.north_deg - self.fitted_bounds.south_deg;
+        let longitude_span = self.fitted_bounds.east_deg - self.fitted_bounds.west_deg;
+        let minimum_latitude =
+            (self.fitted_bounds.south_deg - latitude_span).max(-REGIONAL_LATITUDE_LIMIT_DEG);
+        let maximum_latitude =
+            (self.fitted_bounds.north_deg + latitude_span).min(REGIONAL_LATITUDE_LIMIT_DEG);
+        let minimum_longitude = (self.fitted_bounds.west_deg - longitude_span).max(-180.0);
+        let maximum_longitude = (self.fitted_bounds.east_deg + longitude_span).min(180.0);
+        let clamped_latitude = latitude.clamp(minimum_latitude, maximum_latitude);
+        let clamped_longitude = longitude.clamp(minimum_longitude, maximum_longitude);
+        (
+            clamped_latitude,
+            clamped_longitude,
+            clamped_latitude != latitude || clamped_longitude != longitude,
+        )
+    }
+
+    fn same_display_geometry(self, other: Self) -> bool {
+        self.center_latitude_deg == other.center_latitude_deg
+            && self.center_longitude_deg == other.center_longitude_deg
+            && self.kilometres_per_logical_pixel == other.kilometres_per_logical_pixel
+            && self.kilometres_per_latitude_degree == other.kilometres_per_latitude_degree
+            && self.kilometres_per_longitude_degree == other.kilometres_per_longitude_degree
+            && self.viewport == other.viewport
+            && self.dpi_scale == other.dpi_scale
+            && self.profile == other.profile
     }
 }
 
@@ -477,6 +726,12 @@ impl DisplayTransform {
     #[must_use]
     pub const fn viewport(self) -> Rect {
         self.camera.viewport
+    }
+
+    /// Geographic bounds used by the projection equations.
+    #[must_use]
+    pub const fn geographic_bounds(self) -> GeographicBounds {
+        self.bounds
     }
 
     /// Camera state from which this transform was derived.
@@ -814,6 +1069,145 @@ mod tests {
             camera.last_user_interaction(),
             Some(UserInteractionSequence::new(4))
         );
+    }
+
+    #[test]
+    fn zoom_retains_its_anchor_and_pan_changes_only_display_state() {
+        let grid = grid();
+        let original_grid = grid.clone();
+        let mut camera = MapCameraState::fit_grid(&grid, viewport(), 1.0).expect("camera");
+        let anchor = Point::new(475.0, 260.0);
+        let before = camera.display_transform(&grid).expect("before");
+        let geographic_anchor = before.unproject(anchor);
+        let fitted_scale = camera.kilometres_per_logical_pixel();
+
+        let zoom = camera
+            .zoom_at_logical_point(2.0, anchor, UserInteractionSequence::new(1))
+            .expect("bounded zoom");
+        assert_eq!(
+            zoom,
+            CameraInteractionOutcome {
+                geometry_changed: true,
+                limited: false,
+            }
+        );
+        assert_eq!(camera.follow_mode(), FollowMode::None);
+        assert!((camera.zoom_from_fit() - 2.0).abs() < 1.0e-12);
+        assert!((camera.kilometres_per_logical_pixel() - fitted_scale / 2.0).abs() < 1.0e-12);
+        let after_zoom = camera.display_transform(&grid).expect("after zoom");
+        let reprojected = after_zoom.project(geographic_anchor.0, geographic_anchor.1);
+        assert!((reprojected.x - anchor.x).abs() < 1.0e-3);
+        assert!((reprojected.y - anchor.y).abs() < 1.0e-3);
+
+        let center_before_pan = (camera.center_latitude_deg(), camera.center_longitude_deg());
+        let pan = camera
+            .pan_by_logical_pixels(80.0, -40.0, UserInteractionSequence::new(2))
+            .expect("bounded pan");
+        assert!(pan.geometry_changed);
+        assert!(!pan.limited);
+        assert!(camera.center_latitude_deg() < center_before_pan.0);
+        assert!(camera.center_longitude_deg() < center_before_pan.1);
+        assert_eq!(
+            grid, original_grid,
+            "camera interaction cannot revise science"
+        );
+    }
+
+    #[test]
+    fn pan_zoom_limits_are_explicit_and_state_remains_finite() {
+        let grid = grid();
+        let mut camera = MapCameraState::fit_grid(&grid, viewport(), 1.0).expect("camera");
+        let pan = camera
+            .pan_by_logical_pixels(f32::MAX, -f32::MAX, UserInteractionSequence::new(1))
+            .expect("large finite pan is clamped");
+        assert!(pan.limited);
+        assert!(camera.center_latitude_deg().is_finite());
+        assert!(camera.center_longitude_deg().is_finite());
+        assert!(camera.center_latitude_deg() >= -REGIONAL_LATITUDE_LIMIT_DEG);
+        assert!(camera.center_latitude_deg() <= REGIONAL_LATITUDE_LIMIT_DEG);
+        assert!((-180.0..=180.0).contains(&camera.center_longitude_deg()));
+
+        let zoom = camera
+            .zoom_at_logical_point(
+                f64::MAX,
+                Point::new(-f32::MAX, f32::MAX),
+                UserInteractionSequence::new(2),
+            )
+            .expect("large finite zoom is clamped");
+        assert!(zoom.limited);
+        assert!(camera.kilometres_per_logical_pixel().is_finite());
+        assert!(camera.zoom_from_fit() <= MAX_CAMERA_ZOOM_IN_FROM_FIT);
+        assert!(camera.zoom_from_fit() >= MAX_CAMERA_ZOOM_OUT_FROM_FIT.recip());
+    }
+
+    #[test]
+    fn malformed_interactions_fail_atomically() {
+        let mut camera = MapCameraState::fit_grid(&grid(), viewport(), 1.0).expect("camera");
+        for result in [
+            camera.pan_by_logical_pixels(f32::NAN, 0.0, UserInteractionSequence::new(1)),
+            camera.zoom_at_logical_point(
+                f64::NAN,
+                Point::new(1.0, 1.0),
+                UserInteractionSequence::new(1),
+            ),
+            camera.zoom_at_logical_point(
+                0.0,
+                Point::new(1.0, 1.0),
+                UserInteractionSequence::new(1),
+            ),
+        ] {
+            assert!(result.is_err());
+            assert_eq!(camera.last_user_interaction(), None);
+            assert_eq!(camera.follow_mode(), FollowMode::AllProducts);
+        }
+    }
+
+    #[test]
+    fn fit_resumes_all_product_follow_and_preserves_ordering() {
+        let grid = grid();
+        let mut camera = MapCameraState::fit_grid(&grid, viewport(), 1.0).expect("camera");
+        camera
+            .pan_by_logical_pixels(100.0, 50.0, UserInteractionSequence::new(4))
+            .expect("pan");
+        assert_eq!(camera.follow_mode(), FollowMode::None);
+        assert!(!camera.is_fitted_for(&grid, viewport(), 1.0));
+
+        let outcome = camera
+            .fit_grid_from_user(&grid, viewport(), 1.0, UserInteractionSequence::new(5))
+            .expect("fit");
+        assert!(outcome.geometry_changed);
+        assert_eq!(camera.follow_mode(), FollowMode::AllProducts);
+        assert_eq!(
+            camera.last_user_interaction(),
+            Some(UserInteractionSequence::new(5))
+        );
+        assert!(camera.is_fitted_for(&grid, viewport(), 1.0));
+
+        let before = camera;
+        assert_eq!(
+            camera.fit_grid_from_user(&grid, viewport(), 1.0, UserInteractionSequence::new(5),),
+            Err(CameraError::InteractionSequenceRegression)
+        );
+        assert_eq!(camera, before);
+    }
+
+    #[test]
+    fn automatic_refit_preserves_follow_and_interaction_history() {
+        let grid = grid();
+        let mut camera = MapCameraState::fit_grid(&grid, viewport(), 1.0).expect("camera");
+        camera
+            .record_user_interaction(UserInteractionSequence::new(8))
+            .expect("interaction");
+        camera.resume_follow(FollowMode::AllProducts);
+        let refitted = camera
+            .refitted_preserving_follow_state(&grid, Rect::new(0.0, 0.0, 800.0, 900.0), 1.5)
+            .expect("refit");
+        assert_eq!(refitted.follow_mode(), FollowMode::AllProducts);
+        assert_eq!(
+            refitted.last_user_interaction(),
+            Some(UserInteractionSequence::new(8))
+        );
+        assert!(refitted.is_fitted_for(&grid, Rect::new(0.0, 0.0, 800.0, 900.0), 1.5));
     }
 
     #[test]

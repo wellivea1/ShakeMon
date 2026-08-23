@@ -17,6 +17,7 @@ mod alerts;
 mod client;
 mod context;
 mod glyphs;
+mod map_interaction;
 mod paint;
 mod panels;
 mod projection;
@@ -27,7 +28,7 @@ mod waveform_view;
 
 use eew_viz::{
     DISCLAIMER,
-    camera::{CameraError, MapCameraState},
+    camera::{CameraError, FollowMode, MapCameraState},
     context::{ContextRenderCache, ContextRenderError, ContextRenderLimits, RenderedContext},
     inspect::{Hold, Inspection},
     keymap::{Action, BINDINGS},
@@ -575,6 +576,8 @@ struct Console {
     context_render_cache: ContextRenderCache,
     /// Typed renderer refusal for the current camera, isolated from science.
     context_render_error: Option<ContextRenderError>,
+    /// Ordered client-only pointer/keyboard camera interaction state.
+    map_interactions: map_interaction::Controller,
 }
 
 impl Console {
@@ -612,6 +615,7 @@ impl Console {
             map_context: context::ContextLoader::start(context.clone()),
             context_render_cache: ContextRenderCache::default(),
             context_render_error: None,
+            map_interactions: map_interaction::Controller::default(),
         }
     }
 }
@@ -679,14 +683,31 @@ impl Console {
             self.map_camera_error = None;
             return;
         };
-        if self
-            .map_camera
-            .is_some_and(|camera| camera.is_fitted_for(grid, viewport, dpi_scale))
-        {
-            self.map_camera_error = None;
-            return;
-        }
-        match MapCameraState::fit_grid(grid, viewport, dpi_scale) {
+        let result = match self.map_camera {
+            None => MapCameraState::fit_grid(grid, viewport, dpi_scale),
+            Some(camera) => {
+                let target_matches = camera.fitted_target_matches_grid(grid);
+                match target_matches {
+                    Err(error) => Err(error),
+                    Ok(target_matches)
+                        if camera.follow_mode() == FollowMode::AllProducts
+                            && (!target_matches
+                                || !camera.viewport_matches(viewport, dpi_scale)) =>
+                    {
+                        camera.refitted_preserving_follow_state(grid, viewport, dpi_scale)
+                    }
+                    Ok(_) if !camera.viewport_matches(viewport, dpi_scale) => {
+                        camera.resized_preserving_target(viewport, dpi_scale)
+                    }
+                    Ok(_) => Ok(camera),
+                }
+                .and_then(|candidate| {
+                    candidate.display_transform(grid)?;
+                    Ok(candidate)
+                })
+            }
+        };
+        match result {
             Ok(camera) => {
                 self.map_camera = Some(camera);
                 self.map_camera_error = None;
@@ -696,6 +717,74 @@ impl Console {
                 self.map_camera_error = Some(error);
             }
         }
+    }
+
+    /// Applies one client-local camera command and keeps a held cell anchored
+    /// to its authoritative row/column after the display geometry changes.
+    fn apply_map_command(&mut self, command: map_interaction::MapCommand) {
+        let result = {
+            let (projected, camera, interactions) = (
+                &self.projected,
+                &mut self.map_camera,
+                &mut self.map_interactions,
+            );
+            projected
+                .grid()
+                .zip(camera.as_mut())
+                .map(|(grid, camera)| interactions.apply(camera, grid, command))
+        };
+        if result.is_some_and(|result| result.is_ok()) {
+            self.sync_pinned_to_camera();
+        }
+    }
+
+    fn sync_pinned_to_camera(&mut self) {
+        let Some((row, column, _)) = self.pinned else {
+            return;
+        };
+        self.pinned = self
+            .projected
+            .grid()
+            .zip(scene::map_projection(
+                &self.projected,
+                self.map_camera.as_ref(),
+            ))
+            .and_then(|(grid, projection)| {
+                grid.cell_center(row, column)
+                    .ok()
+                    .map(|center| (row, column, projection.project_point(&center)))
+            });
+    }
+
+    fn camera_map_note(&self) -> (String, bool) {
+        if let Some(error) = self.map_interactions.last_error() {
+            return (format!("CAMERA INPUT REFUSED \u{b7} {error}"), true);
+        }
+        let Some(camera) = self.map_camera else {
+            return (
+                "CAMERA \u{b7} waiting for geographic products".to_owned(),
+                false,
+            );
+        };
+        let follow = match camera.follow_mode() {
+            FollowMode::None => "MANUAL \u{b7} FOLLOW SUSPENDED \u{b7} F TO FIT",
+            FollowMode::AllProducts => "FOLLOW ALL PRODUCTS \u{b7} F FIT",
+            FollowMode::ActiveEvent => "FOLLOW ACTIVE EVENT",
+            FollowMode::Station => "FOLLOW STATION",
+            FollowMode::Site => "FOLLOW SITE",
+        };
+        let limited = if self.map_interactions.last_limited() {
+            " \u{b7} LIMIT REACHED"
+        } else {
+            ""
+        };
+        (
+            format!(
+                "CAMERA \u{b7} {:.2}\u{d7} FIT \u{b7} {follow}{limited}",
+                camera.zoom_from_fit()
+            ),
+            self.map_interactions.last_limited(),
+        )
     }
 
     /// Returns the exact cached context for this camera, or leaves science
@@ -860,6 +949,19 @@ impl Console {
             Action::JumpEnd => self
                 .client
                 .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR))),
+            Action::MapPanNorth
+            | Action::MapPanSouth
+            | Action::MapPanWest
+            | Action::MapPanEast
+            | Action::MapZoomIn
+            | Action::MapZoomOut
+            | Action::MapFitAll => {
+                if let Some(command) =
+                    map_interaction::command_for_action(action, self.map_viewport)
+                {
+                    self.apply_map_command(command);
+                }
+            }
             Action::ToggleP => self.layers.toggle(Layer::PFront),
             Action::ToggleS => self.layers.toggle(Layer::SFront),
             Action::ToggleRupture => self.layers.toggle(Layer::Rupture),
@@ -889,10 +991,17 @@ impl Console {
             BINDINGS
                 .iter()
                 .filter(|binding| {
-                    let Some((key, shift)) = parse_binding(binding.keys) else {
+                    let Some(binding) = parse_binding(binding.keys) else {
                         return false;
                     };
-                    input.modifiers.shift == shift && input.key_pressed(key)
+                    let shift_matches = binding
+                        .shift
+                        .is_none_or(|shift| input.modifiers.shift == shift);
+                    shift_matches
+                        && input.modifiers.ctrl == binding.control
+                        && !input.modifiers.alt
+                        && !input.modifiers.mac_cmd
+                        && input.key_pressed(binding.key)
                 })
                 .map(|binding| binding.action)
                 .collect()
@@ -907,21 +1016,42 @@ impl Console {
 ///
 /// Returning `None` for an unparsed binding leaves that key inert rather than
 /// silently bound to something else.
-fn parse_binding(keys: &str) -> Option<(egui::Key, bool)> {
-    let (name, shift) = keys
-        .strip_prefix("Shift+")
-        .map_or((keys, false), |rest| (rest, true));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedBinding {
+    key: egui::Key,
+    shift: Option<bool>,
+    control: bool,
+}
+
+fn parse_binding(keys: &str) -> Option<ParsedBinding> {
+    let (name, shift, control) = if let Some(rest) = keys.strip_prefix("Shift+") {
+        (rest, Some(true), false)
+    } else if let Some(rest) = keys.strip_prefix("Ctrl+") {
+        (rest, Some(false), true)
+    } else {
+        // A logical plus key normally requires Shift on a physical US layout,
+        // but other layouts do not. Match its logical value with either state.
+        (keys, (keys != "+").then_some(false), false)
+    };
     let key = match name {
         "Space" => egui::Key::Space,
+        "\u{2191}" => egui::Key::ArrowUp,
+        "\u{2193}" => egui::Key::ArrowDown,
         "\u{2190}" => egui::Key::ArrowLeft,
         "\u{2192}" => egui::Key::ArrowRight,
         "Home" => egui::Key::Home,
         "End" => egui::Key::End,
         "Esc" => egui::Key::Escape,
         "F1" => egui::Key::F1,
+        "+" => egui::Key::Plus,
+        "\u{2212}" => egui::Key::Minus,
         single => egui::Key::from_name(single)?,
     };
-    Some((key, shift))
+    Some(ParsedBinding {
+        key,
+        shift,
+        control,
+    })
 }
 
 impl eframe::App for Console {
@@ -1068,6 +1198,50 @@ impl eframe::App for Console {
         self.side_column(ctx);
         self.body(ctx);
         self.shortcut_overlay(ctx);
+    }
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn every_visible_binding_is_dispatchable() {
+        for binding in BINDINGS {
+            assert!(
+                parse_binding(binding.keys).is_some(),
+                "visible binding {:?} cannot be parsed",
+                binding.keys
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_and_camera_arrows_have_distinct_modifiers() {
+        assert_eq!(
+            parse_binding("\u{2190}"),
+            Some(ParsedBinding {
+                key: egui::Key::ArrowLeft,
+                shift: Some(false),
+                control: false,
+            })
+        );
+        assert_eq!(
+            parse_binding("Ctrl+\u{2190}"),
+            Some(ParsedBinding {
+                key: egui::Key::ArrowLeft,
+                shift: Some(false),
+                control: true,
+            })
+        );
+        assert_eq!(
+            parse_binding("+"),
+            Some(ParsedBinding {
+                key: egui::Key::Plus,
+                shift: None,
+                control: false,
+            })
+        );
     }
 }
 
@@ -1611,11 +1785,34 @@ impl Console {
         );
         self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
 
-        let response = ui.allocate_rect(available, egui::Sense::click());
+        let response = ui
+            .allocate_rect(available, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
         self.hovered = response
             .hover_pos()
             .map(|position| Point::new(position.x, position.y));
-        if let (true, Some(point)) = (response.clicked(), self.hovered) {
+        if response.dragged_by(egui::PointerButton::Primary) {
+            let delta = response.drag_delta();
+            self.apply_map_command(map_interaction::MapCommand::Pan {
+                delta_x: delta.x,
+                delta_y: delta.y,
+            });
+        }
+        if response.hovered()
+            && let Some(anchor) = self.hovered
+        {
+            let wheel_y = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+            if let Some(command) = map_interaction::command_for_wheel(wheel_y, anchor) {
+                self.apply_map_command(command);
+                ui.ctx()
+                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
+        }
+        if response.double_clicked() {
+            response.request_focus();
+            self.apply_map_command(map_interaction::MapCommand::FitAll);
+        } else if let (true, Some(point)) = (response.clicked(), self.hovered) {
+            response.request_focus();
             // A click off the grid clears the pin rather than holding a cell
             // the reader did not choose. With nothing published there is no
             // grid at all, and every click clears.
@@ -1642,8 +1839,9 @@ impl Console {
             self.map_camera_error,
             rendered_context.is_some(),
         );
+        let (camera_note, camera_limited) = self.camera_map_note();
         let accessible_map = format!(
-            "{camera_text} {}",
+            "{camera_text} {camera_note}. {}",
             self.context_accessibility_text(rendered_context.as_deref())
         );
         response.widget_info(|| {
@@ -1725,6 +1923,7 @@ impl Console {
         ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 panels::watermark(ui);
+                panels::camera_map_status(ui, &camera_note, camera_limited);
                 let (context_note, unavailable) =
                     self.context_map_note(rendered_context.as_deref());
                 panels::context_map_status(ui, &context_note, unavailable);

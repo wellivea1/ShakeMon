@@ -14,7 +14,7 @@ use eew_map_context::{
 };
 
 use crate::{
-    camera::DisplayTransform,
+    camera::{DisplayTransform, GeographicBounds},
     layout::Rect,
     raster::{Command, Point, Scene},
     tokens::{context as colours, neutral},
@@ -283,7 +283,9 @@ pub struct ContextRenderCacheStats {
 #[derive(Clone, Debug, PartialEq)]
 struct CacheKey {
     package_sha256: String,
-    projection: DisplayTransform,
+    projection_bounds: GeographicBounds,
+    projection_content: Rect,
+    kilometres_per_logical_pixel: f64,
     frame_width: u32,
     frame_height: u32,
     reserved: Vec<Rect>,
@@ -321,7 +323,9 @@ impl ContextRenderCache {
         )?;
         let key = CacheKey {
             package_sha256: decoded.receipt().package_sha256.clone(),
-            projection,
+            projection_bounds: projection.geographic_bounds(),
+            projection_content: projection.content(),
+            kilometres_per_logical_pixel: projection.kilometres_per_logical_pixel(),
             frame_width,
             frame_height,
             reserved: reserved.to_vec(),
@@ -1262,6 +1266,7 @@ fn zoom_milli(zoom: f64) -> Result<u32, ContextRenderError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::{FollowMode, MapCameraState, UserInteractionSequence};
     use eew_map_context::{
         ContextAdmissionLimits, ContextAdmissionPolicy, admit_context_manifest,
         decode_quantized_context_package, verify_context_package_bytes, verify_context_style_bytes,
@@ -1298,8 +1303,20 @@ mod tests {
         Ok(decode_quantized_context_package(&verified)?)
     }
 
+    fn context_grid() -> Result<Grid, Box<dyn Error>> {
+        Ok(Grid::new(
+            "context-test",
+            32.0,
+            43.0,
+            -125.0,
+            -114.0,
+            11,
+            11,
+        )?)
+    }
+
     fn transform() -> Result<DisplayTransform, Box<dyn Error>> {
-        let grid = Grid::new("context-test", 32.0, 43.0, -125.0, -114.0, 11, 11)?;
+        let grid = context_grid()?;
         Ok(DisplayTransform::fit_grid(
             &grid,
             Rect::new(0.0, 0.0, 800.0, 600.0),
@@ -1370,6 +1387,202 @@ mod tests {
         );
         cache.clear();
         assert_eq!(cache.stats().entries, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn zooming_in_admits_more_places_and_zooming_back_out_admits_the_same_ones()
+    -> Result<(), Box<dyn Error>> {
+        // The join between the two halves of this step. The camera owns
+        // geometry and the renderer owns which places earn a label, and each
+        // side's own tests can pass while the two are wired to different
+        // numbers. What a user actually experiences is that zooming in reveals
+        // smaller places, so that is what this asserts.
+        let decoded = decoded()?;
+        let grid = context_grid()?;
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut camera = MapCameraState::fit_grid(&grid, viewport, 1.0)?;
+        let mut cache = ContextRenderCache::default();
+
+        let fitted = cache.render(
+            &decoded,
+            camera.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+        let fitted_zoom = fitted.receipt.effective_zoom_milli;
+        let fitted_eligible = fitted.receipt.eligible_labels;
+
+        // Four keyboard-sized zoom steps, so the change is well past any
+        // rounding in the millizoom the receipt reports.
+        let mut sequence = 1_u64;
+        for _ in 0..4 {
+            camera.zoom_at_logical_point(
+                1.25,
+                Point::new(400.0, 300.0),
+                UserInteractionSequence::new(sequence),
+            )?;
+            sequence += 1;
+        }
+        let zoomed = cache.render(
+            &decoded,
+            camera.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+
+        assert!(
+            zoomed.receipt.effective_zoom_milli > fitted_zoom,
+            "zooming in did not raise the effective zoom: {fitted_zoom} to {}",
+            zoomed.receipt.effective_zoom_milli
+        );
+        assert!(
+            zoomed.receipt.eligible_labels >= fitted_eligible,
+            "zooming in admitted fewer places: {fitted_eligible} to {}",
+            zoomed.receipt.eligible_labels
+        );
+
+        // And back. The admission rule is a function of the camera, not of the
+        // path taken to it, so returning to the fitted geometry must return the
+        // same set rather than a set that drifted with the interaction count.
+        for _ in 0..4 {
+            camera.zoom_at_logical_point(
+                1.25_f64.recip(),
+                Point::new(400.0, 300.0),
+                UserInteractionSequence::new(sequence),
+            )?;
+            sequence += 1;
+        }
+        let returned = cache.render(
+            &decoded,
+            camera.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+        assert_eq!(
+            returned.receipt.effective_zoom_milli, fitted_zoom,
+            "returning to the fitted geometry reported a different zoom"
+        );
+        assert_eq!(
+            returned.receipt.eligible_labels, fitted_eligible,
+            "returning to the fitted geometry admitted a different set of places"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_denser_display_admits_places_a_coarser_one_withholds() -> Result<(), Box<dyn Error>> {
+        // Label admission is physical rather than logical: the rule compares a
+        // place's minimum zoom against kilometres per *physical* pixel. A rule
+        // written against logical pixels would show a user on a dense display
+        // the same sparse map as one on a coarse display, at half the apparent
+        // size, and nothing would say why.
+        let decoded = decoded()?;
+        let grid = context_grid()?;
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+
+        let coarse = MapCameraState::fit_grid(&grid, viewport, 1.0)?;
+        let dense = MapCameraState::fit_grid(&grid, viewport, 2.0)?;
+
+        let mut cache = ContextRenderCache::default();
+        let coarse_render = cache.render(
+            &decoded,
+            coarse.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+        let dense_render = cache.render(
+            &decoded,
+            dense.display_transform(&grid)?,
+            1_600,
+            1_200,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+
+        assert!(
+            dense_render.receipt.effective_zoom_milli > coarse_render.receipt.effective_zoom_milli,
+            "the denser display did not resolve more: {} against {}",
+            dense_render.receipt.effective_zoom_milli,
+            coarse_render.receipt.effective_zoom_milli
+        );
+        assert!(
+            dense_render.receipt.eligible_labels >= coarse_render.receipt.eligible_labels,
+            "the denser display admitted fewer places"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn camera_geometry_replaces_the_one_entry_cache_but_follow_metadata_does_not()
+    -> Result<(), Box<dyn Error>> {
+        let decoded = decoded()?;
+        let grid = context_grid()?;
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut camera = MapCameraState::fit_grid(&grid, viewport, 1.0)?;
+        let mut cache = ContextRenderCache::default();
+        let first = cache.render(
+            &decoded,
+            camera.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+
+        camera.resume_follow(FollowMode::Station);
+        let metadata_only = cache.render(
+            &decoded,
+            camera.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+        assert!(Arc::ptr_eq(&first, &metadata_only));
+
+        camera.pan_by_logical_pixels(80.0, 30.0, UserInteractionSequence::new(1))?;
+        let panned = cache.render(
+            &decoded,
+            camera.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+        assert!(!Arc::ptr_eq(&first, &panned));
+        assert_eq!(cache.stats().entries, 1);
+
+        camera.zoom_at_logical_point(
+            1.25,
+            Point::new(400.0, 300.0),
+            UserInteractionSequence::new(2),
+        )?;
+        let zoomed = cache.render(
+            &decoded,
+            camera.display_transform(&grid)?,
+            800,
+            600,
+            &[],
+            ContextRenderLimits::default(),
+        )?;
+        assert!(!Arc::ptr_eq(&panned, &zoomed));
+        assert_eq!(
+            cache.stats(),
+            ContextRenderCacheStats {
+                hits: 1,
+                misses: 3,
+                entries: 1,
+            }
+        );
         Ok(())
     }
 

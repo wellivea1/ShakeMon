@@ -400,6 +400,29 @@ pub(crate) fn label_accessibility_text(labels: &[ContextLabel]) -> String {
     )
 }
 
+/// Every exact bundled place name, used to prove the client fonts can render
+/// labels before a physical camera interaction makes any particular subset
+/// visible.
+#[cfg(test)]
+pub(crate) fn bundled_place_names_for_tests() -> Result<Vec<String>, ContextLoadError> {
+    let loaded = load_exact(
+        BUNDLED_MANIFEST,
+        BUNDLED_STYLE,
+        BUNDLED_PACKAGE,
+        &Cancellation::default(),
+    )?;
+    Ok(loaded
+        .decoded
+        .package()
+        .layers
+        .iter()
+        .filter(|layer| layer.id == "places")
+        .flat_map(|layer| &layer.features)
+        .filter_map(|feature| feature.attributes.get("name")?.as_str())
+        .map(str::to_owned)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +544,16 @@ mod tests {
             label_accessibility_text(&[]),
             "no deterministic place-label placements in view"
         );
+    }
+
+    #[test]
+    fn bundled_place_name_probe_covers_every_declared_candidate() {
+        let names = bundled_place_names_for_tests().expect("exact package");
+        assert_eq!(
+            names.len(),
+            usize::try_from(PACKAGE_LABEL_CANDIDATES).unwrap()
+        );
+        assert!(names.iter().any(|name| name == "Los Angeles"));
+        assert!(names.iter().any(|name| name == "København"));
     }
 }
