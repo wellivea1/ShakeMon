@@ -1728,6 +1728,9 @@ impl Console {
                 let (context_note, unavailable) =
                     self.context_map_note(rendered_context.as_deref());
                 panels::context_map_status(ui, &context_note, unavailable);
+                let (unplaced_detections, unplaced_picks) =
+                    self.projected.unplaced_station_products();
+                panels::unplaced_products_status(ui, unplaced_detections, unplaced_picks);
                 panels::map_footnote(ui, &self.layers);
             });
         });

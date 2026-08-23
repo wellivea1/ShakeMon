@@ -128,6 +128,31 @@ pub fn context_map_status(ui: &mut Ui, text: &str, unavailable: bool) {
         .show(ui, |ui| context_status(ui, text, unavailable));
 }
 
+/// States station products the map is holding but cannot place.
+///
+/// The map is right to draw nothing for a detection whose station has no
+/// authoritative geometry -- planning 16 and the campaign's own rule allow a
+/// station mark only when the geometry is authoritative, and a synthetic
+/// coordinate would be a fabricated observation. But drawing nothing and saying
+/// nothing are different: a reader looking at candidates in the Products view
+/// and an empty map cannot tell "the map is missing these" from "these cannot
+/// be placed", and the first reading makes the console look broken while the
+/// second is the truth.
+pub fn unplaced_products_status(ui: &mut Ui, detections: usize, picks: usize) {
+    if detections == 0 && picks == 0 {
+        return;
+    }
+    let text = format!(
+        "{detections} DETECTION(S), {picks} PICK(S) NOT ON MAP \u{b7} NO AUTHORITATIVE STATION \
+         GEOMETRY"
+    );
+    egui::Frame::NONE
+        .fill(theme::translucent(neutral::CANVAS, 0.78))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| context_status(ui, &text, true));
+}
+
 /// Renders the generated legend, section 6.4.
 pub fn legend(ui: &mut Ui, legend: &Legend) {
     if legend.sections.is_empty() {
