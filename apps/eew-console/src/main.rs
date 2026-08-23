@@ -746,13 +746,14 @@ impl Console {
             );
         }
         if let (Some(loaded), Some(rendered)) = (self.map_context.ready(), rendered) {
+            let labels = context::label_accessibility_text(rendered.labels());
             return format!(
-                "Offline map context ready from {} {}; package {}; {} {} deterministic place labels visible; {} decoded cache entry; display aid only; no network access.",
+                "Offline map context ready from {} {}; package {}; attribution: {}; {}; {} decoded cache entry; display aid only; no network access.",
                 loaded.identity().source_name,
                 loaded.identity().data_version,
                 loaded.identity().package_sha256,
-                loaded.identity().attribution,
-                rendered.receipt().visible_labels,
+                loaded.identity().attribution.trim_end_matches('.'),
+                labels,
                 loaded.receipt().cache_entries,
             );
         }
