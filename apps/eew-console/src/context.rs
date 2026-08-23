@@ -22,6 +22,7 @@ use eew_map_context::{
     ContextAdmissionPolicy, DecodedQuantizedContextPackage, admit_context_manifest,
     decode_quantized_context_package, verify_context_package_bytes, verify_context_style_bytes,
 };
+use eew_viz::context::ContextLabel;
 
 /// Bundled source/style/package manifest bytes.
 pub const BUNDLED_MANIFEST: &[u8] =
@@ -378,6 +379,27 @@ fn short_hash(hash: &str) -> &str {
     hash.get(..8).unwrap_or(hash)
 }
 
+/// Complete bounded textual equivalent of the place-label plane.
+///
+/// Labels paint beneath science and can therefore be obscured by a scientific
+/// surface. Calling them placements rather than visible pixels keeps that
+/// ordering honest while still making every retained cartographic name
+/// reachable without looking at the map.
+pub(crate) fn label_accessibility_text(labels: &[ContextLabel]) -> String {
+    if labels.is_empty() {
+        return "no deterministic place-label placements in view".to_owned();
+    }
+    let names = labels
+        .iter()
+        .map(|label| label.text.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} deterministic place-label placements in view beneath science: {names}",
+        labels.len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +494,32 @@ mod tests {
             loader.state(),
             ContextLoadState::Unavailable(ContextLoadError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn place_label_text_names_every_retained_label_in_render_order() {
+        let labels = [
+            ContextLabel {
+                text: "Alpha".to_owned(),
+                anchor: eew_viz::raster::Point::new(10.0, 20.0),
+                bounds: eew_viz::layout::Rect::new(1.0, 2.0, 3.0, 4.0),
+                source_feature_index: 7,
+            },
+            ContextLabel {
+                text: "Beta".to_owned(),
+                anchor: eew_viz::raster::Point::new(30.0, 40.0),
+                bounds: eew_viz::layout::Rect::new(5.0, 6.0, 7.0, 8.0),
+                source_feature_index: 9,
+            },
+        ];
+
+        assert_eq!(
+            label_accessibility_text(&labels),
+            "2 deterministic place-label placements in view beneath science: Alpha, Beta"
+        );
+        assert_eq!(
+            label_accessibility_text(&[]),
+            "no deterministic place-label placements in view"
+        );
     }
 }
