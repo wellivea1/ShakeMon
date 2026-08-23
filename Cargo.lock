@@ -1069,6 +1069,7 @@ dependencies = [
  "accesskit",
  "eew-backend",
  "eew-domain",
+ "eew-map-context",
  "eew-products",
  "eew-protocol",
  "eew-viz",
@@ -1203,8 +1204,11 @@ dependencies = [
 name = "eew-viz"
 version = "0.1.0"
 dependencies = [
+ "eew-map-context",
  "eew-products",
+ "hex",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

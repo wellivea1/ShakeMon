@@ -18,7 +18,7 @@ use crate::{
     layers::{Basis, Layer, LayerSet},
     marks, ramp,
     ramp::Measure,
-    tokens::{casing, neutral},
+    tokens::{casing, context as context_tokens, neutral},
 };
 use eew_products::{arrival::Phase, ground_motion::ProductKind};
 
@@ -212,6 +212,48 @@ fn domain_for(layer: Layer, surface: Surface) -> Option<Domain> {
 
 fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Entry> {
     match layer {
+        Layer::Context => vec![
+            Entry::new(
+                Swatch::Fill {
+                    colour: context_tokens::WATER,
+                },
+                "Ocean and inland water",
+            )
+            .with_note("Natural Earth-derived display context"),
+            Entry::new(
+                Swatch::Fill {
+                    colour: context_tokens::LAND,
+                },
+                "Land",
+            )
+            .with_note("schematic 1:110m context"),
+            Entry::new(
+                Swatch::Line {
+                    colour: context_tokens::COASTLINE,
+                    dash: None,
+                    cased: false,
+                    width: 1.0,
+                },
+                "Coastline",
+            ),
+            Entry::new(
+                Swatch::Line {
+                    colour: context_tokens::BOUNDARY,
+                    dash: Some([6.0, 4.0]),
+                    cased: false,
+                    width: 1.0,
+                },
+                "Administrative boundaries",
+            )
+            .with_note("solid/dashed/dotted/dash-dot preserve source class; not official"),
+            Entry::new(
+                Swatch::Fill {
+                    colour: context_tokens::LABEL,
+                },
+                "Bounded place labels",
+            )
+            .with_note("yield to scientific and site marks"),
+        ],
         Layer::Field => field_entries(surface, dominant),
         Layer::PFront => vec![phase_entry(Phase::P)],
         Layer::SFront => vec![phase_entry(Phase::S)],

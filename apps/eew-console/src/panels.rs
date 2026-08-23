@@ -106,6 +106,28 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
     }
 }
 
+/// Persistent path-free status for the optional offline cartographic plane.
+pub fn context_status(ui: &mut Ui, text: &str, unavailable: bool) {
+    ui.label(
+        RichText::new(text)
+            .size(theme::SMALL_PT)
+            .color(paint(if unavailable {
+                status::WARN
+            } else {
+                neutral::TEXT_SECONDARY
+            })),
+    );
+}
+
+/// Persistent map attribution/status with a contrast-stable canvas backing.
+pub fn context_map_status(ui: &mut Ui, text: &str, unavailable: bool) {
+    egui::Frame::NONE
+        .fill(theme::translucent(neutral::CANVAS, 0.78))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| context_status(ui, text, unavailable));
+}
+
 /// Renders the generated legend, section 6.4.
 pub fn legend(ui: &mut Ui, legend: &Legend) {
     if legend.sections.is_empty() {
@@ -1215,7 +1237,9 @@ fn edge_label(
 pub fn map_footnote(ui: &mut Ui, layers: &LayerSet) {
     let hidden: Vec<&str> = Layer::all()
         .into_iter()
-        .filter(|layer| !layers.is_on(*layer))
+        // Context has its own persistent on/off/unavailable strip, so repeating
+        // it here would consume map space without adding state.
+        .filter(|layer| *layer != Layer::Context && !layers.is_on(*layer))
         .map(Layer::label)
         .collect();
     if hidden.is_empty() {

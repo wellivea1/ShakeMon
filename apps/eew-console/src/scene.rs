@@ -82,11 +82,13 @@ pub fn map_projection(
 /// The map canvas is pixels. This label makes its display profile, target,
 /// scale, no-basemap state, and any typed refusal reachable without looking at
 /// those pixels. Scientific cell/source/station details remain in the inspector.
+/// Textual camera equivalent with the current cartographic-context state.
 #[must_use]
-pub fn camera_status_text(
+pub fn camera_status_text_with_context(
     projected: &Projected,
     camera: Option<&MapCameraState>,
     error: Option<CameraError>,
+    context_active: bool,
 ) -> String {
     if let Some(error) = error {
         return format!("Scientific map unavailable. {error}. No basemap was requested.");
@@ -102,8 +104,13 @@ pub fn camera_status_text(
     let profile = match camera.profile() {
         DisplayProjectionProfile::RegionalFitted => "regional fitted EPSG:4326",
     };
+    let context = if context_active {
+        "offline cartographic context active"
+    } else {
+        "no basemap"
+    };
     format!(
-        "Scientific map. {profile} display; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; DPI scale {:.2}; no basemap; camera state is presentation only.",
+        "Scientific map. {profile} display; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; DPI scale {:.2}; {context}; camera state is presentation only.",
         camera.center_latitude_deg(),
         camera.center_longitude_deg(),
         camera.kilometres_per_logical_pixel(),
@@ -260,10 +267,47 @@ pub fn scale_bar(projected: &Projected, camera: Option<&MapCameraState>) -> Opti
     push_scale_bar(&mut discard, &map_projection(projected, camera)?)
 }
 
+/// Scientific and selection geometry that deterministic context labels yield to.
+///
+/// These rectangles are presentation-only. They are derived from geometry the
+/// backend already published and never feed back into a product or journal.
+#[must_use]
+pub fn context_label_avoidance(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+    pinned: Option<Point>,
+) -> Vec<Rect> {
+    let Some(projection) = map_projection(projected, camera) else {
+        return Vec::new();
+    };
+    let content = projection.content();
+    let mut rectangles = Vec::new();
+    let mut reserve = |point: Point, half: f32| {
+        let rectangle = Rect::new(point.x - half, point.y - half, half * 2.0, half * 2.0);
+        if rectangle.overlaps(&content) {
+            rectangles.push(rectangle);
+        }
+    };
+    for station in projected.stations() {
+        reserve(projection.project_point(&station.location), 15.0);
+    }
+    for patch in projected.patches() {
+        reserve(projection.project_point(&patch.center), 6.0);
+    }
+    if let Some(hypocenter) = projected.hypocenter() {
+        reserve(projection.project_point(hypocenter), 12.0);
+    }
+    if let Some(point) = pinned {
+        reserve(point, 12.0);
+    }
+    rectangles
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CameraError, build, camera_status_text, fitted_camera, map_projection, pixels, scale_bar,
+        CameraError, build, camera_status_text_with_context, fitted_camera, map_projection, pixels,
+        scale_bar,
     };
     use crate::projection::{Projected, bundled_for_tests};
     use eew_viz::{layers::LayerSet, layout::Rect, ramp::Measure};
@@ -307,7 +351,7 @@ mod tests {
         let camera = fitted_camera(&projected, viewport, 1.25)
             .expect("supported camera")
             .expect("bundled geography");
-        let ready = camera_status_text(&projected, Some(&camera), None);
+        let ready = camera_status_text_with_context(&projected, Some(&camera), None, false);
         for expected in [
             "regional fitted EPSG:4326",
             "center latitude",
@@ -322,9 +366,17 @@ mod tests {
             );
         }
 
-        let refused =
-            camera_status_text(&projected, None, Some(CameraError::AntimeridianUnsupported));
+        let refused = camera_status_text_with_context(
+            &projected,
+            None,
+            Some(CameraError::AntimeridianUnsupported),
+            false,
+        );
         assert!(refused.contains("antimeridian"));
         assert!(refused.contains("No basemap was requested"));
+
+        let with_context = camera_status_text_with_context(&projected, Some(&camera), None, true);
+        assert!(with_context.contains("offline cartographic context active"));
+        assert!(!with_context.contains("no basemap"));
     }
 }

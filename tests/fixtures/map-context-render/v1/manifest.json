@@ -1,0 +1,39 @@
+{
+  "schema_version": "eew.context.render-golden/1",
+  "package_sha256": "245164375c795425ec7e439a6377e85f44bba9a7e8deca3b7b6f422fbb2c6bc7",
+  "style_sha256": "d4abec7a09b4772b4eac7b683b19efe296415eed3e4c6c06b0230b606f28baab",
+  "frame_width": 480,
+  "frame_height": 320,
+  "display_extent": {
+    "south_latitude_deg": 25.0,
+    "north_latitude_deg": 55.0,
+    "west_longitude_deg": -135.0,
+    "east_longitude_deg": -95.0
+  },
+  "labels_in_pixel_frame": false,
+  "label_layout_is_hash_bound_separately": true,
+  "network_access": false,
+  "external_cartographic_data": true,
+  "provider_data": false,
+  "interpretation": "Natural Earth-derived cartographic display regression only; no scientific, boundary-authority, latency, or operational evidence",
+  "regeneration_command": "UPDATE_CONTEXT_GOLDEN_FRAMES=1 cargo test -p eew-viz --test context_golden_frames",
+  "review_outputs": "target/context-render-review/context-{on,off}.ppm",
+  "goldens": {
+    "context_off": {
+      "frame_digest_fnv1a64": "c049d8e8436d0895",
+      "ppm_bytes": 460815,
+      "ppm_sha256": "53eb566e330e56d1ffbe0b5e705a6443a576f6d2f8d51170cc882f97ff590497"
+    },
+    "context_on": {
+      "effective_zoom_milli": 3909,
+      "eligible_labels": 6,
+      "frame_digest_fnv1a64": "a9dea9965e423f36",
+      "label_layout_sha256": "a90a7ea779264179fbc04341851e04ce2cbfc1432685bf3801ef51280bebbeb1",
+      "ppm_bytes": 460815,
+      "ppm_sha256": "8936c1f695fabcc373e898f0cec5f651e9f7f5a0cc86811e92893cb55d00068f",
+      "render_commands": 528,
+      "visible_geometry_parts": 12,
+      "visible_labels": 4
+    }
+  }
+}

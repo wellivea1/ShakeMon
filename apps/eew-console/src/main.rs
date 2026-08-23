@@ -15,6 +15,7 @@
 mod a11y;
 mod alerts;
 mod client;
+mod context;
 mod glyphs;
 mod paint;
 mod panels;
@@ -27,6 +28,7 @@ mod waveform_view;
 use eew_viz::{
     DISCLAIMER,
     camera::{CameraError, MapCameraState},
+    context::{ContextRenderCache, ContextRenderError, ContextRenderLimits, RenderedContext},
     inspect::{Hold, Inspection},
     keymap::{Action, BINDINGS},
     layers::{Layer, LayerSet},
@@ -93,6 +95,12 @@ struct FrameReport {
     /// them would report a start-up cost as a steady-state frame time.
     warmup: usize,
     first_frame: Option<std::time::Duration>,
+    /// Whether the measurement run has asked the backend for its heaviest
+    /// bundled replay frame.
+    ///
+    /// Measuring the empty T+0 canvas would miss the scientific field and the
+    /// offline context this budget is supposed to cover.
+    representative_requested: bool,
     /// Whether the report has already been written.
     ///
     /// A close request is not instant, so frames keep arriving after it. Two
@@ -110,17 +118,30 @@ impl FrameReport {
             wanted,
             warmup: Self::WARMUP,
             first_frame: None,
+            representative_requested: false,
             reported: false,
         }
     }
 
+    /// Returns one request to seek to the representative replay-end frame.
+    fn take_representative_seek(&mut self, session_ready: bool) -> bool {
+        if self.representative_requested || !session_ready {
+            return false;
+        }
+        self.representative_requested = true;
+        true
+    }
+
     /// Records one frame. Returns true when the report is complete.
-    fn record(&mut self, cpu_seconds: Option<f32>) -> bool {
+    fn record(&mut self, cpu_seconds: Option<f32>, representative_ready: bool) -> bool {
         if self.reported {
             return false;
         }
         if self.first_frame.is_none() {
             self.first_frame = PROCESS_START.get().map(std::time::Instant::elapsed);
+        }
+        if !representative_ready {
+            return false;
         }
         if self.warmup > 0 {
             self.warmup -= 1;
@@ -168,6 +189,7 @@ impl FrameReport {
             "schema_version": "eew.frame-report/1",
             "frames_measured": sorted.len(),
             "warmup_frames_discarded": Self::WARMUP,
+            "representative_state": "bundled_replay_end_context_on",
             "frame_cpu_ms": {
                 "p50": at(0.50),
                 "p95": at(0.95),
@@ -182,13 +204,54 @@ impl FrameReport {
     }
 }
 
+#[cfg(test)]
+mod frame_report_tests {
+    use super::FrameReport;
+
+    #[test]
+    fn measurement_waits_for_the_representative_frame_before_warmup() {
+        let mut report = FrameReport::new(1);
+
+        assert!(!report.record(Some(0.001), false));
+        assert_eq!(report.warmup, FrameReport::WARMUP);
+        assert!(report.samples.is_empty());
+
+        for _ in 0..FrameReport::WARMUP {
+            assert!(!report.record(Some(0.001), true));
+        }
+        assert!(report.record(Some(0.002), true));
+        assert_eq!(report.samples, [0.002]);
+    }
+
+    #[test]
+    fn representative_seek_is_requested_once_after_session_readiness() {
+        let mut report = FrameReport::new(1);
+
+        assert!(!report.take_representative_seek(false));
+        assert!(report.take_representative_seek(true));
+        assert!(!report.take_representative_seek(true));
+    }
+
+    #[test]
+    fn report_names_the_state_it_measured() {
+        let report = FrameReport::new(1);
+        let value: serde_json::Value = serde_json::from_str(&report.render()).expect("JSON");
+
+        assert_eq!(
+            value["representative_state"],
+            "bundled_replay_end_context_on"
+        );
+        assert_eq!(value["viewport"], "1280x800");
+    }
+}
+
 /// Width of the destination rail.
 const NAV_RAIL_W: f32 = 62.0;
 
 /// Default height of the layer and legend tabs above the inspector.
 ///
 /// Draggable, because neither list fits one fixed height: the layer control is
-/// nine rows and the full legend is longer still, and which of the two the
+/// ten rows and the full legend is longer still, and which of the two the
 /// reader needs open depends on what they are doing.
 const TAB_PANE_H: f32 = 320.0;
 /// Smallest useful height for that pane.
@@ -506,6 +569,12 @@ struct Console {
     /// Typed reason the current product geometry cannot enter the first
     /// regional display profile.
     map_camera_error: Option<CameraError>,
+    /// One-shot, background-only owner of the exact bundled context package.
+    map_context: context::ContextLoader,
+    /// Client-owned single-entry cache of projected context geometry.
+    context_render_cache: ContextRenderCache,
+    /// Typed renderer refusal for the current camera, isolated from science.
+    context_render_error: Option<ContextRenderError>,
 }
 
 impl Console {
@@ -540,6 +609,9 @@ impl Console {
             map_viewport: VizRect::new(0.0, 0.0, 1.0, 1.0),
             map_camera: None,
             map_camera_error: None,
+            map_context: context::ContextLoader::start(context.clone()),
+            context_render_cache: ContextRenderCache::default(),
+            context_render_error: None,
         }
     }
 }
@@ -623,6 +695,110 @@ impl Console {
                 self.map_camera = None;
                 self.map_camera_error = Some(error);
             }
+        }
+    }
+
+    /// Returns the exact cached context for this camera, or leaves science
+    /// untouched with a typed presentation failure.
+    fn rendered_context(
+        &mut self,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Option<std::sync::Arc<RenderedContext>> {
+        if !self.layers.is_on(Layer::Context) {
+            self.context_render_error = None;
+            return None;
+        }
+        let loaded = self.map_context.ready()?;
+        let projection = scene::map_projection(&self.projected, self.map_camera.as_ref())?;
+        let reserved = scene::context_label_avoidance(
+            &self.projected,
+            self.map_camera.as_ref(),
+            self.pinned.map(|(_, _, point)| point),
+        );
+        match self.context_render_cache.render(
+            loaded.decoded(),
+            projection,
+            frame_width,
+            frame_height,
+            &reserved,
+            ContextRenderLimits::default(),
+        ) {
+            Ok(rendered) => {
+                self.context_render_error = None;
+                Some(rendered)
+            }
+            Err(error) => {
+                self.context_render_error = Some(error);
+                None
+            }
+        }
+    }
+
+    fn context_accessibility_text(&self, rendered: Option<&RenderedContext>) -> String {
+        if !self.layers.is_on(Layer::Context) {
+            return "Offline map context layer is off; scientific rendering is unchanged."
+                .to_owned();
+        }
+        if let Some(error) = &self.context_render_error {
+            return format!(
+                "Offline map context rendering unavailable: {error}. Scientific rendering remains available."
+            );
+        }
+        if let (Some(loaded), Some(rendered)) = (self.map_context.ready(), rendered) {
+            return format!(
+                "Offline map context ready from {} {}; package {}; {} {} deterministic place labels visible; {} decoded cache entry; display aid only; no network access.",
+                loaded.identity().source_name,
+                loaded.identity().data_version,
+                loaded.identity().package_sha256,
+                loaded.identity().attribution,
+                rendered.receipt().visible_labels,
+                loaded.receipt().cache_entries,
+            );
+        }
+        self.map_context.state().text()
+    }
+
+    fn context_map_note(&self, rendered: Option<&RenderedContext>) -> (String, bool) {
+        if !self.layers.is_on(Layer::Context) {
+            return (
+                "MAP CONTEXT OFF \u{b7} science remains visible".to_owned(),
+                false,
+            );
+        }
+        if self.context_render_error.is_some() {
+            return (
+                "MAP CONTEXT UNAVAILABLE \u{b7} science remains visible".to_owned(),
+                true,
+            );
+        }
+        if let (Some(loaded), Some(_)) = (self.map_context.ready(), rendered) {
+            let hash = loaded
+                .identity()
+                .package_sha256
+                .get(..8)
+                .unwrap_or(&loaded.identity().package_sha256);
+            return (
+                format!(
+                    "CONTEXT \u{b7} Natural Earth v5.1.2 \u{b7} {hash}\u{2026} \u{b7} {} \u{b7} DISPLAY AID",
+                    loaded.identity().attribution
+                ),
+                false,
+            );
+        }
+        match self.map_context.state() {
+            context::ContextLoadState::Loading => (
+                "MAP CONTEXT LOADING \u{b7} offline \u{b7} science unaffected".to_owned(),
+                false,
+            ),
+            context::ContextLoadState::Unavailable(_) => (
+                "MAP CONTEXT UNAVAILABLE \u{b7} science remains visible".to_owned(),
+                true,
+            ),
+            context::ContextLoadState::Ready(_) => (
+                "MAP CONTEXT WAITING FOR GEOGRAPHIC EXTENT \u{b7} science unaffected".to_owned(),
+                false,
+            ),
         }
     }
 
@@ -749,10 +925,35 @@ fn parse_binding(keys: &str) -> Option<(egui::Key, bool)> {
 
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        // Measured before anything else this frame does, so the report covers
-        // the frame the console actually drew rather than the one after it.
+        self.handle_keys(ctx);
+        self.map_context.poll();
+
+        // The backend's answer for this frame, taken once so every panel in it
+        // draws the same state. Reading it twice could show a status strip and
+        // a map that disagree by one delta.
+        self.backend = self.client.view();
+        self.projected = projection::Projected::from_envelopes(&self.backend.products);
+
+        // Frame CPU usage describes the previous complete frame. Gate the
+        // samples on the state now held from that frame, and spend the warmup
+        // only after the backend has clamped the measurement run to replay end
+        // and the bundled context is available. This keeps the 1280x800 report
+        // representative of the populated map rather than the empty T+0
+        // canvas.
+        let report_session_ready =
+            self.backend.connection.is_current() && self.backend.position_s().is_some();
+        let report_representative_ready = self
+            .backend
+            .position_s()
+            .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s())
+            && self.projected.grid().is_some()
+            && self.map_context.ready().is_some();
         if let Some(report) = self.frame_report.as_mut() {
-            if report.record(frame.info().cpu_usage) {
+            if report.take_representative_seek(report_session_ready) {
+                self.client
+                    .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
+            }
+            if report.record(frame.info().cpu_usage, report_representative_ready) {
                 // A measurement run reports and stops. It is not a mode the
                 // console can be left in. Written through a handle rather than
                 // `println!`, which this crate denies: a GUI that printed would
@@ -763,13 +964,6 @@ impl eframe::App for Console {
             // Measuring a reactive renderer requires frames to measure.
             ctx.request_repaint();
         }
-        self.handle_keys(ctx);
-
-        // The backend's answer for this frame, taken once so every panel in it
-        // draws the same state. Reading it twice could show a status strip and
-        // a map that disagree by one delta.
-        self.backend = self.client.view();
-        self.projected = projection::Projected::from_envelopes(&self.backend.products);
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
 
         // The router sees the same coherent state everything else does. A feed
@@ -1071,6 +1265,14 @@ impl Console {
                             .show(ui, |ui| match self.tab {
                                 SideTab::Layers => {
                                     panels::layers(ui, &mut self.layers, self.projected.dominant());
+                                    panels::context_status(
+                                        ui,
+                                        &self.context_accessibility_text(None),
+                                        matches!(
+                                            self.map_context.state(),
+                                            context::ContextLoadState::Unavailable(_)
+                                        ) || self.context_render_error.is_some(),
+                                    );
                                 }
                                 SideTab::Legend => {
                                     // The legend describes what is drawn. With
@@ -1409,14 +1611,6 @@ impl Console {
         self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
 
         let response = ui.allocate_rect(available, egui::Sense::click());
-        let accessible_map = scene::camera_status_text(
-            &self.projected,
-            self.map_camera.as_ref(),
-            self.map_camera_error,
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
-        });
         self.hovered = response
             .hover_pos()
             .map(|position| Point::new(position.x, position.y));
@@ -1430,7 +1624,7 @@ impl Console {
                 .map(|(row, column)| (row, column, point));
         }
 
-        let scene = scene::build(
+        let scientific_scene = scene::build(
             &self.projected,
             self.map_camera.as_ref(),
             self.map_viewport,
@@ -1439,7 +1633,26 @@ impl Console {
             &self.layers,
             self.pinned.map(|(row, column, _)| (row, column)),
         );
-        paint::paint_scene(ui.painter(), &scene);
+        let rendered_context =
+            self.rendered_context(scientific_scene.width(), scientific_scene.height());
+        let camera_text = scene::camera_status_text_with_context(
+            &self.projected,
+            self.map_camera.as_ref(),
+            self.map_camera_error,
+            rendered_context.is_some(),
+        );
+        let accessible_map = format!(
+            "{camera_text} {}",
+            self.context_accessibility_text(rendered_context.as_deref())
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
+        });
+        if let Some(context) = rendered_context.as_deref() {
+            paint::paint_scene(ui.painter(), context.scene());
+            paint::paint_context_labels(ui.painter(), context.labels());
+        }
+        paint::paint_scene(ui.painter(), &scientific_scene);
 
         // An empty canvas and a canvas with nothing on it look identical, and
         // they mean opposite things: one is a backend that has published no
@@ -1511,6 +1724,9 @@ impl Console {
         ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 panels::watermark(ui);
+                let (context_note, unavailable) =
+                    self.context_map_note(rendered_context.as_deref());
+                panels::context_map_status(ui, &context_note, unavailable);
                 panels::map_footnote(ui, &self.layers);
             });
         });

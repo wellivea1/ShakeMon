@@ -88,10 +88,13 @@ warning time, provider latency, availability, or operational qualification.
 - `crates/eew-viz` owns pure deterministic rendering primitives and the
   client-local regional `MapCameraState`/display transform. The fitted fallback
   keeps one ground scale, validates CRS/viewport/DPI bounds, refuses unsupported
-  antimeridian and high-latitude extents explicitly, and has no map-package,
-  cache, network, geocoder, or scientific-authority path. Scalar fields,
-  arrival contours, rupture/station/pin marks, and graticule/scale chrome have
-  separate modules; the existing `map` exports remain as a compatibility
+  antimeridian and high-latitude extents explicitly, and has no file/network,
+  geocoder, or scientific-authority path. Scalar fields, arrival contours,
+  rupture/station/pin marks, graticule/scale chrome, and admitted offline
+  context rendering have separate modules; the context renderer clips and
+  rasterizes bounded geometry, preserves administrative-boundary patterns,
+  collision-culls bounded place labels, and exposes a client-owned one-entry
+  projected render cache. The existing `map` exports remain as a compatibility
   facade.
 - `crates/eew-map-context` owns the versioned, bounded source/style/package
   manifest admission and quantized-JSON decode boundary for local GIS context. It admits only an
@@ -106,8 +109,9 @@ warning time, provider latency, availability, or operational qualification.
   the upstream terms file, per-file hashes, retained attributes, theme-version
   differences, and deterministic build parameters. The source GeoJSON is not
   committed; the exact 417,285-byte derived offline package, manifest, semantic
-  style, and build recipe are committed. This milestone does not add a renderer,
-  alter the exact no-basemap fallback, or grant context data scientific authority.
+  style, and build recipe are committed. This crate still owns no I/O or
+  renderer; `eew-viz` consumes only its fully decoded value, and context data
+  has no scientific authority.
 - `crates/eew-backend` owns replay time, verified historical sessions, product
   state, the revision journal, bounded waveform viewports, and synthetic
   detector/picker publication through the same ledger a client consumes.
@@ -124,8 +128,13 @@ warning time, provider latency, availability, or operational qualification.
   validated station detection and phase-pick products with lifecycle,
   threshold, input, and picker provenance while refusing unsupported payload
   schemas. It retains the fitted map camera as presentation-only state and
-  exposes its profile, scale, and typed refusal text accessibly. It does not
-  associate, estimate, warn, or author scientific state.
+  exposes its profile, scale, context identity, and typed refusal text
+  accessibly. A cancellable one-shot background worker admits and decodes the
+  compiled-in package without runtime file or network I/O; context is painted
+  below science with persistent Natural Earth attribution and a visible toggle.
+  Loader/renderer failure falls back to the byte-exact no-basemap scientific
+  scene. The console does not associate, estimate, warn, or author scientific
+  state.
 - `apps/eewctl` validates configuration, exercises local fixture capture and
   verification, can capture a bounded number of configured provider frames,
   normalizes one exact verified capture against an explicitly provenanced
