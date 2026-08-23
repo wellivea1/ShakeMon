@@ -408,6 +408,37 @@ mod tests {
         }
     }
 
+    /// The application bar must expose its identity and standing numbers.
+    ///
+    /// The reference designs put a product identity, a system-status pill, and
+    /// a row of standing quantities in the bar. Stacking a caption over a value
+    /// is a visual arrangement, and a visual arrangement is exactly the kind of
+    /// thing that reads perfectly on screen while exposing nothing: the caption
+    /// and its value have to arrive as separate readable text, or a reader
+    /// using assistive technology gets a bare number with no idea what it
+    /// counts.
+    #[test]
+    fn the_application_bar_reads_its_identity_and_standing_values() {
+        let update = tree_of(|ui| {
+            panels::app_bar_identity(ui, "EEW Console", "Backend replay");
+            panels::app_bar_metric(ui, "stations", "12", None);
+            panels::app_bar_metric(ui, "products", "34", None);
+        });
+        let text = readable(&update);
+
+        assert!(text.contains("eew console"), "the bar states no identity");
+        assert!(
+            text.contains("backend replay"),
+            "the bar does not say what mode it is in"
+        );
+        for expected in ["stations", "12", "products", "34"] {
+            assert!(
+                text.contains(expected),
+                "the bar never exposes {expected:?}; a caption or its value is decoration only"
+            );
+        }
+    }
+
     /// The map must say what it is holding and cannot place.
     ///
     /// A station mark may appear only where the geometry is authoritative, so

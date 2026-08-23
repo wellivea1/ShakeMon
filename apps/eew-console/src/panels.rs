@@ -20,6 +20,7 @@ use eew_products::{
 use eew_viz::{
     camera::DisplayTransform,
     chrome::{SCALE_TICK_PX, ScaleBar, graticule_lines},
+    color::Rgb,
     format,
     inspect::{CellValue, Inspection, ProductRow, StationRow, compass},
     keymap::{Action, Group, bindings_in},
@@ -151,6 +152,55 @@ pub fn unplaced_products_status(ui: &mut Ui, detections: usize, picks: usize) {
         .corner_radius(egui::CornerRadius::same(2))
         .inner_margin(egui::Margin::symmetric(5, 2))
         .show(ui, |ui| context_status(ui, &text, true));
+}
+
+/// A standing quantity: its caption above, its value below.
+///
+/// The shape the reference designs use for numbers that are always on screen —
+/// latency, station counts, a clock. Stacking is what makes them readable at a
+/// glance: the caption names the quantity once, and after the first look a
+/// reader is scanning values in a fixed position rather than re-reading labels.
+///
+/// The value is monospace so a changing number does not reflow the ones beside
+/// it. A metric whose value jitters horizontally is one a reader has to
+/// re-find every time it updates.
+pub fn app_bar_metric(ui: &mut Ui, caption: &str, value: &str, tone: Option<Rgb>) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(
+            RichText::new(caption.to_uppercase())
+                .size(theme::CAPTION_PT)
+                .color(paint(neutral::TEXT_TERTIARY)),
+        );
+        ui.label(
+            RichText::new(value)
+                .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                .color(paint(tone.unwrap_or(neutral::TEXT_PRIMARY))),
+        );
+    });
+}
+
+/// The product identity, over what it is currently doing.
+///
+/// Two lines rather than one, as the references put the console's name over a
+/// subtitle. The second line is the mode, not a tagline: a reader who looks up
+/// at the top of the window should learn what this console is showing them,
+/// and "experimental replay" is the single most important thing about it.
+pub fn app_bar_identity(ui: &mut Ui, name: &str, mode: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(
+            RichText::new(name)
+                .size(theme::BODY_PT)
+                .strong()
+                .color(paint(neutral::TEXT_PRIMARY)),
+        );
+        ui.label(
+            RichText::new(mode.to_uppercase())
+                .size(theme::CAPTION_PT)
+                .color(paint(neutral::TEXT_TERTIARY)),
+        );
+    });
 }
 
 /// Renders the generated legend, section 6.4.

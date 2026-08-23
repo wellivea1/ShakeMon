@@ -40,6 +40,13 @@ pub fn translucent(colour: Rgb, alpha: f32) -> Color32 {
 pub const BODY_PT: f32 = 13.0;
 /// Small text, used for labels and notes.
 pub const SMALL_PT: f32 = 11.0;
+
+/// Caption size, for the label above a standing value.
+///
+/// One step below small. A caption competing with its own value for weight is
+/// a caption a reader keeps re-reading; this is deliberately quiet enough to
+/// fall away once its position is learned.
+pub const CAPTION_PT: f32 = 9.5;
 /// Monospace size for values in columns.
 pub const MONO_PT: f32 = 12.0;
 /// Width reserved for a value column, section 2.6.

@@ -127,7 +127,14 @@ pub mod chrome {
     /// Disclaimer strip height. Always visible, never dismissable.
     pub const DISCLAIMER_H: f32 = 22.0;
     /// App bar height.
-    pub const APP_BAR_H: f32 = 36.0;
+    /// Application bar height.
+    ///
+    /// Tall enough for a two-line identity block on the left and stacked
+    /// label-over-value metrics on the right, which is how the reference
+    /// designs carry standing numbers: the caption names the quantity once and
+    /// the value below it can then be read at a glance without re-reading what
+    /// it is.
+    pub const APP_BAR_H: f32 = 52.0;
     /// Timeline and transport bar height.
     pub const TIMELINE_H: f32 = 96.0;
     /// Preferred status rail width.
