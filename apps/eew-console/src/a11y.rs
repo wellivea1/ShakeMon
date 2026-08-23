@@ -408,6 +408,45 @@ mod tests {
         }
     }
 
+    /// The external reference must not deny products the console is holding.
+    ///
+    /// This card is the one place a reader sees a real reviewed event, and it
+    /// sits in a console whose other event panels are empty. It said "SYSTEM
+    /// DETECTION UNAVAILABLE" as a constant, which was true while no detector
+    /// existed and became a denial of published products the moment one did.
+    ///
+    /// The opposite mistake is worse: a count printed beside a catalogue entry
+    /// is close enough to an association to be read as one, and nothing in this
+    /// system associates anything. So the card must state both the counts and
+    /// that they are unrelated to the event above them.
+    #[test]
+    fn the_external_reference_states_what_the_system_has_without_associating_it() {
+        let bundled: Projected = crate::projection::bundled_with_external_reference_for_tests();
+        assert!(
+            bundled.external_reference().is_some(),
+            "the fixture has no external reference to render"
+        );
+        assert!(
+            !bundled.detections().is_empty(),
+            "premise vacuous: the fixture publishes no detection to deny"
+        );
+
+        let update = tree_of(|ui| panels::external_reference(ui, &bundled));
+        let text = readable(&update);
+        assert!(
+            !text.contains("system detection unavailable"),
+            "the card denies detections the console is holding"
+        );
+        assert!(
+            text.contains("not associated with this event"),
+            "the card states a detection count without saying it is unassociated"
+        );
+        assert!(
+            text.contains("external reference"),
+            "the card no longer says whose answer the event is"
+        );
+    }
+
     /// The first product-reachable station slice is not useful if its safety
     /// boundaries are merely visible pixels. Products and Stations must expose
     /// the same candidate/pick identity, provenance, and non-warning scope to
@@ -431,7 +470,6 @@ mod tests {
             "station detections and phase picks",
             "station observation",
             "no event association",
-            "development thresholds",
             "no warning capability",
             "bundled.synthetic.candidate.1",
             "bundled.synthetic.pick.1",
@@ -446,6 +484,15 @@ mod tests {
                 "the Products view never states {expected:?}"
             );
         }
+        // This assertion used to expect "development thresholds" from the
+        // section chip *and* "thresholds unselected" from the cards below it --
+        // two different claims about the same products, on one screen, pinned
+        // by the test that was supposed to catch exactly that. The chip now
+        // reads the products' own basis, so the stronger claim must be absent.
+        assert!(
+            !products_text.contains("development thresholds"),
+            "the Products view claims a development threshold basis the products do not carry"
+        );
 
         let stations_update = tree_of(|ui| views::stations(ui, &bundled, 7.5));
         let stations_text = readable(&stations_update);

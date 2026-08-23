@@ -979,10 +979,27 @@ pub fn external_reference(ui: &mut Ui, projected: &Projected) {
         );
         // Deliberately not a chip: a project detection would be one, and this
         // must not be mistaken for one at a glance.
+        //
+        // This line said "SYSTEM DETECTION UNAVAILABLE" as a constant, which
+        // was true while no detector existed and became a denial of products
+        // the console was holding the moment one did. What it must never say is
+        // that the system's detections are *this* event: station candidates are
+        // not events, nothing associates them, and a count printed beside a
+        // catalogue entry is close enough to an association to be read as one.
+        // So it states the counts and says plainly that they are unrelated.
+        let detections = projected.detections().len();
+        let picks = projected.picks().len();
         ui.label(
-            RichText::new("SYSTEM DETECTION UNAVAILABLE")
-                .size(theme::SMALL_PT)
-                .color(paint(neutral::TEXT_SECONDARY)),
+            RichText::new(if detections == 0 && picks == 0 {
+                "NO SYSTEM DETECTION PUBLISHED".to_owned()
+            } else {
+                format!(
+                    "SYSTEM HAS {detections} STATION DETECTION(S), {picks} PICK(S) \u{b7} \
+                     NOT ASSOCIATED WITH THIS EVENT"
+                )
+            })
+            .size(theme::SMALL_PT)
+            .color(paint(neutral::TEXT_SECONDARY)),
         );
         ui.add_space(rhythm::LABEL_GAP);
 
