@@ -11,9 +11,11 @@
 
 use eew_viz::{
     color::Rgb,
+    context::{CONTEXT_LABEL_FONT_PX, ContextLabel},
     raster::{Command, Point, Scene},
+    tokens::context as context_colours,
 };
-use egui::{Color32, Painter, Pos2, Rect, Stroke};
+use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Stroke};
 
 /// Converts a token colour into an egui colour at full opacity.
 const fn solid(colour: Rgb) -> Color32 {
@@ -40,6 +42,22 @@ fn position(point: Point) -> Pos2 {
 pub fn paint_scene(painter: &Painter, scene: &Scene) {
     for command in scene.commands() {
         paint_command(painter, command);
+    }
+}
+
+/// Paints deterministic place labels between cartographic geometry and every
+/// scientific layer. The pure renderer selected and collision-culled them;
+/// this function only supplies the bundled monospace glyphs.
+pub fn paint_context_labels(painter: &Painter, labels: &[ContextLabel]) {
+    let font = FontId::new(CONTEXT_LABEL_FONT_PX, FontFamily::Monospace);
+    for label in labels {
+        painter.text(
+            position(label.anchor),
+            Align2::CENTER_CENTER,
+            &label.text,
+            font.clone(),
+            solid(context_colours::LABEL),
+        );
     }
 }
 

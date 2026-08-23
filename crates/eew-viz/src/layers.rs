@@ -71,6 +71,8 @@ impl Basis {
 /// A toggleable map layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
+    /// Bundled offline cartographic context. It asserts nothing scientific.
+    Context,
     /// The dominant ground-motion surface.
     Field,
     /// P-phase isochrone.
@@ -97,8 +99,9 @@ impl Layer {
     /// This order is also the paint order's outline: surfaces first, then
     /// modelled curves, then measurements on top.
     #[must_use]
-    pub const fn all() -> [Self; 9] {
+    pub const fn all() -> [Self; 10] {
         [
+            Self::Context,
             Self::Field,
             Self::PFront,
             Self::SFront,
@@ -115,6 +118,7 @@ impl Layer {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Context => "Offline map context",
             Self::Field => "Ground motion field",
             Self::PFront => "P-wave front",
             Self::SFront => "S-wave front",
@@ -135,6 +139,7 @@ impl Layer {
     #[must_use]
     pub const fn basis(self) -> Basis {
         match self {
+            Self::Context => Basis::Display,
             Self::Field | Self::PFront | Self::SFront | Self::Bands | Self::Rupture => {
                 Basis::Modelled
             }
@@ -153,7 +158,7 @@ impl Layer {
             Self::SFront => Some(MapHue::PhaseS),
             Self::Rupture => Some(MapHue::Rupture),
             Self::Stations => Some(MapHue::Marker),
-            Self::Field | Self::Extrapolation | Self::Age | Self::Graticule => None,
+            Self::Context | Self::Field | Self::Extrapolation | Self::Age | Self::Graticule => None,
         }
     }
 
@@ -169,7 +174,7 @@ impl Layer {
             Self::Rupture => Some('R'),
             Self::Bands => Some('U'),
             Self::Stations => Some('O'),
-            Self::Field | Self::Extrapolation | Self::Age | Self::Graticule => None,
+            Self::Context | Self::Field | Self::Extrapolation | Self::Age | Self::Graticule => None,
         }
     }
 

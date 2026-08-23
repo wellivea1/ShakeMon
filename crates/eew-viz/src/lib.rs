@@ -13,6 +13,7 @@
 pub mod camera;
 pub mod chrome;
 pub mod color;
+pub mod context;
 pub mod contours;
 pub mod fields;
 pub mod format;

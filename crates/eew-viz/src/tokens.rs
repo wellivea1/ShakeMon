@@ -103,6 +103,26 @@ pub mod map {
     pub const MARKER: Rgb = hex!(0xFFFFFF);
 }
 
+/// Muted cartographic-context colours, `planning/16` section 8.
+///
+/// These colours are presentation aids, not data-plane hues. They deliberately
+/// stay in the neutral blue-grey family so land, water, boundaries, and place
+/// names cannot be mistaken for phase, rupture, intensity, or status state.
+pub mod context {
+    use super::Rgb;
+
+    /// Ocean and inland-water fill inside the fitted geographic content.
+    pub const WATER: Rgb = hex!(0x101820);
+    /// Land fill.
+    pub const LAND: Rgb = hex!(0x1A2028);
+    /// Coastline stroke.
+    pub const COASTLINE: Rgb = hex!(0x596575);
+    /// Administrative-boundary stroke; pattern, not hue, carries class.
+    pub const BOUNDARY: Rgb = hex!(0x46515F);
+    /// Place labels.
+    pub const LABEL: Rgb = hex!(0x8993A0);
+}
+
 /// Which meaning a map hue is budgeted to.
 ///
 /// Naming the budget in the type system makes the one-hue-one-meaning rule
@@ -175,6 +195,36 @@ mod tests {
         assert_eq!(map::PHASE_S.to_hex(), "#B287FF");
         assert_eq!(map::RUPTURE.to_hex(), "#F0454F");
         assert_eq!(status::WARN.to_hex(), "#E3BE6A");
+        assert_eq!(context::LAND.to_hex(), "#1A2028");
+        assert_eq!(context::WATER.to_hex(), "#101820");
+    }
+
+    #[test]
+    fn context_colours_do_not_consume_scientific_or_status_tokens() {
+        let context_colours = [
+            context::WATER,
+            context::LAND,
+            context::COASTLINE,
+            context::BOUNDARY,
+            context::LABEL,
+        ];
+        let reserved = [
+            map::PHASE_P,
+            map::PHASE_S,
+            map::RUPTURE,
+            map::MARKER,
+            status::OK,
+            status::WARN,
+            status::FAIL,
+            status::INFO,
+        ];
+        for colour in context_colours {
+            assert!(
+                !reserved.contains(&colour),
+                "context colour {} reused a reserved token",
+                colour.to_hex()
+            );
+        }
     }
 
     /// Section 5.1 contrast floors, computed rather than asserted from a table.
