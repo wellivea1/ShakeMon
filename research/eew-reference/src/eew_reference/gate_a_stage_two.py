@@ -34,11 +34,11 @@ JsonObject = dict[str, Any]
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 
-RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/6"
-EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/6"
-PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/6"
+RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/7"
+EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/7"
+PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/7"
 PRODUCTION_EXPORTER_IDENTITY: Final = (
-    "eew-core/event-rich-gate-a-stage-2-production-export/6"
+    "eew-core/event-rich-gate-a-stage-2-production-export/7"
 )
 CONFIGURATION_SCHEMA: Final = "eew.gate-a-event-rich-run-configuration/1"
 CRITERIA_SCHEMA: Final = "eew.gate-a-stage-2-comparison-configuration/1"
@@ -1552,7 +1552,7 @@ def _verified_object_path(
 
 
 def _direction_row(
-    inventory: Inventory, fdsn: str, at: str
+    inventory: Inventory, fdsn: str, at_nanos: int
 ) -> tuple[float, float, float]:
     fields = _obspy_id(fdsn).split(".")
     selected = inventory.select(
@@ -1560,7 +1560,7 @@ def _direction_row(
         station=fields[1],
         location=fields[2],
         channel=fields[3],
-        time=UTCDateTime(at),
+        time=UTCDateTime(ns=at_nanos),
     )
     channels = [
         channel for network in selected for station in network for channel in station
@@ -1765,7 +1765,7 @@ def reference_streams(
                 )
                 _merge_unique(all_values, values, f"reference stream {fdsn}")
                 all_warnings.extend(observed_warnings)
-                interval_start = _string(
+                interval_start = _utc_nanos(
                     stage_one.get("start_utc"), "interval observation time"
                 )
                 observed_direction = _direction_row(inventory, fdsn, interval_start)
@@ -2768,7 +2768,7 @@ def _encode_result_with_budget(
         result, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
     result["deterministic_summary_sha256"] = _sha256_bytes(
-        b"eew-gate-a-stage-2-evaluation-v6\0" + canonical
+        b"eew-gate-a-stage-2-evaluation-v7\0" + canonical
     )
     _sanitize_result(result)
     encoded = (
