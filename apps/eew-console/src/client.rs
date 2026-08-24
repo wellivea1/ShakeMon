@@ -12,6 +12,7 @@
 //! and never blocks.
 
 use std::{
+    collections::VecDeque,
     process,
     sync::{
         Arc, Mutex,
@@ -24,8 +25,9 @@ use std::{
 use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
 use eew_protocol::{
     BuildIdentity, COMMAND_SCHEMA, ClientReducer, ClockRunState, ClockState, Command,
-    CommandArguments, CommandStatus, CommandType, Limits, LogicalMessage, OpaqueId,
-    PROTOCOL_VERSION, ProtocolTimestamp, Recovery, ReducerState,
+    CommandArguments, CommandResult, CommandStatus, CommandType, DeleteMonitoredSite, Limits,
+    LogicalMessage, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION, ProtocolTimestamp, Recovery,
+    ReducerState, ReplaceMonitoredSite,
 };
 use tokio::io::AsyncRead;
 
@@ -35,6 +37,8 @@ const REQUEST_CAPACITY: usize = 64;
 const INCOMING_CAPACITY: usize = 8;
 /// Requests drained per pass, so a resize storm cannot starve backend replies.
 const REQUEST_BURST: usize = 16;
+/// Completed answers retained for UI workflows waiting on an explicit mutation.
+const COMMAND_RESULT_CAPACITY: usize = 64;
 
 #[derive(Debug)]
 struct QueuedRequest {
@@ -91,7 +95,7 @@ impl Connection {
 ///
 /// Named for what the user meant rather than for the command that carries it,
 /// so a panel does not have to know the protocol to offer a button.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Play,
     Pause,
@@ -125,6 +129,14 @@ pub enum Request {
         end_exclusive_unix_nanos: i64,
         maximum_points: u32,
     },
+    /// Explicitly persist one complete private monitored-site draft.
+    CreateMonitoredSite(MonitoredSiteDraft),
+    /// Explicitly replace one site at the revision the editor opened.
+    ReplaceMonitoredSite(ReplaceMonitoredSite),
+    /// Explicitly delete one site after UI confirmation.
+    DeleteMonitoredSite(DeleteMonitoredSite),
+    /// Verify that a presentation-only site selection still exists.
+    SelectSite(OpaqueId),
 }
 
 /// The state a frame reads. Replaced whole, never edited in place.
@@ -153,6 +165,8 @@ pub struct BackendView {
     pub pending_commands: usize,
     /// The most recent command that failed, with its reason.
     pub last_command_error: Option<String>,
+    /// Bounded validated command answers for explicit multi-frame UI workflows.
+    pub command_results: VecDeque<CommandResult>,
 }
 
 impl Default for BackendView {
@@ -168,11 +182,21 @@ impl Default for BackendView {
             qualification: None,
             pending_commands: 0,
             last_command_error: None,
+            command_results: VecDeque::new(),
         }
     }
 }
 
 impl BackendView {
+    /// A retained backend answer for one locally issued command.
+    #[must_use]
+    pub fn command_result(&self, command_id: &OpaqueId) -> Option<&CommandResult> {
+        self.command_results
+            .iter()
+            .rev()
+            .find(|result| result.command_id == *command_id)
+    }
+
     /// Replay position in seconds, or `None` when the backend has not said.
     ///
     /// Returns what the backend last reported. The console does not extrapolate
@@ -305,22 +329,33 @@ impl BackendClient {
     ///
     /// Never blocks and never fails visibly: a request that cannot be queued
     /// means the connection is gone, which the view already says.
-    pub fn request(&self, request: Request) {
+    pub fn request(&self, request: Request) -> Option<OpaqueId> {
         let id = self
             .issued
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
+        let command_id = match command_identity(id) {
+            Ok(command_id) => command_id,
+            Err(error) => {
+                if let Ok(mut view) = self.view.lock() {
+                    view.last_command_error = Some(error);
+                }
+                return None;
+            }
+        };
         match self.requests.try_send(QueuedRequest { id, request }) {
-            Ok(()) => {}
+            Ok(()) => Some(command_id),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 if let Ok(mut view) = self.view.lock() {
                     view.last_command_error = Some(format!(
                         "the bounded backend request queue is full ({REQUEST_CAPACITY})"
                     ));
                 }
+                None
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 set_failed(&self.view, "the backend connection is gone".to_owned());
+                None
             }
         }
     }
@@ -630,8 +665,10 @@ fn apply_message(
             );
             let detail = result.error.as_ref().map(|error| error.message.clone());
             let recoverability = result.error.as_ref().map(|error| error.recoverability);
+            let recorded = result.as_ref().clone();
             publish(view, reducer, service_instance_id, |view| {
                 view.pending_commands = view.pending_commands.saturating_sub(1);
+                retain_command_result(view, recorded);
                 if failed {
                     view.last_command_error = detail;
                 }
@@ -707,6 +744,14 @@ fn apply_message(
 fn mark_snapshot_compatible(view: &mut BackendView) {
     view.connection = Connection::Compatible;
     view.last_command_error = None;
+    view.command_results.clear();
+}
+
+fn retain_command_result(view: &mut BackendView, result: CommandResult) {
+    view.command_results.push_back(result);
+    while view.command_results.len() > COMMAND_RESULT_CAPACITY {
+        view.command_results.pop_front();
+    }
 }
 
 /// Copies the reducer's state into the shared view.
@@ -791,12 +836,40 @@ fn build_command(
                 ..CommandArguments::default()
             },
         ),
+        Request::CreateMonitoredSite(draft) => (
+            CommandType::CreateMonitoredSite,
+            CommandArguments {
+                create_monitored_site: Some(draft),
+                ..CommandArguments::default()
+            },
+        ),
+        Request::ReplaceMonitoredSite(replacement) => (
+            CommandType::ReplaceMonitoredSite,
+            CommandArguments {
+                replace_monitored_site: Some(replacement),
+                ..CommandArguments::default()
+            },
+        ),
+        Request::DeleteMonitoredSite(deletion) => (
+            CommandType::DeleteMonitoredSite,
+            CommandArguments {
+                delete_monitored_site: Some(deletion),
+                ..CommandArguments::default()
+            },
+        ),
+        Request::SelectSite(site_id) => (
+            CommandType::SelectSite,
+            CommandArguments {
+                site_id: Some(site_id),
+                ..CommandArguments::default()
+            },
+        ),
     };
     Ok(Command {
         schema_version: COMMAND_SCHEMA.to_owned(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
         message_id: identity(format!("message.console.{counter}"))?,
-        command_id: identity(format!("command.console.{counter}"))?,
+        command_id: command_identity(counter)?,
         generated_utc: now_timestamp()?,
         client_instance_id: identity(client_instance_id.to_owned())?,
         expected_service_instance_id: service_instance_id.clone(),
@@ -806,13 +879,21 @@ fn build_command(
     })
 }
 
-fn now_timestamp() -> Result<ProtocolTimestamp, String> {
+pub(crate) fn now_timestamp() -> Result<ProtocolTimestamp, String> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| format!("the host UTC clock is before 1970: {error}"))?;
     let nanos = i64::try_from(elapsed.as_nanos())
         .map_err(|_| "the host UTC clock is outside the supported range".to_owned())?;
     timestamp(nanos)
+}
+
+fn command_identity(counter: u64) -> Result<OpaqueId, String> {
+    OpaqueId::new(
+        "console command identifier",
+        format!("command.console.{counter}"),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn new_client_instance_id() -> String {
@@ -894,11 +975,15 @@ async fn connect_stream(endpoint: &str) -> Result<tokio::net::UnixStream, String
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendClient, BackendView, Connection, Request, as_f64, build_command, console_build,
-        mark_snapshot_compatible, read_pump, record_session_loss,
+        BackendClient, BackendView, Connection, Request, as_f64, build_command, client_limits,
+        console_build, mark_snapshot_compatible, read_pump, record_session_loss,
+        retain_command_result,
     };
     use eew_protocol::{
-        ClockRunState, ClockState, CommandType, LogicalMessage, OpaqueId, ProtocolTimestamp, Rate,
+        COMMAND_RESULT_SCHEMA, ClockRunState, ClockState, CommandArtifact, CommandResult,
+        CommandStatus, CommandType, DeleteMonitoredSite, LocationSource, LogicalMessage,
+        MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION, ProtocolTimestamp, Rate,
+        ReplaceMonitoredSite, Revision, SitePersistencePolicy, SitePrivacyPolicy,
     };
     use std::{
         sync::{Arc, Mutex, atomic::AtomicU64},
@@ -914,6 +999,45 @@ mod tests {
             replay_position_ns: Some(position_ns),
             clock_uncertainty_ns: uncertainty_ns,
             rate: Rate::ORIGINAL,
+        }
+    }
+
+    fn site_draft() -> MonitoredSiteDraft {
+        MonitoredSiteDraft {
+            label: "Private Home".to_owned(),
+            latitude_degrees: 35.25,
+            longitude_degrees: -117.75,
+            elevation_metres: Some(810.0),
+            horizontal_uncertainty_metres: 25.0,
+            location_source: LocationSource::Manual,
+            location_provider: None,
+            acquired_utc: ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid"),
+            persistence: SitePersistencePolicy::SessionOnly,
+            privacy: SitePrivacyPolicy::PrivateLocalExact,
+            active: true,
+            local_decision_profile_id: None,
+        }
+    }
+
+    fn command_result(counter: u64) -> CommandResult {
+        let id = |value: String| OpaqueId::new("test", value).expect("valid ID");
+        let now = ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid");
+        CommandResult {
+            schema_version: COMMAND_RESULT_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            message_id: id(format!("message.result.{counter}")),
+            generated_utc: now,
+            service_instance_id: id("service.test".to_owned()),
+            stream_epoch: id("stream.test".to_owned()),
+            command_id: id(format!("command.console.{counter}")),
+            status: CommandStatus::Completed,
+            resulting_sequence: None,
+            error: None,
+            artifact: Some(CommandArtifact {
+                kind: "monitored_site".to_owned(),
+                id: id("site.local.1".to_owned()),
+                sha256: None,
+            }),
         }
     }
 
@@ -1014,6 +1138,71 @@ mod tests {
         assert_ne!(first.message_id, second.message_id);
         assert_eq!(first.command_type, CommandType::Play);
         assert_eq!(second.command_type, CommandType::Pause);
+    }
+
+    #[test]
+    fn every_site_request_builds_the_exact_version_two_command_shape() {
+        let service = OpaqueId::new("test", "service.1").expect("valid");
+        let epoch = OpaqueId::new("test", "epoch.1").expect("valid");
+        let site_id = OpaqueId::new("test", "site.local.1").expect("valid");
+        let requests = [
+            Request::CreateMonitoredSite(site_draft()),
+            Request::ReplaceMonitoredSite(ReplaceMonitoredSite {
+                site_id: site_id.clone(),
+                expected_revision: Revision::FIRST,
+                replacement: site_draft(),
+            }),
+            Request::DeleteMonitoredSite(DeleteMonitoredSite {
+                site_id: site_id.clone(),
+                expected_revision: Revision::FIRST,
+            }),
+            Request::SelectSite(site_id),
+        ];
+        let expected = [
+            CommandType::CreateMonitoredSite,
+            CommandType::ReplaceMonitoredSite,
+            CommandType::DeleteMonitoredSite,
+            CommandType::SelectSite,
+        ];
+        for (index, (request, expected)) in requests.into_iter().zip(expected).enumerate() {
+            let command = build_command(
+                request,
+                u64::try_from(index + 1).expect("small index"),
+                &service,
+                &epoch,
+                "console.test",
+            )
+            .expect("site command");
+            assert_eq!(command.command_type, expected);
+            assert_eq!(command.protocol_version, PROTOCOL_VERSION);
+            command
+                .validate(client_limits())
+                .expect("canonical command shape");
+        }
+    }
+
+    #[test]
+    fn command_answers_are_bounded_and_snapshots_clear_prior_session_answers() {
+        let mut view = BackendView::default();
+        for counter in 1..=65 {
+            retain_command_result(&mut view, command_result(counter));
+        }
+        assert_eq!(view.command_results.len(), 64);
+        assert!(
+            view.command_result(
+                &OpaqueId::new("test", "command.console.1").expect("valid command")
+            )
+            .is_none()
+        );
+        assert!(
+            view.command_result(
+                &OpaqueId::new("test", "command.console.65").expect("valid command")
+            )
+            .is_some()
+        );
+
+        mark_snapshot_compatible(&mut view);
+        assert!(view.command_results.is_empty());
     }
 
     #[test]

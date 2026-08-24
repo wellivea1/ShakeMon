@@ -19,10 +19,12 @@ use eew_products::{
     ground_motion::{GroundMotionGrid, ProductKind, StationObservation},
     phase_pick::PhasePick,
     rupture::FaultPatch,
+    site::{SITE_IMPACT_UNAVAILABLE_SCHEMA, SiteImpactUnavailable},
     source::{SourceGeometry, SourceRevision},
 };
 use eew_protocol::{
-    Lifecycle, OpaqueId, ProductEnvelope, ProductKind as EnvelopeKind, ProtocolTimestamp, Revision,
+    Lifecycle, MONITORED_SITE_STATE_SCHEMA, MonitoredSite, OpaqueId, ProductEnvelope,
+    ProductKind as EnvelopeKind, ProtocolTimestamp, Revision,
 };
 
 /// One product the backend holds, as this console can describe it.
@@ -105,6 +107,33 @@ impl<T> StationProduct<T> {
     }
 }
 
+/// One validated private-site product with its envelope identity and provenance.
+///
+/// The payload is typed, but remains backend-authored configuration or explicit
+/// unavailability. Nothing in this wrapper derives a site value from the map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SiteProduct<T> {
+    pub product_id: OpaqueId,
+    pub revision: Revision,
+    pub producer: String,
+    pub created_utc: ProtocolTimestamp,
+    pub effective_utc: ProtocolTimestamp,
+    pub payload: T,
+}
+
+impl<T> SiteProduct<T> {
+    fn of(envelope: &ProductEnvelope, payload: T) -> Self {
+        Self {
+            product_id: envelope.product_id.clone(),
+            revision: envelope.revision,
+            producer: envelope.producer.component.clone(),
+            created_utc: envelope.created_utc,
+            effective_utc: envelope.effective_utc,
+            payload,
+        }
+    }
+}
+
 /// The typed products of one coherent backend state.
 ///
 /// Deliberately the same shape the renderer already consumed when the console
@@ -119,6 +148,8 @@ pub struct Projected {
     stations: Vec<StationObservation>,
     detections: Vec<StationProduct<DetectionCandidate>>,
     picks: Vec<StationProduct<PhasePick>>,
+    sites: Vec<SiteProduct<MonitoredSite>>,
+    site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     hypocenter: Option<GeoPoint>,
     /// Waveform viewports, by the channel they carry.
     viewports: std::collections::BTreeMap<String, WaveformViewport>,
@@ -260,13 +291,36 @@ impl Projected {
                 }
                 self.picks.push(StationProduct::of(envelope, pick));
             }
+            EnvelopeKind::MonitoredSiteState => {
+                let site = decode!(MonitoredSite);
+                if envelope.payload_schema_version != MONITORED_SITE_STATE_SCHEMA
+                    || site.schema_version != envelope.payload_schema_version
+                    || site.revision != envelope.revision
+                    || site.validate().is_err()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.sites.push(SiteProduct::of(envelope, site));
+            }
+            EnvelopeKind::SiteImpact => {
+                let impact = decode!(SiteImpactUnavailable);
+                if envelope.payload_schema_version != SITE_IMPACT_UNAVAILABLE_SCHEMA
+                    || impact.schema_version != envelope.payload_schema_version
+                    || impact.product_id != envelope.product_id.as_str()
+                    || impact.site_revision != envelope.revision.get()
+                    || impact.validate().is_err()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.site_impacts.push(SiteProduct::of(envelope, impact));
+            }
             EnvelopeKind::ServiceHealth
             | EnvelopeKind::StationState
             | EnvelopeKind::ChannelState
             | EnvelopeKind::EventHypothesis
             | EnvelopeKind::IntensityGrid
-            | EnvelopeKind::MonitoredSiteState
-            | EnvelopeKind::SiteImpact
             | EnvelopeKind::ExperimentalDecision
             | EnvelopeKind::DiagnosticEvent => return false,
         }
@@ -311,6 +365,61 @@ impl Projected {
                     &right.payload.candidate_id,
                     &right.product_id,
                     right.revision,
+                ))
+        });
+        self.sites.sort_by(|left, right| {
+            (
+                &left.payload.site_id,
+                left.payload.revision,
+                &left.product_id,
+            )
+                .cmp(&(
+                    &right.payload.site_id,
+                    right.payload.revision,
+                    &right.product_id,
+                ))
+        });
+        let mut ambiguous_site_products = std::collections::BTreeSet::new();
+        let mut first = 0;
+        while first < self.sites.len() {
+            let site_id = self.sites[first].payload.site_id.clone();
+            let mut after = first + 1;
+            while after < self.sites.len() && self.sites[after].payload.site_id == site_id {
+                after += 1;
+            }
+            if after - first > 1 {
+                ambiguous_site_products.extend(
+                    self.sites[first..after]
+                        .iter()
+                        .map(|site| site.product_id.clone()),
+                );
+            }
+            first = after;
+        }
+        if !ambiguous_site_products.is_empty() {
+            self.undecodable.extend(std::iter::repeat_n(
+                EnvelopeKind::MonitoredSiteState,
+                ambiguous_site_products.len(),
+            ));
+            self.sites
+                .retain(|site| !ambiguous_site_products.contains(&site.product_id));
+            for held in &mut self.ledger {
+                if ambiguous_site_products.contains(&held.product_id) {
+                    held.drawn = false;
+                    held.decode_failed = true;
+                }
+            }
+        }
+        self.site_impacts.sort_by(|left, right| {
+            (
+                &left.payload.site_id,
+                left.payload.site_revision,
+                &left.product_id,
+            )
+                .cmp(&(
+                    &right.payload.site_id,
+                    right.payload.site_revision,
+                    &right.product_id,
                 ))
         });
         // The ledger in a stable order too, so a list of what exists does not
@@ -472,6 +581,45 @@ impl Projected {
         &self.picks
     }
 
+    /// Validated current private monitored sites in stable backend identity order.
+    #[must_use]
+    pub fn sites(&self) -> &[SiteProduct<MonitoredSite>] {
+        &self.sites
+    }
+
+    /// One current site by its backend-owned identity.
+    #[must_use]
+    pub fn site(&self, site_id: &OpaqueId) -> Option<&SiteProduct<MonitoredSite>> {
+        self.sites
+            .iter()
+            .find(|site| site.payload.site_id == *site_id)
+    }
+
+    /// Validated explicit unavailable-impact products in stable site order.
+    #[must_use]
+    pub fn site_impacts(&self) -> &[SiteProduct<SiteImpactUnavailable>] {
+        &self.site_impacts
+    }
+
+    /// Every impact statement for one site and exact registry revision.
+    ///
+    /// Returning a collection preserves disagreement rather than silently
+    /// choosing one producer should the backend ever publish more than one.
+    #[must_use]
+    pub fn site_impacts_for(
+        &self,
+        site_id: &OpaqueId,
+        revision: Revision,
+    ) -> Vec<&SiteProduct<SiteImpactUnavailable>> {
+        self.site_impacts
+            .iter()
+            .filter(|impact| {
+                impact.payload.site_id == site_id.as_str()
+                    && impact.payload.site_revision == revision.get()
+            })
+            .collect()
+    }
+
     /// Arrival fields, in display order.
     #[must_use]
     pub fn arrival_fields(&self) -> Vec<&ArrivalField> {
@@ -572,6 +720,76 @@ impl Projected {
 #[cfg(test)]
 pub(crate) fn bundled_for_tests() -> Projected {
     bundled_at_for_tests(eew_backend::DURATION_NS)
+}
+
+/// The real bundled projection plus one typed private site and unavailable impact.
+#[cfg(test)]
+pub(crate) fn bundled_with_site_for_tests() -> Projected {
+    use eew_products::{
+        CLAIM_BOUNDARY,
+        site::{
+            LocationUncertaintyHandling, SITE_IMPACT_UNAVAILABLE_SCHEMA, SiteImpactUnavailable,
+            SiteImpactUnavailableReason,
+        },
+    };
+    use eew_protocol::{
+        LocationSource, MONITORED_SITE_STATE_SCHEMA, MonitoredSite, OpaqueId, ProtocolTimestamp,
+        Revision, SitePersistencePolicy, SitePrivacyPolicy,
+    };
+
+    let mut projected = bundled_for_tests();
+    let site_id = OpaqueId::new("test site", "site.local.1").expect("valid site identity");
+    let site_state_id =
+        OpaqueId::new("test product", "site-state/site.local.1").expect("valid product identity");
+    let impact_id =
+        OpaqueId::new("test product", "site-impact/site.local.1").expect("valid product identity");
+    let now = ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid timestamp");
+    let site = MonitoredSite {
+        schema_version: MONITORED_SITE_STATE_SCHEMA.to_owned(),
+        site_id: site_id.clone(),
+        revision: Revision::FIRST,
+        label: "Private Home".to_owned(),
+        latitude_degrees: 35.25,
+        longitude_degrees: -117.75,
+        elevation_metres: Some(810.0),
+        horizontal_uncertainty_metres: 25.0,
+        location_source: LocationSource::MapClick,
+        location_provider: None,
+        acquired_utc: now,
+        persistence: SitePersistencePolicy::SessionOnly,
+        privacy: SitePrivacyPolicy::PrivateLocalExact,
+        active: true,
+        local_decision_profile_id: None,
+        created_utc: now,
+        updated_utc: now,
+    };
+    let impact = SiteImpactUnavailable {
+        schema_version: SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
+        product_id: impact_id.as_str().to_owned(),
+        site_id: site_id.as_str().to_owned(),
+        site_revision: Revision::FIRST.get(),
+        reason: SiteImpactUnavailableReason::NoAuthoritativeSiteImpactProducer,
+        location_uncertainty_handling:
+            LocationUncertaintyHandling::NotEvaluatedBecauseImpactUnavailable,
+        qualification: CLAIM_BOUNDARY.to_owned(),
+    };
+    projected.sites.push(SiteProduct {
+        product_id: site_state_id,
+        revision: Revision::FIRST,
+        producer: "eew-backend".to_owned(),
+        created_utc: now,
+        effective_utc: now,
+        payload: site,
+    });
+    projected.site_impacts.push(SiteProduct {
+        product_id: impact_id,
+        revision: Revision::FIRST,
+        producer: "eew-backend".to_owned(),
+        created_utc: now,
+        effective_utc: now,
+        payload: impact,
+    });
+    projected.finish()
 }
 
 /// The bundled scenario projected at one replay offset, for synchronization
@@ -703,6 +921,7 @@ mod tests {
     use super::Projected;
     use eew_domain::{MonotonicTimestamp, UtcTimestamp};
     use eew_products::{
+        CLAIM_BOUNDARY,
         detection::{
             CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
             DetectionCandidate, DetectorIdentity, Eligibility, InputCondition, InputLineage,
@@ -713,10 +932,15 @@ mod tests {
             PHASE_PICK_SCHEMA_V1, PhaseFamily, PhasePick, PickConfidence, PickState,
             PickerIdentity, Polarity, RefinerIdentity,
         },
+        site::{
+            LocationUncertaintyHandling, SITE_IMPACT_UNAVAILABLE_SCHEMA, SiteImpactUnavailable,
+            SiteImpactUnavailableReason,
+        },
     };
     use eew_protocol::{
-        BuildIdentity, Lifecycle, OpaqueId, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
-        ProductEnvelope, ProductKind, ProtocolTimestamp, Revision, Sha256Hex,
+        BuildIdentity, Lifecycle, LocationSource, MONITORED_SITE_STATE_SCHEMA, MonitoredSite,
+        OpaqueId, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity, ProductEnvelope, ProductKind,
+        ProtocolTimestamp, Revision, Sha256Hex, SitePersistencePolicy, SitePrivacyPolicy,
     };
 
     fn id(value: &str) -> OpaqueId {
@@ -915,6 +1139,66 @@ mod tests {
         envelope
     }
 
+    fn monitored_site(site_id: &str, revision: u64) -> MonitoredSite {
+        let created = ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid");
+        let updated = ProtocolTimestamp::parse("2026-08-24T12:01:00Z").expect("valid");
+        MonitoredSite {
+            schema_version: MONITORED_SITE_STATE_SCHEMA.to_owned(),
+            site_id: id(site_id),
+            revision: Revision::new(revision).expect("positive revision"),
+            label: format!("Private {site_id}"),
+            latitude_degrees: 35.25,
+            longitude_degrees: -117.75,
+            elevation_metres: Some(810.0),
+            horizontal_uncertainty_metres: 25.0,
+            location_source: LocationSource::MapClick,
+            location_provider: None,
+            acquired_utc: created,
+            persistence: SitePersistencePolicy::SessionOnly,
+            privacy: SitePrivacyPolicy::PrivateLocalExact,
+            active: true,
+            local_decision_profile_id: None,
+            created_utc: created,
+            updated_utc: updated,
+        }
+    }
+
+    fn site_envelope(site_id: &str, revision: u64) -> ProductEnvelope {
+        let site = monitored_site(site_id, revision);
+        let mut envelope = envelope(
+            &format!("site-state/{site_id}"),
+            ProductKind::MonitoredSiteState,
+            Lifecycle::Active,
+            serde_json::to_value(&site).expect("serializable site"),
+        );
+        envelope.payload_schema_version = MONITORED_SITE_STATE_SCHEMA.to_owned();
+        envelope.revision = site.revision;
+        envelope
+    }
+
+    fn impact_envelope(site_id: &str, revision: u64) -> ProductEnvelope {
+        let product_id = format!("site-impact/{site_id}");
+        let impact = SiteImpactUnavailable {
+            schema_version: SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
+            product_id: product_id.clone(),
+            site_id: site_id.to_owned(),
+            site_revision: revision,
+            reason: SiteImpactUnavailableReason::NoAuthoritativeSiteImpactProducer,
+            location_uncertainty_handling:
+                LocationUncertaintyHandling::NotEvaluatedBecauseImpactUnavailable,
+            qualification: CLAIM_BOUNDARY.to_owned(),
+        };
+        let mut envelope = envelope(
+            &product_id,
+            ProductKind::SiteImpact,
+            Lifecycle::Active,
+            serde_json::to_value(impact).expect("serializable impact"),
+        );
+        envelope.payload_schema_version = SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned();
+        envelope.revision = Revision::new(revision).expect("positive revision");
+        envelope
+    }
+
     #[test]
     fn nothing_arrives_and_nothing_is_drawn() {
         let projected = Projected::from_envelopes(&[]);
@@ -1003,9 +1287,10 @@ mod tests {
     }
 
     // Campaign section 9.1: the client accepts the full product set with fixture
-    // streams exercising revision, cancellation, disagreement, and expiry. None
-    // of these products can be produced yet; what is under test is that the
-    // client holds them and describes them rather than dropping them.
+    // streams exercising revision, cancellation, disagreement, and expiry.
+    // Most cannot be produced yet; sites and explicit unavailable impact can.
+    // What is under test is that every kind is held and described rather than
+    // dropped.
 
     #[test]
     fn every_product_kind_is_accepted_and_accounted_for() {
@@ -1032,6 +1317,8 @@ mod tests {
                     detection_envelope(&format!("product.{index}"))
                 }
                 ProductKind::PhasePick => pick_envelope(&format!("product.{index}")),
+                ProductKind::MonitoredSiteState => site_envelope("site.local.1", 1),
+                ProductKind::SiteImpact => impact_envelope("site.local.1", 1),
                 _ => revised(
                     &format!("product.{index}"),
                     *kind,
@@ -1046,13 +1333,67 @@ mod tests {
         // Held, every one. A kind that vanished here would be a kind the first
         // real product of which arrives to silence.
         assert_eq!(projected.current().len(), kinds.len());
-        // Detection and pick payloads have typed views; the remaining kinds are
-        // held without pretending that a view exists.
-        assert_eq!(projected.undrawn().len(), kinds.len() - 2);
+        // Detection, pick, site, and unavailable-impact payloads have typed
+        // views; the remaining kinds are held without pretending one exists.
+        assert_eq!(projected.undrawn().len(), kinds.len() - 4);
         assert_eq!(projected.detections().len(), 1);
         assert_eq!(projected.picks().len(), 1);
+        assert_eq!(projected.sites().len(), 1);
+        assert_eq!(projected.site_impacts().len(), 1);
         // Every recognized payload was valid.
         assert_eq!(projected.undecodable_count(), 0);
+    }
+
+    #[test]
+    fn monitored_sites_and_unavailable_impacts_are_typed_and_revision_joined() {
+        let projected = Projected::from_envelopes(&[
+            impact_envelope("site.local.2", 3),
+            site_envelope("site.local.2", 3),
+            site_envelope("site.local.1", 1),
+            impact_envelope("site.local.1", 1),
+        ]);
+
+        let site_ids: Vec<&str> = projected
+            .sites()
+            .iter()
+            .map(|site| site.payload.site_id.as_str())
+            .collect();
+        assert_eq!(site_ids, ["site.local.1", "site.local.2"]);
+        let selected = projected.site(&id("site.local.2")).expect("typed site");
+        let impacts = projected.site_impacts_for(&selected.payload.site_id, selected.revision);
+        assert_eq!(impacts.len(), 1);
+        assert_eq!(impacts[0].payload.site_revision, 3);
+        assert_eq!(projected.undecodable_count(), 0);
+        assert!(projected.current().iter().all(|held| held.drawn));
+    }
+
+    #[test]
+    fn site_schema_revision_and_impact_identity_mismatches_fail_closed() {
+        let mut wrong_site_revision = site_envelope("site.local.1", 1);
+        wrong_site_revision.revision = Revision::new(2).expect("positive");
+
+        let mut wrong_impact_identity = impact_envelope("site.local.2", 1);
+        wrong_impact_identity.payload["product_id"] =
+            serde_json::Value::String("site-impact/a-different-site".to_owned());
+
+        let projected = Projected::from_envelopes(&[wrong_site_revision, wrong_impact_identity]);
+        assert!(projected.sites().is_empty());
+        assert!(projected.site_impacts().is_empty());
+        assert_eq!(projected.undecodable_count(), 2);
+        assert!(projected.current().iter().all(|held| held.decode_failed));
+    }
+
+    #[test]
+    fn duplicate_backend_site_identity_is_ambiguous_not_silently_selected() {
+        let first = site_envelope("site.local.1", 1);
+        let mut second = site_envelope("site.local.1", 1);
+        second.product_id = id("site-state/alternate-site.local.1");
+        let projected = Projected::from_envelopes(&[first, second]);
+
+        assert!(projected.sites().is_empty());
+        assert_eq!(projected.undecodable_count(), 2);
+        assert!(projected.current().iter().all(|held| held.decode_failed));
+        assert!(projected.site(&id("site.local.1")).is_none());
     }
 
     #[test]

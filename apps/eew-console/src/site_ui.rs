@@ -1,0 +1,1128 @@
+//! Client-local monitored-site editing and inspection.
+//!
+//! A draft stays here until an explicit button creates or replaces backend
+//! configuration. A map click may fill the draft, but it never issues a command
+//! and never samples a scientific field. Saved identities, revisions, and the
+//! unavailable-impact statement always come back through typed backend products.
+
+use eew_products::site::SiteImpactUnavailableReason;
+use eew_protocol::{
+    CommandStatus, DeleteMonitoredSite, LocationSource, MonitoredSite, MonitoredSiteDraft,
+    OpaqueId, ProtocolTimestamp, ReplaceMonitoredSite, Revision, SitePersistencePolicy,
+    SitePrivacyPolicy,
+};
+use eew_viz::tokens::{neutral, status};
+use egui::{FontFamily, FontId, RichText, Ui};
+
+use crate::{
+    client::{BackendClient, BackendView, Request},
+    projection::Projected,
+    theme::{Tone, chip, paint},
+};
+
+/// Client-local state for the bounded GIS-2 site workflow.
+#[derive(Default)]
+pub struct State {
+    selected_site_id: Option<OpaqueId>,
+    editor: Option<Editor>,
+    map_pick_armed: bool,
+    delete_confirmation: Option<(OpaqueId, Revision)>,
+    pending: Option<Pending>,
+    notice: Option<Notice>,
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    command_id: OpaqueId,
+    kind: PendingKind,
+}
+
+#[derive(Clone, Debug)]
+enum PendingKind {
+    Create,
+    Replace(OpaqueId),
+    Delete(OpaqueId),
+    Select(OpaqueId),
+}
+
+#[derive(Clone, Debug)]
+struct Notice {
+    text: String,
+    error: bool,
+}
+
+/// One outbound action chosen through a named, explicit control.
+pub struct Outbound {
+    request: Request,
+    pending: PendingKind,
+}
+
+#[derive(Clone, Debug)]
+struct Editor {
+    mode: EditorMode,
+    label: String,
+    latitude_degrees: f64,
+    longitude_degrees: f64,
+    location_set: bool,
+    elevation_enabled: bool,
+    elevation_metres: f64,
+    horizontal_uncertainty_metres: f64,
+    location_source: LocationSource,
+    acquired_utc: Option<ProtocolTimestamp>,
+    persistence: SitePersistencePolicy,
+    active: bool,
+    local_decision_profile_id: Option<OpaqueId>,
+}
+
+#[derive(Clone, Debug)]
+enum EditorMode {
+    Create,
+    Replace {
+        site_id: OpaqueId,
+        base_revision: Revision,
+    },
+}
+
+impl Editor {
+    fn new() -> Self {
+        Self {
+            mode: EditorMode::Create,
+            label: String::new(),
+            latitude_degrees: 0.0,
+            longitude_degrees: 0.0,
+            location_set: false,
+            elevation_enabled: false,
+            elevation_metres: 0.0,
+            horizontal_uncertainty_metres: 0.0,
+            location_source: LocationSource::Manual,
+            acquired_utc: None,
+            persistence: SitePersistencePolicy::SessionOnly,
+            active: true,
+            local_decision_profile_id: None,
+        }
+    }
+
+    fn from_site(site: &MonitoredSite) -> Self {
+        Self {
+            mode: EditorMode::Replace {
+                site_id: site.site_id.clone(),
+                base_revision: site.revision,
+            },
+            label: site.label.clone(),
+            latitude_degrees: site.latitude_degrees,
+            longitude_degrees: site.longitude_degrees,
+            location_set: true,
+            elevation_enabled: site.elevation_metres.is_some(),
+            elevation_metres: site.elevation_metres.unwrap_or_default(),
+            horizontal_uncertainty_metres: site.horizontal_uncertainty_metres,
+            location_source: site.location_source,
+            acquired_utc: Some(site.acquired_utc),
+            persistence: site.persistence,
+            active: site.active,
+            local_decision_profile_id: site.local_decision_profile_id.clone(),
+        }
+    }
+
+    fn draft(&self) -> Result<MonitoredSiteDraft, String> {
+        if !self.location_set {
+            return Err("enter coordinates or use one explicit map click".to_owned());
+        }
+        let acquired_utc = self
+            .acquired_utc
+            .ok_or_else(|| "the location acquisition time is unavailable".to_owned())?;
+        let draft = MonitoredSiteDraft {
+            label: self.label.clone(),
+            latitude_degrees: self.latitude_degrees,
+            longitude_degrees: self.longitude_degrees,
+            elevation_metres: self.elevation_enabled.then_some(self.elevation_metres),
+            horizontal_uncertainty_metres: self.horizontal_uncertainty_metres,
+            location_source: self.location_source,
+            location_provider: None,
+            acquired_utc,
+            persistence: self.persistence,
+            privacy: SitePrivacyPolicy::PrivateLocalExact,
+            active: self.active,
+            local_decision_profile_id: self.local_decision_profile_id.clone(),
+        };
+        draft
+            .validate_current_command()
+            .map_err(|error| error.to_string())?;
+        Ok(draft)
+    }
+
+    fn stale(&self, projected: &Projected) -> bool {
+        let EditorMode::Replace {
+            site_id,
+            base_revision,
+        } = &self.mode
+        else {
+            return false;
+        };
+        projected
+            .site(site_id)
+            .is_none_or(|current| current.payload.revision != *base_revision)
+    }
+
+    fn set_map_location(
+        &mut self,
+        latitude_degrees: f64,
+        longitude_degrees: f64,
+        acquired_utc: ProtocolTimestamp,
+    ) {
+        self.latitude_degrees = latitude_degrees;
+        self.longitude_degrees = longitude_degrees;
+        self.location_set = true;
+        self.location_source = LocationSource::MapClick;
+        self.acquired_utc = Some(acquired_utc);
+    }
+
+    fn mark_manual_location(&mut self, acquired_utc: Option<ProtocolTimestamp>) {
+        self.location_set = true;
+        self.location_source = LocationSource::Manual;
+        if let Some(acquired_utc) = acquired_utc {
+            self.acquired_utc = Some(acquired_utc);
+        }
+    }
+}
+
+impl State {
+    /// Current presentation-only selected site identity.
+    #[must_use]
+    pub fn selected_site_id(&self) -> Option<&OpaqueId> {
+        self.selected_site_id.as_ref()
+    }
+
+    /// Whether the next eligible map click should fill the local draft.
+    #[must_use]
+    pub const fn map_pick_armed(&self) -> bool {
+        self.map_pick_armed
+    }
+
+    /// Applies one map coordinate to the local draft without issuing a command.
+    pub fn accept_map_pick(
+        &mut self,
+        latitude_degrees: f64,
+        longitude_degrees: f64,
+        acquired_utc: Result<ProtocolTimestamp, String>,
+    ) -> bool {
+        if !self.map_pick_armed {
+            return false;
+        }
+        self.map_pick_armed = false;
+        let Some(editor) = self.editor.as_mut() else {
+            return false;
+        };
+        let acquired_utc = match acquired_utc {
+            Ok(value) => value,
+            Err(error) => {
+                self.notice = Some(Notice {
+                    text: error,
+                    error: true,
+                });
+                return false;
+            }
+        };
+        editor.set_map_location(latitude_degrees, longitude_degrees, acquired_utc);
+        self.notice = Some(Notice {
+            text: "Map coordinate copied into the local draft; nothing has been saved.".to_owned(),
+            error: false,
+        });
+        true
+    }
+
+    /// Selects a current site from its map marker and verifies it with the backend.
+    pub fn select_from_map(
+        &mut self,
+        site_id: OpaqueId,
+        backend_current: bool,
+        client: &BackendClient,
+    ) {
+        self.selected_site_id = Some(site_id.clone());
+        if !backend_current {
+            self.notice = Some(Notice {
+                text: "The frozen site is selected locally; backend verification waits for a coherent connection."
+                    .to_owned(),
+                error: true,
+            });
+            return;
+        }
+        self.dispatch(
+            Outbound {
+                request: Request::SelectSite(site_id.clone()),
+                pending: PendingKind::Select(site_id),
+            },
+            client,
+        );
+    }
+
+    /// Reconciles local workflow state with typed products and bounded answers.
+    pub fn reconcile(&mut self, projected: &Projected, backend: &BackendView) {
+        if let Some(pending) = self.pending.clone()
+            && let Some(result) = backend.command_result(&pending.command_id).cloned()
+        {
+            if self.finish_pending(pending.kind, &result) {
+                self.pending = None;
+            }
+        } else if self.pending.is_some()
+            && !backend.connection.is_current()
+            && backend.pending_commands == 0
+        {
+            self.pending = None;
+            self.notice = Some(Notice {
+                text: "The site command was interrupted; the draft was kept. Verify current state before retrying."
+                    .to_owned(),
+                error: true,
+            });
+        }
+
+        if self
+            .selected_site_id
+            .as_ref()
+            .is_some_and(|site_id| projected.site(site_id).is_none())
+        {
+            self.selected_site_id = None;
+        }
+        if backend.connection.is_current()
+            && self.editor.as_ref().is_some_and(|editor| {
+                matches!(
+                    &editor.mode,
+                    EditorMode::Replace { site_id, .. } if projected.site(site_id).is_none()
+                )
+            })
+        {
+            self.editor = None;
+            self.map_pick_armed = false;
+            self.notice = Some(Notice {
+                text: "The edited site is no longer in the current private snapshot; its local edit draft was cleared."
+                    .to_owned(),
+                error: false,
+            });
+        }
+        if self.editor.is_none() {
+            self.map_pick_armed = false;
+        }
+        if self
+            .delete_confirmation
+            .as_ref()
+            .is_some_and(|(site_id, revision)| {
+                projected
+                    .site(site_id)
+                    .is_none_or(|site| site.payload.revision != *revision)
+            })
+        {
+            self.delete_confirmation = None;
+        }
+    }
+
+    /// Returns whether the answer is terminal for the pending workflow.
+    fn finish_pending(&mut self, kind: PendingKind, result: &eew_protocol::CommandResult) -> bool {
+        let failure = matches!(
+            result.status,
+            CommandStatus::Rejected | CommandStatus::Failed | CommandStatus::Superseded
+        );
+        if failure {
+            if let PendingKind::Select(site_id) = &kind
+                && self.selected_site_id.as_ref() == Some(site_id)
+            {
+                self.selected_site_id = None;
+            }
+            self.notice = Some(Notice {
+                text: result.error.as_ref().map_or_else(
+                    || "The backend did not complete the site command.".to_owned(),
+                    |error| error.message.clone(),
+                ),
+                error: true,
+            });
+            return true;
+        }
+        if !matches!(result.status, CommandStatus::Completed) {
+            return false;
+        }
+
+        let expected_id = match &kind {
+            PendingKind::Create => None,
+            PendingKind::Replace(id) | PendingKind::Delete(id) | PendingKind::Select(id) => {
+                Some(id)
+            }
+        };
+        let artifact = result
+            .artifact
+            .as_ref()
+            .filter(|artifact| artifact.kind == "monitored_site")
+            .filter(|artifact| expected_id.is_none_or(|expected| artifact.id == *expected));
+        let Some(artifact) = artifact else {
+            if let PendingKind::Select(site_id) = &kind
+                && self.selected_site_id.as_ref() == Some(site_id)
+            {
+                self.selected_site_id = None;
+            }
+            self.notice = Some(Notice {
+                text: "The backend completed the site command without the expected site identity."
+                    .to_owned(),
+                error: true,
+            });
+            return true;
+        };
+
+        match kind {
+            PendingKind::Create => {
+                self.selected_site_id = Some(artifact.id.clone());
+                self.editor = None;
+                self.map_pick_armed = false;
+                self.notice = Some(Notice {
+                    text: "Monitored site created from the explicit draft.".to_owned(),
+                    error: false,
+                });
+            }
+            PendingKind::Replace(site_id) => {
+                self.selected_site_id = Some(site_id);
+                self.editor = None;
+                self.map_pick_armed = false;
+                self.notice = Some(Notice {
+                    text: "Monitored-site replacement completed.".to_owned(),
+                    error: false,
+                });
+            }
+            PendingKind::Delete(site_id) => {
+                if self.selected_site_id.as_ref() == Some(&site_id) {
+                    self.selected_site_id = None;
+                }
+                self.editor = None;
+                self.map_pick_armed = false;
+                self.delete_confirmation = None;
+                self.notice = Some(Notice {
+                    text: "Site deleted; the backend replaced the private stream snapshot."
+                        .to_owned(),
+                    error: false,
+                });
+            }
+            PendingKind::Select(site_id) => {
+                self.selected_site_id = Some(site_id);
+            }
+        }
+        true
+    }
+
+    /// Sends one explicit action through the bounded local client queue.
+    pub fn dispatch(&mut self, outbound: Outbound, client: &BackendClient) {
+        if self.pending.is_some() {
+            self.notice = Some(Notice {
+                text: "Wait for the current site command before issuing another.".to_owned(),
+                error: true,
+            });
+            return;
+        }
+        let pending_kind = outbound.pending;
+        if let PendingKind::Select(site_id) = &pending_kind {
+            self.selected_site_id = Some(site_id.clone());
+        }
+        match client.request(outbound.request) {
+            Some(command_id) => {
+                self.pending = Some(Pending {
+                    command_id,
+                    kind: pending_kind,
+                });
+            }
+            None => {
+                self.notice = Some(Notice {
+                    text: "The bounded backend request queue did not accept the site command."
+                        .to_owned(),
+                    error: true,
+                });
+            }
+        }
+    }
+}
+
+/// Renders the private-site tab and returns at most one explicit backend action.
+pub fn panel(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    backend: &BackendView,
+    now: Result<ProtocolTimestamp, String>,
+) -> Option<Outbound> {
+    let backend_current = backend.connection.is_current();
+    heading(ui, "Private monitored sites");
+    ui.label(
+        RichText::new("LOCAL EXACT LOCATION — do not include this view in reports")
+            .size(10.0)
+            .color(paint(status::WARN)),
+    );
+    small(
+        ui,
+        "Coordinates remain on the authorized local pipe. Map inspection and drafts are not saved until an explicit action below.",
+    );
+    ui.add_space(6.0);
+
+    if let Some(notice) = &state.notice {
+        ui.label(
+            RichText::new(&notice.text)
+                .size(11.0)
+                .color(paint(if notice.error {
+                    status::FAIL
+                } else {
+                    status::OK
+                })),
+        );
+        ui.add_space(5.0);
+    }
+    if state.pending.is_some() {
+        chip(ui, "site command pending", Tone::Warn);
+        ui.add_space(5.0);
+    }
+
+    let mut outbound = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{} saved · {} impact statement(s)",
+                projected.sites().len(),
+                projected.site_impacts().len()
+            ))
+            .size(11.0)
+            .color(paint(neutral::TEXT_SECONDARY)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    state.editor.is_none() && state.pending.is_none(),
+                    egui::Button::new("New site"),
+                )
+                .on_hover_text("Start a client-local draft; this does not save a location")
+                .clicked()
+            {
+                state.editor = Some(Editor::new());
+                state.delete_confirmation = None;
+                state.notice = None;
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    if projected.sites().is_empty() {
+        small(ui, "No monitored site has been published by the backend.");
+    } else {
+        for site in projected.sites() {
+            let selected = state.selected_site_id.as_ref() == Some(&site.payload.site_id);
+            let caption = format!(
+                "{}  ·  r{}{}",
+                site.payload.label,
+                site.payload.revision.get(),
+                if site.payload.active {
+                    ""
+                } else {
+                    "  · inactive"
+                }
+            );
+            if ui.selectable_label(selected, caption).clicked() && state.pending.is_none() {
+                let site_id = site.payload.site_id.clone();
+                state.selected_site_id = Some(site_id.clone());
+                if backend_current {
+                    outbound = Some(Outbound {
+                        request: Request::SelectSite(site_id.clone()),
+                        pending: PendingKind::Select(site_id),
+                    });
+                }
+            }
+        }
+    }
+
+    let selected = state
+        .selected_site_id
+        .as_ref()
+        .and_then(|site_id| projected.site(site_id));
+    if let Some(site) = selected {
+        ui.add_space(8.0);
+        heading(ui, "Selected site");
+        exact_field(ui, "Label", &site.payload.label);
+        exact_field(ui, "Site ID", site.payload.site_id.as_str());
+        exact_field(ui, "Revision", &site.payload.revision.get().to_string());
+        exact_field(
+            ui,
+            "Latitude",
+            &format!("{:.6}°", site.payload.latitude_degrees),
+        );
+        exact_field(
+            ui,
+            "Longitude",
+            &format!("{:.6}°", site.payload.longitude_degrees),
+        );
+        exact_field(
+            ui,
+            "Uncertainty",
+            &format!(
+                "{:.1} m horizontal",
+                site.payload.horizontal_uncertainty_metres
+            ),
+        );
+        exact_field(
+            ui,
+            "Source",
+            location_source_label(site.payload.location_source),
+        );
+        exact_field(
+            ui,
+            "Persistence",
+            persistence_label(site.payload.persistence),
+        );
+        exact_field(
+            ui,
+            "State",
+            if site.payload.active {
+                "active"
+            } else {
+                "inactive"
+            },
+        );
+
+        let impacts = projected.site_impacts_for(&site.payload.site_id, site.payload.revision);
+        heading(ui, "Site impact");
+        match impacts.as_slice() {
+            [] => small(
+                ui,
+                "No matching site-impact product is available for this exact site revision.",
+            ),
+            [impact] => {
+                let reason = match impact.payload.reason {
+                    SiteImpactUnavailableReason::SiteInactive => "site inactive",
+                    SiteImpactUnavailableReason::NoAuthoritativeSiteImpactProducer => {
+                        "no authoritative site-impact producer"
+                    }
+                };
+                exact_field(ui, "Availability", "unavailable");
+                exact_field(ui, "Reason", reason);
+                small(
+                    ui,
+                    "Location uncertainty was not evaluated because no impact value was computed.",
+                );
+                small(ui, &impact.payload.qualification.replace('_', " "));
+            }
+            _ => small(
+                ui,
+                "Multiple impact statements exist for this revision; the console selected no value.",
+            ),
+        }
+
+        ui.horizontal(|ui| {
+            let enabled = state.pending.is_none() && state.editor.is_none();
+            if ui
+                .add_enabled(enabled, egui::Button::new("Edit site"))
+                .clicked()
+            {
+                state.editor = Some(Editor::from_site(&site.payload));
+                state.delete_confirmation = None;
+                state.notice = None;
+            }
+            let deletion_armed = state.delete_confirmation.as_ref()
+                == Some(&(site.payload.site_id.clone(), site.payload.revision));
+            if deletion_armed {
+                if ui
+                    .add_enabled(
+                        state.pending.is_none() && backend_current,
+                        egui::Button::new("Confirm delete"),
+                    )
+                    .on_hover_text("Delete local configuration and rotate the private stream")
+                    .clicked()
+                {
+                    outbound = Some(Outbound {
+                        request: Request::DeleteMonitoredSite(DeleteMonitoredSite {
+                            site_id: site.payload.site_id.clone(),
+                            expected_revision: site.payload.revision,
+                        }),
+                        pending: PendingKind::Delete(site.payload.site_id.clone()),
+                    });
+                }
+                if ui.button("Cancel delete").clicked() {
+                    state.delete_confirmation = None;
+                }
+            } else if ui
+                .add_enabled(enabled, egui::Button::new("Delete site"))
+                .clicked()
+            {
+                state.delete_confirmation =
+                    Some((site.payload.site_id.clone(), site.payload.revision));
+            }
+        });
+    }
+
+    if state.editor.is_some() {
+        ui.add_space(8.0);
+        outbound = editor(ui, state, projected, now, backend_current).or(outbound);
+    }
+
+    if !backend.connection.is_current() {
+        ui.add_space(6.0);
+        small(
+            ui,
+            "Site mutations are unavailable until a coherent backend snapshot is current.",
+        );
+    }
+    outbound
+}
+
+/// Complete textual equivalent for private site markers on the map.
+///
+/// Exact coordinates enter the text only after an explicit site selection. The
+/// default map equivalent reports an aggregate count and therefore does not turn
+/// an accessibility tree or incidental screenshot into a location export.
+#[must_use]
+pub fn map_accessibility_text(
+    projected: &Projected,
+    selected_site_id: Option<&OpaqueId>,
+) -> String {
+    let count = projected.sites().len();
+    let Some(selected_site_id) = selected_site_id else {
+        return format!(
+            "{count} private monitored-site marker(s); no private site selected, so exact coordinates are omitted."
+        );
+    };
+    let Some(site) = projected.site(selected_site_id) else {
+        return format!(
+            "{count} private monitored-site marker(s); the selected backend site is no longer current."
+        );
+    };
+    let impacts = projected.site_impacts_for(&site.payload.site_id, site.payload.revision);
+    let impact = match impacts.as_slice() {
+        [] => "no matching site-impact statement",
+        [_] => "site impact explicitly unavailable; no numeric value",
+        _ => "multiple site-impact statements; no value selected",
+    };
+    format!(
+        "{count} private monitored-site marker(s). Selected private site {}, ID {}, revision {}, latitude {:.6} degrees, longitude {:.6} degrees, horizontal uncertainty {:.1} metres, source {}, persistence {}, state {}; {impact}.",
+        site.payload.label,
+        site.payload.site_id,
+        site.payload.revision.get(),
+        site.payload.latitude_degrees,
+        site.payload.longitude_degrees,
+        site.payload.horizontal_uncertainty_metres,
+        location_source_label(site.payload.location_source),
+        persistence_label(site.payload.persistence),
+        if site.payload.active {
+            "active"
+        } else {
+            "inactive"
+        },
+    )
+}
+
+fn editor(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    now: Result<ProtocolTimestamp, String>,
+    backend_current: bool,
+) -> Option<Outbound> {
+    let editor = state.editor.as_mut()?;
+    heading(
+        ui,
+        match editor.mode {
+            EditorMode::Create => "New local draft",
+            EditorMode::Replace { .. } => "Edit local draft",
+        },
+    );
+
+    ui.label("Label");
+    ui.add(
+        egui::TextEdit::singleline(&mut editor.label)
+            .char_limit(eew_protocol::MAX_SITE_LABEL_CHARACTERS)
+            .hint_text("Private site label"),
+    );
+
+    let mut coordinate_changed = false;
+    ui.horizontal(|ui| {
+        ui.label("Latitude");
+        coordinate_changed |= ui
+            .add(
+                egui::DragValue::new(&mut editor.latitude_degrees)
+                    .range(-90.0..=90.0)
+                    .speed(0.001)
+                    .fixed_decimals(6)
+                    .suffix("°"),
+            )
+            .changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label("Longitude");
+        coordinate_changed |= ui
+            .add(
+                egui::DragValue::new(&mut editor.longitude_degrees)
+                    .range(-180.0..=180.0)
+                    .speed(0.001)
+                    .fixed_decimals(6)
+                    .suffix("°"),
+            )
+            .changed();
+    });
+    if coordinate_changed {
+        editor.mark_manual_location(now.clone().ok());
+    }
+
+    ui.horizontal(|ui| {
+        if ui
+            .button("Use entered coordinates")
+            .on_hover_text("Mark the displayed latitude/longitude as manual local input")
+            .clicked()
+        {
+            editor.mark_manual_location(now.clone().ok());
+        }
+        let map_caption = if state.map_pick_armed {
+            "Cancel map pick"
+        } else {
+            "Use next map click"
+        };
+        if ui
+            .button(map_caption)
+            .on_hover_text("One map click updates this draft only; Save remains separate")
+            .clicked()
+        {
+            state.map_pick_armed = !state.map_pick_armed;
+        }
+    });
+    if state.map_pick_armed {
+        small(
+            ui,
+            "Map capture armed. The next click inside the map extent fills this draft once.",
+        );
+    }
+
+    ui.checkbox(&mut editor.elevation_enabled, "Include elevation");
+    if editor.elevation_enabled {
+        ui.horizontal(|ui| {
+            ui.label("Elevation");
+            ui.add(
+                egui::DragValue::new(&mut editor.elevation_metres)
+                    .range(eew_protocol::MIN_ELEVATION_METRES..=eew_protocol::MAX_ELEVATION_METRES)
+                    .speed(1.0)
+                    .suffix(" m"),
+            );
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label("Horizontal uncertainty");
+        ui.add(
+            egui::DragValue::new(&mut editor.horizontal_uncertainty_metres)
+                .range(0.0..=eew_protocol::MAX_HORIZONTAL_UNCERTAINTY_METRES)
+                .speed(1.0)
+                .suffix(" m"),
+        );
+    });
+    small(
+        ui,
+        "This is declared location-input uncertainty, not shaking uncertainty.",
+    );
+
+    ui.label("Persistence");
+    ui.horizontal(|ui| {
+        ui.selectable_value(
+            &mut editor.persistence,
+            SitePersistencePolicy::SessionOnly,
+            "Session only",
+        );
+        ui.selectable_value(
+            &mut editor.persistence,
+            SitePersistencePolicy::LocalFile,
+            "Local file",
+        );
+    });
+    if editor.persistence == SitePersistencePolicy::LocalFile {
+        small(
+            ui,
+            "Requires eewd --site-registry PATH. If unavailable, the backend rejects this save without mutation.",
+        );
+    }
+    ui.checkbox(&mut editor.active, "Active monitoring configuration");
+    small(
+        ui,
+        &format!(
+            "Source: {} · privacy: private local exact",
+            location_source_label(editor.location_source)
+        ),
+    );
+
+    let stale = editor.stale(projected);
+    let draft = editor.draft();
+    if stale {
+        ui.label(
+            RichText::new("This edit is stale. Discard it and reopen the current backend revision before applying.")
+            .size(11.0)
+            .color(paint(status::FAIL)),
+        );
+    } else if let Err(error) = &draft {
+        ui.label(RichText::new(error).size(11.0).color(paint(status::WARN)));
+    }
+
+    let mut outbound = None;
+    let mode = editor.mode.clone();
+    let can_apply = state.pending.is_none() && backend_current && !stale && draft.is_ok();
+    ui.horizontal(|ui| {
+        let caption = match &mode {
+            EditorMode::Create => "Save site",
+            EditorMode::Replace { .. } => "Apply replacement",
+        };
+        if ui
+            .add_enabled(can_apply, egui::Button::new(caption))
+            .on_hover_text("Explicitly send this complete draft to the local backend")
+            .clicked()
+            && let Ok(draft) = draft.clone()
+        {
+            outbound = Some(match &mode {
+                EditorMode::Create => Outbound {
+                    request: Request::CreateMonitoredSite(draft),
+                    pending: PendingKind::Create,
+                },
+                EditorMode::Replace {
+                    site_id,
+                    base_revision,
+                } => Outbound {
+                    request: Request::ReplaceMonitoredSite(ReplaceMonitoredSite {
+                        site_id: site_id.clone(),
+                        expected_revision: *base_revision,
+                        replacement: draft,
+                    }),
+                    pending: PendingKind::Replace(site_id.clone()),
+                },
+            });
+        }
+        if ui.button("Discard draft").clicked() {
+            state.editor = None;
+            state.map_pick_armed = false;
+        }
+    });
+    outbound
+}
+
+fn location_source_label(source: LocationSource) -> &'static str {
+    match source {
+        LocationSource::Manual => "manual coordinates",
+        LocationSource::MapClick => "map click",
+        LocationSource::Imported => "imported",
+        LocationSource::OperatingSystem => "operating system",
+        LocationSource::Geocoder => "geocoder",
+        LocationSource::Demo => "demo",
+    }
+}
+
+fn persistence_label(policy: SitePersistencePolicy) -> &'static str {
+    match policy {
+        SitePersistencePolicy::SessionOnly => "session only",
+        SitePersistencePolicy::LocalFile => "explicit local file",
+    }
+}
+
+fn heading(ui: &mut Ui, text: &str) {
+    ui.add_space(3.0);
+    ui.label(
+        RichText::new(text.to_uppercase())
+            .font(FontId::new(11.0, FontFamily::Monospace))
+            .color(paint(neutral::TEXT_PRIMARY)),
+    );
+}
+
+fn small(ui: &mut Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .size(10.0)
+            .color(paint(neutral::TEXT_SECONDARY)),
+    );
+}
+
+fn exact_field(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .size(10.0)
+                .color(paint(neutral::TEXT_TERTIARY)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value)
+                    .font(FontId::new(10.0, FontFamily::Monospace))
+                    .color(paint(neutral::TEXT_PRIMARY)),
+            );
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_protocol::{COMMAND_RESULT_SCHEMA, CommandArtifact, CommandResult, PROTOCOL_VERSION};
+
+    fn at(second: u8) -> ProtocolTimestamp {
+        ProtocolTimestamp::parse(&format!("2026-08-24T12:00:{second:02}Z"))
+            .expect("valid timestamp")
+    }
+
+    fn result(status: CommandStatus, error: Option<&str>) -> CommandResult {
+        let id = |value: &str| OpaqueId::new("test", value).expect("valid ID");
+        CommandResult {
+            schema_version: COMMAND_RESULT_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            message_id: id("message.result.1"),
+            generated_utc: at(1),
+            service_instance_id: id("service.test"),
+            stream_epoch: id("stream.test"),
+            command_id: id("command.console.1"),
+            status,
+            resulting_sequence: None,
+            error: error.map(|message| eew_protocol::TypedError {
+                category: eew_protocol::ErrorCategory::CommandRejected,
+                message: message.to_owned(),
+                recoverability: eew_protocol::Recoverability::RetrySameConnection,
+                details: None,
+            }),
+            artifact: matches!(status, CommandStatus::Completed).then(|| CommandArtifact {
+                kind: "monitored_site".to_owned(),
+                id: id("site.local.1"),
+                sha256: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_map_pick_changes_only_the_local_draft() {
+        let mut state = State {
+            editor: Some(Editor::new()),
+            map_pick_armed: true,
+            ..State::default()
+        };
+        assert!(state.pending.is_none());
+        assert!(state.accept_map_pick(35.25, -117.75, Ok(at(1))));
+        assert!(!state.map_pick_armed());
+        let draft = state
+            .editor
+            .as_ref()
+            .expect("draft retained")
+            .draft()
+            .unwrap_err();
+        assert!(
+            draft.contains("label"),
+            "the unsaved incomplete draft stays local"
+        );
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn editor_preserves_backend_identity_revision_and_private_fields() {
+        let site = MonitoredSite {
+            schema_version: eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned(),
+            site_id: OpaqueId::new("site", "site.local.7").expect("valid"),
+            revision: Revision::new(4).expect("positive"),
+            label: "Private Home".to_owned(),
+            latitude_degrees: 35.25,
+            longitude_degrees: -117.75,
+            elevation_metres: Some(810.0),
+            horizontal_uncertainty_metres: 25.0,
+            location_source: LocationSource::Manual,
+            location_provider: None,
+            acquired_utc: at(1),
+            persistence: SitePersistencePolicy::LocalFile,
+            privacy: SitePrivacyPolicy::PrivateLocalExact,
+            active: true,
+            local_decision_profile_id: Some(
+                OpaqueId::new("profile", "profile.local").expect("valid"),
+            ),
+            created_utc: at(2),
+            updated_utc: at(3),
+        };
+        let editor = Editor::from_site(&site);
+        let draft = editor.draft().expect("valid replacement draft");
+        let EditorMode::Replace {
+            site_id,
+            base_revision,
+        } = editor.mode
+        else {
+            unreachable!("replacement mode")
+        };
+        assert_eq!(site_id, site.site_id);
+        assert_eq!(base_revision, site.revision);
+        assert_eq!(draft.persistence, SitePersistencePolicy::LocalFile);
+        assert_eq!(draft.privacy, SitePrivacyPolicy::PrivateLocalExact);
+        assert_eq!(
+            draft.local_decision_profile_id,
+            site.local_decision_profile_id
+        );
+        assert_eq!(draft.horizontal_uncertainty_metres, 25.0);
+    }
+
+    #[test]
+    fn completed_create_closes_the_draft_but_rejection_preserves_it() {
+        let mut completed = State {
+            editor: Some(Editor::new()),
+            map_pick_armed: true,
+            ..State::default()
+        };
+        completed.finish_pending(PendingKind::Create, &result(CommandStatus::Completed, None));
+        assert!(completed.editor.is_none());
+        assert!(!completed.map_pick_armed());
+        assert_eq!(
+            completed.selected_site_id().map(OpaqueId::as_str),
+            Some("site.local.1")
+        );
+
+        let mut rejected = State {
+            editor: Some(Editor::new()),
+            ..State::default()
+        };
+        rejected.finish_pending(
+            PendingKind::Create,
+            &result(CommandStatus::Rejected, Some("registry full")),
+        );
+        assert!(
+            rejected.editor.is_some(),
+            "a failed save must not discard input"
+        );
+        assert!(
+            rejected
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.error && notice.text == "registry full")
+        );
+
+        let selected_id = OpaqueId::new("site", "site.local.1").expect("valid");
+        let mut rejected_selection = State {
+            selected_site_id: Some(selected_id.clone()),
+            ..State::default()
+        };
+        rejected_selection.finish_pending(
+            PendingKind::Select(selected_id),
+            &result(CommandStatus::Rejected, Some("site no longer exists")),
+        );
+        assert!(rejected_selection.selected_site_id().is_none());
+    }
+
+    #[test]
+    fn an_editor_refuses_to_replace_a_newer_backend_revision() {
+        let projected = crate::projection::bundled_with_site_for_tests();
+        let site = &projected.sites()[0].payload;
+        let mut editor = Editor::from_site(site);
+        editor.mode = EditorMode::Replace {
+            site_id: site.site_id.clone(),
+            base_revision: Revision::new(2).expect("positive"),
+        };
+        assert!(editor.stale(&projected));
+    }
+
+    #[test]
+    fn a_current_snapshot_without_the_edited_site_erases_the_local_replacement_draft() {
+        let with_site = crate::projection::bundled_with_site_for_tests();
+        let site = &with_site.sites()[0].payload;
+        let mut state = State {
+            selected_site_id: Some(site.site_id.clone()),
+            editor: Some(Editor::from_site(site)),
+            map_pick_armed: true,
+            delete_confirmation: Some((site.site_id.clone(), site.revision)),
+            ..State::default()
+        };
+        let backend = BackendView {
+            connection: crate::client::Connection::Compatible,
+            ..BackendView::default()
+        };
+        state.reconcile(&Projected::default(), &backend);
+        assert!(state.selected_site_id().is_none());
+        assert!(state.editor.is_none());
+        assert!(!state.map_pick_armed());
+        assert!(state.delete_confirmation.is_none());
+    }
+}

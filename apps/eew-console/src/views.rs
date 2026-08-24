@@ -871,9 +871,12 @@ fn product_card(
             viewport,
             ui.ctx().pixels_per_point(),
             clock_s,
-            measure,
-            layers,
-            None,
+            crate::scene::SceneOptions {
+                measure,
+                layers,
+                pinned: None,
+                selected_site_id: None,
+            },
         );
         let accessible_thumbnail = match &thumbnail {
             Ok(_) => "Scientific product map thumbnail. Regional fitted display; no basemap; camera state is presentation only.".to_owned(),

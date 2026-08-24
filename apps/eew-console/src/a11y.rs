@@ -60,9 +60,10 @@ const HARNESS_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 mod tests {
     use super::{HARNESS_SIZE, tree_of};
     use crate::{
+        client::{BackendView, Connection},
         panels::{self, Transport},
-        projection::{Projected, bundled_for_tests},
-        scene,
+        projection::{Projected, bundled_for_tests, bundled_with_site_for_tests},
+        scene, site_ui,
         views::{self, View},
         waveform_view,
     };
@@ -213,6 +214,63 @@ mod tests {
             anonymous.is_empty(),
             "these controls reach assistive technology with no name: {anonymous:?}"
         );
+    }
+
+    #[test]
+    fn private_site_controls_and_map_markers_have_bounded_textual_equivalents() {
+        let projected = bundled_with_site_for_tests();
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            ..BackendView::default()
+        };
+        let mut state = site_ui::State::default();
+        let now = eew_protocol::ProtocolTimestamp::parse("2026-08-24T12:00:00Z")
+            .expect("valid timestamp");
+        let update = tree_of(|ui| {
+            let _outbound = site_ui::panel(ui, &mut state, &projected, &backend, Ok(now));
+        });
+        let text = readable(&update);
+        for expected in [
+            "private monitored sites",
+            "local exact location",
+            "drafts are not saved",
+            "private home",
+            "new site",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert!(
+            !text.contains("35.250000") && !text.contains("-117.750000"),
+            "the unselected tab must not expose exact coordinates by default"
+        );
+        assert!(
+            controls(&update)
+                .into_iter()
+                .all(|(_, label)| !label.trim().is_empty()),
+            "every private-site control needs a name"
+        );
+
+        let aggregate = site_ui::map_accessibility_text(&projected, None);
+        assert!(aggregate.contains("1 private monitored-site marker"));
+        assert!(aggregate.contains("exact coordinates are omitted"));
+        assert!(!aggregate.contains("35.250000"));
+
+        let selected = &projected.sites()[0].payload.site_id;
+        let exact = site_ui::map_accessibility_text(&projected, Some(selected));
+        for expected in [
+            "Private Home",
+            "site.local.1",
+            "latitude 35.250000",
+            "longitude -117.750000",
+            "25.0 metres",
+            "site impact explicitly unavailable",
+            "no numeric value",
+        ] {
+            assert!(
+                exact.contains(expected),
+                "missing {expected:?} in {exact:?}"
+            );
+        }
     }
 
     /// Section 3.1: the rail is painter-drawn, so its nodes exist only because
