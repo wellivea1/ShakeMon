@@ -6,8 +6,16 @@ requires-python = ">=3.12"
 license = { text = "GPL-3.0-only" }
 dependencies = ["numpy>=2.0,<3"]
 
+[project.optional-dependencies]
+gate-a-stage-two = [
+  "numpy==2.5.2",
+  "obspy==1.5.0",
+  "scipy==1.18.0",
+]
+
 [project.scripts]
 eew-reference-scenario = "eew_reference.cli:main"
+eew-gate-a-stage-two = "eew_reference.gate_a_stage_two:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -34,6 +42,12 @@ ignore = ["D203", "D213"]
 # it accepts whatever a caller intends to serialize and validates it at run
 # time. Narrowing the annotation would misrepresent the contract.
 "src/eew_reference/canonical.py" = ["ANN401"]
+# The Stage-2 boundary parses untrusted JSON and recursively validates every
+# dynamic value before use; narrowing those inputs would misstate the contract.
+"src/eew_reference/gate_a_stage_two.py" = ["ANN401"]
+# The viewer embeds self-contained JavaScript/HTML. Its line layout and en-dash
+# typography belong to that output language rather than Python source style.
+"src/eew_reference/viewer.py" = ["E501", "RUF001"]
 
 [tool.mypy]
 python_version = "3.12"

@@ -32,6 +32,7 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `sources` | source revisions, magnitude states, event hypotheses |
 | `scenario` | the deterministic project-authored visualization vector |
 | `viewer` | generator for the self-contained, dependency-free HTML viewer |
+| `gate_a_stage_two` | hash-bound offline ObsPy/SciPy response and natural-record comparator |
 
 ## Usage
 
@@ -46,14 +47,30 @@ check that a change did or did not alter the vector.
 Open `build/viewer.html` directly in a browser. It has the scenario inlined and
 makes no network requests of any kind.
 
+The separately invoked EXP-0008 Gate-A Stage-2 tool has an exact optional
+environment and is not installed by the default package profile:
+
+```bash
+uv sync --locked --extra gate-a-stage-two
+uv run --offline --locked --extra gate-a-stage-two eew-gate-a-stage-two --help
+```
+
+It accepts only absolute, hash-bound inputs. Provider objects, the Stage-1
+authorization, the derived production export, the aggregate result, and review
+plots must remain outside every Git worktree. The registered configuration and
+criteria may be versioned, but no sample array or local path is emitted into the
+aggregate result. Numerical success still leaves physical review pending and
+does not authorize detector selection, latency, warning-time, or operational
+claims.
+
 ## Gates
 
 ```bash
-uv sync --locked
-uv run ruff format --check .
-uv run ruff check .
-uv run mypy --strict src/eew_reference
-uv run pytest
+uv sync --locked --extra gate-a-stage-two
+uv run --extra gate-a-stage-two ruff format --check .
+uv run --extra gate-a-stage-two ruff check .
+uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests
+uv run --extra gate-a-stage-two pytest
 ```
 
 Regenerate the vector twice and compare the hashes; they must be identical.
@@ -89,4 +106,6 @@ what remains unverified.
 ## Licensing
 
 Project-authored code in this package is GPL-3.0-only, matching the repository.
-The package depends only on NumPy at run time.
+The default package depends only on NumPy at run time. The exact
+`gate-a-stage-two` extra pins NumPy, SciPy, and ObsPy for the registered offline
+comparison; those packages never enter the production runtime.

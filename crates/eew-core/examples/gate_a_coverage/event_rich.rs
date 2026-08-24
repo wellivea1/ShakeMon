@@ -5,6 +5,9 @@
 //! acquisition receipt. Neither the run result nor the evaluation result
 //! serializes a local path, StationXML body, miniSEED body, or sample value.
 
+#[path = "event_rich/stage_two.rs"]
+mod stage_two;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -16,7 +19,7 @@ use std::{
 use eew_core::{
     ArchiveOrigin, ArchiveRecordWalker, CanonicalOrientationConfig, CausalArchiveReplayLimits,
     CausalPassbandConfig, CausalResamplingConfig, ComponentAssemblyConfig,
-    ComponentCoherenceConfig, ComponentRole, CoverageWatermarkReplaySummary,
+    ComponentCoherenceConfig, ComponentRole, CoverageWatermarkReplaySummary, DetectorInputFrame,
     DetectorInputPipelineConfig, ExpectedStreamIdentity, ExpectedStreamRegistry,
     NormalizedWaveformRecord, WaveformHealthConfig, find_repository_root,
     normalize_verified_archive_record, plan_causal_archive_replay, run_coverage_watermark_replay,
@@ -64,6 +67,12 @@ const MAX_OBJECT_BYTES: u64 = 256 * 1_048_576;
 const MAX_ADMITTED_RECORDS_PER_OBJECT: u64 = 1_000_000;
 const MAX_INTERVALS: usize = 32;
 const MAX_INTERVAL_DURATION_NANOS: i64 = 3_600_000_000_000;
+
+pub(super) fn export_stage_two(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    stage_two::export(arguments)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,6 +222,11 @@ struct ObjectNormalizationContext<'a> {
     native_sample_rate_hz: u32,
 }
 
+struct ExecutedInterval {
+    result: EventRichIntervalResult,
+    frames: Vec<DetectorInputFrame>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct EventRichObjectInputSummary {
     interval_id: String,
@@ -331,7 +345,7 @@ struct ComparableCorpusIdentity {
     payloads_public_redistribution_authorized: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct StationEqualityVerdict {
     isolated_and_first_combined_station_summary_equal: bool,
     isolated_and_second_combined_station_summary_equal: bool,
@@ -413,11 +427,9 @@ fn build_stage_one(arguments: impl Iterator<Item = String>) -> Result<Vec<u8>, B
         snapshots: &snapshots,
     };
     for interval in &configuration.intervals {
-        interval_results.push(execute_interval(
-            &execution_context,
-            interval,
-            &mut stable_registrations,
-        )?);
+        interval_results.push(
+            execute_interval(&execution_context, interval, &mut stable_registrations)?.result,
+        );
     }
     let wall_execution_duration_nanos = u64::try_from(started.elapsed().as_nanos())?;
     let comparison = build_comparison_contract(&configuration, &selected_run, &interval_results)?;
@@ -639,7 +651,7 @@ fn execute_interval(
     context: &IntervalExecutionContext<'_>,
     interval: &ConfiguredInterval,
     stable_registrations: &mut BTreeMap<String, StreamRegistrationSummary>,
-) -> Result<EventRichIntervalResult, Box<dyn Error>> {
+) -> Result<ExecutedInterval, Box<dyn Error>> {
     let mut all_records = Vec::new();
     let mut object_inputs = Vec::new();
     let mut registrations = Vec::new();
@@ -792,7 +804,7 @@ fn execute_interval(
     {
         return Err("interval phase observations disagree with the registered streams".into());
     }
-    Ok(EventRichIntervalResult {
+    let result = EventRichIntervalResult {
         interval_id: interval.interval_id.clone(),
         start_utc: UtcTimestamp::from_unix_nanos(interval.start_unix_nanos)?,
         end_exclusive_utc: UtcTimestamp::from_unix_nanos(interval.end_exclusive_unix_nanos)?,
@@ -805,6 +817,10 @@ fn execute_interval(
         observed_phase_nanos_by_stream,
         stations,
         replay: execution.summary().clone(),
+    };
+    Ok(ExecutedInterval {
+        result,
+        frames: execution.into_frames(),
     })
 }
 
@@ -1921,6 +1937,81 @@ mod tests {
         )
     }
 
+    fn synthetic_bounded_full_stationxml(station: &ConfiguredStation) -> String {
+        let channel_xml = station
+            .streams
+            .iter()
+            .map(|stream| {
+                let identity = parse_fdsn(&stream.fdsn).expect("synthetic FDSN identity");
+                let location = if identity.location() == "--" {
+                    ""
+                } else {
+                    identity.location()
+                };
+                let (azimuth, dip) = match stream.role {
+                    ConfiguredRole::Vertical => (0.0, -90.0),
+                    ConfiguredRole::NorthHorizontal => (0.0, 0.0),
+                    ConfiguredRole::EastHorizontal => (90.0, 0.0),
+                };
+                format!(
+                    r#"<Channel code="{}" locationCode="{location}" startDate="2017-01-01T00:00:00Z">
+  <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
+  <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip><SampleRate>100</SampleRate>
+  <Response>
+    <InstrumentSensitivity><Value>2000</Value><Frequency>1</Frequency>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+    </InstrumentSensitivity>
+    <Stage number="1"><PolesZeros>
+      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
+      <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
+      <NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency>
+      <Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero>
+      <Zero number="2"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>
+      <Zero number="3"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>
+      <Pole number="0"><Real>-0.015</Real><Imaginary>-0.015</Imaginary></Pole>
+      <Pole number="1"><Real>-0.015</Real><Imaginary>0.015</Imaginary></Pole>
+      <Pole number="2"><Real>-0.02</Real><Imaginary>0</Imaginary></Pole>
+      <Pole number="3"><Real>-0.03</Real><Imaginary>0</Imaginary></Pole>
+      <Pole number="4"><Real>-35</Real><Imaginary>-70</Imaginary></Pole>
+      <Pole number="5"><Real>-35</Real><Imaginary>70</Imaginary></Pole>
+    </PolesZeros><StageGain><Value>2</Value><Frequency>1</Frequency></StageGain></Stage>
+    <Stage number="2"><FIR>
+      <InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <Symmetry>NONE</Symmetry>
+      <NumeratorCoefficient i="0">0.02</NumeratorCoefficient>
+      <NumeratorCoefficient i="1">-0.03</NumeratorCoefficient>
+      <NumeratorCoefficient i="2">0.05</NumeratorCoefficient>
+      <NumeratorCoefficient i="3">0.78</NumeratorCoefficient>
+      <NumeratorCoefficient i="4">0.25</NumeratorCoefficient>
+      <NumeratorCoefficient i="5">-0.10</NumeratorCoefficient>
+      <NumeratorCoefficient i="6">0.04</NumeratorCoefficient>
+      <NumeratorCoefficient i="7">-0.02</NumeratorCoefficient>
+      <NumeratorCoefficient i="8">0.01</NumeratorCoefficient>
+    </FIR><Decimation><InputSampleRate>100</InputSampleRate><Factor>1</Factor><Offset>0</Offset><Delay>0.03</Delay><Correction>0.02</Correction></Decimation>
+      <StageGain><Value>1000</Value><Frequency>1</Frequency></StageGain></Stage>
+  </Response>
+</Channel>"#,
+                    identity.channel()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>event-rich-bounded-full-stage-two</Source><Created>2017-01-01T00:00:00Z</Created>
+  <Network code="CI" startDate="2017-01-01T00:00:00Z">
+    <Station code="{}" startDate="2017-01-01T00:00:00Z">
+      <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
+      <Site><Name>Synthetic bounded-full Stage 2</Name></Site>{channel_xml}
+    </Station>
+  </Network>
+</FDSNStationXML>"#,
+            station.station_id
+        )
+    }
+
     fn synthetic_waveform(
         stream: &ConfiguredStream,
         interval_day: u16,
@@ -1966,6 +2057,108 @@ mod tests {
             bytes.extend(encode(&record)?);
         }
         Ok(bytes)
+    }
+
+    fn synthetic_stage_two_waveform(stream: &ConfiguredStream) -> Result<Vec<u8>, Box<dyn Error>> {
+        let identity = parse_fdsn(&stream.fdsn)?;
+        let channel_seed = i32::from(identity.channel().as_bytes()[2]);
+        let mut bytes = Vec::new();
+        for record_index in 0_u32..450 {
+            let elapsed_seconds = record_index * 2;
+            let minute = u8::try_from(elapsed_seconds / 60)?;
+            let second = u8::try_from(elapsed_seconds % 60)?;
+            let samples = (0_i32..200)
+                .map(|index| {
+                    let global = i32::try_from(record_index).unwrap_or_default() * 200 + index;
+                    ((global * (channel_seed % 13 + 3)) % 2_000) - 1_000
+                })
+                .collect::<Vec<_>>();
+            let record = MseedRecord::new_v3()
+                .with_nslc(
+                    identity.network(),
+                    identity.station(),
+                    identity.location(),
+                    identity.channel(),
+                )
+                .with_start_time(NanoTime {
+                    year: 2017,
+                    day: 10,
+                    hour: 0,
+                    minute,
+                    second,
+                    nanosecond: 0,
+                })
+                .with_sample_rate(100.0)
+                .with_encoding(EncodingFormat::Int32)
+                .with_samples(Samples::Int(samples));
+            bytes.extend(encode(&record)?);
+        }
+        Ok(bytes)
+    }
+
+    fn synthetic_stage_two_fixture() -> Result<SyntheticRunFixture, Box<dyn Error>> {
+        let fixture = synthetic_run_fixture()?;
+        let mut configuration: EventRichConfiguration =
+            serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+        configuration.intervals = vec![ConfiguredInterval {
+            interval_id: "window_01".to_owned(),
+            start_unix_nanos: 1_484_006_400_000_000_000,
+            end_exclusive_unix_nanos: 1_484_007_300_000_000_000,
+        }];
+        let mut receipt_objects = Vec::new();
+        for station in &mut configuration.stations {
+            let stationxml = synthetic_bounded_full_stationxml(station).into_bytes();
+            station.stationxml_sha256 = sha256_hex(&stationxml);
+            receipt_objects.push(write_synthetic_object(
+                &fixture.object_root,
+                &station.stationxml_key,
+                &stationxml,
+            )?);
+            for stream in &mut station.streams {
+                let key = format!(
+                    "continuous/{}/{}-stage-two.ms",
+                    station.station_id, stream.fdsn
+                );
+                let waveform = synthetic_stage_two_waveform(stream)?;
+                let content_sha256 = sha256_hex(&waveform);
+                receipt_objects.push(write_synthetic_object(
+                    &fixture.object_root,
+                    &key,
+                    &waveform,
+                )?);
+                stream.objects = vec![ConfiguredWaveformObject {
+                    interval_id: "window_01".to_owned(),
+                    key,
+                    content_sha256,
+                }];
+            }
+        }
+        let receipt = serde_json::json!({
+            "schema_version": RECEIPT_SCHEMA,
+            "plan_id": configuration.corpus.plan_id,
+            "manifest_sha256": configuration.corpus.manifest_sha256,
+            "bucket": SCEDC_BUCKET,
+            "region": SCEDC_REGION,
+            "host": SCEDC_HOST,
+            "completed_at_utc": configuration.corpus.acquisition_completed_at_utc,
+            "objects": receipt_objects,
+            "object_payloads_retained": true,
+            "payloads_public_redistribution_authorized": false,
+            "warning_capability": false
+        });
+        let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
+        configuration.corpus.acquisition_receipt_sha256 = sha256_hex(&receipt_bytes);
+        fs::write(&fixture.receipt_path, receipt_bytes)?;
+        let configuration_bytes = serde_json::to_vec_pretty(&configuration)?;
+        let configuration_sha256 = sha256_hex(&configuration_bytes);
+        fs::write(&fixture.configuration_path, configuration_bytes)?;
+        Ok(SyntheticRunFixture {
+            _directory: fixture._directory,
+            object_root: fixture.object_root,
+            receipt_path: fixture.receipt_path,
+            configuration_path: fixture.configuration_path,
+            configuration_sha256,
+        })
     }
 
     fn write_synthetic_object(
@@ -2344,6 +2537,135 @@ mod tests {
             result_paths[2].display().to_string(),
         ];
         assert!(build_evaluation(duplicate_result.into_iter()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage_two_export_requires_authorization_and_retains_private_production_values()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = synthetic_stage_two_fixture()?;
+        let configuration: EventRichConfiguration =
+            serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+        let result_hashes = configuration
+            .required_runs
+            .iter()
+            .map(|run| (run.run_id.clone(), sha256_hex(run.run_id.as_bytes())))
+            .collect::<BTreeMap<_, _>>();
+        let station_equalities = configuration
+            .stations
+            .iter()
+            .map(|station| {
+                (
+                    station.station_id.clone(),
+                    StationEqualityVerdict {
+                        isolated_and_first_combined_station_summary_equal: true,
+                        isolated_and_second_combined_station_summary_equal: true,
+                        isolated_and_first_combined_replay_group_equal: true,
+                        isolated_and_second_combined_replay_group_equal: true,
+                        isolated_and_first_combined_scientific_output_equal: true,
+                        isolated_and_second_combined_scientific_output_equal: true,
+                        candidate_floor_met: true,
+                        all_required_equalities_pass: true,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let evaluation = EventRichStageOneEvaluation {
+            schema_version: EVALUATION_SCHEMA,
+            evaluator_identity: EVALUATOR_IDENTITY,
+            evidence_class: EVIDENCE_CLASS,
+            qualification: QUALIFICATION,
+            configuration_sha256: fixture.configuration_sha256.clone(),
+            input_result_sha256_by_run: result_hashes,
+            required_runs_present: true,
+            combined_station_order_schedule_equal: true,
+            combined_station_order_decision_equal: true,
+            station_equalities,
+            all_registered_stage_one_invariants_pass: true,
+            both_exact_stations_meet_floor: true,
+            stage_two_authorized: true,
+            scientific_gate_c1: "unchanged_insufficient_evidence_until_registered_stage_2",
+            warning_capability: false,
+            deterministic_summary_sha256: "9".repeat(64),
+        };
+        let evaluation_bytes = serde_json::to_vec_pretty(&evaluation)?;
+        let evaluation_sha256 = sha256_hex(&evaluation_bytes);
+        let evaluation_path = fixture._directory.path().join("stage-one-evaluation.json");
+        fs::write(&evaluation_path, evaluation_bytes)?;
+        let arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            fixture.configuration_sha256.clone(),
+            evaluation_path.display().to_string(),
+            evaluation_sha256,
+        ];
+        let export = stage_two::build_export(arguments.clone().into_iter())?;
+        assert!(export.len() < stage_two::MAX_STAGE_TWO_BYTES);
+        let value: serde_json::Value = serde_json::from_slice(&export)?;
+        assert_eq!(value["schema_version"], stage_two::EXPORT_SCHEMA);
+        assert_eq!(value["stage_two_authorized"], true);
+        assert_eq!(
+            value["stream_designs"]
+                .as_array()
+                .ok_or("stream designs are not an array")?
+                .len(),
+            6
+        );
+        for design in value["stream_designs"]
+            .as_array()
+            .ok_or("stream designs are not an array")?
+        {
+            assert_eq!(design["resampling_config"]["target_sample_rate_hz"], 50);
+            assert_eq!(design["resampling_config"]["max_decimation_factor"], 64);
+            assert_eq!(design["resampling_config"]["max_tracked_streams"], 32);
+            assert_eq!(design["resampling_design"]["input_sample_rate_hz"], 100.0);
+            assert_eq!(design["resampling_design"]["target_sample_rate_hz"], 50);
+            assert_eq!(design["resampling_design"]["filter_tap_count"], 65);
+            assert_eq!(
+                design["resampling_design"]["signal_group_delay_nanos"],
+                320_000_000
+            );
+            let correction = &design["response_correction_basis"]["design"];
+            assert_eq!(correction["sample_rate_hz"], 100.0);
+            assert_eq!(correction["high_pass_hz"], 0.5);
+            assert_eq!(correction["low_pass_hz"], 20.0);
+            assert!(
+                correction["sensitivity_frequency_hz"]
+                    .as_f64()
+                    .is_some_and(|frequency| frequency.is_finite() && frequency > 0.0)
+            );
+            assert_eq!(
+                correction["constant_group_delay_samples"],
+                serde_json::Value::Null
+            );
+            assert_eq!(
+                correction["implementation"]["implementation"],
+                "bounded_full"
+            );
+            let full = &correction["implementation"]["design"];
+            assert_eq!(full["target_high_pass_order"], 4);
+            assert_eq!(full["target_low_pass_order"], 4);
+            assert_eq!(full["target_delay_samples"], 7);
+        }
+        let frames = value["intervals"][0]["frames"]
+            .as_array()
+            .ok_or("Stage-2 frames are not an array")?;
+        assert!(!frames.is_empty());
+        assert!(frames.iter().any(|frame| {
+            frame["canonical"]["z_up"]
+                .as_array()
+                .is_some_and(|values| !values.is_empty())
+        }));
+        assert!(
+            stage_two::build_export(
+                arguments
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, value)| if index == 5 { "0".repeat(64) } else { value })
+            )
+            .is_err()
+        );
         Ok(())
     }
 }
