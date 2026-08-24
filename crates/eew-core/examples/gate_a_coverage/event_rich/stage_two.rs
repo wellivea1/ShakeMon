@@ -28,8 +28,8 @@ use super::{
     validate_value_free_json, verify_event_rich_receipt, write_result_to_path,
 };
 
-pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/5";
-const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/5";
+pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/6";
+const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/6";
 pub(super) const MAX_STAGE_TWO_BYTES: usize = 256 * 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -298,8 +298,36 @@ pub(super) fn build_export(
         let frames = executed
             .frames
             .iter()
+            .filter(|frame| {
+                let timing = &frame.component_window().summary().window_timing_basis;
+                timing.window_start_utc.unix_nanos() >= interval.start_unix_nanos
+                    && timing.window_end_exclusive_utc.unix_nanos()
+                        <= interval.end_exclusive_unix_nanos
+            })
             .map(|frame| export_frame(frame, &mut stream_designs))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut frame_count_by_group = BTreeMap::<String, u64>::new();
+        for frame in &frames {
+            let count = frame_count_by_group.entry(frame.group.clone()).or_default();
+            *count = count
+                .checked_add(1)
+                .ok_or("Stage-2 production frame counter overflow")?;
+        }
+        for (group, station) in &executed.result.stations {
+            let count = frame_count_by_group.remove(group).unwrap_or_default();
+            if count != station.frames {
+                return Err(format!(
+                    "Stage-2 production frame count for {group} is {count}, expected {}",
+                    station.frames
+                )
+                .into());
+            }
+        }
+        if !frame_count_by_group.is_empty() {
+            return Err(
+                "Stage-2 production contains a group absent from its Stage-1 summary".into(),
+            );
+        }
         intervals.push(StageTwoIntervalProduction {
             interval_id: interval.interval_id.clone(),
             stage_one_summary: executed.result,
@@ -330,7 +358,7 @@ pub(super) fn build_export(
         return Err("Stage-2 production rerun no longer meets the frozen sample floor".into());
     }
     let deterministic_summary_sha256 = event_hash(
-        b"eew-gate-a-event-rich-stage-2-production-v5\0",
+        b"eew-gate-a-event-rich-stage-2-production-v6\0",
         &(
             &configuration_sha256,
             expected_evaluation_sha256,

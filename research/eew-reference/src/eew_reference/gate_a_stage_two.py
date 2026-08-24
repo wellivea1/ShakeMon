@@ -34,11 +34,11 @@ JsonObject = dict[str, Any]
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 
-RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/5"
-EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/5"
-PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/5"
+RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/6"
+EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/6"
+PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/6"
 PRODUCTION_EXPORTER_IDENTITY: Final = (
-    "eew-core/event-rich-gate-a-stage-2-production-export/5"
+    "eew-core/event-rich-gate-a-stage-2-production-export/6"
 )
 CONFIGURATION_SCHEMA: Final = "eew.gate-a-event-rich-run-configuration/1"
 CRITERIA_SCHEMA: Final = "eew.gate-a-stage-2-comparison-configuration/1"
@@ -1306,6 +1306,38 @@ def production_station_data(
         station_summaries = _object(
             summary.get("stations"), "interval station summaries"
         )
+        interval_start = _utc_nanos(summary.get("start_utc"), "interval start")
+        interval_end = _utc_nanos(
+            summary.get("end_exclusive_utc"), "interval end"
+        )
+        if interval_end <= interval_start:
+            raise StageTwoError("production interval duration is not positive")
+        expected_groups = {
+            _string(station.get("group"), "configured station group")
+            for station in stations.values()
+        }
+        observed_groups = {
+            _string(frame.get("group"), "production frame group") for frame in frames
+        }
+        if observed_groups != expected_groups:
+            raise StageTwoError(
+                "production frame groups disagree with the registered stations"
+            )
+        for frame in frames:
+            frame_start = _utc_nanos(
+                frame.get("window_start_utc"), "frame window start"
+            )
+            frame_end = _utc_nanos(
+                frame.get("window_end_exclusive_utc"), "frame window end"
+            )
+            if (
+                frame_end <= frame_start
+                or frame_start < interval_start
+                or frame_end > interval_end
+            ):
+                raise StageTwoError(
+                    "production frame is not fully inside its registered interval"
+                )
         for station_id, station in stations.items():
             group = _string(station.get("group"), "configured station group")
             group_frames = sorted(
@@ -1315,6 +1347,15 @@ def production_station_data(
             if not group_frames:
                 raise StageTwoError(
                     f"production interval {interval_id} omits {station_id}"
+                )
+            station_summary = _object(station_summaries.get(group), "station summary")
+            expected_frames = _integer(
+                station_summary.get("frames"), "expected station frames"
+            )
+            if len(group_frames) != expected_frames:
+                raise StageTwoError(
+                    f"production frame count for {station_id}/{interval_id} "
+                    f"is {len(group_frames)}, expected {expected_frames}"
                 )
             state = result[station_id]
             frame_channels: dict[int, dict[str, dict[int, float]]] = {}
@@ -1401,7 +1442,6 @@ def production_station_data(
                         for timestamp in candidate
                         if interior_start <= timestamp < interior_end
                     )
-            station_summary = _object(station_summaries.get(group), "station summary")
             candidate_summary = _object(
                 station_summary.get("candidate_samples"), "candidate summary"
             )
@@ -2728,7 +2768,7 @@ def _encode_result_with_budget(
         result, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
     result["deterministic_summary_sha256"] = _sha256_bytes(
-        b"eew-gate-a-stage-2-evaluation-v5\0" + canonical
+        b"eew-gate-a-stage-2-evaluation-v6\0" + canonical
     )
     _sanitize_result(result)
     encoded = (
