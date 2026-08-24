@@ -447,6 +447,43 @@ mod tests {
         );
     }
 
+    /// The map must say what it is holding and cannot place.
+    ///
+    /// A station mark may appear only where the geometry is authoritative, so
+    /// drawing nothing for a detection whose station has no location is
+    /// correct. Drawing nothing and *saying* nothing are different: a reader
+    /// with candidates in the Products view and an empty map cannot tell "the
+    /// map is missing these" from "these cannot be placed", and the first
+    /// reading makes the console look broken while the second is the truth.
+    #[test]
+    fn the_map_states_the_station_products_it_cannot_place() {
+        let bundled: Projected = bundled_for_tests();
+        let (detections, picks) = bundled.unplaced_station_products();
+        assert!(
+            detections > 0 || picks > 0,
+            "premise vacuous: every station product in the fixture is placeable"
+        );
+
+        let update = tree_of(|ui| panels::unplaced_products_status(ui, detections, picks));
+        let text = readable(&update);
+        assert!(
+            text.contains("not on map"),
+            "the map holds unplaceable products and says nothing"
+        );
+        assert!(
+            text.contains("no authoritative station geometry"),
+            "the map says products are missing without saying why"
+        );
+
+        // And nothing is drawn when there is nothing to say, so the line is a
+        // statement about this session rather than permanent chrome.
+        let quiet = tree_of(|ui| panels::unplaced_products_status(ui, 0, 0));
+        assert!(
+            !readable(&quiet).contains("not on map"),
+            "the map claims unplaced products when it holds none"
+        );
+    }
+
     /// The first product-reachable station slice is not useful if its safety
     /// boundaries are merely visible pixels. Products and Stations must expose
     /// the same candidate/pick identity, provenance, and non-warning scope to

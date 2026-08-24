@@ -405,6 +405,59 @@ impl Projected {
         &self.stations
     }
 
+    /// Station detections and picks the map holds no geometry for.
+    ///
+    /// A detection names its station by FDSN network and station code. A map
+    /// mark needs a location, and the only located product this console
+    /// receives is a ground-motion station observation, whose `station_id` is
+    /// the publisher's own site name rather than an FDSN identity. So the two
+    /// are joined by identity and not by proximity, position in a list, or any
+    /// other thing that happens to line up: a mark drawn at the wrong station
+    /// is worse than no mark, because nothing on screen would contradict it.
+    ///
+    /// Returns `(detections, picks)` that cannot be placed. Both zero means
+    /// either that everything is placeable or that there is nothing to place,
+    /// and the caller distinguishes those by asking how many exist.
+    #[must_use]
+    pub fn unplaced_station_products(&self) -> (usize, usize) {
+        let located = |network: &str, station: &str| {
+            let fdsn = format!("{network}.{station}");
+            self.stations.iter().any(|observation| {
+                observation.station_id == fdsn || observation.station_id == station
+            })
+        };
+        let detections = self
+            .detections
+            .iter()
+            .filter(|detection| {
+                !located(
+                    &detection.payload.stream.network,
+                    &detection.payload.stream.station,
+                )
+            })
+            .count();
+        // A pick carries no station of its own: it names the candidate it
+        // refines, and the candidate names the station. So a pick is placeable
+        // exactly when its candidate is, and a pick whose candidate is not held
+        // is not placeable at all rather than placed somewhere plausible.
+        let picks = self
+            .picks
+            .iter()
+            .filter(|pick| {
+                self.detections
+                    .iter()
+                    .find(|detection| detection.payload.candidate_id == pick.payload.candidate_id)
+                    .is_none_or(|detection| {
+                        !located(
+                            &detection.payload.stream.network,
+                            &detection.payload.stream.station,
+                        )
+                    })
+            })
+            .count();
+        (detections, picks)
+    }
+
     /// Validated current station detection observations in stable order.
     #[must_use]
     pub fn detections(&self) -> &[StationProduct<DetectionCandidate>] {
