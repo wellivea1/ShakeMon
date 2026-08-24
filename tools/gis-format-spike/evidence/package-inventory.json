@@ -1,0 +1,183 @@
+{
+  "schema_version": "eew.gis3.package-inventory/1",
+  "experiment_schema": "eew.gis3.format-comparison/1",
+  "evidence_class": "registered synthetic/component evidence",
+  "synthetic_fixture": {
+    "schema_version": "eew.gis3.synthetic-detailed-context/1",
+    "tiles": 340,
+    "features": 32640,
+    "points": 108800,
+    "queries": 256,
+    "semantic_sha256": "f4fa4bc6ee0336401d95742c8f3f3c4f85a2bd7556f6a74a4a797f29c87ac0db"
+  },
+  "independent_builds_byte_identical": true,
+  "deterministic_gate_verdicts": {
+    "geopackage-0.9.1+rusqlite-0.40.2": "pass — package determinism and exact real/synthetic semantic gates only; fault, resource, and timing gates remain pending",
+    "pmtiles-0.24.0+mvt-reader-2.4.0": "fail — the exact real fixture decoded with 13,920 rather than 14,087 coordinate tuples; preregistration stops timing for this stack"
+  },
+  "candidate_profiles": {
+    "geopackage-runtime": [
+      "geopackage=0.9.1; default-features=false; bundled,geo-types",
+      "rusqlite=0.40.2; default-features=false; bundled,functions,limits",
+      "read-only; defensive; trusted_schema=off; query_only; mmap=0",
+      "exact DDL/catalogue, every geometry BLOB, and complete R-tree audited before use"
+    ],
+    "pmtiles-runtime": [
+      "pmtiles=0.24.0; default-features=false; iter-async",
+      "mvt-reader=2.4.0; default-features=false",
+      "owned bounded backend; mmap/http/object-store excluded",
+      "exact header/range/count/gzip/protobuf preflight; no leaves in narrow profile"
+    ]
+  },
+  "artifacts": [
+    {
+      "file": "real-baseline.json",
+      "fixture": "real",
+      "format": "eew.context.quantized-json/1",
+      "bytes": 417285,
+      "sha256": "245164375c795425ec7e439a6377e85f44bba9a7e8deca3b7b6f422fbb2c6bc7",
+      "input_package_sha256": "245164375c795425ec7e439a6377e85f44bba9a7e8deca3b7b6f422fbb2c6bc7",
+      "source_id": "natural-earth-vector",
+      "source_inventory_sha256": "85fbf5ab8e96ddb2f49c9acce1dad8d35b7c9b1a59a52709ae22ce8042b67cf0",
+      "style_id": "eew.context.muted@1",
+      "style_definition_sha256": "d4abec7a09b4772b4eac7b683b19efe296415eed3e4c6c06b0230b606f28baab",
+      "license_expression": "LicenseRef-Natural-Earth-Public-Domain",
+      "attribution": "Made with Natural Earth.",
+      "features": 859,
+      "points": 14087,
+      "logical_sha256": "94d27fd759b615e7d38f57190613a02302e5a5b300c61ca5b6f8ba6d001e048e"
+    },
+    {
+      "file": "synthetic-baseline.json",
+      "fixture": "synthetic",
+      "format": "eew.context.quantized-json/1",
+      "bytes": 7699241,
+      "sha256": "63197049b13b1b10e3fc7aaec3f83069aa1ba606ac77121bfcbc19e7560e2d44",
+      "input_package_sha256": "63197049b13b1b10e3fc7aaec3f83069aa1ba606ac77121bfcbc19e7560e2d44",
+      "source_id": "exp-0006-project-synthetic",
+      "source_inventory_sha256": "f4fa4bc6ee0336401d95742c8f3f3c4f85a2bd7556f6a74a4a797f29c87ac0db",
+      "style_id": "eew.context.muted@1",
+      "style_definition_sha256": "b02ae26313696a9d87bc1779e148bb7f53d30c0057273e38b4dcc09006f9de53",
+      "license_expression": "GPL-3.0-only",
+      "attribution": "Project-authored deterministic synthetic test fixture.",
+      "features": 32640,
+      "points": 108800,
+      "logical_sha256": "6585e63813a0a4c5c382ff8e64498d6f09a0d9c2623110f13413da2cd0039aef"
+    },
+    {
+      "file": "real-context.pmtiles",
+      "fixture": "real",
+      "format": "PMTiles/3 + MVT/2.1",
+      "bytes": 50953,
+      "sha256": "77fdc8f7e981b29b452d05f55b05c54fdc690124f381211b8c735750a0ee828b",
+      "input_package_sha256": "245164375c795425ec7e439a6377e85f44bba9a7e8deca3b7b6f422fbb2c6bc7",
+      "source_id": "natural-earth-vector",
+      "source_inventory_sha256": "85fbf5ab8e96ddb2f49c9acce1dad8d35b7c9b1a59a52709ae22ce8042b67cf0",
+      "style_id": "eew.context.muted@1",
+      "style_definition_sha256": "d4abec7a09b4772b4eac7b683b19efe296415eed3e4c6c06b0230b606f28baab",
+      "license_expression": "LicenseRef-Natural-Earth-Public-Domain",
+      "attribution": "Made with Natural Earth.",
+      "features": 859,
+      "points": 13920,
+      "logical_sha256": "94d27fd759b615e7d38f57190613a02302e5a5b300c61ca5b6f8ba6d001e048e"
+    },
+    {
+      "file": "synthetic-context.pmtiles",
+      "fixture": "synthetic",
+      "format": "PMTiles/3 + MVT/2.1",
+      "bytes": 569359,
+      "sha256": "cc09e7bf1a5bd9f50b2ad10ba524864a3bebbaedc80bc3f23315579ae8d00ebc",
+      "input_package_sha256": "63197049b13b1b10e3fc7aaec3f83069aa1ba606ac77121bfcbc19e7560e2d44",
+      "source_id": "exp-0006-project-synthetic",
+      "source_inventory_sha256": "f4fa4bc6ee0336401d95742c8f3f3c4f85a2bd7556f6a74a4a797f29c87ac0db",
+      "style_id": "eew.context.muted@1",
+      "style_definition_sha256": "b02ae26313696a9d87bc1779e148bb7f53d30c0057273e38b4dcc09006f9de53",
+      "license_expression": "GPL-3.0-only",
+      "attribution": "Project-authored deterministic synthetic test fixture.",
+      "features": 32640,
+      "points": 108800,
+      "logical_sha256": "6585e63813a0a4c5c382ff8e64498d6f09a0d9c2623110f13413da2cd0039aef"
+    },
+    {
+      "file": "real-context.gpkg",
+      "fixture": "real",
+      "format": "OGC GeoPackage/1.4 vector features + R-tree",
+      "bytes": 491520,
+      "sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "input_package_sha256": "245164375c795425ec7e439a6377e85f44bba9a7e8deca3b7b6f422fbb2c6bc7",
+      "source_id": "natural-earth-vector",
+      "source_inventory_sha256": "85fbf5ab8e96ddb2f49c9acce1dad8d35b7c9b1a59a52709ae22ce8042b67cf0",
+      "style_id": "eew.context.muted@1",
+      "style_definition_sha256": "d4abec7a09b4772b4eac7b683b19efe296415eed3e4c6c06b0230b606f28baab",
+      "license_expression": "LicenseRef-Natural-Earth-Public-Domain",
+      "attribution": "Made with Natural Earth.",
+      "features": 859,
+      "points": 14087,
+      "logical_sha256": "94d27fd759b615e7d38f57190613a02302e5a5b300c61ca5b6f8ba6d001e048e"
+    },
+    {
+      "file": "synthetic-context.gpkg",
+      "fixture": "synthetic",
+      "format": "OGC GeoPackage/1.4 vector features + R-tree",
+      "bytes": 8527872,
+      "sha256": "419a3d39baef7f5819f6c864f572e70ac1e6f613cc166600ec409851a930f610",
+      "input_package_sha256": "63197049b13b1b10e3fc7aaec3f83069aa1ba606ac77121bfcbc19e7560e2d44",
+      "source_id": "exp-0006-project-synthetic",
+      "source_inventory_sha256": "f4fa4bc6ee0336401d95742c8f3f3c4f85a2bd7556f6a74a4a797f29c87ac0db",
+      "style_id": "eew.context.muted@1",
+      "style_definition_sha256": "b02ae26313696a9d87bc1779e148bb7f53d30c0057273e38b4dcc09006f9de53",
+      "license_expression": "GPL-3.0-only",
+      "attribution": "Project-authored deterministic synthetic test fixture.",
+      "features": 32640,
+      "points": 108800,
+      "logical_sha256": "6585e63813a0a4c5c382ff8e64498d6f09a0d9c2623110f13413da2cd0039aef"
+    }
+  ],
+  "semantic_comparisons": [
+    {
+      "file": "real-context.pmtiles",
+      "identity_and_properties_exact": true,
+      "coordinate_counts_exact": false,
+      "missing_features": 0,
+      "unexpected_features": 0,
+      "max_tile_unit_error": 0.4999708427671976,
+      "within_half_tile_unit": false,
+      "registered_query_sha256": null,
+      "registered_queries_exact": null
+    },
+    {
+      "file": "synthetic-context.pmtiles",
+      "identity_and_properties_exact": true,
+      "coordinate_counts_exact": true,
+      "missing_features": 0,
+      "unexpected_features": 0,
+      "max_tile_unit_error": 0.49987586273346096,
+      "within_half_tile_unit": true,
+      "registered_query_sha256": "9b154a8d1f9ad84713323eb59426a663d1cba863a4e741bae31d49c8b59201de",
+      "registered_queries_exact": true
+    },
+    {
+      "file": "real-context.gpkg",
+      "identity_and_properties_exact": true,
+      "coordinate_counts_exact": true,
+      "missing_features": 0,
+      "unexpected_features": 0,
+      "max_tile_unit_error": 0.0,
+      "within_half_tile_unit": true,
+      "registered_query_sha256": null,
+      "registered_queries_exact": null
+    },
+    {
+      "file": "synthetic-context.gpkg",
+      "identity_and_properties_exact": true,
+      "coordinate_counts_exact": true,
+      "missing_features": 0,
+      "unexpected_features": 0,
+      "max_tile_unit_error": 0.0,
+      "within_half_tile_unit": true,
+      "registered_query_sha256": "9b154a8d1f9ad84713323eb59426a663d1cba863a4e741bae31d49c8b59201de",
+      "registered_queries_exact": true
+    }
+  ],
+  "claim_limit": "Package and parser evidence only. It proves no scientific accuracy, warning-time, cartographic-need, or production qualification. Baseline registered-query hash: 9b154a8d1f9ad84713323eb59426a663d1cba863a4e741bae31d49c8b59201de."
+}

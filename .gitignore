@@ -5,6 +5,7 @@
 
 # Rust build and generated coverage output
 /target/
+/tools/gis-format-spike/target/
 /coverage/
 /fuzz/target/
 /fuzz/artifacts/

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["fuzz", "vendor/stationxml-rs"]
+exclude = ["fuzz", "tools/gis-format-spike", "vendor/stationxml-rs"]
 members = [
   "apps/eew-console",
   "apps/eewctl",
