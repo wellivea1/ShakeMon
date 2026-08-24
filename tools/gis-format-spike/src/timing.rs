@@ -1053,7 +1053,7 @@ mod parent {
             .ok_or_else(|| anyhow::anyhow!("standalone manifest has no repository root"))?
             .to_path_buf();
         let (paths, artifacts, input_inventory_sha256) = admit_inputs(&input)?;
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let runtime = timing_runtime()?;
         let (baseline_build, candidate_build) = runtime.block_on(async {
             let baseline = build_probe(&manifest, &work, "baseline", &[], false).await?;
             let candidate = build_probe(
@@ -1242,6 +1242,12 @@ mod parent {
             claim_limit: "Packaging evidence only; timing stopped and no adoption or scientific claim exists."
                 .to_owned(),
         })
+    }
+
+    fn timing_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+        Ok(tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?)
     }
 
     fn admit_inputs(
@@ -2669,6 +2675,21 @@ mod parent {
             assert!(!names.contains("tokio"));
             assert!(candidate.release_package_count > baseline.release_package_count);
             assert!(candidate.all_packages_have_declared_license_or_file);
+            Ok(())
+        }
+
+        #[test]
+        fn parent_runtime_has_the_timer_driver_required_by_process_deadlines() -> anyhow::Result<()>
+        {
+            let runtime = timing_runtime()?;
+            let completed = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(50),
+                    tokio::time::sleep(Duration::from_millis(1)),
+                )
+                .await
+            });
+            assert!(completed.is_ok());
             Ok(())
         }
     }
