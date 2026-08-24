@@ -46,7 +46,7 @@ pub struct Focus {
     clippy::cast_sign_loss,
     reason = "the value is clamped to [1, 16384] before conversion"
 )]
-fn pixels(value: f32) -> u32 {
+pub(crate) fn pixels(value: f32) -> u32 {
     if value.is_nan() {
         return 1;
     }
@@ -158,9 +158,9 @@ pub fn inspect(
 
 /// Builds the scene for one replay instant.
 ///
-/// Layer order is the specification's: graticule, field, then uncertainty
-/// bands, then rupture, then fronts, then stations. Observed values sit above
-/// every modelled surface.
+/// Layer order is the specification's: context and graticule, translucent
+/// field, uncertainty bands, rupture, fronts, then stations. Observed values
+/// sit above every modelled surface.
 #[must_use]
 pub fn build(
     projected: &Projected,
@@ -186,6 +186,13 @@ pub fn build(
         return scene;
     };
 
+    // The graticule sits below the translucent field. This keeps the reference
+    // frame visible without letting its dark lattice compete with rupture and
+    // station geometry. Labels and the scale bar remain map chrome above the
+    // scientific layers.
+    if layers.is_on(Layer::Graticule) {
+        push_graticule(&mut scene, &projection, grid);
+    }
     if layers.is_on(Layer::Field)
         && let Some(motion) = projected.dominant_motion()
     {
@@ -203,11 +210,6 @@ pub fn build(
                 ..FieldOptions::default()
             },
         );
-    }
-    // The graticule draws over the field, not under it. Under an opaque field
-    // it was invisible, which made a reference frame that referenced nothing.
-    if layers.is_on(Layer::Graticule) {
-        push_graticule(&mut scene, &projection, grid);
     }
     let arrivals = projected.arrival_fields();
     let field_for = |phase: Phase| arrivals.iter().copied().find(|field| field.phase == phase);
@@ -322,7 +324,10 @@ mod tests {
         scale_bar,
     };
     use crate::projection::{Projected, bundled_for_tests};
-    use eew_viz::{layers::LayerSet, layout::Rect, ramp::Measure};
+    use eew_viz::{
+        fields::FIELD_ALPHA, layers::LayerSet, layout::Rect, ramp::Measure, raster::Command,
+        tokens::neutral,
+    };
 
     #[test]
     fn a_console_with_nothing_published_draws_an_empty_canvas() {
@@ -354,6 +359,54 @@ mod tests {
         assert_eq!(pixels(0.4), 1);
         assert_eq!(pixels(1_000_000.0), 16_384);
         assert_eq!(pixels(640.0), 640);
+    }
+
+    #[test]
+    fn graticule_is_subdued_beneath_the_translucent_field() {
+        let projected = bundled_for_tests();
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0)
+            .expect("supported camera")
+            .expect("bundled geography");
+        let scene = build(
+            &projected,
+            Some(&camera),
+            viewport,
+            40.0,
+            Measure::Pga,
+            &LayerSet::default(),
+            None,
+        );
+        let first_graticule = scene
+            .commands()
+            .iter()
+            .position(|command| {
+                matches!(
+                    command,
+                    Command::Polyline {
+                        colour,
+                        width,
+                        dash: None,
+                        ..
+                    } if *colour == neutral::HAIRLINE && *width == 1.0
+                )
+            })
+            .expect("a graticule line");
+        let first_field = scene
+            .commands()
+            .iter()
+            .position(|command| {
+                matches!(
+                    command,
+                    Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA
+                )
+            })
+            .expect("a scalar-field cell");
+
+        assert!(
+            first_graticule < first_field,
+            "field cells must veil the graticule instead of the grid competing above them"
+        );
     }
 
     #[test]

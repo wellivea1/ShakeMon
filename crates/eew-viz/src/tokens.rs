@@ -90,12 +90,11 @@ pub mod map {
     pub const PHASE_P: Rgb = hex!(0x41C6F2);
     /// S phase: fronts, bands, labels.
     ///
-    /// Violet, not the amber this started as. The amber measured 3.05 delta-E
-    /// from the field ramp at t = 0.88 — indistinguishable — so an S front
-    /// crossing a strongly shaken region kept its dash but lost its identity as
-    /// a colour. The field ramp is a warm monotonic-lightness family by
-    /// construction (section 5.4), which is what makes a cool hue permanently
-    /// safe here rather than safe by coincidence.
+    /// Violet, not the amber this started as. The former amber sat inside the
+    /// old field ramp and an S front crossing a strongly shaken region lost its
+    /// colour identity. The current cool-to-hot ramp and every stepped class are
+    /// checked against this token at sampled points, so later palette changes
+    /// cannot silently recreate that collision.
     pub const PHASE_S: Rgb = hex!(0xB287FF);
     /// Rupture patches.
     pub const RUPTURE: Rgb = hex!(0xF0454F);

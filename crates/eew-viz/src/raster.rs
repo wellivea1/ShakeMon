@@ -393,12 +393,17 @@ fn blend(pixels: &mut [Rgb], width: u32, height: u32, x: i64, y: i64, colour: Rg
     *existing = colour.over(*existing, f64::from(alpha.clamp(0.0, 1.0)));
 }
 
-/// Inclusive integer pixel bounds covered by a rectangle.
+/// Half-open integer bounds for pixels whose centres a rectangle covers.
+///
+/// Sampling the centre and using the same rounded edge for both neighbours
+/// gives adjacent translucent rectangles exactly one owner per pixel. The old
+/// floor/ceil extent made fractional shared edges overlap by one pixel, so a
+/// uniform scalar field acquired a false dark lattice when alpha was below one.
 fn bounds(x: f32, y: f32, width: f32, height: f32) -> (i64, i64, i64, i64) {
-    let left = to_pixel(x.floor());
-    let top = to_pixel(y.floor());
-    let right = to_pixel((x + width).ceil());
-    let bottom = to_pixel((y + height).ceil());
+    let left = to_pixel((x - 0.5).ceil());
+    let top = to_pixel((y - 0.5).ceil());
+    let right = to_pixel((x + width - 0.5).ceil());
+    let bottom = to_pixel((y + height - 0.5).ceil());
     (left, top, right, bottom)
 }
 
@@ -620,6 +625,29 @@ mod tests {
         assert_ne!(blended, neutral::CANVAS);
         assert_ne!(blended, map::MARKER);
         assert!(blended.r > neutral::CANVAS.r);
+    }
+
+    #[test]
+    fn fractional_neighbour_edges_have_exactly_one_translucent_owner() {
+        let mut scene = blank(12, 2);
+        for (x, width) in [(0.0, 6.4), (6.4, 5.6)] {
+            scene.push(Command::FilledRect {
+                x,
+                y: 0.0,
+                width,
+                height: 2.0,
+                colour: map::MARKER,
+                alpha: 0.5,
+            });
+        }
+        let frame = rasterize(&scene);
+        let expected = frame.pixel(5, 0).expect("left neighbour");
+        assert_eq!(
+            frame.pixel(6, 0),
+            Some(expected),
+            "the fractional shared edge must not be double-composited"
+        );
+        assert_eq!(frame.pixel(7, 0), Some(expected));
     }
 
     #[test]

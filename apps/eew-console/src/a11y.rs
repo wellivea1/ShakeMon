@@ -69,6 +69,7 @@ mod tests {
     use eew_viz::{
         inspect::Hold,
         layers::{Layer, LayerSet},
+        layout::chrome,
         legend::{self, Surface},
         ramp::Measure,
     };
@@ -388,6 +389,52 @@ mod tests {
         }
     }
 
+    /// Glance-level map furniture must expose the same actions and fixed scale
+    /// a sighted reader sees in the map corners.
+    #[test]
+    fn map_furniture_names_its_controls_and_fixed_domain() {
+        let legend = legend::legend(
+            Surface::Field(Measure::Pga),
+            eew_products::ground_motion::ProductKind::SourcePrediction,
+            &LayerSet::default(),
+        );
+        let projected = bundled_for_tests();
+        let motion = projected
+            .dominant_motion()
+            .expect("the bundled replay has a dominant product");
+        let update = tree_of(|ui| {
+            let _action = panels::map_controls(ui, Some(1.25));
+            panels::map_product_key(ui, motion, &legend);
+        });
+        let text = readable(&update);
+        let names = labels(&update);
+
+        for expected in ["zoom in", "zoom out", "fit all products"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.to_lowercase().contains(expected)),
+                "the map control has no descriptive name for {expected:?}: {names:?}"
+            );
+        }
+        assert!(
+            text.contains("north up"),
+            "the north-up mark is silent: {text}"
+        );
+        for expected in [
+            "peak ground acceleration",
+            "fixed log scale",
+            "0.1",
+            "1000 cm/s",
+            "1.25",
+        ] {
+            assert!(
+                text.contains(expected),
+                "the map furniture omits {expected:?}: {text}"
+            );
+        }
+    }
+
     /// Section 9: the overlay is the keyboard map, so every binding in the
     /// table must be legible there.
     #[test]
@@ -460,8 +507,8 @@ mod tests {
     fn the_application_bar_reads_its_identity_and_standing_values() {
         let update = tree_of(|ui| {
             panels::app_bar_identity(ui, "EEW Console", "Backend replay");
-            panels::app_bar_metric(ui, "stations", "12", None);
-            panels::app_bar_metric(ui, "products", "34", None);
+            let _stations = panels::app_bar_metric(ui, "stations", "12", None);
+            let _products = panels::app_bar_metric(ui, "products", "34", None);
         });
         let text = readable(&update);
 
@@ -474,6 +521,87 @@ mod tests {
             assert!(
                 text.contains(expected),
                 "the bar never exposes {expected:?}; a caption or its value is decoration only"
+            );
+        }
+    }
+
+    /// Metric stacks in a right-to-left bar must remain separate columns.
+    ///
+    /// `Ui::vertical` is greedy inside a right-to-left row: the first metric
+    /// used to claim the entire remaining width, paint at the far left, and
+    /// squeeze the other captions into overlapping single letters. Text still
+    /// reached AccessKit, so the accessibility-only test above could not see
+    /// the physical defect.
+    #[test]
+    fn application_bar_metrics_allocate_three_distinct_columns() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+
+        for scale in [1.0_f32, 1.25, 1.5] {
+            ctx.set_pixels_per_point(scale);
+            let mut columns = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1_200.0, chrome::APP_BAR_H),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let _output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.allocate_space(egui::vec2(180.0, 1.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    columns = vec![
+                                        panels::app_bar_metric(ui, "replay", "T+00.00 s", None),
+                                        panels::app_bar_metric(ui, "products", "10", None),
+                                        panels::app_bar_metric(ui, "stations", "8", None),
+                                    ];
+                                },
+                            );
+                        });
+                    });
+                });
+            }
+
+            assert_eq!(columns.len(), 3);
+            for column in &columns {
+                assert!(
+                    column.width() <= 82.01,
+                    "a metric greedily claimed {:.1} points (more than its 82-point bound) at UI scale {scale}",
+                    column.width()
+                );
+                assert!(
+                    column.height() <= 30.01 && column.height() < chrome::APP_BAR_H,
+                    "a metric exceeds the compact bar at UI scale {scale}: {column:?}"
+                );
+            }
+            for pair in columns.windows(2) {
+                assert!(
+                    pair[1].right() <= pair[0].left(),
+                    "metric columns overlap at UI scale {scale}: {columns:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn side_column_collapse_and_restore_are_named() {
+        let update = tree_of(|ui| {
+            let _collapse = panels::side_column_toggle(ui, true);
+            let _restore = panels::side_column_toggle(ui, false);
+        });
+        let names = labels(&update);
+        for expected in ["collapse layers and inspector", "show layers and inspector"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.to_lowercase().contains(expected)),
+                "the sidebar toggle omits {expected:?}: {names:?}"
             );
         }
     }
@@ -498,7 +626,7 @@ mod tests {
         let update = tree_of(|ui| panels::unplaced_products_status(ui, detections, picks));
         let text = readable(&update);
         assert!(
-            text.contains("not on map"),
+            text.contains("unplaced"),
             "the map holds unplaceable products and says nothing"
         );
         assert!(
@@ -510,7 +638,7 @@ mod tests {
         // statement about this session rather than permanent chrome.
         let quiet = tree_of(|ui| panels::unplaced_products_status(ui, 0, 0));
         assert!(
-            !readable(&quiet).contains("not on map"),
+            !readable(&quiet).contains("unplaced"),
             "the map claims unplaced products when it holds none"
         );
     }

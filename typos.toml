@@ -3,6 +3,9 @@ extend-exclude = [
   "Cargo.lock",
   "internal/",
   "target/",
+  # Binary P6 image fixtures are integrity-checked against their SHA-256
+  # manifest; treating arbitrary RGB bytes as prose creates false positives.
+  "tests/fixtures/console-golden/**/*.ppm",
 ]
 
 [default.extend-words]

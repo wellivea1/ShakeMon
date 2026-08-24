@@ -64,6 +64,12 @@ impl Default for FieldOptions {
     }
 }
 
+/// Opacity of the scalar field over cartographic context.
+///
+/// The field remains the dominant surface, but it must not erase the coastline,
+/// boundary, and place geometry that locates that surface. The same alpha is
+/// used in the deterministic rasterizer and the native painter.
+pub const FIELD_ALPHA: f32 = 0.80;
 /// Hatch pitch for the extrapolation family, in pixels.
 ///
 /// Chosen after rendering rather than on paper. At the specification's original
@@ -71,16 +77,16 @@ impl Default for FieldOptions {
 /// two crossing families roughly four pixels apart, which filled the cell and
 /// destroyed the field colour underneath. Hatching has to say "this cell is
 /// qualified", not obliterate the value it qualifies.
-pub const EXTRAPOLATION_PITCH: f32 = 10.0;
+pub const EXTRAPOLATION_PITCH: f32 = 14.0;
 /// Hatch pitch for the staleness family, in pixels.
 ///
 /// Deliberately not equal to the extrapolation pitch, so the two families beat
 /// against each other rather than aligning into a single denser grid.
-pub const STALENESS_PITCH: f32 = 9.0;
+pub const STALENESS_PITCH: f32 = 13.0;
 /// Opacity of the extrapolation hatch.
-pub const EXTRAPOLATION_ALPHA: f32 = 0.30;
+pub const EXTRAPOLATION_ALPHA: f32 = 0.18;
 /// Opacity of the staleness hatch.
-pub const STALENESS_ALPHA: f32 = 0.32;
+pub const STALENESS_ALPHA: f32 = 0.20;
 /// Chroma removed from a stale cell.
 ///
 /// Reduced from the specification's original 0.7: staleness is already carried
@@ -103,9 +109,12 @@ pub fn push_ground_motion_grid(
     options: &FieldOptions,
 ) {
     let (cell_width, cell_height) = projection.cell_size(&grid.grid);
-    // A half-pixel overlap prevents a seam between adjacent cells.
-    let width = cell_width + 0.5;
-    let height = cell_height + 0.5;
+    // Adjacent cells share their exact edge. The rasterizer samples pixel
+    // centres and the native painter follows the same half-open rectangle
+    // convention, so an overlap would composite translucent cells twice and
+    // manufacture a dark grid that the product did not contain.
+    let width = cell_width;
+    let height = cell_height;
 
     for row in 0..grid.grid.rows() {
         for column in 0..grid.grid.columns() {
@@ -143,7 +152,7 @@ pub fn push_ground_motion_grid(
                 width,
                 height,
                 colour,
-                alpha: 1.0,
+                alpha: FIELD_ALPHA,
             });
 
             if options.show_extrapolation && grid.extrapolated.get(index).copied().unwrap_or(false)
@@ -327,6 +336,51 @@ mod tests {
             .filter(|command| matches!(command, Command::Hatch { .. }))
             .count();
         assert_eq!(hatches, 1);
+    }
+
+    #[test]
+    fn field_cells_preserve_the_context_beneath_them() {
+        let product = motion_grid(ProductKind::SourcePrediction, vec![10.0; 16]);
+        let mut scene = blank();
+        push_ground_motion_grid(
+            &mut scene,
+            &projection(),
+            &product,
+            Measure::Pga,
+            &FieldOptions::default(),
+        );
+
+        match scene.commands().first() {
+            Some(Command::FilledRect { alpha, .. }) => {
+                assert_eq!(*alpha, FIELD_ALPHA);
+                assert!(*alpha < 1.0, "an opaque field would erase map context");
+                assert!(
+                    *alpha >= 0.75,
+                    "the scientific surface must remain dominant"
+                );
+            }
+            other => unreachable!("expected a field cell first, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn equal_translucent_cells_do_not_manufacture_boundary_lines() {
+        let product = motion_grid(ProductKind::SourcePrediction, vec![10.0; 16]);
+        let mut scene = blank();
+        push_ground_motion_grid(
+            &mut scene,
+            &projection(),
+            &product,
+            Measure::Pga,
+            &FieldOptions::default(),
+        );
+        let frame = crate::raster::rasterize(&scene);
+        let interior = frame.pixel(99, 50).expect("inside the first cell");
+        let shared_edge = frame.pixel(100, 50).expect("inside the second cell");
+        assert_eq!(
+            shared_edge, interior,
+            "a shared edge must not receive the field alpha twice"
+        );
     }
 
     #[test]

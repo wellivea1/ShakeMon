@@ -27,10 +27,10 @@
     "context_on": {
       "effective_zoom_milli": 3909,
       "eligible_labels": 6,
-      "frame_digest_fnv1a64": "a9dea9965e423f36",
+      "frame_digest_fnv1a64": "bd42117a0d79396a",
       "label_layout_sha256": "a90a7ea779264179fbc04341851e04ce2cbfc1432685bf3801ef51280bebbeb1",
       "ppm_bytes": 460815,
-      "ppm_sha256": "8936c1f695fabcc373e898f0cec5f651e9f7f5a0cc86811e92893cb55d00068f",
+      "ppm_sha256": "fbd5a879ba82cad1b63c29afeb4b6e565e66cebe5f074c3015b4f39dea4f8323",
       "render_commands": 528,
       "visible_geometry_parts": 12,
       "visible_labels": 4

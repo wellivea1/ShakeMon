@@ -380,20 +380,25 @@ pub fn wide_ramp(ui: &mut Ui, swatch: &Swatch, domain: Option<&Domain>) {
     );
 
     if let Some(domain) = domain {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(number(domain.low))
-                    .font(FontId::new(10.0, FontFamily::Monospace))
-                    .color(paint(neutral::TEXT_SECONDARY)),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 14.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
                 ui.label(
-                    RichText::new(format!("{} {}", number(domain.high), domain.units))
+                    RichText::new(number(domain.low))
                         .font(FontId::new(10.0, FontFamily::Monospace))
                         .color(paint(neutral::TEXT_SECONDARY)),
                 );
-            });
-        });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{} {}", number(domain.high), domain.units))
+                            .font(FontId::new(10.0, FontFamily::Monospace))
+                            .color(paint(neutral::TEXT_SECONDARY)),
+                    );
+                });
+            },
+        );
     }
 }
 
