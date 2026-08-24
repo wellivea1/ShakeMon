@@ -236,6 +236,7 @@ struct EventRichIntervalResult {
     end_exclusive_utc: UtcTimestamp,
     selection_rule: &'static str,
     object_inputs: Vec<EventRichObjectInputSummary>,
+    observed_phase_nanos_by_stream: BTreeMap<String, i64>,
     stations: BTreeMap<String, StationStageOneSummary>,
     replay: CoverageWatermarkReplaySummary,
 }
@@ -274,6 +275,7 @@ struct EventRichStageOneResult {
     frozen_edge_rule: &'static str,
     intervals: Vec<EventRichIntervalResult>,
     stream_registrations: Vec<StreamRegistrationSummary>,
+    stream_registration_observation_note: &'static str,
     comparison: ComparisonContract,
     all_run_stations_meet_floor: bool,
     stage_two_authorized: bool,
@@ -462,6 +464,10 @@ fn build_stage_one(arguments: impl Iterator<Item = String>) -> Result<Vec<u8>, B
         frozen_edge_rule: EDGE_RULE,
         intervals: interval_results,
         stream_registrations,
+        stream_registration_observation_note: concat!(
+            "stream_registrations retains the first registered interval's observed phase; ",
+            "each interval's observed_phase_nanos_by_stream is the complete observation set"
+        ),
         comparison,
         all_run_stations_meet_floor,
         stage_two_authorized: false,
@@ -637,6 +643,7 @@ fn execute_interval(
     let mut all_records = Vec::new();
     let mut object_inputs = Vec::new();
     let mut registrations = Vec::new();
+    let mut observed_phase_nanos_by_stream = BTreeMap::new();
     for station_id in &context.selected_run.station_order {
         let station = configured_station(context.configuration, station_id)?;
         let snapshot = context
@@ -690,11 +697,23 @@ fn execute_interval(
         }
         freeze_station_registry(&mut station_registrations, station.phase_nanos)?;
         for registration in &station_registrations {
+            if observed_phase_nanos_by_stream
+                .insert(
+                    registration.summary.fdsn.clone(),
+                    registration.summary.observed_phase_nanos,
+                )
+                .is_some()
+            {
+                return Err("interval repeated one stream phase observation".into());
+            }
             if let Some(stable) = stable_registrations.get(&registration.summary.fdsn) {
-                if stable != &registration.summary {
+                let differences =
+                    static_registration_difference_fields(stable, &registration.summary);
+                if !differences.is_empty() {
                     return Err(format!(
-                        "stream {} changed registration between replay intervals",
-                        registration.summary.fdsn
+                        "stream {} changed static registration fields between replay intervals: {}",
+                        registration.summary.fdsn,
+                        differences.join(", ")
                     )
                     .into());
                 }
@@ -756,6 +775,23 @@ fn execute_interval(
     if stations.keys().cloned().collect::<BTreeSet<_>>() != expected_groups {
         return Err("interval replay station groups disagree with the registered run".into());
     }
+    let expected_streams = context
+        .selected_run
+        .station_order
+        .iter()
+        .map(|station_id| configured_station(context.configuration, station_id))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flat_map(|station| station.streams.iter().map(|stream| stream.fdsn.clone()))
+        .collect::<BTreeSet<_>>();
+    if observed_phase_nanos_by_stream
+        .keys()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        != expected_streams
+    {
+        return Err("interval phase observations disagree with the registered streams".into());
+    }
     Ok(EventRichIntervalResult {
         interval_id: interval.interval_id.clone(),
         start_utc: UtcTimestamp::from_unix_nanos(interval.start_unix_nanos)?,
@@ -766,9 +802,58 @@ fn execute_interval(
             "denominators use only detector windows fully inside that interval"
         ),
         object_inputs,
+        observed_phase_nanos_by_stream,
         stations,
         replay: execution.summary().clone(),
     })
+}
+
+fn static_registration_difference_fields(
+    stable: &StreamRegistrationSummary,
+    observed: &StreamRegistrationSummary,
+) -> Vec<&'static str> {
+    [
+        ("fdsn", stable.fdsn != observed.fdsn),
+        ("group", stable.group != observed.group),
+        ("role", stable.role != observed.role),
+        (
+            "metadata_snapshot_sha256",
+            stable.metadata_snapshot_sha256 != observed.metadata_snapshot_sha256,
+        ),
+        (
+            "metadata_epoch_sha256",
+            stable.metadata_epoch_sha256 != observed.metadata_epoch_sha256,
+        ),
+        (
+            "response_sha256",
+            stable.response_sha256 != observed.response_sha256,
+        ),
+        (
+            "physical_unit",
+            stable.physical_unit != observed.physical_unit,
+        ),
+        (
+            "sample_rate_hz",
+            stable.sample_rate_hz != observed.sample_rate_hz,
+        ),
+        ("phase_nanos", stable.phase_nanos != observed.phase_nanos),
+        ("timing_basis", stable.timing_basis != observed.timing_basis),
+        (
+            "timing_quantum_nanos",
+            stable.timing_quantum_nanos != observed.timing_quantum_nanos,
+        ),
+        (
+            "azimuth_degrees",
+            stable.azimuth_degrees.to_bits() != observed.azimuth_degrees.to_bits(),
+        ),
+        (
+            "dip_degrees",
+            stable.dip_degrees.to_bits() != observed.dip_degrees.to_bits(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, changed)| changed.then_some(field))
+    .collect()
 }
 
 fn select_and_normalize_object(
@@ -920,6 +1005,7 @@ fn build_comparison_contract(
     for station_id in &selected_run.station_order {
         let configured = configured_station(configuration, station_id)?;
         let mut station_summaries = Vec::new();
+        let mut phase_observations = Vec::new();
         let mut replay_groups = Vec::new();
         let mut scientific_hashes = Vec::new();
         let mut remaining_candidate_valid_samples = 0_u64;
@@ -935,6 +1021,19 @@ fn build_comparison_contract(
                 .find(|group| group.group == configured.group)
                 .ok_or("interval omitted a registered replay group")?;
             station_summaries.push((interval.interval_id.as_str(), station));
+            let interval_phases = configured
+                .streams
+                .iter()
+                .map(|stream| {
+                    interval
+                        .observed_phase_nanos_by_stream
+                        .get(&stream.fdsn)
+                        .copied()
+                        .map(|phase| (stream.fdsn.as_str(), phase))
+                        .ok_or("interval omitted a registered stream phase observation")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            phase_observations.push((interval.interval_id.as_str(), interval_phases));
             replay_groups.push((interval.interval_id.as_str(), replay_group));
             scientific_hashes.push((
                 interval.interval_id.as_str(),
@@ -945,8 +1044,8 @@ fn build_comparison_contract(
                 .ok_or("candidate sample counter overflow")?;
         }
         let station_summary_sha256 = event_hash(
-            b"eew-gate-a-event-rich-station-summaries-v1\0",
-            &station_summaries,
+            b"eew-gate-a-event-rich-station-summaries-v2\0",
+            &(&station_summaries, &phase_observations),
         )?;
         let replay_group_summary_sha256 =
             event_hash(b"eew-gate-a-event-rich-replay-groups-v1\0", &replay_groups)?;
@@ -1825,6 +1924,7 @@ mod tests {
     fn synthetic_waveform(
         stream: &ConfiguredStream,
         interval_day: u16,
+        phase_nanos: u32,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let identity = parse_fdsn(&stream.fdsn)?;
         let mut bytes = Vec::new();
@@ -1858,7 +1958,7 @@ mod tests {
                     hour,
                     minute,
                     second,
-                    nanosecond: 0,
+                    nanosecond: phase_nanos,
                 })
                 .with_sample_rate(100.0)
                 .with_encoding(EncodingFormat::Int32)
@@ -1923,7 +2023,7 @@ mod tests {
                 let mut objects = Vec::new();
                 for (index, interval) in synthetic_intervals.iter().enumerate() {
                     let interval_day = u16::try_from(10 + index)?;
-                    let waveform = synthetic_waveform(stream, interval_day)?;
+                    let waveform = synthetic_waveform(stream, interval_day, u32::try_from(index)?)?;
                     let key = format!("{base_key}-{}.ms", interval.interval_id);
                     let content_sha256 = sha256_hex(&waveform);
                     receipt_objects.push(write_synthetic_object(&object_root, &key, &waveform)?);
@@ -2168,7 +2268,14 @@ mod tests {
                 .as_array()
                 .ok_or("synthetic result intervals are not an array")?;
             assert_eq!(intervals.len(), 2);
-            for interval in intervals {
+            for (interval_index, interval) in intervals.iter().enumerate() {
+                for phase in interval["observed_phase_nanos_by_stream"]
+                    .as_object()
+                    .ok_or("synthetic phase observations are not an object")?
+                    .values()
+                {
+                    assert_eq!(phase.as_i64(), Some(i64::try_from(interval_index)?));
+                }
                 for object in interval["object_inputs"]
                     .as_array()
                     .ok_or("synthetic result object inputs are not an array")?
