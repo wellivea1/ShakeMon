@@ -629,8 +629,8 @@ mod tests {
             assert_eq!(columns.len(), 3);
             for column in &columns {
                 assert!(
-                    column.width() <= 82.01,
-                    "a metric greedily claimed {:.1} points (more than its 82-point bound) at UI scale {scale}",
+                    column.width() <= 72.01,
+                    "a metric greedily claimed {:.1} points (more than its 72-point bound) at UI scale {scale}",
                     column.width()
                 );
                 assert!(

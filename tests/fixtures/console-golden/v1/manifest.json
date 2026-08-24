@@ -11,31 +11,31 @@
   "frames": {
     "all-t01.0.ppm": {
       "bytes": 192015,
-      "sha256": "137f277c4f19a0e11b81274eba72a6dfcd05e9e766ba38b327289eb4d77c74ae"
+      "sha256": "50fd3d5d3573a77445f95842407ec0d953bb7af882696d1518a9172e843ad8e9"
     },
     "all-t03.0.ppm": {
       "bytes": 192015,
-      "sha256": "ffe8bb67fd24606dfb1e547fad243392f8067278dda34895b691cb7b7735eccb"
+      "sha256": "74b1aaaaa012a4ab39b4eeee450527557cbb8a0482c948fae411d6f84c2cf30f"
     },
     "all-t05.0.ppm": {
       "bytes": 192015,
-      "sha256": "ec5ca56b36da526e580401cde0e4edd7959fa357409ece6215b05af380ac7f51"
+      "sha256": "be5010823f85b65a04960347b1275d92d41085e0ed7b7a9252328fd7d4a5bf8a"
     },
     "all-t07.5-desaturated.ppm": {
       "bytes": 192015,
-      "sha256": "a843c6c3bbf32f0be7ef9171f2a4ae787d3d00bb759a94e80f29c237da608c6d"
+      "sha256": "48116c7f520cf812c450bcc189d975d91d9ec2ae3eb5bf789ac79880d8b38006"
     },
     "all-t07.5.ppm": {
       "bytes": 192015,
-      "sha256": "90a4960a57cfff82d8d116d230bd838f24a390acf3511bb66c2c3503757e8027"
+      "sha256": "813069fb60fda3e5820f29a0abf512a5cd856cb47f30bd15b316718eb227c659"
     },
     "all-t20.0.ppm": {
       "bytes": 192015,
-      "sha256": "7d0973ac3ea9e6e95c6cf3f137a86f90bb7ee4588fbe16fec9399b00bafb14fe"
+      "sha256": "b3f891231abd0d2a16aeabd166c702f20bf0d73b7b3068a77d2d48b121bf5d93"
     },
     "field-only-t07.5.ppm": {
       "bytes": 192015,
-      "sha256": "4b5198f8107308801ae580728c76fe769a182373a40de7de82fbe931bce7b7ba"
+      "sha256": "516a1c59ec0fac8392d5714d8c0b6f84750dec48943b98791adf72526354d47a"
     },
     "fronts-only-t07.5.ppm": {
       "bytes": 192015,
@@ -43,7 +43,7 @@
     },
     "observation-updated-t07.5.ppm": {
       "bytes": 192015,
-      "sha256": "2f5fbb82107b99e875fb8b9cc349d4c7696e7976436bbc6733c65dcbf2b6bc3f"
+      "sha256": "02e830487852757ebdd956dc60ef81d8b1f5d9204424e9ef8f5f6d7901a80089"
     }
   },
   "interpretation": "deterministic renderings of a project-authored synthetic scenario; establishes display regression only",

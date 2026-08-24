@@ -128,10 +128,9 @@ pub mod chrome {
     pub const DISCLAIMER_H: f32 = 22.0;
     /// Application bar height.
     ///
-    /// A compact two-line identity and standing-metric row. Forty points keeps
-    /// both lines intact while returning twelve points to the map; persistent
-    /// chrome should not dominate the scientific surface it describes.
-    pub const APP_BAR_H: f32 = 40.0;
+    /// A compact two-line identity and standing-metric row. Thirty-four points
+    /// keep both lines intact while leaving the scientific surface dominant.
+    pub const APP_BAR_H: f32 = 34.0;
     /// Timeline and transport bar height.
     pub const TIMELINE_H: f32 = 96.0;
     /// Preferred status rail width.
@@ -144,8 +143,8 @@ pub mod chrome {
     pub const INSPECTOR_W: f32 = 336.0;
     /// Minimum inspector width before it collapses.
     pub const INSPECTOR_MIN_W: f32 = 280.0;
-    /// Visible restore rail when the inspector/layer column is collapsed.
-    pub const INSPECTOR_COLLAPSED_W: f32 = 36.0;
+    /// Visible, labelled restore rail when the inspector/layer column is collapsed.
+    pub const INSPECTOR_COLLAPSED_W: f32 = 76.0;
     /// Minimum map width, section 3.1.
     pub const MAP_MIN_W: f32 = 640.0;
     /// Minimum map height, section 3.1.

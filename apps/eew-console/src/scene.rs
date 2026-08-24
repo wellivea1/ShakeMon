@@ -46,6 +46,38 @@ pub struct SceneOptions<'a> {
     pub selected_site_id: Option<&'a str>,
 }
 
+/// Scientific geometry split around the cartographic-detail paint pass.
+///
+/// `surface` contains the graticule and scalar field. `marks` contains every
+/// higher-priority scientific or selection mark. Keeping the split explicit
+/// lets the native client restore muted coastlines and place labels over the
+/// field without ever putting them over rupture, fronts, stations, or pins.
+pub struct ScientificLayers {
+    surface: Scene,
+    marks: Scene,
+}
+
+impl ScientificLayers {
+    /// Graticule and scalar field, below cartographic linework.
+    #[must_use]
+    pub const fn surface(&self) -> &Scene {
+        &self.surface
+    }
+
+    /// Rupture, arrival, station, site, selection, and scale geometry.
+    #[must_use]
+    pub const fn marks(&self) -> &Scene {
+        &self.marks
+    }
+
+    fn into_scene(mut self) -> Scene {
+        for command in self.marks.commands() {
+            self.surface.push(command.clone());
+        }
+        self.surface
+    }
+}
+
 /// Converts a viewport dimension into a whole pixel count.
 ///
 /// Clamped to a window-sized range, so a degenerate or absurd layout produces a
@@ -178,7 +210,28 @@ pub fn build(
     clock_s: f64,
     options: SceneOptions<'_>,
 ) -> Scene {
-    let mut scene = Scene::new(
+    build_layers(projected, camera, viewport, clock_s, options).into_scene()
+}
+
+/// Builds the two scientific paint groups around cartographic detail.
+///
+/// This is presentation-only partitioning of one unchanged command order. The
+/// combined [`build`] output remains equivalent for deterministic raster tests
+/// and non-context surfaces.
+#[must_use]
+pub fn build_layers(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+    viewport: Rect,
+    clock_s: f64,
+    options: SceneOptions<'_>,
+) -> ScientificLayers {
+    let mut surface = Scene::new(
+        pixels(viewport.width),
+        pixels(viewport.height),
+        neutral::CANVAS,
+    );
+    let mut marks = Scene::new(
         pixels(viewport.width),
         pixels(viewport.height),
         neutral::CANVAS,
@@ -187,10 +240,10 @@ pub fn build(
     // the console has been told nothing, and drawing a placeholder map would
     // be showing an extent nobody published.
     let Some(grid) = projected.grid() else {
-        return scene;
+        return ScientificLayers { surface, marks };
     };
     let Some(projection) = map_projection(projected, camera) else {
-        return scene;
+        return ScientificLayers { surface, marks };
     };
 
     // The graticule sits below the translucent field. This keeps the reference
@@ -198,13 +251,13 @@ pub fn build(
     // station geometry. Labels and the scale bar remain map chrome above the
     // scientific layers.
     if options.layers.is_on(Layer::Graticule) {
-        push_graticule(&mut scene, &projection, grid);
+        push_graticule(&mut surface, &projection, grid);
     }
     if options.layers.is_on(Layer::Field)
         && let Some(motion) = projected.dominant_motion()
     {
         push_ground_motion_grid(
-            &mut scene,
+            &mut surface,
             &projection,
             motion,
             options.measure,
@@ -224,23 +277,23 @@ pub fn build(
         // S before P, so the nearer front draws over the farther band.
         for phase in [Phase::S, Phase::P] {
             if let Some(field) = field_for(phase) {
-                push_arrival_band(&mut scene, &projection, field, clock_s);
+                push_arrival_band(&mut marks, &projection, field, clock_s);
             }
         }
     }
     if options.layers.is_on(Layer::Rupture) {
-        push_rupture(&mut scene, &projection, projected.patches(), clock_s);
+        push_rupture(&mut marks, &projection, projected.patches(), clock_s);
     }
     for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
         if options.layers.is_on(layer)
             && let Some(field) = field_for(phase)
         {
-            push_arrival_front(&mut scene, &projection, field, clock_s);
+            push_arrival_front(&mut marks, &projection, field, clock_s);
         }
     }
     if options.layers.is_on(Layer::Stations) {
         push_stations(
-            &mut scene,
+            &mut marks,
             &projection,
             projected.stations(),
             Some(options.measure),
@@ -248,7 +301,7 @@ pub fn build(
     }
     for site in projected.sites() {
         push_site_marker(
-            &mut scene,
+            &mut marks,
             &projection,
             site.payload.latitude_degrees,
             site.payload.longitude_degrees,
@@ -260,14 +313,14 @@ pub fn build(
     // chose, and hiding it behind a layer toggle would let the inspector report
     // a cell with nothing on the map pointing at it.
     if let Some((row, column)) = options.pinned {
-        push_pin(&mut scene, &projection, grid, row, column);
+        push_pin(&mut marks, &projection, grid, row, column);
     }
     if options.layers.is_on(Layer::Graticule) {
         // Last, and in a corner: the bar states the map's scale and must never
         // be the thing a data mark happens to cover.
-        push_scale_bar(&mut scene, &projection);
+        push_scale_bar(&mut marks, &projection);
     }
-    scene
+    ScientificLayers { surface, marks }
 }
 
 /// Builds a fitted scene for secondary surfaces and deterministic tests.
@@ -390,8 +443,8 @@ pub fn context_label_avoidance(
 #[cfg(test)]
 mod tests {
     use super::{
-        CameraError, SceneOptions, build, camera_status_text_with_context, fitted_camera,
-        map_projection, pixels, scale_bar, site_at,
+        CameraError, SceneOptions, build, build_layers, camera_status_text_with_context,
+        fitted_camera, map_projection, pixels, scale_bar, site_at,
     };
     use crate::projection::{Projected, bundled_for_tests, bundled_with_site_for_tests};
     use eew_viz::{
@@ -503,6 +556,52 @@ mod tests {
         assert!(
             first_graticule < first_field,
             "field cells must veil the graticule instead of the grid competing above them"
+        );
+    }
+
+    #[test]
+    fn split_paint_groups_preserve_order_and_keep_priority_marks_above_context() {
+        let projected = bundled_for_tests();
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0)
+            .expect("supported camera")
+            .expect("bundled geography");
+        let layers = LayerSet::default();
+        let options = SceneOptions {
+            measure: Measure::Pga,
+            layers: &layers,
+            pinned: None,
+            selected_site_id: None,
+        };
+        let split = build_layers(&projected, Some(&camera), viewport, 40.0, options);
+
+        assert!(split.surface().commands().iter().any(|command| {
+            matches!(command, Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA)
+        }));
+        assert!(!split.marks().commands().iter().any(|command| {
+            matches!(command, Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA)
+        }));
+        assert!(
+            split
+                .marks()
+                .commands()
+                .iter()
+                .any(|command| matches!(command, Command::Disc { .. })),
+            "stations must stay in the priority-mark pass"
+        );
+
+        let recombined: Vec<Command> = split
+            .surface()
+            .commands()
+            .iter()
+            .chain(split.marks().commands())
+            .cloned()
+            .collect();
+        let legacy = build(&projected, Some(&camera), viewport, 40.0, options);
+        assert_eq!(
+            legacy.commands(),
+            recombined,
+            "partitioning must not change the scientific command order"
         );
     }
 

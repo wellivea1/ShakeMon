@@ -777,7 +777,10 @@ impl Console {
             recovery_requested: false,
             view: View::Map,
             tab: SideTab::Layers,
-            inspector_visible: true,
+            // Start with supporting detail collapsed so the scientific map
+            // owns the first frame. The labelled edge tab and keyboard binding
+            // keep layers, legend, sites, and inspection one action away.
+            inspector_visible: false,
             shortcuts_visible: false,
             layers: LayerSet::default(),
             measure: Measure::Pga,
@@ -1510,14 +1513,14 @@ impl Console {
                             &eew_viz::format::replay_clock(self.clock_s()),
                             None,
                         );
-                        ui.add_space(rhythm::SECTION_GAP);
+                        ui.add_space(rhythm::CONTROL_GAP);
                         let _product_metric = panels::app_bar_metric(
                             ui,
                             "products",
                             &self.backend.products.len().to_string(),
                             None,
                         );
-                        ui.add_space(rhythm::SECTION_GAP);
+                        ui.add_space(rhythm::CONTROL_GAP);
                         let _station_metric = panels::app_bar_metric(
                             ui,
                             "stations",
@@ -2137,7 +2140,7 @@ impl Console {
             }
         }
 
-        let scientific_scene = scene::build(
+        let scientific_layers = scene::build_layers(
             &self.projected,
             self.map_camera.as_ref(),
             self.map_viewport,
@@ -2152,8 +2155,10 @@ impl Console {
                     .map(eew_protocol::OpaqueId::as_str),
             },
         );
-        let rendered_context =
-            self.rendered_context(scientific_scene.width(), scientific_scene.height());
+        let rendered_context = self.rendered_context(
+            scientific_layers.surface().width(),
+            scientific_layers.surface().height(),
+        );
         let camera_text = scene::camera_status_text_with_context(
             &self.projected,
             self.map_camera.as_ref(),
@@ -2170,10 +2175,14 @@ impl Console {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
         });
         if let Some(context) = rendered_context.as_deref() {
-            paint::paint_scene(ui.painter(), context.scene());
+            paint::paint_context_base(ui.painter(), context.scene());
+        }
+        paint::paint_scene(ui.painter(), scientific_layers.surface());
+        if let Some(context) = rendered_context.as_deref() {
+            paint::paint_context_detail(ui.painter(), context.scene());
             paint::paint_context_labels(ui.painter(), context.labels());
         }
-        paint::paint_scene(ui.painter(), &scientific_scene);
+        paint::paint_scene(ui.painter(), scientific_layers.marks());
 
         // An empty canvas and a canvas with nothing on it look identical, and
         // they mean opposite things: one is a backend that has published no
