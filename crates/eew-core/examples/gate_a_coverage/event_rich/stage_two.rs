@@ -28,8 +28,8 @@ use super::{
     validate_value_free_json, verify_event_rich_receipt, write_result_to_path,
 };
 
-pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/2";
-const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/2";
+pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/3";
+const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/3";
 pub(super) const MAX_STAGE_TWO_BYTES: usize = 256 * 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -39,14 +39,6 @@ struct StageTwoStreamDesign {
     response_correction_basis: CausalResponseCorrectionBasis,
     resampling_config: CausalResamplingConfig,
     resampling_design: CausalResamplingDesignSummary,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-struct StageTwoStreamExecutionBasis {
-    fdsn: String,
-    output_grid_phase_nanos: i64,
-    timing_precision_basis: TimingPrecisionBasis,
-    timing_quantum_nanos: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,6 +56,9 @@ struct StageTwoChannelValues {
     validity: Option<CausalResamplingValidity>,
     output_start_utc: Option<UtcTimestamp>,
     output_end_exclusive_utc: Option<UtcTimestamp>,
+    output_grid_phase_nanos: Option<i64>,
+    timing_precision_basis: TimingPrecisionBasis,
+    timing_quantum_nanos: u64,
     values: Option<Vec<f64>>,
 }
 
@@ -96,7 +91,6 @@ struct StageTwoProductionFrame {
 struct StageTwoIntervalProduction {
     interval_id: String,
     stage_one_summary: EventRichIntervalResult,
-    stream_execution_bases: Vec<StageTwoStreamExecutionBasis>,
     frames: Vec<StageTwoProductionFrame>,
 }
 
@@ -242,30 +236,16 @@ pub(super) fn build_export(
     let mut stable_registrations = BTreeMap::new();
     let mut stream_designs = BTreeMap::new();
     let mut intervals = Vec::with_capacity(configuration.intervals.len());
-    let expected_streams = selected_stations
-        .iter()
-        .flat_map(|station| station.streams.iter().map(|stream| stream.fdsn.clone()))
-        .collect::<BTreeSet<_>>();
     for interval in &configuration.intervals {
         let executed = execute_interval(&execution_context, interval, &mut stable_registrations)?;
-        let mut interval_execution_bases = BTreeMap::new();
         let frames = executed
             .frames
             .iter()
-            .map(|frame| export_frame(frame, &mut stream_designs, &mut interval_execution_bases))
+            .map(|frame| export_frame(frame, &mut stream_designs))
             .collect::<Result<Vec<_>, _>>()?;
-        if interval_execution_bases
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            != expected_streams
-        {
-            return Err("Stage-2 interval has no exact execution basis for every stream".into());
-        }
         intervals.push(StageTwoIntervalProduction {
             interval_id: interval.interval_id.clone(),
             stage_one_summary: executed.result,
-            stream_execution_bases: interval_execution_bases.into_values().collect(),
             frames,
         });
     }
@@ -293,7 +273,7 @@ pub(super) fn build_export(
         return Err("Stage-2 production rerun no longer meets the frozen sample floor".into());
     }
     let deterministic_summary_sha256 = event_hash(
-        b"eew-gate-a-event-rich-stage-2-production-v2\0",
+        b"eew-gate-a-event-rich-stage-2-production-v3\0",
         &(
             &configuration_sha256,
             expected_evaluation_sha256,
@@ -505,7 +485,6 @@ fn verify_stage_one_authorization(
 fn export_frame(
     frame: &DetectorInputFrame,
     stream_designs: &mut BTreeMap<String, StageTwoStreamDesign>,
-    interval_execution_bases: &mut BTreeMap<String, StageTwoStreamExecutionBasis>,
 ) -> Result<StageTwoProductionFrame, Box<dyn Error>> {
     let component = frame.component_window().summary();
     let group = group_label(&component.group);
@@ -516,23 +495,6 @@ fn export_frame(
         .map(|channel| {
             let summary = channel.summary();
             let fdsn = registered_fdsn(&summary.canonical_source)?;
-            if let Some(output_grid_phase_nanos) = summary.output_grid_phase_nanos {
-                let execution_basis = StageTwoStreamExecutionBasis {
-                    fdsn: fdsn.clone(),
-                    output_grid_phase_nanos,
-                    timing_precision_basis: summary.timing_precision_basis,
-                    timing_quantum_nanos: summary.timing_quantum_nanos,
-                };
-                if let Some(existing) = interval_execution_bases.get(&fdsn) {
-                    if existing != &execution_basis {
-                        return Err(
-                            "Stage-2 stream execution basis changed within an interval".into()
-                        );
-                    }
-                } else {
-                    interval_execution_bases.insert(fdsn.clone(), execution_basis);
-                }
-            }
             let values = channel.resampled().map(|samples| {
                 if samples.values().iter().any(|value| !value.is_finite()) {
                     return Err("Stage-2 production channel contains a non-finite value");
@@ -565,6 +527,9 @@ fn export_frame(
                 validity: summary.validity.clone(),
                 output_start_utc: summary.output_start_utc,
                 output_end_exclusive_utc: summary.output_end_exclusive_utc,
+                output_grid_phase_nanos: summary.output_grid_phase_nanos,
+                timing_precision_basis: summary.timing_precision_basis,
+                timing_quantum_nanos: summary.timing_quantum_nanos,
                 values,
             })
         })

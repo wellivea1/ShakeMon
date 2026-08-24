@@ -34,11 +34,11 @@ JsonObject = dict[str, Any]
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 
-RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/2"
-EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/2"
-PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/2"
+RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/3"
+EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/3"
+PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/3"
 PRODUCTION_EXPORTER_IDENTITY: Final = (
-    "eew-core/event-rich-gate-a-stage-2-production-export/2"
+    "eew-core/event-rich-gate-a-stage-2-production-export/3"
 )
 CONFIGURATION_SCHEMA: Final = "eew.gate-a-event-rich-run-configuration/1"
 CRITERIA_SCHEMA: Final = "eew.gate-a-stage-2-comparison-configuration/1"
@@ -902,62 +902,6 @@ def _validate_stream_design(stream_design: JsonObject) -> None:
         raise StageTwoError(f"production resampling DC gain changed for {fdsn}")
 
 
-def _interval_execution_bases(
-    production: JsonObject, expected_streams: set[str]
-) -> dict[str, dict[str, JsonObject]]:
-    result: dict[str, dict[str, JsonObject]] = {}
-    precision_quanta = {
-        "mini_seed2_fixed_header": 100_000,
-        "mini_seed2_blockette1001": 1_000,
-        "mini_seed3_nanosecond": 1,
-    }
-    for interval_value in _array(production.get("intervals"), "production intervals"):
-        interval = _object(interval_value, "production interval")
-        interval_id = _string(interval.get("interval_id"), "production interval ID")
-        if interval_id in result:
-            raise StageTwoError(f"production repeats interval {interval_id}")
-        bases: dict[str, JsonObject] = {}
-        for basis_value in _array(
-            interval.get("stream_execution_bases"), "stream execution bases"
-        ):
-            basis = _object(basis_value, "stream execution basis")
-            _require_exact_fields(
-                basis,
-                {
-                    "fdsn",
-                    "output_grid_phase_nanos",
-                    "timing_precision_basis",
-                    "timing_quantum_nanos",
-                },
-                "stream execution basis",
-            )
-            fdsn = _string(basis.get("fdsn"), "execution-basis FDSN")
-            if fdsn in bases:
-                raise StageTwoError(
-                    f"production interval {interval_id} repeats execution basis {fdsn}"
-                )
-            phase_nanos = _integer(
-                basis.get("output_grid_phase_nanos"), "output grid phase"
-            )
-            if not 0 <= phase_nanos < 20_000_000:
-                raise StageTwoError(
-                    f"output grid phase is outside one target period for {fdsn}"
-                )
-            precision = _string(
-                basis.get("timing_precision_basis"), "timing precision basis"
-            )
-            quantum = _integer(basis.get("timing_quantum_nanos"), "timing quantum")
-            if precision_quanta.get(precision) != quantum:
-                raise StageTwoError(f"timing precision and quantum disagree for {fdsn}")
-            bases[fdsn] = basis
-        if set(bases) != expected_streams:
-            raise StageTwoError(
-                f"production interval {interval_id} does not bind every exact stream"
-            )
-        result[interval_id] = bases
-    return result
-
-
 def _sos_rows(full: JsonObject) -> FloatArray:
     rows = []
     for section_value in _array(full.get("sos_sections"), "production SOS sections"):
@@ -1208,11 +1152,41 @@ def _frame_series(
     frame: JsonObject,
 ) -> tuple[dict[str, dict[int, float]], dict[str, dict[int, float]]]:
     channels: dict[str, dict[int, float]] = {}
+    observed_channels: set[str] = set()
+    precision_quanta = {
+        "mini_seed2_fixed_header": 100_000,
+        "mini_seed2_blockette1001": 1_000,
+        "mini_seed3_nanosecond": 1,
+    }
     for channel_value in _array(frame.get("channels"), "production frame channels"):
         channel = _object(channel_value, "production frame channel")
+        fdsn = _string(channel.get("fdsn"), "production channel FDSN")
+        if fdsn in observed_channels:
+            raise StageTwoError(f"production frame repeats channel {fdsn}")
+        observed_channels.add(fdsn)
+        precision = _string(
+            channel.get("timing_precision_basis"), "channel timing precision basis"
+        )
+        quantum = _integer(
+            channel.get("timing_quantum_nanos"), "channel timing quantum"
+        )
+        if precision_quanta.get(precision) != quantum:
+            raise StageTwoError(f"timing precision and quantum disagree for {fdsn}")
+        phase_value = channel.get("output_grid_phase_nanos")
+        phase_nanos = (
+            None
+            if phase_value is None
+            else _integer(phase_value, "channel output grid phase")
+        )
+        if phase_nanos is not None and not 0 <= phase_nanos < 20_000_000:
+            raise StageTwoError(
+                f"output grid phase is outside one target period for {fdsn}"
+            )
         values_value = channel.get("values")
         if values_value is None:
             continue
+        if phase_nanos is None:
+            raise StageTwoError(f"available production channel has no phase for {fdsn}")
         values = np.asarray(
             [
                 _number(value, "production channel value")
@@ -1220,13 +1194,14 @@ def _frame_series(
             ],
             dtype=np.float64,
         )
-        fdsn = _string(channel.get("fdsn"), "production channel FDSN")
-        if fdsn in channels:
-            raise StageTwoError(f"production frame repeats channel {fdsn}")
         start = _utc_nanos(channel.get("output_start_utc"), "channel output start")
         end = _utc_nanos(channel.get("output_end_exclusive_utc"), "channel output end")
         if end - start != len(values) * 20_000_000:
             raise StageTwoError("channel output bounds disagree with its values")
+        if start % 20_000_000 != phase_nanos:
+            raise StageTwoError(
+                f"channel output timestamp and frame phase disagree for {fdsn}"
+            )
         validity = _object(channel.get("validity"), "channel validity")
         valid_from_value = validity.get("valid_from_output_sample_index")
         valid_from = (
@@ -1554,6 +1529,24 @@ def _direction_row(
     )
 
 
+def _select_exact_reference_timestamps(
+    values: FloatArray,
+    start_nanos: int,
+    required_output_timestamps: set[int],
+) -> dict[int, float]:
+    if values.ndim != 1 or not np.isfinite(values).all():
+        raise StageTwoError(
+            "processed reference values must be finite and one-dimensional"
+        )
+    input_period_nanos = 10_000_000
+    return {
+        timestamp: float(value)
+        for index, value in enumerate(values)
+        if (timestamp := start_nanos + index * input_period_nanos)
+        in required_output_timestamps
+    }
+
+
 def _reference_segment(
     waveform_path: Path,
     inventory: Inventory,
@@ -1561,8 +1554,8 @@ def _reference_segment(
     start_nanos: int,
     end_nanos: int,
     output_unit: str,
-    output_phase_nanos: int,
     residual_delay_seconds: float,
+    required_output_timestamps: set[int],
 ) -> tuple[dict[int, float], list[str]]:
     stream = read(str(waveform_path), format="MSEED")
     fields = _obspy_id(fdsn).split(".")
@@ -1613,22 +1606,9 @@ def _reference_segment(
         )
         values = np.asarray(signal.lfilter(anti_alias, [1.0], values), dtype=np.float64)
         start = int(work.stats.starttime.ns)
-        target_period = 20_000_000
-        input_period = 10_000_000
-        offset = (output_phase_nanos - start) % target_period
-        if offset % input_period:
-            raise StageTwoError(
-                f"reference trace {fdsn} cannot reach the exact target grid"
-            )
-        first = offset // input_period
-        decimated = values[first::2]
-        timestamps = (
-            start + first * input_period + np.arange(decimated.size) * target_period
+        segment_values = _select_exact_reference_timestamps(
+            values, start, required_output_timestamps
         )
-        segment_values = {
-            int(timestamp): float(value)
-            for timestamp, value in zip(timestamps, decimated, strict=True)
-        }
         _merge_unique(result, segment_values, f"reference stream {fdsn}")
     return result, retained_warnings
 
@@ -1638,6 +1618,7 @@ def reference_streams(
     configuration: JsonObject,
     receipt: JsonObject,
     object_root: Path,
+    production_by_station: dict[str, ProductionStation],
 ) -> dict[str, ReferenceStream]:
     """Build the independent ObsPy/SciPy reference for every exact stream."""
     receipt_objects = _receipt_objects(receipt)
@@ -1648,7 +1629,6 @@ def reference_streams(
         )
         for value in _array(production.get("stream_designs"), "stream designs")
     }
-    execution_bases = _interval_execution_bases(production, set(designs))
     production_intervals = {
         _string(
             _object(value, "production interval").get("interval_id"), "interval ID"
@@ -1659,6 +1639,9 @@ def reference_streams(
     for station_value in _array(configuration.get("stations"), "configured stations"):
         station = _object(station_value, "configured station")
         station_id = _string(station.get("station_id"), "station ID")
+        production_station = production_by_station.get(station_id)
+        if production_station is None:
+            raise StageTwoError(f"production data omit station {station_id}")
         stationxml_key = _string(station.get("stationxml_key"), "StationXML key")
         stationxml_hash = _string(station.get("stationxml_sha256"), "StationXML hash")
         stationxml_path = _verified_object_path(
@@ -1689,15 +1672,6 @@ def reference_streams(
                 binding = _object(object_value, "configured waveform object")
                 interval_id = _string(
                     binding.get("interval_id"), "waveform interval ID"
-                )
-                interval_bases = execution_bases.get(interval_id)
-                if interval_bases is None or fdsn not in interval_bases:
-                    raise StageTwoError(
-                        f"production execution basis is absent for {fdsn}/{interval_id}"
-                    )
-                output_phase = _integer(
-                    interval_bases[fdsn].get("output_grid_phase_nanos"),
-                    "output grid phase",
                 )
                 key = _string(binding.get("key"), "waveform object key")
                 expected_hash = _string(
@@ -1738,8 +1712,8 @@ def reference_streams(
                     start,
                     end,
                     output_unit,
-                    output_phase,
                     residual_delay,
+                    set(production_station.channels[fdsn]),
                 )
                 _merge_unique(all_values, values, f"reference stream {fdsn}")
                 all_warnings.extend(observed_warnings)
@@ -2627,7 +2601,6 @@ def _validate_lineage(
     ]
     if production_intervals != interval_ids:
         raise StageTwoError("production interval order or membership changed")
-    _interval_execution_bases(production, set(stream_ids))
     design_ids = {
         _string(_object(value, "stream design").get("fdsn"), "design FDSN")
         for value in _array(production.get("stream_designs"), "stream designs")
@@ -2747,7 +2720,7 @@ def _encode_result_with_budget(
         result, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
     result["deterministic_summary_sha256"] = _sha256_bytes(
-        b"eew-gate-a-stage-2-evaluation-v2\0" + canonical
+        b"eew-gate-a-stage-2-evaluation-v3\0" + canonical
     )
     _sanitize_result(result)
     encoded = (
@@ -2818,7 +2791,7 @@ def run(args: argparse.Namespace) -> JsonObject:
     versions = _runtime_versions()
     production = production_station_data(production_export, configuration)
     reference = reference_streams(
-        production_export, configuration, receipt, object_root
+        production_export, configuration, receipt, object_root, production
     )
     response = response_comparisons(
         production_export, configuration, receipt, object_root

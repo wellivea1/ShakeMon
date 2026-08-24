@@ -28,7 +28,7 @@ support that was not, and could not be, type-checked here.
 | `uv run --extra gate-a-stage-two ruff format --check .` | pass, 23 files |
 | `uv run --extra gate-a-stage-two ruff check .` | pass |
 | `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 21 files |
-| `uv run --extra gate-a-stage-two pytest` | pass, 164 tests |
+| `uv run --extra gate-a-stage-two pytest` | pass, 166 tests |
 | Double vector regeneration | byte-identical |
 
 Regeneration was confirmed two independent ways: the canonical hash reported by
@@ -154,7 +154,7 @@ references, and that the inlined payload cannot terminate the script element.
 ### 3.5 EXP-0008 Gate-A Stage-2 implementation
 
 The public offline comparator was validated without opening the registered
-private Stage-2 production values. Its 29 focused synthetic/fault-injection
+private Stage-2 production values. Its 31 focused synthetic/fault-injection
 tests cover:
 
 * exact scalar and three-component time-lag metrics, including sample-floor,
@@ -164,18 +164,18 @@ tests cover:
   claim criteria;
 * strict JSON, hash, path, no-clobber, Git-worktree, aggregate-privacy, atomic
   diagnostic-directory, and combined 256 MiB artifact boundaries;
-* exact production validity suffixes, interval edge reproduction, per-interval
-  execution timing bases, Stage-1 lineage mutation, all three predeclared event
-  reviews, first recovery, and a six-panel private stream/canonical review
-  artifact;
+* exact production validity suffixes, interval edge reproduction, frame-scoped
+  execution timing bases, exact reference selection on production timestamps,
+  Stage-1 lineage mutation, all three predeclared event reviews, first recovery,
+  and a six-panel private stream/canonical review artifact;
 * a synthetic unit evalresp stand-in whose response/corrected-transfer grids
   pass at identity and fail after a deliberate response perturbation.
 
 The paired Rust production exporter also passed all 22 `gate_a_coverage`
 example tests in debug and release profiles. Its Stage-2 fixture retains one
 static correction/resampling design per stream while shifting every stream's
-second-interval output phase by one nanosecond and exporting the two exact
-execution bases independently. Three direct Rust unit tests
+second-interval output phase by one nanosecond and retaining the exact timing
+basis on every exported channel frame. Three direct Rust unit tests
 establish that the admitted StationXML response grid is deterministic,
 normalized at an explicit 1 Hz anchor even when sensitivity is anchored at
 10 Hz, and rejects a changed response-stage hash or non-finite frequency.
