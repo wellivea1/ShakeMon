@@ -34,11 +34,11 @@ JsonObject = dict[str, Any]
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 
-RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/1"
-EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/1"
-PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/1"
+RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/2"
+EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/2"
+PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/2"
 PRODUCTION_EXPORTER_IDENTITY: Final = (
-    "eew-core/event-rich-gate-a-stage-2-production-export/1"
+    "eew-core/event-rich-gate-a-stage-2-production-export/2"
 )
 CONFIGURATION_SCHEMA: Final = "eew.gate-a-event-rich-run-configuration/1"
 CRITERIA_SCHEMA: Final = "eew.gate-a-stage-2-comparison-configuration/1"
@@ -900,13 +900,62 @@ def _validate_stream_design(stream_design: JsonObject) -> None:
     dc_gain = _number(resampling.get("dc_gain"), "resampling DC gain")
     if abs(dc_gain - 1.0) > 1.0e-12:
         raise StageTwoError(f"production resampling DC gain changed for {fdsn}")
-    phase_nanos = _integer(
-        stream_design.get("output_grid_phase_nanos"), "output grid phase"
-    )
-    if not 0 <= phase_nanos < 20_000_000:
-        raise StageTwoError(
-            f"output grid phase is outside one target period for {fdsn}"
-        )
+
+
+def _interval_execution_bases(
+    production: JsonObject, expected_streams: set[str]
+) -> dict[str, dict[str, JsonObject]]:
+    result: dict[str, dict[str, JsonObject]] = {}
+    precision_quanta = {
+        "mini_seed2_fixed_header": 100_000,
+        "mini_seed2_blockette1001": 1_000,
+        "mini_seed3_nanosecond": 1,
+    }
+    for interval_value in _array(production.get("intervals"), "production intervals"):
+        interval = _object(interval_value, "production interval")
+        interval_id = _string(interval.get("interval_id"), "production interval ID")
+        if interval_id in result:
+            raise StageTwoError(f"production repeats interval {interval_id}")
+        bases: dict[str, JsonObject] = {}
+        for basis_value in _array(
+            interval.get("stream_execution_bases"), "stream execution bases"
+        ):
+            basis = _object(basis_value, "stream execution basis")
+            _require_exact_fields(
+                basis,
+                {
+                    "fdsn",
+                    "output_grid_phase_nanos",
+                    "timing_precision_basis",
+                    "timing_quantum_nanos",
+                },
+                "stream execution basis",
+            )
+            fdsn = _string(basis.get("fdsn"), "execution-basis FDSN")
+            if fdsn in bases:
+                raise StageTwoError(
+                    f"production interval {interval_id} repeats execution basis {fdsn}"
+                )
+            phase_nanos = _integer(
+                basis.get("output_grid_phase_nanos"), "output grid phase"
+            )
+            if not 0 <= phase_nanos < 20_000_000:
+                raise StageTwoError(
+                    f"output grid phase is outside one target period for {fdsn}"
+                )
+            precision = _string(
+                basis.get("timing_precision_basis"), "timing precision basis"
+            )
+            quantum = _integer(basis.get("timing_quantum_nanos"), "timing quantum")
+            if precision_quanta.get(precision) != quantum:
+                raise StageTwoError(f"timing precision and quantum disagree for {fdsn}")
+            bases[fdsn] = basis
+        if set(bases) != expected_streams:
+            raise StageTwoError(
+                f"production interval {interval_id} does not bind every exact stream"
+            )
+        result[interval_id] = bases
+    return result
 
 
 def _sos_rows(full: JsonObject) -> FloatArray:
@@ -1599,6 +1648,7 @@ def reference_streams(
         )
         for value in _array(production.get("stream_designs"), "stream designs")
     }
+    execution_bases = _interval_execution_bases(production, set(designs))
     production_intervals = {
         _string(
             _object(value, "production interval").get("interval_id"), "interval ID"
@@ -1630,9 +1680,6 @@ def reference_streams(
             residual_delay = _number(
                 correction.get("known_residual_delay_seconds"), "known residual delay"
             )
-            output_phase = _integer(
-                design.get("output_grid_phase_nanos"), "output grid phase"
-            )
             all_values: dict[int, float] = {}
             all_warnings: list[str] = []
             direction: tuple[float, float, float] | None = None
@@ -1642,6 +1689,15 @@ def reference_streams(
                 binding = _object(object_value, "configured waveform object")
                 interval_id = _string(
                     binding.get("interval_id"), "waveform interval ID"
+                )
+                interval_bases = execution_bases.get(interval_id)
+                if interval_bases is None or fdsn not in interval_bases:
+                    raise StageTwoError(
+                        f"production execution basis is absent for {fdsn}/{interval_id}"
+                    )
+                output_phase = _integer(
+                    interval_bases[fdsn].get("output_grid_phase_nanos"),
+                    "output grid phase",
                 )
                 key = _string(binding.get("key"), "waveform object key")
                 expected_hash = _string(
@@ -2571,6 +2627,7 @@ def _validate_lineage(
     ]
     if production_intervals != interval_ids:
         raise StageTwoError("production interval order or membership changed")
+    _interval_execution_bases(production, set(stream_ids))
     design_ids = {
         _string(_object(value, "stream design").get("fdsn"), "design FDSN")
         for value in _array(production.get("stream_designs"), "stream designs")
@@ -2690,7 +2747,7 @@ def _encode_result_with_budget(
         result, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
     result["deterministic_summary_sha256"] = _sha256_bytes(
-        b"eew-gate-a-stage-2-evaluation-v1\0" + canonical
+        b"eew-gate-a-stage-2-evaluation-v2\0" + canonical
     )
     _sanitize_result(result)
     encoded = (
