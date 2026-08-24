@@ -34,11 +34,11 @@ JsonObject = dict[str, Any]
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 
-RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/4"
-EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/4"
-PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/4"
+RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/5"
+EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/5"
+PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/5"
 PRODUCTION_EXPORTER_IDENTITY: Final = (
-    "eew-core/event-rich-gate-a-stage-2-production-export/4"
+    "eew-core/event-rich-gate-a-stage-2-production-export/5"
 )
 CONFIGURATION_SCHEMA: Final = "eew.gate-a-event-rich-run-configuration/1"
 CRITERIA_SCHEMA: Final = "eew.gate-a-stage-2-comparison-configuration/1"
@@ -52,6 +52,7 @@ EDGE_RULE: Final = (
 )
 MAX_INPUT_BYTES: Final = 256 * 1_048_576
 MAX_OUTPUT_BYTES: Final = 256 * 1_048_576
+MAX_UTC_NANOS: Final = 4_102_444_800_000_000_000
 FINE_POINTS: Final = 16_385
 COARSE_POINTS: Final = 4_097
 FREQUENCY_LOW_HZ: Final = 0.5
@@ -243,6 +244,13 @@ def _atomic_write_new(path: Path, value: bytes) -> None:
 
 
 def _utc_nanos(value: Any, label: str) -> int:
+    nanos = _integer(value, label)
+    if not 0 <= nanos <= MAX_UTC_NANOS:
+        raise StageTwoError(f"{label} is outside the supported UTC range")
+    return nanos
+
+
+def _utc_text_nanos(value: Any, label: str) -> int:
     text = _string(value, label)
     try:
         return int(UTCDateTime(text).ns)
@@ -704,7 +712,7 @@ def validate_criteria(criteria: JsonObject) -> None:
         )
         event_ids.add(_string(context.get("event_id"), "catalog event ID"))
         interval_ids.add(_string(context.get("interval_id"), "catalog interval ID"))
-        _utc_nanos(context.get("origin_utc"), "catalog origin")
+        _utc_text_nanos(context.get("origin_utc"), "catalog origin")
         if _number(context.get("magnitude"), "catalog magnitude") <= 0:
             raise StageTwoError("catalog magnitude must be positive")
         distances = _object(
@@ -2720,7 +2728,7 @@ def _encode_result_with_budget(
         result, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
     result["deterministic_summary_sha256"] = _sha256_bytes(
-        b"eew-gate-a-stage-2-evaluation-v4\0" + canonical
+        b"eew-gate-a-stage-2-evaluation-v5\0" + canonical
     )
     _sanitize_result(result)
     encoded = (

@@ -50,6 +50,7 @@ HASH_A = "a" * 64
 HASH_B = "b" * 64
 HASH_C = "c" * 64
 HASH_D = "d" * 64
+FRAME_START_NANOS = 1_483_228_800_000_000_000
 
 
 def criteria_fixture() -> JsonObject:
@@ -450,14 +451,14 @@ def frame_fixture() -> JsonObject:
                 "timing_precision_basis": "mini_seed3_nanosecond",
                 "timing_quantum_nanos": 1,
                 "validity": validity,
-                "output_start_utc": "2017-01-01T00:00:00.000Z",
-                "output_end_exclusive_utc": "2017-01-01T00:00:00.040Z",
+                "output_start_utc": FRAME_START_NANOS,
+                "output_end_exclusive_utc": FRAME_START_NANOS + 40_000_000,
                 "values": [1.0, 2.0],
             }
         ],
         "canonical": {
-            "output_start_utc": "2017-01-01T00:00:00.000Z",
-            "output_end_exclusive_utc": "2017-01-01T00:00:00.040Z",
+            "output_start_utc": FRAME_START_NANOS,
+            "output_end_exclusive_utc": FRAME_START_NANOS + 40_000_000,
             "validity": {
                 "valid_from_output_sample_index": 0,
                 "valid_sample_count": 2,
@@ -475,6 +476,13 @@ class TestProductionFrameBoundary:
         assert len(channels["CI.TEST.--.HNZ"]) == 2
         assert len(canonical["z_up"]) == 2
 
+    def test_frame_rejects_text_timestamp_contract(self) -> None:
+        frame = frame_fixture()
+        channel = cast(list[JsonObject], frame["channels"])[0]
+        channel["output_start_utc"] = "2017-01-01T00:00:00Z"
+        with pytest.raises(StageTwoError, match="must be an integer"):
+            _frame_series(frame)
+
     def test_duplicate_channel_and_bad_bounds_are_rejected(self) -> None:
         frame = frame_fixture()
         channels = cast(list[JsonObject], frame["channels"])
@@ -484,7 +492,7 @@ class TestProductionFrameBoundary:
 
         frame = frame_fixture()
         cast(list[JsonObject], frame["channels"])[0]["output_end_exclusive_utc"] = (
-            "2017-01-01T00:00:00.060Z"
+            FRAME_START_NANOS + 60_000_000
         )
         with pytest.raises(StageTwoError, match="bounds disagree"):
             _frame_series(frame)
@@ -503,8 +511,8 @@ class TestProductionFrameBoundary:
         _frame_series(first)
         second = frame_fixture()
         channel = cast(list[JsonObject], second["channels"])[0]
-        channel["output_start_utc"] = "2017-01-01T00:00:00.010Z"
-        channel["output_end_exclusive_utc"] = "2017-01-01T00:00:00.050Z"
+        channel["output_start_utc"] = FRAME_START_NANOS + 10_000_000
+        channel["output_end_exclusive_utc"] = FRAME_START_NANOS + 50_000_000
         channel["output_grid_phase_nanos"] = 10_000_000
         _frame_series(second)
 
@@ -527,9 +535,8 @@ class TestProductionFrameBoundary:
         }
 
     def test_candidate_edge_reproduction_matches_frozen_summary(self) -> None:
-        def utc(second_index: int) -> str:
-            minute, second = divmod(second_index, 60)
-            return f"2017-01-01T00:{minute:02}:{second:02}.000Z"
+        def utc(second_index: int) -> int:
+            return FRAME_START_NANOS + second_index * 1_000_000_000
 
         streams = ["CI.GSC.--.HNZ", "CI.GSC.--.HNN", "CI.GSC.--.HNE"]
         frames: list[JsonObject] = []
@@ -981,7 +988,7 @@ def test_review_selection_keeps_all_events_and_first_recovery() -> None:
             {
                 "interval_id": "quiet-b",
                 "window_index": 0,
-                "window_start_utc": "1970-01-01T00:02:00Z",
+                "window_start_utc": 120_000_000_000,
             }
         ],
     )
