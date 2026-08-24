@@ -17,7 +17,7 @@ use eew_viz::{
     inspect::{Hold, Inspection, Subject, probe},
     layers::{Layer, LayerSet},
     layout::Rect,
-    marks::{push_pin, push_rupture, push_stations},
+    marks::{SITE_SELECTED_RADIUS_PX, push_pin, push_rupture, push_site_marker, push_stations},
     ramp::Measure,
     raster::{Point, Scene},
     tokens::neutral,
@@ -35,6 +35,15 @@ pub const REPLAY_LABEL: &str = "Backend replay";
 pub struct Focus {
     pub point: Point,
     pub hold: Hold,
+}
+
+/// Presentation-only choices for one scientific scene build.
+#[derive(Clone, Copy)]
+pub struct SceneOptions<'a> {
+    pub measure: Measure,
+    pub layers: &'a LayerSet,
+    pub pinned: Option<(u32, u32)>,
+    pub selected_site_id: Option<&'a str>,
 }
 
 /// Converts a viewport dimension into a whole pixel count.
@@ -167,9 +176,7 @@ pub fn build(
     camera: Option<&MapCameraState>,
     viewport: Rect,
     clock_s: f64,
-    measure: Measure,
-    layers: &LayerSet,
-    pinned: Option<(u32, u32)>,
+    options: SceneOptions<'_>,
 ) -> Scene {
     let mut scene = Scene::new(
         pixels(viewport.width),
@@ -190,30 +197,30 @@ pub fn build(
     // frame visible without letting its dark lattice compete with rupture and
     // station geometry. Labels and the scale bar remain map chrome above the
     // scientific layers.
-    if layers.is_on(Layer::Graticule) {
+    if options.layers.is_on(Layer::Graticule) {
         push_graticule(&mut scene, &projection, grid);
     }
-    if layers.is_on(Layer::Field)
+    if options.layers.is_on(Layer::Field)
         && let Some(motion) = projected.dominant_motion()
     {
         push_ground_motion_grid(
             &mut scene,
             &projection,
             motion,
-            measure,
+            options.measure,
             &FieldOptions {
                 // The overlays are the field's own qualifications, so they are
                 // switched with the same control that asked for the field
                 // rather than living somewhere else.
-                show_extrapolation: layers.is_on(Layer::Extrapolation),
-                show_age: layers.is_on(Layer::Age),
+                show_extrapolation: options.layers.is_on(Layer::Extrapolation),
+                show_age: options.layers.is_on(Layer::Age),
                 ..FieldOptions::default()
             },
         );
     }
     let arrivals = projected.arrival_fields();
     let field_for = |phase: Phase| arrivals.iter().copied().find(|field| field.phase == phase);
-    if layers.is_on(Layer::Bands) {
+    if options.layers.is_on(Layer::Bands) {
         // S before P, so the nearer front draws over the farther band.
         for phase in [Phase::S, Phase::P] {
             if let Some(field) = field_for(phase) {
@@ -221,26 +228,41 @@ pub fn build(
             }
         }
     }
-    if layers.is_on(Layer::Rupture) {
+    if options.layers.is_on(Layer::Rupture) {
         push_rupture(&mut scene, &projection, projected.patches(), clock_s);
     }
     for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
-        if layers.is_on(layer)
+        if options.layers.is_on(layer)
             && let Some(field) = field_for(phase)
         {
             push_arrival_front(&mut scene, &projection, field, clock_s);
         }
     }
-    if layers.is_on(Layer::Stations) {
-        push_stations(&mut scene, &projection, projected.stations(), Some(measure));
+    if options.layers.is_on(Layer::Stations) {
+        push_stations(
+            &mut scene,
+            &projection,
+            projected.stations(),
+            Some(options.measure),
+        );
+    }
+    for site in projected.sites() {
+        push_site_marker(
+            &mut scene,
+            &projection,
+            site.payload.latitude_degrees,
+            site.payload.longitude_degrees,
+            site.payload.active,
+            options.selected_site_id == Some(site.payload.site_id.as_str()),
+        );
     }
     // The pin is drawn last and unconditionally: it marks what the reader
     // chose, and hiding it behind a layer toggle would let the inspector report
     // a cell with nothing on the map pointing at it.
-    if let Some((row, column)) = pinned {
+    if let Some((row, column)) = options.pinned {
         push_pin(&mut scene, &projection, grid, row, column);
     }
-    if layers.is_on(Layer::Graticule) {
+    if options.layers.is_on(Layer::Graticule) {
         // Last, and in a corner: the bar states the map's scale and must never
         // be the thing a data mark happens to cover.
         push_scale_bar(&mut scene, &projection);
@@ -258,9 +280,7 @@ pub fn build_fitted(
     viewport: Rect,
     dpi_scale: f32,
     clock_s: f64,
-    measure: Measure,
-    layers: &LayerSet,
-    pinned: Option<(u32, u32)>,
+    options: SceneOptions<'_>,
 ) -> Result<Scene, CameraError> {
     let camera = fitted_camera(projected, viewport, dpi_scale)?;
     Ok(build(
@@ -268,10 +288,51 @@ pub fn build_fitted(
         camera.as_ref(),
         viewport,
         clock_s,
-        measure,
-        layers,
-        pinned,
+        options,
     ))
+}
+
+/// Backend-owned site marker under a logical screen point.
+///
+/// Hit testing uses only declared coordinates and the same display transform as
+/// rendering. It selects an identity; it does not inspect or sample a field.
+#[must_use]
+pub fn site_at(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+    point: Point,
+) -> Option<eew_protocol::OpaqueId> {
+    let projection = map_projection(projected, camera)?;
+    let radius = SITE_SELECTED_RADIUS_PX + 3.0;
+    let radius_squared = radius * radius;
+    let content = projection.content();
+    projected
+        .sites()
+        .iter()
+        .filter_map(|site| {
+            let marker = projection.project(
+                site.payload.latitude_degrees,
+                site.payload.longitude_degrees,
+            );
+            if marker.x < content.x
+                || marker.x > content.right()
+                || marker.y < content.y
+                || marker.y > content.bottom()
+            {
+                return None;
+            }
+            let dx = marker.x - point.x;
+            let dy = marker.y - point.y;
+            let distance_squared = dx.mul_add(dx, dy * dy);
+            (distance_squared <= radius_squared)
+                .then_some((distance_squared, site.payload.site_id.clone()))
+        })
+        .min_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+        })
+        .map(|(_, site_id)| site_id)
 }
 
 /// The scale bar the map draws, so the caller can label it.
@@ -305,6 +366,15 @@ pub fn context_label_avoidance(
     for station in projected.stations() {
         reserve(projection.project_point(&station.location), 15.0);
     }
+    for site in projected.sites() {
+        reserve(
+            projection.project(
+                site.payload.latitude_degrees,
+                site.payload.longitude_degrees,
+            ),
+            SITE_SELECTED_RADIUS_PX + 4.0,
+        );
+    }
     for patch in projected.patches() {
         reserve(projection.project_point(&patch.center), 6.0);
     }
@@ -320,14 +390,35 @@ pub fn context_label_avoidance(
 #[cfg(test)]
 mod tests {
     use super::{
-        CameraError, build, camera_status_text_with_context, fitted_camera, map_projection, pixels,
-        scale_bar,
+        CameraError, SceneOptions, build, camera_status_text_with_context, fitted_camera,
+        map_projection, pixels, scale_bar, site_at,
     };
-    use crate::projection::{Projected, bundled_for_tests};
+    use crate::projection::{Projected, bundled_for_tests, bundled_with_site_for_tests};
     use eew_viz::{
         fields::FIELD_ALPHA, layers::LayerSet, layout::Rect, ramp::Measure, raster::Command,
         tokens::neutral,
     };
+
+    #[test]
+    fn site_hit_testing_returns_only_the_backend_owned_marker_identity() {
+        let projected = bundled_with_site_for_tests();
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0)
+            .expect("supported")
+            .expect("geographic products");
+        let projection = map_projection(&projected, Some(&camera)).expect("display transform");
+        let marker = projection.project(35.25, -117.75);
+        let selected = site_at(&projected, Some(&camera), marker).expect("site marker hit");
+        assert_eq!(selected.as_str(), "site.local.1");
+        assert!(
+            site_at(
+                &projected,
+                Some(&camera),
+                eew_viz::raster::Point::new(marker.x + 20.0, marker.y + 20.0),
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn a_console_with_nothing_published_draws_an_empty_canvas() {
@@ -340,9 +431,12 @@ mod tests {
             camera.as_ref(),
             viewport,
             0.0,
-            Measure::Pga,
-            &LayerSet::default(),
-            None,
+            SceneOptions {
+                measure: Measure::Pga,
+                layers: &LayerSet::default(),
+                pinned: None,
+                selected_site_id: None,
+            },
         );
         // Sized, and empty. A placeholder map would be an extent nobody
         // published, drawn as though somebody had.
@@ -373,9 +467,12 @@ mod tests {
             Some(&camera),
             viewport,
             40.0,
-            Measure::Pga,
-            &LayerSet::default(),
-            None,
+            SceneOptions {
+                measure: Measure::Pga,
+                layers: &LayerSet::default(),
+                pinned: None,
+                selected_site_id: None,
+            },
         );
         let first_graticule = scene
             .commands()

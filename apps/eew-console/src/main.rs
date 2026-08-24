@@ -22,6 +22,7 @@ mod paint;
 mod panels;
 mod projection;
 mod scene;
+mod site_ui;
 mod theme;
 mod views;
 mod waveform_view;
@@ -547,6 +548,8 @@ enum SideTab {
     Layers,
     /// What the marks mean.
     Legend,
+    /// Private monitored-site list, draft, and unavailable-impact state.
+    Sites,
 }
 
 /// Seconds to whole nanoseconds, bounded and non-negative.
@@ -747,6 +750,8 @@ struct Console {
     context_render_error: Option<ContextRenderError>,
     /// Ordered client-only pointer/keyboard camera interaction state.
     map_interactions: map_interaction::Controller,
+    /// Private-site selection and drafts; saved state remains backend-owned.
+    site_ui: site_ui::State,
 }
 
 impl Console {
@@ -785,6 +790,7 @@ impl Console {
             context_render_cache: ContextRenderCache::default(),
             context_render_error: None,
             map_interactions: map_interaction::Controller::default(),
+            site_ui: site_ui::State::default(),
         }
     }
 }
@@ -1129,14 +1135,17 @@ impl Console {
             Action::StepForwardSmall => self.step(0.1),
             Action::StepBackLarge => self.step(-1.0),
             Action::StepForwardLarge => self.step(1.0),
-            Action::JumpStart => self.client.request(client::Request::Reset),
+            Action::JumpStart => {
+                self.client.request(client::Request::Reset);
+            }
             // The end of the replay is the backend's to know. Asking for a
             // position past it is answered by clamping there, which is one
             // round trip instead of a duration this process would have to
             // learn and keep in step.
-            Action::JumpEnd => self
-                .client
-                .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR))),
+            Action::JumpEnd => {
+                self.client
+                    .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
+            }
             Action::MapPanNorth
             | Action::MapPanSouth
             | Action::MapPanWest
@@ -1164,7 +1173,7 @@ impl Console {
             Action::ToggleLegend => {
                 self.tab = match self.tab {
                     SideTab::Layers => SideTab::Legend,
-                    SideTab::Legend => SideTab::Layers,
+                    SideTab::Legend | SideTab::Sites => SideTab::Layers,
                 };
             }
             Action::ToggleInspector => self.inspector_visible = !self.inspector_visible,
@@ -1252,6 +1261,7 @@ impl eframe::App for Console {
         // a map that disagree by one delta.
         self.backend = self.client.view();
         self.projected = projection::Projected::from_envelopes(&self.backend.products);
+        self.site_ui.reconcile(&self.projected, &self.backend);
 
         // Frame CPU usage describes the previous complete frame. Gate the
         // samples on the state now held from that frame, and spend the warmup
@@ -1662,9 +1672,11 @@ impl Console {
                     )
                     .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for (tab, caption) in
-                                [(SideTab::Layers, "Layers"), (SideTab::Legend, "Legend")]
-                            {
+                            for (tab, caption) in [
+                                (SideTab::Layers, "Layers"),
+                                (SideTab::Legend, "Legend"),
+                                (SideTab::Sites, "Sites"),
+                            ] {
                                 let selected = self.tab == tab;
                                 if ui.selectable_label(selected, caption).clicked() {
                                     self.tab = tab;
@@ -1712,6 +1724,17 @@ impl Console {
                                         None => {
                                             ui.label("No product is being drawn.");
                                         }
+                                    }
+                                }
+                                SideTab::Sites => {
+                                    if let Some(outbound) = site_ui::panel(
+                                        ui,
+                                        &mut self.site_ui,
+                                        &self.projected,
+                                        &self.backend,
+                                        client::now_timestamp(),
+                                    ) {
+                                        self.site_ui.dispatch(outbound, &self.client);
                                     }
                                 }
                             });
@@ -2038,7 +2061,11 @@ impl Console {
 
         let response = ui
             .allocate_rect(available, egui::Sense::click_and_drag())
-            .on_hover_cursor(egui::CursorIcon::Grab);
+            .on_hover_cursor(if self.site_ui.map_pick_armed() {
+                egui::CursorIcon::Crosshair
+            } else {
+                egui::CursorIcon::Grab
+            });
         self.hovered = response
             .hover_pos()
             .filter(|position| !map_controls_rect.contains(*position))
@@ -2067,17 +2094,47 @@ impl Console {
         if !pointer_over_controls && response.double_clicked() {
             response.request_focus();
             self.apply_map_command(map_interaction::MapCommand::FitAll);
-        } else if let (true, Some(point)) =
-            (!pointer_over_controls && response.clicked(), self.hovered)
+        } else if !pointer_over_controls
+            && response.clicked()
+            && let Some(point) = self.hovered
         {
             response.request_focus();
-            // A click off the grid clears the pin rather than holding a cell
-            // the reader did not choose. With nothing published there is no
-            // grid at all, and every click clears.
-            self.pinned = scene::map_projection(&self.projected, self.map_camera.as_ref())
-                .zip(self.projected.grid())
-                .and_then(|(projection, grid)| projection.cell_at(grid, point))
-                .map(|(row, column)| (row, column, point));
+            let projection = scene::map_projection(&self.projected, self.map_camera.as_ref());
+            let captured = projection.is_some_and(|projection| {
+                let content = projection.content();
+                let inside = point.x >= content.x
+                    && point.x <= content.right()
+                    && point.y >= content.y
+                    && point.y <= content.bottom();
+                if !inside || !self.site_ui.map_pick_armed() {
+                    return false;
+                }
+                let (latitude, longitude) = projection.unproject(point);
+                self.site_ui
+                    .accept_map_pick(latitude, longitude, client::now_timestamp())
+            });
+            if captured {
+                self.tab = SideTab::Sites;
+                self.pinned = None;
+            } else if let Some(site_id) =
+                scene::site_at(&self.projected, self.map_camera.as_ref(), point)
+            {
+                self.site_ui.select_from_map(
+                    site_id,
+                    self.backend.connection.is_current(),
+                    &self.client,
+                );
+                self.tab = SideTab::Sites;
+                self.pinned = None;
+            } else if !self.site_ui.map_pick_armed() {
+                // A click off the grid clears the pin rather than holding a
+                // cell the reader did not choose. Armed site capture is kept
+                // until an eligible click or explicit cancellation.
+                self.pinned = projection
+                    .zip(self.projected.grid())
+                    .and_then(|(projection, grid)| projection.cell_at(grid, point))
+                    .map(|(row, column)| (row, column, point));
+            }
         }
 
         let scientific_scene = scene::build(
@@ -2085,9 +2142,15 @@ impl Console {
             self.map_camera.as_ref(),
             self.map_viewport,
             self.clock_s(),
-            self.measure,
-            &self.layers,
-            self.pinned.map(|(row, column, _)| (row, column)),
+            scene::SceneOptions {
+                measure: self.measure,
+                layers: &self.layers,
+                pinned: self.pinned.map(|(row, column, _)| (row, column)),
+                selected_site_id: self
+                    .site_ui
+                    .selected_site_id()
+                    .map(eew_protocol::OpaqueId::as_str),
+            },
         );
         let rendered_context =
             self.rendered_context(scientific_scene.width(), scientific_scene.height());
@@ -2099,8 +2162,9 @@ impl Console {
         );
         let (camera_note, camera_limited) = self.camera_map_note();
         let accessible_map = format!(
-            "{camera_text} {camera_note}. {}",
-            self.context_accessibility_text(rendered_context.as_deref())
+            "{camera_text} {camera_note}. {} {}",
+            self.context_accessibility_text(rendered_context.as_deref()),
+            site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),)
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())

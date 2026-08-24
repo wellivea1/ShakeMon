@@ -240,6 +240,70 @@ fn measures_agree(measure: Measure, label: &str) -> bool {
 /// Length of one arm of a pin bracket, in pixels.
 pub const PIN_ARM_PX: f32 = 7.0;
 
+/// Radius of an unselected private monitored-site diamond.
+pub const SITE_MARK_RADIUS_PX: f32 = 4.5;
+/// Radius of the selected private monitored-site diamond.
+pub const SITE_SELECTED_RADIUS_PX: f32 = 7.0;
+
+/// Draws one private monitored-site marker at its declared coordinate.
+///
+/// The outline is presentation geometry, never a station symbol or a sampled
+/// field value. A selected site grows and gains a centre dot; an inactive site
+/// gains an X. These non-colour distinctions remain readable in grayscale.
+pub fn push_site_marker(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    latitude_degrees: f64,
+    longitude_degrees: f64,
+    active: bool,
+    selected: bool,
+) {
+    let centre = projection.project(latitude_degrees, longitude_degrees);
+    let content = projection.content();
+    if centre.x < content.x
+        || centre.x > content.right()
+        || centre.y < content.y
+        || centre.y > content.bottom()
+    {
+        return;
+    }
+    let radius = if selected {
+        SITE_SELECTED_RADIUS_PX
+    } else {
+        SITE_MARK_RADIUS_PX
+    };
+    let diamond = vec![
+        Point::new(centre.x, centre.y - radius),
+        Point::new(centre.x + radius, centre.y),
+        Point::new(centre.x, centre.y + radius),
+        Point::new(centre.x - radius, centre.y),
+        Point::new(centre.x, centre.y - radius),
+    ];
+    scene.push_cased_polyline(diamond, map::MARKER, neutral::CANVAS, None);
+    if selected {
+        scene.push(Command::Disc {
+            centre,
+            radius: 1.75,
+            colour: map::MARKER,
+        });
+    }
+    if !active {
+        let arm = radius * 0.55;
+        for points in [
+            vec![
+                Point::new(centre.x - arm, centre.y - arm),
+                Point::new(centre.x + arm, centre.y + arm),
+            ],
+            vec![
+                Point::new(centre.x - arm, centre.y + arm),
+                Point::new(centre.x + arm, centre.y - arm),
+            ],
+        ] {
+            scene.push_cased_polyline(points, map::MARKER, neutral::CANVAS, None);
+        }
+    }
+}
+
 /// Draws the white corner brackets that mark a pinned cell, section 8.2.
 ///
 /// Brackets rather than a filled highlight: a fill would sit between the reader
@@ -273,5 +337,57 @@ pub fn push_pin(
             Point::new(x, y + vertical * arm),
         ];
         scene.push_cased_polyline(points, map::MARKER, neutral::CANVAS, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{layout::Rect, tokens::neutral};
+
+    fn projection() -> DisplayTransform {
+        let grid = Grid::new("site-test", 35.0, 36.0, -118.0, -117.0, 4, 4).expect("valid grid");
+        DisplayTransform::fit_grid(&grid, Rect::new(0.0, 0.0, 400.0, 400.0), 1.0)
+            .expect("supported transform")
+    }
+
+    #[test]
+    fn selected_and_inactive_sites_have_non_colour_geometry() {
+        let mut selected = Scene::new(400, 400, neutral::CANVAS);
+        push_site_marker(&mut selected, &projection(), 35.5, -117.5, true, true);
+        assert_eq!(
+            selected
+                .commands()
+                .iter()
+                .filter(|command| matches!(command, Command::Polyline { .. }))
+                .count(),
+            2,
+            "the diamond has a casing and a visible stroke"
+        );
+        assert!(
+            selected
+                .commands()
+                .iter()
+                .any(|command| matches!(command, Command::Disc { .. }))
+        );
+
+        let mut inactive = Scene::new(400, 400, neutral::CANVAS);
+        push_site_marker(&mut inactive, &projection(), 35.5, -117.5, false, false);
+        assert_eq!(
+            inactive
+                .commands()
+                .iter()
+                .filter(|command| matches!(command, Command::Polyline { .. }))
+                .count(),
+            6,
+            "the cased diamond plus cased X carries inactivity without colour"
+        );
+    }
+
+    #[test]
+    fn an_off_map_private_site_does_not_leak_outside_the_map_content() {
+        let mut scene = Scene::new(400, 400, neutral::CANVAS);
+        push_site_marker(&mut scene, &projection(), 45.0, -117.5, true, false);
+        assert!(scene.commands().is_empty());
     }
 }
