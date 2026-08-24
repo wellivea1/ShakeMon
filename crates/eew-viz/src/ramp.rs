@@ -17,16 +17,23 @@ use crate::color::Rgb;
 
 /// Anchors of the continuous field ramp, section 5.4.
 ///
-/// Chosen so plain sRGB interpolation between them stays monotonic in L*,
-/// which `ramp_is_monotonic_in_lightness` verifies across the whole domain
-/// rather than at the anchors alone.
-const FIELD_ANCHORS: [(f64, Rgb); 6] = [
-    (0.00, Rgb::new(0x15, 0x0F, 0x27)),
-    (0.20, Rgb::new(0x48, 0x19, 0x6B)),
-    (0.40, Rgb::new(0x94, 0x23, 0x5E)),
-    (0.60, Rgb::new(0xD2, 0x4A, 0x43)),
-    (0.80, Rgb::new(0xF5, 0x90, 0x4B)),
-    (1.00, Rgb::new(0xF8, 0xDE, 0x5C)),
+/// The cool-to-hot progression spreads the upper 1.5 decades across teal,
+/// green, amber, orange, and coral. That range is where the frozen finite-fault
+/// replay actually lies; the former inferno family compressed it into an
+/// almost uniform red-orange wall. Plain sRGB interpolation remains monotonic
+/// in L*, which `ramp_is_monotonic_in_lightness` verifies across the whole
+/// domain rather than at the anchors alone.
+const FIELD_ANCHORS: [(f64, Rgb); 10] = [
+    (0.00, Rgb::new(0x07, 0x1B, 0x38)),
+    (0.20, Rgb::new(0x0E, 0x3F, 0x6E)),
+    (0.40, Rgb::new(0x12, 0x6A, 0x84)),
+    (0.58, Rgb::new(0x19, 0x83, 0x6F)),
+    (0.70, Rgb::new(0x3F, 0x97, 0x60)),
+    (0.78, Rgb::new(0x8A, 0xA3, 0x4F)),
+    (0.84, Rgb::new(0xC9, 0xA4, 0x41)),
+    (0.90, Rgb::new(0xEF, 0x9C, 0x3D)),
+    (0.96, Rgb::new(0xFF, 0xA5, 0x9A)),
+    (1.00, Rgb::new(0xFF, 0xE9, 0xB0)),
 ];
 
 /// Samples the continuous field ramp at `t`, clamped to `[0, 1]`.
@@ -119,16 +126,16 @@ pub fn normalise(measure: Measure, value: f64) -> (f64, Clamped) {
 /// Intensity is ordinal, so it renders stepped. Interpolating between classes
 /// would invent intermediate intensities the product never reported.
 const MMI_CLASSES: [Rgb; 10] = [
-    Rgb::new(0x15, 0x0F, 0x27),
-    Rgb::new(0x2A, 0x13, 0x48),
-    Rgb::new(0x48, 0x19, 0x6B),
-    Rgb::new(0x6C, 0x1D, 0x6C),
-    Rgb::new(0x94, 0x23, 0x5E),
-    Rgb::new(0xB9, 0x34, 0x52),
-    Rgb::new(0xD2, 0x4A, 0x43),
-    Rgb::new(0xE7, 0x6D, 0x43),
-    Rgb::new(0xF5, 0x90, 0x4B),
-    Rgb::new(0xF8, 0xDE, 0x5C),
+    Rgb::new(0x07, 0x1B, 0x38),
+    Rgb::new(0x0E, 0x3F, 0x6E),
+    Rgb::new(0x12, 0x6A, 0x84),
+    Rgb::new(0x19, 0x83, 0x6F),
+    Rgb::new(0x3F, 0x97, 0x60),
+    Rgb::new(0x8A, 0xA3, 0x4F),
+    Rgb::new(0xC9, 0xA4, 0x41),
+    Rgb::new(0xEF, 0x9C, 0x3D),
+    Rgb::new(0xFF, 0xA5, 0x9A),
+    Rgb::new(0xFF, 0xE9, 0xB0),
 ];
 
 /// Roman labels for the intensity classes.
@@ -215,6 +222,29 @@ mod tests {
     fn ramp_reproduces_its_specification_anchors() {
         for (t, expected) in FIELD_ANCHORS {
             assert_eq!(field_colour(t), expected, "anchor at t={t}");
+        }
+    }
+
+    /// The reference replay occupies the upper part of the fixed PGA domain.
+    /// It must still show a useful spatial gradient rather than collapsing to
+    /// one hot hue. These values are rounded representatives of the frozen
+    /// source-prediction distribution, not a frame-derived display domain.
+    #[test]
+    fn representative_upper_domain_values_remain_perceptually_separated() {
+        let values = [26.0, 63.0, 160.0, 687.0];
+        let colours: Vec<Rgb> = values
+            .into_iter()
+            .map(|value| field_colour(normalise(Measure::Pga, value).0))
+            .collect();
+
+        for pair in colours.windows(2) {
+            let separation = delta_e76(pair[0], pair[1]);
+            assert!(
+                separation >= 15.0,
+                "representative field colours {} and {} differ by only {separation:.2}",
+                pair[0].to_hex(),
+                pair[1].to_hex()
+            );
         }
     }
 

@@ -405,6 +405,59 @@ impl Projected {
         &self.stations
     }
 
+    /// Station detections and picks the map holds no geometry for.
+    ///
+    /// A detection names its station by FDSN network and station code. A map
+    /// mark needs a location, and the only located product this console
+    /// receives is a ground-motion station observation, whose `station_id` is
+    /// the publisher's own site name rather than an FDSN identity. So the two
+    /// are joined by identity and not by proximity, position in a list, or any
+    /// other thing that happens to line up: a mark drawn at the wrong station
+    /// is worse than no mark, because nothing on screen would contradict it.
+    ///
+    /// Returns `(detections, picks)` that cannot be placed. Both zero means
+    /// either that everything is placeable or that there is nothing to place,
+    /// and the caller distinguishes those by asking how many exist.
+    #[must_use]
+    pub fn unplaced_station_products(&self) -> (usize, usize) {
+        let located = |network: &str, station: &str| {
+            let fdsn = format!("{network}.{station}");
+            self.stations.iter().any(|observation| {
+                observation.station_id == fdsn || observation.station_id == station
+            })
+        };
+        let detections = self
+            .detections
+            .iter()
+            .filter(|detection| {
+                !located(
+                    &detection.payload.stream.network,
+                    &detection.payload.stream.station,
+                )
+            })
+            .count();
+        // A pick carries no station of its own: it names the candidate it
+        // refines, and the candidate names the station. So a pick is placeable
+        // exactly when its candidate is, and a pick whose candidate is not held
+        // is not placeable at all rather than placed somewhere plausible.
+        let picks = self
+            .picks
+            .iter()
+            .filter(|pick| {
+                self.detections
+                    .iter()
+                    .find(|detection| detection.payload.candidate_id == pick.payload.candidate_id)
+                    .is_none_or(|detection| {
+                        !located(
+                            &detection.payload.stream.network,
+                            &detection.payload.stream.station,
+                        )
+                    })
+            })
+            .count();
+        (detections, picks)
+    }
+
     /// Validated current station detection observations in stable order.
     #[must_use]
     pub fn detections(&self) -> &[StationProduct<DetectionCandidate>] {
@@ -523,6 +576,12 @@ pub(crate) fn bundled_for_tests() -> Projected {
 /// tests that must prove products do not appear before backend publication.
 #[cfg(test)]
 pub(crate) fn bundled_at_for_tests(at_ns: u64) -> Projected {
+    Projected::from_envelopes(&bundled_envelopes_for_tests(at_ns))
+}
+
+/// The bundled scenario's published envelopes at one replay offset.
+#[cfg(test)]
+pub(crate) fn bundled_envelopes_for_tests(at_ns: u64) -> Vec<eew_protocol::ProductEnvelope> {
     use eew_protocol::{BuildIdentity, Limits, OpaqueId, ProducerIdentity, Sha256Hex};
 
     let identity = |value: &str| OpaqueId::new("test", value).expect("a valid fixture identity");
@@ -555,7 +614,84 @@ pub(crate) fn bundled_at_for_tests(at_ns: u64) -> Projected {
     service
         .advance_to(at_ns)
         .expect("the scenario plays to the requested offset");
-    let envelopes: Vec<_> = service.store().products().into_iter().cloned().collect();
+    service.store().products().into_iter().cloned().collect()
+}
+
+/// The bundled scenario plus a reviewed catalogue entry.
+///
+/// The one combination the external-reference card has to get right: a real
+/// authority's event on screen at the same time as this system's own station
+/// products. Neither the bundled scenario nor a bare descriptor produces it,
+/// so the fixture makes it explicitly.
+#[cfg(test)]
+pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
+    use eew_products::{
+        geometry::GeoPoint,
+        source::{
+            LifecycleState, MagnitudeEstimate, OriginTimeDistribution, SourceGeometry,
+            SourceRevision,
+        },
+    };
+    use eew_protocol::{
+        BuildIdentity, Lifecycle, OpaqueId, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
+        ProductEnvelope, ProductKind, ProtocolTimestamp, Revision, Sha256Hex,
+    };
+
+    let identity = |value: &str| OpaqueId::new("test", value).expect("a valid fixture identity");
+    let now = ProtocolTimestamp::parse("2026-08-20T00:00:00Z").expect("a valid instant");
+    let reference = SourceRevision {
+        schema_version: SourceRevision::SCHEMA.to_owned(),
+        product_id: "external.usgs.ci38457511".to_owned(),
+        revision: 1,
+        geometry: SourceGeometry::ExternalReviewedSource {
+            hypocenter: GeoPoint::new(35.77, -117.6, 8.0).expect("a valid fixture hypocentre"),
+            provider: "usgs".to_owned(),
+        },
+        effective_time_s: 0.0,
+        generated_time_s: 0.0,
+        origin_time: OriginTimeDistribution::new(0.0, 0.0, 0.0)
+            .expect("a valid fixture origin time"),
+        horizontal_uncertainty_km: 0.5,
+        depth_uncertainty_km: 1.0,
+        // A reviewed catalogue entry this system did not compute, so it carries
+        // no magnitude of this system's own.
+        magnitude: MagnitudeEstimate::Unavailable,
+        lifecycle: LifecycleState::Final,
+        evidence_class: "external_reviewed_reference".to_owned(),
+        supersedes_revision: None,
+        expiry_time_s: None,
+        model_hashes: Vec::new(),
+        input_observation_ids: Vec::new(),
+    };
+    let envelope = ProductEnvelope {
+        schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+        product_id: identity("external.usgs.ci38457511"),
+        product_kind: ProductKind::SourceRevision,
+        payload_schema_version: "eew.product.source-revision/1".to_owned(),
+        revision: Revision::FIRST,
+        lifecycle: Lifecycle::Active,
+        created_utc: now,
+        effective_utc: now,
+        expiry_utc: None,
+        producer: ProducerIdentity {
+            component: "eew-backend".to_owned(),
+            build: BuildIdentity {
+                build_id: identity("build.test"),
+                commit_sha: "0".repeat(40),
+                version: "0.1.0-dev".to_owned(),
+                target: "test".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).expect("a valid digest"),
+        },
+        lineage: Vec::new(),
+        status_reason: None,
+        canonical_content: None,
+        payload: serde_json::to_value(&reference).expect("the fixture reference serializes"),
+    };
+
+    let mut envelopes = bundled_envelopes_for_tests(eew_backend::DURATION_NS);
+    envelopes.push(envelope);
     Projected::from_envelopes(&envelopes)
 }
 

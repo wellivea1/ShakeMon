@@ -17,6 +17,7 @@ mod alerts;
 mod client;
 mod context;
 mod glyphs;
+mod map_interaction;
 mod paint;
 mod panels;
 mod projection;
@@ -25,9 +26,10 @@ mod theme;
 mod views;
 mod waveform_view;
 
+use eew_products::grid::Grid;
 use eew_viz::{
     DISCLAIMER,
-    camera::{CameraError, MapCameraState},
+    camera::{CameraError, FollowMode, MapCameraState},
     context::{ContextRenderCache, ContextRenderError, ContextRenderLimits, RenderedContext},
     inspect::{Hold, Inspection},
     keymap::{Action, BINDINGS},
@@ -51,6 +53,7 @@ static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceL
 
 fn main() -> eframe::Result<()> {
     let _started = PROCESS_START.get_or_init(std::time::Instant::now);
+    let context_glyph_review = context_glyph_review_argument();
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
     // neighbouring one.
@@ -66,18 +69,178 @@ fn main() -> eframe::Result<()> {
                 chrome::MAP_MIN_W + chrome::RAIL_COLLAPSED_W + NAV_RAIL_W,
                 chrome::MAP_MIN_H + chrome::DISCLAIMER_H + chrome::APP_BAR_H + chrome::TIMELINE_H,
             ])
-            .with_title("EEW Console \u{2014} experimental replay"),
+            .with_title(if context_glyph_review {
+                "EEW Context Glyph Review \u{2014} display aid only"
+            } else {
+                "EEW Console \u{2014} experimental replay"
+            }),
         ..Default::default()
     };
     eframe::run_native(
         "eew-console",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(Console::new(&cc.egui_ctx)))
+            let app: Box<dyn eframe::App> = if context_glyph_review {
+                Box::new(ContextGlyphReview::new(&cc.egui_ctx))
+            } else {
+                Box::new(Console::new(&cc.egui_ctx))
+            };
+            Ok(app)
         }),
     )
+}
+
+/// Whether this process is the explicit cartographic-glyph review window.
+///
+/// This mode exists only because the bundled replay extent contains no retained
+/// Natural Earth place candidate. It reuses the exact admitted package and the
+/// frozen context-golden extent; it does not connect to the backend, construct
+/// a scientific product, or change normal console startup.
+fn context_glyph_review_argument() -> bool {
+    context_glyph_review_requested(std::env::args().skip(1))
+}
+
+fn context_glyph_review_requested(arguments: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    arguments
+        .into_iter()
+        .any(|argument| argument.as_ref() == "--context-glyph-review")
+}
+
+#[cfg(test)]
+mod context_glyph_review_argument_tests {
+    use super::context_glyph_review_requested;
+
+    #[test]
+    fn review_mode_requires_its_exact_explicit_argument() {
+        assert!(context_glyph_review_requested(["--context-glyph-review"]));
+        assert!(!context_glyph_review_requested(["--context-glyph-revie"]));
+        assert!(!context_glyph_review_requested(["--measure-frames"]));
+        assert!(context_glyph_review_requested([
+            "--measure-frames",
+            "--context-glyph-review"
+        ]));
+    }
+}
+
+/// Physical review surface for the exact label layout and bundled glyph path.
+///
+/// The geographic extent is the same western-North-America extent hash-bound by
+/// `context_golden_frames`. It is a cartographic display test, not an event,
+/// monitored site, authoritative boundary, or scientific observation.
+struct ContextGlyphReview {
+    loader: context::ContextLoader,
+    cache: ContextRenderCache,
+    grid: Result<Grid, String>,
+}
+
+impl ContextGlyphReview {
+    fn new(ctx: &egui::Context) -> Self {
+        Self {
+            loader: context::ContextLoader::start(ctx.clone()),
+            cache: ContextRenderCache::default(),
+            grid: Grid::new(
+                "western-north-america-context-review",
+                25.0,
+                55.0,
+                -135.0,
+                -95.0,
+                30,
+                40,
+            )
+            .map_err(|error| error.to_string()),
+        }
+    }
+
+    fn header(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("context_review_disclaimer")
+            .exact_height(chrome::DISCLAIMER_H)
+            .frame(egui::Frame::NONE.fill(paint(status::WARN_DIM)))
+            .show(ctx, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("CARTOGRAPHIC GLYPH REVIEW ONLY \u{b7} NO SCIENTIFIC OR OPERATIONAL EVIDENCE")
+                            .size(theme::SMALL_PT)
+                            .color(paint(status::WARN)),
+                    );
+                });
+            });
+        egui::TopBottomPanel::top("context_review_identity")
+            .exact_height(chrome::APP_BAR_H)
+            .frame(
+                egui::Frame::NONE
+                    .fill(paint(neutral::SURFACE_1))
+                    .inner_margin(egui::Margin::symmetric(rhythm::PANEL_PADDING_INSET, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    panels::app_bar_identity(ui, "Context glyph review", "Display aid only");
+                    ui.add_space(rhythm::SECTION_GAP);
+                    chip(ui, "exact bundled package", Tone::Info);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        chip(ui, "no backend \u{b7} no science", Tone::Warn);
+                    });
+                });
+            });
+    }
+
+    fn map(&mut self, ui: &mut egui::Ui) {
+        self.loader.poll();
+        let available = ui.available_rect_before_wrap();
+        let response = ui.allocate_rect(available, egui::Sense::hover());
+        let viewport = VizRect::new(
+            available.min.x,
+            available.min.y,
+            available.width(),
+            available.height(),
+        );
+        let result = self.grid.as_ref().map_err(Clone::clone).and_then(|grid| {
+            MapCameraState::fit_grid(grid, viewport, ui.ctx().pixels_per_point())
+                .map_err(|error| error.to_string())
+                .and_then(|camera| {
+                    camera
+                        .display_transform(grid)
+                        .map_err(|error| error.to_string())
+                })
+                .map(|projection| (grid, projection))
+        });
+
+        let status_text = match (self.loader.ready(), result) {
+            (Some(loaded), Ok((_grid, projection))) => match self.cache.render(
+                loaded.decoded(),
+                projection,
+                scene::pixels(available.width()),
+                scene::pixels(available.height()),
+                &[],
+                ContextRenderLimits::default(),
+            ) {
+                Ok(rendered) => {
+                    paint::paint_scene(ui.painter(), rendered.scene());
+                    paint::paint_context_labels(ui.painter(), rendered.labels());
+                    let labels = context::label_accessibility_text(rendered.labels());
+                    format!(
+                        "Exact bundled Natural Earth context glyph review. {labels}. Display aid only; no backend, scientific product, network access, or operational evidence."
+                    )
+                }
+                Err(error) => format!("Context glyph review unavailable: {error}"),
+            },
+            (None, _) => self.loader.state().text(),
+            (_, Err(error)) => format!("Context glyph review unavailable: {error}"),
+        };
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, status_text.clone())
+        });
+    }
+}
+
+impl eframe::App for ContextGlyphReview {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.header(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
+            .show(ctx, |ui| self.map(ui));
+    }
 }
 
 /// Frame CPU times, collected when the console is asked to measure itself.
@@ -247,6 +410,13 @@ mod frame_report_tests {
 
 /// Width of the destination rail.
 const NAV_RAIL_W: f32 = 62.0;
+
+/// The console's name, as the application bar states it.
+///
+/// Deliberately not a version string. A version in the bar invites a reader to
+/// treat the number as a release identity, and this is experimental software
+/// whose build identity is already carried on every product it draws.
+const APP_NAME: &str = "EEW Console";
 
 /// Default height of the layer and legend tabs above the inspector.
 ///
@@ -575,6 +745,8 @@ struct Console {
     context_render_cache: ContextRenderCache,
     /// Typed renderer refusal for the current camera, isolated from science.
     context_render_error: Option<ContextRenderError>,
+    /// Ordered client-only pointer/keyboard camera interaction state.
+    map_interactions: map_interaction::Controller,
 }
 
 impl Console {
@@ -612,6 +784,7 @@ impl Console {
             map_context: context::ContextLoader::start(context.clone()),
             context_render_cache: ContextRenderCache::default(),
             context_render_error: None,
+            map_interactions: map_interaction::Controller::default(),
         }
     }
 }
@@ -679,14 +852,31 @@ impl Console {
             self.map_camera_error = None;
             return;
         };
-        if self
-            .map_camera
-            .is_some_and(|camera| camera.is_fitted_for(grid, viewport, dpi_scale))
-        {
-            self.map_camera_error = None;
-            return;
-        }
-        match MapCameraState::fit_grid(grid, viewport, dpi_scale) {
+        let result = match self.map_camera {
+            None => MapCameraState::fit_grid(grid, viewport, dpi_scale),
+            Some(camera) => {
+                let target_matches = camera.fitted_target_matches_grid(grid);
+                match target_matches {
+                    Err(error) => Err(error),
+                    Ok(target_matches)
+                        if camera.follow_mode() == FollowMode::AllProducts
+                            && (!target_matches
+                                || !camera.viewport_matches(viewport, dpi_scale)) =>
+                    {
+                        camera.refitted_preserving_follow_state(grid, viewport, dpi_scale)
+                    }
+                    Ok(_) if !camera.viewport_matches(viewport, dpi_scale) => {
+                        camera.resized_preserving_target(viewport, dpi_scale)
+                    }
+                    Ok(_) => Ok(camera),
+                }
+                .and_then(|candidate| {
+                    candidate.display_transform(grid)?;
+                    Ok(candidate)
+                })
+            }
+        };
+        match result {
             Ok(camera) => {
                 self.map_camera = Some(camera);
                 self.map_camera_error = None;
@@ -696,6 +886,74 @@ impl Console {
                 self.map_camera_error = Some(error);
             }
         }
+    }
+
+    /// Applies one client-local camera command and keeps a held cell anchored
+    /// to its authoritative row/column after the display geometry changes.
+    fn apply_map_command(&mut self, command: map_interaction::MapCommand) {
+        let result = {
+            let (projected, camera, interactions) = (
+                &self.projected,
+                &mut self.map_camera,
+                &mut self.map_interactions,
+            );
+            projected
+                .grid()
+                .zip(camera.as_mut())
+                .map(|(grid, camera)| interactions.apply(camera, grid, command))
+        };
+        if result.is_some_and(|result| result.is_ok()) {
+            self.sync_pinned_to_camera();
+        }
+    }
+
+    fn sync_pinned_to_camera(&mut self) {
+        let Some((row, column, _)) = self.pinned else {
+            return;
+        };
+        self.pinned = self
+            .projected
+            .grid()
+            .zip(scene::map_projection(
+                &self.projected,
+                self.map_camera.as_ref(),
+            ))
+            .and_then(|(grid, projection)| {
+                grid.cell_center(row, column)
+                    .ok()
+                    .map(|center| (row, column, projection.project_point(&center)))
+            });
+    }
+
+    fn camera_map_note(&self) -> (String, bool) {
+        if let Some(error) = self.map_interactions.last_error() {
+            return (format!("CAMERA INPUT REFUSED \u{b7} {error}"), true);
+        }
+        let Some(camera) = self.map_camera else {
+            return (
+                "VIEW \u{b7} waiting for geographic products".to_owned(),
+                false,
+            );
+        };
+        let follow = match camera.follow_mode() {
+            FollowMode::None => "MANUAL \u{b7} FOLLOW OFF \u{b7} F FIT",
+            FollowMode::AllProducts => "FOLLOW ALL \u{b7} F FIT",
+            FollowMode::ActiveEvent => "FOLLOW EVENT",
+            FollowMode::Station => "FOLLOW STATION",
+            FollowMode::Site => "FOLLOW SITE",
+        };
+        let limited = if self.map_interactions.last_limited() {
+            " \u{b7} LIMIT REACHED"
+        } else {
+            ""
+        };
+        (
+            format!(
+                "VIEW \u{b7} {:.2}\u{d7} FIT \u{b7} {follow}{limited}",
+                camera.zoom_from_fit()
+            ),
+            self.map_interactions.last_limited(),
+        )
     }
 
     /// Returns the exact cached context for this camera, or leaves science
@@ -760,6 +1018,22 @@ impl Console {
         self.map_context.state().text()
     }
 
+    /// The link, as one phrase and a tone.
+    ///
+    /// The references carry a system-status pill in the bar, and the honest
+    /// version of it here is the backend link: everything on screen is
+    /// downstream of it, and a console showing a confident map over a dropped
+    /// connection is showing the last thing it heard rather than the current
+    /// state.
+    fn link_summary(&self) -> (String, Tone) {
+        let label = self.backend.connection.label();
+        if self.backend.connection.is_current() {
+            (label.to_owned(), Tone::Info)
+        } else {
+            (label.to_owned(), Tone::Warn)
+        }
+    }
+
     fn context_map_note(&self, rendered: Option<&RenderedContext>) -> (String, bool) {
         if !self.layers.is_on(Layer::Context) {
             return (
@@ -774,15 +1048,18 @@ impl Console {
             );
         }
         if let (Some(loaded), Some(_)) = (self.map_context.ready(), rendered) {
-            let hash = loaded
+            let version = loaded
                 .identity()
-                .package_sha256
-                .get(..8)
-                .unwrap_or(&loaded.identity().package_sha256);
+                .data_version
+                .split_once('@')
+                .map_or(loaded.identity().data_version.as_str(), |(version, _)| {
+                    version
+                });
             return (
                 format!(
-                    "CONTEXT \u{b7} Natural Earth v5.1.2 \u{b7} {hash}\u{2026} \u{b7} {} \u{b7} DISPLAY AID",
-                    loaded.identity().attribution
+                    "CONTEXT \u{b7} {} {} \u{b7} 1:110M \u{b7} DISPLAY AID",
+                    loaded.identity().source_name,
+                    version,
                 ),
                 false,
             );
@@ -860,6 +1137,19 @@ impl Console {
             Action::JumpEnd => self
                 .client
                 .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR))),
+            Action::MapPanNorth
+            | Action::MapPanSouth
+            | Action::MapPanWest
+            | Action::MapPanEast
+            | Action::MapZoomIn
+            | Action::MapZoomOut
+            | Action::MapFitAll => {
+                if let Some(command) =
+                    map_interaction::command_for_action(action, self.map_viewport)
+                {
+                    self.apply_map_command(command);
+                }
+            }
             Action::ToggleP => self.layers.toggle(Layer::PFront),
             Action::ToggleS => self.layers.toggle(Layer::SFront),
             Action::ToggleRupture => self.layers.toggle(Layer::Rupture),
@@ -889,10 +1179,17 @@ impl Console {
             BINDINGS
                 .iter()
                 .filter(|binding| {
-                    let Some((key, shift)) = parse_binding(binding.keys) else {
+                    let Some(binding) = parse_binding(binding.keys) else {
                         return false;
                     };
-                    input.modifiers.shift == shift && input.key_pressed(key)
+                    let shift_matches = binding
+                        .shift
+                        .is_none_or(|shift| input.modifiers.shift == shift);
+                    shift_matches
+                        && input.modifiers.ctrl == binding.control
+                        && !input.modifiers.alt
+                        && !input.modifiers.mac_cmd
+                        && input.key_pressed(binding.key)
                 })
                 .map(|binding| binding.action)
                 .collect()
@@ -907,21 +1204,42 @@ impl Console {
 ///
 /// Returning `None` for an unparsed binding leaves that key inert rather than
 /// silently bound to something else.
-fn parse_binding(keys: &str) -> Option<(egui::Key, bool)> {
-    let (name, shift) = keys
-        .strip_prefix("Shift+")
-        .map_or((keys, false), |rest| (rest, true));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedBinding {
+    key: egui::Key,
+    shift: Option<bool>,
+    control: bool,
+}
+
+fn parse_binding(keys: &str) -> Option<ParsedBinding> {
+    let (name, shift, control) = if let Some(rest) = keys.strip_prefix("Shift+") {
+        (rest, Some(true), false)
+    } else if let Some(rest) = keys.strip_prefix("Ctrl+") {
+        (rest, Some(false), true)
+    } else {
+        // A logical plus key normally requires Shift on a physical US layout,
+        // but other layouts do not. Match its logical value with either state.
+        (keys, (keys != "+").then_some(false), false)
+    };
     let key = match name {
         "Space" => egui::Key::Space,
+        "\u{2191}" => egui::Key::ArrowUp,
+        "\u{2193}" => egui::Key::ArrowDown,
         "\u{2190}" => egui::Key::ArrowLeft,
         "\u{2192}" => egui::Key::ArrowRight,
         "Home" => egui::Key::Home,
         "End" => egui::Key::End,
         "Esc" => egui::Key::Escape,
         "F1" => egui::Key::F1,
+        "+" => egui::Key::Plus,
+        "\u{2212}" => egui::Key::Minus,
         single => egui::Key::from_name(single)?,
     };
-    Some((key, shift))
+    Some(ParsedBinding {
+        key,
+        shift,
+        control,
+    })
 }
 
 impl eframe::App for Console {
@@ -1071,6 +1389,50 @@ impl eframe::App for Console {
     }
 }
 
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn every_visible_binding_is_dispatchable() {
+        for binding in BINDINGS {
+            assert!(
+                parse_binding(binding.keys).is_some(),
+                "visible binding {:?} cannot be parsed",
+                binding.keys
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_and_camera_arrows_have_distinct_modifiers() {
+        assert_eq!(
+            parse_binding("\u{2190}"),
+            Some(ParsedBinding {
+                key: egui::Key::ArrowLeft,
+                shift: Some(false),
+                control: false,
+            })
+        );
+        assert_eq!(
+            parse_binding("Ctrl+\u{2190}"),
+            Some(ParsedBinding {
+                key: egui::Key::ArrowLeft,
+                shift: Some(false),
+                control: true,
+            })
+        );
+        assert_eq!(
+            parse_binding("+"),
+            Some(ParsedBinding {
+                key: egui::Key::Plus,
+                shift: None,
+                control: false,
+            })
+        );
+    }
+}
+
 impl Console {
     /// Section 8.5: always visible, never dismissable.
     fn disclaimer(&self, ctx: &egui::Context) {
@@ -1102,21 +1464,56 @@ impl Console {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new(scene::REPLAY_LABEL).strong());
+                    // The console's identity over what it is currently doing,
+                    // as the reference designs stack a product name over a
+                    // subtitle. The subtitle is the mode rather than a tagline:
+                    // a reader looking up should learn what they are being
+                    // shown, and that it is a replay is the important part.
+                    panels::app_bar_identity(ui, APP_NAME, scene::REPLAY_LABEL);
                     ui.add_space(rhythm::SECTION_GAP);
-                    ui.label(
-                        RichText::new(eew_viz::format::replay_clock(self.clock_s()))
-                            .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
-                            .color(paint(neutral::TEXT_SECONDARY)),
-                    );
+                    // The link, in the position the references give a system
+                    // status pill. Driven by the backend's own connection
+                    // state, so a stale or dropped link reads here first.
+                    let (link_text, link_tone) = self.link_summary();
+                    chip(ui, &link_text, link_tone);
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(glyphs::KEYS).clicked() {
                             self.shortcuts_visible = !self.shortcuts_visible;
                         }
+                        ui.add_space(rhythm::CONTROL_GAP);
                         // A live-mode badge would be fail-coloured and cannot
                         // exist until live mode does.
                         chip(ui, "no warning capability", Tone::Fail);
-                        chip(ui, "replay", Tone::Info);
+                        ui.add_space(rhythm::SECTION_GAP);
+
+                        // Standing quantities, right to left in the order the
+                        // references place them: the clock outermost, then the
+                        // counts. Only numbers this console actually holds --
+                        // an online/total station ratio would need a station
+                        // registry that does not exist, and inventing the
+                        // denominator is how a partial network comes to look
+                        // complete.
+                        let _replay_metric = panels::app_bar_metric(
+                            ui,
+                            "replay",
+                            &eew_viz::format::replay_clock(self.clock_s()),
+                            None,
+                        );
+                        ui.add_space(rhythm::SECTION_GAP);
+                        let _product_metric = panels::app_bar_metric(
+                            ui,
+                            "products",
+                            &self.backend.products.len().to_string(),
+                            None,
+                        );
+                        ui.add_space(rhythm::SECTION_GAP);
+                        let _station_metric = panels::app_bar_metric(
+                            ui,
+                            "stations",
+                            &self.projected.stations().len().to_string(),
+                            None,
+                        );
                     });
                 });
             });
@@ -1224,6 +1621,21 @@ impl Console {
 
     fn side_column(&mut self, ctx: &egui::Context) {
         if !self.inspector_visible {
+            egui::SidePanel::right("inspector_collapsed")
+                .exact_width(chrome::INSPECTOR_COLLAPSED_W)
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(paint(neutral::SURFACE_1))
+                        .inner_margin(egui::Margin::symmetric(5, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        if panels::side_column_toggle(ui, false) {
+                            self.inspector_visible = true;
+                        }
+                    });
+                });
             return;
         }
         egui::SidePanel::right("inspector")
@@ -1258,6 +1670,14 @@ impl Console {
                                     self.tab = tab;
                                 }
                             }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if panels::side_column_toggle(ui, true) {
+                                        self.inspector_visible = false;
+                                    }
+                                },
+                            );
                         });
                         theme::rule(ui);
                         egui::ScrollArea::vertical()
@@ -1603,6 +2023,11 @@ impl Console {
 
     fn map(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_rect_before_wrap();
+        let inset = rhythm::PANEL_PADDING;
+        let map_controls_rect = egui::Rect::from_min_size(
+            egui::pos2(available.left() + inset, available.top() + inset),
+            egui::vec2(panels::MAP_CONTROLS_W, panels::MAP_CONTROLS_H),
+        );
         self.map_viewport = VizRect::new(
             available.min.x,
             available.min.y,
@@ -1611,11 +2036,41 @@ impl Console {
         );
         self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
 
-        let response = ui.allocate_rect(available, egui::Sense::click());
+        let response = ui
+            .allocate_rect(available, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
         self.hovered = response
             .hover_pos()
+            .filter(|position| !map_controls_rect.contains(*position))
             .map(|position| Point::new(position.x, position.y));
-        if let (true, Some(point)) = (response.clicked(), self.hovered) {
+        let pointer_over_controls = response
+            .hover_pos()
+            .is_some_and(|position| map_controls_rect.contains(position));
+        if !pointer_over_controls && response.dragged_by(egui::PointerButton::Primary) {
+            let delta = response.drag_delta();
+            self.apply_map_command(map_interaction::MapCommand::Pan {
+                delta_x: delta.x,
+                delta_y: delta.y,
+            });
+        }
+        if response.hovered()
+            && !pointer_over_controls
+            && let Some(anchor) = self.hovered
+        {
+            let wheel_y = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+            if let Some(command) = map_interaction::command_for_wheel(wheel_y, anchor) {
+                self.apply_map_command(command);
+                ui.ctx()
+                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
+        }
+        if !pointer_over_controls && response.double_clicked() {
+            response.request_focus();
+            self.apply_map_command(map_interaction::MapCommand::FitAll);
+        } else if let (true, Some(point)) =
+            (!pointer_over_controls && response.clicked(), self.hovered)
+        {
+            response.request_focus();
             // A click off the grid clears the pin rather than holding a cell
             // the reader did not choose. With nothing published there is no
             // grid at all, and every click clears.
@@ -1642,8 +2097,9 @@ impl Console {
             self.map_camera_error,
             rendered_context.is_some(),
         );
+        let (camera_note, camera_limited) = self.camera_map_note();
         let accessible_map = format!(
-            "{camera_text} {}",
+            "{camera_text} {camera_note}. {}",
             self.context_accessibility_text(rendered_context.as_deref())
         );
         response.widget_info(|| {
@@ -1680,7 +2136,6 @@ impl Console {
 
         // Map chrome sits above the scene: identity top-right, watermark and
         // hidden-layer notice bottom-left.
-        let inset = rhythm::PANEL_PADDING;
         let chrome_rect = egui::Rect::from_min_max(
             egui::pos2(available.left() + inset, available.top() + inset),
             egui::pos2(available.right() - inset, available.bottom() - inset),
@@ -1713,21 +2168,45 @@ impl Console {
             }
         }
 
+        let zoom_from_fit = self.map_camera.map(MapCameraState::zoom_from_fit);
+        let map_control_action = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(map_controls_rect), |ui| {
+                panels::map_controls(ui, zoom_from_fit)
+            })
+            .inner;
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 // No product, no chip. An identity chip with nothing behind it
                 // would name a measure and a model the console was never sent.
                 if let Some(motion) = self.projected.dominant_motion() {
-                    panels::identity_chip(ui, motion, self.measure, self.surface());
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(panels::MAP_SURFACE_KEY_W, panels::MAP_SURFACE_KEY_H),
+                        egui::Layout::top_down(egui::Align::RIGHT),
+                        |ui| {
+                            let map_legend =
+                                legend::legend(self.surface(), motion.product_kind, &self.layers);
+                            panels::map_product_key(ui, motion, &map_legend);
+                        },
+                    );
                 }
             });
         });
+        if let Some(action) = map_control_action
+            && let Some(command) = map_interaction::command_for_action(action, self.map_viewport)
+        {
+            self.apply_map_command(command);
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 panels::watermark(ui);
+                panels::camera_map_status(ui, &camera_note, camera_limited);
                 let (context_note, unavailable) =
                     self.context_map_note(rendered_context.as_deref());
                 panels::context_map_status(ui, &context_note, unavailable);
+                let (unplaced_detections, unplaced_picks) =
+                    self.projected.unplaced_station_products();
+                panels::unplaced_products_status(ui, unplaced_detections, unplaced_picks);
                 panels::map_footnote(ui, &self.layers);
             });
         });

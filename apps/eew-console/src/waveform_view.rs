@@ -1065,11 +1065,29 @@ mod tests {
     use eew_protocol::{Lifecycle, OpaqueId, ProtocolTimestamp, Revision};
     use eew_viz::{
         layout::Rect,
-        raster::{Command, rasterize},
+        raster::{Command, Frame, rasterize},
         tokens::{map, status},
     };
+    use std::{fs, path::PathBuf};
 
     const ORIGIN: i64 = 1_484_006_400_000_000_000;
+
+    fn write_marker_review_if_requested(frame: &Frame) {
+        if std::env::var("UPDATE_WAVEFORM_MARKER_REVIEW").as_deref() != Ok("1") {
+            return;
+        }
+        let directory =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/waveform-marker-review");
+        fs::create_dir_all(&directory).expect("create marker review directory");
+        let mut ppm = format!("P6\n{} {}\n255\n", frame.width(), frame.height()).into_bytes();
+        for y in 0..frame.height() {
+            for x in 0..frame.width() {
+                let pixel = frame.pixel(x, y).expect("frame coordinate");
+                ppm.extend_from_slice(&[pixel.r, pixel.g, pixel.b]);
+            }
+        }
+        fs::write(directory.join("marker-shapes.ppm"), ppm).expect("write marker review frame");
+    }
 
     fn viewport(reduction: Reduction) -> WaveformViewport {
         let (samples, columns) = match reduction {
@@ -1633,9 +1651,14 @@ mod tests {
             Command::FilledRect { colour, alpha, .. }
                 if *colour == map::PHASE_P && (*alpha - 0.14).abs() < f32::EPSILON
         )));
+        let frame = rasterize(&scene);
+        // Set `UPDATE_WAVEFORM_MARKER_REVIEW=1` to write a reviewable PPM under
+        // `target/waveform-marker-review` before accepting a deliberate hash
+        // change. The environment switch never weakens the assertion.
+        write_marker_review_if_requested(&frame);
         assert_eq!(
-            rasterize(&scene).digest(),
-            4_849_477_680_294_683_654,
+            frame.digest(),
+            15_528_547_110_244_159_359,
             "the deterministic marker reference frame changed; review before updating"
         );
     }

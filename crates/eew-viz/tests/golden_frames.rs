@@ -59,6 +59,7 @@ use eew_viz::{
     tokens::neutral,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 type Fallible<T> = Result<T, Box<dyn Error>>;
 
@@ -87,6 +88,8 @@ const MEAN_DELTA_E: f64 = 1.0;
 const MAX_CHANNEL_DELTA: u8 = 3;
 
 const VECTOR: &str = include_str!("../../../tests/fixtures/eew-reference-vector/v1/scenario.json");
+const GOLDEN_MANIFEST: &str =
+    include_str!("../../../tests/fixtures/console-golden/v1/manifest.json");
 
 fn reference_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/console-golden/v1")
@@ -94,6 +97,10 @@ fn reference_dir() -> PathBuf {
 
 fn updating() -> bool {
     std::env::var("UPDATE_GOLDEN_FRAMES").is_ok_and(|value| value == "1")
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -694,5 +701,31 @@ fn the_vector_under_test_is_the_committed_one() -> Fallible<()> {
         text(&vector, "/canonical_sha256")?,
         "9faaecccc71eae7a4ed06fb97a20c3e2563fd53a3cabc155f40880b15adb8b66"
     );
+    Ok(())
+}
+
+/// The human-readable corpus manifest is provenance, not decoration. Keep its
+/// byte counts and hashes tied to the frames a reviewer actually opens so a
+/// deliberate golden refresh cannot leave a plausible but stale inventory.
+#[test]
+fn the_manifest_inventories_the_exact_committed_frames() -> Fallible<()> {
+    let manifest: Value = serde_json::from_str(GOLDEN_MANIFEST)?;
+    let entries = at(&manifest, "/frames")?
+        .as_object()
+        .ok_or("manifest frames is not an object")?;
+    for (name, entry) in entries {
+        let bytes = fs::read(reference_dir().join(name))?;
+        assert_eq!(
+            entry["bytes"].as_u64(),
+            Some(u64::try_from(bytes.len())?),
+            "byte count drift for {name}"
+        );
+        assert_eq!(
+            entry["sha256"].as_str(),
+            Some(sha256(&bytes).as_str()),
+            "SHA-256 drift for {name}"
+        );
+    }
+    assert_eq!(entries.len(), cases().len() + 1, "manifest frame set drift");
     Ok(())
 }

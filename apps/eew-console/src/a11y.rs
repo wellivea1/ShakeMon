@@ -69,6 +69,7 @@ mod tests {
     use eew_viz::{
         inspect::Hold,
         layers::{Layer, LayerSet},
+        layout::chrome,
         legend::{self, Surface},
         ramp::Measure,
     };
@@ -388,6 +389,52 @@ mod tests {
         }
     }
 
+    /// Glance-level map furniture must expose the same actions and fixed scale
+    /// a sighted reader sees in the map corners.
+    #[test]
+    fn map_furniture_names_its_controls_and_fixed_domain() {
+        let legend = legend::legend(
+            Surface::Field(Measure::Pga),
+            eew_products::ground_motion::ProductKind::SourcePrediction,
+            &LayerSet::default(),
+        );
+        let projected = bundled_for_tests();
+        let motion = projected
+            .dominant_motion()
+            .expect("the bundled replay has a dominant product");
+        let update = tree_of(|ui| {
+            let _action = panels::map_controls(ui, Some(1.25));
+            panels::map_product_key(ui, motion, &legend);
+        });
+        let text = readable(&update);
+        let names = labels(&update);
+
+        for expected in ["zoom in", "zoom out", "fit all products"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.to_lowercase().contains(expected)),
+                "the map control has no descriptive name for {expected:?}: {names:?}"
+            );
+        }
+        assert!(
+            text.contains("north up"),
+            "the north-up mark is silent: {text}"
+        );
+        for expected in [
+            "peak ground acceleration",
+            "fixed log scale",
+            "0.1",
+            "1000 cm/s",
+            "1.25",
+        ] {
+            assert!(
+                text.contains(expected),
+                "the map furniture omits {expected:?}: {text}"
+            );
+        }
+    }
+
     /// Section 9: the overlay is the keyboard map, so every binding in the
     /// table must be legible there.
     #[test]
@@ -406,6 +453,194 @@ mod tests {
                 binding.keys
             );
         }
+    }
+
+    /// The external reference must not deny products the console is holding.
+    ///
+    /// This card is the one place a reader sees a real reviewed event, and it
+    /// sits in a console whose other event panels are empty. It said "SYSTEM
+    /// DETECTION UNAVAILABLE" as a constant, which was true while no detector
+    /// existed and became a denial of published products the moment one did.
+    ///
+    /// The opposite mistake is worse: a count printed beside a catalogue entry
+    /// is close enough to an association to be read as one, and nothing in this
+    /// system associates anything. So the card must state both the counts and
+    /// that they are unrelated to the event above them.
+    #[test]
+    fn the_external_reference_states_what_the_system_has_without_associating_it() {
+        let bundled: Projected = crate::projection::bundled_with_external_reference_for_tests();
+        assert!(
+            bundled.external_reference().is_some(),
+            "the fixture has no external reference to render"
+        );
+        assert!(
+            !bundled.detections().is_empty(),
+            "premise vacuous: the fixture publishes no detection to deny"
+        );
+
+        let update = tree_of(|ui| panels::external_reference(ui, &bundled));
+        let text = readable(&update);
+        assert!(
+            !text.contains("system detection unavailable"),
+            "the card denies detections the console is holding"
+        );
+        assert!(
+            text.contains("not associated with this event"),
+            "the card states a detection count without saying it is unassociated"
+        );
+        assert!(
+            text.contains("external reference"),
+            "the card no longer says whose answer the event is"
+        );
+    }
+
+    /// The application bar must expose its identity and standing numbers.
+    ///
+    /// The reference designs put a product identity, a system-status pill, and
+    /// a row of standing quantities in the bar. Stacking a caption over a value
+    /// is a visual arrangement, and a visual arrangement is exactly the kind of
+    /// thing that reads perfectly on screen while exposing nothing: the caption
+    /// and its value have to arrive as separate readable text, or a reader
+    /// using assistive technology gets a bare number with no idea what it
+    /// counts.
+    #[test]
+    fn the_application_bar_reads_its_identity_and_standing_values() {
+        let update = tree_of(|ui| {
+            panels::app_bar_identity(ui, "EEW Console", "Backend replay");
+            let _stations = panels::app_bar_metric(ui, "stations", "12", None);
+            let _products = panels::app_bar_metric(ui, "products", "34", None);
+        });
+        let text = readable(&update);
+
+        assert!(text.contains("eew console"), "the bar states no identity");
+        assert!(
+            text.contains("backend replay"),
+            "the bar does not say what mode it is in"
+        );
+        for expected in ["stations", "12", "products", "34"] {
+            assert!(
+                text.contains(expected),
+                "the bar never exposes {expected:?}; a caption or its value is decoration only"
+            );
+        }
+    }
+
+    /// Metric stacks in a right-to-left bar must remain separate columns.
+    ///
+    /// `Ui::vertical` is greedy inside a right-to-left row: the first metric
+    /// used to claim the entire remaining width, paint at the far left, and
+    /// squeeze the other captions into overlapping single letters. Text still
+    /// reached AccessKit, so the accessibility-only test above could not see
+    /// the physical defect.
+    #[test]
+    fn application_bar_metrics_allocate_three_distinct_columns() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+
+        for scale in [1.0_f32, 1.25, 1.5] {
+            ctx.set_pixels_per_point(scale);
+            let mut columns = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1_200.0, chrome::APP_BAR_H),
+                    )),
+                    ..egui::RawInput::default()
+                };
+                let _output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.allocate_space(egui::vec2(180.0, 1.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    columns = vec![
+                                        panels::app_bar_metric(ui, "replay", "T+00.00 s", None),
+                                        panels::app_bar_metric(ui, "products", "10", None),
+                                        panels::app_bar_metric(ui, "stations", "8", None),
+                                    ];
+                                },
+                            );
+                        });
+                    });
+                });
+            }
+
+            assert_eq!(columns.len(), 3);
+            for column in &columns {
+                assert!(
+                    column.width() <= 82.01,
+                    "a metric greedily claimed {:.1} points (more than its 82-point bound) at UI scale {scale}",
+                    column.width()
+                );
+                assert!(
+                    column.height() <= 30.01 && column.height() < chrome::APP_BAR_H,
+                    "a metric exceeds the compact bar at UI scale {scale}: {column:?}"
+                );
+            }
+            for pair in columns.windows(2) {
+                assert!(
+                    pair[1].right() <= pair[0].left(),
+                    "metric columns overlap at UI scale {scale}: {columns:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn side_column_collapse_and_restore_are_named() {
+        let update = tree_of(|ui| {
+            let _collapse = panels::side_column_toggle(ui, true);
+            let _restore = panels::side_column_toggle(ui, false);
+        });
+        let names = labels(&update);
+        for expected in ["collapse layers and inspector", "show layers and inspector"] {
+            assert!(
+                names
+                    .iter()
+                    .any(|name| name.to_lowercase().contains(expected)),
+                "the sidebar toggle omits {expected:?}: {names:?}"
+            );
+        }
+    }
+
+    /// The map must say what it is holding and cannot place.
+    ///
+    /// A station mark may appear only where the geometry is authoritative, so
+    /// drawing nothing for a detection whose station has no location is
+    /// correct. Drawing nothing and *saying* nothing are different: a reader
+    /// with candidates in the Products view and an empty map cannot tell "the
+    /// map is missing these" from "these cannot be placed", and the first
+    /// reading makes the console look broken while the second is the truth.
+    #[test]
+    fn the_map_states_the_station_products_it_cannot_place() {
+        let bundled: Projected = bundled_for_tests();
+        let (detections, picks) = bundled.unplaced_station_products();
+        assert!(
+            detections > 0 || picks > 0,
+            "premise vacuous: every station product in the fixture is placeable"
+        );
+
+        let update = tree_of(|ui| panels::unplaced_products_status(ui, detections, picks));
+        let text = readable(&update);
+        assert!(
+            text.contains("unplaced"),
+            "the map holds unplaceable products and says nothing"
+        );
+        assert!(
+            text.contains("no authoritative station geometry"),
+            "the map says products are missing without saying why"
+        );
+
+        // And nothing is drawn when there is nothing to say, so the line is a
+        // statement about this session rather than permanent chrome.
+        let quiet = tree_of(|ui| panels::unplaced_products_status(ui, 0, 0));
+        assert!(
+            !readable(&quiet).contains("unplaced"),
+            "the map claims unplaced products when it holds none"
+        );
     }
 
     /// The first product-reachable station slice is not useful if its safety
@@ -431,7 +666,6 @@ mod tests {
             "station detections and phase picks",
             "station observation",
             "no event association",
-            "development thresholds",
             "no warning capability",
             "bundled.synthetic.candidate.1",
             "bundled.synthetic.pick.1",
@@ -446,6 +680,15 @@ mod tests {
                 "the Products view never states {expected:?}"
             );
         }
+        // This assertion used to expect "development thresholds" from the
+        // section chip *and* "thresholds unselected" from the cards below it --
+        // two different claims about the same products, on one screen, pinned
+        // by the test that was supposed to catch exactly that. The chip now
+        // reads the products' own basis, so the stronger claim must be absent.
+        assert!(
+            !products_text.contains("development thresholds"),
+            "the Products view claims a development threshold basis the products do not carry"
+        );
 
         let stations_update = tree_of(|ui| views::stations(ui, &bundled, 7.5));
         let stations_text = readable(&stations_update);

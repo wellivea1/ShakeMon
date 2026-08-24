@@ -279,7 +279,7 @@ pub fn products(
 /// Validated station detections and phase picks, without event aggregation.
 fn station_product_details(ui: &mut Ui, projected: &Projected) {
     section(ui, "Station detections and phase picks");
-    station_product_scope(ui);
+    station_product_scope(ui, projected);
 
     if projected.detections().is_empty() && projected.picks().is_empty() {
         note(
@@ -299,11 +299,49 @@ fn station_product_details(ui: &mut Ui, projected: &Projected) {
     }
 }
 
-fn station_product_scope(ui: &mut Ui) {
+/// The threshold provenance every product in view agrees on.
+///
+/// `None` when nothing is in view, and `Some(None)` when they disagree. The
+/// section chip used to state "development thresholds" as a constant while the
+/// cards below it read their real basis off each product and said "thresholds
+/// unselected" -- two different claims about the same products, on one screen,
+/// and the stronger of the two was the one that was wrong.
+fn shared_threshold_basis(projected: &Projected) -> Option<Option<ThresholdBasis>> {
+    let mut bases = projected
+        .detections()
+        .iter()
+        .map(|detection| detection.payload.detector.threshold_basis)
+        .chain(
+            projected
+                .picks()
+                .iter()
+                .map(|pick| pick.payload.picker.threshold_basis),
+        );
+    let first = bases.next()?;
+    Some(if bases.all(|basis| basis == first) {
+        first
+    } else {
+        // Deliberately collapsed to "unavailable" rather than to the weakest
+        // of them. A screen showing two provenances has no single answer, and
+        // naming one would be choosing which product the reader believes.
+        None
+    })
+}
+
+fn station_product_scope(ui: &mut Ui, projected: &Projected) {
     ui.horizontal_wrapped(|ui| {
         chip(ui, "station observation", Tone::Info);
         chip(ui, "no event association", Tone::Warn);
-        chip(ui, "development thresholds", Tone::Warn);
+        match shared_threshold_basis(projected) {
+            Some(basis) => chip(
+                ui,
+                threshold_basis_label(basis),
+                threshold_basis_tone(basis),
+            ),
+            // Nothing in view, so there is no threshold provenance to state.
+            // A chip here would describe products that are not on the screen.
+            None => chip(ui, "no products in view", Tone::Info),
+        }
         chip(ui, "no warning capability", Tone::Fail);
     });
     note(
@@ -996,7 +1034,7 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
 
 fn station_detection_history(ui: &mut Ui, projected: &Projected) {
     section(ui, "Detection and pick history by station");
-    station_product_scope(ui);
+    station_product_scope(ui, projected);
     if projected.detections().is_empty() && projected.picks().is_empty() {
         note(
             ui,

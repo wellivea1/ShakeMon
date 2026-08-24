@@ -20,16 +20,37 @@ use eew_products::{
 use eew_viz::{
     camera::DisplayTransform,
     chrome::{SCALE_TICK_PX, ScaleBar, graticule_lines},
+    color::Rgb,
     format,
     inspect::{CellValue, Inspection, ProductRow, StationRow, compass},
     keymap::{Action, Group, bindings_in},
     layers::{Basis, Layer, LayerSet},
     layout::rhythm,
-    legend::{Legend, Surface},
+    legend::Legend,
     ramp::Measure,
     tokens::{neutral, status},
 };
 use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
+
+/// Width of one standing metric in the application bar.
+///
+/// A vertical child inside a right-to-left row otherwise claims the whole
+/// remaining row before laying its labels out. The first metric then starts at
+/// the left edge while every later metric is squeezed into the same few
+/// pixels. A fixed column is both the visual alignment rule and the bound that
+/// prevents that greedy allocation.
+const APP_BAR_METRIC_W: f32 = 82.0;
+/// Height of the caption-over-value stack inside the compact 40-point bar.
+const APP_BAR_METRIC_H: f32 = 28.0;
+
+/// Width reserved for the functional map-control stack.
+pub const MAP_CONTROLS_W: f32 = 46.0;
+/// Height reserved for north, zoom, and fit controls.
+pub const MAP_CONTROLS_H: f32 = 160.0;
+/// Width of the always-visible dominant-surface key.
+pub const MAP_SURFACE_KEY_W: f32 = 312.0;
+/// Height reserved for identity plus the dominant-surface key.
+pub const MAP_SURFACE_KEY_H: f32 = 76.0;
 
 /// Renders the layer control, section 6.4.
 ///
@@ -126,6 +147,119 @@ pub fn context_map_status(ui: &mut Ui, text: &str, unavailable: bool) {
         .corner_radius(egui::CornerRadius::same(2))
         .inner_margin(egui::Margin::symmetric(5, 2))
         .show(ui, |ui| context_status(ui, text, unavailable));
+}
+
+/// Persistent camera/follow state with the same contrast-stable map backing.
+pub fn camera_map_status(ui: &mut Ui, text: &str, limited_or_refused: bool) {
+    egui::Frame::NONE
+        .fill(theme::translucent(neutral::CANVAS, 0.78))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| context_status(ui, text, limited_or_refused));
+}
+
+/// States station products the map is holding but cannot place.
+///
+/// The map is right to draw nothing for a detection whose station has no
+/// authoritative geometry -- planning 16 and the campaign's own rule allow a
+/// station mark only when the geometry is authoritative, and a synthetic
+/// coordinate would be a fabricated observation. But drawing nothing and saying
+/// nothing are different: a reader looking at candidates in the Products view
+/// and an empty map cannot tell "the map is missing these" from "these cannot
+/// be placed", and the first reading makes the console look broken while the
+/// second is the truth.
+pub fn unplaced_products_status(ui: &mut Ui, detections: usize, picks: usize) {
+    if detections == 0 && picks == 0 {
+        return;
+    }
+    let text = format!(
+        "{detections} DETECTION(S) \u{b7} {picks} PICK(S) UNPLACED \u{b7} NO AUTHORITATIVE \
+         STATION GEOMETRY"
+    );
+    egui::Frame::NONE
+        .fill(theme::translucent(neutral::CANVAS, 0.78))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| context_status(ui, &text, true));
+}
+
+/// A standing quantity: its caption above, its value below.
+///
+/// The shape the reference designs use for numbers that are always on screen —
+/// latency, station counts, a clock. Stacking is what makes them readable at a
+/// glance: the caption names the quantity once, and after the first look a
+/// reader is scanning values in a fixed position rather than re-reading labels.
+///
+/// The value is monospace so a changing number does not reflow the ones beside
+/// it. A metric whose value jitters horizontally is one a reader has to
+/// re-find every time it updates.
+#[must_use = "the metric column rectangle is useful when verifying bar layout"]
+pub fn app_bar_metric(ui: &mut Ui, caption: &str, value: &str, tone: Option<Rgb>) -> egui::Rect {
+    ui.allocate_ui_with_layout(
+        egui::vec2(APP_BAR_METRIC_W, APP_BAR_METRIC_H),
+        Layout::top_down(Align::LEFT),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(
+                RichText::new(caption.to_uppercase())
+                    .size(theme::CAPTION_PT)
+                    .color(paint(neutral::TEXT_TERTIARY)),
+            );
+            ui.label(
+                RichText::new(value)
+                    .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                    .color(paint(tone.unwrap_or(neutral::TEXT_PRIMARY))),
+            );
+        },
+    )
+    .response
+    .rect
+}
+
+/// The product identity, over what it is currently doing.
+///
+/// Two lines rather than one, as the references put the console's name over a
+/// subtitle. The second line is the mode, not a tagline: a reader who looks up
+/// at the top of the window should learn what this console is showing them,
+/// and "experimental replay" is the single most important thing about it.
+pub fn app_bar_identity(ui: &mut Ui, name: &str, mode: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(
+            RichText::new(name)
+                .size(theme::BODY_PT)
+                .strong()
+                .color(paint(neutral::TEXT_PRIMARY)),
+        );
+        ui.label(
+            RichText::new(mode.to_uppercase())
+                .size(theme::CAPTION_PT)
+                .color(paint(neutral::TEXT_TERTIARY)),
+        );
+    });
+}
+
+/// Collapses or restores the complete Layers/Legend/Inspector column.
+///
+/// The chevron is intentionally small, but its accessible name and tooltip are
+/// complete. The same local visibility state is also available from the
+/// keyboard binding; neither path changes a product or backend state.
+pub fn side_column_toggle(ui: &mut Ui, expanded: bool) -> bool {
+    let (caption, name) = if expanded {
+        (">", "Collapse layers and inspector")
+    } else {
+        ("<", "Show layers and inspector")
+    };
+    let response = ui.add_sized(
+        egui::vec2(26.0, 22.0),
+        egui::Button::new(
+            RichText::new(caption)
+                .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                .color(paint(neutral::TEXT_SECONDARY)),
+        ),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    response.on_hover_text(name).clicked()
 }
 
 /// Renders the generated legend, section 6.4.
@@ -561,62 +695,54 @@ const MIN_TRACK_W: f32 = 120.0;
 
 /// Renders the status rail, section 8.1.
 pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
-    section(ui, "Pipeline");
-    for stage in [
-        "Acquisition",
-        "Admission",
-        "Continuity",
-        "DSP",
-        "Detection",
-        "Association",
-        "Products",
-    ] {
+    // Lead with what is actually running. The science pipeline below is
+    // deliberately unavailable, but seven identical unavailable rows must not
+    // bury the useful distinction between a connected replay and no backend.
+    section(ui, "Run state");
+    theme::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(stage)
-                    .size(theme::SMALL_PT)
-                    .color(paint(neutral::TEXT_SECONDARY)),
-            );
+            let tone = if backend.connection.is_current() {
+                Tone::Info
+            } else {
+                Tone::Warn
+            };
+            chip(ui, backend.connection.label(), tone);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                note(ui, "not implemented");
+                ui.label(
+                    RichText::new(
+                        backend
+                            .position_s()
+                            .map_or_else(|| format::UNAVAILABLE.to_owned(), format::replay_clock),
+                    )
+                    .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                    .color(paint(neutral::TEXT_PRIMARY)),
+                );
             });
         });
-    }
-
-    section(ui, "Events");
-    note(ui, "No event hypotheses. The detector is not built.");
-
-    // The backend, before the science: a reader looking at an empty map needs
-    // to know whether nothing is happening or nothing is connected.
-    section(ui, "Backend");
-    ui.horizontal(|ui| {
-        let tone = if backend.connection.is_current() {
-            Tone::Info
-        } else {
-            Tone::Warn
-        };
-        chip(ui, backend.connection.label(), tone);
+        ui.add_space(rhythm::LABEL_GAP);
+        field(
+            ui,
+            "Service",
+            backend
+                .service_instance_id
+                .as_deref()
+                .unwrap_or(format::UNAVAILABLE),
+        );
+        field(ui, "Sequence", &backend.sequence.to_string());
+        field(ui, "Products", &backend.products.len().to_string());
+        field(ui, "Stations", &projected.stations().len().to_string());
+        field(
+            ui,
+            "Stream",
+            backend
+                .stream_epoch
+                .as_deref()
+                .unwrap_or(format::UNAVAILABLE),
+        );
+        if backend.pending_commands > 0 {
+            field(ui, "Pending", &backend.pending_commands.to_string());
+        }
     });
-    field(
-        ui,
-        "Service",
-        backend
-            .service_instance_id
-            .as_deref()
-            .unwrap_or(format::UNAVAILABLE),
-    );
-    field(ui, "Sequence", &backend.sequence.to_string());
-    field(
-        ui,
-        "Clock",
-        &backend
-            .position_s()
-            .map_or_else(|| format::UNAVAILABLE.to_owned(), format::replay_clock),
-    );
-    field(ui, "Products", &backend.products.len().to_string());
-    if backend.pending_commands > 0 {
-        field(ui, "Pending", &backend.pending_commands.to_string());
-    }
     if let Some(error) = &backend.last_command_error {
         note(ui, error);
     }
@@ -631,14 +757,6 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             ),
         );
     }
-    field(
-        ui,
-        "Stream",
-        backend
-            .stream_epoch
-            .as_deref()
-            .unwrap_or(format::UNAVAILABLE),
-    );
     live_shadow(ui, projected, backend);
     let undrawn = projected.undrawn().len();
     if undrawn > 0 {
@@ -652,32 +770,62 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         );
     }
 
-    section(ui, "Replay");
-    match projected.grid() {
-        Some(grid) => {
-            field(
-                ui,
-                "Cells",
-                &format!("{}\u{d7}{}", grid.rows(), grid.columns()),
-            );
+    section(ui, "Science pipeline");
+    theme::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for stage in [
+            "Acquisition",
+            "Admission",
+            "Continuity",
+            "DSP",
+            "Detection",
+            "Association",
+            "Products",
+        ] {
+            pipeline_stage(ui, stage);
         }
-        None => field(ui, "Cells", format::UNAVAILABLE),
-    }
-    field(ui, "Patches", &projected.patches().len().to_string());
-    field(ui, "Stations", &projected.stations().len().to_string());
-    match projected.hypocenter() {
-        Some(source) => {
-            field(ui, "Hypocentre", &format::coordinate(source.latitude_deg()));
-            field(ui, "", &format::coordinate(source.longitude_deg()));
-            field(ui, "Depth", &format::distance_km(Some(source.depth_km())));
-        }
-        None => field(ui, "Hypocentre", format::UNAVAILABLE),
-    }
+    });
 
-    section(ui, "Dominant product");
-    match projected.dominant_motion() {
+    section(ui, "Event hypotheses");
+    theme::card(ui, |ui| {
+        ui.horizontal(|ui| chip(ui, "none published", Tone::Quiet));
+        ui.add_space(rhythm::LABEL_GAP);
+        note(ui, "The detector and event association are not built.");
+    });
+
+    section(ui, "Geographic products");
+    theme::card(ui, |ui| {
+        match projected.grid() {
+            Some(grid) => field(
+                ui,
+                "Grid",
+                &format!("{}\u{d7}{} cells", grid.rows(), grid.columns()),
+            ),
+            None => field(ui, "Grid", format::UNAVAILABLE),
+        }
+        field(ui, "Fault patches", &projected.patches().len().to_string());
+        field(ui, "Observations", &projected.stations().len().to_string());
+        match projected.hypocenter() {
+            Some(source) => {
+                field(ui, "Hypocentre", &format::coordinate(source.latitude_deg()));
+                field(ui, "", &format::coordinate(source.longitude_deg()));
+                field(ui, "Depth", &format::distance_km(Some(source.depth_km())));
+            }
+            None => field(ui, "Hypocentre", format::UNAVAILABLE),
+        }
+    });
+
+    section(ui, "Dominant surface");
+    theme::card(ui, |ui| match projected.dominant_motion() {
         Some(motion) => {
-            field(ui, "Kind", &motion.product_kind.label().replace('_', " "));
+            ui.horizontal(|ui| {
+                chip(
+                    ui,
+                    &motion.product_kind.label().replace('_', " "),
+                    Tone::Quiet,
+                );
+            });
+            ui.add_space(rhythm::LABEL_GAP);
             field(ui, "Measure", &motion.measure);
             field(ui, "Model", &motion.model_id);
             ui.horizontal(|ui| {
@@ -685,13 +833,35 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             });
             note(
                 ui,
-                "A project-authored synthetic relation with no regional validity.",
+                "Project-authored synthetic relation; no regional validity.",
             );
         }
         // No product, so no claim about one. The console does not name a model
         // it has not been sent.
         None => note(ui, "No ground-motion product has been published."),
-    }
+    });
+}
+
+/// One unavailable stage with an explicit empty indicator.
+fn pipeline_stage(ui: &mut Ui, stage: &str) {
+    ui.horizontal(|ui| {
+        let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().rect_stroke(
+            mark,
+            egui::CornerRadius::same(1),
+            egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::TEXT_DISABLED)),
+            egui::StrokeKind::Inside,
+        );
+        ui.add_space(rhythm::LABEL_GAP);
+        ui.label(
+            RichText::new(stage)
+                .size(theme::SMALL_PT)
+                .color(paint(neutral::TEXT_SECONDARY)),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            note(ui, "not implemented");
+        });
+    });
 }
 
 /// Local alerts, and the local preferences that govern them.
@@ -799,104 +969,104 @@ pub fn alerts(
 /// a measurement, and ADR-0043 put the clock on the backend for that reason.
 fn live_shadow(ui: &mut Ui, projected: &Projected, backend: &BackendView) {
     section(ui, "Input");
-    let Some(feed) = projected.feed() else {
-        // Distinct from "not configured": the backend has not spoken yet.
-        note(ui, "The backend has not described its input.");
-        return;
-    };
+    theme::card(ui, |ui| {
+        let Some(feed) = projected.feed() else {
+            // Distinct from "not configured": the backend has not spoken yet.
+            note(ui, "The backend has not described its input.");
+            return;
+        };
 
-    let (link, tone) = match feed.link_state {
-        LinkState::Connected => ("connected", Tone::Info),
-        LinkState::Reconnecting => ("reconnecting", Tone::Warn),
-        LinkState::Lost => ("lost", Tone::Fail),
-        // Not a failure. This system has no live provider, and a warning chip
-        // here would report a fault where there is a design boundary.
-        LinkState::NotConfigured => ("no live provider", Tone::Warn),
-    };
-    ui.horizontal(|ui| {
-        chip(ui, link, tone);
-    });
-    field(
-        ui,
-        "Source",
-        match feed.source_kind {
-            SourceKind::None => "none",
-            SourceKind::BundledFixture => "bundled fixture",
-            SourceKind::Archive => "verified archive",
-            SourceKind::LiveStream => "live stream",
-        },
-    );
-
-    field(
-        ui,
-        "Data age",
-        &age(feed.newest_data_utc.as_deref(), backend),
-    );
-    field(
-        ui,
-        "Product age",
-        &age(feed.newest_product_utc.as_deref(), backend),
-    );
-    field(
-        ui,
-        "Clock",
-        match feed.clock_quality {
-            ClockQuality::ReplayExact => "replay, exact",
-            ClockQuality::Disciplined => "disciplined",
-            ClockQuality::HostUnqualified => "host, unqualified",
-        },
-    );
-
-    // Every component, named, whether or not it has a value. A decomposition
-    // that hid its absent parts would look complete.
-    field(
-        ui,
-        "Latency basis",
-        match feed.latency_basis {
-            LatencyBasis::Unavailable => "not measured",
-            LatencyBasis::Captured => "captured",
-            LatencyBasis::Modeled => "modeled",
-        },
-    );
-    for (label, value) in [
-        ("Transport", feed.latency.transport_ms),
-        ("Recordization", feed.latency.recordization_ms),
-        ("Admission", feed.latency.admission_ms),
-        ("Processing", feed.latency.processing_ms),
-    ] {
+        let (link, tone) = match feed.link_state {
+            LinkState::Connected => ("connected", Tone::Info),
+            LinkState::Reconnecting => ("reconnecting", Tone::Warn),
+            LinkState::Lost => ("lost", Tone::Fail),
+            // Not a failure. This system has no live provider, and a warning
+            // chip here would report a fault where there is a design boundary.
+            LinkState::NotConfigured => ("no live provider", Tone::Warn),
+        };
+        ui.horizontal(|ui| {
+            chip(ui, link, tone);
+        });
+        ui.add_space(rhythm::LABEL_GAP);
         field(
             ui,
-            label,
-            &value.map_or_else(
-                || format::UNAVAILABLE.to_owned(),
-                |milliseconds| format!("{milliseconds:.1} ms"),
-            ),
+            "Source",
+            match feed.source_kind {
+                SourceKind::None => "none",
+                SourceKind::BundledFixture => "bundled fixture",
+                SourceKind::Archive => "verified archive",
+                SourceKind::LiveStream => "live stream",
+            },
         );
-    }
 
-    let census = feed.stations;
-    field(
-        ui,
-        "Channels",
-        // Short, because the rail is narrow and a truncated value hides the
-        // number it exists to show. The label already carries the noun.
-        &format!("{} of {}", census.delivering, census.named),
-    );
-    if census.silent > 0 {
-        // Named and delivering nothing. Said plainly, because a station set
-        // that looks complete while a component is missing is the failure this
-        // count exists to prevent.
-        note(
+        field(
             ui,
-            &format!("{} named channel(s) delivered nothing.", census.silent),
+            "Data age",
+            &age(feed.newest_data_utc.as_deref(), backend),
         );
-    }
-    if census.degraded > 0 {
-        note(
+        field(
             ui,
-            &format!("{} channel(s) are delivering degraded.", census.degraded),
+            "Product age",
+            &age(feed.newest_product_utc.as_deref(), backend),
         );
-    }
+        field(
+            ui,
+            "Clock",
+            match feed.clock_quality {
+                ClockQuality::ReplayExact => "replay, exact",
+                ClockQuality::Disciplined => "disciplined",
+                ClockQuality::HostUnqualified => "host, unqualified",
+            },
+        );
+
+        // Every component, named, whether or not it has a value. A
+        // decomposition that hid its absent parts would look complete.
+        field(
+            ui,
+            "Latency basis",
+            match feed.latency_basis {
+                LatencyBasis::Unavailable => "not measured",
+                LatencyBasis::Captured => "captured",
+                LatencyBasis::Modeled => "modeled",
+            },
+        );
+        for (label, value) in [
+            ("Transport", feed.latency.transport_ms),
+            ("Recordization", feed.latency.recordization_ms),
+            ("Admission", feed.latency.admission_ms),
+            ("Processing", feed.latency.processing_ms),
+        ] {
+            field(
+                ui,
+                label,
+                &value.map_or_else(
+                    || format::UNAVAILABLE.to_owned(),
+                    |milliseconds| format!("{milliseconds:.1} ms"),
+                ),
+            );
+        }
+
+        let census = feed.stations;
+        field(
+            ui,
+            "Channels",
+            // Short, because the rail is narrow and a truncated value hides
+            // the number it exists to show. The label already carries the noun.
+            &format!("{} of {}", census.delivering, census.named),
+        );
+        if census.silent > 0 {
+            note(
+                ui,
+                &format!("{} named channel(s) delivered nothing.", census.silent),
+            );
+        }
+        if census.degraded > 0 {
+            note(
+                ui,
+                &format!("{} channel(s) are delivering degraded.", census.degraded),
+            );
+        }
+    });
 }
 
 /// Whole nanoseconds as seconds, for display.
@@ -979,10 +1149,27 @@ pub fn external_reference(ui: &mut Ui, projected: &Projected) {
         );
         // Deliberately not a chip: a project detection would be one, and this
         // must not be mistaken for one at a glance.
+        //
+        // This line said "SYSTEM DETECTION UNAVAILABLE" as a constant, which
+        // was true while no detector existed and became a denial of products
+        // the console was holding the moment one did. What it must never say is
+        // that the system's detections are *this* event: station candidates are
+        // not events, nothing associates them, and a count printed beside a
+        // catalogue entry is close enough to an association to be read as one.
+        // So it states the counts and says plainly that they are unrelated.
+        let detections = projected.detections().len();
+        let picks = projected.picks().len();
         ui.label(
-            RichText::new("SYSTEM DETECTION UNAVAILABLE")
-                .size(theme::SMALL_PT)
-                .color(paint(neutral::TEXT_SECONDARY)),
+            RichText::new(if detections == 0 && picks == 0 {
+                "NO SYSTEM DETECTION PUBLISHED".to_owned()
+            } else {
+                format!(
+                    "SYSTEM HAS {detections} STATION DETECTION(S), {picks} PICK(S) \u{b7} \
+                     NOT ASSOCIATED WITH THIS EVENT"
+                )
+            })
+            .size(theme::SMALL_PT)
+            .color(paint(neutral::TEXT_SECONDARY)),
         );
         ui.add_space(rhythm::LABEL_GAP);
 
@@ -1068,16 +1255,120 @@ pub fn shortcuts(ui: &mut Ui) {
     }
 }
 
-/// The product identity chip drawn over the map's top-right corner, section 6.4.
+/// Functional north/zoom/fit furniture for the map's top-left corner.
 ///
-/// Persistent, so the dominant surface is never ambiguous.
-pub fn identity_chip(ui: &mut Ui, motion: &GroundMotionGrid, measure: Measure, surface: Surface) {
-    let scale = match surface {
-        Surface::Field(_) => measure.units(),
-        Surface::Intensity => "MMI",
-    };
+/// The controls dispatch the same declared actions as the keyboard bindings;
+/// they own no camera or scientific state. A map that can be dragged and
+/// zoomed but carries no visible affordance looks like a static illustration.
+pub fn map_controls(ui: &mut Ui, zoom_from_fit: Option<f64>) -> Option<Action> {
+    let mut action = None;
     egui::Frame::NONE
-        .fill(paint(neutral::SURFACE_2))
+        .fill(theme::translucent(neutral::SURFACE_2, 0.94))
+        .stroke(egui::Stroke::new(
+            rhythm::HAIRLINE,
+            paint(neutral::BORDER_STRONG),
+        ))
+        .corner_radius(egui::CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(5, 6))
+        .show(ui, |ui| {
+            ui.set_width(MAP_CONTROLS_W - 10.0);
+            ui.vertical_centered(|ui| {
+                north_up_mark(ui);
+                ui.add_space(rhythm::LABEL_GAP);
+
+                if named_map_button(ui, "+", "Zoom in").clicked() {
+                    action = Some(Action::MapZoomIn);
+                }
+                if named_map_button(ui, "\u{2212}", "Zoom out").clicked() {
+                    action = Some(Action::MapZoomOut);
+                }
+                if named_map_button(ui, "FIT", "Fit all products").clicked() {
+                    action = Some(Action::MapFitAll);
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        zoom_from_fit.map_or_else(
+                            || "\u{2014}".to_owned(),
+                            |zoom| format!("{zoom:.2}\u{d7}"),
+                        ),
+                    )
+                    .font(FontId::new(9.0, FontFamily::Monospace))
+                    .color(paint(neutral::TEXT_SECONDARY)),
+                );
+            });
+        });
+    action
+}
+
+fn named_map_button(ui: &mut Ui, caption: &str, accessible_name: &'static str) -> egui::Response {
+    let response = ui.add_sized(
+        egui::vec2(MAP_CONTROLS_W - 12.0, 24.0),
+        egui::Button::new(
+            RichText::new(caption)
+                .size(if caption == "FIT" {
+                    9.0
+                } else {
+                    theme::BODY_PT
+                })
+                .color(paint(neutral::TEXT_PRIMARY)),
+        ),
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible_name));
+    response.on_hover_text(accessible_name)
+}
+
+fn north_up_mark(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(MAP_CONTROLS_W - 12.0, 24.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let centre = rect.center();
+    let tip = egui::pos2(centre.x, rect.top() + 4.0);
+    let tail = egui::pos2(centre.x, rect.bottom() - 4.0);
+    let stroke = egui::Stroke::new(1.5_f32, paint(neutral::TEXT_PRIMARY));
+    painter.circle_stroke(
+        centre,
+        10.0,
+        egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::BORDER_STRONG)),
+    );
+    painter.line_segment([tail, tip], stroke);
+    painter.line_segment([tip, tip + egui::vec2(-3.5, 5.0)], stroke);
+    painter.line_segment([tip, tip + egui::vec2(3.5, 5.0)], stroke);
+    ui.label(
+        RichText::new("NORTH UP")
+            .size(7.0)
+            .color(paint(neutral::TEXT_SECONDARY)),
+    )
+    .on_hover_text("Map north is up");
+}
+
+/// Always-visible compact identity and key for the dominant scalar surface.
+///
+/// The full legend remains in the right column. This glance-level scale is
+/// generated from that same legend, so it cannot drift from the field or imply
+/// frame-relative scaling. Identity and scale share one frame to reduce map
+/// occlusion and keep the qualification adjacent to what it qualifies.
+pub fn map_product_key(ui: &mut Ui, motion: &GroundMotionGrid, legend: &Legend) {
+    let Some(section) = legend
+        .sections
+        .iter()
+        .find(|section| section.layer == Layer::Field)
+    else {
+        return;
+    };
+    let Some(entry) = section
+        .entries
+        .iter()
+        .find(|entry| matches!(entry.swatch, eew_viz::legend::Swatch::Ramp { .. }))
+    else {
+        return;
+    };
+
+    egui::Frame::NONE
+        .fill(theme::translucent(neutral::SURFACE_2, 0.94))
         .stroke(egui::Stroke::new(
             rhythm::HAIRLINE,
             paint(neutral::BORDER_STRONG),
@@ -1085,21 +1376,56 @@ pub fn identity_chip(ui: &mut Ui, motion: &GroundMotionGrid, measure: Measure, s
         .corner_radius(egui::CornerRadius::same(3))
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(motion.product_kind.label().replace('_', " ").to_uppercase())
-                        .size(theme::SMALL_PT)
-                        .color(paint(neutral::TEXT_PRIMARY)),
-                );
-                note(ui, "\u{b7}");
-                ui.label(
-                    RichText::new(format!("{} {scale}", motion.measure))
-                        .size(theme::SMALL_PT)
-                        .color(paint(neutral::TEXT_SECONDARY)),
-                );
-                note(ui, "\u{b7}");
-                chip(ui, &motion.qualification.replace('_', " "), Tone::Warn);
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(MAP_SURFACE_KEY_W - 16.0, 62.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 18.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(
+                                    motion.product_kind.label().replace('_', " ").to_uppercase(),
+                                )
+                                .size(theme::SMALL_PT)
+                                .color(paint(neutral::TEXT_PRIMARY)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                chip(ui, &motion.qualification.replace('_', " "), Tone::Warn);
+                            });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 13.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(entry.label.to_uppercase())
+                                    .size(theme::CAPTION_PT)
+                                    .color(paint(neutral::TEXT_PRIMARY)),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                note(
+                                    ui,
+                                    if section
+                                        .domain
+                                        .as_ref()
+                                        .is_some_and(|domain| domain.logarithmic)
+                                    {
+                                        "FIXED LOG SCALE"
+                                    } else {
+                                        "FIXED SCALE"
+                                    },
+                                );
+                            });
+                        },
+                    );
+                    theme::wide_ramp(ui, &entry.swatch, section.domain.as_ref());
+                },
+            );
         });
 }
 

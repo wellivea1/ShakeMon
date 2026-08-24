@@ -136,6 +136,10 @@ mod tests {
                 }
             }
         }
+        strings.extend(
+            crate::context::bundled_place_names_for_tests()
+                .expect("the exact bundled context must remain decodable"),
+        );
         strings
     }
 

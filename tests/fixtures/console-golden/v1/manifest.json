@@ -11,39 +11,39 @@
   "frames": {
     "all-t01.0.ppm": {
       "bytes": 192015,
-      "sha256": "66561df5c40a714158ab2ea9e76c59ef814525eacc5adacb380df903b738bb90"
+      "sha256": "137f277c4f19a0e11b81274eba72a6dfcd05e9e766ba38b327289eb4d77c74ae"
     },
     "all-t03.0.ppm": {
       "bytes": 192015,
-      "sha256": "69bff9c9c50981c260e16140f70dcfb086e2f451f8bd89967dbcf7854f9a7a13"
+      "sha256": "ffe8bb67fd24606dfb1e547fad243392f8067278dda34895b691cb7b7735eccb"
     },
     "all-t05.0.ppm": {
       "bytes": 192015,
-      "sha256": "bb77e9b95efe781df8040300306cbbd043b9559784153e25cad12f723d92307c"
+      "sha256": "ec5ca56b36da526e580401cde0e4edd7959fa357409ece6215b05af380ac7f51"
     },
     "all-t07.5-desaturated.ppm": {
       "bytes": 192015,
-      "sha256": "c8b40236b969f67210c9088cf8b089762ddafaa52babcb95d0a81e0fff80f96d"
+      "sha256": "a843c6c3bbf32f0be7ef9171f2a4ae787d3d00bb759a94e80f29c237da608c6d"
     },
     "all-t07.5.ppm": {
       "bytes": 192015,
-      "sha256": "40a808753611978209dfd23353d6780dfe3f1657070593720b234f2f9e4e1346"
+      "sha256": "90a4960a57cfff82d8d116d230bd838f24a390acf3511bb66c2c3503757e8027"
     },
     "all-t20.0.ppm": {
       "bytes": 192015,
-      "sha256": "1c27b860883ae60f936b08ed963200d278a3e25b866660ffe5bbc769fff996c1"
+      "sha256": "7d0973ac3ea9e6e95c6cf3f137a86f90bb7ee4588fbe16fec9399b00bafb14fe"
     },
     "field-only-t07.5.ppm": {
       "bytes": 192015,
-      "sha256": "2adcb48571c878dd6f851fbb08649da0839ef512988a09baa48a5d2268635bd9"
+      "sha256": "4b5198f8107308801ae580728c76fe769a182373a40de7de82fbe931bce7b7ba"
     },
     "fronts-only-t07.5.ppm": {
       "bytes": 192015,
-      "sha256": "2ffaee62c9ec7bd46c51624f3232fa45dfba6ccbf7be6a3f949a5b4cc0c70efa"
+      "sha256": "0deb1ddd6fa8af4a333383601d1d31800629b23b4a71d3af58843d4011b3c977"
     },
     "observation-updated-t07.5.ppm": {
       "bytes": 192015,
-      "sha256": "fa098cb279828353bfa8f0f7ba6f7e547df4792a934f240188aca00c975c0115"
+      "sha256": "2f5fbb82107b99e875fb8b9cc349d4c7696e7976436bbc6733c65dcbf2b6bc3f"
     }
   },
   "interpretation": "deterministic renderings of a project-authored synthetic scenario; establishes display regression only",
