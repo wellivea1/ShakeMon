@@ -27,6 +27,20 @@ pub enum Action {
     JumpStart,
     /// Jump to the end of the replay.
     JumpEnd,
+    /// Pan the presentation camera north.
+    MapPanNorth,
+    /// Pan the presentation camera south.
+    MapPanSouth,
+    /// Pan the presentation camera west.
+    MapPanWest,
+    /// Pan the presentation camera east.
+    MapPanEast,
+    /// Zoom the presentation camera in around its centre.
+    MapZoomIn,
+    /// Zoom the presentation camera out around its centre.
+    MapZoomOut,
+    /// Fit all current products and resume that follow mode.
+    MapFitAll,
     /// Toggle the P-phase front.
     ToggleP,
     /// Toggle the S-phase front.
@@ -52,7 +66,7 @@ pub enum Action {
 impl Action {
     /// Every action, in the order the overlay lists them.
     #[must_use]
-    pub const fn all() -> [Self; 17] {
+    pub const fn all() -> [Self; 24] {
         [
             Self::PlayPause,
             Self::StepBackSmall,
@@ -61,6 +75,13 @@ impl Action {
             Self::StepForwardLarge,
             Self::JumpStart,
             Self::JumpEnd,
+            Self::MapPanNorth,
+            Self::MapPanSouth,
+            Self::MapPanWest,
+            Self::MapPanEast,
+            Self::MapZoomIn,
+            Self::MapZoomOut,
+            Self::MapFitAll,
             Self::ToggleP,
             Self::ToggleS,
             Self::ToggleRupture,
@@ -85,6 +106,13 @@ impl Action {
             | Self::StepForwardLarge
             | Self::JumpStart
             | Self::JumpEnd => Group::Transport,
+            Self::MapPanNorth
+            | Self::MapPanSouth
+            | Self::MapPanWest
+            | Self::MapPanEast
+            | Self::MapZoomIn
+            | Self::MapZoomOut
+            | Self::MapFitAll => Group::Map,
             Self::ToggleP
             | Self::ToggleS
             | Self::ToggleRupture
@@ -105,6 +133,8 @@ pub enum Group {
     Transport,
     /// What the map draws.
     Layers,
+    /// Presentation-only map camera controls.
+    Map,
     /// What the window shows.
     View,
 }
@@ -116,14 +146,15 @@ impl Group {
         match self {
             Self::Transport => "Transport",
             Self::Layers => "Layers",
+            Self::Map => "Map camera",
             Self::View => "View",
         }
     }
 
     /// Every group, in overlay order.
     #[must_use]
-    pub const fn all() -> [Self; 3] {
-        [Self::Transport, Self::Layers, Self::View]
+    pub const fn all() -> [Self; 4] {
+        [Self::Transport, Self::Map, Self::Layers, Self::View]
     }
 }
 
@@ -174,6 +205,41 @@ pub const BINDINGS: &[Binding] = &[
         keys: "End",
         action: Action::JumpEnd,
         description: "Jump to the end of the replay",
+    },
+    Binding {
+        keys: "Ctrl+↑",
+        action: Action::MapPanNorth,
+        description: "Pan the map view north",
+    },
+    Binding {
+        keys: "Ctrl+↓",
+        action: Action::MapPanSouth,
+        description: "Pan the map view south",
+    },
+    Binding {
+        keys: "Ctrl+←",
+        action: Action::MapPanWest,
+        description: "Pan the map view west",
+    },
+    Binding {
+        keys: "Ctrl+→",
+        action: Action::MapPanEast,
+        description: "Pan the map view east",
+    },
+    Binding {
+        keys: "+",
+        action: Action::MapZoomIn,
+        description: "Zoom the map view in",
+    },
+    Binding {
+        keys: "−",
+        action: Action::MapZoomOut,
+        description: "Zoom the map view out",
+    },
+    Binding {
+        keys: "F",
+        action: Action::MapFitAll,
+        description: "Fit and follow all map products",
     },
     Binding {
         keys: "P",

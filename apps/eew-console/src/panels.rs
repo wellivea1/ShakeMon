@@ -128,6 +128,15 @@ pub fn context_map_status(ui: &mut Ui, text: &str, unavailable: bool) {
         .show(ui, |ui| context_status(ui, text, unavailable));
 }
 
+/// Persistent camera/follow state with the same contrast-stable map backing.
+pub fn camera_map_status(ui: &mut Ui, text: &str, limited_or_refused: bool) {
+    egui::Frame::NONE
+        .fill(theme::translucent(neutral::CANVAS, 0.78))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(5, 2))
+        .show(ui, |ui| context_status(ui, text, limited_or_refused));
+}
+
 /// Renders the generated legend, section 6.4.
 pub fn legend(ui: &mut Ui, legend: &Legend) {
     if legend.sections.is_empty() {

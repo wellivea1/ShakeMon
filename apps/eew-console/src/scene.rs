@@ -10,7 +10,7 @@
 
 use eew_products::arrival::Phase;
 use eew_viz::{
-    camera::{CameraError, DisplayProjectionProfile, DisplayTransform, MapCameraState},
+    camera::{CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, MapCameraState},
     chrome::{ScaleBar, push_graticule, push_scale_bar},
     contours::{push_arrival_band, push_arrival_front},
     fields::{FieldOptions, push_ground_motion_grid},
@@ -109,11 +109,23 @@ pub fn camera_status_text_with_context(
     } else {
         "no basemap"
     };
+    let follow = match camera.follow_mode() {
+        FollowMode::None => "manual view; automatic follow suspended",
+        FollowMode::ActiveEvent => "following active event",
+        FollowMode::Station => "following selected station",
+        FollowMode::Site => "following selected monitored site",
+        FollowMode::AllProducts => "following all displayed products",
+    };
+    let interaction = camera.last_user_interaction().map_or_else(
+        || "no manual camera interaction".to_owned(),
+        |sequence| format!("last camera interaction sequence {}", sequence.get()),
+    );
     format!(
-        "Scientific map. {profile} display; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; DPI scale {:.2}; {context}; camera state is presentation only.",
+        "Scientific map. {profile} display; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; {:.2} times fitted zoom; DPI scale {:.2}; {follow}; {interaction}; {context}; camera state is presentation only.",
         camera.center_latitude_deg(),
         camera.center_longitude_deg(),
         camera.kilometres_per_logical_pixel(),
+        camera.zoom_from_fit(),
         camera.dpi_scale()
     )
 }
@@ -356,7 +368,10 @@ mod tests {
             "regional fitted EPSG:4326",
             "center latitude",
             "kilometres per logical pixel",
+            "1.00 times fitted zoom",
             "DPI scale 1.25",
+            "following all displayed products",
+            "no manual camera interaction",
             "no basemap",
             "presentation only",
         ] {
