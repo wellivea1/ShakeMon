@@ -7,7 +7,8 @@ writer dependencies cannot enter the application dependency graph by accident.
 From the repository root, reproduce the pre-timing package inventory with:
 
 ```powershell
-cargo run --release --manifest-path tools/gis-format-spike/Cargo.toml -- `
+cargo run --release --bin eew-gis-format-spike `
+  --manifest-path tools/gis-format-spike/Cargo.toml -- `
   build --output target/gis3-package-build
 ```
 
@@ -23,7 +24,8 @@ After that deterministic gate, reproduce the GeoPackage-only malformed-input
 and resource suite with a new work directory and report path:
 
 ```powershell
-cargo run --release --no-default-features --features fault-harness `
+cargo run --release --bin eew-gis-format-spike `
+  --no-default-features --features fault-harness `
   --manifest-path tools/gis-format-spike/Cargo.toml -- `
   faults --input target/gis3-package-build `
   --work target/gis3-geopackage-fault-work `
@@ -39,6 +41,30 @@ enforces the registered two-second wall limit. The exact local evidence in
 contains 89/89 passing cases, including three dangerous WKB count mutations,
 all 11 cancellation checkpoints, prohibited SQLite policy operations, lock and
 replacement behavior, and the complete deterministic corpus hash.
+
+Only after that safety gate, run the GeoPackage packaging/license and timing
+evaluator from a new work directory:
+
+```powershell
+cargo run --release --bin eew-gis-format-spike `
+  --no-default-features --features timing-harness `
+  --manifest-path tools/gis-format-spike/Cargo.toml -- `
+  evaluate --input target/gis3-package-build `
+  --work target/gis3-geopackage-timing-work `
+  --output target/gis3-geopackage-packaging-timing.json
+```
+
+The parent first builds separate baseline-only and GeoPackage-only release
+probes in clean target directories. It records the exact PE/import table,
+feature-resolved release Cargo/license graph, bundled SQLite C-amalgamation
+compiler receipt, offline `cargo deny` verdict, build/incremental resource
+receipts, and executable delta. Timing starts only if that packaging gate
+passes. The frozen run then measures 31 fresh-process open-only and first-
+viewport cases per representation/fixture, plus 20 complete 256-query sequences
+in forward, reverse, and left-97-rotated order. Every child is a one-process
+Job Object with the registered hard cap; complete per-query observations,
+semantics, cache behavior, memory, and I/O receipts are retained. The stopped
+PMTiles/MVT stack is never opened or timed.
 
 This is component and registered-synthetic evidence only. It does not establish
 cartographic need, scientific accuracy, operational readiness, or permission to
