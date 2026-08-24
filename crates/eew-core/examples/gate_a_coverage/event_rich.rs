@@ -10,18 +10,16 @@ use std::{
     error::Error,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Instant,
 };
 
-use eew_capture::{CaptureWriter, FilesystemCaptureStorage};
 use eew_core::{
     ArchiveOrigin, ArchiveRecordWalker, CanonicalOrientationConfig, CausalArchiveReplayLimits,
     CausalPassbandConfig, CausalResamplingConfig, ComponentAssemblyConfig,
     ComponentCoherenceConfig, ComponentRole, CoverageWatermarkReplaySummary,
     DetectorInputPipelineConfig, ExpectedStreamIdentity, ExpectedStreamRegistry,
-    NormalizedWaveformRecord, WaveformHealthConfig, find_repository_root, normalize_archive_record,
-    plan_causal_archive_replay, run_coverage_watermark_replay,
+    NormalizedWaveformRecord, WaveformHealthConfig, find_repository_root,
+    normalize_verified_archive_record, plan_causal_archive_replay, run_coverage_watermark_replay,
 };
 use eew_domain::{
     EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
@@ -207,11 +205,9 @@ struct IntervalExecutionContext<'a> {
     configuration: &'a EventRichConfiguration,
     selected_run: &'a ConfiguredRun,
     snapshots: &'a BTreeMap<String, AdmittedStationXmlSnapshot>,
-    writer: &'a CaptureWriter,
 }
 
 struct ObjectNormalizationContext<'a> {
-    writer: &'a CaptureWriter,
     interval: &'a ConfiguredInterval,
     snapshot: &'a AdmittedStationXmlSnapshot,
     native_sample_rate_hz: u32,
@@ -396,10 +392,6 @@ fn build_stage_one(arguments: impl Iterator<Item = String>) -> Result<Vec<u8>, B
         return Err("refusing to read provider payloads from a Git worktree".into());
     }
     let receipt = verify_event_rich_receipt(&receipt_path, &configuration)?;
-    let scratch = tempfile::tempdir()?;
-    let writer = CaptureWriter::new(Arc::new(FilesystemCaptureStorage::new(
-        scratch.path().to_path_buf(),
-    )?));
 
     let selected_stations = selected_run
         .station_order
@@ -417,7 +409,6 @@ fn build_stage_one(arguments: impl Iterator<Item = String>) -> Result<Vec<u8>, B
         configuration: &configuration,
         selected_run: &selected_run,
         snapshots: &snapshots,
-        writer: &writer,
     };
     for interval in &configuration.intervals {
         interval_results.push(execute_interval(
@@ -676,7 +667,6 @@ fn execute_interval(
                     .clone(),
             };
             let normalization_context = ObjectNormalizationContext {
-                writer: context.writer,
                 interval,
                 snapshot,
                 native_sample_rate_hz: context.configuration.native_sample_rate_hz,
@@ -855,8 +845,11 @@ fn select_and_normalize_object(
         durations.push(u64::try_from(end - start)?);
         starts.push(UtcTimestamp::from_unix_nanos(start)?);
         ends.push(UtcTimestamp::from_unix_nanos(end)?);
-        records.push(normalize_archive_record(
-            context.writer,
+        // The acquisition receipt and retained-object hash already verify these
+        // bytes. Re-capturing them would invent a second ledger and make the
+        // object-local ordinal collide when this stream advances to another
+        // registered day.
+        records.push(normalize_verified_archive_record(
             origin,
             record_bytes,
             ordinal,
@@ -1829,7 +1822,10 @@ mod tests {
         )
     }
 
-    fn synthetic_waveform(stream: &ConfiguredStream) -> Result<Vec<u8>, Box<dyn Error>> {
+    fn synthetic_waveform(
+        stream: &ConfiguredStream,
+        interval_day: u16,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
         let identity = parse_fdsn(&stream.fdsn)?;
         let mut bytes = Vec::new();
         for record_index in 0_u8..3 {
@@ -1845,9 +1841,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let (day, hour, minute, second) = match record_index {
-                0 => (9, 23, 59, 59),
-                1 => (10, 0, 0, 1),
-                _ => (10, 0, 0, 2),
+                0 => (interval_day - 1, 23, 59, 59),
+                1 => (interval_day, 0, 0, 1),
+                _ => (interval_day, 0, 0, 2),
             };
             let record = MseedRecord::new_v3()
                 .with_nslc(
@@ -1896,8 +1892,19 @@ mod tests {
         let object_root = directory.path().join("objects");
         fs::create_dir(&object_root)?;
         let mut configuration = test_configuration();
-        configuration.intervals[0].start_unix_nanos = 1_484_006_400_000_000_000;
-        configuration.intervals[0].end_exclusive_unix_nanos = 1_484_006_403_000_000_000;
+        configuration.intervals = vec![
+            ConfiguredInterval {
+                interval_id: "window_01".to_owned(),
+                start_unix_nanos: 1_484_006_400_000_000_000,
+                end_exclusive_unix_nanos: 1_484_006_403_000_000_000,
+            },
+            ConfiguredInterval {
+                interval_id: "window_02".to_owned(),
+                start_unix_nanos: 1_484_092_800_000_000_000,
+                end_exclusive_unix_nanos: 1_484_092_803_000_000_000,
+            },
+        ];
+        let synthetic_intervals = configuration.intervals.clone();
         let mut receipt_objects = Vec::new();
         for station in &mut configuration.stations {
             let stationxml = synthetic_stationxml(station).into_bytes();
@@ -1908,13 +1915,25 @@ mod tests {
                 &stationxml,
             )?);
             for stream in &mut station.streams {
-                let waveform = synthetic_waveform(stream)?;
-                stream.objects[0].content_sha256 = sha256_hex(&waveform);
-                receipt_objects.push(write_synthetic_object(
-                    &object_root,
-                    &stream.objects[0].key,
-                    &waveform,
-                )?);
+                let base_key = stream.objects[0]
+                    .key
+                    .strip_suffix(".ms")
+                    .ok_or("synthetic waveform key has no suffix")?
+                    .to_owned();
+                let mut objects = Vec::new();
+                for (index, interval) in synthetic_intervals.iter().enumerate() {
+                    let interval_day = u16::try_from(10 + index)?;
+                    let waveform = synthetic_waveform(stream, interval_day)?;
+                    let key = format!("{base_key}-{}.ms", interval.interval_id);
+                    let content_sha256 = sha256_hex(&waveform);
+                    receipt_objects.push(write_synthetic_object(&object_root, &key, &waveform)?);
+                    objects.push(ConfiguredWaveformObject {
+                        interval_id: interval.interval_id.clone(),
+                        key,
+                        content_sha256,
+                    });
+                }
+                stream.objects = objects;
             }
         }
         let receipt = serde_json::json!({
@@ -2114,7 +2133,7 @@ mod tests {
         wrong_configuration[3] = "0".repeat(64);
         assert!(build_stage_one(wrong_configuration.into_iter()).is_err());
 
-        let waveform = fixture.object_root.join("continuous/AAA/HNZ.ms");
+        let waveform = fixture.object_root.join("continuous/AAA/HNZ-window_01.ms");
         let mut tampered = fs::read(&waveform)?;
         tampered.push(0);
         fs::write(waveform, tampered)?;
@@ -2125,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_four_run_gate_is_deterministic_value_free_and_evaluable()
+    fn synthetic_multi_interval_four_run_gate_is_deterministic_value_free_and_evaluable()
     -> Result<(), Box<dyn Error>> {
         let fixture = synthetic_run_fixture()?;
         let result_directory = tempfile::tempdir()?;
@@ -2145,14 +2164,20 @@ mod tests {
             assert_eq!(value["run_id"], run_id);
             assert_eq!(value["stage_two_authorized"], false);
             assert_eq!(value["warning_capability"], false);
-            for object in value["intervals"][0]["object_inputs"]
+            let intervals = value["intervals"]
                 .as_array()
-                .ok_or("synthetic result object inputs are not an array")?
-            {
-                assert_eq!(object["admitted_records"], 3);
-                assert_eq!(object["selected_intersecting_records"], 3);
-                assert_eq!(object["selected_left_boundary_overlap_records"], 1);
-                assert_eq!(object["selected_right_boundary_overlap_records"], 1);
+                .ok_or("synthetic result intervals are not an array")?;
+            assert_eq!(intervals.len(), 2);
+            for interval in intervals {
+                for object in interval["object_inputs"]
+                    .as_array()
+                    .ok_or("synthetic result object inputs are not an array")?
+                {
+                    assert_eq!(object["admitted_records"], 3);
+                    assert_eq!(object["selected_intersecting_records"], 3);
+                    assert_eq!(object["selected_left_boundary_overlap_records"], 1);
+                    assert_eq!(object["selected_right_boundary_overlap_records"], 1);
+                }
             }
             if run_id == "AAA_isolated" {
                 let repeated =
