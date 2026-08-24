@@ -1,10 +1,8 @@
 //! Runs the published conformance vectors as tests.
 //!
-//! `schemas/local-client/v1/` is the canonical description of this protocol,
-//! and these vectors are the part of it that can be executed. They are loaded
-//! from the schema directory rather than duplicated here on purpose: a fixture
-//! copied into Rust would drift from the published contract silently, and the
-//! contract is what another implementation would be written against.
+//! `schemas/local-client/v1/` and `v2/` are the canonical descriptions. Both
+//! vector sets remain executable so advancing the current writer cannot erase
+//! the prior reader contract.
 //!
 //! A positive fixture must both deserialize into the typed message and satisfy
 //! its invariants. A negative fixture must fail at one of those two steps —
@@ -15,29 +13,37 @@
 use std::{error::Error, fs, path::PathBuf};
 
 use eew_protocol::{
-    COMMAND_RESULT_SCHEMA, COMMAND_SCHEMA, ClientHello, ClientReducer, Command, CommandArguments,
-    CommandArtifact, CommandResult, CommandStatus, CommandType, Delta, Limits, LogicalMessage,
-    OpaqueId, PROTOCOL_VERSION, ProtocolErrorMessage, ProtocolTimestamp, Rate, Recovery,
-    ReducerError, Sequence, ServerHello, Sha256Hex, Snapshot, WaveformRepresentation,
+    COMMAND_RESULT_SCHEMA, COMMAND_SCHEMA, COMMAND_SCHEMA_V1, ClientHello, ClientReducer, Command,
+    CommandArguments, CommandArtifact, CommandResult, CommandStatus, CommandType,
+    DeleteMonitoredSite, Delta, Limits, LocationSource, LogicalMessage, MonitoredSiteDraft,
+    OpaqueId, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, ProtocolErrorMessage, ProtocolTimestamp, Rate,
+    Recovery, ReducerError, ReplaceMonitoredSite, Revision, Sequence, ServerHello, Sha256Hex,
+    SitePersistencePolicy, SitePrivacyPolicy, Snapshot, WaveformRepresentation,
     WaveformViewportRequest,
 };
 use jsonschema::{Draft, JSONSchema};
 use serde_json::Value;
 
-fn vectors() -> Result<Value, Box<dyn Error>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/local-client/v1/conformance-vectors.json");
+fn vectors(version: &str) -> Result<Value, Box<dyn Error>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../schemas/local-client/{version}/conformance-vectors.json"
+    ));
     Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
-fn schema() -> Result<Value, Box<dyn Error>> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../schemas/local-client/v1/protocol.schema.json");
+fn schema(version: &str) -> Result<Value, Box<dyn Error>> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../schemas/local-client/{version}/protocol.schema.json"
+    ));
     Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
 }
 
-fn schema_accepts(definition: &str, instance: &Value) -> Result<bool, Box<dyn Error>> {
-    let mut selected = schema()?;
+fn schema_accepts(
+    version: &str,
+    definition: &str,
+    instance: &Value,
+) -> Result<bool, Box<dyn Error>> {
+    let mut selected = schema(version)?;
     let object = selected
         .as_object_mut()
         .ok_or("protocol schema is not an object")?;
@@ -52,6 +58,10 @@ fn schema_accepts(definition: &str, instance: &Value) -> Result<bool, Box<dyn Er
     Ok(compiled.is_valid(instance))
 }
 
+fn current_schema_accepts(definition: &str, instance: &Value) -> Result<bool, Box<dyn Error>> {
+    schema_accepts("v2", definition, instance)
+}
+
 /// The limits the published vectors are written against.
 const fn limits() -> Limits {
     Limits {
@@ -60,6 +70,7 @@ const fn limits() -> Limits {
         maximum_delta_changes: 1_024,
         maximum_waveform_viewport_samples: 262_144,
         journal_capacity: 100_000,
+        maximum_monitored_sites: 32,
     }
 }
 
@@ -120,118 +131,168 @@ fn check(definition: &str, instance: &Value) -> Result<(), String> {
 
 #[test]
 fn every_conformance_fixture_lands_on_its_expected_side() -> Result<(), Box<dyn Error>> {
-    let vectors = vectors()?;
-    let fixtures = field(&vectors, "fixtures")?
-        .as_array()
-        .ok_or("fixtures is not an array")?;
-    assert!(
-        fixtures.len() >= 14,
-        "the published bundle carries fourteen fixtures; found {}",
-        fixtures.len()
-    );
-
-    let mut positive = 0_usize;
-    let mut negative = 0_usize;
-    for fixture in fixtures {
-        let id = text(fixture, "id")?;
-        let definition = text(fixture, "definition")?;
-        let expected_valid = field(fixture, "expected_valid")?
-            .as_bool()
-            .ok_or("expected_valid is not a boolean")?;
-        let outcome = check(definition, field(fixture, "instance")?);
-        let schema_valid = schema_accepts(definition, field(fixture, "instance")?)?;
-
-        assert_eq!(
-            schema_valid, expected_valid,
-            "{id} disagrees with the canonical JSON Schema"
+    for version in ["v1", "v2"] {
+        let vectors = vectors(version)?;
+        let fixtures = field(&vectors, "fixtures")?
+            .as_array()
+            .ok_or("fixtures is not an array")?;
+        assert!(
+            fixtures.len() >= 14,
+            "the published {version} bundle carries at least fourteen fixtures; found {}",
+            fixtures.len()
         );
 
-        if expected_valid {
-            positive += 1;
-            if let Err(reason) = outcome {
-                return Err(format!("{id} should be accepted but was refused: {reason}").into());
-            }
-        } else {
-            negative += 1;
-            if outcome.is_ok() {
-                let purpose = text(fixture, "purpose").unwrap_or("unstated");
-                return Err(format!("{id} should be refused but was accepted: {purpose}").into());
+        let mut positive = 0_usize;
+        let mut negative = 0_usize;
+        for fixture in fixtures {
+            let id = text(fixture, "id")?;
+            let definition = text(fixture, "definition")?;
+            let expected_valid = field(fixture, "expected_valid")?
+                .as_bool()
+                .ok_or("expected_valid is not a boolean")?;
+            let outcome = check(definition, field(fixture, "instance")?);
+            let schema_valid = schema_accepts(version, definition, field(fixture, "instance")?)?;
+
+            assert_eq!(
+                schema_valid, expected_valid,
+                "{version} {id} disagrees with the canonical JSON Schema"
+            );
+
+            if expected_valid {
+                positive += 1;
+                if let Err(reason) = outcome {
+                    return Err(format!(
+                        "{version} {id} should be accepted but was refused: {reason}"
+                    )
+                    .into());
+                }
+            } else {
+                negative += 1;
+                if outcome.is_ok() {
+                    let purpose = text(fixture, "purpose").unwrap_or("unstated");
+                    return Err(format!(
+                        "{version} {id} should be refused but was accepted: {purpose}"
+                    )
+                    .into());
+                }
             }
         }
-    }
 
-    // Both halves have to be populated. A run where every fixture happened to
-    // be positive would equally pass a validator that accepts everything.
-    assert!(positive >= 8, "expected at least eight positive fixtures");
-    assert!(negative >= 6, "expected at least six negative fixtures");
+        // Both halves have to be populated. A run where every fixture happened
+        // to be positive would equally pass a validator that accepts everything.
+        assert!(positive >= 8, "expected at least eight positive fixtures");
+        assert!(negative >= 6, "expected at least six negative fixtures");
+    }
+    Ok(())
+}
+
+#[test]
+fn version_one_reader_and_schema_refuse_version_two_site_extensions() -> Result<(), Box<dyn Error>>
+{
+    let mut site_command = command(
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(site_draft()?),
+            ..CommandArguments::default()
+        },
+    )?;
+    site_command.protocol_version = PROTOCOL_VERSION_V1.to_owned();
+    site_command.schema_version = COMMAND_SCHEMA_V1.to_owned();
+    assert!(site_command.validate(limits()).is_err());
+    assert!(!schema_accepts(
+        "v1",
+        "command",
+        &serde_json::to_value(site_command)?
+    )?);
+
+    let v1 = vectors("v1")?;
+    let fixture = field(&v1, "fixtures")?
+        .as_array()
+        .ok_or("fixtures is not an array")?
+        .iter()
+        .find(|fixture| {
+            text(fixture, "definition").ok() == Some("snapshot")
+                && field(fixture, "expected_valid")
+                    .ok()
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        })
+        .ok_or("version 1 has no positive snapshot")?;
+    let mut instance = field(fixture, "instance")?.clone();
+    instance["products"][0]["product_kind"] = Value::String("site_impact".to_owned());
+    assert!(!schema_accepts("v1", "snapshot", &instance)?);
+    let snapshot: Snapshot = serde_json::from_value(instance)?;
+    assert!(snapshot.validate(limits()).is_err());
     Ok(())
 }
 
 #[test]
 fn the_reducer_vector_reaches_its_stated_final_state() -> Result<(), Box<dyn Error>> {
-    let vectors = vectors()?;
-    let vector = field(&vectors, "reducer_vector")?;
-    let mut reducer = ClientReducer::new(limits());
+    for version in ["v1", "v2"] {
+        let vectors = vectors(version)?;
+        let vector = field(&vectors, "reducer_vector")?;
+        let mut reducer = ClientReducer::new(limits());
 
-    let snapshot: Snapshot = serde_json::from_value(field(vector, "initial_snapshot")?.clone())?;
-    reducer.apply_snapshot(&snapshot)?;
+        let snapshot: Snapshot =
+            serde_json::from_value(field(vector, "initial_snapshot")?.clone())?;
+        reducer.apply_snapshot(&snapshot)?;
 
-    for step in field(vector, "steps")?
-        .as_array()
-        .ok_or("steps is not an array")?
-    {
-        let expected = text(step, "expected_outcome")?;
-        let delta: Delta = serde_json::from_value(field(step, "input")?.clone())?;
-        let outcome = reducer.apply_delta(&delta);
-        match expected {
-            // An exact resend changes nothing and is not an error. This is the
-            // case the draft caught in this implementation: rejecting it would
-            // turn a retried delta into a lost one.
-            "applied" | "idempotent_duplicate" => {
-                if let Err(error) = outcome {
-                    return Err(format!("step {expected} should succeed: {error}").into());
+        for step in field(vector, "steps")?
+            .as_array()
+            .ok_or("steps is not an array")?
+        {
+            let expected = text(step, "expected_outcome")?;
+            let delta: Delta = serde_json::from_value(field(step, "input")?.clone())?;
+            let outcome = reducer.apply_delta(&delta);
+            match expected {
+                "applied" | "idempotent_duplicate" => {
+                    if let Err(error) = outcome {
+                        return Err(
+                            format!("{version} step {expected} should succeed: {error}").into()
+                        );
+                    }
                 }
+                "reject_and_request_catch_up" | "reject_and_request_resnapshot" => {
+                    let wanted = if expected.ends_with("catch_up") {
+                        Recovery::CatchUp
+                    } else {
+                        Recovery::Resnapshot
+                    };
+                    let error = outcome.err().ok_or("step should have been rejected")?;
+                    assert_eq!(error.recovery(), Some(wanted), "wrong recovery: {error}");
+                }
+                other => return Err(format!("vector names an unknown outcome: {other}").into()),
             }
-            "reject_and_request_catch_up" | "reject_and_request_resnapshot" => {
-                let wanted = if expected.ends_with("catch_up") {
-                    Recovery::CatchUp
-                } else {
-                    Recovery::Resnapshot
-                };
-                let error = outcome.err().ok_or("step should have been rejected")?;
-                assert_eq!(error.recovery(), Some(wanted), "wrong recovery: {error}");
-            }
-            other => return Err(format!("vector names an unknown outcome: {other}").into()),
         }
-    }
 
-    let expected_sequence = field(vector, "expected_final_sequence")?
-        .as_u64()
-        .ok_or("expected_final_sequence is not an integer")?;
-    assert_eq!(reducer.applied_sequence(), Sequence::new(expected_sequence));
+        let expected_sequence = field(vector, "expected_final_sequence")?
+            .as_u64()
+            .ok_or("expected_final_sequence is not an integer")?;
+        assert_eq!(reducer.applied_sequence(), Sequence::new(expected_sequence));
 
-    for expected in field(vector, "expected_products")?
-        .as_array()
-        .ok_or("expected_products is not an array")?
-    {
-        let product_id = text(expected, "product_id")?;
-        let held = reducer
-            .products()
-            .into_iter()
-            .find(|envelope| envelope.product_id.as_str() == product_id)
-            .ok_or_else(|| format!("{product_id} should be held"))?;
-        assert_eq!(
-            held.revision.get(),
-            field(expected, "revision")?
-                .as_u64()
-                .ok_or("revision is not an integer")?,
-            "{product_id} is at the wrong revision"
-        );
-        assert_eq!(
-            serde_json::to_value(held.lifecycle)?,
-            *field(expected, "lifecycle")?,
-            "{product_id} is in the wrong lifecycle"
-        );
+        for expected in field(vector, "expected_products")?
+            .as_array()
+            .ok_or("expected_products is not an array")?
+        {
+            let product_id = text(expected, "product_id")?;
+            let held = reducer
+                .products()
+                .into_iter()
+                .find(|envelope| envelope.product_id.as_str() == product_id)
+                .ok_or_else(|| format!("{product_id} should be held"))?;
+            assert_eq!(
+                held.revision.get(),
+                field(expected, "revision")?
+                    .as_u64()
+                    .ok_or("revision is not an integer")?,
+                "{product_id} is at the wrong revision"
+            );
+            assert_eq!(
+                serde_json::to_value(held.lifecycle)?,
+                *field(expected, "lifecycle")?,
+                "{product_id} is in the wrong lifecycle"
+            );
+        }
     }
     Ok(())
 }
@@ -241,7 +302,7 @@ fn a_reducer_refuses_a_delta_before_it_has_a_snapshot() -> Result<(), Box<dyn Er
     // Not from the published vectors: they begin from a snapshot, so nothing in
     // them exercises the state a client is actually in when it connects, which
     // is the one moment it is most tempted to guess.
-    let vectors = vectors()?;
+    let vectors = vectors("v2")?;
     let first = field(field(&vectors, "reducer_vector")?, "steps")?
         .get(0)
         .ok_or("the reducer vector has no steps")?;
@@ -273,6 +334,23 @@ fn command(
         expected_stream_epoch: id("epoch.1")?,
         command_type,
         arguments,
+    })
+}
+
+fn site_draft() -> Result<MonitoredSiteDraft, Box<dyn Error>> {
+    Ok(MonitoredSiteDraft {
+        label: "Private home".to_owned(),
+        latitude_degrees: 35.25,
+        longitude_degrees: -117.75,
+        elevation_metres: Some(810.0),
+        horizontal_uncertainty_metres: 25.0,
+        location_source: LocationSource::MapClick,
+        location_provider: None,
+        acquired_utc: ProtocolTimestamp::parse("2026-08-24T12:00:00Z")?,
+        persistence: SitePersistencePolicy::SessionOnly,
+        privacy: SitePrivacyPolicy::PrivateLocalExact,
+        active: true,
+        local_decision_profile_id: None,
     })
 }
 
@@ -343,6 +421,34 @@ fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn
             },
         )?,
         command(
+            CommandType::CreateMonitoredSite,
+            CommandArguments {
+                create_monitored_site: Some(site_draft()?),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::ReplaceMonitoredSite,
+            CommandArguments {
+                replace_monitored_site: Some(ReplaceMonitoredSite {
+                    site_id: id("site.demo")?,
+                    expected_revision: Revision::FIRST,
+                    replacement: site_draft()?,
+                }),
+                ..empty.clone()
+            },
+        )?,
+        command(
+            CommandType::DeleteMonitoredSite,
+            CommandArguments {
+                delete_monitored_site: Some(DeleteMonitoredSite {
+                    site_id: id("site.demo")?,
+                    expected_revision: Revision::FIRST,
+                }),
+                ..empty.clone()
+            },
+        )?,
+        command(
             CommandType::SelectSite,
             CommandArguments {
                 site_id: Some(id("site.demo")?),
@@ -355,7 +461,7 @@ fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn
         command.validate(limits())?;
         let value = serde_json::to_value(&command)?;
         assert!(
-            schema_accepts("command", &value)?,
+            current_schema_accepts("command", &value)?,
             "{:?} serialized outside the canonical schema: {value}",
             command.command_type
         );
@@ -365,7 +471,7 @@ fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn
 
 #[test]
 fn tagged_rust_wire_messages_match_the_logical_message_schema() -> Result<(), Box<dyn Error>> {
-    let vectors = vectors()?;
+    let vectors = vectors("v2")?;
     let fixtures = field(&vectors, "fixtures")?
         .as_array()
         .ok_or("fixtures is not an array")?;
@@ -399,7 +505,7 @@ fn tagged_rust_wire_messages_match_the_logical_message_schema() -> Result<(), Bo
         };
         let value = serde_json::to_value(message)?;
         assert!(
-            schema_accepts("logical_message", &value)?,
+            current_schema_accepts("logical_message", &value)?,
             "tagged Rust {definition} is outside the canonical schema: {value}"
         );
         covered.insert(definition);
@@ -440,10 +546,10 @@ fn a_rust_command_artifact_matches_the_canonical_result_schema() -> Result<(), B
     result.validate()?;
     let value = serde_json::to_value(&result)?;
     assert!(
-        schema_accepts("command_result", &value)?,
+        current_schema_accepts("command_result", &value)?,
         "the Rust artifact is outside the canonical result schema: {value}"
     );
     let wire = serde_json::to_value(LogicalMessage::CommandResult(Box::new(result)))?;
-    assert!(schema_accepts("logical_message", &wire)?);
+    assert!(current_schema_accepts("logical_message", &wire)?);
     Ok(())
 }

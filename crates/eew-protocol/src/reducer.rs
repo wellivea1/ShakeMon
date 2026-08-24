@@ -450,6 +450,7 @@ mod tests {
             maximum_delta_changes: 256,
             maximum_waveform_viewport_samples: 8_192,
             journal_capacity: 4_096,
+            maximum_monitored_sites: 32,
         }
     }
 

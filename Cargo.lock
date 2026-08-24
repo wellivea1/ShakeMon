@@ -1044,6 +1044,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
 ]
@@ -1241,6 +1242,7 @@ dependencies = [
  "eew-core",
  "eew-protocol",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

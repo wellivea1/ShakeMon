@@ -4,9 +4,9 @@
 //! Three pieces, one contract:
 //!
 //! * [`message`] is the language-neutral logical protocol. Its canonical
-//!   description lives at `schemas/local-client/v1/protocol.schema.json`, and
-//!   the conformance vectors beside it are run as tests rather than described
-//!   in prose.
+//!   current description lives at `schemas/local-client/v2/protocol.schema.json`.
+//!   Frozen version-1 and current version-2 vectors are both run as tests rather
+//!   than described only in prose.
 //! * [`store`] and [`journal`] are the backend's authority. One current
 //!   revision per product identity, every accepted mutation ordered and
 //!   replayable, nothing removed without a reason.
@@ -31,25 +31,35 @@ pub mod identity;
 pub mod journal;
 pub mod message;
 pub mod reducer;
+pub mod site;
 pub mod store;
 pub mod time;
 
 pub use envelope::{
     BuildIdentity, CANONICALIZATION, CanonicalContent, EnvelopeError, Lifecycle, LineageKind,
     LineageReference, MAX_STATUS_REASON_BYTES, Operation, PRODUCT_ENVELOPE_SCHEMA,
-    ProducerIdentity, ProductEnvelope, ProductKind,
+    PRODUCT_ENVELOPE_SCHEMA_V1, ProducerIdentity, ProductEnvelope, ProductKind,
 };
 pub use hash::Sha256Hex;
 pub use identity::{IdentityError, MAX_IDENTIFIER_BYTES, OpaqueId, Revision, Sequence};
 pub use journal::{JournalEntry, JournalError, RevisionJournal};
 pub use message::{
-    BackendMode, CLIENT_HELLO_SCHEMA, COMMAND_RESULT_SCHEMA, COMMAND_SCHEMA, Capabilities, Change,
-    ClientHello, Command, CommandArguments, CommandArtifact, CommandResult, CommandStatus,
-    CommandType, DELTA_SCHEMA, Delta, ErrorCategory, HelloDirection, Limits, LogicalMessage,
-    MessageError, PROTOCOL_ERROR_SCHEMA, PROTOCOL_VERSION, ProtocolErrorMessage, Recoverability,
-    SERVER_HELLO_SCHEMA, SNAPSHOT_SCHEMA, ServerHello, Snapshot, TypedError,
+    BackendMode, CLIENT_HELLO_SCHEMA, CLIENT_HELLO_SCHEMA_V1, COMMAND_RESULT_SCHEMA,
+    COMMAND_RESULT_SCHEMA_V1, COMMAND_SCHEMA, COMMAND_SCHEMA_V1, Capabilities, Change, ClientHello,
+    Command, CommandArguments, CommandArtifact, CommandResult, CommandStatus, CommandType,
+    DELTA_SCHEMA, DELTA_SCHEMA_V1, Delta, ErrorCategory, HelloDirection, Limits, LogicalMessage,
+    MessageError, PROTOCOL_ERROR_SCHEMA, PROTOCOL_ERROR_SCHEMA_V1, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V1, ProtocolErrorMessage, Recoverability, SERVER_HELLO_SCHEMA,
+    SERVER_HELLO_SCHEMA_V1, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_V1, ServerHello, Snapshot, TypedError,
     WaveformRepresentation, WaveformViewportRequest,
 };
 pub use reducer::{ClientReducer, Recovery, ReducerError, ReducerState};
+pub use site::{
+    DeleteMonitoredSite, LocationSource, MAX_ELEVATION_METRES, MAX_HORIZONTAL_UNCERTAINTY_METRES,
+    MAX_LOCATION_PROVIDER_BYTES, MAX_LOCATION_PROVIDER_CHARACTERS, MAX_PROTOCOL_MONITORED_SITES,
+    MAX_SITE_LABEL_BYTES, MAX_SITE_LABEL_CHARACTERS, MIN_ELEVATION_METRES,
+    MONITORED_SITE_STATE_SCHEMA, MonitoredSite, MonitoredSiteDraft, ReplaceMonitoredSite,
+    SiteContractError, SitePersistencePolicy, SitePrivacyPolicy,
+};
 pub use store::{ProductStore, StoreError};
 pub use time::{ClockRunState, ClockState, ProtocolTimestamp, Rate, TimeError};

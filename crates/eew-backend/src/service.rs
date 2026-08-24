@@ -15,10 +15,10 @@ use std::{
 };
 
 use eew_protocol::{
-    BackendMode, Capabilities, Change, ClockRunState, ClockState, Command, CommandResult,
-    CommandStatus, CommandType, DELTA_SCHEMA, Delta, ErrorCategory, Limits, Operation,
-    PROTOCOL_VERSION, ProducerIdentity, ProductStore, ProtocolTimestamp, Rate, Recoverability,
-    Revision, RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Snapshot, TypedError,
+    BackendMode, Capabilities, Change, ClockRunState, ClockState, Command, CommandArtifact,
+    CommandResult, CommandStatus, CommandType, DELTA_SCHEMA, Delta, ErrorCategory, Limits,
+    Operation, PROTOCOL_VERSION, ProducerIdentity, ProductStore, ProtocolTimestamp, Rate,
+    Recoverability, Revision, RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Snapshot, TypedError,
 };
 
 use crate::{
@@ -116,6 +116,10 @@ pub struct BackendService {
     /// Commands superseded before they ran, kept so the client can be told.
     message_counter: u64,
     pending_resnapshot: bool,
+    /// Private local configuration, separate from stations and scientific
+    /// inputs. Its current projection travels through the product stream so a
+    /// reconnect sees one coherent state.
+    sites: crate::site::SiteRegistry,
 }
 
 impl BackendService {
@@ -132,6 +136,40 @@ impl BackendService {
         origin: ProtocolTimestamp,
         limits: Limits,
     ) -> Result<Self, BackendError> {
+        let sites = crate::site::SiteRegistry::ephemeral(limits.maximum_monitored_sites)?;
+        Self::new_with_site_registry(
+            service_instance_id,
+            stream_epoch,
+            producer,
+            origin,
+            limits,
+            sites,
+        )
+    }
+
+    /// Opens a service over the bundled scenario and an admitted private site
+    /// registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the registry bound disagrees with the
+    /// advertised protocol limit, or when the scenario/projection cannot be
+    /// built.
+    pub fn new_with_site_registry(
+        service_instance_id: &str,
+        stream_epoch: &str,
+        producer: ProducerIdentity,
+        origin: ProtocolTimestamp,
+        limits: Limits,
+        sites: crate::site::SiteRegistry,
+    ) -> Result<Self, BackendError> {
+        if sites.maximum_sites() != limits.maximum_monitored_sites {
+            return Err(crate::site::SiteRegistryError::CapacityMismatch {
+                registry_maximum: sites.maximum_sites(),
+                protocol_maximum: limits.maximum_monitored_sites,
+            }
+            .into());
+        }
         let service_instance_id = identity(service_instance_id)?;
         let stream_epoch_prefix = stream_epoch.to_owned();
         let stream_epoch = identity(stream_epoch)?;
@@ -172,6 +210,7 @@ impl BackendService {
             completed_order: VecDeque::new(),
             message_counter: 0,
             pending_resnapshot: false,
+            sites,
         };
         // The input link, before anything derived from it. A client connecting
         // to a fresh daemon that never opens a session or seeks would otherwise
@@ -186,6 +225,8 @@ impl BackendService {
         // serving, and the stations -- would appear only if something sought,
         // and a straight play-through would never show them.
         let _initial = service.seek_to(0)?;
+        let site_projection = service.site_projection()?;
+        let _site_initial = service.publish(site_projection)?;
         Ok(service)
     }
 
@@ -214,6 +255,12 @@ impl BackendService {
         &self.store
     }
 
+    /// Private monitored-site configuration authority.
+    #[must_use]
+    pub const fn site_registry(&self) -> &crate::site::SiteRegistry {
+        &self.sites
+    }
+
     /// What this backend offers.
     #[must_use]
     pub fn capabilities(&self) -> Capabilities {
@@ -228,6 +275,8 @@ impl BackendService {
                 crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
                 crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
                 crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
+                eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned(),
+                eew_products::site::SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
             ],
             commands: vec![
                 CommandType::LoadBundledScenario,
@@ -239,6 +288,10 @@ impl BackendService {
                 CommandType::SetRate,
                 CommandType::OpenVerifiedReplay,
                 CommandType::RequestWaveformViewport,
+                CommandType::CreateMonitoredSite,
+                CommandType::ReplaceMonitoredSite,
+                CommandType::DeleteMonitoredSite,
+                CommandType::SelectSite,
                 CommandType::ExportDiagnostics,
                 CommandType::RequestCatchUp,
                 CommandType::RequestResnapshot,
@@ -415,6 +468,7 @@ impl BackendService {
             ));
         }
 
+        let mut artifact = None;
         let delta = match command.command_type {
             CommandType::Play => {
                 self.run_state = ClockRunState::Running;
@@ -546,13 +600,85 @@ impl BackendService {
                     }
                 }
             }
+            CommandType::CreateMonitoredSite => {
+                let Some(draft) = command.arguments.create_monitored_site.clone() else {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "creating a monitored site requires a complete site draft",
+                        Recoverability::RetrySameConnection,
+                    ));
+                };
+                match self.sites.create(draft, command.generated_utc) {
+                    Ok(site) => {
+                        artifact = Some(site_artifact(&site.site_id));
+                        let batch = crate::site::site_product_envelopes(&site, &self.producer)?;
+                        self.publish(Vec::from(batch))?
+                    }
+                    Err(reason) => return Ok(self.reject_site(command, &reason)),
+                }
+            }
+            CommandType::ReplaceMonitoredSite => {
+                let Some(replacement) = command.arguments.replace_monitored_site.clone() else {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "replacing a monitored site requires a complete replacement",
+                        Recoverability::RetrySameConnection,
+                    ));
+                };
+                match self.sites.replace(replacement, command.generated_utc) {
+                    Ok(site) => {
+                        artifact = Some(site_artifact(&site.site_id));
+                        let batch = crate::site::site_product_envelopes(&site, &self.producer)?;
+                        self.publish(Vec::from(batch))?
+                    }
+                    Err(reason) => return Ok(self.reject_site(command, &reason)),
+                }
+            }
+            CommandType::DeleteMonitoredSite => {
+                let Some(deletion) = command.arguments.delete_monitored_site.as_ref() else {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "deleting a monitored site requires its identity and expected revision",
+                        Recoverability::RetrySameConnection,
+                    ));
+                };
+                match self.sites.delete(deletion) {
+                    Ok(site) => {
+                        artifact = Some(site_artifact(&site.site_id));
+                        // Privacy deletion is a stream discontinuity. Rebuild
+                        // without the removed site so neither current state nor
+                        // retained catch-up entries expose its coordinates.
+                        self.reset_stream(self.position_ns)?;
+                        None
+                    }
+                    Err(reason) => return Ok(self.reject_site(command, &reason)),
+                }
+            }
             CommandType::SelectSite => {
-                return Ok(self.reject(
-                    command,
-                    ErrorCategory::CommandRejected,
-                    "this backend does not implement that command yet",
-                    Recoverability::Fatal,
-                ));
+                let Some(site_id) = command.arguments.site_id.as_ref() else {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "selecting a monitored site requires its identity",
+                        Recoverability::RetrySameConnection,
+                    ));
+                };
+                if self.sites.get(site_id).is_none() {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::NotFound,
+                        "the selected monitored site does not exist",
+                        Recoverability::RetrySameConnection,
+                    ));
+                }
+                // Selection is presentation state. The command verifies the
+                // backend identity and site existence; it does not revise site
+                // configuration or scientific products.
+                artifact = Some(site_artifact(site_id));
+                None
             }
             CommandType::RequestWaveformViewport => {
                 let Some(request) = command.arguments.viewport.as_ref() else {
@@ -584,7 +710,8 @@ impl BackendService {
         } else {
             None
         };
-        let result = self.completed_result(command, delta.as_ref().map(|delta| delta.sequence));
+        let mut result = self.completed_result(command, delta.as_ref().map(|delta| delta.sequence));
+        result.artifact = artifact;
         let outcome = CommandOutcome {
             result,
             delta,
@@ -690,6 +817,9 @@ impl BackendService {
                 next_store.apply(operation, envelope)?;
             }
         }
+        for (operation, envelope) in self.site_projection()? {
+            next_store.apply(operation, envelope)?;
+        }
         self.stream_epoch = next_epoch;
         self.store = next_store;
         self.position_ns = target;
@@ -698,6 +828,16 @@ impl BackendService {
         self.completed_order.clear();
         self.pending_resnapshot = true;
         Ok(())
+    }
+
+    fn site_projection(
+        &self,
+    ) -> Result<Vec<(Operation, eew_protocol::ProductEnvelope)>, BackendError> {
+        let mut products = Vec::with_capacity(self.sites.len().saturating_mul(2));
+        for site in self.sites.sites() {
+            products.extend(crate::site::site_product_envelopes(site, &self.producer)?);
+        }
+        Ok(products)
     }
 
     fn replay_duration_ns(&self) -> u64 {
@@ -994,6 +1134,37 @@ impl BackendService {
         outcome
     }
 
+    fn reject_site(
+        &mut self,
+        command: &Command,
+        reason: &crate::site::SiteRegistryError,
+    ) -> CommandOutcome {
+        use crate::site::SiteRegistryError;
+
+        let category = match reason {
+            SiteRegistryError::CapacityExhausted { .. } => ErrorCategory::ResourceExhausted,
+            SiteRegistryError::NotFound { .. } => ErrorCategory::NotFound,
+            SiteRegistryError::RevisionMismatch { .. }
+            | SiteRegistryError::PersistenceNotConfigured
+            | SiteRegistryError::Contract(_) => ErrorCategory::CommandRejected,
+            SiteRegistryError::FileTooLarge { .. }
+            | SiteRegistryError::SymbolicLinkRefused
+            | SiteRegistryError::InvalidStoredRegistry { .. }
+            | SiteRegistryError::Storage { .. } => ErrorCategory::StorageFailure,
+            SiteRegistryError::ZeroCapacity
+            | SiteRegistryError::CapacityAboveProtocolMaximum { .. }
+            | SiteRegistryError::CapacityMismatch { .. }
+            | SiteRegistryError::IdentityExhausted
+            | SiteRegistryError::Projection { .. } => ErrorCategory::InternalFailure,
+        };
+        self.reject(
+            command,
+            category,
+            &reason.to_string(),
+            Recoverability::RetrySameConnection,
+        )
+    }
+
     fn rejection(
         &mut self,
         command: &Command,
@@ -1084,6 +1255,14 @@ impl BackendService {
     }
 }
 
+fn site_artifact(site_id: &eew_protocol::OpaqueId) -> CommandArtifact {
+    CommandArtifact {
+        kind: "monitored_site".to_owned(),
+        id: site_id.clone(),
+        sha256: None,
+    }
+}
+
 fn same_command(left: &Command, right: &Command) -> bool {
     left.schema_version == right.schema_version
         && left.protocol_version == right.protocol_version
@@ -1105,7 +1284,9 @@ mod tests {
     };
     use eew_protocol::{
         COMMAND_SCHEMA, ClientReducer, ClockRunState, Command, CommandArguments, CommandStatus,
-        CommandType, ErrorCategory, PROTOCOL_VERSION, Rate, Recoverability, Sequence,
+        CommandType, DeleteMonitoredSite, ErrorCategory, LocationSource, MonitoredSiteDraft,
+        PROTOCOL_VERSION, Rate, Recoverability, ReplaceMonitoredSite, Revision, Sequence,
+        SitePersistencePolicy, SitePrivacyPolicy,
     };
 
     fn service() -> BackendService {
@@ -1131,6 +1312,23 @@ mod tests {
             expected_stream_epoch: identity("epoch.demo.1").expect("valid"),
             command_type,
             arguments,
+        }
+    }
+
+    fn site_draft() -> MonitoredSiteDraft {
+        MonitoredSiteDraft {
+            label: "Private home".to_owned(),
+            latitude_degrees: 35.123_456,
+            longitude_degrees: -117.654_321,
+            elevation_metres: Some(810.0),
+            horizontal_uncertainty_metres: 25.0,
+            location_source: LocationSource::MapClick,
+            location_provider: None,
+            acquired_utc: origin(),
+            persistence: SitePersistencePolicy::SessionOnly,
+            privacy: SitePrivacyPolicy::PrivateLocalExact,
+            active: true,
+            local_decision_profile_id: None,
         }
     }
 
@@ -1420,14 +1618,8 @@ mod tests {
     }
 
     #[test]
-    fn a_command_the_backend_does_not_implement_says_so() {
+    fn site_selection_requires_an_existing_explicit_identity() {
         let mut service = service();
-        // `open_verified_replay`, `request_waveform_viewport`, and
-        // `export_diagnostics` are implemented and refuse for their own
-        // reasons, which their own tests cover. What is left genuinely
-        // unimplemented is site selection, and it is refused explicitly rather
-        // than accepted and ignored: a console told "completed" for something
-        // that never happens would wait for it forever.
         let outcome = service
             .handle(&command(
                 "c.select-site",
@@ -1436,6 +1628,213 @@ mod tests {
             ))
             .expect("handled");
         assert_eq!(outcome.result.status, CommandStatus::Rejected);
+
+        let missing = service
+            .handle(&command(
+                "c.select-missing-site",
+                CommandType::SelectSite,
+                CommandArguments {
+                    site_id: Some(identity("site.local.999").expect("valid")),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(missing.result.status, CommandStatus::Rejected);
+        assert_eq!(
+            missing.result.error.expect("reason").category,
+            ErrorCategory::NotFound
+        );
+    }
+
+    #[test]
+    fn site_create_replace_select_and_reconnect_use_one_coherent_projection() {
+        let mut service = service();
+        let created = service
+            .handle(&command(
+                "c.site.create",
+                CommandType::CreateMonitoredSite,
+                CommandArguments {
+                    create_monitored_site: Some(site_draft()),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(created.result.status, CommandStatus::Completed);
+        let site_id = created
+            .result
+            .artifact
+            .as_ref()
+            .expect("site artifact")
+            .id
+            .clone();
+        let delta = created.delta.expect("site products published");
+        assert_eq!(delta.changes.len(), 2);
+        assert!(delta.changes.iter().any(|change| {
+            change.product.product_kind == eew_protocol::ProductKind::MonitoredSiteState
+        }));
+        assert!(delta.changes.iter().any(|change| {
+            change.product.product_kind == eew_protocol::ProductKind::SiteImpact
+                && change.product.payload.get("value").is_none()
+                && change.product.payload.get("arrival").is_none()
+        }));
+
+        let mut replacement = site_draft();
+        replacement.label = "Private home updated".to_owned();
+        replacement.horizontal_uncertainty_metres = 125.0;
+        let replaced = service
+            .handle(&command(
+                "c.site.replace",
+                CommandType::ReplaceMonitoredSite,
+                CommandArguments {
+                    replace_monitored_site: Some(ReplaceMonitoredSite {
+                        site_id: site_id.clone(),
+                        expected_revision: Revision::FIRST,
+                        replacement,
+                    }),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(replaced.result.status, CommandStatus::Completed);
+        assert_eq!(
+            service
+                .site_registry()
+                .get(&site_id)
+                .expect("site")
+                .revision
+                .get(),
+            2
+        );
+        assert_eq!(
+            service
+                .site_registry()
+                .get(&site_id)
+                .expect("site")
+                .horizontal_uncertainty_metres,
+            125.0
+        );
+
+        let selected = service
+            .handle(&command(
+                "c.site.select",
+                CommandType::SelectSite,
+                CommandArguments {
+                    site_id: Some(site_id.clone()),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(selected.result.status, CommandStatus::Completed);
+        assert!(selected.delta.is_none(), "selection is presentation state");
+
+        let snapshot = service.snapshot();
+        let mut reconnect = ClientReducer::new(limits());
+        reconnect
+            .apply_snapshot(&snapshot)
+            .expect("coherent reconnect");
+        let site_state = reconnect.current_of_kind(eew_protocol::ProductKind::MonitoredSiteState);
+        let impact = reconnect.current_of_kind(eew_protocol::ProductKind::SiteImpact);
+        assert_eq!(site_state.len(), 1);
+        assert_eq!(impact.len(), 1);
+        assert_eq!(site_state[0].revision.get(), 2);
+        assert_eq!(impact[0].revision.get(), 2);
+    }
+
+    #[test]
+    fn stale_site_edit_is_rejected_without_changing_registry_or_products() {
+        let mut service = service();
+        let created = service
+            .handle(&command(
+                "c.site.create.stale",
+                CommandType::CreateMonitoredSite,
+                CommandArguments {
+                    create_monitored_site: Some(site_draft()),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        let site_id = created.result.artifact.expect("artifact").id;
+        let before_sequence = service.sequence();
+        let before = service.site_registry().get(&site_id).cloned();
+        let stale = service
+            .handle(&command(
+                "c.site.replace.stale",
+                CommandType::ReplaceMonitoredSite,
+                CommandArguments {
+                    replace_monitored_site: Some(ReplaceMonitoredSite {
+                        site_id: site_id.clone(),
+                        expected_revision: Revision::new(2).expect("positive"),
+                        replacement: site_draft(),
+                    }),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(stale.result.status, CommandStatus::Rejected);
+        assert_eq!(
+            stale.result.error.expect("reason").category,
+            ErrorCategory::CommandRejected
+        );
+        assert_eq!(service.sequence(), before_sequence);
+        assert_eq!(service.site_registry().get(&site_id).cloned(), before);
+    }
+
+    #[test]
+    fn site_deletion_rotates_stream_and_erases_live_coordinate_history() {
+        let mut service = service();
+        let created = service
+            .handle(&command(
+                "c.site.create.delete",
+                CommandType::CreateMonitoredSite,
+                CommandArguments {
+                    create_monitored_site: Some(site_draft()),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        let site_id = created.result.artifact.expect("artifact").id;
+        let prior_epoch = service.store().journal().stream_epoch().clone();
+        let prior_wire = serde_json::to_string(&service.snapshot()).expect("snapshot serializes");
+        assert!(prior_wire.contains("35.123456"));
+        assert!(prior_wire.contains("Private home"));
+
+        let deleted = service
+            .handle(&command(
+                "c.site.delete",
+                CommandType::DeleteMonitoredSite,
+                CommandArguments {
+                    delete_monitored_site: Some(DeleteMonitoredSite {
+                        site_id: site_id.clone(),
+                        expected_revision: Revision::FIRST,
+                    }),
+                    ..CommandArguments::default()
+                },
+            ))
+            .expect("handled");
+        assert_eq!(deleted.result.status, CommandStatus::Completed);
+        assert!(deleted.delta.is_none());
+        let snapshot = deleted.snapshot.expect("privacy resnapshot");
+        assert_ne!(snapshot.stream_epoch, prior_epoch);
+        assert!(service.site_registry().get(&site_id).is_none());
+        assert!(snapshot.products.iter().all(|product| !matches!(
+            product.product_kind,
+            eew_protocol::ProductKind::MonitoredSiteState | eew_protocol::ProductKind::SiteImpact
+        )));
+
+        let snapshot_wire = serde_json::to_string(&snapshot).expect("snapshot serializes");
+        let journal_wire = service
+            .store()
+            .journal()
+            .entries_after(Sequence::ORIGIN)
+            .expect("new journal reachable")
+            .into_iter()
+            .map(|entry| serde_json::to_string(&entry.product).expect("product serializes"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["35.123456", "-117.654321", "Private home"] {
+            assert!(!snapshot_wire.contains(forbidden));
+            assert!(!journal_wire.contains(forbidden));
+        }
     }
 
     #[test]

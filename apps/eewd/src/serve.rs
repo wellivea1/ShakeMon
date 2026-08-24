@@ -10,10 +10,9 @@
 //! killed ends one session; the service keeps its state, and the next console
 //! to connect is caught up from it.
 
-#[cfg(not(windows))]
-use std::path::PathBuf;
 use std::{
     io,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +30,7 @@ const LIMITS: Limits = Limits {
     maximum_delta_changes: 1_024,
     maximum_waveform_viewport_samples: 262_144,
     journal_capacity: 100_000,
+    maximum_monitored_sites: 32,
 };
 
 /// The default endpoint, per platform.
@@ -50,10 +50,23 @@ pub fn default_endpoint() -> String {
 /// Returns the reason the endpoint could not be created or the service could
 /// not be built. A client-side failure ends that session and is not an error
 /// here: the daemon is expected to outlive whatever connects to it.
-pub async fn run(endpoint: String, service_instance_id: Option<String>) -> Result<()> {
+pub async fn run(
+    endpoint: String,
+    service_instance_id: Option<String>,
+    site_registry_path: Option<PathBuf>,
+) -> Result<()> {
     let service_instance_id = service_instance_id.unwrap_or_else(|| runtime_identity("service"));
     let stream_epoch = runtime_identity("epoch");
-    let mut service = build_service(&service_instance_id, &stream_epoch)?;
+    let mut service = build_service(&service_instance_id, &stream_epoch, site_registry_path)?;
+    tracing::info!(
+        monitored_site_persistence = if service.site_registry().persistence_configured() {
+            "explicit_local_file"
+        } else {
+            "session_only"
+        },
+        maximum_monitored_sites = service.site_registry().maximum_sites(),
+        "private monitored-site registry admitted"
+    );
     let mut listener = Endpoint::bind(&endpoint)
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
 
@@ -95,7 +108,11 @@ pub async fn run(endpoint: String, service_instance_id: Option<String>) -> Resul
     }
 }
 
-fn build_service(service_instance_id: &str, stream_epoch: &str) -> Result<BackendService> {
+fn build_service(
+    service_instance_id: &str,
+    stream_epoch: &str,
+    site_registry_path: Option<PathBuf>,
+) -> Result<BackendService> {
     let (commit_sha, dirty) = build_commit_identity();
     let producer = ProducerIdentity {
         component: "eewd".to_owned(),
@@ -107,17 +124,30 @@ fn build_service(service_instance_id: &str, stream_epoch: &str) -> Result<Backen
             target: std::env::consts::ARCH.to_owned(),
             dirty,
         },
-        // No configuration file participates in the bundled demo, so the
-        // configuration digest is the digest of nothing rather than a value
-        // implying a file that was read.
+        // No static scientific configuration file participates in the bundled
+        // demo. Mutable private sites carry their own opaque identity and
+        // revision in their product lineage; they are deliberately not folded
+        // into a stable coordinate hash, which planning/16 forbids as a privacy
+        // pseudonym. The persistence path likewise never enters diagnostics.
         configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).map_err(|reason| {
             anyhow::anyhow!("the empty configuration digest is not a digest: {reason}")
         })?,
     };
     let origin = ProtocolTimestamp::parse("2026-08-20T00:00:00Z")
         .context("the demo origin instant is not a protocol timestamp")?;
-    BackendService::new(service_instance_id, stream_epoch, producer, origin, LIMITS)
-        .context("building the backend service")
+    let sites = site_registry_path.map_or_else(
+        || eew_backend::SiteRegistry::ephemeral(LIMITS.maximum_monitored_sites),
+        |path| eew_backend::SiteRegistry::load_local_file(path, LIMITS.maximum_monitored_sites),
+    )?;
+    BackendService::new_with_site_registry(
+        service_instance_id,
+        stream_epoch,
+        producer,
+        origin,
+        LIMITS,
+        sites,
+    )
+    .context("building the backend service")
 }
 
 fn build_commit_identity() -> (String, bool) {
@@ -231,6 +261,10 @@ impl Drop for Endpoint {
 #[cfg(test)]
 mod tests {
     use super::{LIMITS, build_commit_identity, build_service, default_endpoint, runtime_identity};
+    use eew_protocol::{
+        LocationSource, MonitoredSiteDraft, ProtocolTimestamp, SitePersistencePolicy,
+        SitePrivacyPolicy,
+    };
 
     #[test]
     fn the_default_endpoint_is_local_to_the_platform() {
@@ -253,7 +287,8 @@ mod tests {
 
     #[test]
     fn the_service_builds_and_states_its_bounds() {
-        let mut service = build_service("service.test", "epoch.test").expect("the service builds");
+        let mut service =
+            build_service("service.test", "epoch.test", None).expect("the service builds");
         let capabilities = service.capabilities();
         assert_eq!(
             capabilities.limits.maximum_message_bytes,
@@ -262,6 +297,59 @@ mod tests {
         // A client is told what it may send before it sends anything.
         assert!(capabilities.limits.maximum_delta_changes > 0);
         assert!(!service.snapshot().products.is_empty());
+    }
+
+    #[test]
+    fn the_serve_path_reloads_explicit_private_site_persistence() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("private-sites.json");
+        let acquired = ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid timestamp");
+        let mut registry =
+            eew_backend::SiteRegistry::load_local_file(&path, LIMITS.maximum_monitored_sites)
+                .expect("registry");
+        let created = registry
+            .create(
+                MonitoredSiteDraft {
+                    label: "Restart fixture".to_owned(),
+                    latitude_degrees: 35.25,
+                    longitude_degrees: -117.75,
+                    elevation_metres: None,
+                    horizontal_uncertainty_metres: 50.0,
+                    location_source: LocationSource::Manual,
+                    location_provider: None,
+                    acquired_utc: acquired,
+                    persistence: SitePersistencePolicy::LocalFile,
+                    privacy: SitePrivacyPolicy::PrivateLocalExact,
+                    active: true,
+                    local_decision_profile_id: None,
+                },
+                acquired,
+            )
+            .expect("site persisted");
+        drop(registry);
+
+        let mut restarted = build_service("service.restart", "epoch.restart", Some(path))
+            .expect("service restarts");
+        assert!(restarted.site_registry().get(&created.site_id).is_some());
+        let snapshot = restarted.snapshot();
+        assert_eq!(
+            snapshot
+                .products
+                .iter()
+                .filter(|product| {
+                    product.product_kind == eew_protocol::ProductKind::MonitoredSiteState
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            snapshot
+                .products
+                .iter()
+                .filter(|product| product.product_kind == eew_protocol::ProductKind::SiteImpact)
+                .count(),
+            1
+        );
     }
 
     #[test]

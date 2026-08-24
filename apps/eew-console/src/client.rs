@@ -838,6 +838,7 @@ const fn client_limits() -> Limits {
         maximum_delta_changes: 1_024,
         maximum_waveform_viewport_samples: 262_144,
         journal_capacity: 100_000,
+        maximum_monitored_sites: 32,
     }
 }
 

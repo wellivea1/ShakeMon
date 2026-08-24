@@ -27,6 +27,7 @@ pub mod ground_motion;
 pub mod intensity;
 pub mod phase_pick;
 pub mod rupture;
+pub mod site;
 pub mod source;
 
 use thiserror::Error;

@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{historical::ReferenceKind, service::BackendService};
 
-/// The bundle's schema version.
-pub const DIAGNOSTIC_BUNDLE_SCHEMA: &str = "eew.diagnostic-bundle/1";
+/// Frozen prior bundle identity retained by the additive serde reader.
+pub const DIAGNOSTIC_BUNDLE_SCHEMA_V1: &str = "eew.diagnostic-bundle/1";
+/// Current bundle identity; version 2 adds only aggregate private-site counts.
+pub const DIAGNOSTIC_BUNDLE_SCHEMA: &str = "eew.diagnostic-bundle/2";
 
 /// What a referenced file was, without saying where it was or what it held.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -47,6 +49,19 @@ pub struct DiagnosticBundle {
     pub clock_state: String,
     /// How many products of each kind the store held.
     pub product_counts: Vec<(String, usize)>,
+    /// Aggregate private-site state only. No site identity, label, coordinate,
+    /// uncertainty, source-provider string, or decision-profile identity is
+    /// admitted to this bundle.
+    #[serde(default)]
+    pub monitored_site_count: usize,
+    #[serde(default)]
+    pub active_monitored_site_count: usize,
+    #[serde(default)]
+    pub persistent_monitored_site_count: usize,
+    #[serde(default)]
+    pub session_only_monitored_site_count: usize,
+    #[serde(default)]
+    pub monitored_site_persistence_configured: bool,
     /// The open session, without its paths.
     pub session: Option<RedactedSession>,
     /// What this build is.
@@ -55,7 +70,7 @@ pub struct DiagnosticBundle {
     pub commit_sha: String,
     pub target: String,
     /// Stated on the bundle itself, so a reader of the file knows.
-    pub redaction: &'static str,
+    pub redaction: String,
 }
 
 /// The open session as a diagnostic may describe it.
@@ -72,7 +87,8 @@ pub struct RedactedSession {
 
 /// What this bundle promises about itself.
 pub const REDACTION_STATEMENT: &str = "no waveform samples, no station metadata, no credentials, \
-     no user names, no filesystem paths, no provider endpoints, no user-supplied identifiers";
+     no user names, no filesystem paths, no provider endpoints, no user-supplied identifiers, \
+     no monitored-site identities, labels, coordinates, uncertainty, providers, or profiles";
 
 /// Builds a redacted bundle from the backend's current state.
 #[must_use]
@@ -112,6 +128,7 @@ pub fn bundle(service: &BackendService) -> DiagnosticBundle {
     });
 
     let build = &service.producer().build;
+    let sites = service.site_registry();
     DiagnosticBundle {
         schema_version: DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
         service_instance_id: service.service_instance_id().as_str().to_owned(),
@@ -122,12 +139,17 @@ pub fn bundle(service: &BackendService) -> DiagnosticBundle {
         replay_position_ns: service.position_ns(),
         clock_state: format!("{:?}", clock.state),
         product_counts: counts.into_iter().collect(),
+        monitored_site_count: sites.len(),
+        active_monitored_site_count: sites.sites().into_iter().filter(|site| site.active).count(),
+        persistent_monitored_site_count: sites.persistent_count(),
+        session_only_monitored_site_count: sites.session_only_count(),
+        monitored_site_persistence_configured: sites.persistence_configured(),
         session,
         component: service.producer().component.clone(),
         version: build.version.clone(),
         commit_sha: build.commit_sha.clone(),
         target: build.target.clone(),
-        redaction: REDACTION_STATEMENT,
+        redaction: REDACTION_STATEMENT.to_owned(),
     }
 }
 
@@ -140,8 +162,14 @@ fn extension_of(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DIAGNOSTIC_BUNDLE_SCHEMA, REDACTION_STATEMENT, bundle, extension_of};
+    use super::{
+        DIAGNOSTIC_BUNDLE_SCHEMA, DIAGNOSTIC_BUNDLE_SCHEMA_V1, DiagnosticBundle,
+        REDACTION_STATEMENT, bundle, extension_of,
+    };
     use crate::test_support::{limits, origin, producer};
+    use eew_protocol::{
+        LocationSource, MonitoredSiteDraft, OpaqueId, SitePersistencePolicy, SitePrivacyPolicy,
+    };
     use std::path::Path;
 
     #[test]
@@ -191,5 +219,95 @@ mod tests {
                 "a diagnostic bundle must not contain {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn private_sites_are_reduced_to_aggregate_counts() {
+        let mut sites = crate::SiteRegistry::ephemeral(limits().maximum_monitored_sites)
+            .expect("site registry");
+        let private = sites
+            .create(
+                MonitoredSiteDraft {
+                    label: "Anna's exact private home".to_owned(),
+                    latitude_degrees: 35.123_456_789,
+                    longitude_degrees: -117.987_654_321,
+                    elevation_metres: Some(912.25),
+                    horizontal_uncertainty_metres: 9_876.5,
+                    location_source: LocationSource::Manual,
+                    location_provider: None,
+                    acquired_utc: origin(),
+                    persistence: SitePersistencePolicy::SessionOnly,
+                    privacy: SitePrivacyPolicy::PrivateLocalExact,
+                    active: true,
+                    local_decision_profile_id: Some(
+                        OpaqueId::new("fixture", "private.profile.anna").expect("valid identity"),
+                    ),
+                },
+                origin(),
+            )
+            .expect("site created");
+        let service = crate::BackendService::new_with_site_registry(
+            "service.private",
+            "epoch.private",
+            producer(),
+            origin(),
+            limits(),
+            sites,
+        )
+        .expect("service opens");
+
+        let diagnostic = bundle(&service);
+        assert_eq!(diagnostic.monitored_site_count, 1);
+        assert_eq!(diagnostic.active_monitored_site_count, 1);
+        assert_eq!(diagnostic.persistent_monitored_site_count, 0);
+        assert_eq!(diagnostic.session_only_monitored_site_count, 1);
+        assert!(!diagnostic.monitored_site_persistence_configured);
+
+        let rendered = serde_json::to_string(&diagnostic).expect("serializable");
+        for forbidden in [
+            private.site_id.as_str(),
+            "Anna's exact private home",
+            "35.123456789",
+            "-117.987654321",
+            "912.25",
+            "9876.5",
+            "private.profile.anna",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "a diagnostic bundle must omit private site value {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn version_one_diagnostics_remain_readable_with_zero_site_aggregates() {
+        let service = crate::BackendService::new(
+            "service.legacy-diagnostic",
+            "epoch.legacy-diagnostic",
+            producer(),
+            origin(),
+            limits(),
+        )
+        .expect("service opens");
+        let mut value = serde_json::to_value(bundle(&service)).expect("serializable");
+        value["schema_version"] = serde_json::Value::String(DIAGNOSTIC_BUNDLE_SCHEMA_V1.to_owned());
+        let object = value.as_object_mut().expect("bundle object");
+        for added in [
+            "monitored_site_count",
+            "active_monitored_site_count",
+            "persistent_monitored_site_count",
+            "session_only_monitored_site_count",
+            "monitored_site_persistence_configured",
+        ] {
+            object.remove(added);
+        }
+        let legacy: DiagnosticBundle = serde_json::from_value(value).expect("version one reads");
+        assert_eq!(legacy.schema_version, DIAGNOSTIC_BUNDLE_SCHEMA_V1);
+        assert_eq!(legacy.monitored_site_count, 0);
+        assert_eq!(legacy.active_monitored_site_count, 0);
+        assert_eq!(legacy.persistent_monitored_site_count, 0);
+        assert_eq!(legacy.session_only_monitored_site_count, 0);
+        assert!(!legacy.monitored_site_persistence_configured);
     }
 }

@@ -16,7 +16,10 @@ use crate::{
 };
 
 /// The envelope's own schema version, distinct from any payload's.
-pub const PRODUCT_ENVELOPE_SCHEMA: &str = "eew.local-client.product-envelope/1";
+pub const PRODUCT_ENVELOPE_SCHEMA_V1: &str = "eew.local-client.product-envelope/1";
+/// Current envelope schema. Version 2 adds private monitored-site and
+/// site-impact kinds without changing the meaning of any version-1 kind.
+pub const PRODUCT_ENVELOPE_SCHEMA: &str = "eew.local-client.product-envelope/2";
 
 /// What a product is.
 ///
@@ -41,8 +44,16 @@ pub enum ProductKind {
     StationGroundMotion,
     GroundMotionGrid,
     IntensityGrid,
+    MonitoredSiteState,
+    SiteImpact,
     ExperimentalDecision,
     DiagnosticEvent,
+}
+
+impl ProductKind {
+    const fn is_available_in_version_1(self) -> bool {
+        !matches!(self, Self::MonitoredSiteState | Self::SiteImpact)
+    }
 }
 
 /// Where a product is in its life.
@@ -221,6 +232,8 @@ pub struct ProductEnvelope {
 pub enum EnvelopeError {
     #[error("envelope schema {observed} is not supported")]
     UnsupportedSchema { observed: String },
+    #[error("product kind {kind:?} is not available in envelope schema {schema}")]
+    ProductKindUnavailableInSchema { kind: ProductKind, schema: String },
     #[error("expiry {expiry} precedes effective time {effective}")]
     ExpiryBeforeEffective { effective: String, expiry: String },
     #[error("a {lifecycle:?} product must carry a status reason")]
@@ -298,9 +311,20 @@ impl ProductEnvelope {
     ///
     /// Returns [`EnvelopeError`] naming the invariant that failed.
     pub fn validate(&self) -> Result<(), EnvelopeError> {
-        if self.schema_version != PRODUCT_ENVELOPE_SCHEMA {
+        if !matches!(
+            self.schema_version.as_str(),
+            PRODUCT_ENVELOPE_SCHEMA_V1 | PRODUCT_ENVELOPE_SCHEMA
+        ) {
             return Err(EnvelopeError::UnsupportedSchema {
                 observed: self.schema_version.clone(),
+            });
+        }
+        if self.schema_version == PRODUCT_ENVELOPE_SCHEMA_V1
+            && !self.product_kind.is_available_in_version_1()
+        {
+            return Err(EnvelopeError::ProductKindUnavailableInSchema {
+                kind: self.product_kind,
+                schema: self.schema_version.clone(),
             });
         }
         self.producer.validate()?;
@@ -390,6 +414,33 @@ mod tests {
         assert_eq!(parsed, ProductKind::HistoricalSession);
         // An unknown kind is refused, not mapped onto a neighbour.
         assert!(serde_json::from_str::<ProductKind>("\"tsunami_forecast\"").is_err());
+    }
+
+    #[test]
+    fn version_one_never_silently_accepts_version_two_site_kinds() {
+        assert!(!ProductKind::MonitoredSiteState.is_available_in_version_1());
+        assert!(!ProductKind::SiteImpact.is_available_in_version_1());
+        for prior in [
+            ProductKind::ServiceHealth,
+            ProductKind::FeedHealth,
+            ProductKind::HistoricalSession,
+            ProductKind::StationState,
+            ProductKind::ChannelState,
+            ProductKind::WaveformViewport,
+            ProductKind::DetectionObservation,
+            ProductKind::PhasePick,
+            ProductKind::EventHypothesis,
+            ProductKind::SourceRevision,
+            ProductKind::RuptureProgress,
+            ProductKind::ArrivalField,
+            ProductKind::StationGroundMotion,
+            ProductKind::GroundMotionGrid,
+            ProductKind::IntensityGrid,
+            ProductKind::ExperimentalDecision,
+            ProductKind::DiagnosticEvent,
+        ] {
+            assert!(prior.is_available_in_version_1(), "{prior:?}");
+        }
     }
 
     #[test]

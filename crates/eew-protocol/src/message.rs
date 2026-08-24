@@ -11,19 +11,30 @@ use crate::{
     envelope::{Operation, ProductEnvelope, ProductKind},
     hash::Sha256Hex,
     identity::{OpaqueId, Sequence},
+    site::{DeleteMonitoredSite, MonitoredSiteDraft, ReplaceMonitoredSite},
     time::{ClockState, ProtocolTimestamp, Rate},
 };
 
-/// The protocol version this crate speaks.
-pub const PROTOCOL_VERSION: &str = "eew.local-client.protocol/1";
+/// Frozen prior protocol identity retained for strict version-1 readers.
+pub const PROTOCOL_VERSION_V1: &str = "eew.local-client.protocol/1";
+/// The protocol version current backend and console sessions speak.
+pub const PROTOCOL_VERSION: &str = "eew.local-client.protocol/2";
 
-pub const CLIENT_HELLO_SCHEMA: &str = "eew.local-client.client-hello/1";
-pub const SERVER_HELLO_SCHEMA: &str = "eew.local-client.server-hello/1";
-pub const SNAPSHOT_SCHEMA: &str = "eew.local-client.snapshot/1";
-pub const DELTA_SCHEMA: &str = "eew.local-client.delta/1";
-pub const COMMAND_SCHEMA: &str = "eew.local-client.command/1";
-pub const COMMAND_RESULT_SCHEMA: &str = "eew.local-client.command-result/1";
-pub const PROTOCOL_ERROR_SCHEMA: &str = "eew.local-client.protocol-error/1";
+pub const CLIENT_HELLO_SCHEMA_V1: &str = "eew.local-client.client-hello/1";
+pub const SERVER_HELLO_SCHEMA_V1: &str = "eew.local-client.server-hello/1";
+pub const SNAPSHOT_SCHEMA_V1: &str = "eew.local-client.snapshot/1";
+pub const DELTA_SCHEMA_V1: &str = "eew.local-client.delta/1";
+pub const COMMAND_SCHEMA_V1: &str = "eew.local-client.command/1";
+pub const COMMAND_RESULT_SCHEMA_V1: &str = "eew.local-client.command-result/1";
+pub const PROTOCOL_ERROR_SCHEMA_V1: &str = "eew.local-client.protocol-error/1";
+
+pub const CLIENT_HELLO_SCHEMA: &str = "eew.local-client.client-hello/2";
+pub const SERVER_HELLO_SCHEMA: &str = "eew.local-client.server-hello/2";
+pub const SNAPSHOT_SCHEMA: &str = "eew.local-client.snapshot/2";
+pub const DELTA_SCHEMA: &str = "eew.local-client.delta/2";
+pub const COMMAND_SCHEMA: &str = "eew.local-client.command/2";
+pub const COMMAND_RESULT_SCHEMA: &str = "eew.local-client.command-result/2";
+pub const PROTOCOL_ERROR_SCHEMA: &str = "eew.local-client.protocol-error/2";
 
 /// What the backend is doing with time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -43,6 +54,45 @@ pub struct Limits {
     pub maximum_delta_changes: u32,
     pub maximum_waveform_viewport_samples: u32,
     pub journal_capacity: u32,
+    /// Private sites retained by the authoritative backend. Absent in frozen
+    /// version-1 messages and decoded as zero by the compatibility reader.
+    #[serde(default)]
+    pub maximum_monitored_sites: u32,
+}
+
+impl Limits {
+    fn validate_for_protocol(&self, protocol_version: &str) -> Result<(), MessageError> {
+        for (field, observed) in [
+            ("maximum_message_bytes", self.maximum_message_bytes),
+            (
+                "maximum_snapshot_products",
+                u64::from(self.maximum_snapshot_products),
+            ),
+            (
+                "maximum_delta_changes",
+                u64::from(self.maximum_delta_changes),
+            ),
+            (
+                "maximum_waveform_viewport_samples",
+                u64::from(self.maximum_waveform_viewport_samples),
+            ),
+            ("journal_capacity", u64::from(self.journal_capacity)),
+        ] {
+            if observed == 0 {
+                return Err(MessageError::InvalidLimit { field, observed });
+            }
+        }
+        if protocol_version == PROTOCOL_VERSION
+            && !(1..=crate::site::MAX_PROTOCOL_MONITORED_SITES)
+                .contains(&self.maximum_monitored_sites)
+        {
+            return Err(MessageError::InvalidLimit {
+                field: "maximum_monitored_sites",
+                observed: u64::from(self.maximum_monitored_sites),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// What each side can do, exchanged before anything else.
@@ -116,20 +166,16 @@ impl ClientHello {
     ///
     /// Returns [`MessageError`] when the schema or direction is wrong.
     pub fn validate(&self) -> Result<(), MessageError> {
-        if self.schema_version != CLIENT_HELLO_SCHEMA {
-            return Err(MessageError::UnsupportedSchema {
-                message: "client hello",
-                observed: self.schema_version.clone(),
-            });
-        }
+        validate_schema_pair(
+            "client hello",
+            &self.protocol_version,
+            &self.schema_version,
+            CLIENT_HELLO_SCHEMA,
+            CLIENT_HELLO_SCHEMA_V1,
+        )?;
         if self.direction != HelloDirection::ClientToServer {
             return Err(MessageError::WrongHelloDirection {
                 observed: self.direction,
-            });
-        }
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err(MessageError::UnsupportedProtocol {
-                observed: self.protocol_version.clone(),
             });
         }
         if self.maximum_message_bytes < 1_024 {
@@ -157,20 +203,19 @@ impl ServerHello {
     ///
     /// Returns [`MessageError`] when the schema, direction, or selection is wrong.
     pub fn validate(&self) -> Result<(), MessageError> {
-        if self.schema_version != SERVER_HELLO_SCHEMA {
-            return Err(MessageError::UnsupportedSchema {
-                message: "server hello",
-                observed: self.schema_version.clone(),
-            });
-        }
+        validate_schema_pair(
+            "server hello",
+            &self.protocol_version,
+            &self.schema_version,
+            SERVER_HELLO_SCHEMA,
+            SERVER_HELLO_SCHEMA_V1,
+        )?;
+        self.capabilities
+            .limits
+            .validate_for_protocol(&self.protocol_version)?;
         if self.direction != HelloDirection::ServerToClient {
             return Err(MessageError::WrongHelloDirection {
                 observed: self.direction,
-            });
-        }
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err(MessageError::UnsupportedProtocol {
-                observed: self.protocol_version.clone(),
             });
         }
         self.build.validate()?;
@@ -248,9 +293,10 @@ pub struct Delta {
 
 /// What a client may ask the backend to do.
 ///
-/// Every one of these controls replay, presentation, or diagnostics. None
-/// authors a scientific product, and that is the boundary: a console that could
-/// mint a source revision would be a second producer with no lineage.
+/// Every one of these controls replay, private backend configuration,
+/// presentation, or diagnostics. None authors a scientific product, and that
+/// is the boundary: a console that could mint a source revision would be a
+/// second producer with no lineage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandType {
@@ -263,6 +309,9 @@ pub enum CommandType {
     Reset,
     SetRate,
     RequestWaveformViewport,
+    CreateMonitoredSite,
+    ReplaceMonitoredSite,
+    DeleteMonitoredSite,
     SelectSite,
     ExportDiagnostics,
     RequestCatchUp,
@@ -304,6 +353,12 @@ pub struct CommandArguments {
     pub rate: Option<Rate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<WaveformViewportRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_monitored_site: Option<MonitoredSiteDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_monitored_site: Option<ReplaceMonitoredSite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_monitored_site: Option<DeleteMonitoredSite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_id: Option<OpaqueId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +563,11 @@ pub enum MessageError {
     DeltaSequenceSpan { span: u64, changes: usize },
     #[error("{command:?} carries arguments that do not belong to that command")]
     UnexpectedCommandArguments { command: CommandType },
+    #[error("{command:?} is not available in protocol version {protocol_version}")]
+    CommandUnavailableInProtocol {
+        command: CommandType,
+        protocol_version: String,
+    },
     #[error("{command:?} is missing its required {argument} argument")]
     MissingCommandArgument {
         command: CommandType,
@@ -519,8 +579,59 @@ pub enum MessageError {
     InvalidViewportPoints { observed: u32, maximum: u32 },
     #[error("{field} limit {observed} is not usable")]
     InvalidLimit { field: &'static str, observed: u64 },
+    #[error(
+        "envelope schema {envelope_schema} is not compatible with protocol version {protocol_version}"
+    )]
+    EnvelopeProtocolMismatch {
+        protocol_version: String,
+        envelope_schema: String,
+    },
+    #[error("monitored site: {0}")]
+    MonitoredSite(#[from] crate::site::SiteContractError),
     #[error("envelope: {0}")]
     Envelope(#[from] crate::envelope::EnvelopeError),
+}
+
+fn validate_schema_pair(
+    message: &'static str,
+    protocol_version: &str,
+    schema_version: &str,
+    current_schema: &str,
+    version_1_schema: &str,
+) -> Result<(), MessageError> {
+    match protocol_version {
+        PROTOCOL_VERSION if schema_version == current_schema => Ok(()),
+        PROTOCOL_VERSION_V1 if schema_version == version_1_schema => Ok(()),
+        PROTOCOL_VERSION | PROTOCOL_VERSION_V1 => Err(MessageError::UnsupportedSchema {
+            message,
+            observed: schema_version.to_owned(),
+        }),
+        observed => Err(MessageError::UnsupportedProtocol {
+            observed: observed.to_owned(),
+        }),
+    }
+}
+
+fn validate_envelope_protocol_pair(
+    protocol_version: &str,
+    envelope: &ProductEnvelope,
+) -> Result<(), MessageError> {
+    let expected = match protocol_version {
+        PROTOCOL_VERSION => crate::PRODUCT_ENVELOPE_SCHEMA,
+        PROTOCOL_VERSION_V1 => crate::PRODUCT_ENVELOPE_SCHEMA_V1,
+        observed => {
+            return Err(MessageError::UnsupportedProtocol {
+                observed: observed.to_owned(),
+            });
+        }
+    };
+    if envelope.schema_version != expected {
+        return Err(MessageError::EnvelopeProtocolMismatch {
+            protocol_version: protocol_version.to_owned(),
+            envelope_schema: envelope.schema_version.clone(),
+        });
+    }
+    Ok(())
 }
 
 impl Delta {
@@ -530,17 +641,14 @@ impl Delta {
     ///
     /// Returns [`MessageError`] naming the invariant that failed.
     pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err(MessageError::UnsupportedProtocol {
-                observed: self.protocol_version.clone(),
-            });
-        }
-        if self.schema_version != DELTA_SCHEMA {
-            return Err(MessageError::UnsupportedSchema {
-                message: "delta",
-                observed: self.schema_version.clone(),
-            });
-        }
+        validate_schema_pair(
+            "delta",
+            &self.protocol_version,
+            &self.schema_version,
+            DELTA_SCHEMA,
+            DELTA_SCHEMA_V1,
+        )?;
+        limits.validate_for_protocol(&self.protocol_version)?;
         if self.changes.is_empty() && self.sequence != self.previous_sequence {
             return Err(MessageError::ClockOnlySequenceChanged {
                 previous: self.previous_sequence,
@@ -575,6 +683,7 @@ impl Delta {
             });
         }
         for change in &self.changes {
+            validate_envelope_protocol_pair(&self.protocol_version, &change.product)?;
             change.product.validate()?;
             if !change.operation.permits_lifecycle(change.product.lifecycle) {
                 let expected = change
@@ -599,17 +708,17 @@ impl Snapshot {
     ///
     /// Returns [`MessageError`] naming the invariant that failed.
     pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err(MessageError::UnsupportedProtocol {
-                observed: self.protocol_version.clone(),
-            });
-        }
-        if self.schema_version != SNAPSHOT_SCHEMA {
-            return Err(MessageError::UnsupportedSchema {
-                message: "snapshot",
-                observed: self.schema_version.clone(),
-            });
-        }
+        validate_schema_pair(
+            "snapshot",
+            &self.protocol_version,
+            &self.schema_version,
+            SNAPSHOT_SCHEMA,
+            SNAPSHOT_SCHEMA_V1,
+        )?;
+        limits.validate_for_protocol(&self.protocol_version)?;
+        self.capabilities
+            .limits
+            .validate_for_protocol(&self.protocol_version)?;
         if self.products.len() > limits.maximum_snapshot_products as usize {
             return Err(MessageError::TooManyProducts {
                 observed: self.products.len(),
@@ -624,6 +733,7 @@ impl Snapshot {
         }
         let mut identities = std::collections::BTreeSet::new();
         for product in &self.products {
+            validate_envelope_protocol_pair(&self.protocol_version, product)?;
             product.validate()?;
             if !identities.insert(product.product_id.clone()) {
                 return Err(MessageError::DuplicateProduct {
@@ -656,15 +766,26 @@ impl Command {
     /// Returns [`MessageError`] when a command is incompatible, ambiguous, or
     /// asks for an unbounded viewport.
     pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err(MessageError::UnsupportedProtocol {
-                observed: self.protocol_version.clone(),
-            });
-        }
-        if self.schema_version != COMMAND_SCHEMA {
-            return Err(MessageError::UnsupportedSchema {
-                message: "command",
-                observed: self.schema_version.clone(),
+        validate_schema_pair(
+            "command",
+            &self.protocol_version,
+            &self.schema_version,
+            COMMAND_SCHEMA,
+            COMMAND_SCHEMA_V1,
+        )?;
+        limits.validate_for_protocol(&self.protocol_version)?;
+
+        if self.protocol_version == PROTOCOL_VERSION_V1
+            && matches!(
+                self.command_type,
+                CommandType::CreateMonitoredSite
+                    | CommandType::ReplaceMonitoredSite
+                    | CommandType::DeleteMonitoredSite
+            )
+        {
+            return Err(MessageError::CommandUnavailableInProtocol {
+                command: self.command_type,
+                protocol_version: self.protocol_version.clone(),
             });
         }
 
@@ -675,6 +796,9 @@ impl Command {
             + usize::from(arguments.step_duration_ns.is_some())
             + usize::from(arguments.rate.is_some())
             + usize::from(arguments.viewport.is_some())
+            + usize::from(arguments.create_monitored_site.is_some())
+            + usize::from(arguments.replace_monitored_site.is_some())
+            + usize::from(arguments.delete_monitored_site.is_some())
             + usize::from(arguments.site_id.is_some())
             + usize::from(arguments.after_sequence.is_some());
         let require_only = |is_present: bool, argument: &'static str| -> Result<(), MessageError> {
@@ -768,6 +892,36 @@ impl Command {
                     });
                 }
             }
+            CommandType::CreateMonitoredSite => {
+                require_only(
+                    arguments.create_monitored_site.is_some(),
+                    "create_monitored_site",
+                )?;
+                if limits.maximum_monitored_sites == 0 {
+                    return Err(MessageError::InvalidLimit {
+                        field: "maximum_monitored_sites",
+                        observed: 0,
+                    });
+                }
+                if let Some(site) = arguments.create_monitored_site.as_ref() {
+                    site.validate_current_command()?;
+                }
+            }
+            CommandType::ReplaceMonitoredSite => {
+                require_only(
+                    arguments.replace_monitored_site.is_some(),
+                    "replace_monitored_site",
+                )?;
+                if let Some(replacement) = arguments.replace_monitored_site.as_ref() {
+                    replacement.replacement.validate_current_command()?;
+                }
+            }
+            CommandType::DeleteMonitoredSite => {
+                require_only(
+                    arguments.delete_monitored_site.is_some(),
+                    "delete_monitored_site",
+                )?;
+            }
             CommandType::SelectSite => {
                 require_only(arguments.site_id.is_some(), "site_id")?;
             }
@@ -787,17 +941,13 @@ impl CommandResult {
     /// Returns [`MessageError`] when a failure carries no reason, or a success
     /// carries one.
     pub fn validate(&self) -> Result<(), MessageError> {
-        if self.protocol_version != PROTOCOL_VERSION {
-            return Err(MessageError::UnsupportedProtocol {
-                observed: self.protocol_version.clone(),
-            });
-        }
-        if self.schema_version != COMMAND_RESULT_SCHEMA {
-            return Err(MessageError::UnsupportedSchema {
-                message: "command result",
-                observed: self.schema_version.clone(),
-            });
-        }
+        validate_schema_pair(
+            "command result",
+            &self.protocol_version,
+            &self.schema_version,
+            COMMAND_RESULT_SCHEMA,
+            COMMAND_RESULT_SCHEMA_V1,
+        )?;
         match (self.status, self.error.is_some()) {
             // A failure a client cannot explain to its user is a failure it
             // will paper over.
