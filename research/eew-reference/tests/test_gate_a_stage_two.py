@@ -777,6 +777,14 @@ def test_response_grid_identity_and_threshold_failure() -> None:
         _validate_stream_design(changed_design)
 
 
+def test_stream_design_rejects_rust_tuple_hash_shape() -> None:
+    design = cast(list[JsonObject], response_fixture()["stream_designs"])[0]
+    resampling = cast(JsonObject, design["resampling_design"])
+    resampling["fir_taps_sha256"] = list(range(32))
+    with pytest.raises(StageTwoError, match="nonempty string"):
+        _validate_stream_design(design)
+
+
 def lineage_fixture() -> tuple[JsonObject, JsonObject, JsonObject]:
     streams = [
         "CI.GSC.--.HNZ",

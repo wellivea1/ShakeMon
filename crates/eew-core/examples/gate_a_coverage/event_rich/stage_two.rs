@@ -13,9 +13,9 @@ use eew_core::{
     CausalResamplingDesignSummary, CausalResamplingValidity, CausalResponseCorrectionBasis,
     ComponentEligibility, PhysicalUnit, ResamplingContinuity,
 };
-use eew_domain::UtcTimestamp;
+use eew_domain::{ContentHash, UtcTimestamp};
 use eew_ingest::TimingPrecisionBasis;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::Error as _};
 
 use super::{
     ARCHIVE_ENDPOINT_ID, AdmittedStationXmlSnapshot, BTreeSet, CONFIGURATION_SCHEMA,
@@ -28,17 +28,74 @@ use super::{
     validate_value_free_json, verify_event_rich_receipt, write_result_to_path,
 };
 
-pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/3";
-const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/3";
+pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/4";
+const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/4";
 pub(super) const MAX_STAGE_TWO_BYTES: usize = 256 * 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct StageTwoStreamDesign {
     fdsn: String,
     unit: PhysicalUnit,
+    #[serde(serialize_with = "serialize_stage_two_hashes")]
     response_correction_basis: CausalResponseCorrectionBasis,
     resampling_config: CausalResamplingConfig,
+    #[serde(serialize_with = "serialize_stage_two_hashes")]
     resampling_design: CausalResamplingDesignSummary,
+}
+
+fn serialize_stage_two_hashes<T, S>(value: &T, serializer: S) -> Result<S::Ok, S::Error>
+where
+    T: Serialize,
+    S: Serializer,
+{
+    let mut encoded = serde_json::to_value(value).map_err(S::Error::custom)?;
+    canonicalize_sha256_fields(&mut encoded).map_err(S::Error::custom)?;
+    encoded.serialize(serializer)
+}
+
+fn canonicalize_sha256_fields(value: &mut serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (name, value) in fields {
+                if name.ends_with("_sha256") {
+                    canonicalize_sha256_value(value)?;
+                } else {
+                    canonicalize_sha256_fields(value)?;
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                canonicalize_sha256_fields(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn canonicalize_sha256_value(value: &mut serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(text) => validate_sha256(text).map_err(|error| error.to_string()),
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::Array(values) if values.len() == 32 => {
+            let bytes = values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|value| u8::try_from(value).ok())
+                        .ok_or("SHA-256 byte array contains a non-byte value")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let bytes: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "SHA-256 byte array has the wrong length")?;
+            *value = serde_json::Value::String(ContentHash::from_bytes(bytes).to_hex());
+            Ok(())
+        }
+        _ => Err("Stage-2 SHA-256 field is not canonical hexadecimal or 32 bytes".to_owned()),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -273,7 +330,7 @@ pub(super) fn build_export(
         return Err("Stage-2 production rerun no longer meets the frozen sample floor".into());
     }
     let deterministic_summary_sha256 = event_hash(
-        b"eew-gate-a-event-rich-stage-2-production-v3\0",
+        b"eew-gate-a-event-rich-stage-2-production-v4\0",
         &(
             &configuration_sha256,
             expected_evaluation_sha256,
