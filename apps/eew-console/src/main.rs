@@ -249,6 +249,13 @@ mod frame_report_tests {
 /// Width of the destination rail.
 const NAV_RAIL_W: f32 = 62.0;
 
+/// The console's name, as the application bar states it.
+///
+/// Deliberately not a version string. A version in the bar invites a reader to
+/// treat the number as a release identity, and this is experimental software
+/// whose build identity is already carried on every product it draws.
+const APP_NAME: &str = "EEW Console";
+
 /// Default height of the layer and legend tabs above the inspector.
 ///
 /// Draggable, because neither list fits one fixed height: the layer control is
@@ -849,6 +856,22 @@ impl Console {
         self.map_context.state().text()
     }
 
+    /// The link, as one phrase and a tone.
+    ///
+    /// The references carry a system-status pill in the bar, and the honest
+    /// version of it here is the backend link: everything on screen is
+    /// downstream of it, and a console showing a confident map over a dropped
+    /// connection is showing the last thing it heard rather than the current
+    /// state.
+    fn link_summary(&self) -> (String, Tone) {
+        let label = self.backend.connection.label();
+        if self.backend.connection.is_current() {
+            (label.to_owned(), Tone::Info)
+        } else {
+            (label.to_owned(), Tone::Warn)
+        }
+    }
+
     fn context_map_note(&self, rendered: Option<&RenderedContext>) -> (String, bool) {
         if !self.layers.is_on(Layer::Context) {
             return (
@@ -1276,21 +1299,56 @@ impl Console {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new(scene::REPLAY_LABEL).strong());
+                    // The console's identity over what it is currently doing,
+                    // as the reference designs stack a product name over a
+                    // subtitle. The subtitle is the mode rather than a tagline:
+                    // a reader looking up should learn what they are being
+                    // shown, and that it is a replay is the important part.
+                    panels::app_bar_identity(ui, APP_NAME, scene::REPLAY_LABEL);
                     ui.add_space(rhythm::SECTION_GAP);
-                    ui.label(
-                        RichText::new(eew_viz::format::replay_clock(self.clock_s()))
-                            .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
-                            .color(paint(neutral::TEXT_SECONDARY)),
-                    );
+                    // The link, in the position the references give a system
+                    // status pill. Driven by the backend's own connection
+                    // state, so a stale or dropped link reads here first.
+                    let (link_text, link_tone) = self.link_summary();
+                    chip(ui, &link_text, link_tone);
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(glyphs::KEYS).clicked() {
                             self.shortcuts_visible = !self.shortcuts_visible;
                         }
+                        ui.add_space(rhythm::CONTROL_GAP);
                         // A live-mode badge would be fail-coloured and cannot
                         // exist until live mode does.
                         chip(ui, "no warning capability", Tone::Fail);
-                        chip(ui, "replay", Tone::Info);
+                        ui.add_space(rhythm::SECTION_GAP);
+
+                        // Standing quantities, right to left in the order the
+                        // references place them: the clock outermost, then the
+                        // counts. Only numbers this console actually holds --
+                        // an online/total station ratio would need a station
+                        // registry that does not exist, and inventing the
+                        // denominator is how a partial network comes to look
+                        // complete.
+                        panels::app_bar_metric(
+                            ui,
+                            "replay",
+                            &eew_viz::format::replay_clock(self.clock_s()),
+                            None,
+                        );
+                        ui.add_space(rhythm::SECTION_GAP);
+                        panels::app_bar_metric(
+                            ui,
+                            "products",
+                            &self.backend.products.len().to_string(),
+                            None,
+                        );
+                        ui.add_space(rhythm::SECTION_GAP);
+                        panels::app_bar_metric(
+                            ui,
+                            "stations",
+                            &self.projected.stations().len().to_string(),
+                            None,
+                        );
                     });
                 });
             });
