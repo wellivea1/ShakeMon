@@ -11,6 +11,7 @@ from typing import cast
 
 import numpy as np
 import pytest
+from obspy import UTCDateTime  # type: ignore[import-untyped]
 from scipy import signal  # type: ignore[import-untyped]
 
 from eew_reference.gate_a_stage_two import (
@@ -29,6 +30,7 @@ from eew_reference.gate_a_stage_two import (
     StageTwoError,
     _absolute_argument_path,
     _atomic_write_new,
+    _direction_row,
     _encode_result_with_budget,
     _frame_series,
     _read_bound_json,
@@ -655,6 +657,38 @@ class _UnitInventory:
         assert seed_id == "CI.TEST..HNZ"
         assert at is not None
         return _UnitResponse()
+
+
+class _DirectionChannel:
+    azimuth = 0.0
+    dip = -90.0
+
+
+class _DirectionInventory:
+    def __init__(self) -> None:
+        self.selected_time_ns: int | None = None
+
+    def select(
+        self,
+        *,
+        network: str,
+        station: str,
+        location: str,
+        channel: str,
+        time: UTCDateTime,
+    ) -> list[list[list[_DirectionChannel]]]:
+        assert (network, station, location, channel) == ("CI", "TEST", "", "HNZ")
+        self.selected_time_ns = int(time.ns)
+        return [[[_DirectionChannel()]]]
+
+
+def test_direction_lookup_uses_exact_unix_nanoseconds() -> None:
+    inventory = _DirectionInventory()
+    direction = _direction_row(
+        cast(object, inventory), "CI.TEST.--.HNZ", FRAME_START_NANOS
+    )
+    assert inventory.selected_time_ns == FRAME_START_NANOS
+    assert direction == pytest.approx((1.0, 0.0, 0.0), abs=1.0e-15)
 
 
 def response_fixture() -> JsonObject:

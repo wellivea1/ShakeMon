@@ -28,8 +28,8 @@ use super::{
     validate_value_free_json, verify_event_rich_receipt, write_result_to_path,
 };
 
-pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/6";
-const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/6";
+pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/7";
+const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/7";
 pub(super) const MAX_STAGE_TWO_BYTES: usize = 256 * 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -358,7 +358,7 @@ pub(super) fn build_export(
         return Err("Stage-2 production rerun no longer meets the frozen sample floor".into());
     }
     let deterministic_summary_sha256 = event_hash(
-        b"eew-gate-a-event-rich-stage-2-production-v6\0",
+        b"eew-gate-a-event-rich-stage-2-production-v7\0",
         &(
             &configuration_sha256,
             expected_evaluation_sha256,
