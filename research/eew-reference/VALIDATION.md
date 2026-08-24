@@ -164,14 +164,18 @@ tests cover:
   claim criteria;
 * strict JSON, hash, path, no-clobber, Git-worktree, aggregate-privacy, atomic
   diagnostic-directory, and combined 256 MiB artifact boundaries;
-* exact production validity suffixes, interval edge reproduction, Stage-1
-  lineage mutation, all three predeclared event reviews, first recovery, and a
-  six-panel private stream/canonical review artifact;
+* exact production validity suffixes, interval edge reproduction, per-interval
+  execution timing bases, Stage-1 lineage mutation, all three predeclared event
+  reviews, first recovery, and a six-panel private stream/canonical review
+  artifact;
 * a synthetic unit evalresp stand-in whose response/corrected-transfer grids
   pass at identity and fail after a deliberate response perturbation.
 
 The paired Rust production exporter also passed all 22 `gate_a_coverage`
-example tests in debug and release profiles. Three direct Rust unit tests
+example tests in debug and release profiles. Its Stage-2 fixture retains one
+static correction/resampling design per stream while shifting every stream's
+second-interval output phase by one nanosecond and exporting the two exact
+execution bases independently. Three direct Rust unit tests
 establish that the admitted StationXML response grid is deterministic,
 normalized at an explicit 1 Hz anchor even when sensitivity is anchored at
 10 Hz, and rejects a changed response-stage hash or non-finite frequency.

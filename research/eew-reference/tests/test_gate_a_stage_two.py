@@ -625,7 +625,6 @@ def response_fixture() -> JsonObject:
         "stream_designs": [
             {
                 "fdsn": "CI.TEST.--.HNZ",
-                "output_grid_phase_nanos": 0,
                 "resampling_config": {
                     "target_sample_rate_hz": 50,
                     "max_decimation_factor": 64,
@@ -862,7 +861,21 @@ def lineage_fixture() -> tuple[JsonObject, JsonObject, JsonObject]:
         "frozen_edge_rule": EDGE_RULE,
         "stream_designs": [{"fdsn": value} for value in streams],
         "instrument_response_grids": [{"fdsn": value} for value in streams],
-        "intervals": [{"interval_id": value} for value in interval_ids],
+        "intervals": [
+            {
+                "interval_id": value,
+                "stream_execution_bases": [
+                    {
+                        "fdsn": stream,
+                        "output_grid_phase_nanos": index,
+                        "timing_precision_basis": "mini_seed3_nanosecond",
+                        "timing_quantum_nanos": 1,
+                    }
+                    for stream in streams
+                ],
+            }
+            for index, value in enumerate(interval_ids)
+        ],
         "claim_limits": production_claims,
     }
     receipt = {
@@ -886,6 +899,21 @@ def test_lineage_accepts_exact_contract_and_rejects_mutation() -> None:
     with pytest.raises(StageTwoError, match="claim boundary"):
         _validate_lineage(
             mutated, configuration, HASH_C, receipt, HASH_A, evaluation, HASH_D
+        )
+
+    changed_phase = copy.deepcopy(production)
+    intervals = cast(list[JsonObject], changed_phase["intervals"])
+    bases = cast(list[JsonObject], intervals[1]["stream_execution_bases"])
+    bases[0]["output_grid_phase_nanos"] = 20_000_000
+    with pytest.raises(StageTwoError, match="outside one target period"):
+        _validate_lineage(
+            changed_phase,
+            configuration,
+            HASH_C,
+            receipt,
+            HASH_A,
+            evaluation,
+            HASH_D,
         )
 
     changed_evaluation = copy.deepcopy(evaluation)

@@ -2059,7 +2059,11 @@ mod tests {
         Ok(bytes)
     }
 
-    fn synthetic_stage_two_waveform(stream: &ConfiguredStream) -> Result<Vec<u8>, Box<dyn Error>> {
+    fn synthetic_stage_two_waveform(
+        stream: &ConfiguredStream,
+        interval_day: u16,
+        phase_nanos: u32,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
         let identity = parse_fdsn(&stream.fdsn)?;
         let channel_seed = i32::from(identity.channel().as_bytes()[2]);
         let mut bytes = Vec::new();
@@ -2082,11 +2086,11 @@ mod tests {
                 )
                 .with_start_time(NanoTime {
                     year: 2017,
-                    day: 10,
+                    day: interval_day,
                     hour: 0,
                     minute,
                     second,
-                    nanosecond: 0,
+                    nanosecond: phase_nanos,
                 })
                 .with_sample_rate(100.0)
                 .with_encoding(EncodingFormat::Int32)
@@ -2100,11 +2104,19 @@ mod tests {
         let fixture = synthetic_run_fixture()?;
         let mut configuration: EventRichConfiguration =
             serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
-        configuration.intervals = vec![ConfiguredInterval {
-            interval_id: "window_01".to_owned(),
-            start_unix_nanos: 1_484_006_400_000_000_000,
-            end_exclusive_unix_nanos: 1_484_007_300_000_000_000,
-        }];
+        configuration.intervals = vec![
+            ConfiguredInterval {
+                interval_id: "window_01".to_owned(),
+                start_unix_nanos: 1_484_006_400_000_000_000,
+                end_exclusive_unix_nanos: 1_484_007_300_000_000_000,
+            },
+            ConfiguredInterval {
+                interval_id: "window_02".to_owned(),
+                start_unix_nanos: 1_484_092_800_000_000_000,
+                end_exclusive_unix_nanos: 1_484_093_700_000_000_000,
+            },
+        ];
+        let synthetic_intervals = configuration.intervals.clone();
         let mut receipt_objects = Vec::new();
         for station in &mut configuration.stations {
             let stationxml = synthetic_bounded_full_stationxml(station).into_bytes();
@@ -2115,22 +2127,30 @@ mod tests {
                 &stationxml,
             )?);
             for stream in &mut station.streams {
-                let key = format!(
-                    "continuous/{}/{}-stage-two.ms",
-                    station.station_id, stream.fdsn
-                );
-                let waveform = synthetic_stage_two_waveform(stream)?;
-                let content_sha256 = sha256_hex(&waveform);
-                receipt_objects.push(write_synthetic_object(
-                    &fixture.object_root,
-                    &key,
-                    &waveform,
-                )?);
-                stream.objects = vec![ConfiguredWaveformObject {
-                    interval_id: "window_01".to_owned(),
-                    key,
-                    content_sha256,
-                }];
+                let mut objects = Vec::new();
+                for (index, interval) in synthetic_intervals.iter().enumerate() {
+                    let key = format!(
+                        "continuous/{}/{}-stage-two-{}.ms",
+                        station.station_id, stream.fdsn, interval.interval_id
+                    );
+                    let waveform = synthetic_stage_two_waveform(
+                        stream,
+                        u16::try_from(10 + index)?,
+                        u32::try_from(index)?,
+                    )?;
+                    let content_sha256 = sha256_hex(&waveform);
+                    receipt_objects.push(write_synthetic_object(
+                        &fixture.object_root,
+                        &key,
+                        &waveform,
+                    )?);
+                    objects.push(ConfiguredWaveformObject {
+                        interval_id: interval.interval_id.clone(),
+                        key,
+                        content_sha256,
+                    });
+                }
+                stream.objects = objects;
             }
         }
         let receipt = serde_json::json!({
@@ -2616,6 +2636,7 @@ mod tests {
             .as_array()
             .ok_or("stream designs are not an array")?
         {
+            assert!(design.get("output_grid_phase_nanos").is_none());
             assert_eq!(design["resampling_config"]["target_sample_rate_hz"], 50);
             assert_eq!(design["resampling_config"]["max_decimation_factor"], 64);
             assert_eq!(design["resampling_config"]["max_tracked_streams"], 32);
@@ -2648,7 +2669,20 @@ mod tests {
             assert_eq!(full["target_low_pass_order"], 4);
             assert_eq!(full["target_delay_samples"], 7);
         }
-        let frames = value["intervals"][0]["frames"]
+        let intervals = value["intervals"]
+            .as_array()
+            .ok_or("Stage-2 intervals are not an array")?;
+        assert_eq!(intervals.len(), 2);
+        for (interval, expected_phase_nanos) in intervals.iter().zip([0, 1]) {
+            let execution_bases = interval["stream_execution_bases"]
+                .as_array()
+                .ok_or("Stage-2 execution bases are not an array")?;
+            assert_eq!(execution_bases.len(), 6);
+            assert!(execution_bases.iter().all(|basis| {
+                basis["output_grid_phase_nanos"].as_i64() == Some(expected_phase_nanos)
+            }));
+        }
+        let frames = intervals[0]["frames"]
             .as_array()
             .ok_or("Stage-2 frames are not an array")?;
         assert!(!frames.is_empty());
