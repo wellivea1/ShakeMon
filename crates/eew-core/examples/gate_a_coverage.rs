@@ -7,7 +7,7 @@
 //! It reports eligibility denominators and the frozen comparison-edge floor;
 //! it never serializes samples, StationXML bodies, or local paths.
 //!
-//! Usage (one or more exact station specifications):
+//! Legacy EXP-0005 usage (one or more exact station specifications):
 //!
 //! ```text
 //! cargo run -p eew-core --example gate_a_coverage -- \
@@ -25,6 +25,37 @@
 //! `EEW_GATE_A_RESULT_PATH` is mandatory and must name a new absolute file
 //! outside every Git worktree. The result is written atomically without
 //! overwriting an existing file.
+//!
+//! Registered event-rich usage is hash-bound rather than positional:
+//!
+//! ```text
+//! cargo run --locked --release -p eew-core --example gate_a_coverage -- \
+//!   event-rich <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> <registered-run-id>
+//! ```
+//!
+//! The strict `eew.gate-a-event-rich-run-configuration/1` document owns the
+//! exact intervals, stations, roles, provider keys, object hashes, four run
+//! orders, corpus receipt, limits, and claim boundary. It contains no local
+//! paths. The object root and acquisition receipt must be outside every Git
+//! worktree; result output continues to use `EEW_GATE_A_RESULT_PATH`.
+//!
+//! After all four independently written results exist, evaluate them without
+//! opening a partial result:
+//!
+//! ```text
+//! cargo run --locked --release -p eew-core --example gate_a_coverage -- \
+//!   event-rich-evaluate <run-configuration-json> <run-configuration-sha256> \
+//!   <stage-1-result-1> <stage-1-result-2> <stage-1-result-3> <stage-1-result-4>
+//! ```
+//!
+//! `EEW_GATE_A_EVALUATION_PATH` is mandatory for the atomic, no-clobber,
+//! outside-Git evaluation output. An individual run can never authorize Stage
+//! 2; only the evaluator checks both floors and every registered cross-run
+//! equality.
+
+#[path = "gate_a_coverage/event_rich.rs"]
+mod event_rich;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -146,7 +177,7 @@ struct ObjectInputSummary {
     record_duration_nanos: UnsignedDistribution,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 struct StreamRegistrationSummary {
     fdsn: String,
     group: String,
@@ -193,7 +224,7 @@ struct CandidateSampleSummary {
     remaining_candidate_valid_samples: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 struct StationStageOneSummary {
     group: String,
     decided_windows: u64,
@@ -256,6 +287,14 @@ struct GateACoverageStageOneResult {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    match std::env::args().nth(1).as_deref() {
+        Some("event-rich") => event_rich::run(std::env::args().skip(2)),
+        Some("event-rich-evaluate") => event_rich::evaluate(std::env::args().skip(2)),
+        _ => run_legacy(),
+    }
+}
+
+fn run_legacy() -> Result<(), Box<dyn Error>> {
     let (root, station_inputs) = parse_arguments()?;
     let receipt = verify_receipt(&root)?;
     let scratch = tempfile::tempdir()?;
@@ -630,6 +669,14 @@ fn validate_declared_phase(phase_nanos: i64) -> Result<(), Box<dyn Error>> {
 fn summarize_stations(
     execution: &CoverageWatermarkReplayResult,
 ) -> Result<BTreeMap<String, StationStageOneSummary>, Box<dyn Error>> {
+    summarize_stations_within(execution, SAMPLE_FLOOR, None)
+}
+
+fn summarize_stations_within(
+    execution: &CoverageWatermarkReplayResult,
+    sample_floor: u64,
+    interval: Option<(i64, i64)>,
+) -> Result<BTreeMap<String, StationStageOneSummary>, Box<dyn Error>> {
     let mut frames: BTreeMap<String, Vec<FrameMetric>> = BTreeMap::new();
     for frame in execution.frames() {
         frames
@@ -640,21 +687,30 @@ fn summarize_stations(
 
     let mut stations = BTreeMap::new();
     for group in &execution.summary().groups {
-        let group_frames = frames.remove(&group.group).unwrap_or_default();
-        if u64::try_from(group_frames.len())? != group.frames {
+        let all_group_frames = frames.remove(&group.group).unwrap_or_default();
+        if u64::try_from(all_group_frames.len())? != group.frames {
             return Err(format!(
                 "group {} frame count disagrees with replay summary",
                 group.group
             )
             .into());
         }
+        let group_frames = all_group_frames
+            .into_iter()
+            .filter(|frame| {
+                interval.is_none_or(|(start, end)| {
+                    frame.window_start_nanos >= start && frame.window_end_nanos <= end
+                })
+            })
+            .collect::<Vec<_>>();
+        let frame_count = u64::try_from(group_frames.len())?;
         let eligible_frames = count_eligibility(&group_frames, ComponentEligibility::Eligible)?;
         let degraded_frames = count_eligibility(&group_frames, ComponentEligibility::Degraded)?;
         let ineligible_frames = count_eligibility(&group_frames, ComponentEligibility::Ineligible)?;
         if eligible_frames
             .checked_add(degraded_frames)
             .and_then(|count| count.checked_add(ineligible_frames))
-            != Some(group.frames)
+            != Some(frame_count)
         {
             return Err(format!(
                 "group {} eligibility denominator is incomplete",
@@ -712,8 +768,38 @@ fn summarize_stations(
         let group_decisions = execution
             .decisions()
             .iter()
-            .filter(|decision| decision.group == group.group)
+            .filter(|decision| {
+                decision.group == group.group
+                    && interval.is_none_or(|(start, end)| {
+                        decision.window_start_utc.unix_nanos() >= start
+                            && decision.window_end_exclusive_utc.unix_nanos() <= end
+                    })
+            })
             .collect::<Vec<_>>();
+        let (decided_windows, complete_windows, unavailable_windows) = interval.map_or_else(
+            || {
+                Ok((
+                    group.decided_windows,
+                    group.coverage_ready_windows,
+                    group.unavailable_windows,
+                ))
+            },
+            |_| -> Result<_, Box<dyn Error>> {
+                let decided = u64::try_from(group_decisions.len())?;
+                let complete = u64::try_from(
+                    group_decisions
+                        .iter()
+                        .filter(|decision| {
+                            matches!(decision.outcome, CoverageWindowOutcome::CoverageReady)
+                        })
+                        .count(),
+                )?;
+                let unavailable = decided
+                    .checked_sub(complete)
+                    .ok_or("complete decision count exceeds total")?;
+                Ok((decided, complete, unavailable))
+            },
+        )?;
         let waits = group_decisions
             .iter()
             .map(|decision| decision.recordization_wait_nanos)
@@ -766,21 +852,42 @@ fn summarize_stations(
             })
             .ok_or("late counter overflow")?;
         let meets_station_sample_floor =
-            candidate_samples.remaining_candidate_valid_samples >= SAMPLE_FLOOR;
+            candidate_samples.remaining_candidate_valid_samples >= sample_floor;
+        let (available_frames, undecidable_eof_frames) = interval.map_or_else(
+            || Ok((group.available_frames, group.undecidable_eof_frames)),
+            |_| -> Result<_, Box<dyn Error>> {
+                let available = u64::try_from(
+                    group_frames
+                        .iter()
+                        .filter(|frame| frame.output_start_nanos.is_some())
+                        .count(),
+                )?;
+                let decided_indices = group_decisions
+                    .iter()
+                    .map(|decision| decision.window_index)
+                    .collect::<BTreeSet<_>>();
+                let undecidable = u64::try_from(
+                    group_frames
+                        .iter()
+                        .filter(|frame| !decided_indices.contains(&frame.window_index))
+                        .count(),
+                )?;
+                Ok((available, undecidable))
+            },
+        )?;
         stations.insert(
             group.group.clone(),
             StationStageOneSummary {
                 group: group.group.clone(),
-                decided_windows: group.decided_windows,
-                complete_windows: group.coverage_ready_windows,
-                unavailable_windows: group.unavailable_windows,
-                frames: group.frames,
-                available_frames: group.available_frames,
-                unavailable_frames: group
-                    .frames
-                    .checked_sub(group.available_frames)
+                decided_windows,
+                complete_windows,
+                unavailable_windows,
+                frames: frame_count,
+                available_frames,
+                unavailable_frames: frame_count
+                    .checked_sub(available_frames)
                     .ok_or("available frame count exceeds total")?,
-                undecidable_eof_frames: group.undecidable_eof_frames,
+                undecidable_eof_frames,
                 eligible_frames,
                 degraded_frames,
                 ineligible_frames,
@@ -801,7 +908,7 @@ fn summarize_stations(
                     &batches.into_values().collect::<Vec<_>>(),
                 )?,
                 candidate_samples,
-                frozen_sample_floor: SAMPLE_FLOOR,
+                frozen_sample_floor: sample_floor,
                 meets_station_sample_floor,
                 scientific_output_sha256: group.scientific_output_sha256.clone(),
             },
