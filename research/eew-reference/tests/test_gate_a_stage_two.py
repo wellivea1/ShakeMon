@@ -586,8 +586,11 @@ class TestProductionFrameBoundary:
                     "interval_id": "synthetic",
                     "frames": frames,
                     "stage_one_summary": {
+                        "start_utc": utc(0),
+                        "end_exclusive_utc": utc(240),
                         "stations": {
                             "CI.GSC.--.HN": {
+                                "frames": 240,
                                 "candidate_samples": {
                                     "remaining_candidate_valid_samples": (
                                         expected_candidates
@@ -623,6 +626,20 @@ class TestProductionFrameBoundary:
         candidate_summary["remaining_candidate_valid_samples"] = expected_candidates - 1
         with pytest.raises(StageTwoError, match="reproduced candidate count"):
             production_station_data(changed, configuration)
+
+        outside = copy.deepcopy(production)
+        interval = cast(list[JsonObject], outside["intervals"])[0]
+        outside_frames = cast(list[JsonObject], interval["frames"])
+        outside_frames[0]["window_start_utc"] = utc(-1)
+        with pytest.raises(StageTwoError, match="not fully inside"):
+            production_station_data(outside, configuration)
+
+        omitted = copy.deepcopy(production)
+        interval = cast(list[JsonObject], omitted["intervals"])[0]
+        omitted_frames = cast(list[JsonObject], interval["frames"])
+        omitted_frames.pop()
+        with pytest.raises(StageTwoError, match="production frame count"):
+            production_station_data(omitted, configuration)
 
 
 class _UnitResponse:

@@ -2167,13 +2167,13 @@ mod tests {
         configuration.intervals = vec![
             ConfiguredInterval {
                 interval_id: "window_01".to_owned(),
-                start_unix_nanos: 1_484_006_400_000_000_000,
-                end_exclusive_unix_nanos: 1_484_007_300_000_000_000,
+                start_unix_nanos: 1_484_006_401_000_000_000,
+                end_exclusive_unix_nanos: 1_484_007_299_000_000_000,
             },
             ConfiguredInterval {
                 interval_id: "window_02".to_owned(),
-                start_unix_nanos: 1_484_092_800_000_000_000,
-                end_exclusive_unix_nanos: 1_484_093_700_000_000_000,
+                start_unix_nanos: 1_484_092_801_000_000_000,
+                end_exclusive_unix_nanos: 1_484_093_699_000_000_000,
             },
         ];
         let synthetic_intervals = configuration.intervals.clone();
@@ -2740,6 +2740,37 @@ mod tests {
             let frames = interval["frames"]
                 .as_array()
                 .ok_or("Stage-2 frames are not an array")?;
+            let summary = interval["stage_one_summary"]
+                .as_object()
+                .ok_or("Stage-1 interval summary is not an object")?;
+            let interval_start = summary["start_utc"]
+                .as_i64()
+                .ok_or("Stage-1 interval start is not Unix nanoseconds")?;
+            let interval_end = summary["end_exclusive_utc"]
+                .as_i64()
+                .ok_or("Stage-1 interval end is not Unix nanoseconds")?;
+            assert!(frames.iter().all(|frame| {
+                frame["window_start_utc"]
+                    .as_i64()
+                    .is_some_and(|start| start >= interval_start)
+                    && frame["window_end_exclusive_utc"]
+                        .as_i64()
+                        .is_some_and(|end| end <= interval_end)
+            }));
+            let expected_frame_count = summary["stations"]
+                .as_object()
+                .ok_or("Stage-1 station summaries are not an object")?
+                .values()
+                .try_fold(0_u64, |total, station| {
+                    total
+                        .checked_add(
+                            station["frames"]
+                                .as_u64()
+                                .ok_or("Stage-1 station frame count is not unsigned")?,
+                        )
+                        .ok_or("Stage-1 station frame count overflow")
+                })?;
+            assert_eq!(u64::try_from(frames.len())?, expected_frame_count);
             let available_channels = frames
                 .iter()
                 .flat_map(|frame| frame["channels"].as_array().into_iter().flatten())
