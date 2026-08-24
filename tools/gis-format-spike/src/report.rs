@@ -1,16 +1,25 @@
 //! Orchestration and evidence schemas.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
+use std::collections::BTreeSet;
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::fixture::FixtureReceipt;
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 use crate::model::{LogicalFeature, QueryReceipt};
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 use crate::preflight::sha256;
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 use crate::{EXPERIMENT_SCHEMA, MAX_PACKAGE_BYTES};
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 const INVENTORY_SCHEMA: &str = "eew.gis3.package-inventory/1";
 
 /// One exact package artifact built before timing begins.
@@ -354,10 +363,21 @@ pub fn evaluate_all(_input: &Path, _output: &Path) -> anyhow::Result<()> {
 }
 
 /// Executes the registered malformed-input corpus.
-pub fn run_faults(_input: &Path, _output: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("fault runner is not compiled yet")
+pub fn run_faults(input: &Path, work: &Path, output: &Path) -> anyhow::Result<()> {
+    run_geopackage_faults(input, work, output)
 }
 
+#[cfg(feature = "fault-harness")]
+fn run_geopackage_faults(input: &Path, work: &Path, output: &Path) -> anyhow::Result<()> {
+    crate::faults::run(input, work, output)
+}
+
+#[cfg(not(feature = "fault-harness"))]
+fn run_geopackage_faults(_input: &Path, _work: &Path, _output: &Path) -> anyhow::Result<()> {
+    anyhow::bail!("fault runner requires the explicit fault-harness feature")
+}
+
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 #[derive(Clone, Debug)]
 struct OutputNames {
     real_baseline: PathBuf,
@@ -372,6 +392,7 @@ struct OutputNames {
     synthetic_geopackage: PathBuf,
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 impl OutputNames {
     fn new(directory: &Path) -> Self {
         Self {
@@ -389,6 +410,7 @@ impl OutputNames {
     }
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn write_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -399,6 +421,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn require_equal_bytes(label: &str, first: &[u8], second: &[u8]) -> anyhow::Result<()> {
     if first != second {
         anyhow::bail!("{label} was not byte-identical across independent builds")
@@ -406,6 +429,7 @@ fn require_equal_bytes(label: &str, first: &[u8], second: &[u8]) -> anyhow::Resu
     Ok(())
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn artifact(
     path: &Path,
     fixture: &str,
@@ -435,6 +459,7 @@ fn artifact(
     })
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn logical_receipt(features: &[LogicalFeature]) -> anyhow::Result<QueryReceipt> {
     QueryReceipt::from_features(
         crate::model::Query {
@@ -450,6 +475,7 @@ fn logical_receipt(features: &[LogicalFeature]) -> anyhow::Result<QueryReceipt> 
     )
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn query_receipts(
     features: &[LogicalFeature],
     queries: &[crate::model::Query],
@@ -461,10 +487,12 @@ fn query_receipts(
         .collect()
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn receipt_hash(receipts: &[QueryReceipt]) -> anyhow::Result<String> {
     Ok(sha256(&serde_json::to_vec(receipts)?))
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn compare(
     file: &str,
     expected: &[LogicalFeature],
@@ -526,6 +554,7 @@ fn compare(
     })
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn by_id(features: &[LogicalFeature]) -> anyhow::Result<BTreeMap<&str, &LogicalFeature>> {
     let mut result = BTreeMap::new();
     for feature in features {
@@ -536,6 +565,7 @@ fn by_id(features: &[LogicalFeature]) -> anyhow::Result<BTreeMap<&str, &LogicalF
     Ok(result)
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn feature_tile(feature: &LogicalFeature) -> anyhow::Result<(u8, u32, u32)> {
     let Some(zoom) = feature.zoom else {
         return Ok((0, 0, 0));
@@ -559,6 +589,7 @@ fn feature_tile(feature: &LogicalFeature) -> anyhow::Result<(u8, u32, u32)> {
     Ok((zoom, x, y))
 }
 
+#[cfg(all(feature = "geopackage-candidate", feature = "pmtiles-builder"))]
 fn file_name(path: &Path) -> anyhow::Result<String> {
     Ok(path
         .file_name()

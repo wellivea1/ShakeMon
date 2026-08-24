@@ -1,0 +1,3004 @@
+{
+  "schema_version": "eew.gis3.geopackage-fault-report/1",
+  "experiment_schema": "eew.gis3.format-comparison/1",
+  "evidence_class": "registered synthetic/fault-injection and component evidence",
+  "candidate": [
+    "geopackage=0.9.1; default-features=false; bundled,geo-types",
+    "rusqlite=0.40.2; default-features=false; bundled,functions,limits",
+    "libsqlite3-sys=0.38.2; bundled SQLite=3.53.2"
+  ],
+  "source_artifacts": [
+    {
+      "fixture": "real",
+      "file": "real-context.gpkg",
+      "bytes": 491520,
+      "sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c"
+    },
+    {
+      "fixture": "synthetic",
+      "file": "synthetic-context.gpkg",
+      "bytes": 8527872,
+      "sha256": "419a3d39baef7f5819f6c864f572e70ac1e6f613cc166600ec409851a930f610"
+    }
+  ],
+  "containment": {
+    "harness": "processkit 3.3.4; default-features=false; limits",
+    "mechanism": "JobObject",
+    "hard_commit_cap_bytes": 268435456,
+    "peak_working_set_ceiling_bytes": 268435456,
+    "wall_timeout_ms": 2000,
+    "resident_sample_period_ms": 1,
+    "launch_sequence": "Windows CREATE_SUSPENDED -> create/configure Job Object -> AssignProcessToJobObject -> resume primary thread"
+  },
+  "harness_dependency_delta": [
+    {
+      "name": "async-trait",
+      "version": "0.1.92",
+      "license_expression": "MIT OR Apache-2.0",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "bytes",
+      "version": "1.12.1",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "encoding_rs",
+      "version": "0.8.35",
+      "license_expression": "(Apache-2.0 OR MIT) AND BSD-3-Clause",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "futures-core",
+      "version": "0.3.34",
+      "license_expression": "MIT OR Apache-2.0",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "futures-sink",
+      "version": "0.3.34",
+      "license_expression": "MIT OR Apache-2.0",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "mio",
+      "version": "1.2.2",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "mutants",
+      "version": "0.0.4",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "pin-project-lite",
+      "version": "0.2.17",
+      "license_expression": "Apache-2.0 OR MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "processkit",
+      "version": "3.3.4",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "signal-hook-registry",
+      "version": "1.4.8",
+      "license_expression": "MIT OR Apache-2.0",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "socket2",
+      "version": "0.6.5",
+      "license_expression": "MIT OR Apache-2.0",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "tokio",
+      "version": "1.53.1",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "tokio-macros",
+      "version": "2.7.2",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "tokio-stream",
+      "version": "0.1.19",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "tokio-util",
+      "version": "0.7.19",
+      "license_expression": "MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    },
+    {
+      "name": "wasi",
+      "version": "0.11.1+wasi-snapshot-preview1",
+      "license_expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "role": "isolated fault-harness feature graph only; excluded from default candidate and production graphs"
+    }
+  ],
+  "corpus_sha256": "65ff96cc11fecef562404efb6a2e83aebf59386267eb34b8c928983f16722f40",
+  "corpus_independently_deterministic": true,
+  "cases": [
+    {
+      "id": "valid-real-control",
+      "family": "control",
+      "registered_requirements": [
+        "valid_controls"
+      ],
+      "fixture": "real",
+      "mutation": "exact admitted real GeoPackage",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "accepted",
+      "observed_outcome": {
+        "kind": "accepted",
+        "features": 859,
+        "points": 14087,
+        "logical_sha256": "eda7b4dd61eafd0aaf82501a98ddd822e8be5c71fcd767b546280862d1fa5c03"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 69899,
+      "peak_working_set_bytes": 10985472,
+      "peak_committed_bytes": 6361088,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "valid-synthetic-control",
+      "family": "control",
+      "registered_requirements": [
+        "valid_controls"
+      ],
+      "fixture": "synthetic",
+      "mutation": "exact registered synthetic GeoPackage",
+      "artifact_bytes": 8527872,
+      "artifact_sha256": "419a3d39baef7f5819f6c864f572e70ac1e6f613cc166600ec409851a930f610",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "accepted",
+      "observed_outcome": {
+        "kind": "accepted",
+        "features": 32640,
+        "points": 108800,
+        "logical_sha256": "74b5f88fc8f02567e6e7c75796951286f1cb98d5836e6215a1909cdc7fb7cc13"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 349616,
+      "peak_working_set_bytes": 61386752,
+      "peak_committed_bytes": 65306624,
+      "resource_samples": 25,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "empty-file",
+      "family": "common_bytes",
+      "registered_requirements": [
+        "empty_and_truncated"
+      ],
+      "fixture": "real",
+      "mutation": "empty package",
+      "artifact_bytes": 0,
+      "artifact_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 53566,
+      "peak_working_set_bytes": 8040448,
+      "peak_committed_bytes": 2322432,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "prefix-truncated",
+      "family": "common_bytes",
+      "registered_requirements": [
+        "empty_and_truncated"
+      ],
+      "fixture": "real",
+      "mutation": "15-byte prefix only",
+      "artifact_bytes": 15,
+      "artifact_sha256": "b244cfc05c70fb07db66047c2c419d19f63aa1d6a4c8563c2fa631ba895111c3",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 54085,
+      "peak_working_set_bytes": 8060928,
+      "peak_committed_bytes": 2359296,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "suffix-truncated",
+      "family": "common_bytes",
+      "registered_requirements": [
+        "empty_and_truncated",
+        "page_extent_and_counts"
+      ],
+      "fixture": "real",
+      "mutation": "last SQLite page removed without header rewrite",
+      "artifact_bytes": 487424,
+      "artifact_sha256": "38ec1a5b167291bf1ffe9909ef708fd226f06f9030dd3b1a02a98c5707f6e4b5",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57685,
+      "peak_working_set_bytes": 8536064,
+      "peak_committed_bytes": 2830336,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "appended-byte",
+      "family": "common_bytes",
+      "registered_requirements": [
+        "appended_and_extent_mismatch",
+        "page_extent_and_counts"
+      ],
+      "fixture": "real",
+      "mutation": "one unaccounted trailing byte",
+      "artifact_bytes": 491521,
+      "artifact_sha256": "7529347f790d05c1529265ef4e80df53d89f8b7190cc16a8ab7a70f3f1cf64c0",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55677,
+      "peak_working_set_bytes": 8540160,
+      "peak_committed_bytes": 2854912,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wrong-sqlite-magic",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "wrong_magic_and_version"
+      ],
+      "fixture": "real",
+      "mutation": "wrong 16-byte SQLite magic",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "66f518197f885ea53f579099c54b233dd0ab36b661fad703eac6a328052ce6bf",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55049,
+      "peak_working_set_bytes": 8544256,
+      "peak_committed_bytes": 2846720,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wrong-file-format-version",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "wrong_magic_and_version"
+      ],
+      "fixture": "real",
+      "mutation": "unsupported SQLite read/write file-format versions",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "93ccf52c422e054b92435046626795f388f2fa43de2259c4de65311b2b19061c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55419,
+      "peak_working_set_bytes": 8540160,
+      "peak_committed_bytes": 2842624,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "invalid-page-size",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "page_extent_and_counts"
+      ],
+      "fixture": "real",
+      "mutation": "non-power-of-two SQLite page size",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "733e3bd0082b0ed93612cbcb17dec1caa51d264015c1d93e3e7c19b1774b92cf",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59378,
+      "peak_working_set_bytes": 8540160,
+      "peak_committed_bytes": 2834432,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "page-count-zero",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "page_extent_and_counts"
+      ],
+      "fixture": "real",
+      "mutation": "declared page count zero with non-empty file",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "1dabcf4e3c6d16defc184a356e7ae5157cb11420ad193f31cfe9d62130c3d22b",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 54316,
+      "peak_working_set_bytes": 8540160,
+      "peak_committed_bytes": 2842624,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "page-count-overflow",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "page_extent_and_counts"
+      ],
+      "fixture": "real",
+      "mutation": "declared page extent far beyond EOF",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "dad1a9dc3830f5d8aaf8d1865b6e6e10c3eceb5fe7610e2dd3f0ee45a05309aa",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 53779,
+      "peak_working_set_bytes": 8544256,
+      "peak_committed_bytes": 2842624,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wrong-text-encoding",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "sqlite_identity_profile"
+      ],
+      "fixture": "real",
+      "mutation": "UTF-16 encoding instead of frozen UTF-8 profile",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "15f1c1c988138c54c2c8c9934b56c88f65489e2b1ccc5d349d3124588af6f456",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 54468,
+      "peak_working_set_bytes": 8544256,
+      "peak_committed_bytes": 2842624,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wrong-user-version",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "sqlite_identity_profile"
+      ],
+      "fixture": "real",
+      "mutation": "wrong GeoPackage user_version",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "3beee341e51630613fcd494e478ac32fbc9f0d16ff36979f0e1316ef6f0f2739",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58672,
+      "peak_working_set_bytes": 8540160,
+      "peak_committed_bytes": 2842624,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wrong-application-id",
+      "family": "sqlite_header",
+      "registered_requirements": [
+        "sqlite_identity_profile"
+      ],
+      "fixture": "real",
+      "mutation": "wrong GeoPackage application_id",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "482a77c942cd48e052694822a9474bc26eaec14c2a67a5e7097793c6f548a129",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56846,
+      "peak_working_set_bytes": 8253440,
+      "peak_committed_bytes": 2818048,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "freelist-header-anomaly",
+      "family": "sqlite_integrity",
+      "registered_requirements": [
+        "freelist_and_integrity"
+      ],
+      "fixture": "real",
+      "mutation": "freelist trunk/count contradict the valid database",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "491c50f828bbfe73d2a33b3e33ff5b88b0f765ae686ca71f8b76fba88b296ed8",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56581,
+      "peak_working_set_bytes": 8691712,
+      "peak_committed_bytes": 2936832,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "corrupt-schema-page",
+      "family": "sqlite_integrity",
+      "registered_requirements": [
+        "bit_flip_and_corrupt_pages",
+        "freelist_and_integrity"
+      ],
+      "fixture": "real",
+      "mutation": "bit-flipped root schema B-tree page type",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "c9b2d446642bcac5ddb0b0bcd4e15f2ab301f2490a8080afe9ed2322da2fe9bc",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 54405,
+      "peak_working_set_bytes": 8339456,
+      "peak_committed_bytes": 2867200,
+      "resource_samples": 9,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "corrupt-second-page",
+      "family": "sqlite_integrity",
+      "registered_requirements": [
+        "bit_flip_and_corrupt_pages",
+        "freelist_and_integrity"
+      ],
+      "fixture": "real",
+      "mutation": "bit-flipped second SQLite page header",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "c0f033eef5e54f9a2983b46e0628bf30bda18cc023dcfe239658fbc358fad6e1",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55035,
+      "peak_working_set_bytes": 8421376,
+      "peak_committed_bytes": 2936832,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "oversized-package",
+      "family": "resource_limit",
+      "registered_requirements": [
+        "package_and_blob_resource_limits"
+      ],
+      "fixture": "real",
+      "mutation": "package extended to 64 MiB plus one byte",
+      "artifact_bytes": 67108865,
+      "artifact_sha256": "abed85f4df2f6e184c26a120edff4f5594a693801801caa1d83f866e36f07a0b",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 78193,
+      "peak_working_set_bytes": 74637312,
+      "peak_committed_bytes": 69537792,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "missing-required-catalog",
+      "family": "catalogue",
+      "registered_requirements": [
+        "catalogue_schema_and_extensions"
+      ],
+      "fixture": "real",
+      "mutation": "required gpkg_extensions table removed",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "caa15d44c9b0c626e5546789192674ab70793dd59d4c219c1ef3432fde4ca700",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59743,
+      "peak_working_set_bytes": 8671232,
+      "peak_committed_bytes": 2924544,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "malformed-catalog-schema",
+      "family": "catalogue",
+      "registered_requirements": [
+        "catalogue_schema_and_extensions"
+      ],
+      "fixture": "real",
+      "mutation": "required gpkg_contents table renamed",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "960dc64568fab36c5e96074ecf056e0e57e6b0a41bc25a110b69b95ba9cadd60",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56687,
+      "peak_working_set_bytes": 8671232,
+      "peak_committed_bytes": 2920448,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "unknown-content-row",
+      "family": "catalogue",
+      "registered_requirements": [
+        "catalogue_schema_and_extensions"
+      ],
+      "fixture": "real",
+      "mutation": "unknown content table and catalogue row added",
+      "artifact_bytes": 495616,
+      "artifact_sha256": "311899360725982339cf2b2d4f6e46a0fc227d54252029eae70009fd05635a5f",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55205,
+      "peak_working_set_bytes": 8675328,
+      "peak_committed_bytes": 2920448,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "unknown-extension-row",
+      "family": "catalogue",
+      "registered_requirements": [
+        "catalogue_schema_and_extensions"
+      ],
+      "fixture": "real",
+      "mutation": "unregistered extension row added",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "cd516668f494f78faa63a751997a73af842c738dd7bc87ce113b4cdec8ed8d30",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58655,
+      "peak_working_set_bytes": 8687616,
+      "peak_committed_bytes": 2928640,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wrong-rtree-extension",
+      "family": "catalogue",
+      "registered_requirements": [
+        "catalogue_schema_and_extensions"
+      ],
+      "fixture": "real",
+      "mutation": "registered R-tree extension identity changed",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "7b42812e50977dcd9ae066b128af0cb0a9128ca3539dc24afa2fc7ce1d35bbc4",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56712,
+      "peak_working_set_bytes": 8404992,
+      "peak_committed_bytes": 2953216,
+      "resource_samples": 13,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "catalog-table-mismatch",
+      "family": "catalogue",
+      "registered_requirements": [
+        "catalogue_schema_and_extensions",
+        "identifier_injection"
+      ],
+      "fixture": "real",
+      "mutation": "catalogue points at a missing feature table",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "f79fb3121b9421d68a99ab776bf1968df6c69b147c79a8bddcf85b4ffdd45d43",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58180,
+      "peak_working_set_bytes": 8687616,
+      "peak_committed_bytes": 2932736,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "invalid-srs",
+      "family": "catalogue",
+      "registered_requirements": [
+        "unsupported_crs"
+      ],
+      "fixture": "real",
+      "mutation": "content catalogue declares unsupported SRS",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "32de8bfc376b2deba76f3f83d08b802d556cabf564ea7f0f36d682dcb1d93c66",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58118,
+      "peak_working_set_bytes": 8683520,
+      "peak_committed_bytes": 2932736,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "missing-geometry-column",
+      "family": "catalogue",
+      "registered_requirements": [
+        "catalogue_schema_and_extensions"
+      ],
+      "fixture": "real",
+      "mutation": "geometry catalogue names a missing column",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "a3b46c59cf173aeafa63ada65f2fabcc284f4dcc58dc4c0a7e3644442ddde2e8",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55401,
+      "peak_working_set_bytes": 8675328,
+      "peak_committed_bytes": 2912256,
+      "resource_samples": 7,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "foreign-key-orphan",
+      "family": "catalogue",
+      "registered_requirements": [
+        "foreign_key_check",
+        "unsupported_crs"
+      ],
+      "fixture": "real",
+      "mutation": "required referenced SRS row removed with mutation-time foreign keys off",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "397f00c947907d1f5a21ffe2fb3b692cddd03d8de0c3c93e3ad714a43c695133",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55741,
+      "peak_working_set_bytes": 8409088,
+      "peak_committed_bytes": 2936832,
+      "resource_samples": 7,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "stale-rtree-row",
+      "family": "rtree",
+      "registered_requirements": [
+        "rtree_consistency"
+      ],
+      "fixture": "real",
+      "mutation": "one required R-tree row removed",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "2085c1ee929ecf5586c4a27f07c2f0345327f74c01f14d46045b6dcbef03e136",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 60971,
+      "peak_working_set_bytes": 9146368,
+      "peak_committed_bytes": 3620864,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "inconsistent-rtree-bounds",
+      "family": "rtree",
+      "registered_requirements": [
+        "rtree_consistency",
+        "extent_mismatch"
+      ],
+      "fixture": "real",
+      "mutation": "one R-tree envelope shifted away from its geometry",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "5fbcb11954bd64d2581196afd44f713065ba80d3bdc3a0e584f2ba8aa11b3835",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 61270,
+      "peak_working_set_bytes": 9142272,
+      "peak_committed_bytes": 3612672,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "duplicate-logical-identity",
+      "family": "properties",
+      "registered_requirements": [
+        "duplicate_identity_and_properties"
+      ],
+      "fixture": "real",
+      "mutation": "second feature duplicates the first logical ID",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "d2e56571b677df1974415782ba713d6aa2fbc901cb14a09b277249892d3f9c1d",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "decode"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 66670,
+      "peak_working_set_bytes": 9838592,
+      "peak_committed_bytes": 4317184,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "invalid-utf8-property",
+      "family": "properties",
+      "registered_requirements": [
+        "invalid_utf8_and_properties"
+      ],
+      "fixture": "real",
+      "mutation": "property text stored as an invalid UTF-8 BLOB",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "764fb73e145fbceb68f8d5b4e8bdea8efde166c59449b3a24cc05d32af78e846",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "decode"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 63155,
+      "peak_working_set_bytes": 9310208,
+      "peak_committed_bytes": 3780608,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "malformed-json-property",
+      "family": "properties",
+      "registered_requirements": [
+        "invalid_utf8_and_properties"
+      ],
+      "fixture": "real",
+      "mutation": "property text is valid UTF-8 but invalid JSON",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "94adae9201f9b5c30067e1ae7a32aa0baedf0a3829bf1de5f0a96fd2c3de7fcd",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "decode"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 63287,
+      "peak_working_set_bytes": 9314304,
+      "peak_committed_bytes": 3780608,
+      "resource_samples": 8,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "invalid-zoom-storage-type",
+      "family": "properties",
+      "registered_requirements": [
+        "duplicate_identity_and_properties"
+      ],
+      "fixture": "synthetic",
+      "mutation": "zoom column uses an unexpected storage class",
+      "artifact_bytes": 8527872,
+      "artifact_sha256": "419a36ab8cc0b76387199520eafa0f8cb28c9e0a4ae93673955c266a8c0d9d04",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "decode"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 243351,
+      "peak_working_set_bytes": 25198592,
+      "peak_committed_bytes": 19828736,
+      "resource_samples": 17,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "display-class-out-of-range",
+      "family": "properties",
+      "registered_requirements": [
+        "duplicate_identity_and_properties"
+      ],
+      "fixture": "real",
+      "mutation": "display class cannot convert to the bounded logical type",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "13f518413c8df7c5ecb0aba618eb9a26f9c2b81e75915b0ae9bfb73b614ce9b4",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "decode"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 62477,
+      "peak_working_set_bytes": 9289728,
+      "peak_committed_bytes": 3756032,
+      "resource_samples": 8,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "malicious-view",
+      "family": "schema_expression",
+      "registered_requirements": [
+        "malicious_schema_expressions"
+      ],
+      "fixture": "real",
+      "mutation": "unregistered view with executable expression",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "c00dd4af151362a011f19f6f6541390e805037ae2b201911b2a1f65d1a0fc951",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 54735,
+      "peak_working_set_bytes": 8384512,
+      "peak_committed_bytes": 2904064,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "malicious-trigger",
+      "family": "schema_expression",
+      "registered_requirements": [
+        "malicious_schema_expressions"
+      ],
+      "fixture": "real",
+      "mutation": "unregistered trigger with executable expression",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "cd0428e7b52de987f36326052d605d05b9a8d0bb02fbf6d0c6be552160be2202",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 53803,
+      "peak_working_set_bytes": 8380416,
+      "peak_committed_bytes": 2891776,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "malicious-check-expression",
+      "family": "schema_expression",
+      "registered_requirements": [
+        "malicious_schema_expressions"
+      ],
+      "fixture": "real",
+      "mutation": "context DDL gains an unregistered CHECK expression",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "9b992a5ee5c7009486e91d4e082df7c4e3718122119e4f5609efe23c06de023b",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58405,
+      "peak_working_set_bytes": 8372224,
+      "peak_committed_bytes": 2895872,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "malicious-default-expression",
+      "family": "schema_expression",
+      "registered_requirements": [
+        "malicious_schema_expressions"
+      ],
+      "fixture": "real",
+      "mutation": "context DDL gains an unregistered DEFAULT expression",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "140f8e2e386e7240e595dbe05916396f01a1df24b7f074d0ba420952d0a1faad",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57532,
+      "peak_working_set_bytes": 8663040,
+      "peak_committed_bytes": 2895872,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "malicious-generated-expression",
+      "family": "schema_expression",
+      "registered_requirements": [
+        "malicious_schema_expressions"
+      ],
+      "fixture": "real",
+      "mutation": "context DDL gains an unregistered generated expression",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "8536bfeddfd60eda03b3d287c995d520ff4bd7536c32c0085107d229ccb5aa03",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 54622,
+      "peak_working_set_bytes": 8671232,
+      "peak_committed_bytes": 2916352,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "writable-schema-payload",
+      "family": "schema_expression",
+      "registered_requirements": [
+        "malicious_schema_expressions",
+        "writable_schema"
+      ],
+      "fixture": "real",
+      "mutation": "sqlite_schema contains a writable-schema payload",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "9bdfd345ca6540a08599c8ca324a6cff84e55c7d23975104fa895512f82ff2de",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55944,
+      "peak_working_set_bytes": 8380416,
+      "peak_committed_bytes": 2895872,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "unexpected-virtual-table",
+      "family": "schema_expression",
+      "registered_requirements": [
+        "unexpected_virtual_tables"
+      ],
+      "fixture": "real",
+      "mutation": "unregistered virtual table added",
+      "artifact_bytes": 503808,
+      "artifact_sha256": "6578f39ee2da73362c63fcfec1c3411860b04fc73d9aa0a0e2da030c9ee95dd8",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56070,
+      "peak_working_set_bytes": 8388608,
+      "peak_committed_bytes": 2895872,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "identifier-injection",
+      "family": "catalogue",
+      "registered_requirements": [
+        "identifier_injection"
+      ],
+      "fixture": "real",
+      "mutation": "catalogue identifier contains SQL injection syntax",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "479331bd5dc3ddb804a61be0d6df2ca82ec505f3597e12a568487eec13273bf5",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55765,
+      "peak_working_set_bytes": 8392704,
+      "peak_committed_bytes": 2908160,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-wrong-magic",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "wrong GeoPackageBinary magic",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "5e07a23b531689b66d7494e49efcb386506dfb0329138c2fc76d3b447fb90bd3",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58098,
+      "peak_working_set_bytes": 8904704,
+      "peak_committed_bytes": 3571712,
+      "resource_samples": 12,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-wrong-version",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "unsupported GeoPackageBinary version",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "9108d36265166f06bfa101791876d2c7df7810e8b70ea84d67c7c6e2a02ab32a",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58163,
+      "peak_working_set_bytes": 8896512,
+      "peak_committed_bytes": 3563520,
+      "resource_samples": 8,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-reserved-flags",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "reserved GeoPackageBinary flag set",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "86e6476cac686bdf1e5228c02edbf9a1a0fe685551a094aff4d3ee4f6deb5c2a",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58600,
+      "peak_working_set_bytes": 8904704,
+      "peak_committed_bytes": 3563520,
+      "resource_samples": 14,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-extended-flag",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "extended GeoPackageBinary flag set",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "c0907901cffceb5dd93ba0fda06b6b6edc1f1fc1ffb7949d389427489e30f200",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59244,
+      "peak_working_set_bytes": 8900608,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 8,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-empty-flag",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "unsupported empty-geometry flag set",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "ddc6b25ca1eb753c59f8258b965ee6e39b1be60e1e9d697db9ae66e3aad64a94",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59472,
+      "peak_working_set_bytes": 8904704,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-wrong-srs",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope",
+        "unsupported_crs"
+      ],
+      "fixture": "real",
+      "mutation": "GeoPackageBinary declares EPSG:3857",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "53e2217cadab0e213d99c8100b25978e84427414f16c702c3755fed85c68a7f6",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56900,
+      "peak_working_set_bytes": 8900608,
+      "peak_committed_bytes": 3551232,
+      "resource_samples": 9,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-invalid-envelope-indicator",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "invalid GeoPackageBinary envelope indicator",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "41538560ce4075fcaa509d77825df886bdcdce0d9a6e0088ce6a50a6f02492ba",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56324,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3571712,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-truncated-envelope",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "declared XY envelope is truncated",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "61b9291ac9336f2119b7c58859a2738c0d5c33c4dc7f3f939ddfd6987af1ffc1",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 61109,
+      "peak_working_set_bytes": 8900608,
+      "peak_committed_bytes": 3559424,
+      "resource_samples": 7,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-nan-envelope",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope",
+        "nonfinite_coordinates"
+      ],
+      "fixture": "real",
+      "mutation": "XY envelope contains NaN",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "622c798506b5d8b1bfe9e213512547eb9644cf79f6599e7205f097597b1c644e",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 60689,
+      "peak_working_set_bytes": 8900608,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-unordered-envelope",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope"
+      ],
+      "fixture": "real",
+      "mutation": "XY envelope min/max are reversed",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "3c54d918c55c849fa027a6d914e479b9e1b014166f9a78ce7776622b277f2f4b",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 60146,
+      "peak_working_set_bytes": 8900608,
+      "peak_committed_bytes": 3555328,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "gpb-envelope-mismatch",
+      "family": "geometry",
+      "registered_requirements": [
+        "gpb_header_flags_srs_envelope",
+        "extent_mismatch"
+      ],
+      "fixture": "real",
+      "mutation": "XY envelope differs from exact WKB bounds",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "e0656e8489e84d7a7f0998849ec03d5fe8140dd6bfb844904aca3b1ba5c9cab3",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59010,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3559424,
+      "resource_samples": 7,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-invalid-byte-order",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_structure_and_types"
+      ],
+      "fixture": "real",
+      "mutation": "invalid WKB byte-order marker",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "56e526d379c6a965c7d76d83ddef9a4c0f6de2811303ded0eba9565cbf47cf29",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57896,
+      "peak_working_set_bytes": 8912896,
+      "peak_committed_bytes": 3559424,
+      "resource_samples": 13,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-unsupported-type",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_structure_and_types"
+      ],
+      "fixture": "real",
+      "mutation": "unsupported WKB geometry type",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "786143d9583a068120dcb651eb61c0000087ab528a2e36a32bb9e8251770763e",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57111,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3559424,
+      "resource_samples": 9,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-element-count-bomb",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_counts_and_allocation",
+        "package_and_blob_resource_limits"
+      ],
+      "fixture": "real",
+      "mutation": "LineString declares u32::MAX coordinate count",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "3e154cee16bf25c803fcb4d37066762f7e3a746e20c0400a03ecd5ac00c46e8b",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": true,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58788,
+      "peak_working_set_bytes": 8916992,
+      "peak_committed_bytes": 3579904,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-count-to-blob-mismatch",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_counts_and_allocation"
+      ],
+      "fixture": "real",
+      "mutation": "LineString declares two missing coordinates",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "366a8f407cd937ab9dd2bfe56b4d9c5e4167f99fbc236a8b207a60f98d2e539d",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 60081,
+      "peak_working_set_bytes": 8904704,
+      "peak_committed_bytes": 3563520,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-nan-coordinate",
+      "family": "geometry",
+      "registered_requirements": [
+        "nonfinite_coordinates"
+      ],
+      "fixture": "real",
+      "mutation": "point X coordinate is NaN",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "b53130177a7b3ab964e4bcddbfb79ed8fbf5e3a3ffd6c644bfb21f8507870193",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58023,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3555328,
+      "resource_samples": 9,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-infinite-coordinate",
+      "family": "geometry",
+      "registered_requirements": [
+        "nonfinite_coordinates"
+      ],
+      "fixture": "real",
+      "mutation": "point Y coordinate is infinite",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "db4e2de9900d87e4be29adbddf3a6a785ca24850605b3d2af325afca4671f82b",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57461,
+      "peak_working_set_bytes": 8912896,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-out-of-range-coordinate",
+      "family": "geometry",
+      "registered_requirements": [
+        "nonfinite_coordinates",
+        "unsupported_crs"
+      ],
+      "fixture": "real",
+      "mutation": "point longitude is outside EPSG:4326",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "bd8492747bcab5fda6604d874e15b84e9063a05b69ff26a876078926917ba56d",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57666,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3575808,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-polygon-zero-rings",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_ring_topology"
+      ],
+      "fixture": "real",
+      "mutation": "polygon declares zero rings",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "684cc990edfd83a162f1479d6d927e1912c2c3a79c92a82a7391c047d654f60a",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58833,
+      "peak_working_set_bytes": 8912896,
+      "peak_committed_bytes": 3551232,
+      "resource_samples": 8,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-ring-count-bomb",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_counts_and_allocation",
+        "wkb_ring_topology",
+        "package_and_blob_resource_limits"
+      ],
+      "fixture": "real",
+      "mutation": "polygon declares u32::MAX rings",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "494c5d164c56883f0f6acf6f8d3e3cbe4ea6f423df36dd32beb8760867d77dff",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": true,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 60179,
+      "peak_working_set_bytes": 8912896,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-ring-too-short",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_ring_topology"
+      ],
+      "fixture": "real",
+      "mutation": "polygon ring declares fewer than four points",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "518f587f5f6a2bccc289a3bd4560d68a658eaf36c9bfb0a1211b2d3056864487",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 61339,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3571712,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-unclosed-ring",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_ring_topology"
+      ],
+      "fixture": "real",
+      "mutation": "polygon ring is not exactly closed",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "881c52265c1a5c5ea1c0bbbfe2a4b65b2f96372d8f1bef52a4dee5e51ce55fb1",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59317,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3563520,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-empty-collection",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_counts_and_allocation"
+      ],
+      "fixture": "real",
+      "mutation": "geometry collection declares zero members",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "60e8c02ea5c2192e7efd6c2007d330ee27c4cd47b63e2482cb30b1a03fd5c0b4",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58156,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-collection-count-bomb",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_counts_and_allocation",
+        "package_and_blob_resource_limits"
+      ],
+      "fixture": "real",
+      "mutation": "geometry collection declares u32::MAX members",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "b8914972d802ec243b024de5c41b2775429cc4bedc03338472e06e1c3016d72d",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": true,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56956,
+      "peak_working_set_bytes": 8912896,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-member-type-mismatch",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_structure_and_types"
+      ],
+      "fixture": "real",
+      "mutation": "MultiPoint contains a LineString member",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "a70baf8ee0d27c7973a1ee1b30c9a7d02a2a91748a85adb91d196c5192e53d80",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 62859,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-nesting-depth",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_counts_and_allocation"
+      ],
+      "fixture": "real",
+      "mutation": "nested geometry collections exceed depth 16",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "f234d281696a5605c38508f165b3ea60e68c0d18e7d52524ea9633c39373554d",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59811,
+      "peak_working_set_bytes": 8908800,
+      "peak_committed_bytes": 3555328,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "wkb-trailing-bytes",
+      "family": "geometry",
+      "registered_requirements": [
+        "wkb_structure_and_types"
+      ],
+      "fixture": "real",
+      "mutation": "valid WKB point followed by trailing bytes",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "7869e22eaf37fbe72dc3c845f2c7d3064b4f270fa1bea2c3abb9b7e84305c8dc",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57726,
+      "peak_working_set_bytes": 8900608,
+      "peak_committed_bytes": 3567616,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "oversized-geometry-blob",
+      "family": "resource_limit",
+      "registered_requirements": [
+        "package_and_blob_resource_limits"
+      ],
+      "fixture": "real",
+      "mutation": "geometry BLOB exceeds 4 MiB by one byte",
+      "artifact_bytes": 4689920,
+      "artifact_sha256": "53cca700ac8fd747fd639f333ce7216de2b632c18fa5767759c974cac0c66c1e",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 73652,
+      "peak_working_set_bytes": 18935808,
+      "peak_committed_bytes": 13647872,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "policy-query-only-write",
+      "family": "sqlite_policy",
+      "registered_requirements": [
+        "query_only_writes"
+      ],
+      "fixture": "real",
+      "mutation": "dynamic prohibited SQLite operation on an admitted archive",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "policy_blocked",
+      "observed_outcome": {
+        "kind": "policy_blocked",
+        "action": "query_only_write",
+        "observation": "write_statement_refused"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 62090,
+      "peak_working_set_bytes": 9154560,
+      "peak_committed_bytes": 3616768,
+      "resource_samples": 7,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "policy-attach",
+      "family": "sqlite_policy",
+      "registered_requirements": [
+        "attach_limit"
+      ],
+      "fixture": "real",
+      "mutation": "dynamic prohibited SQLite operation on an admitted archive",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "policy_blocked",
+      "observed_outcome": {
+        "kind": "policy_blocked",
+        "action": "attach",
+        "observation": "attach_refused"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 61487,
+      "peak_working_set_bytes": 9166848,
+      "peak_committed_bytes": 3629056,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "policy-writable-schema",
+      "family": "sqlite_policy",
+      "registered_requirements": [
+        "writable_schema"
+      ],
+      "fixture": "real",
+      "mutation": "dynamic prohibited SQLite operation on an admitted archive",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "policy_blocked",
+      "observed_outcome": {
+        "kind": "policy_blocked",
+        "action": "writable_schema",
+        "observation": "writable_schema_remained_disabled"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58439,
+      "peak_working_set_bytes": 9166848,
+      "peak_committed_bytes": 3633152,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "policy-journal-wal",
+      "family": "sqlite_policy",
+      "registered_requirements": [
+        "journal_wal_sidecars"
+      ],
+      "fixture": "real",
+      "mutation": "dynamic prohibited SQLite operation on an admitted archive",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "policy_blocked",
+      "observed_outcome": {
+        "kind": "policy_blocked",
+        "action": "journal_wal",
+        "observation": "wal_mode_not_entered"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 63355,
+      "peak_working_set_bytes": 9166848,
+      "peak_committed_bytes": 3616768,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "policy-load-extension",
+      "family": "sqlite_policy",
+      "registered_requirements": [
+        "dynamic_extension_loading"
+      ],
+      "fixture": "real",
+      "mutation": "dynamic prohibited SQLite operation on an admitted archive",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "policy_blocked",
+      "observed_outcome": {
+        "kind": "policy_blocked",
+        "action": "load_extension",
+        "observation": "load_extension_not_authorized"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 59619,
+      "peak_working_set_bytes": 9162752,
+      "peak_committed_bytes": 3612672,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "locked-busy-database",
+      "family": "sqlite_policy",
+      "registered_requirements": [
+        "locked_and_busy"
+      ],
+      "fixture": "real",
+      "mutation": "another connection holds an exclusive rollback-journal lock",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "rejected",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 500729,
+      "peak_working_set_bytes": 8351744,
+      "peak_committed_bytes": 2875392,
+      "resource_samples": 38,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-before-file-read",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "before_file_read"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55002,
+      "peak_working_set_bytes": 8056832,
+      "peak_committed_bytes": 2342912,
+      "resource_samples": 10,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-file-read",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_file_read"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58011,
+      "peak_working_set_bytes": 8544256,
+      "peak_committed_bytes": 2838528,
+      "resource_samples": 9,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-header-preflight",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_header_preflight"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 53598,
+      "peak_working_set_bytes": 8065024,
+      "peak_committed_bytes": 2752512,
+      "resource_samples": 7,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-connection-open",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_connection_open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56312,
+      "peak_working_set_bytes": 8327168,
+      "peak_committed_bytes": 2813952,
+      "resource_samples": 6,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-hardening",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_hardening"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55401,
+      "peak_working_set_bytes": 8314880,
+      "peak_committed_bytes": 2883584,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-schema",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_schema"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 54167,
+      "peak_working_set_bytes": 8687616,
+      "peak_committed_bytes": 2924544,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-catalog",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_catalog"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 55576,
+      "peak_working_set_bytes": 8396800,
+      "peak_committed_bytes": 2904064,
+      "resource_samples": 5,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-integrity",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_integrity"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 57413,
+      "peak_working_set_bytes": 8916992,
+      "peak_committed_bytes": 3559424,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-geometry-preflight",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_geometry_preflight"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 56092,
+      "peak_working_set_bytes": 8941568,
+      "peak_committed_bytes": 3588096,
+      "resource_samples": 9,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-upstream-open",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_upstream_open"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 58175,
+      "peak_working_set_bytes": 9003008,
+      "peak_committed_bytes": 3596288,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "cancel-after-rtree-audit",
+      "family": "cancellation",
+      "registered_requirements": [
+        "cancellation_checkpoints"
+      ],
+      "fixture": "real",
+      "mutation": "injected cancellation at one bounded archive-open checkpoint",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "cancelled",
+      "observed_outcome": {
+        "kind": "cancelled",
+        "checkpoint": "after_rtree_audit"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 61680,
+      "peak_working_set_bytes": 9158656,
+      "peak_committed_bytes": 3629056,
+      "resource_samples": 7,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "path-traversal-member",
+      "family": "path",
+      "registered_requirements": [
+        "path_traversal"
+      ],
+      "fixture": "real",
+      "mutation": "parent-directory component in a package member path",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "path_rejected",
+      "observed_outcome": {
+        "kind": "path_rejected"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 53269,
+      "peak_working_set_bytes": 8060928,
+      "peak_committed_bytes": 2338816,
+      "resource_samples": 4,
+      "replacement_performed": null,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    },
+    {
+      "id": "replacement-while-open",
+      "family": "replacement",
+      "registered_requirements": [
+        "replacement_while_open"
+      ],
+      "fixture": "real",
+      "mutation": "path atomically replaced with invalid bytes after archive admission",
+      "artifact_bytes": 491520,
+      "artifact_sha256": "77aebbc6049fcedf4abff9ca439ab222ccbb4055f195b9e22fe595c9bc14098c",
+      "independently_deterministic": true,
+      "dangerous_allocation_case": false,
+      "expected_outcome": "stable_snapshot_or_typed_rejection",
+      "observed_outcome": {
+        "kind": "rejected",
+        "stage": "replacement_after_decode"
+      },
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_microseconds": 86028,
+      "peak_working_set_bytes": 11366400,
+      "peak_committed_bytes": 6336512,
+      "resource_samples": 6,
+      "replacement_performed": true,
+      "no_unexpected_writes": true,
+      "unexpected_writes": [],
+      "verdict": "pass"
+    }
+  ],
+  "coverage": [
+    {
+      "requirement": "appended_and_extent_mismatch",
+      "verdict": "pass",
+      "evidence": [
+        "appended-byte"
+      ]
+    },
+    {
+      "requirement": "application_cache_and_scientific_scene_unchanged",
+      "verdict": "insufficient_evidence",
+      "evidence": [
+        "standalone format spike owns no application cache or scientific scene; application integration is prohibited until standalone gates pass"
+      ]
+    },
+    {
+      "requirement": "attach_limit",
+      "verdict": "pass",
+      "evidence": [
+        "policy-attach"
+      ]
+    },
+    {
+      "requirement": "bit_flip_and_corrupt_pages",
+      "verdict": "pass",
+      "evidence": [
+        "corrupt-schema-page",
+        "corrupt-second-page"
+      ]
+    },
+    {
+      "requirement": "cancellation_checkpoints",
+      "verdict": "pass",
+      "evidence": [
+        "cancel-before-file-read",
+        "cancel-after-file-read",
+        "cancel-after-header-preflight",
+        "cancel-after-connection-open",
+        "cancel-after-hardening",
+        "cancel-after-schema",
+        "cancel-after-catalog",
+        "cancel-after-integrity",
+        "cancel-after-geometry-preflight",
+        "cancel-after-upstream-open",
+        "cancel-after-rtree-audit"
+      ]
+    },
+    {
+      "requirement": "catalogue_schema_and_extensions",
+      "verdict": "pass",
+      "evidence": [
+        "missing-required-catalog",
+        "malformed-catalog-schema",
+        "unknown-content-row",
+        "unknown-extension-row",
+        "wrong-rtree-extension",
+        "catalog-table-mismatch",
+        "missing-geometry-column"
+      ]
+    },
+    {
+      "requirement": "dangerous_allocations_under_verified_hard_cap",
+      "verdict": "pass",
+      "evidence": [
+        "wkb-element-count-bomb",
+        "wkb-ring-count-bomb",
+        "wkb-collection-count-bomb"
+      ]
+    },
+    {
+      "requirement": "duplicate_identity_and_properties",
+      "verdict": "pass",
+      "evidence": [
+        "duplicate-logical-identity",
+        "invalid-zoom-storage-type",
+        "display-class-out-of-range"
+      ]
+    },
+    {
+      "requirement": "dynamic_extension_loading",
+      "verdict": "pass",
+      "evidence": [
+        "policy-load-extension"
+      ]
+    },
+    {
+      "requirement": "empty_and_truncated",
+      "verdict": "pass",
+      "evidence": [
+        "empty-file",
+        "prefix-truncated",
+        "suffix-truncated"
+      ]
+    },
+    {
+      "requirement": "extent_mismatch",
+      "verdict": "pass",
+      "evidence": [
+        "inconsistent-rtree-bounds",
+        "gpb-envelope-mismatch"
+      ]
+    },
+    {
+      "requirement": "foreign_key_check",
+      "verdict": "pass",
+      "evidence": [
+        "foreign-key-orphan"
+      ]
+    },
+    {
+      "requirement": "freelist_and_integrity",
+      "verdict": "pass",
+      "evidence": [
+        "freelist-header-anomaly",
+        "corrupt-schema-page",
+        "corrupt-second-page"
+      ]
+    },
+    {
+      "requirement": "fresh_subprocess_panic_abort_hang_and_resource_bounds",
+      "verdict": "pass",
+      "evidence": [
+        "all 89 cases used distinct one-child Job Objects and typed exit/resource receipts"
+      ]
+    },
+    {
+      "requirement": "gpb_header_flags_srs_envelope",
+      "verdict": "pass",
+      "evidence": [
+        "gpb-wrong-magic",
+        "gpb-wrong-version",
+        "gpb-reserved-flags",
+        "gpb-extended-flag",
+        "gpb-empty-flag",
+        "gpb-wrong-srs",
+        "gpb-invalid-envelope-indicator",
+        "gpb-truncated-envelope",
+        "gpb-nan-envelope",
+        "gpb-unordered-envelope",
+        "gpb-envelope-mismatch"
+      ]
+    },
+    {
+      "requirement": "identifier_injection",
+      "verdict": "pass",
+      "evidence": [
+        "catalog-table-mismatch",
+        "identifier-injection"
+      ]
+    },
+    {
+      "requirement": "invalid_utf8_and_properties",
+      "verdict": "pass",
+      "evidence": [
+        "invalid-utf8-property",
+        "malformed-json-property"
+      ]
+    },
+    {
+      "requirement": "journal_wal_sidecars",
+      "verdict": "pass",
+      "evidence": [
+        "policy-journal-wal"
+      ]
+    },
+    {
+      "requirement": "locked_and_busy",
+      "verdict": "pass",
+      "evidence": [
+        "locked-busy-database"
+      ]
+    },
+    {
+      "requirement": "malicious_schema_expressions",
+      "verdict": "pass",
+      "evidence": [
+        "malicious-view",
+        "malicious-trigger",
+        "malicious-check-expression",
+        "malicious-default-expression",
+        "malicious-generated-expression",
+        "writable-schema-payload"
+      ]
+    },
+    {
+      "requirement": "no_out_of_scope_writes_or_sqlite_sidecars",
+      "verdict": "pass",
+      "evidence": [
+        "every case snapshots its isolated directory and rejects WAL/SHM/journal or any unregistered child-created path"
+      ]
+    },
+    {
+      "requirement": "nonfinite_coordinates",
+      "verdict": "pass",
+      "evidence": [
+        "gpb-nan-envelope",
+        "wkb-nan-coordinate",
+        "wkb-infinite-coordinate",
+        "wkb-out-of-range-coordinate"
+      ]
+    },
+    {
+      "requirement": "package_and_blob_resource_limits",
+      "verdict": "pass",
+      "evidence": [
+        "oversized-package",
+        "wkb-element-count-bomb",
+        "wkb-ring-count-bomb",
+        "wkb-collection-count-bomb",
+        "oversized-geometry-blob"
+      ]
+    },
+    {
+      "requirement": "page_extent_and_counts",
+      "verdict": "pass",
+      "evidence": [
+        "suffix-truncated",
+        "appended-byte",
+        "invalid-page-size",
+        "page-count-zero",
+        "page-count-overflow"
+      ]
+    },
+    {
+      "requirement": "path_traversal",
+      "verdict": "pass",
+      "evidence": [
+        "path-traversal-member"
+      ]
+    },
+    {
+      "requirement": "query_only_writes",
+      "verdict": "pass",
+      "evidence": [
+        "policy-query-only-write"
+      ]
+    },
+    {
+      "requirement": "replacement_while_open",
+      "verdict": "pass",
+      "evidence": [
+        "replacement-while-open"
+      ]
+    },
+    {
+      "requirement": "rtree_consistency",
+      "verdict": "pass",
+      "evidence": [
+        "stale-rtree-row",
+        "inconsistent-rtree-bounds"
+      ]
+    },
+    {
+      "requirement": "runtime_network_and_external_object_store",
+      "verdict": "pass",
+      "evidence": [
+        "candidate feature graph has no network backend; every child receives only one local path"
+      ]
+    },
+    {
+      "requirement": "sqlite_identity_profile",
+      "verdict": "pass",
+      "evidence": [
+        "wrong-text-encoding",
+        "wrong-user-version",
+        "wrong-application-id"
+      ]
+    },
+    {
+      "requirement": "unexpected_virtual_tables",
+      "verdict": "pass",
+      "evidence": [
+        "unexpected-virtual-table"
+      ]
+    },
+    {
+      "requirement": "unsupported_crs",
+      "verdict": "pass",
+      "evidence": [
+        "invalid-srs",
+        "foreign-key-orphan",
+        "gpb-wrong-srs",
+        "wkb-out-of-range-coordinate"
+      ]
+    },
+    {
+      "requirement": "unsupported_tile_matrix",
+      "verdict": "not_applicable",
+      "evidence": [
+        "GeoPackage candidate is the registered EPSG:4326 vector-feature/R-tree role and contains no tile matrix"
+      ]
+    },
+    {
+      "requirement": "valid_controls",
+      "verdict": "pass",
+      "evidence": [
+        "valid-real-control",
+        "valid-synthetic-control"
+      ]
+    },
+    {
+      "requirement": "wkb_counts_and_allocation",
+      "verdict": "pass",
+      "evidence": [
+        "wkb-element-count-bomb",
+        "wkb-count-to-blob-mismatch",
+        "wkb-ring-count-bomb",
+        "wkb-empty-collection",
+        "wkb-collection-count-bomb",
+        "wkb-nesting-depth"
+      ]
+    },
+    {
+      "requirement": "wkb_ring_topology",
+      "verdict": "pass",
+      "evidence": [
+        "wkb-polygon-zero-rings",
+        "wkb-ring-count-bomb",
+        "wkb-ring-too-short",
+        "wkb-unclosed-ring"
+      ]
+    },
+    {
+      "requirement": "wkb_structure_and_types",
+      "verdict": "pass",
+      "evidence": [
+        "wkb-invalid-byte-order",
+        "wkb-unsupported-type",
+        "wkb-member-type-mismatch",
+        "wkb-trailing-bytes"
+      ]
+    },
+    {
+      "requirement": "writable_schema",
+      "verdict": "pass",
+      "evidence": [
+        "writable-schema-payload",
+        "policy-writable-schema"
+      ]
+    },
+    {
+      "requirement": "wrong_magic_and_version",
+      "verdict": "pass",
+      "evidence": [
+        "wrong-sqlite-magic",
+        "wrong-file-format-version"
+      ]
+    }
+  ],
+  "passed_cases": 89,
+  "failed_cases": 0,
+  "gate_verdict": "pass — every registered dynamic GeoPackage malformed-input/resource case rejected or retained the allowed stable snapshot within the hard cap and wall/working-set ceilings; integration-only scene/cache invariants remain outside this standalone gate",
+  "claim_limit": "Registered fault-injection/component evidence on one local Windows host only. It is not independent review, a security qualification, a detailed-context need/adoption decision, a cartographic result, or scientific/operational evidence. Cancellation/cache/scientific-scene invariants that require application integration remain pending."
+}
