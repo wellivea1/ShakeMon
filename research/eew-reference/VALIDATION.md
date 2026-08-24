@@ -1,6 +1,6 @@
 # Validation and limitations
 
-_Last updated: 2026-08-18._
+_Last updated: 2026-08-24._
 
 This document records what was actually executed, what it established, and what
 remains unverified. A check is listed as passing only if it ran.
@@ -12,6 +12,8 @@ remains unverified. A check is listed as passing only if it ran.
 | Platform | `x86_64-pc-windows-msvc` |
 | Python | 3.14.5 (floor declared as 3.12) |
 | NumPy | 2.5.2 |
+| SciPy Stage-2 extra | 1.18.0 |
+| ObsPy Stage-2 extra | 1.5.0 |
 | Resolver | `uv` 0.11.17, `uv.lock` committed |
 
 The declared floor is 3.12 rather than 3.11 because the NumPy 2.5 type stubs use
@@ -22,12 +24,11 @@ support that was not, and could not be, type-checked here.
 
 | Gate | Result |
 | --- | --- |
-| `uv sync --locked` | pass |
-| `uv run ruff format --check .` | pass, 18 files |
-| `uv run ruff check .` | pass |
-| `uv run mypy --strict src/eew_reference` | pass, 14 source files |
-| `uv run mypy --strict src/eew_reference tests` | pass, 18 files |
-| `uv run pytest` | pass, 135 tests |
+| `uv sync --locked --extra gate-a-stage-two` | pass |
+| `uv run --extra gate-a-stage-two ruff format --check .` | pass, 23 files |
+| `uv run --extra gate-a-stage-two ruff check .` | pass |
+| `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 21 files |
+| `uv run --extra gate-a-stage-two pytest` | pass, 164 tests |
 | Double vector regeneration | byte-identical |
 
 Regeneration was confirmed two independent ways: the canonical hash reported by
@@ -150,6 +151,37 @@ present in the document, that each product kind offered by the layer selector
 has a matching grid, that the document contains no external `http`/`https`
 references, and that the inlined payload cannot terminate the script element.
 
+### 3.5 EXP-0008 Gate-A Stage-2 implementation
+
+The public offline comparator was validated without opening the registered
+private Stage-2 production values. Its 29 focused synthetic/fault-injection
+tests cover:
+
+* exact scalar and three-component time-lag metrics, including sample-floor,
+  negligible-reference, zero-variance, shifted, and non-finite behavior;
+* the positive registered fractional-delay sign and exact integer-delay case;
+* immutable package, response, natural-record, review-slice, threshold, and
+  claim criteria;
+* strict JSON, hash, path, no-clobber, Git-worktree, aggregate-privacy, atomic
+  diagnostic-directory, and combined 256 MiB artifact boundaries;
+* exact production validity suffixes, interval edge reproduction, Stage-1
+  lineage mutation, all three predeclared event reviews, first recovery, and a
+  six-panel private stream/canonical review artifact;
+* a synthetic unit evalresp stand-in whose response/corrected-transfer grids
+  pass at identity and fail after a deliberate response perturbation.
+
+The paired Rust production exporter also passed all 22 `gate_a_coverage`
+example tests in debug and release profiles. Three direct Rust unit tests
+establish that the admitted StationXML response grid is deterministic,
+normalized at an explicit 1 Hz anchor even when sensitivity is anchored at
+10 Hz, and rejects a changed response-stage hash or non-finite frequency.
+Workspace Clippy with every target/feature and warnings denied passed.
+
+This is registered synthetic/fault-injection evidence, not a Stage-2 scientific
+outcome. The exact private ObsPy/evalresp and natural-record run remains
+unexecuted until the public implementation and separate execution binding are
+merged and frozen.
+
 ## 4. Known limitations and what was not verified
 
 * **The viewer was not executed in a browser during this validation.** The
@@ -175,6 +207,8 @@ references, and that the inlined payload cannot terminate the script element.
   times, while keeping the same contract.
 * **The rupture model has no onset uncertainty**, so it never emits the
   `uncertain` patch state the production contract also supports.
-* **No real provider data is involved anywhere in this package**, by design.
-  Nothing here establishes anything about real waveform admission, real metadata
-  epochs, or real detector behavior.
+* **No real provider data was opened by this public implementation
+  validation.** The hash-bound Stage-2 command is designed to read retained
+  private objects outside Git after separate authorization; nothing in the
+  synthetic result establishes real waveform accuracy, detector behavior, or
+  warning capability.

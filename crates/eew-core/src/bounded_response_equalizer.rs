@@ -864,6 +864,71 @@ fn analog_response(
     response.is_finite().then_some(response)
 }
 
+pub(crate) struct InstrumentResponseGridRequest<'a> {
+    pub response: &'a AdmittedInstrumentResponse,
+    pub shaped_stage_number: u32,
+    pub sample_rate_hz: f64,
+    pub anchor_frequency_hz: f64,
+    pub normalization_factor: f64,
+    pub zeros: &'a [ResponseRoot],
+    pub poles: &'a [ResponseRoot],
+}
+
+pub(crate) fn normalized_instrument_response_grid(
+    request: InstrumentResponseGridRequest<'_>,
+    frequencies_hz: &[f64],
+) -> Result<Vec<(f64, f64)>, BoundedResponseCorrectionRejection> {
+    let digital = digital_chain_response_model(
+        request.response,
+        request.shaped_stage_number,
+        request.sample_rate_hz,
+    )
+    .map_err(|detail| BoundedResponseCorrectionRejection::DigitalChain { detail })?;
+    let anchor_analog = analog_response(
+        request.zeros,
+        request.poles,
+        request.normalization_factor,
+        request.anchor_frequency_hz,
+    )
+    .ok_or(BoundedResponseCorrectionRejection::InvalidNormalizationResponse)?;
+    let anchor_digital = digital
+        .response_at(request.anchor_frequency_hz)
+        .map(|value| Complex::new(value.0, value.1))
+        .ok_or(BoundedResponseCorrectionRejection::InvalidNormalizationResponse)?;
+    let anchor_magnitude = anchor_analog.multiply(anchor_digital).magnitude();
+    if !anchor_magnitude.is_finite() || anchor_magnitude <= f64::MIN_POSITIVE {
+        return Err(BoundedResponseCorrectionRejection::InvalidNormalizationResponse);
+    }
+    frequencies_hz
+        .iter()
+        .copied()
+        .map(|frequency_hz| {
+            if !frequency_hz.is_finite()
+                || frequency_hz < 0.0
+                || frequency_hz > request.sample_rate_hz / 2.0
+            {
+                return Err(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse);
+            }
+            let analog = analog_response(
+                request.zeros,
+                request.poles,
+                request.normalization_factor,
+                frequency_hz,
+            )
+            .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)?;
+            let digital = digital
+                .response_at(frequency_hz)
+                .map(|value| Complex::new(value.0, value.1))
+                .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)?;
+            let normalized = analog.multiply(digital).scale(1.0 / anchor_magnitude);
+            normalized
+                .is_finite()
+                .then_some((normalized.real, normalized.imaginary))
+                .ok_or(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse)
+        })
+        .collect()
+}
+
 fn cascade_response(
     sections: &[SecondOrderSectionCoefficients],
     frequency_hz: f64,

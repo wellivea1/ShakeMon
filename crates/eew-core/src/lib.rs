@@ -246,8 +246,9 @@ pub use response_correction::{
     CausalResponseCorrectionComponentWindowSummary, CausalResponseCorrectionDesign,
     CausalResponseCorrectionError, CausalResponseCorrectionFrequencyResponse,
     CausalResponseCorrectionSamples, CausalResponseCorrectionStatistics,
-    MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
-    ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionResetReason,
+    InstrumentResponseGridError, MAX_CORRECTION_RESPONSE_STAGES,
+    RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES, ResponseCorrectionContinuity,
+    ResponseCorrectionImplementation, ResponseCorrectionResetReason,
     ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseRoot,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};

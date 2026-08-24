@@ -25,7 +25,9 @@ def main(argv: list[str] | None = None) -> int:
         "--hash-only", action="store_true", help="print the canonical hash only"
     )
     parser.add_argument(
-        "--viewer", type=Path, default=None,
+        "--viewer",
+        type=Path,
+        default=None,
         help="also write the self-contained HTML viewer to this path",
     )
     arguments = parser.parse_args(argv)
@@ -38,9 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     described = scenario.describe()
     if arguments.viewer is not None:
         arguments.viewer.parent.mkdir(parents=True, exist_ok=True)
-        arguments.viewer.write_text(
-            render_viewer_html(described), encoding="utf-8"
-        )
+        arguments.viewer.write_text(render_viewer_html(described), encoding="utf-8")
 
     text = canonical_json(described)
     if arguments.output is None:

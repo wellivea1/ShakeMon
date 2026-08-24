@@ -48,11 +48,14 @@ endorsement is included by the package.
 
 SciPy 1.18.0 and NumPy 2.5.2 are used only as offline differential references
 for project-authored synthetic causal-passband, response-correction, and
-causal-resampling fixtures. Their source and binaries are not included or
-linked into platform components and they are not runtime fallbacks; each
-retains its own license. The tracked synthetic inputs, configurations,
-generators, and numeric observation fixtures are project-authored material
-under the project license.
+causal-resampling fixtures and for the separately invoked private Gate-A
+comparison. ObsPy 1.5.0 supplies the offline evalresp/response-removal reference;
+its transitive Matplotlib installation writes private review aids only. These
+packages do not enter the Rust production runtime, are not response-removal or
+warning fallbacks, and retain their own licenses. Their source and binaries are
+not included in this repository. The public tests, configurations, generators,
+and synthetic observations are project-authored material under the project
+license; no provider waveform or StationXML body is redistributed.
 
 The official FDSN StationXML 1.2 reference documentation is used as the
 external standards reference for azimuth (clockwise from true north) and dip

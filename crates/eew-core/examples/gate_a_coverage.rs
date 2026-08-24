@@ -53,6 +53,20 @@
 //! outside-Git evaluation output. An individual run can never authorize Stage
 //! 2; only the evaluator checks both floors and every registered cross-run
 //! equality.
+//!
+//! Once that evaluation authorizes Stage 2, export the exact production values
+//! and coefficient lineage for the separately locked offline reference tool:
+//!
+//! ```text
+//! cargo run --locked --release -p eew-core --example gate_a_coverage -- \
+//!   event-rich-stage-2-export <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <stage-1-evaluation-json> <stage-1-evaluation-sha256>
+//! ```
+//!
+//! `EEW_GATE_A_STAGE_2_PRODUCTION_PATH` must name a new absolute file outside
+//! every Git worktree. Unlike Stage 1, this private artifact contains derived
+//! production values. It is capped at 256 MiB and is never publishable.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -290,6 +304,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     match std::env::args().nth(1).as_deref() {
         Some("event-rich") => event_rich::run(std::env::args().skip(2)),
         Some("event-rich-evaluate") => event_rich::evaluate(std::env::args().skip(2)),
+        Some("event-rich-stage-2-export") => event_rich::export_stage_two(std::env::args().skip(2)),
         _ => run_legacy(),
     }
 }

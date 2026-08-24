@@ -133,6 +133,19 @@ pub struct CausalResponseCorrectionFrequencyResponse {
     pub phase_radians: f64,
 }
 
+/// Failure to evaluate a response on a caller-supplied diagnostic grid.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum InstrumentResponseGridError {
+    /// The admitted response is not the exact response used by this design.
+    #[error("instrument response stage disagrees with the correction design")]
+    ResponseStageMismatch,
+    /// The retained response or requested grid could not be evaluated safely.
+    #[error("instrument response grid evaluation was rejected: {detail:?}")]
+    EvaluationRejected {
+        detail: BoundedResponseCorrectionRejection,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ResponseCorrectionUnavailableReason {
@@ -655,6 +668,67 @@ impl CausalResponseCorrectionDesign {
             frequency_hz,
             magnitude: response.magnitude(),
             phase_radians: response.imaginary.atan2(response.real),
+        })
+    }
+
+    /// Evaluate the exact admitted instrument response, normalized at an
+    /// explicit diagnostic anchor, without applying the inverse.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InstrumentResponseGridError`] when `response` is not the exact
+    /// stage bound into this design or a frequency cannot be evaluated within
+    /// the admitted response domain.
+    pub fn normalized_instrument_response_grid(
+        &self,
+        response: &AdmittedInstrumentResponse,
+        anchor_frequency_hz: f64,
+        frequencies_hz: &[f64],
+    ) -> Result<Vec<CausalResponseCorrectionFrequencyResponse>, InstrumentResponseGridError> {
+        let stage = response
+            .stages()
+            .iter()
+            .find(|stage| stage.number() == self.response_stage_number)
+            .ok_or(InstrumentResponseGridError::ResponseStageMismatch)?;
+        if stage.decoded_stage_sha256() != self.response_stage_sha256 {
+            return Err(InstrumentResponseGridError::ResponseStageMismatch);
+        }
+        let (zeros, poles) = match &self.implementation {
+            ResponseCorrectionImplementation::LegacyNarrow {
+                analog_zeros,
+                analog_poles,
+                ..
+            } => (analog_zeros.to_vec(), analog_poles.to_vec()),
+            ResponseCorrectionImplementation::BoundedFull { design } => {
+                (design.analog_zeros.clone(), design.analog_poles.clone())
+            }
+        };
+        crate::bounded_response_equalizer::normalized_instrument_response_grid(
+            crate::bounded_response_equalizer::InstrumentResponseGridRequest {
+                response,
+                shaped_stage_number: self.response_stage_number,
+                sample_rate_hz: self.sample_rate_hz,
+                anchor_frequency_hz,
+                normalization_factor: self.response_normalization_factor,
+                zeros: &zeros,
+                poles: &poles,
+            },
+            frequencies_hz,
+        )
+        .map_err(|detail| InstrumentResponseGridError::EvaluationRejected { detail })
+        .map(|values| {
+            frequencies_hz
+                .iter()
+                .copied()
+                .zip(values)
+                .map(|(frequency_hz, (real, imaginary))| {
+                    CausalResponseCorrectionFrequencyResponse {
+                        frequency_hz,
+                        magnitude: real.hypot(imaginary),
+                        phase_radians: imaginary.atan2(real),
+                    }
+                })
+                .collect()
         })
     }
 }
@@ -2546,6 +2620,99 @@ mod tests {
                 .map_err(|error| format!("repeated bounded fixture rejected: {error:?}"))?;
         assert_eq!(design, repeated);
         assert_eq!(serde_json::to_vec(&design)?, serde_json::to_vec(&repeated)?);
+        Ok(())
+    }
+
+    #[test]
+    fn normalized_instrument_grid_is_stable_and_anchored() -> Result<(), Box<dyn Error>> {
+        let snapshot = admitted_response(&bounded_full_response_stationxml())?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing full response")?;
+        let design =
+            CausalResponseCorrectionDesign::for_response(test_config()?, 100.0, 1.0, response)
+                .map_err(|error| format!("bounded fixture rejected: {error:?}"))?;
+        let frequencies = [0.5, 1.0, 3.0, 10.0, 20.0];
+        let first = design.normalized_instrument_response_grid(response, 1.0, &frequencies)?;
+        let repeated = design.normalized_instrument_response_grid(response, 1.0, &frequencies)?;
+
+        assert_eq!(first, repeated);
+        assert_eq!(first.len(), frequencies.len());
+        assert_close(first[1].magnitude, 1.0, 2.0e-15);
+        for (observed, expected_frequency) in first.iter().zip(frequencies) {
+            assert_close(observed.frequency_hz, expected_frequency, 0.0);
+            assert!(observed.magnitude.is_finite());
+            assert!(observed.phase_radians.is_finite());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normalized_instrument_grid_anchor_is_independent_of_sensitivity_frequency()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        assert_close(reference.configuration.sensitivity_frequency_hz, 10.0, 0.0);
+        let snapshot = admitted_response(&supported_stationxml(&reference.configuration))?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        let design = CausalResponseCorrectionDesign::for_response(
+            test_config()?,
+            100.0,
+            reference.configuration.sensitivity_frequency_hz,
+            response,
+        )
+        .map_err(|error| format!("reference fixture rejected: {error:?}"))?;
+        let frequencies = [1.0, 10.0];
+        let one_hz = design.normalized_instrument_response_grid(response, 1.0, &frequencies)?;
+        let sensitivity =
+            design.normalized_instrument_response_grid(response, 10.0, &frequencies)?;
+
+        assert_close(one_hz[0].magnitude, 1.0, 2.0e-15);
+        assert_close(sensitivity[1].magnitude, 1.0, 2.0e-15);
+        assert!((one_hz[1].magnitude - sensitivity[1].magnitude).abs() > 1.0e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn normalized_instrument_grid_rejects_mismatched_stage_and_invalid_frequency()
+    -> Result<(), Box<dyn Error>> {
+        let original = bounded_full_response_stationxml();
+        let snapshot = admitted_response(&original)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing full response")?;
+        let design =
+            CausalResponseCorrectionDesign::for_response(test_config()?, 100.0, 1.0, response)
+                .map_err(|error| format!("bounded fixture rejected: {error:?}"))?;
+
+        let changed = original.replacen(
+            "<Zero number=\"2\"><Real>-0.02</Real>",
+            "<Zero number=\"2\"><Real>-0.021</Real>",
+            1,
+        );
+        let changed_snapshot = admitted_response(&changed)?;
+        let changed_response = changed_snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing changed response")?;
+        assert_eq!(
+            design
+                .normalized_instrument_response_grid(changed_response, 1.0, &[1.0])
+                .expect_err("a different response stage must be rejected"),
+            InstrumentResponseGridError::ResponseStageMismatch
+        );
+        assert!(matches!(
+            design
+                .normalized_instrument_response_grid(response, 1.0, &[f64::NAN])
+                .expect_err("a non-finite grid must be rejected"),
+            InstrumentResponseGridError::EvaluationRejected { .. }
+        ));
+        assert!(matches!(
+            design
+                .normalized_instrument_response_grid(response, f64::NAN, &[1.0])
+                .expect_err("a non-finite anchor must be rejected"),
+            InstrumentResponseGridError::EvaluationRejected { .. }
+        ));
         Ok(())
     }
 
