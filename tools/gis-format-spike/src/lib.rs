@@ -6,6 +6,8 @@
 //! network access and owns no scientific product.
 
 pub mod baseline;
+#[cfg(feature = "fault-harness")]
+pub mod faults;
 pub mod fixture;
 #[cfg(feature = "geopackage-candidate")]
 pub mod geopackage_stack;

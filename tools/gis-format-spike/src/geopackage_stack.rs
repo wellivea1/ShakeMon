@@ -1,6 +1,6 @@
 //! GeoPackage 1.4 vector-feature candidate stack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
@@ -36,6 +36,8 @@ pub struct SqliteHardeningReceipt {
     pub geometry_blobs: u64,
     /// Quick-check result.
     pub quick_check: String,
+    /// Full single-error integrity-check result.
+    pub integrity_check: String,
     /// Whether query-only mode was observed.
     pub query_only: bool,
     /// Whether trusted schema was observed disabled.
@@ -50,22 +52,128 @@ pub struct GeopackageArchive {
     receipt: SqliteHardeningReceipt,
 }
 
+/// Cancellation seams between every bounded candidate-open stage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenCheckpoint {
+    /// Before the package is read.
+    BeforeFileRead,
+    /// After the bounded package read.
+    AfterFileRead,
+    /// After the raw SQLite/GeoPackage header preflight.
+    AfterHeaderPreflight,
+    /// After the read-only SQLite handle is created.
+    AfterConnectionOpen,
+    /// After connection hardening is applied.
+    AfterHardening,
+    /// After the exact schema whitelist.
+    AfterSchema,
+    /// After catalogue validation.
+    AfterCatalog,
+    /// After SQLite quick/integrity/foreign-key checks.
+    AfterIntegrity,
+    /// After every geometry BLOB is bounded and structurally preflighted.
+    AfterGeometryPreflight,
+    /// After the upstream GeoPackage wrapper accepts the hardened connection.
+    AfterUpstreamOpen,
+    /// After the complete R-tree audit and before the archive is returned.
+    AfterRtreeAudit,
+}
+
+/// Typed cancellation returned before an archive can become visible.
+#[derive(Debug, thiserror::Error)]
+#[error("GeoPackage open cancelled at {}", checkpoint.as_str())]
+pub struct OpenCancelled {
+    checkpoint: OpenCheckpoint,
+}
+
+impl OpenCancelled {
+    /// Exact checkpoint that observed cancellation.
+    #[must_use]
+    pub const fn checkpoint(&self) -> OpenCheckpoint {
+        self.checkpoint
+    }
+}
+
+impl OpenCheckpoint {
+    /// Frozen ordered cancellation corpus.
+    pub const ALL: [Self; 11] = [
+        Self::BeforeFileRead,
+        Self::AfterFileRead,
+        Self::AfterHeaderPreflight,
+        Self::AfterConnectionOpen,
+        Self::AfterHardening,
+        Self::AfterSchema,
+        Self::AfterCatalog,
+        Self::AfterIntegrity,
+        Self::AfterGeometryPreflight,
+        Self::AfterUpstreamOpen,
+        Self::AfterRtreeAudit,
+    ];
+
+    /// Stable machine name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeFileRead => "before_file_read",
+            Self::AfterFileRead => "after_file_read",
+            Self::AfterHeaderPreflight => "after_header_preflight",
+            Self::AfterConnectionOpen => "after_connection_open",
+            Self::AfterHardening => "after_hardening",
+            Self::AfterSchema => "after_schema",
+            Self::AfterCatalog => "after_catalog",
+            Self::AfterIntegrity => "after_integrity",
+            Self::AfterGeometryPreflight => "after_geometry_preflight",
+            Self::AfterUpstreamOpen => "after_upstream_open",
+            Self::AfterRtreeAudit => "after_rtree_audit",
+        }
+    }
+
+    /// Parses a frozen machine name.
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|checkpoint| checkpoint.as_str() == value)
+            .ok_or_else(|| anyhow::anyhow!("unknown GeoPackage open checkpoint {value}"))
+    }
+}
+
 impl GeopackageArchive {
     /// Opens an immutable candidate under the registered SQLite profile.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_inner(path, None)
+    }
+
+    /// Opens while deterministically injecting cancellation at one checkpoint.
+    pub fn open_cancel_at(path: &Path, checkpoint: OpenCheckpoint) -> anyhow::Result<Self> {
+        Self::open_inner(path, Some(checkpoint))
+    }
+
+    fn open_inner(path: &Path, cancel_at: Option<OpenCheckpoint>) -> anyhow::Result<Self> {
+        check_cancel(cancel_at, OpenCheckpoint::BeforeFileRead)?;
         let bytes = std::fs::read(path)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterFileRead)?;
         preflight_sqlite_header(&bytes)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterHeaderPreflight)?;
         let hash = sha256(&bytes);
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = Connection::open_with_flags(path, flags)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterConnectionOpen)?;
         connection.busy_timeout(Duration::from_millis(100))?;
         apply_hardening(&connection)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterHardening)?;
         let schema_objects = whitelist_schema(&connection)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterSchema)?;
         validate_catalog(&connection)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterCatalog)?;
         let quick_check: String =
             connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
         if quick_check != "ok" {
             anyhow::bail!("GeoPackage quick_check failed: {quick_check}")
+        }
+        let integrity_check: String =
+            connection.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+        if integrity_check != "ok" {
+            anyhow::bail!("GeoPackage integrity_check failed: {integrity_check}")
         }
         let foreign_key_failures: i64 =
             connection.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
@@ -74,7 +182,9 @@ impl GeopackageArchive {
         if foreign_key_failures != 0 {
             anyhow::bail!("GeoPackage foreign-key check found {foreign_key_failures} failures")
         }
+        check_cancel(cancel_at, OpenCheckpoint::AfterIntegrity)?;
         let geometry_blobs = preflight_all_geometry_blobs(&connection)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterGeometryPreflight)?;
         let query_only = pragma_bool(&connection, "query_only")?;
         let trusted_schema = pragma_bool(&connection, "trusted_schema")?;
         let mmap_size: i64 = connection.query_row("PRAGMA mmap_size", [], |row| row.get(0))?;
@@ -84,6 +194,7 @@ impl GeopackageArchive {
         let sqlite_version: String =
             connection.query_row("SELECT sqlite_version()", [], |row| row.get(0))?;
         let package = OpenOptions::new().from_connection(connection)?;
+        check_cancel(cancel_at, OpenCheckpoint::AfterUpstreamOpen)?;
         let layer = package.layer(TABLE_NAME)?;
         if !matches!(
             layer.spatial_index_status()?,
@@ -95,6 +206,7 @@ impl GeopackageArchive {
         if !audit.is_consistent() || audit.indexable != usize::try_from(geometry_blobs)? {
             anyhow::bail!("GeoPackage R-tree contents do not exactly cover the admitted geometries")
         }
+        check_cancel(cancel_at, OpenCheckpoint::AfterRtreeAudit)?;
         Ok(Self {
             package,
             receipt: SqliteHardeningReceipt {
@@ -103,6 +215,7 @@ impl GeopackageArchive {
                 schema_objects,
                 geometry_blobs,
                 quick_check,
+                integrity_check,
                 query_only,
                 trusted_schema,
                 mmap_size,
@@ -127,6 +240,7 @@ impl GeopackageArchive {
             }
         }
         enforce_decoded_limits(&features)?;
+        enforce_unique_ids(&features)?;
         Ok(features)
     }
 
@@ -145,8 +259,129 @@ impl GeopackageArchive {
             }
         }
         enforce_decoded_limits(&selected)?;
+        enforce_unique_ids(&selected)?;
         QueryReceipt::from_features(query, &selected)
     }
+
+    /// Probes one read-only SQLite policy invariant on an already admitted file.
+    pub fn probe_policy(&self, action: SqlitePolicyAction) -> anyhow::Result<PolicyProbeReceipt> {
+        let connection = self.package.connection();
+        let (blocked, observation) = match action {
+            SqlitePolicyAction::QueryOnlyWrite => (
+                connection
+                    .execute(
+                        "UPDATE context SET display_class = display_class WHERE 0",
+                        [],
+                    )
+                    .is_err(),
+                "write_statement_refused",
+            ),
+            SqlitePolicyAction::Attach => (
+                connection
+                    .execute_batch("ATTACH DATABASE ':memory:' AS eew_fault_probe")
+                    .is_err(),
+                "attach_refused",
+            ),
+            SqlitePolicyAction::WritableSchema => {
+                let request_failed = connection
+                    .execute_batch("PRAGMA writable_schema = ON")
+                    .is_err();
+                let observed: i64 =
+                    connection.query_row("PRAGMA writable_schema", [], |row| row.get(0))?;
+                (
+                    request_failed || observed == 0,
+                    "writable_schema_remained_disabled",
+                )
+            }
+            SqlitePolicyAction::JournalWal => {
+                let result = connection.query_row("PRAGMA journal_mode = WAL", [], |row| {
+                    row.get::<_, String>(0)
+                });
+                let blocked = match result {
+                    Ok(mode) => !mode.eq_ignore_ascii_case("wal"),
+                    Err(_) => true,
+                };
+                (blocked, "wal_mode_not_entered")
+            }
+            SqlitePolicyAction::LoadExtension => {
+                match connection.query_row("SELECT load_extension('eew_missing')", [], |_| Ok(())) {
+                    Err(error) => {
+                        let message = error.to_string().to_ascii_lowercase();
+                        if message.contains("not authorized") {
+                            (true, "load_extension_not_authorized")
+                        } else if message.contains("no such function") {
+                            (true, "load_extension_function_unavailable")
+                        } else {
+                            (false, "load_extension_reached_loader")
+                        }
+                    }
+                    Ok(()) => (false, "load_extension_succeeded"),
+                }
+            }
+        };
+        Ok(PolicyProbeReceipt {
+            action,
+            blocked,
+            observation,
+        })
+    }
+}
+
+/// Dynamic policy checks that must remain blocked on an admitted archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SqlitePolicyAction {
+    /// A DML statement under `query_only`.
+    QueryOnlyWrite,
+    /// ATTACH under an exact zero attached-database limit.
+    Attach,
+    /// Enabling writable schema under defensive mode.
+    WritableSchema,
+    /// Entering WAL mode on the immutable connection.
+    JournalWal,
+    /// Calling the dynamically loaded extension SQL function.
+    LoadExtension,
+}
+
+impl SqlitePolicyAction {
+    /// Frozen ordered policy probes.
+    pub const ALL: [Self; 5] = [
+        Self::QueryOnlyWrite,
+        Self::Attach,
+        Self::WritableSchema,
+        Self::JournalWal,
+        Self::LoadExtension,
+    ];
+
+    /// Stable machine name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::QueryOnlyWrite => "query_only_write",
+            Self::Attach => "attach",
+            Self::WritableSchema => "writable_schema",
+            Self::JournalWal => "journal_wal",
+            Self::LoadExtension => "load_extension",
+        }
+    }
+
+    /// Parses a frozen machine name.
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|action| action.as_str() == value)
+            .ok_or_else(|| anyhow::anyhow!("unknown SQLite policy probe {value}"))
+    }
+}
+
+/// Result of one dynamic policy check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PolicyProbeReceipt {
+    /// Attempted policy action.
+    pub action: SqlitePolicyAction,
+    /// Whether SQLite refused or neutralized it.
+    pub blocked: bool,
+    /// Stable observation identity.
+    pub observation: &'static str,
 }
 
 /// Writes a deterministic GeoPackage 1.4 feature/R-tree candidate.
@@ -259,6 +494,26 @@ fn enforce_decoded_limits(features: &[LogicalFeature]) -> anyhow::Result<()> {
     })?;
     if points > MAX_POINTS_PER_ITEM {
         anyhow::bail!("GeoPackage decoded points exceed registered ceiling")
+    }
+    Ok(())
+}
+
+fn enforce_unique_ids(features: &[LogicalFeature]) -> anyhow::Result<()> {
+    let mut ids = BTreeSet::new();
+    for feature in features {
+        if !ids.insert(feature.id.as_str()) {
+            anyhow::bail!("GeoPackage contains duplicate logical feature identity")
+        }
+    }
+    Ok(())
+}
+
+fn check_cancel(cancel_at: Option<OpenCheckpoint>, observed: OpenCheckpoint) -> anyhow::Result<()> {
+    if cancel_at == Some(observed) {
+        return Err(OpenCancelled {
+            checkpoint: observed,
+        }
+        .into());
     }
     Ok(())
 }

@@ -19,6 +19,29 @@ writes `package-inventory.json` last. Candidate package files remain generated
 evidence under `target/`; their exact lengths and hashes are tracked in
 [`evidence/package-inventory.json`](evidence/package-inventory.json).
 
+After that deterministic gate, reproduce the GeoPackage-only malformed-input
+and resource suite with a new work directory and report path:
+
+```powershell
+cargo run --release --no-default-features --features fault-harness `
+  --manifest-path tools/gis-format-spike/Cargo.toml -- `
+  faults --input target/gis3-package-build `
+  --work target/gis3-geopackage-fault-work `
+  --output target/gis3-geopackage-fault-report.json
+```
+
+Every mutation is independently rebuilt byte-for-byte, then executed in its
+own child process. On Windows the child is created suspended, assigned to a
+one-process Job Object carrying a hard 256 MiB committed-memory cap, and only
+then resumed. The harness separately samples peak resident working set and
+enforces the registered two-second wall limit. The exact local evidence in
+[`evidence/geopackage-fault-report.json`](evidence/geopackage-fault-report.json)
+contains 89/89 passing cases, including three dangerous WKB count mutations,
+all 11 cancellation checkpoints, prohibited SQLite policy operations, lock and
+replacement behavior, and the complete deterministic corpus hash.
+
 This is component and registered-synthetic evidence only. It does not establish
 cartographic need, scientific accuracy, operational readiness, or permission to
-adopt either candidate in production.
+adopt either candidate in production. The PMTiles stack remains stopped by the
+preceding semantic gate, and application cache/scientific-scene invariants
+remain pending until standalone gates permit integration.

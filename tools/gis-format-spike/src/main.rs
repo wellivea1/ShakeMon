@@ -54,9 +54,33 @@ enum Command {
         /// Directory produced by `build`.
         #[arg(long)]
         input: PathBuf,
+        /// New ignored working directory for the generated deterministic corpus.
+        #[arg(long)]
+        work: PathBuf,
         /// Machine-readable result path; must not already exist.
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Internal fresh-process probe used only by the fault runner.
+    #[cfg(feature = "fault-harness")]
+    #[command(hide = true)]
+    FaultProbe {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        receipt: PathBuf,
+        #[arg(long, default_value = "open_decode")]
+        action: String,
+        #[arg(long)]
+        cancel_at: Option<String>,
+        #[arg(long)]
+        ready: Option<PathBuf>,
+        #[arg(long)]
+        continue_file: Option<PathBuf>,
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        member: Option<PathBuf>,
     },
 }
 
@@ -81,8 +105,34 @@ fn main() -> anyhow::Result<()> {
         Command::Evaluate { input, output } => {
             eew_gis_format_spike::report::evaluate_all(&input, &output)?;
         }
-        Command::Faults { input, output } => {
-            eew_gis_format_spike::report::run_faults(&input, &output)?;
+        Command::Faults {
+            input,
+            work,
+            output,
+        } => {
+            eew_gis_format_spike::report::run_faults(&input, &work, &output)?;
+        }
+        #[cfg(feature = "fault-harness")]
+        Command::FaultProbe {
+            input,
+            receipt,
+            action,
+            cancel_at,
+            ready,
+            continue_file,
+            root,
+            member,
+        } => {
+            eew_gis_format_spike::faults::run_probe(
+                &input,
+                &receipt,
+                &action,
+                cancel_at.as_deref(),
+                ready.as_deref(),
+                continue_file.as_deref(),
+                root.as_deref(),
+                member.as_deref(),
+            )?;
         }
     }
     Ok(())
