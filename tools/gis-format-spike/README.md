@@ -66,8 +66,22 @@ Job Object with the registered hard cap; complete per-query observations,
 semantics, cache behavior, memory, and I/O receipts are retained. The stopped
 PMTiles/MVT stack is never opened or timed.
 
-This is component and registered-synthetic evidence only. It does not establish
-cartographic need, scientific accuracy, operational readiness, or permission to
-adopt either candidate in production. The PMTiles stack remains stopped by the
-preceding semantic gate, and application cache/scientific-scene invariants
-remain pending until standalone gates permit integration.
+The frozen one-host run is retained in
+[`evidence/geopackage-packaging-timing-report.json`](evidence/geopackage-packaging-timing-report.json)
+(39,502,093 bytes; SHA-256
+`d5bff4692693d31b321b8c6097f3f06fe11acb2c069e5752be37444ff03d451c`).
+All 519 child processes passed containment and emitted 61,440 exact query
+observations. Packaging/license, package-byte, process-cold first-viewport,
+working-set-increase, containment, and query-semantics gates pass. The combined
+GeoPackage steady-query P95 is 31,627 microseconds against the frozen 4,000-
+microsecond limit, and its 167,996-microsecond maximum exceeds the frozen 8,000-
+microsecond limit. Both misses are beyond the registered 10% continue allowance.
+
+The exact GeoPackage 0.9.1 / rusqlite 0.40.2 / bundled SQLite 3.53.2 candidate
+stack is therefore killed for this immutable local-context role. No optimization
+or application 240-frame measurement is permitted in this experiment lineage.
+This remains component and registered-synthetic evidence only: it establishes
+neither cartographic need, scientific accuracy, operational readiness, nor
+permission to adopt a format. The PMTiles stack remains stopped by its preceding
+semantic failure, the detailed-corpus need gate is insufficient evidence, and
+adoption is prohibited.
