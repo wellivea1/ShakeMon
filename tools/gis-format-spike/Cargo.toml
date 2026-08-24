@@ -11,6 +11,7 @@ default = ["all-candidates"]
 all-candidates = ["geopackage-candidate", "pmtiles-builder"]
 fault-harness = ["geopackage-candidate", "dep:processkit", "dep:tokio"]
 geopackage-candidate = ["dep:geopackage", "dep:rusqlite"]
+timing-harness = ["dep:processkit", "dep:tokio"]
 pmtiles-reader = [
   "dep:bytes",
   "dep:flate2",
@@ -58,6 +59,14 @@ tokio = { version = "1.47", default-features = false, features = [
 
 [dev-dependencies]
 proptest = "1.7"
+
+[[bin]]
+name = "eew-gis-format-spike"
+path = "src/main.rs"
+
+[[bin]]
+name = "eew-gis-timing-probe"
+path = "src/bin/timing_probe.rs"
 
 [lints.rust]
 unsafe_code = "forbid"

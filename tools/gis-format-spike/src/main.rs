@@ -45,6 +45,9 @@ enum Command {
         /// Directory produced by `build`.
         #[arg(long)]
         input: PathBuf,
+        /// New ignored work directory for isolated builds and fresh-process receipts.
+        #[arg(long)]
+        work: PathBuf,
         /// Machine-readable result path; must not already exist.
         #[arg(long)]
         output: PathBuf,
@@ -102,8 +105,12 @@ fn main() -> anyhow::Result<()> {
             &real_manifest,
             &real_style,
         )?,
-        Command::Evaluate { input, output } => {
-            eew_gis_format_spike::report::evaluate_all(&input, &output)?;
+        Command::Evaluate {
+            input,
+            work,
+            output,
+        } => {
+            eew_gis_format_spike::report::evaluate_all(&input, &work, &output)?;
         }
         Command::Faults {
             input,

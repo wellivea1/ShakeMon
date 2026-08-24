@@ -12,10 +12,12 @@ pub mod fixture;
 #[cfg(feature = "geopackage-candidate")]
 pub mod geopackage_stack;
 pub mod model;
+pub mod pe;
 #[cfg(feature = "pmtiles-reader")]
 pub mod pmtiles_stack;
 pub mod preflight;
 pub mod report;
+pub mod timing;
 
 /// Experiment schema emitted by the comparison runner.
 pub const EXPERIMENT_SCHEMA: &str = "eew.gis3.format-comparison/1";

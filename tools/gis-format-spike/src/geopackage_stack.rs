@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use geopackage::core::types::{ColumnType, GeometryType};
 use geopackage::{
@@ -50,6 +50,33 @@ pub struct SqliteHardeningReceipt {
 pub struct GeopackageArchive {
     package: GeoPackage,
     receipt: SqliteHardeningReceipt,
+}
+
+/// Non-overlapping bounded-query stages plus a separately repeated raw lookup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GeopackageQueryProfile {
+    /// Canonical value-free result.
+    pub receipt: QueryReceipt,
+    /// `Layer::features_in`: R-tree lookup, GPB/WKB decode, and exact envelope cull.
+    pub upstream_lookup_and_geometry_decode_microseconds: u64,
+    /// Conversion from upstream owned features into bounded logical features.
+    pub logical_decode_microseconds: u64,
+    /// Limit/identity checks and canonical receipt construction.
+    pub canonicalization_microseconds: u64,
+    /// Complete bounded viewport path; excludes the repeated lookup-only probe.
+    pub total_viewport_microseconds: u64,
+    /// Repeated raw R-tree/zoom lookup after the bounded total stopped.
+    pub lookup_only_microseconds: Option<u64>,
+    /// Rows returned by the upstream exact-envelope path before zoom filtering.
+    pub upstream_features: u64,
+    /// R-tree/zoom candidates in the repeated lookup-only probe.
+    pub lookup_candidates: Option<u64>,
+    /// Candidate geometry BLOB bytes declared by SQLite.
+    pub candidate_geometry_blob_bytes: Option<u64>,
+    /// Conservative R-tree candidates removed by the exact geometry-envelope check.
+    pub cull_rejected_features: Option<u64>,
+    /// Returned features by logical layer.
+    pub layer_counts: BTreeMap<String, u64>,
 }
 
 /// Cancellation seams between every bounded candidate-open stage.
@@ -246,11 +273,33 @@ impl GeopackageArchive {
 
     /// Executes one R-tree viewport lookup and canonicalizes its result.
     pub fn query(&self, query: Query) -> anyhow::Result<QueryReceipt> {
+        Ok(self.query_profiled(query, false)?.receipt)
+    }
+
+    /// Profiles one bounded viewport query without changing its semantics.
+    ///
+    /// The upstream API eagerly materializes rows, so its index lookup and
+    /// GPB/WKB decode cannot be split without replacing the candidate API. A
+    /// lookup-only SQL probe therefore runs only after the registered total has
+    /// stopped and is reported as a repeated, non-additive measurement.
+    pub fn query_profiled(
+        &self,
+        query: Query,
+        include_lookup_only: bool,
+    ) -> anyhow::Result<GeopackageQueryProfile> {
+        let total_start = Instant::now();
         let layer = self.package.layer(TABLE_NAME)?;
         let bbox = BoundingBox::new(query.west, query.south, query.east, query.north);
+        let upstream_start = Instant::now();
+        let upstream: Vec<_> = layer.features_in(bbox)?.collect::<Result<_, _>>()?;
+        let upstream_lookup_and_geometry_decode_microseconds =
+            elapsed_microseconds(upstream_start.elapsed());
+        let upstream_features = u64::try_from(upstream.len())?;
+
+        let logical_start = Instant::now();
         let mut selected = Vec::new();
-        for feature in layer.features_in(bbox)? {
-            let feature = decode_feature(feature?)?;
+        for feature in upstream {
+            let feature = decode_feature(feature)?;
             if feature.zoom.is_none_or(|zoom| zoom == query.zoom) {
                 selected.push(feature);
             }
@@ -258,9 +307,87 @@ impl GeopackageArchive {
                 anyhow::bail!("GeoPackage query feature count exceeds registered ceiling")
             }
         }
+        let logical_decode_microseconds = elapsed_microseconds(logical_start.elapsed());
+
+        let canonical_start = Instant::now();
         enforce_decoded_limits(&selected)?;
         enforce_unique_ids(&selected)?;
-        QueryReceipt::from_features(query, &selected)
+        let mut layer_counts = BTreeMap::new();
+        for feature in &selected {
+            let count = layer_counts.entry(feature.layer.clone()).or_insert(0_u64);
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("GeoPackage layer count overflow"))?;
+        }
+        let receipt = QueryReceipt::from_features(query, &selected)?;
+        let canonicalization_microseconds = elapsed_microseconds(canonical_start.elapsed());
+        let total_viewport_microseconds = elapsed_microseconds(total_start.elapsed());
+
+        let (lookup_only_microseconds, lookup_candidates, candidate_geometry_blob_bytes) =
+            if include_lookup_only {
+                let lookup_start = Instant::now();
+                let (candidates, blob_bytes) = self.lookup_only(query)?;
+                (
+                    Some(elapsed_microseconds(lookup_start.elapsed())),
+                    Some(candidates),
+                    Some(blob_bytes),
+                )
+            } else {
+                (None, None, None)
+            };
+        let cull_rejected_features = lookup_candidates.map(|candidates| {
+            candidates.saturating_sub(u64::try_from(selected.len()).unwrap_or(u64::MAX))
+        });
+        if lookup_candidates.is_some_and(|candidates| {
+            candidates < u64::try_from(selected.len()).unwrap_or(u64::MAX)
+        }) {
+            anyhow::bail!("lookup-only candidate count is smaller than the bounded query result")
+        }
+        Ok(GeopackageQueryProfile {
+            receipt,
+            upstream_lookup_and_geometry_decode_microseconds,
+            logical_decode_microseconds,
+            canonicalization_microseconds,
+            total_viewport_microseconds,
+            lookup_only_microseconds,
+            upstream_features,
+            lookup_candidates,
+            candidate_geometry_blob_bytes,
+            cull_rejected_features,
+            layer_counts,
+        })
+    }
+
+    fn lookup_only(&self, query: Query) -> anyhow::Result<(u64, u64)> {
+        let mut statement = self.package.connection().prepare(
+            "SELECT r.id, length(c.geom) \
+             FROM rtree_context_geom AS r \
+             JOIN context AS c ON c.fid = r.id \
+             WHERE r.minx <= ?1 AND r.maxx >= ?2 \
+               AND r.miny <= ?3 AND r.maxy >= ?4 \
+               AND (c.zoom_level IS NULL OR c.zoom_level = ?5) \
+             ORDER BY r.id",
+        )?;
+        let mut rows = statement.query(rusqlite::params![
+            query.east,
+            query.west,
+            query.north,
+            query.south,
+            i64::from(query.zoom),
+        ])?;
+        let mut ids = BTreeSet::new();
+        let mut blob_bytes = 0_u64;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if !ids.insert(id) {
+                anyhow::bail!("lookup-only R-tree returned duplicate row identity {id}")
+            }
+            let bytes: i64 = row.get(1)?;
+            blob_bytes = blob_bytes
+                .checked_add(u64::try_from(bytes)?)
+                .ok_or_else(|| anyhow::anyhow!("lookup-only geometry bytes overflow"))?;
+        }
+        Ok((u64::try_from(ids.len())?, blob_bytes))
     }
 
     /// Probes one read-only SQLite policy invariant on an already admitted file.
@@ -325,6 +452,10 @@ impl GeopackageArchive {
             observation,
         })
     }
+}
+
+fn elapsed_microseconds(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Dynamic policy checks that must remain blocked on an admitted archive.

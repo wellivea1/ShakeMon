@@ -358,8 +358,8 @@ fn build_all_candidates(
 }
 
 /// Evaluates all exact registered representations.
-pub fn evaluate_all(_input: &Path, _output: &Path) -> anyhow::Result<()> {
-    anyhow::bail!("candidate evaluator is not compiled yet")
+pub fn evaluate_all(input: &Path, work: &Path, output: &Path) -> anyhow::Result<()> {
+    crate::timing::run_evaluation(input, work, output)
 }
 
 /// Executes the registered malformed-input corpus.
