@@ -6,6 +6,10 @@ extend-exclude = [
   # Binary P6 image fixtures are integrity-checked against their SHA-256
   # manifest; treating arbitrary RGB bytes as prose creates false positives.
   "tests/fixtures/console-golden/**/*.ppm",
+  # This generated machine report retains exact dependency names, hashes, and
+  # observations; spellchecking it would reject valid graph tokens such as
+  # `flate` and must never rewrite the immutable evidence.
+  "tools/gis-format-spike/evidence/geopackage-packaging-timing-report.json",
 ]
 
 [default.extend-words]
