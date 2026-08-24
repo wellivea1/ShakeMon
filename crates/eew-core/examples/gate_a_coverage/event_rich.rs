@@ -1815,6 +1815,36 @@ mod tests {
         Ok(())
     }
 
+    fn assert_stage_two_utc_contract(value: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (name, value) in fields {
+                    if name.ends_with("_utc") {
+                        if !value.is_null()
+                            && !value.as_i64().is_some_and(|nanos| {
+                                (0..=4_102_444_800_000_000_000).contains(&nanos)
+                            })
+                        {
+                            return Err(format!(
+                                "Stage-2 field {name} is not exact Unix nanoseconds"
+                            )
+                            .into());
+                        }
+                    } else {
+                        assert_stage_two_utc_contract(value)?;
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    assert_stage_two_utc_contract(value)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn test_configuration() -> EventRichConfiguration {
         let intervals = vec![ConfiguredInterval {
             interval_id: "window_01".to_owned(),
@@ -2656,6 +2686,7 @@ mod tests {
         assert_eq!(value["schema_version"], stage_two::EXPORT_SCHEMA);
         assert_eq!(value["stage_two_authorized"], true);
         assert_stage_two_hash_contract(&value)?;
+        assert_stage_two_utc_contract(&value)?;
         assert_eq!(
             value["stream_designs"]
                 .as_array()
