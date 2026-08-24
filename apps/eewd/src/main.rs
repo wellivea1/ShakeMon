@@ -52,6 +52,13 @@ struct Cli {
     /// continuing against state that no longer exists.
     #[arg(long)]
     service_instance_id: Option<String>,
+
+    /// Explicit private monitored-site registry file for `--serve`.
+    ///
+    /// When omitted, only session-only sites are admitted. The path is never
+    /// included in exported diagnostics.
+    #[arg(long, requires = "serve")]
+    site_registry: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -114,7 +121,12 @@ async fn run(cli: Cli) -> Result<()> {
             %endpoint,
             "serving the local console backend"
         );
-        return serve::run(endpoint, cli.service_instance_id.clone()).await;
+        return serve::run(
+            endpoint,
+            cli.service_instance_id.clone(),
+            cli.site_registry.clone(),
+        )
+        .await;
     }
     let current_directory = env::current_dir().context("determine current directory")?;
     let repository_root = find_repository_root(&current_directory);

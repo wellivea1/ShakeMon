@@ -27,14 +27,15 @@ pub mod historical;
 pub mod scenario;
 pub mod service;
 pub mod session;
+pub mod site;
 pub mod waveform;
 
 use eew_protocol::{IdentityError, JournalError, OpaqueId, StoreError};
 
 pub use archive::{ArchiveRead, MAX_RECORDS_PER_OBJECT, read_session};
 pub use diagnostics::{
-    DIAGNOSTIC_BUNDLE_SCHEMA, DiagnosticBundle, REDACTION_STATEMENT, RedactedFile, RedactedSession,
-    bundle,
+    DIAGNOSTIC_BUNDLE_SCHEMA, DIAGNOSTIC_BUNDLE_SCHEMA_V1, DiagnosticBundle, REDACTION_STATEMENT,
+    RedactedFile, RedactedSession, bundle,
 };
 pub use feed::{
     ClockQuality, FEED_HEALTH_SCHEMA, FeedHealth, LatencyBasis, LatencyDecomposition, LinkState,
@@ -51,6 +52,10 @@ pub use historical::{
 pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};
 pub use service::{BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION};
 pub use session::{ClientSession, Served, SessionError, client_hello};
+pub use site::{
+    MAX_SITE_REGISTRY_BYTES, SITE_REGISTRY_SCHEMA, SiteRegistry, SiteRegistryError,
+    site_product_envelopes,
+};
 pub use waveform::{
     ENVELOPE_METHOD, EnvelopeColumn, GapSpan, MAX_VIEWPORT_POINTS, Reduction, Representation,
     SampleRun, ViewportError, ViewportRequest, WAVEFORM_VIEWPORT_SCHEMA, WaveformViewport,
@@ -82,6 +87,8 @@ pub enum BackendError {
     Journal(#[from] JournalError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    #[error("monitored site: {0}")]
+    Site(#[from] SiteRegistryError),
     #[error("stream epoch generation exhausted")]
     StreamEpochExhausted,
 }
@@ -125,6 +132,7 @@ pub(crate) mod test_support {
             maximum_delta_changes: 1_024,
             maximum_waveform_viewport_samples: 262_144,
             journal_capacity: 100_000,
+            maximum_monitored_sites: 32,
         }
     }
 }

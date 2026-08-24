@@ -265,6 +265,8 @@ impl Projected {
             | EnvelopeKind::ChannelState
             | EnvelopeKind::EventHypothesis
             | EnvelopeKind::IntensityGrid
+            | EnvelopeKind::MonitoredSiteState
+            | EnvelopeKind::SiteImpact
             | EnvelopeKind::ExperimentalDecision
             | EnvelopeKind::DiagnosticEvent => return false,
         }
@@ -602,6 +604,7 @@ pub(crate) fn bundled_envelopes_for_tests(at_ns: u64) -> Vec<eew_protocol::Produ
         maximum_delta_changes: 1_024,
         maximum_waveform_viewport_samples: 262_144,
         journal_capacity: 100_000,
+        maximum_monitored_sites: 32,
     };
     let mut service = eew_backend::BackendService::new(
         "service.test",
@@ -1016,6 +1019,8 @@ mod tests {
             ProductKind::PhasePick,
             ProductKind::EventHypothesis,
             ProductKind::IntensityGrid,
+            ProductKind::MonitoredSiteState,
+            ProductKind::SiteImpact,
             ProductKind::ExperimentalDecision,
             ProductKind::DiagnosticEvent,
         ];

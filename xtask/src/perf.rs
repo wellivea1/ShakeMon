@@ -40,6 +40,7 @@ const LIMITS: Limits = Limits {
     maximum_delta_changes: 1_024,
     maximum_waveform_viewport_samples: 262_144,
     journal_capacity: 100_000,
+    maximum_monitored_sites: 32,
 };
 
 fn fail(reason: impl std::fmt::Display) -> TaskError {
@@ -617,6 +618,7 @@ fn boundedness() -> Result<serde_json::Value, TaskError> {
         "snapshot_products": LIMITS.maximum_snapshot_products,
         "delta_changes": LIMITS.maximum_delta_changes,
         "waveform_viewport_samples": LIMITS.maximum_waveform_viewport_samples,
+        "monitored_sites": LIMITS.maximum_monitored_sites,
         "waveform_viewport_points": eew_backend::MAX_VIEWPORT_POINTS,
         "message_bytes": LIMITS.maximum_message_bytes,
         "archive_records_per_object": eew_backend::MAX_RECORDS_PER_OBJECT,

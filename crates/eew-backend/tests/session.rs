@@ -14,8 +14,10 @@ use eew_backend::{
 };
 use eew_protocol::{
     BuildIdentity, COMMAND_SCHEMA, ClientHello, ClientReducer, ClockRunState, Command,
-    CommandArguments, CommandStatus, CommandType, HelloDirection, Limits, LogicalMessage, OpaqueId,
-    PROTOCOL_VERSION, ProducerIdentity, ProtocolTimestamp, ReducerState, Sha256Hex,
+    CommandArguments, CommandStatus, CommandType, DeleteMonitoredSite, HelloDirection, Limits,
+    LocationSource, LogicalMessage, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
+    ProducerIdentity, ProductKind, ProtocolTimestamp, ReducerState, Revision, Sha256Hex,
+    SitePersistencePolicy, SitePrivacyPolicy,
 };
 use tokio::io::{DuplexStream, duplex};
 
@@ -52,6 +54,7 @@ const fn limits() -> Limits {
         maximum_delta_changes: 1_024,
         maximum_waveform_viewport_samples: 262_144,
         journal_capacity: 100_000,
+        maximum_monitored_sites: 32,
     }
 }
 
@@ -198,6 +201,100 @@ async fn a_command_is_answered_with_its_delta_first_then_its_result() -> Result<
     // The result names a sequence the client has already reached, which is the
     // reason the ordering matters.
     assert_eq!(result.resulting_sequence, Some(delta.sequence));
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_site_commands_cross_the_pipe_and_deletion_resnapshots()
+-> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let opening: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(opening) = opening else {
+        return Err("a snapshot must follow the hello".into());
+    };
+
+    let create = command(
+        "c.site.create",
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(MonitoredSiteDraft {
+                label: "Pipe fixture".to_owned(),
+                latitude_degrees: 35.25,
+                longitude_degrees: -117.75,
+                elevation_metres: None,
+                horizontal_uncertainty_metres: 50.0,
+                location_source: LocationSource::MapClick,
+                location_provider: None,
+                acquired_utc: origin()?,
+                persistence: SitePersistencePolicy::SessionOnly,
+                privacy: SitePrivacyPolicy::PrivateLocalExact,
+                active: true,
+                local_decision_profile_id: None,
+            }),
+            ..CommandArguments::default()
+        },
+    )?;
+    write_frame(
+        &mut client,
+        &LogicalMessage::Command(Box::new(create)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert_eq!(session.serve_next(&mut service).await?, Served::Command);
+    let update: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Delta(update) = update else {
+        return Err("site creation must publish a delta first".into());
+    };
+    assert_eq!(update.changes.len(), 2);
+    assert!(
+        update
+            .changes
+            .iter()
+            .any(|change| { change.product.product_kind == ProductKind::MonitoredSiteState })
+    );
+    assert!(
+        update
+            .changes
+            .iter()
+            .any(|change| change.product.product_kind == ProductKind::SiteImpact)
+    );
+    let result: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::CommandResult(result) = result else {
+        return Err("site creation result must follow its delta".into());
+    };
+    let site_id = result.artifact.ok_or("site artifact missing")?.id;
+
+    let deletion = command(
+        "c.site.delete",
+        CommandType::DeleteMonitoredSite,
+        CommandArguments {
+            delete_monitored_site: Some(DeleteMonitoredSite {
+                site_id,
+                expected_revision: Revision::FIRST,
+            }),
+            ..CommandArguments::default()
+        },
+    )?;
+    write_frame(
+        &mut client,
+        &LogicalMessage::Command(Box::new(deletion)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert_eq!(session.serve_next(&mut service).await?, Served::Command);
+    let replacement: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(replacement) = replacement else {
+        return Err("privacy deletion must send a replacement snapshot first".into());
+    };
+    assert_ne!(replacement.stream_epoch, opening.stream_epoch);
+    assert!(replacement.products.iter().all(|product| !matches!(
+        product.product_kind,
+        ProductKind::MonitoredSiteState | ProductKind::SiteImpact
+    )));
+    let result: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(result, LogicalMessage::CommandResult(_)));
     Ok(())
 }
 

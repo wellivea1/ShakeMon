@@ -20,11 +20,11 @@ use sha2::{Digest, Sha256};
 
 /// The journal hash of a full bundled play-through.
 const EXPECTED_JOURNAL_SHA256: &str =
-    "b1352de9f5ca2ada37ae8a0882093f6ae845e9b9b77e0b91f18f392f64edc131";
+    "b5425530e52a9d4ec5d3ccb97279e02997f67778a119228700902f97adef3c5d";
 
 /// The final-snapshot hash of the same play-through.
 const EXPECTED_FINAL_SNAPSHOT_SHA256: &str =
-    "a92fc52eb7981a6d9b162f4ed411b3bd620a0bb60f773aad0f01c8979e3183c7";
+    "0ac0ee1c0b7bafe0eea7082f870ceceae8952935271d346f281745d1c1e1299a";
 
 fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
     Ok(OpaqueId::new("test", value)?)
@@ -37,6 +37,7 @@ const fn limits() -> Limits {
         maximum_delta_changes: 1_024,
         maximum_waveform_viewport_samples: 262_144,
         journal_capacity: 100_000,
+        maximum_monitored_sites: 32,
     }
 }
 
@@ -68,7 +69,7 @@ fn service() -> Result<BackendService, Box<dyn Error>> {
 fn play_through() -> Result<(String, String), Box<dyn Error>> {
     let mut service = service()?;
     let mut journal = Sha256::new();
-    journal.update(b"eew.bundled-scenario.journal/1\0");
+    journal.update(b"eew.bundled-scenario.journal/2\0");
 
     let mut at = 0_u64;
     while at < DURATION_NS {
@@ -79,7 +80,7 @@ fn play_through() -> Result<(String, String), Box<dyn Error>> {
     }
 
     let mut snapshot = Sha256::new();
-    snapshot.update(b"eew.bundled-scenario.final-snapshot/1\0");
+    snapshot.update(b"eew.bundled-scenario.final-snapshot/2\0");
     let mut final_state = service.snapshot();
     // The message identity counts messages, so it differs between a run that
     // snapshots once and one that snapshots twice. It is not part of what the
