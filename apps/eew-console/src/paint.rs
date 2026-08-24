@@ -45,6 +45,54 @@ pub fn paint_scene(painter: &Painter, scene: &Scene) {
     }
 }
 
+/// Paints only the land and water fill from an admitted context scene.
+///
+/// The scientific field follows this pass. Context linework is deliberately a
+/// separate pass so an opaque-enough field can remain vivid without erasing
+/// the coastline needed to locate it.
+pub fn paint_context_base(painter: &Painter, scene: &Scene) {
+    for command in scene
+        .commands()
+        .iter()
+        .filter(|command| is_context_base(command))
+    {
+        paint_command(painter, command);
+    }
+}
+
+/// Paints only coastline and administrative-boundary strokes from context.
+///
+/// Call this after the scalar field but before rupture, phase, station, site,
+/// and selection marks. The exact frozen context style admits only these two
+/// line hues; refusing to paint an unknown command here is safer than silently
+/// putting a future context primitive above science.
+pub fn paint_context_detail(painter: &Painter, scene: &Scene) {
+    for command in scene
+        .commands()
+        .iter()
+        .filter(|command| is_context_detail(command))
+    {
+        paint_command(painter, command);
+    }
+}
+
+fn is_context_base(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::FilledRect { colour, .. }
+            if *colour == context_colours::LAND || *colour == context_colours::WATER
+    )
+}
+
+fn is_context_detail(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Polyline { colour, .. }
+            if *colour == context_colours::COASTLINE
+                || *colour == context_colours::BOUNDARY
+    )
+}
+
 /// Paints deterministic place labels between cartographic geometry and every
 /// scientific layer. The pure renderer selected and collision-culled them;
 /// this function only supplies the bundled monospace glyphs.
@@ -213,4 +261,56 @@ fn lerp_point(start: Point, end: Point, t: f32) -> Point {
         start.x + (end.x - start.x) * t,
         start.y + (end.y - start.y) * t,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_context_base, is_context_detail};
+    use eew_viz::{
+        color::Rgb,
+        raster::{Command, Point},
+        tokens::context,
+    };
+
+    fn rectangle(colour: Rgb) -> Command {
+        Command::FilledRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            colour,
+            alpha: 1.0,
+        }
+    }
+
+    fn line(colour: Rgb) -> Command {
+        Command::Polyline {
+            points: vec![Point::new(0.0, 0.0), Point::new(10.0, 10.0)],
+            colour,
+            width: 1.0,
+            dash: None,
+        }
+    }
+
+    #[test]
+    fn exact_context_style_splits_fill_from_geographic_detail() {
+        for command in [rectangle(context::LAND), rectangle(context::WATER)] {
+            assert!(is_context_base(&command));
+            assert!(!is_context_detail(&command));
+        }
+        for command in [line(context::COASTLINE), line(context::BOUNDARY)] {
+            assert!(!is_context_base(&command));
+            assert!(is_context_detail(&command));
+        }
+    }
+
+    #[test]
+    fn scientific_colours_do_not_enter_either_context_pass() {
+        let field = rectangle(Rgb::new(0x19, 0x83, 0x6F));
+        let front = line(Rgb::new(0x00, 0xB7, 0xFF));
+        for command in [field, front] {
+            assert!(!is_context_base(&command));
+            assert!(!is_context_detail(&command));
+        }
+    }
 }

@@ -49,6 +49,9 @@ pub struct FieldOptions {
     pub show_age: bool,
     /// Veil cells with no contributing observation.
     pub show_support: bool,
+    /// Outline the product's actual regular-grid cells when they are large
+    /// enough to read without turning into a dense screen-door pattern.
+    pub show_cell_boundaries: bool,
     /// Age thresholds.
     pub ages: AgeThresholds,
 }
@@ -59,6 +62,7 @@ impl Default for FieldOptions {
             show_extrapolation: true,
             show_age: true,
             show_support: false,
+            show_cell_boundaries: true,
             ages: AgeThresholds::default(),
         }
     }
@@ -66,10 +70,15 @@ impl Default for FieldOptions {
 
 /// Opacity of the scalar field over cartographic context.
 ///
-/// The field remains the dominant surface, but it must not erase the coastline,
-/// boundary, and place geometry that locates that surface. The same alpha is
-/// used in the deterministic rasterizer and the native painter.
-pub const FIELD_ALPHA: f32 = 0.80;
+/// The context painter restores coastline, boundary, and place detail between
+/// this surface and the higher-priority scientific marks. That lets the
+/// measured colour stay saturated without sacrificing geographic orientation.
+/// The same alpha is used in the deterministic rasterizer and native painter.
+pub const FIELD_ALPHA: f32 = 0.90;
+/// Smallest cell dimension at which topology boundaries remain legible.
+pub const CELL_BOUNDARY_MIN_PX: f32 = 12.0;
+/// Width of an actual regular-grid cell boundary in logical pixels.
+pub const CELL_BOUNDARY_WIDTH_PX: f32 = 1.0;
 /// Hatch pitch for the extrapolation family, in pixels.
 ///
 /// Chosen after rendering rather than on paper. At the specification's original
@@ -196,6 +205,84 @@ pub fn push_ground_motion_grid(
             }
         }
     }
+
+    // The product declares a regular EPSG:4326 grid, so its honest topology is
+    // rectangular. At a readable scale, outline those actual cells after all
+    // fills and qualification hatches. This makes the sampling support
+    // explicit without cosmetically resampling it onto the hexagons used by
+    // some design references. At thumbnail scales the boundaries disappear
+    // before they can collapse into moire-like clutter.
+    if options.show_cell_boundaries && cell_width.min(cell_height) >= CELL_BOUNDARY_MIN_PX {
+        push_cell_boundaries(scene, projection, grid, cell_width, cell_height);
+    }
+}
+
+fn drawable_cell(grid: &GroundMotionGrid, row: u32, column: u32) -> bool {
+    if row >= grid.grid.rows() || column >= grid.grid.columns() {
+        return false;
+    }
+    let index = (row as usize) * (grid.grid.columns() as usize) + (column as usize);
+    grid.quality.get(index) == Some(&CellQuality::Ok) && grid.values.get(index).is_some()
+}
+
+/// Emits each visible regular-grid edge exactly once, coalescing adjacent
+/// edges into bounded runs rather than sending one closed path per cell.
+fn push_cell_boundaries(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    grid: &GroundMotionGrid,
+    cell_width: f32,
+    cell_height: f32,
+) {
+    let content = projection.content();
+    let rows = grid.grid.rows();
+    let columns = grid.grid.columns();
+
+    for edge_row in 0..=rows {
+        let mut run_start = None;
+        for column in 0..=columns {
+            let active = column < columns
+                && ((edge_row > 0 && drawable_cell(grid, edge_row - 1, column))
+                    || (edge_row < rows && drawable_cell(grid, edge_row, column)));
+            if active && run_start.is_none() {
+                run_start = Some(column);
+            } else if !active && let Some(start) = run_start.take() {
+                let y = content.y + narrow_u32(edge_row) * cell_height;
+                scene.push(Command::Polyline {
+                    points: vec![
+                        Point::new(content.x + narrow_u32(start) * cell_width, y),
+                        Point::new(content.x + narrow_u32(column) * cell_width, y),
+                    ],
+                    colour: neutral::GRID_LINE,
+                    width: CELL_BOUNDARY_WIDTH_PX,
+                    dash: None,
+                });
+            }
+        }
+    }
+
+    for edge_column in 0..=columns {
+        let mut run_start = None;
+        for row in 0..=rows {
+            let active = row < rows
+                && ((edge_column > 0 && drawable_cell(grid, row, edge_column - 1))
+                    || (edge_column < columns && drawable_cell(grid, row, edge_column)));
+            if active && run_start.is_none() {
+                run_start = Some(row);
+            } else if !active && let Some(start) = run_start.take() {
+                let x = content.x + narrow_u32(edge_column) * cell_width;
+                scene.push(Command::Polyline {
+                    points: vec![
+                        Point::new(x, content.y + narrow_u32(start) * cell_height),
+                        Point::new(x, content.y + narrow_u32(row) * cell_height),
+                    ],
+                    colour: neutral::GRID_LINE,
+                    width: CELL_BOUNDARY_WIDTH_PX,
+                    dash: None,
+                });
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -249,7 +336,23 @@ mod tests {
             Measure::Pga,
             &FieldOptions::default(),
         );
-        assert_eq!(scene.commands().len(), 16);
+        assert_eq!(
+            scene
+                .commands()
+                .iter()
+                .filter(|command| matches!(command, Command::FilledRect { .. }))
+                .count(),
+            16
+        );
+        assert_eq!(
+            scene
+                .commands()
+                .iter()
+                .filter(|command| matches!(command, Command::Polyline { .. }))
+                .count(),
+            10,
+            "a complete 4 by 4 grid needs five coalesced lines per axis"
+        );
     }
 
     /// Absence is not zero: an unsupported cell must be left unpainted.
@@ -267,7 +370,15 @@ mod tests {
             Measure::Pga,
             &FieldOptions::default(),
         );
-        assert_eq!(scene.commands().len(), 14, "two cells must stay unpainted");
+        assert_eq!(
+            scene
+                .commands()
+                .iter()
+                .filter(|command| matches!(command, Command::FilledRect { .. }))
+                .count(),
+            14,
+            "two cells must stay unpainted"
+        );
 
         // And the canvas must actually show through at that corner.
         let frame = crate::raster::rasterize(&scene);
@@ -367,19 +478,83 @@ mod tests {
     fn equal_translucent_cells_do_not_manufacture_boundary_lines() {
         let product = motion_grid(ProductKind::SourcePrediction, vec![10.0; 16]);
         let mut scene = blank();
-        push_ground_motion_grid(
-            &mut scene,
-            &projection(),
-            &product,
-            Measure::Pga,
-            &FieldOptions::default(),
-        );
+        let options = FieldOptions {
+            show_cell_boundaries: false,
+            ..FieldOptions::default()
+        };
+        push_ground_motion_grid(&mut scene, &projection(), &product, Measure::Pga, &options);
         let frame = crate::raster::rasterize(&scene);
         let interior = frame.pixel(99, 50).expect("inside the first cell");
         let shared_edge = frame.pixel(100, 50).expect("inside the second cell");
         assert_eq!(
             shared_edge, interior,
             "a shared edge must not receive the field alpha twice"
+        );
+    }
+
+    #[test]
+    fn readable_cells_carry_the_products_regular_grid_topology() {
+        let product = motion_grid(ProductKind::SourcePrediction, vec![10.0; 16]);
+        let projection = projection();
+        let mut scene = blank();
+        push_ground_motion_grid(
+            &mut scene,
+            &projection,
+            &product,
+            Measure::Pga,
+            &FieldOptions::default(),
+        );
+        let (cell_width, cell_height) = projection.cell_size(&product.grid);
+        let boundaries: Vec<_> = scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Polyline {
+                    points,
+                    colour,
+                    width,
+                    dash,
+                } => Some((points, colour, width, dash)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(boundaries.len(), 10);
+        let horizontal_span = cell_width * narrow_u32(product.grid.columns());
+        let vertical_span = cell_height * narrow_u32(product.grid.rows());
+        assert!(boundaries.iter().any(|(points, ..)| {
+            points.len() == 2
+                && (points[1].x - points[0].x - horizontal_span).abs() < 0.01
+                && (points[1].y - points[0].y).abs() < f32::EPSILON
+        }));
+        assert!(boundaries.iter().any(|(points, ..)| {
+            points.len() == 2
+                && (points[1].y - points[0].y - vertical_span).abs() < 0.01
+                && (points[1].x - points[0].x).abs() < f32::EPSILON
+        }));
+        for (_, colour, width, dash) in boundaries {
+            assert_eq!(*colour, neutral::GRID_LINE);
+            assert_eq!(*width, CELL_BOUNDARY_WIDTH_PX);
+            assert_eq!(*dash, None);
+        }
+    }
+
+    #[test]
+    fn cell_boundaries_withdraw_before_they_become_screen_door_clutter() {
+        let tiny = DisplayTransform::fit_grid(&grid(), Rect::new(0.0, 0.0, 40.0, 40.0), 1.0)
+            .expect("supported projection");
+        let mut scene = Scene::new(40, 40, neutral::CANVAS);
+        push_ground_motion_grid(
+            &mut scene,
+            &tiny,
+            &motion_grid(ProductKind::SourcePrediction, vec![10.0; 16]),
+            Measure::Pga,
+            &FieldOptions::default(),
+        );
+        assert!(
+            scene
+                .commands()
+                .iter()
+                .all(|command| !matches!(command, Command::Polyline { .. }))
         );
     }
 

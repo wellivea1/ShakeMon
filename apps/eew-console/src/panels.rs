@@ -39,8 +39,9 @@ use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
 /// the left edge while every later metric is squeezed into the same few
 /// pixels. A fixed column is both the visual alignment rule and the bound that
 /// prevents that greedy allocation.
-const APP_BAR_METRIC_W: f32 = 82.0;
-/// Height of the caption-over-value stack inside the compact 40-point bar.
+const APP_BAR_METRIC_W: f32 = 72.0;
+/// Requested height of the caption-over-value stack inside the compact bar.
+/// Text metrics may expand it by one point, still inside the 34-point shell.
 const APP_BAR_METRIC_H: f32 = 28.0;
 
 /// Width reserved for the functional map-control stack.
@@ -241,20 +242,21 @@ pub fn app_bar_identity(ui: &mut Ui, name: &str, mode: &str) {
 
 /// Collapses or restores the complete Layers/Legend/Inspector column.
 ///
-/// The chevron is intentionally small, but its accessible name and tooltip are
-/// complete. The same local visibility state is also available from the
-/// keyboard binding; neither path changes a product or backend state.
+/// The collapsed state keeps a labelled edge tab visible. Its accessible name
+/// and tooltip are complete, and the same local visibility state is also
+/// available from the keyboard binding; neither path changes a product or
+/// backend state.
 pub fn side_column_toggle(ui: &mut Ui, expanded: bool) -> bool {
-    let (caption, name) = if expanded {
-        (">", "Collapse layers and inspector")
+    let (caption, name, width) = if expanded {
+        ("Hide >", "Collapse layers and inspector", 56.0)
     } else {
-        ("<", "Show layers and inspector")
+        ("< Layers", "Show layers and inspector", 64.0)
     };
     let response = ui.add_sized(
-        egui::vec2(26.0, 22.0),
+        egui::vec2(width, 24.0),
         egui::Button::new(
             RichText::new(caption)
-                .font(FontId::new(theme::MONO_PT, FontFamily::Monospace))
+                .size(theme::SMALL_PT)
                 .color(paint(neutral::TEXT_SECONDARY)),
         ),
     );

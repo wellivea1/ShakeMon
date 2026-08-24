@@ -17,22 +17,21 @@ use crate::color::Rgb;
 
 /// Anchors of the continuous field ramp, section 5.4.
 ///
-/// The cool-to-hot progression spreads the upper 1.5 decades across teal,
-/// green, amber, orange, and coral. That range is where the frozen finite-fault
-/// replay actually lies; the former inferno family compressed it into an
-/// almost uniform red-orange wall. Plain sRGB interpolation remains monotonic
-/// in L*, which `ramp_is_monotonic_in_lightness` verifies across the whole
-/// domain rather than at the anchors alone.
+/// The cool-to-hot progression keeps blue and teal in the lower half of the
+/// frozen replay's occupied range before moving through green, amber, and
+/// orange. The displayed domain remains fixed; only the perceptual spacing of
+/// its anchors changes. Plain sRGB interpolation remains monotonic in L*,
+/// which `ramp_is_monotonic_in_lightness` verifies across the whole domain.
 const FIELD_ANCHORS: [(f64, Rgb); 10] = [
     (0.00, Rgb::new(0x07, 0x1B, 0x38)),
     (0.20, Rgb::new(0x0E, 0x3F, 0x6E)),
-    (0.40, Rgb::new(0x12, 0x6A, 0x84)),
-    (0.58, Rgb::new(0x19, 0x83, 0x6F)),
-    (0.70, Rgb::new(0x3F, 0x97, 0x60)),
-    (0.78, Rgb::new(0x8A, 0xA3, 0x4F)),
-    (0.84, Rgb::new(0xC9, 0xA4, 0x41)),
-    (0.90, Rgb::new(0xEF, 0x9C, 0x3D)),
-    (0.96, Rgb::new(0xFF, 0xA5, 0x9A)),
+    (0.40, Rgb::new(0x12, 0x52, 0x76)),
+    (0.60, Rgb::new(0x12, 0x6A, 0x84)),
+    (0.70, Rgb::new(0x19, 0x83, 0x6F)),
+    (0.78, Rgb::new(0x3F, 0x97, 0x60)),
+    (0.84, Rgb::new(0x8A, 0xA3, 0x4F)),
+    (0.90, Rgb::new(0xC9, 0xA4, 0x41)),
+    (0.96, Rgb::new(0xEF, 0x9C, 0x3D)),
     (1.00, Rgb::new(0xFF, 0xE9, 0xB0)),
 ];
 
@@ -128,13 +127,13 @@ pub fn normalise(measure: Measure, value: f64) -> (f64, Clamped) {
 const MMI_CLASSES: [Rgb; 10] = [
     Rgb::new(0x07, 0x1B, 0x38),
     Rgb::new(0x0E, 0x3F, 0x6E),
+    Rgb::new(0x12, 0x52, 0x76),
     Rgb::new(0x12, 0x6A, 0x84),
     Rgb::new(0x19, 0x83, 0x6F),
     Rgb::new(0x3F, 0x97, 0x60),
     Rgb::new(0x8A, 0xA3, 0x4F),
     Rgb::new(0xC9, 0xA4, 0x41),
     Rgb::new(0xEF, 0x9C, 0x3D),
-    Rgb::new(0xFF, 0xA5, 0x9A),
     Rgb::new(0xFF, 0xE9, 0xB0),
 ];
 
