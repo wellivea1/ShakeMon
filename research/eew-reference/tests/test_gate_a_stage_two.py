@@ -33,6 +33,7 @@ from eew_reference.gate_a_stage_two import (
     _frame_series,
     _read_bound_json,
     _sanitize_result,
+    _select_exact_reference_timestamps,
     _validate_lineage,
     _validate_stream_design,
     evaluate_response_grid,
@@ -445,6 +446,9 @@ def frame_fixture() -> JsonObject:
         "channels": [
             {
                 "fdsn": "CI.TEST.--.HNZ",
+                "output_grid_phase_nanos": 0,
+                "timing_precision_basis": "mini_seed3_nanosecond",
+                "timing_quantum_nanos": 1,
                 "validity": validity,
                 "output_start_utc": "2017-01-01T00:00:00.000Z",
                 "output_end_exclusive_utc": "2017-01-01T00:00:00.040Z",
@@ -494,6 +498,34 @@ class TestProductionFrameBoundary:
         with pytest.raises(StageTwoError, match="exact suffix"):
             _frame_series(frame)
 
+    def test_frame_timing_basis_is_exact_and_frame_scoped(self) -> None:
+        first = frame_fixture()
+        _frame_series(first)
+        second = frame_fixture()
+        channel = cast(list[JsonObject], second["channels"])[0]
+        channel["output_start_utc"] = "2017-01-01T00:00:00.010Z"
+        channel["output_end_exclusive_utc"] = "2017-01-01T00:00:00.050Z"
+        channel["output_grid_phase_nanos"] = 10_000_000
+        _frame_series(second)
+
+        channel["timing_quantum_nanos"] = 1_000
+        with pytest.raises(StageTwoError, match="precision and quantum"):
+            _frame_series(second)
+
+    def test_exact_reference_selection_follows_production_timestamps(self) -> None:
+        start = 1_483_228_800_000_000_000
+        values = np.arange(8, dtype=np.float64)
+        required = {
+            start,
+            start + 20_000_000,
+            start + 50_000_000,
+        }
+        assert _select_exact_reference_timestamps(values, start, required) == {
+            start: 0.0,
+            start + 20_000_000: 2.0,
+            start + 50_000_000: 5.0,
+        }
+
     def test_candidate_edge_reproduction_matches_frozen_summary(self) -> None:
         def utc(second_index: int) -> str:
             minute, second = divmod(second_index, 60)
@@ -516,6 +548,9 @@ class TestProductionFrameBoundary:
                     "channels": [
                         {
                             "fdsn": fdsn,
+                            "output_grid_phase_nanos": 0,
+                            "timing_precision_basis": "mini_seed3_nanosecond",
+                            "timing_quantum_nanos": 1,
                             "validity": validity,
                             "output_start_utc": utc(window_index),
                             "output_end_exclusive_utc": utc(window_index + 1),
@@ -861,21 +896,7 @@ def lineage_fixture() -> tuple[JsonObject, JsonObject, JsonObject]:
         "frozen_edge_rule": EDGE_RULE,
         "stream_designs": [{"fdsn": value} for value in streams],
         "instrument_response_grids": [{"fdsn": value} for value in streams],
-        "intervals": [
-            {
-                "interval_id": value,
-                "stream_execution_bases": [
-                    {
-                        "fdsn": stream,
-                        "output_grid_phase_nanos": index,
-                        "timing_precision_basis": "mini_seed3_nanosecond",
-                        "timing_quantum_nanos": 1,
-                    }
-                    for stream in streams
-                ],
-            }
-            for index, value in enumerate(interval_ids)
-        ],
+        "intervals": [{"interval_id": value} for value in interval_ids],
         "claim_limits": production_claims,
     }
     receipt = {
@@ -899,21 +920,6 @@ def test_lineage_accepts_exact_contract_and_rejects_mutation() -> None:
     with pytest.raises(StageTwoError, match="claim boundary"):
         _validate_lineage(
             mutated, configuration, HASH_C, receipt, HASH_A, evaluation, HASH_D
-        )
-
-    changed_phase = copy.deepcopy(production)
-    intervals = cast(list[JsonObject], changed_phase["intervals"])
-    bases = cast(list[JsonObject], intervals[1]["stream_execution_bases"])
-    bases[0]["output_grid_phase_nanos"] = 20_000_000
-    with pytest.raises(StageTwoError, match="outside one target period"):
-        _validate_lineage(
-            changed_phase,
-            configuration,
-            HASH_C,
-            receipt,
-            HASH_A,
-            evaluation,
-            HASH_D,
         )
 
     changed_evaluation = copy.deepcopy(evaluation)

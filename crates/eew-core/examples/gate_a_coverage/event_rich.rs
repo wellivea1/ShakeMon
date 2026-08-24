@@ -2674,13 +2674,29 @@ mod tests {
             .ok_or("Stage-2 intervals are not an array")?;
         assert_eq!(intervals.len(), 2);
         for (interval, expected_phase_nanos) in intervals.iter().zip([0, 1]) {
-            let execution_bases = interval["stream_execution_bases"]
+            assert!(interval.get("stream_execution_bases").is_none());
+            let frames = interval["frames"]
                 .as_array()
-                .ok_or("Stage-2 execution bases are not an array")?;
-            assert_eq!(execution_bases.len(), 6);
-            assert!(execution_bases.iter().all(|basis| {
-                basis["output_grid_phase_nanos"].as_i64() == Some(expected_phase_nanos)
+                .ok_or("Stage-2 frames are not an array")?;
+            let available_channels = frames
+                .iter()
+                .flat_map(|frame| frame["channels"].as_array().into_iter().flatten())
+                .filter(|channel| channel["values"].is_array())
+                .collect::<Vec<_>>();
+            assert!(!available_channels.is_empty());
+            assert!(available_channels.iter().all(|channel| {
+                channel["output_grid_phase_nanos"].as_i64() == Some(expected_phase_nanos)
+                    && channel["timing_precision_basis"] == "mini_seed3_nanosecond"
+                    && channel["timing_quantum_nanos"] == 1
             }));
+            assert_eq!(
+                available_channels
+                    .iter()
+                    .filter_map(|channel| channel["fdsn"].as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                6
+            );
         }
         let frames = intervals[0]["frames"]
             .as_array()
