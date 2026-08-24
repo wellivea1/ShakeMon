@@ -1785,6 +1785,36 @@ mod tests {
         configuration_sha256: String,
     }
 
+    fn assert_stage_two_hash_contract(value: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (name, value) in fields {
+                    if name.ends_with("_sha256") {
+                        match value {
+                            serde_json::Value::String(text) => validate_sha256(text)?,
+                            serde_json::Value::Null => {}
+                            _ => {
+                                return Err(format!(
+                                    "Stage-2 field {name} is not canonical hexadecimal"
+                                )
+                                .into());
+                            }
+                        }
+                    } else {
+                        assert_stage_two_hash_contract(value)?;
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    assert_stage_two_hash_contract(value)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn test_configuration() -> EventRichConfiguration {
         let intervals = vec![ConfiguredInterval {
             interval_id: "window_01".to_owned(),
@@ -2625,6 +2655,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&export)?;
         assert_eq!(value["schema_version"], stage_two::EXPORT_SCHEMA);
         assert_eq!(value["stage_two_authorized"], true);
+        assert_stage_two_hash_contract(&value)?;
         assert_eq!(
             value["stream_designs"]
                 .as_array()

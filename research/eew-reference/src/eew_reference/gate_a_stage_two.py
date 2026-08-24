@@ -34,11 +34,11 @@ JsonObject = dict[str, Any]
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 
-RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/3"
-EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/3"
-PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/3"
+RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/4"
+EVALUATOR_IDENTITY: Final = "eew-reference/exp0008-gate-a-stage-2/4"
+PRODUCTION_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-production/4"
 PRODUCTION_EXPORTER_IDENTITY: Final = (
-    "eew-core/event-rich-gate-a-stage-2-production-export/3"
+    "eew-core/event-rich-gate-a-stage-2-production-export/4"
 )
 CONFIGURATION_SCHEMA: Final = "eew.gate-a-event-rich-run-configuration/1"
 CRITERIA_SCHEMA: Final = "eew.gate-a-stage-2-comparison-configuration/1"
@@ -2720,7 +2720,7 @@ def _encode_result_with_budget(
         result, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
     result["deterministic_summary_sha256"] = _sha256_bytes(
-        b"eew-gate-a-stage-2-evaluation-v3\0" + canonical
+        b"eew-gate-a-stage-2-evaluation-v4\0" + canonical
     )
     _sanitize_result(result)
     encoded = (
