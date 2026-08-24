@@ -20,6 +20,12 @@ use crate::{
     theme::{Tone, chip, paint},
 };
 
+/// Coordinate precision exposed by the editor controls.
+const DISPLAY_COORDINATE_RESOLUTION_DEGREES: f64 = 0.000_001;
+/// Half one displayed unit, with a small allowance for binary round-trip noise.
+const DISPLAY_COORDINATE_ROUND_TRIP_TOLERANCE_DEGREES: f64 =
+    DISPLAY_COORDINATE_RESOLUTION_DEGREES * 0.500_001;
+
 /// Client-local state for the bounded GIS-2 site workflow.
 #[derive(Default)]
 pub struct State {
@@ -182,6 +188,31 @@ impl Editor {
         if let Some(acquired_utc) = acquired_utc {
             self.acquired_utc = Some(acquired_utc);
         }
+    }
+
+    fn reconcile_coordinate_edit(
+        &mut self,
+        latitude_before: f64,
+        longitude_before: f64,
+        changed: bool,
+        acquired_utc: Option<ProtocolTimestamp>,
+    ) {
+        if !changed {
+            return;
+        }
+        let latitude_delta = (self.latitude_degrees - latitude_before).abs();
+        let longitude_delta = (self.longitude_degrees - longitude_before).abs();
+        if latitude_delta <= DISPLAY_COORDINATE_ROUND_TRIP_TOLERANCE_DEGREES
+            && longitude_delta <= DISPLAY_COORDINATE_ROUND_TRIP_TOLERANCE_DEGREES
+        {
+            // `DragValue` commits its fixed-decimal text when it loses focus.
+            // Restoring a sub-display-unit round trip prevents focus traversal
+            // from quantizing a map pick and falsely relabelling it as manual.
+            self.latitude_degrees = latitude_before;
+            self.longitude_degrees = longitude_before;
+            return;
+        }
+        self.mark_manual_location(acquired_utc);
     }
 }
 
@@ -729,6 +760,8 @@ fn editor(
             .hint_text("Private site label"),
     );
 
+    let latitude_before = editor.latitude_degrees;
+    let longitude_before = editor.longitude_degrees;
     let mut coordinate_changed = false;
     ui.horizontal(|ui| {
         ui.label("Latitude");
@@ -754,9 +787,12 @@ fn editor(
             )
             .changed();
     });
-    if coordinate_changed {
-        editor.mark_manual_location(now.clone().ok());
-    }
+    editor.reconcile_coordinate_edit(
+        latitude_before,
+        longitude_before,
+        coordinate_changed,
+        now.clone().ok(),
+    );
 
     ui.horizontal(|ui| {
         if ui
@@ -1001,6 +1037,29 @@ mod tests {
             "the unsaved incomplete draft stays local"
         );
         assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn display_precision_round_trip_does_not_rewrite_map_pick_provenance() {
+        let mut editor = Editor::new();
+        editor.set_map_location(35.007_547_247_409_82, -116.924_511_466, at(1));
+        let latitude_before = editor.latitude_degrees;
+        let longitude_before = editor.longitude_degrees;
+
+        // Losing focus can commit the six-decimal text even when the reader did
+        // not intentionally edit it. Preserve the more precise map coordinate.
+        editor.longitude_degrees = -116.924_511;
+        editor.reconcile_coordinate_edit(latitude_before, longitude_before, true, Some(at(2)));
+        assert_eq!(editor.latitude_degrees, latitude_before);
+        assert_eq!(editor.longitude_degrees, longitude_before);
+        assert_eq!(editor.location_source, LocationSource::MapClick);
+        assert_eq!(editor.acquired_utc, Some(at(1)));
+
+        // One displayed unit is an intentional, representable coordinate edit.
+        editor.longitude_degrees += DISPLAY_COORDINATE_RESOLUTION_DEGREES;
+        editor.reconcile_coordinate_edit(latitude_before, longitude_before, true, Some(at(2)));
+        assert_eq!(editor.location_source, LocationSource::Manual);
+        assert_eq!(editor.acquired_utc, Some(at(2)));
     }
 
     #[test]
