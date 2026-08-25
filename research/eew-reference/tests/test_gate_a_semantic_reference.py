@@ -10,7 +10,7 @@ from typing import cast
 
 import numpy as np
 import pytest
-from obspy import Trace, UTCDateTime  # type: ignore[import-untyped]
+from obspy import Stream, Trace, UTCDateTime  # type: ignore[import-untyped]
 
 from eew_reference import gate_a_stage_two as legacy
 from eew_reference.gate_a_semantic_reference import (
@@ -692,6 +692,66 @@ def test_record_packetization_and_input_permutation_invariance(
         list(reversed(targets)), list(reversed(second_segments))
     )
     assert first_report["plan_sha256"] == second_report["plan_sha256"]
+
+
+def test_header_plan_keeps_unequal_overlaps_ambiguous(tmp_path: Path) -> None:
+    def segment_topology(
+        name: str, second_values: np.ndarray
+    ) -> list[ReferenceGridSegment]:
+        first = Trace(data=np.arange(200, dtype=np.int32))
+        second = Trace(data=second_values)
+        for trace, start in (
+            (first, WINDOW_START),
+            (second, WINDOW_START + WINDOW_NANOS),
+        ):
+            trace.stats.network = "XX"
+            trace.stats.station = "TEST"
+            trace.stats.location = ""
+            trace.stats.channel = "HHZ"
+            trace.stats.sampling_rate = 100.0
+            trace.stats.starttime = UTCDateTime(ns=start)
+        path = tmp_path / name
+        Stream(traces=[first, second]).write(str(path), format="MSEED", reclen=256)
+
+        headers = _read_reference_metadata(
+            path,
+            FDSN,
+            INTERVAL,
+            HASH64,
+            WINDOW_START,
+            WINDOW_START + 3 * WINDOW_NANOS,
+        )
+        decoded = [
+            work.metadata
+            for work in _read_reference_work(
+                path,
+                FDSN,
+                INTERVAL,
+                HASH64,
+                WINDOW_START,
+                WINDOW_START + 3 * WINDOW_NANOS,
+            )
+        ]
+        assert headers == decoded
+        assert len(headers) == 2
+        return headers
+
+    equal = segment_topology("equal-overlap.mseed", np.arange(100, 300, dtype=np.int32))
+    unequal = segment_topology(
+        "unequal-overlap.mseed", np.arange(100, 300, dtype=np.int32) + 10_000
+    )
+    assert equal == unequal
+
+    overlap_target = replace(
+        target(),
+        window_index=WINDOW_INDEX + 1,
+        production_timestamp=WINDOW_START + WINDOW_NANOS,
+    )
+    _, equal_report = build_semantic_alignment_plan([overlap_target], equal)
+    entries, report = build_semantic_alignment_plan([overlap_target], unequal)
+    assert entries[0].status == "ambiguous_reference_candidates"
+    assert report["all_targets_mapped_once"] is False
+    assert report["plan_sha256"] == equal_report["plan_sha256"]
 
 
 def test_frame_scoped_phase_and_precision_change() -> None:

@@ -1220,6 +1220,7 @@ def _mapping_evidence(entries: list[SemanticAlignmentEntry]) -> JsonObject:
 def _selected_reference_traces(
     waveform_path: Path, fdsn: str, *, headonly: bool
 ) -> Any:
+    """Select and order traces without value-dependent overlap cleanup."""
     stream = read(str(waveform_path), format="MSEED", headonly=headonly)
     fields = legacy._obspy_id(fdsn).split(".")
     selected = stream.select(
@@ -1227,8 +1228,12 @@ def _selected_reference_traces(
     )
     if not selected:
         raise StageTwoError(f"miniSEED object has no trace for {fdsn}")
-    selected.merge(method=-1, fill_value=None)
-    return selected.split()
+    # ObsPy cleanup compares overlapping arrays and therefore produces a
+    # different topology for header-only traces and unequal decoded values.
+    # Keep every overlap distinct so the semantic planner reports ambiguity;
+    # exact ordering then depends only on immutable header bounds.
+    selected.sort(keys=["starttime", "endtime"])
+    return selected
 
 
 def _trace_selection_bounds(
