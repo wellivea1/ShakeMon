@@ -19,6 +19,7 @@ eew-gate-a-stage-two = "eew_reference.gate_a_stage_two:main"
 eew-gate-a-semantic-reference = "eew_reference.gate_a_semantic_reference:main"
 eew-gate-a-record-reference = "eew_reference.gate_a_record_reference:main"
 eew-gate-a-record-reference-fixture = "eew_reference.gate_a_record_reference:public_fixture_main"
+eew-gate-a-contract-audit = "eew_reference.gate_a_contract_audit:main"
 
 [build-system]
 requires = ["hatchling"]

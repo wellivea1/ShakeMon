@@ -25,10 +25,10 @@ support that was not, and could not be, type-checked here.
 | Gate | Result |
 | --- | --- |
 | `uv sync --locked --extra gate-a-stage-two` | pass |
-| `uv run --extra gate-a-stage-two ruff format --check .` | pass, 25 files |
+| `uv run --extra gate-a-stage-two ruff format --check .` | pass, 29 files |
 | `uv run --extra gate-a-stage-two ruff check .` | pass |
-| `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 25 files |
-| `uv run --extra gate-a-stage-two pytest` | pass, 205 tests |
+| `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 27 files |
+| `uv run --extra gate-a-stage-two pytest` | pass, 210 tests |
 | Double vector regeneration | byte-identical |
 
 Regeneration was confirmed two independent ways: the canonical hash reported by
@@ -335,9 +335,59 @@ This is registered project-authored synthetic/fault-injection and component
 evidence only. No provider payload, private waveform, prior sealed export,
 reference value, plot, protected outcome, or detector result was opened. It
 does not establish a scientific Gate-A result, detector performance, latency,
-warning capability, or operational qualification. A private scientific run
-still requires this public implementation to merge and a separate exact
-internal source/lock/package/schema/command binding to merge afterward.
+warning capability, or operational qualification. At that implementation
+milestone, private scientific access still required the public merge and a
+separate exact internal source/lock/package/schema/command binding.
+
+### 3.8 ADR-0050 public natural-signal contract audit
+
+EXP-0010 subsequently completed under its exact merged binding and closed at
+the registered `fail_stage_two_numerical_threshold`: every raw-record/source-
+sample target mapped, state topology and all six response grids passed, and
+best lag was zero, but all fourteen natural channel/axis/station slices missed
+the frozen normalized-RMSE and zero-lag-Pearson criteria. ADR-0050 prohibits a
+same-lineage retry, threshold revision, or causal attribution from those
+private values.
+
+The follow-up audit uses only public code and project-authored fixtures. It
+independently reconstructs all three registered bounded-full root families,
+the fourth-order 0.5-20 Hz target, selected residual FIR, causal 65-tap
+100-to-50 Hz decimator, transport-boundary state, gap/overlap reset, 30-second
+post-reset validity edge, and oblique orientation. Rust binds the same fixture
+to its actual cascade, selected FIR, resampling coefficients, reset behavior,
+validity constants, and orientation transform. The fixture contains impulse,
+sinusoidal transition/passband, and deterministic broadband signals. Chunked
+versus one-shot SciPy state differs by at most `3.56e-14`; the independent
+orientation reconstruction residual is `7.11e-15`.
+
+For every `0/4`, `2/4`, and `4/6` family, passband controls have normalized
+RMSE below `0.00038`. A project-authored 0.3 Hz plus 4 Hz transition signal has
+normalized RMSE `0.13491-0.13493`, zero-lag Pearson about `0.99115`, and peak
+ratio about `1.1295` when the finalized reference applies its registered
+permanent 0.25/0.4/22/25 Hz spectral taper. The no-extra-prefilter controls pass
+with normalized RMSE below `0.00035`; isolating time-domain zero-mean/tapering
+alone also passes. The extra reference spectral taper therefore creates a
+specific value-independent contract divergence: it removes 0.25-0.4 Hz energy
+that production's causal Butterworth target attenuates but retains.
+
+The committed machine artifact is
+`tests/fixtures/gate-a-contract-audit/v1/reference.json`, 178,659 bytes, file
+SHA-256 `4e6555f8d2b819baeffbe7db1cab1d425b6b3465d94ebb9575c5ebc18a830a7c`,
+with deterministic summary SHA-256
+`a8ae3bd3b6bd45189f29c4765bbc3ef981db34d506a2cd9f48edba45cebcf261`.
+Its five focused Python tests and Rust cross-language test are registered
+project-authored synthetic/fault-injection evidence. The audit does not prove
+that production or the finalized reference is physically authoritative, does
+not attribute any private EXP-0010 value to this counterexample, does not alter
+the frozen natural thresholds, and is not a Gate-A/C1 pass, detector result,
+latency result, warning claim, or operational qualification.
+
+The complete local aggregate gate passed with 1,401/1,401 Rust tests, 210/210
+locked Python tests, strict Rust/Python lint and type checks, doctests, all-
+feature rustdoc, dependency policy, the EarthScope libmseed differential,
+bundled-context verification, 28,107 deterministic fuzz-smoke cases, and
+repository/workflow/TOML checks. This is one Windows maintainer environment;
+hosted and independent-platform execution remain separate evidence.
 
 ## 4. Known limitations and what was not verified
 

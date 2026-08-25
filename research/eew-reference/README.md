@@ -35,6 +35,7 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `gate_a_stage_two` | hash-bound offline ObsPy/SciPy response and natural-record comparator |
 | `gate_a_semantic_reference` | EXP-0009 value-free semantic-sample planner and comparator |
 | `gate_a_record_reference` | EXP-0010 raw-record/source-sample planner, fixture evaluator, and comparator |
+| `gate_a_contract_audit` | ADR-0050 public-only production/finalized-reference stage-contract audit |
 
 ## Usage
 
@@ -58,6 +59,7 @@ uv run --offline --locked --extra gate-a-stage-two eew-gate-a-stage-two --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-semantic-reference --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-reference --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-reference-fixture --help
+uv run --offline --locked --extra gate-a-stage-two eew-gate-a-contract-audit --help
 ```
 
 Both commands accept only absolute, hash-bound inputs. Provider objects, the
@@ -85,6 +87,18 @@ whole-object ObsPy trace start can never stand in for a later record's time.
 The original EXP-0010 registration and its narrow ADR-0049 correction are both
 mandatory hash-bound inputs; the correction restores only the inherited
 EXP-0008/0009 response-grid cardinalities.
+
+EXP-0010 later closed at its registered numerical failure: exact raw-record/
+sample mapping, state topology, zero best lag, and all response grids passed,
+but none of the fourteen natural channel/axis/station comparisons met every
+frozen waveform-agreement limit. The ADR-0050 audit does not reopen that result.
+It uses only project-authored signals to exercise the three registered bounded-
+full root families, causal streaming/reset and validity edges, resampling, and
+oblique orientation. Its isolated counterexample is the finalized reference's
+permanent 0.25/0.4/22/25 Hz spectral taper: low-transition comparisons fail
+when that extra taper is present and pass when it is absent. This establishes a
+value-independent contract divergence, not that either side is physically
+authoritative or that the divergence caused any private EXP-0010 value.
 
 Numerical success still leaves physical review pending and does not authorize
 detector selection, latency, warning-time, or operational claims.
