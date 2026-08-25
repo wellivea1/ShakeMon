@@ -909,11 +909,12 @@ def semantic_targets(
                 if values_value is None:
                     continue
                 values = legacy._array(values_value, "production channel values")
+                output_indices = _valid_output_indices(channel, len(values))
                 start = legacy._utc_nanos(
                     channel.get("output_start_utc"), "production channel start"
                 )
-                candidate_timestamps = set(production[station_id].timestamps)
-                for output_index in range(len(values)):
+                candidate_timestamps = set(production[target_station_id].timestamps)
+                for output_index in output_indices:
                     timestamp = start + output_index * OUTPUT_PERIOD_NANOS
                     if timestamp not in candidate_timestamps:
                         continue
@@ -945,6 +946,22 @@ def semantic_targets(
                 ):
                     raise StageTwoError("semantic target indices are not consecutive")
     return targets
+
+
+def _valid_output_indices(channel: JsonObject, output_count: int) -> range:
+    """Return the same exact valid suffix used by the frozen denominator."""
+    if output_count < 0:
+        raise StageTwoError("production channel output count is negative")
+    validity = legacy._object(channel.get("validity"), "channel validity")
+    valid_from_value = validity.get("valid_from_output_sample_index")
+    valid_from = (
+        output_count
+        if valid_from_value is None
+        else legacy._integer(valid_from_value, "channel valid-from index")
+    )
+    if not 0 <= valid_from <= output_count:
+        raise StageTwoError("channel valid-from index is outside its values")
+    return range(valid_from, output_count)
 
 
 def _group_targets_by_frame(

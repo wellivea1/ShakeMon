@@ -36,7 +36,9 @@ from eew_reference.gate_a_semantic_reference import (
     _read_reference_work,
     _scientific_verdict,
     _target_timing,
+    _valid_output_indices,
     build_semantic_alignment_plan,
+    semantic_targets,
     validate_registration,
 )
 
@@ -826,3 +828,86 @@ def test_mapping_evidence_encoding_retains_resource_headroom() -> None:
     assert len(encoded) <= 100 * len(entries) + 4_096
     assert "rows" not in evidence
     assert evidence["row_encoding"] == "canonical-json-array-string/1"
+
+
+def test_semantic_targets_use_each_streams_station_candidate_set() -> None:
+    pasc_fdsn = "XX.OTHER.--.HHZ"
+    gsc_frame, gsc_channel = timing_channel()
+    pasc_frame, pasc_channel = timing_channel(window_index=WINDOW_INDEX + 1)
+    gsc_channel["validity"] = {"valid_from_output_sample_index": 0}
+    pasc_channel["fdsn"] = pasc_fdsn
+    pasc_channel["validity"] = {"valid_from_output_sample_index": 0}
+    gsc_frame["channels"] = [gsc_channel]
+    pasc_frame["channels"] = [pasc_channel]
+    gsc_timestamp = cast(int, gsc_channel["output_start_utc"])
+    pasc_timestamp = cast(int, pasc_channel["output_start_utc"])
+    configuration: legacy.JsonObject = {
+        "stations": [
+            {"station_id": "GSC", "streams": [{"fdsn": FDSN}]},
+            {"station_id": "PASC", "streams": [{"fdsn": pasc_fdsn}]},
+        ]
+    }
+    production = {
+        "GSC": legacy.ProductionStation(
+            timestamps=[gsc_timestamp],
+            interval_by_timestamp={gsc_timestamp: INTERVAL},
+            channels={},
+            canonical={},
+            expected_candidate_samples=1,
+            reset_windows=[],
+        ),
+        "PASC": legacy.ProductionStation(
+            timestamps=[pasc_timestamp],
+            interval_by_timestamp={pasc_timestamp: INTERVAL},
+            channels={},
+            canonical={},
+            expected_candidate_samples=1,
+            reset_windows=[],
+        ),
+    }
+    result = semantic_targets(
+        {"intervals": [{"interval_id": INTERVAL, "frames": [gsc_frame, pasc_frame]}]},
+        configuration,
+        production,
+    )
+    assert [value.production_timestamp for value in result[FDSN]] == [gsc_timestamp]
+    assert [value.production_timestamp for value in result[pasc_fdsn]] == [
+        pasc_timestamp
+    ]
+
+
+def test_semantic_targets_use_only_the_frozen_valid_suffix() -> None:
+    frame, channel = timing_channel()
+    channel["values"] = [0.0] * 5
+    channel["validity"] = {"valid_from_output_sample_index": 3}
+    frame["channels"] = [channel]
+    output_start = cast(int, channel["output_start_utc"])
+    candidate_timestamps = [
+        output_start + index * OUTPUT_PERIOD_NANOS for index in range(3, 5)
+    ]
+    production = {
+        STATION: legacy.ProductionStation(
+            timestamps=candidate_timestamps,
+            interval_by_timestamp={
+                timestamp: INTERVAL for timestamp in candidate_timestamps
+            },
+            channels={},
+            canonical={},
+            expected_candidate_samples=2,
+            reset_windows=[],
+        )
+    }
+    result = semantic_targets(
+        {"intervals": [{"interval_id": INTERVAL, "frames": [frame]}]},
+        {"stations": [{"station_id": STATION, "streams": [{"fdsn": FDSN}]}]},
+        production,
+    )
+    assert [value.output_index for value in result[FDSN]] == [3, 4]
+    assert list(
+        _valid_output_indices({"validity": {"valid_from_output_sample_index": 3}}, 5)
+    ) == [3, 4]
+    assert not list(
+        _valid_output_indices({"validity": {"valid_from_output_sample_index": None}}, 5)
+    )
+    with pytest.raises(StageTwoError, match="outside its values"):
+        _valid_output_indices({"validity": {"valid_from_output_sample_index": -1}}, 5)

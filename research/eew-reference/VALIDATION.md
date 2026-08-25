@@ -28,7 +28,7 @@ support that was not, and could not be, type-checked here.
 | `uv run --extra gate-a-stage-two ruff format --check .` | pass, 25 files |
 | `uv run --extra gate-a-stage-two ruff check .` | pass |
 | `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 23 files |
-| `uv run --extra gate-a-stage-two pytest` | pass, 191 tests |
+| `uv run --extra gate-a-stage-two pytest` | pass, 193 tests |
 | Double vector regeneration | byte-identical |
 
 Regeneration was confirmed two independent ways: the canonical hash reported by
@@ -203,7 +203,7 @@ evidence EXP-0008 exact-join lineage. It does not reinterpret or reuse the old
 private Stage-2 artifact. Its public implementation was validated without
 opening any private waveform or Stage-2 value.
 
-The 22 focused Python tests cover every registered pre-access case:
+The 24 focused Python tests cover every registered pre-access case:
 
 * exact, positive/negative within-precision, exact-boundary, one-nanosecond-
   outside, and half-period residual behavior;
@@ -217,6 +217,9 @@ The 22 focused Python tests cover every registered pre-access case:
 * exact frozen-registration validation, cross-stream isolation, typed source-
   timing failures, mapping completeness as a verdict precondition, and a
   compact-mapping evidence-size invariant that preserves artifact-cap headroom.
+* station-local candidate timestamp selection even when streams have disjoint
+  output grids, and exclusion of the frozen invalid warm-up prefix from the
+  semantic target set.
 
 The evaluator performs a header-only pass across all six streams before the
 first amplitude decode. It freezes a domain-separated plan hash, then verifies
@@ -246,9 +249,17 @@ separate completion-status audit returned its expected checkpoint exit because
 zero invalid or stale rows.
 
 This remains registered synthetic/fault-injection and component evidence only.
-No EXP-0009 scientific result exists until the public implementation is merged,
-an exact internal execution binding is separately frozen and merged, and the
-fresh no-clobber private run is executed without network access.
+The first exact-bound private attempt ended as an invalid engineering attempt
+before any metric or scientific verdict was emitted: the evaluator's pre-metric
+mapping invariant rejected a stream because semantic targets had been filtered
+against a stale station-local candidate set. No result or diagnostic artifact
+was created and no private value was inspected. The subsequent implementation
+audit also found that semantic targets included each channel's invalid warm-up
+prefix rather than its frozen valid suffix. Both defects now have direct
+regression coverage. The sealed production artifact from that attempt is not
+eligible for reuse; a scientific result requires a newly merged public commit,
+a separately merged replacement execution binding, and a completely fresh
+no-clobber private run without network access.
 
 ## 4. Known limitations and what was not verified
 
