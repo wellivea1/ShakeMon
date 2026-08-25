@@ -389,6 +389,56 @@ bundled-context verification, 28,107 deterministic fuzz-smoke cases, and
 repository/workflow/TOML checks. This is one Windows maintainer environment;
 hosted and independent-platform execution remain separate evidence.
 
+### 3.9 EXP-0011 bounded-target public contract
+
+ADR-0051 and EXP-0011 retain the terminal EXP-0010 result and every production,
+corpus, raw-record/source-sample, segment-topology, response-grid, natural-limit,
+edge, review, resource, and claim boundary. The sole registered change is a new
+finalized offline reference identity,
+`evalresp-composed-bounded-target/1`. It evaluates the complete ObsPy response
+and the independently designed fourth-order 0.5-20 Hz Butterworth target on the
+same `scipy.fft.next_fast_len(2 * native segment samples)` grid, composes the
+target and declared delay directly with the response denominator, makes no
+separate inverse, and refuses zero/non-finite non-DC response bins or a
+non-finite transfer. DC is zero; a present Nyquist bin must meet the registered
+relative reality tolerance before being made exactly real. The transformed
+segment then enters the unchanged causal 65-tap Hamming anti-alias stage.
+
+The public audit uses only project-authored impulse, step, passband multitone,
+low-transition, high-transition, and deterministic broadband signals for the
+registered `0/4`, `2/4`, and `4/6` root families. All 18 combined-target
+comparisons pass the frozen natural limits, with normalized RMSE from
+`0.00029768` through `0.00048906` and best lag zero. The old permanent-prefilter
+low-transition controls remain failed at normalized RMSE `0.13491-0.13493`.
+Deliberate 10% response-gain and target-gain mutations fail every family/signal
+comparison. Separate focused tests exercise ObsPy 1.5.0 evalresp for every root
+family, exact grid/DC/Nyquist handling, finite and no-clobber failures, and the
+unchanged record-aware processor seam.
+
+The committed artifact is
+`tests/fixtures/gate-a-bounded-target-reference/v1/reference.json`, 39,823
+bytes, file SHA-256
+`b6567b0d0c7e0e230ce758cee7b6c1feb7cb0b2ea982862eb5f49020d125ba10`,
+with deterministic summary SHA-256
+`cc827b8b383203f3142d63d206a66f1aded3fbfffb3dc7e3c5a6d3b588d3757c`.
+Rust checks that its shared production-output hashes are identical to the
+ADR-0050 cross-language source vectors; the existing Rust-generated EXP-0010
+fixture remains the record/sample and segment-topology gate. No provider or
+sealed private value was accessed. This is registered project-authored
+synthetic/fault-injection evidence, not the pending EXP-0011 natural-record
+verdict, physical authority, detector selection, latency, warning, or
+operational qualification.
+
+The complete local public gate passed with 1,402/1,402 Rust tests, 226/226
+locked Python tests, Rust/Python formatting and strict lint/type checks,
+doctests, all-feature rustdoc, dependency policy, the 22-case EarthScope
+libmseed differential, bundled-context verification, 28,107 deterministic
+fuzz-smoke cases, and repository/workflow/TOML checks. The completion audit
+returned its required nonzero continuation status with exactly 20 implemented,
+26 partial, 50 not-implemented, zero externally blocked, and zero stale rows.
+These are local Windows maintainer results; hosted and independent-platform
+execution remain separate evidence.
+
 ## 4. Known limitations and what was not verified
 
 * **The viewer was not executed in a browser during this validation.** The

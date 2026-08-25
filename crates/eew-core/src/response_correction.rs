@@ -2028,6 +2028,8 @@ mod tests {
         include_str!("../../../tests/fixtures/scipy-response-correction/v2/reference.json");
     const ADR0050_CONTRACT_AUDIT: &str =
         include_str!("../../../tests/fixtures/gate-a-contract-audit/v1/reference.json");
+    const EXP0011_TARGET_AUDIT: &str =
+        include_str!("../../../tests/fixtures/gate-a-bounded-target-reference/v1/reference.json");
 
     #[derive(Debug, Deserialize)]
     struct ReferenceCorpus {
@@ -3497,6 +3499,69 @@ mod tests {
             assert_close(actual.north, expected[1], 2.0e-12);
             assert_close(actual.east, expected[2], 2.0e-12);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn exp0011_target_audit_retains_the_rust_bound_production_lineage() -> Result<(), Box<dyn Error>>
+    {
+        let predecessor: serde_json::Value = serde_json::from_str(ADR0050_CONTRACT_AUDIT)?;
+        let successor: serde_json::Value = serde_json::from_str(EXP0011_TARGET_AUDIT)?;
+        assert_eq!(
+            successor["schema_version"],
+            "eew.exp0011-public-bounded-target-contract/1"
+        );
+        assert_eq!(
+            successor["audit_identity"],
+            "eew-reference/exp0011-public-bounded-target-audit/1"
+        );
+        assert_eq!(
+            successor["source_contracts"]["rust_stage_contract"]["schema_version"],
+            predecessor["schema_version"]
+        );
+        assert_eq!(
+            successor["source_contracts"]["rust_stage_contract"]["audit_identity"],
+            predecessor["audit_identity"]
+        );
+        assert_eq!(
+            successor["source_contracts"]["rust_stage_contract"]["deterministic_summary_sha256"],
+            predecessor["deterministic_summary_sha256"]
+        );
+
+        let predecessor_families = predecessor["families"]
+            .as_array()
+            .ok_or("ADR-0050 families are not an array")?;
+        let successor_families = successor["families"]
+            .as_array()
+            .ok_or("EXP-0011 families are not an array")?;
+        assert_eq!(successor_families.len(), 3);
+        for successor_family in successor_families {
+            let family = successor_family["family"]
+                .as_str()
+                .ok_or("EXP-0011 family identity is not text")?;
+            let predecessor_family = predecessor_families
+                .iter()
+                .find(|candidate| candidate["family"] == family)
+                .ok_or_else(|| format!("ADR-0050 omits family {family}"))?;
+            for (successor_signal, predecessor_signal) in [
+                ("passband_multitone", "passband"),
+                ("low_transition", "low_transition"),
+                ("high_transition", "high_transition"),
+                ("deterministic_broadband", "broadband"),
+            ] {
+                assert_eq!(
+                    successor_family["cases"][successor_signal]["rust_bound_production_output_sha256"],
+                    predecessor_family["cases"][predecessor_signal]["production_output_sha256"],
+                    "{family} {successor_signal} lost its Rust-bound source vector"
+                );
+            }
+        }
+        assert_eq!(
+            successor["aggregate"]["all_combined_target_comparisons_pass"],
+            true
+        );
+        assert_eq!(successor["aggregate"]["rust_stage_contract_bound"], true);
+        assert_eq!(successor["aggregate"]["scientific_gate_result"], false);
         Ok(())
     }
 

@@ -1,0 +1,989 @@
+{
+  "aggregate": {
+    "all_combined_target_comparisons_pass": true,
+    "all_old_prefilter_low_transition_controls_fail": true,
+    "all_registered_root_families_covered": true,
+    "all_required_signals_covered": true,
+    "all_response_mutation_controls_fail": true,
+    "all_target_mutation_controls_fail": true,
+    "comparison_count": 18,
+    "family_count": 3,
+    "private_exp0010_or_exp0011_values_used": false,
+    "record_sample_contract_bound": true,
+    "rust_stage_contract_bound": true,
+    "scientific_gate_result": false,
+    "signal_count": 6
+  },
+  "audit_identity": "eew-reference/exp0011-public-bounded-target-audit/1",
+  "claim_limits": {
+    "captured_or_modeled_latency": false,
+    "detector_or_picker_selection": false,
+    "detector_threshold_tuning": false,
+    "operational_qualification": false,
+    "production_authority_proven": false,
+    "protected_comparison": false,
+    "reference_authority_proven": false,
+    "warning_capability": false,
+    "warning_time": false
+  },
+  "deterministic_summary_sha256": "cc827b8b383203f3142d63d206a66f1aded3fbfffb3dc7e3c5a6d3b588d3757c",
+  "evidence_class": "registered_project_authored_synthetic_fault_injection",
+  "families": [
+    {
+      "cases": {
+        "deterministic_broadband": {
+          "bounded_target_reference_sha256": "b3b14df1d31b4161ca368e429ebd6abe041afefdf6ac778c387a9982db20ff22",
+          "physical_signal_sha256": "b51afdd2dac42c28a4241d098e4c9ac0ae95cdd51bf260ba751898df29529e6d",
+          "raw_signal_sha256": "d137a39fe21e2a8dcc3c142c6c08ba3765953e024183ef9b0554658cde96b5c6",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9998796429836738,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0004890508026929565,
+            "rms_ratio": 1.0000128478651813,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999998804987261
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0998676072820415,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10001544698822186,
+            "rms_ratio": 1.1000141326517,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.999999880498726
+          },
+          "rust_bound_production_output_sha256": "e07370863c93b5696aa993425f5a255b2cab17f1a0d0dcf5d551d6dab4e658ea",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9089814936215215,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09089860620545105,
+            "rms_ratio": 0.9091025889683466,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998804987255
+          }
+        },
+        "high_transition": {
+          "bounded_target_reference_sha256": "e241be14c3fea745d7f86d3e5f5254ecc99320fdeb1c614d9fabb2b9fa6d444f",
+          "physical_signal_sha256": "54ec5e66a18e4468832a19d08930d6b670dfd3c36b2f59ef79c9122fdaad951d",
+          "raw_signal_sha256": "b5b6f59662cd0cc5ee58b5a78d1b100edb531b766f162e993a6ba95ec675120f",
+          "registered_comparison": {
+            "absolute_peak_ratio": 1.0000782519854714,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0002991513898429665,
+            "rms_ratio": 1.0000529225478405,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999566569135
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.1000860771840186,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10005869132325247,
+            "rms_ratio": 1.1000582148026246,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999566569168
+          },
+          "rust_bound_production_output_sha256": "9e5431707cec7cc231a96c8a0e8a3aed8eb80b2c51f65162e6ec4086dc3b6db5",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9091620472595194,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.0908614131842345,
+            "rms_ratio": 0.9091390204980367,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999566569149
+          }
+        },
+        "impulse": {
+          "bounded_target_reference_sha256": "2f4d96cc2792c2401f2bc235a7bbcb4c2ee8968d9d5b643648a59b38169c97fc",
+          "physical_signal_sha256": "65ea24c6265572991e5c804b4adb6163fdb32300d58d3b8360bd0a13cc5166da",
+          "raw_signal_sha256": "c05e986229eaabf67f7801ca222f2e082d3fcc1f1f9e6eb3f70f6b24add0efec",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9998923020040658,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.00047888458013768806,
+            "rms_ratio": 1.00001145291214,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999998854016768
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0998815322044726,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10001385863261474,
+            "rms_ratio": 1.100012598203354,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998854016767
+          },
+          "rust_bound_production_output_sha256": "985b865826311d8d6d11699823f36e58394cccdf1effdc8bccc59466cd9e6448",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9089930018218779,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09089982529118067,
+            "rms_ratio": 0.909101320829218,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998854016764
+          }
+        },
+        "low_transition": {
+          "bounded_target_reference_sha256": "ad58321b01a7cd2a53b86672e04ccf9ccaa22dd838583b0541331df01684e7f0",
+          "old_permanent_prefilter_comparison": {
+            "absolute_peak_ratio": 1.1295139569709596,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "absolute_peak_ratio",
+              "zero_lag_pearson"
+            ],
+            "normalized_rmse": 0.13492471206881487,
+            "rms_ratio": 1.0151118752860777,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9911456512381351
+          },
+          "physical_signal_sha256": "d083b5ae345030716ae6343605ac873a4f3f914128c9c64ed38a99035180bcdc",
+          "raw_signal_sha256": "f63d4f7b28326182df90c173f31f4ad29a7bf61554a07800c8dd121f150ae7d2",
+          "registered_comparison": {
+            "absolute_peak_ratio": 1.0000070469479605,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.00029767918158466453,
+            "rms_ratio": 1.0000405574184046,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999565177683
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.1000077516427569,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.1000450912697526,
+            "rms_ratio": 1.100044613160245,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.999999956517767
+          },
+          "rust_bound_production_output_sha256": "7836490e86affcead3f5f292eafdc3a191e9d21d5f451501efbdf5982e03813b",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9090973154072368,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09087265554406827,
+            "rms_ratio": 0.9091277794712768,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999565177673
+          }
+        },
+        "passband_multitone": {
+          "bounded_target_reference_sha256": "057806ee72f49fdf4b251cc98117480d1f57bfc93d5115de9dd367a6bf7a681b",
+          "physical_signal_sha256": "108e6384728f977b19bce59c562a6e693716448887ea5ffcfd4ff69be6de7180",
+          "raw_signal_sha256": "15b0f5032eddd09b2b96ebf1743f9934f3f6482c6bf3c670ea6f7881bcf3f24c",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9998621409089471,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0003233982888984801,
+            "rms_ratio": 0.9998721099020558,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999558790696
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.099848354999842,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09985980684288037,
+            "rms_ratio": 1.0998593208922616,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999558790692
+          },
+          "rust_bound_production_output_sha256": "ad76439f2a76ef6f1b4c2284459266e8c3bfdf04024060c6cd6ac959f115139e",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9089655826444972,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09102579522283882,
+            "rms_ratio": 0.9089746453655052,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.99999995587907
+          }
+        },
+        "step": {
+          "bounded_target_reference_sha256": "f2383fb0f7b1f094f2927ae1ba176f2d3bedb6aee8cbb9f3b8c0b6f89ce2a094",
+          "physical_signal_sha256": "0baa687741490446db5d72d96e2bb0fa25ccf20adeaa4d2fb0d3707dcfd436ae",
+          "raw_signal_sha256": "58e88d314ea421b35b76cc1ef7fa4bda02b9a395a3c3f5f1ef75c20247cb5576",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9999949206502312,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.000321609307655657,
+            "rms_ratio": 0.9998539123148092,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999589485316
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0999944127188264,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09983975577133943,
+            "rms_ratio": 1.0998393035455054,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999589485282
+          },
+          "rust_bound_production_output_sha256": "4e2dabad208cafb2b6730fabff8f0a332c937ad18a049a5c8df8453c0318426a",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9090862915002101,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.0910423077506315,
+            "rms_ratio": 0.908958102104372,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999589485342
+          }
+        }
+      },
+      "family": "0/4",
+      "fine_validation": {
+        "delay_spread_seconds": 0.00021110032746221585,
+        "maximum_magnitude_error": 0.001283347632990317,
+        "mean_delay_seconds": 0.06999929658778109,
+        "residual_fir_maximum_gain": 0.9998225600894416,
+        "rms_magnitude_error": 0.00028267887415249086
+      },
+      "selected_ridge_exponent": 22,
+      "selected_tap_count": 17
+    },
+    {
+      "cases": {
+        "deterministic_broadband": {
+          "bounded_target_reference_sha256": "0f58824e53d7bd0bfa94731f9902f7d80d55b068d8c0f9c19e73ac0619d43663",
+          "physical_signal_sha256": "b51afdd2dac42c28a4241d098e4c9ac0ae95cdd51bf260ba751898df29529e6d",
+          "raw_signal_sha256": "0f1f4b324301215b91e0494c0ebd7a84fdef5bf90397ccdc23d225953614b347",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.999871826204906,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0004569744818943437,
+            "rms_ratio": 1.0000109980248788,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999998956487884
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0998590088253968,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10001324555789311,
+            "rms_ratio": 1.1000120978273669,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998956487881
+          },
+          "rust_bound_production_output_sha256": "6b90b1bf7dcca385f8e55f309237a3679becf8ee67faef49ae98c6e1fbd7bcce",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9089743874590053,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09090013633704681,
+            "rms_ratio": 0.9091009072953443,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998956487894
+          }
+        },
+        "high_transition": {
+          "bounded_target_reference_sha256": "d236195f36b893d32f98565ed210c275b808b384321698a5a7606a817d12f325",
+          "physical_signal_sha256": "54ec5e66a18e4468832a19d08930d6b670dfd3c36b2f59ef79c9122fdaad951d",
+          "raw_signal_sha256": "0cca1cb470be93e528c30076c308a2bc1ecd4cea2345b9d22ef2629e4f484d72",
+          "registered_comparison": {
+            "absolute_peak_ratio": 1.000095409084832,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0003407162703260723,
+            "rms_ratio": 1.000083573384884,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.999999945453026
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.1001049499933155,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10009253023730211,
+            "rms_ratio": 1.1000919307233725,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999454530253
+          },
+          "rust_bound_production_output_sha256": "ab3b0f03c5633b0c6940b73a8198177ab7087f734fe791306fd0c39a257e6a9d",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9091776446225744,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09083366107462822,
+            "rms_ratio": 0.909166884895349,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999454530264
+          }
+        },
+        "impulse": {
+          "bounded_target_reference_sha256": "af0badf2b08b7d9968bc6832dfc9eaf7b6f87e1f143a5bd7d991444949aba9b4",
+          "physical_signal_sha256": "65ea24c6265572991e5c804b4adb6163fdb32300d58d3b8360bd0a13cc5166da",
+          "raw_signal_sha256": "56effe1ff710eb44ea2cd74ceca304c2e9817f03be9cb1d21cdd88a898c5f81d",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9999198749236159,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.00045423166486721893,
+            "rms_ratio": 1.0000095004833953,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999998968829062
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0999118624159776,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.1000115847055801,
+            "rms_ratio": 1.1000104505317347,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998968829069
+          },
+          "rust_bound_production_output_sha256": "4dcb7854dad62e951baac7c6664c8daa536daf26454df9038e94e27a0fe565bd",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9090180681123781,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09090148537886159,
+            "rms_ratio": 0.9090995458939958,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998968829066
+          }
+        },
+        "low_transition": {
+          "bounded_target_reference_sha256": "ce621b4c8106ea9c2aa917f2af073e15a5d6827115fd7af850afac39f6ba0943",
+          "old_permanent_prefilter_comparison": {
+            "absolute_peak_ratio": 1.1295341554077425,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "absolute_peak_ratio",
+              "zero_lag_pearson"
+            ],
+            "normalized_rmse": 0.13491314110381591,
+            "rms_ratio": 1.0151399405536126,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9911478520721336
+          },
+          "physical_signal_sha256": "d083b5ae345030716ae6343605ac873a4f3f914128c9c64ed38a99035180bcdc",
+          "raw_signal_sha256": "39aaea55e20109777455057e03317fae9ebd94a1ce8118666f89f7cd81dac7ac",
+          "registered_comparison": {
+            "absolute_peak_ratio": 1.0000249465269522,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0003420985120326517,
+            "rms_ratio": 1.000068206008181,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999438141651
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.1000274411796476,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10007564423003976,
+            "rms_ratio": 1.1000750266089991,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999438141655
+          },
+          "rust_bound_production_output_sha256": "acd18a0dba3be15d78f56161766a9b04810a8092af0510628bc873a427a134dd",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9091135877517746,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.0908476477255391,
+            "rms_ratio": 0.9091529145528917,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.999999943814167
+          }
+        },
+        "passband_multitone": {
+          "bounded_target_reference_sha256": "2deee22d60a70fa7c116916f36b72ac365aea155e18c8e53f20e5f1a58f32b0d",
+          "physical_signal_sha256": "108e6384728f977b19bce59c562a6e693716448887ea5ffcfd4ff69be6de7180",
+          "raw_signal_sha256": "b3b284e2111ece4c99a09e5bf92611bb71b1abcae930d673b0148f8640270dc7",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9998521254895547,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0003725493955421229,
+            "rms_ratio": 0.9998591983724394,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999405076463
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0998373380385102,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09984577354627908,
+            "rms_ratio": 1.0998451182096836,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.999999940507647
+          },
+          "rust_bound_production_output_sha256": "65ede852f7502a35b18f7ef81b7ef0848da385e418cddd09cff05e96806bb8bc",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.908956477717777,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09103768639015618,
+            "rms_ratio": 0.9089629076113084,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999405076482
+          }
+        },
+        "step": {
+          "bounded_target_reference_sha256": "2f6e67616abcdeed0ed3bf2efa995602d35ce42708bd85ed1de1423bad5ac1ed",
+          "physical_signal_sha256": "0baa687741490446db5d72d96e2bb0fa25ccf20adeaa4d2fb0d3707dcfd436ae",
+          "raw_signal_sha256": "793bb23da01f0f91c06f7490e3f163f12d7a238013a1e5f553a8a0c01723e9db",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9999880860742983,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.00037583495844494545,
+            "rms_ratio": 0.9998230473996502,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999450204239
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0999868946817286,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09980595798535852,
+            "rms_ratio": 1.0998053521396154,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999450204247
+          },
+          "rust_bound_production_output_sha256": "bf3540095a51ec9e94f265f4ad52a671cc760409ed91477d411b658d548beafd",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9090800782493621,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09107050563523449,
+            "rms_ratio": 0.9089300430905909,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999450204243
+          }
+        }
+      },
+      "family": "2/4",
+      "fine_validation": {
+        "delay_spread_seconds": 0.00020069922486214142,
+        "maximum_magnitude_error": 0.0010849528231993144,
+        "mean_delay_seconds": 0.0699987318113561,
+        "residual_fir_maximum_gain": 1.028441959314791,
+        "rms_magnitude_error": 0.0002738466260807462
+      },
+      "selected_ridge_exponent": 22,
+      "selected_tap_count": 17
+    },
+    {
+      "cases": {
+        "deterministic_broadband": {
+          "bounded_target_reference_sha256": "ec1f44090278a3232de3d69a8ad4036250118c2ca74a22889bcc137d5c14f8fd",
+          "physical_signal_sha256": "b51afdd2dac42c28a4241d098e4c9ac0ae95cdd51bf260ba751898df29529e6d",
+          "raw_signal_sha256": "34333eee60df0ed9a8cd319775927c0f1cde8fc4ba3016c3c32d78527532f4a2",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9998718266604169,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0004569754894224367,
+            "rms_ratio": 1.0000109981047616,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999998956483283
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0998590093264586,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10001324565081711,
+            "rms_ratio": 1.1000120979152377,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998956483281
+          },
+          "rust_bound_production_output_sha256": "d6bb665dd0e3b34b978d57f143e1ceda27a65e065ca3fe31fce85baaa109157f",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.908974387873106,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09090013626902303,
+            "rms_ratio": 0.909100907367965,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998956483285
+          }
+        },
+        "high_transition": {
+          "bounded_target_reference_sha256": "a6de69d3c3021162d1f97442d6b5dbc0f61651c23948c0f0d0def3f45fc0f7b3",
+          "physical_signal_sha256": "54ec5e66a18e4468832a19d08930d6b670dfd3c36b2f59ef79c9122fdaad951d",
+          "raw_signal_sha256": "580b1b2e110a4448808e75053e2364cb3337e8857b1c7d682d71909f3f6375f4",
+          "registered_comparison": {
+            "absolute_peak_ratio": 1.0000954084103157,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0003407156104068306,
+            "rms_ratio": 1.0000835726968664,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.999999945453192
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.1001049492513475,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.100092529478648,
+            "rms_ratio": 1.100091929966553,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999454531926
+          },
+          "rust_bound_production_output_sha256": "079c6db2e019cc4dd8686ca68858e98c52b2739631d4e40d58c0170b4dcf494e",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9091776440093777,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09083366169842007,
+            "rms_ratio": 0.9091668842698785,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999454531913
+          }
+        },
+        "impulse": {
+          "bounded_target_reference_sha256": "af0badf2b08b7d9968bc6832dfc9eaf7b6f87e1f143a5bd7d991444949aba9b4",
+          "physical_signal_sha256": "65ea24c6265572991e5c804b4adb6163fdb32300d58d3b8360bd0a13cc5166da",
+          "raw_signal_sha256": "b3e51ac65bdcbfd3185fe5e657819e7602456fbcf10a93c238aecb1c6a15b51b",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9999198745964877,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.0004542326571984238,
+            "rms_ratio": 1.0000095005589824,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999998968824564
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0999118620561363,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10001158479367449,
+            "rms_ratio": 1.1000104506148807,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998968824566
+          },
+          "rust_bound_production_output_sha256": "bd55736d116c9fb0e067dc21eeecc58c184771ef38b088b2776dd8cfb744aaac",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9090180678149887,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09090148531464771,
+            "rms_ratio": 0.9090995459627113,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999998968824563
+          }
+        },
+        "low_transition": {
+          "bounded_target_reference_sha256": "fffad500fc7f276dc8b11eed278263bd5242c946958f1bc858cf0727c2b9f578",
+          "old_permanent_prefilter_comparison": {
+            "absolute_peak_ratio": 1.1295341550055398,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "absolute_peak_ratio",
+              "zero_lag_pearson"
+            ],
+            "normalized_rmse": 0.13491314129316467,
+            "rms_ratio": 1.015139939910963,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9911478520317812
+          },
+          "physical_signal_sha256": "d083b5ae345030716ae6343605ac873a4f3f914128c9c64ed38a99035180bcdc",
+          "raw_signal_sha256": "6c032a46b8aa3aa1bf5006f3dc7157df6096f3ef2e89d87d31f8ee789015d5d9",
+          "registered_comparison": {
+            "absolute_peak_ratio": 1.0000249461406947,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.00034209780506821064,
+            "rms_ratio": 1.0000682053750787,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999438143637
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.100027440754764,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.10007564353144793,
+            "rms_ratio": 1.1000750259125867,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999438143643
+          },
+          "rust_bound_production_output_sha256": "7dd5c45306df209cc4e00dc21781446b7b996c3e6e88ff6039acc7962056c066",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9091135874006315,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09084764829909499,
+            "rms_ratio": 0.9091529139773441,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999438143644
+          }
+        },
+        "passband_multitone": {
+          "bounded_target_reference_sha256": "827a5c21eff14f76eb9e22bac1749aeb8c4b682b019da0161e36204ba06bd6c7",
+          "physical_signal_sha256": "108e6384728f977b19bce59c562a6e693716448887ea5ffcfd4ff69be6de7180",
+          "raw_signal_sha256": "c5b140d147b307997d957a72568cd05afbeef546bfab1eb6f74d67f4b37207a0",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9998521253883729,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.00037254831578490435,
+            "rms_ratio": 0.9998591983833898,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999405080467
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.09983733792721,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.0998457735539095,
+            "rms_ratio": 1.0998451182217288,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999405080467
+          },
+          "rust_bound_production_output_sha256": "6aa202bd66f99d806afb793e463bc016b9ae2368d17582ac5c0763c5f875e2ff",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9089564776257935,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.0910376863761999,
+            "rms_ratio": 0.9089629076212633,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999405080472
+          }
+        },
+        "step": {
+          "bounded_target_reference_sha256": "a693ddbd3044d871f6273fd3a274de44f6cb21ad1053571eba511e768e9f90eb",
+          "physical_signal_sha256": "0baa687741490446db5d72d96e2bb0fa25ccf20adeaa4d2fb0d3707dcfd436ae",
+          "raw_signal_sha256": "fb47ce0f26de59ccd375ebd4dbd2f3ba59abfbe3e2689620e71115ddc8171d99",
+          "registered_comparison": {
+            "absolute_peak_ratio": 0.9999880861143765,
+            "best_lag": 0,
+            "failures": [],
+            "normalized_rmse": 0.00037583371412446963,
+            "rms_ratio": 0.9998230477635971,
+            "samples": 48000,
+            "verdict": "pass",
+            "zero_lag_pearson": 0.9999999450208279
+          },
+          "response_gain_mutation_comparison": {
+            "absolute_peak_ratio": 1.0999868947258145,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09980595838125329,
+            "rms_ratio": 1.0998053525399567,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.999999945020828
+          },
+          "rust_bound_production_output_sha256": "6f2e854229327a2023f2f55e64f8c47942a6607f8282d9043bf65bb0bc118ad7",
+          "target_gain_mutation_comparison": {
+            "absolute_peak_ratio": 0.9090800782857967,
+            "best_lag": 0,
+            "failures": [
+              "normalized_rmse",
+              "rms_ratio",
+              "absolute_peak_ratio"
+            ],
+            "normalized_rmse": 0.09107050530035021,
+            "rms_ratio": 0.9089300434214518,
+            "samples": 48000,
+            "verdict": "fail",
+            "zero_lag_pearson": 0.9999999450208278
+          }
+        }
+      },
+      "family": "4/6",
+      "fine_validation": {
+        "delay_spread_seconds": 0.00020070005868486063,
+        "maximum_magnitude_error": 0.001084958611973219,
+        "mean_delay_seconds": 0.06999873178707658,
+        "residual_fir_maximum_gain": 1.0284419582664595,
+        "rms_magnitude_error": 0.00027384688677617577
+      },
+      "selected_ridge_exponent": 22,
+      "selected_tap_count": 17
+    }
+  ],
+  "frozen_natural_limits": {
+    "absolute_peak_ratio": [
+      0.95,
+      1.05
+    ],
+    "best_lag": 0,
+    "normalized_rmse_maximum": 0.02,
+    "rms_ratio": [
+      0.98,
+      1.02
+    ],
+    "zero_lag_pearson_minimum": 0.995
+  },
+  "inherited_stage_boundaries": {
+    "bound_by_source_fixture_and_rust_test": true,
+    "causal_anti_alias_and_decimation": true,
+    "gap_and_overlap_reset": true,
+    "oblique_orientation": true,
+    "transport_boundary_state_preservation": true,
+    "warmup_and_resampling_validity": true
+  },
+  "processing_contract": {
+    "anti_alias_cutoff_hz": 20.0,
+    "anti_alias_identity": "scipy.signal.firwin+lfilter/1.18.0",
+    "anti_alias_taps": 65,
+    "anti_alias_window": "hamming",
+    "combined_transfer_dc": 0,
+    "decimation_identity": "causal_100_to_50_semantic_index_factor_two/1",
+    "evalresp_identity": "ObsPy-1.5.0-Response.get_evalresp_response/1",
+    "fft_identity": "scipy.fft.next_fast_len_of_twice_native_segment_then_numpy_rfft_irfft/1",
+    "fft_padding_minimum_factor": 2,
+    "finalized_noncausal_reference": true,
+    "frequency_taper": false,
+    "identity": "evalresp-composed-bounded-target/1",
+    "nyquist_imaginary_relative_tolerance": 1e-12,
+    "pre_filt_hz": null,
+    "production_runtime_fallback": false,
+    "target_design_identity": "scipy.signal.butter+sosfreqz/1.18.0",
+    "target_high_pass_hz": 0.5,
+    "target_high_pass_order": 4,
+    "target_low_pass_hz": 20.0,
+    "target_low_pass_order": 4,
+    "time_taper": false,
+    "water_level": null,
+    "zero_mean": false
+  },
+  "qualification": "project-authored public combined-transfer, Rust-bound production, and record/sample contract evidence only; not a provider natural-record, detector, latency, warning, or operational result",
+  "runtime": {
+    "network_access_used": false,
+    "numpy": "2.5.2",
+    "obspy": "1.5.0",
+    "python": "3.14",
+    "scipy": "1.18.0"
+  },
+  "schema_version": "eew.exp0011-public-bounded-target-contract/1",
+  "signals": [
+    "impulse",
+    "step",
+    "passband_multitone",
+    "low_transition",
+    "high_transition",
+    "deterministic_broadband"
+  ],
+  "source_contracts": {
+    "record_sample_contract": {
+      "alignment_identity": "raw-record-content-sample-projection/1",
+      "candidate_target_count": 60,
+      "evaluator_identity": "eew-reference/exp0010-public-cross-language-evaluator/1",
+      "generator_identity": "eew-core/exp0010-public-cross-language-fixture/1",
+      "provider_data": false,
+      "segment_identity": "record-aware-precision-bounded-uninterrupted-segment/1"
+    },
+    "rust_stage_contract": {
+      "audit_identity": "eew-reference/adr0050-public-stage-contract-audit/1",
+      "deterministic_summary_sha256": "a8ae3bd3b6bd45189f29c4765bbc3ef981db34d506a2cd9f48edba45cebcf261",
+      "rust_binding_test": "response_correction::tests::adr0050_public_contract_vectors_bind_every_registered_rust_family",
+      "schema_version": "eew.adr0050-natural-signal-contract-audit/1",
+      "serialized_sha256": "4e6555f8d2b819baeffbe7db1cab1d425b6b3465d94ebb9575c5ebc18a830a7c"
+    }
+  }
+}

@@ -463,6 +463,27 @@ Removing that extra taper makes every family pass with normalized RMSE below
 either implementation is physically authoritative, an explanation of any
 private value, a Gate-A pass, or operational evidence.
 
+ADR-0051 therefore registers EXP-0011 as a distinct finalized offline oracle,
+without changing production or reopening any prior result. The oracle composes
+the independently evaluated complete ObsPy response, the fourth-order
+0.5-20 Hz Butterworth target, and the declared residual delay into one bounded
+frequency-domain transfer on a frozen padded FFT grid. It never materializes an
+unconstrained inverse and uses no water level, response prefilter, mean removal,
+time taper, production coefficient, or production value. The unchanged causal
+65-tap anti-alias stage follows the finalized transform; raw-record/sample
+identity, segment state, response grids, natural limits, and review rules remain
+those of EXP-0010.
+
+The public EXP-0011 audit exercises the actual new Python processor across all
+three registered root families and six project-authored signal classes. All
+eighteen bounded-target comparisons pass the frozen waveform limits with
+normalized RMSE below 0.00050. The old-prefilter low-transition controls remain
+failed near 0.135, and deliberate response-gain and target-gain mutations fail
+for every family and signal. A Rust test binds the shared production hashes to
+the prior cross-language vectors. This remains synthetic/component evidence,
+not a provider-data Gate-A result, physical-authority decision, detector result,
+latency result, warning claim, or production dependency.
+
 `--resample-hz` is optional and requires `--correct-response`; response
 correction in turn requires the complete explicit passband configuration.
 There is no resampling default. The first boundary accepts only corrected,
