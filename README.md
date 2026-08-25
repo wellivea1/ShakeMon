@@ -467,12 +467,20 @@ ADR-0051 therefore registers EXP-0011 as a distinct finalized offline oracle,
 without changing production or reopening any prior result. The oracle composes
 the independently evaluated complete ObsPy response, the fourth-order
 0.5-20 Hz Butterworth target, and the declared residual delay into one bounded
-frequency-domain transfer on a frozen padded FFT grid. It never materializes an
-unconstrained inverse and uses no water level, response prefilter, mean removal,
-time taper, production coefficient, or production value. The unchanged causal
-65-tap anti-alias stage follows the finalized transform; raw-record/sample
-identity, segment state, response grids, natural limits, and review rules remain
-those of EXP-0010.
+frequency-domain transfer on the first even default SciPy next-fast grid at or
+above twice the segment length. It never materializes an unconstrained inverse
+and uses no water level, response prefilter, mean removal, time taper,
+production coefficient, or production value. The unchanged causal 65-tap
+anti-alias stage follows the finalized transform; raw-record/sample identity,
+segment state, response grids, natural limits, and review rules remain those of
+EXP-0010.
+
+The even-length rule is an additive, public-reproducible correction. At 257
+samples the default next-fast length is odd 525; ObsPy evalresp includes 50 Hz,
+while NumPy's odd RFFT grid ends at 49.904761904761905 Hz. The corrected rule
+selects even length 528 so response, target, and waveform spectra have one exact
+grid and a real Nyquist bin. The original v1 fixture remains reproducible; v2
+binds the correction and all prior readers remain available.
 
 The public EXP-0011 audit exercises the actual new Python processor across all
 three registered root families and six project-authored signal classes. All

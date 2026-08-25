@@ -40,6 +40,12 @@ REGISTRATION_SCHEMA: Final = "eew.exp0011-bounded-target-reference-registration/
 REGISTRATION_SHA256: Final = (
     "08a086b47fd3700e5dfaf676796dc645a66349bde08b9b0413b412655e47f338"
 )
+REGISTRATION_CORRECTION_SCHEMA: Final = (
+    "eew.exp0011-bounded-target-reference-registration-correction/1"
+)
+REGISTRATION_CORRECTION_SHA256: Final = (
+    "999154881a155fde430fa93be71df0952857c5c495c1acd66cd295e436306e17"
+)
 EXP0010_REGISTRATION_SHA256: Final = (
     "696d15cdc04d4210573bfd783e6eff3d6c61153b2c77694b15de837ccef4b260"
 )
@@ -48,8 +54,11 @@ EXP0010_CORRECTION_SHA256: Final = (
 )
 RESULT_HASH_DOMAIN: Final = b"eew-gate-a-exp0011-bounded-target-evaluation-v1\0"
 REFERENCE_IDENTITY: Final = "evalresp-composed-bounded-target/1"
-FFT_IDENTITY: Final = (
+ORIGINAL_FFT_IDENTITY: Final = (
     "scipy.fft.next_fast_len_of_twice_native_segment_then_numpy_rfft_irfft/1"
+)
+FFT_IDENTITY: Final = (
+    "scipy.fft.first-even-next-fast-len-at-or-above-twice-native-segment/2"
 )
 EVALRESP_IDENTITY: Final = "ObsPy-1.5.0-Response.get_evalresp_response/1"
 TARGET_DESIGN_IDENTITY: Final = "scipy.signal.butter+sosfreqz/1.18.0"
@@ -79,6 +88,22 @@ def _require_runtime() -> None:
         raise StageTwoError(
             f"EXP-0011 requires runtime {expected}, observed {observed}"
         )
+
+
+def _even_next_fast_len(native_samples: int) -> int:
+    """Return the first even default SciPy fast length at least twice ``n``."""
+    if native_samples <= 0 or native_samples > sys.maxsize // 2:
+        raise StageTwoError("EXP-0011 native segment length is outside its bound")
+    minimum = 2 * native_samples
+    while True:
+        candidate = int(fft.next_fast_len(minimum))
+        if candidate < minimum:
+            raise StageTwoError("SciPy next-fast length is below its requested minimum")
+        if candidate % 2 == 0:
+            return candidate
+        if candidate >= sys.maxsize:
+            raise StageTwoError("EXP-0011 even next-fast length overflows")
+        minimum = candidate + 1
 
 
 def _target_sections() -> tuple[FloatArray, FloatArray]:
@@ -126,8 +151,8 @@ def _combined_transfer(
     """Compose the exact registered target with one complete evalresp grid."""
     if sample_interval_seconds != 1.0 / SAMPLE_RATE_HZ:
         raise StageTwoError("EXP-0011 reference segment is not exactly 100 Hz")
-    if nfft <= 0:
-        raise StageTwoError("EXP-0011 reference FFT length must be positive")
+    if nfft <= 0 or nfft % 2 != 0:
+        raise StageTwoError("EXP-0011 reference FFT length must be positive and even")
     if output_unit not in {"ACC", "VEL"}:
         raise StageTwoError("EXP-0011 reference output unit is unsupported")
     if not math.isfinite(residual_delay_seconds):
@@ -185,16 +210,15 @@ def _combined_transfer(
     if not np.isfinite(transfer.real).all() or not np.isfinite(transfer.imag).all():
         raise StageTwoError("EXP-0011 combined transfer is non-finite")
 
-    if nfft % 2 == 0:
-        nyquist = transfer[-1]
-        nyquist_scale = max(float(np.max(np.abs(transfer))), np.finfo(np.float64).tiny)
-        if abs(float(nyquist.imag)) > (
-            NYQUIST_IMAGINARY_RELATIVE_TOLERANCE * nyquist_scale
-        ):
-            raise StageTwoError(
-                "EXP-0011 combined transfer violates Nyquist reality tolerance"
-            )
-        transfer[-1] = complex(float(nyquist.real), 0.0)
+    nyquist = transfer[-1]
+    nyquist_scale = max(float(np.max(np.abs(transfer))), np.finfo(np.float64).tiny)
+    if abs(float(nyquist.imag)) > (
+        NYQUIST_IMAGINARY_RELATIVE_TOLERANCE * nyquist_scale
+    ):
+        raise StageTwoError(
+            "EXP-0011 combined transfer violates Nyquist reality tolerance"
+        )
+    transfer[-1] = complex(float(nyquist.real), 0.0)
     return transfer, frequency_values, [str(item.message) for item in caught]
 
 
@@ -212,7 +236,7 @@ def process_reference_trace(
     if sample_interval != 1.0 / SAMPLE_RATE_HZ:
         raise StageTwoError("EXP-0011 raw reference segment is not exactly 100 Hz")
     response = inventory.get_response(work.id, work.stats.starttime)
-    nfft = int(fft.next_fast_len(2 * int(values.size)))
+    nfft = _even_next_fast_len(int(values.size))
     if nfft < 2 * values.size:
         raise StageTwoError("EXP-0011 FFT padding is below the registered minimum")
     transfer, _, processing_warnings = _combined_transfer(
@@ -229,8 +253,7 @@ def process_reference_trace(
         or not np.isfinite(corrected_spectrum.imag).all()
     ):
         raise StageTwoError("EXP-0011 corrected spectrum is non-finite")
-    if nfft % 2 == 0:
-        corrected_spectrum[-1] = complex(float(corrected_spectrum[-1].real), 0.0)
+    corrected_spectrum[-1] = complex(float(corrected_spectrum[-1].real), 0.0)
     corrected = np.asarray(
         np.fft.irfft(corrected_spectrum, n=nfft)[: values.size],
         dtype=np.float64,
@@ -250,6 +273,7 @@ def processing_contract() -> JsonObject:
         "identity": REFERENCE_IDENTITY,
         "fft_identity": FFT_IDENTITY,
         "fft_padding_minimum_factor": 2,
+        "fft_length_even_required": True,
         "evalresp_identity": EVALRESP_IDENTITY,
         "target_high_pass_order": FILTER_ORDER,
         "target_high_pass_hz": HIGH_PASS_HZ,
@@ -346,7 +370,7 @@ def validate_registration(registration: JsonObject) -> None:
         },
         "input": "exact_record_aware_uninterrupted_raw_count_segment",
         "output_unit_by_station": {"GSC": "ACC", "PASC": "VEL"},
-        "fft_identity": FFT_IDENTITY,
+        "fft_identity": ORIGINAL_FFT_IDENTITY,
         "fft_padding_minimum_factor": 2,
         "evalresp_identity": EVALRESP_IDENTITY,
         "target_high_pass_order": FILTER_ORDER,
@@ -485,6 +509,148 @@ def validate_registration(registration: JsonObject) -> None:
     )
 
 
+def validate_registration_correction(correction: JsonObject) -> None:
+    """Reject any broadening of the additive ADR-0052 correction."""
+    record._require_exact_fields(
+        correction,
+        {
+            "schema_version",
+            "experiment_id",
+            "date_registered",
+            "status",
+            "durable_decision",
+            "source_registration",
+            "invalid_attempt",
+            "contradiction",
+            "public_counterexample",
+            "pre_corrected_implementation_state",
+            "execution_rule",
+            "claim_limits",
+        },
+        "EXP-0011 registration correction",
+    )
+    if (
+        correction.get("schema_version") != REGISTRATION_CORRECTION_SCHEMA
+        or correction.get("experiment_id") != "EXP-0011"
+        or correction.get("date_registered") != "2026-08-25"
+        or correction.get("status")
+        != "registered_after_invalid_pre_metric_attempt_before_corrected_"
+        "implementation_or_private_reaccess"
+        or correction.get("durable_decision") != "ADR-0052"
+    ):
+        raise StageTwoError("EXP-0011 registration correction identity changed")
+
+    record._exact_object(
+        correction.get("source_registration"),
+        {
+            "schema_version": REGISTRATION_SCHEMA,
+            "sha256": REGISTRATION_SHA256,
+            "immutable": True,
+        },
+        "EXP-0011 corrected source registration",
+    )
+    record._exact_object(
+        correction.get("contradiction"),
+        {
+            "field_path": "independent_reference_processing.fft_identity",
+            "original_value": ORIGINAL_FFT_IDENTITY,
+            "effective_value": FFT_IDENTITY,
+            "original_failure": (
+                "default_next_fast_len_can_be_odd_while_ObsPy_get_evalresp_"
+                "response_always_includes_sample_interval_Nyquist"
+            ),
+            "effective_algorithm": (
+                "repeat_default_scipy_next_fast_len_from_twice_n_or_prior_odd_"
+                "plus_one_until_the_first_even_result"
+            ),
+            "minimum_padding_factor": 2,
+            "exact_evalresp_and_numpy_rfft_grid_equality_required": True,
+            "nyquist_bin_required": True,
+            "nyquist_imaginary_relative_tolerance": (
+                NYQUIST_IMAGINARY_RELATIVE_TOLERANCE
+            ),
+            "thresholds_changed": False,
+            "production_science_changed": False,
+            "corpus_or_slice_changed": False,
+            "combined_transfer_equation_changed": False,
+            "reference_response_target_or_delay_changed": False,
+            "edge_review_or_claim_changed": False,
+        },
+        "EXP-0011 corrected FFT contradiction",
+    )
+    record._exact_object(
+        correction.get("public_counterexample"),
+        {
+            "provider_data": False,
+            "native_samples": 257,
+            "twice_native_samples": 514,
+            "default_next_fast_len": 525,
+            "default_next_fast_len_is_odd": True,
+            "obspy_evalresp_last_frequency_hz": 50.0,
+            "numpy_rfft_last_frequency_hz": 49.904761904761905,
+            "grids_equal": False,
+            "typed_refusal_reproduced": True,
+            "private_value_or_size_used": False,
+        },
+        "EXP-0011 public odd-grid counterexample",
+    )
+    attempt = legacy._object(
+        correction.get("invalid_attempt"), "EXP-0011 invalid attempt"
+    )
+    if (
+        attempt.get("execution_binding_sha256")
+        != "3882d5e50f64969eb50ffb23f43801045dd00c14b5e53de6bd9a6cb1a0415ad5"
+        or attempt.get("production_export_invocations") != 1
+        or attempt.get("production_export_exit") != 0
+        or attempt.get("production_export_sealed_and_nonreusable") is not True
+        or attempt.get("offline_evaluator_invocations") != 1
+        or attempt.get("offline_evaluator_exit") != 1
+        or attempt.get("typed_error")
+        != "evalresp did not return the exact registered FFT grid"
+        or attempt.get("aggregate_created") is not False
+        or attempt.get("diagnostic_directory_created") is not False
+        or attempt.get("metric_or_mapping_report_observed") is not False
+        or attempt.get("scientific_result") is not False
+    ):
+        raise StageTwoError("EXP-0011 invalid-attempt boundary changed")
+    execution = legacy._object(
+        correction.get("execution_rule"), "EXP-0011 corrected execution rule"
+    )
+    if (
+        execution.get("original_registration_and_correction_both_required") is not True
+        or execution.get("exact_hash_binding_required") is not True
+        or execution.get(
+            "corrected_public_implementation_and_gate_must_merge_before_rebinding"
+        )
+        is not True
+        or execution.get(
+            "new_additive_execution_binding_must_merge_before_private_reaccess"
+        )
+        is not True
+        or execution.get("entirely_new_verified_empty_no_clobber_parent_required")
+        is not True
+        or execution.get("invalid_production_export_reuse") is not False
+        or execution.get("unlisted_field_change_authorized") is not False
+        or execution.get("same_exp0011_identity_retained") is not True
+    ):
+        raise StageTwoError("EXP-0011 corrected execution rule changed")
+    record._exact_object(
+        correction.get("claim_limits"),
+        {
+            "scientific_result": False,
+            "detector_threshold_tuning": False,
+            "detector_or_picker_selection": False,
+            "protected_comparison": False,
+            "captured_or_modeled_latency": False,
+            "warning_time": False,
+            "warning_capability": False,
+            "operational_qualification": False,
+            "official_alert_equivalence": False,
+        },
+        "EXP-0011 correction claim limits",
+    )
+
+
 @dataclass
 class _ProcessingCounter:
     calls: int = 0
@@ -501,7 +667,7 @@ class _ProcessingCounter:
         size = int(np.asarray(work.data).size)
         self.calls += 1
         self.native_samples += size
-        self.fft_lengths.append(int(fft.next_fast_len(2 * size)))
+        self.fft_lengths.append(_even_next_fast_len(size))
         return process_reference_trace(
             work,
             inventory,
@@ -517,6 +683,11 @@ def run(args: argparse.Namespace) -> JsonObject:
         args.registration_sha256,
         REGISTRATION_SHA256,
         "EXP-0011 registration SHA-256",
+    )
+    _require_exact_sha(
+        args.registration_correction_sha256,
+        REGISTRATION_CORRECTION_SHA256,
+        "EXP-0011 registration correction SHA-256",
     )
     _require_exact_sha(
         args.exp0010_registration_sha256,
@@ -544,11 +715,14 @@ def run(args: argparse.Namespace) -> JsonObject:
     old_registration_path = legacy._absolute_argument_path(
         args.exp0010_registration, "EXP-0010 registration"
     )
-    correction_path = legacy._absolute_argument_path(
+    old_correction_path = legacy._absolute_argument_path(
         args.exp0010_registration_correction, "EXP-0010 registration correction"
     )
     registration_path = legacy._absolute_argument_path(
         args.registration, "EXP-0011 registration"
+    )
+    registration_correction_path = legacy._absolute_argument_path(
+        args.registration_correction, "EXP-0011 registration correction"
     )
     output_path = legacy._absolute_argument_path(args.output, "EXP-0011 output")
     diagnostic_directory = legacy._absolute_argument_path(
@@ -590,8 +764,8 @@ def run(args: argparse.Namespace) -> JsonObject:
         args.exp0010_registration_sha256,
         "EXP-0010 registration",
     )
-    correction = legacy._read_bound_json(
-        correction_path,
+    old_correction = legacy._read_bound_json(
+        old_correction_path,
         args.exp0010_registration_correction_sha256,
         "EXP-0010 registration correction",
     )
@@ -600,10 +774,16 @@ def run(args: argparse.Namespace) -> JsonObject:
         args.registration_sha256,
         "EXP-0011 registration",
     )
+    registration_correction = legacy._read_bound_json(
+        registration_correction_path,
+        args.registration_correction_sha256,
+        "EXP-0011 registration correction",
+    )
     legacy.validate_criteria(criteria)
     record.validate_registration(old_registration)
-    record.validate_registration_correction(correction)
+    record.validate_registration_correction(old_correction)
     validate_registration(registration)
+    validate_registration_correction(registration_correction)
     record._validate_lineage(
         production_export,
         configuration,
@@ -688,6 +868,9 @@ def run(args: argparse.Namespace) -> JsonObject:
                     args.exp0010_registration_correction_sha256
                 ),
                 "exp0011_registration": args.registration_sha256,
+                "exp0011_registration_correction": (
+                    args.registration_correction_sha256
+                ),
             },
             "runtime": {
                 **legacy._runtime_versions(),
@@ -761,6 +944,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exp0010-registration-correction-sha256", required=True)
     parser.add_argument("--registration", required=True)
     parser.add_argument("--registration-sha256", required=True)
+    parser.add_argument("--registration-correction", required=True)
+    parser.add_argument("--registration-correction-sha256", required=True)
     parser.add_argument("--diagnostic-directory", required=True)
     parser.add_argument("--output", required=True)
     return parser

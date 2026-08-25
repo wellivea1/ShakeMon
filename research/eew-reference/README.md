@@ -109,15 +109,23 @@ reuse any sealed EXP-0008/0009/0010 output. It preserves the EXP-0010 production
 export, exact raw-record/source-sample mapping, uninterrupted segment topology,
 response grids, natural limits, edge exclusions, and review rules. Its sole
 change is the finalized offline oracle. On one exact
-`scipy.fft.next_fast_len(2 * segment_samples)` grid, the oracle evaluates the
-complete ObsPy response and independently evaluates the fourth-order 0.5 Hz
-high-pass, fourth-order 20 Hz low-pass, and declared fixed residual delay. It
-forms `target / response` only as one bounded combined transfer, sets DC to
-zero, validates finite non-DC response and transfer bins, enforces real
-Nyquist output when that bin exists, transforms once, and then applies the
-unchanged causal 65-tap anti-alias filter. It does not use a water level,
-response prefilter, mean removal, time taper, production coefficient, or
-production value, and it is never a production fallback.
+first-even default `scipy.fft.next_fast_len` grid at or above
+`2 * segment_samples`, the oracle evaluates the complete ObsPy response and
+independently evaluates the fourth-order 0.5 Hz high-pass, fourth-order 20 Hz
+low-pass, and declared fixed residual delay. It forms `target / response` only
+as one bounded combined transfer, sets DC to zero, validates finite non-DC
+response and transfer bins, enforces real Nyquist output, transforms once, and
+then applies the unchanged causal 65-tap anti-alias filter. It does not use a
+water level, response prefilter, mean removal, time taper, production
+coefficient, or production value, and it is never a production fallback.
+
+The original default-next-fast implementation remains reproducible as public
+fixture v1. A public 257-sample counterexample showed why it cannot execute the
+registered exact-grid contract: SciPy selects odd length 525, ObsPy evalresp
+includes 50 Hz, and NumPy's odd RFFT ends at 49.904761904761905 Hz. The additive
+correction is mandatory and selects even length 528 for that case; both
+registration hashes are required by the private command. Fixture v2 binds the
+correction while retaining v1 and every earlier reader.
 
 The committed EXP-0011 public audit covers all three registered response-root
 families and impulse, step, passband, low/high-transition, and deterministic

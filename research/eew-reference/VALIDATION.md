@@ -397,12 +397,23 @@ edge, review, resource, and claim boundary. The sole registered change is a new
 finalized offline reference identity,
 `evalresp-composed-bounded-target/1`. It evaluates the complete ObsPy response
 and the independently designed fourth-order 0.5-20 Hz Butterworth target on the
-same `scipy.fft.next_fast_len(2 * native segment samples)` grid, composes the
-target and declared delay directly with the response denominator, makes no
-separate inverse, and refuses zero/non-finite non-DC response bins or a
-non-finite transfer. DC is zero; a present Nyquist bin must meet the registered
-relative reality tolerance before being made exactly real. The transformed
-segment then enters the unchanged causal 65-tap Hamming anti-alias stage.
+same first-even default SciPy next-fast grid at or above twice the native
+segment length, composes the target and declared delay directly with the
+response denominator, makes no separate inverse, and refuses zero/non-finite
+non-DC response bins or a non-finite transfer. DC is zero; the required Nyquist
+bin must meet the registered relative reality tolerance before being made
+exactly real. The transformed segment then enters the unchanged causal 65-tap
+Hamming anti-alias stage.
+
+The initial public v1 identity used the default next-fast result directly. A
+project-authored 257-sample counterexample exposes a cross-library contradiction
+without provider data: `next_fast_len(514)` is odd 525, ObsPy's evalresp helper
+ends its grid at 50 Hz, and NumPy's odd RFFT ends at
+49.904761904761905 Hz. The exact grids therefore differ. The additive
+correction retains the response, target, delay, thresholds, and every other
+boundary while selecting the first even default next-fast length (528 in that
+case). Tests cover 10,000 segment lengths and actual ObsPy evalresp for every
+root family at both the counterexample and original even-grid lengths.
 
 The public audit uses only project-authored impulse, step, passband multitone,
 low-transition, high-transition, and deterministic broadband signals for the
@@ -415,12 +426,18 @@ comparison. Separate focused tests exercise ObsPy 1.5.0 evalresp for every root
 family, exact grid/DC/Nyquist handling, finite and no-clobber failures, and the
 unchanged record-aware processor seam.
 
-The committed artifact is
-`tests/fixtures/gate-a-bounded-target-reference/v1/reference.json`, 39,823
-bytes, file SHA-256
+The immutable pre-correction artifact remains
+`tests/fixtures/gate-a-bounded-target-reference/v1/reference.json`, 39,823 bytes,
+file SHA-256
 `b6567b0d0c7e0e230ce758cee7b6c1feb7cb0b2ea982862eb5f49020d125ba10`,
 with deterministic summary SHA-256
 `cc827b8b383203f3142d63d206a66f1aded3fbfffb3dc7e3c5a6d3b588d3757c`.
+The corrected current artifact is
+`tests/fixtures/gate-a-bounded-target-reference/v2/reference.json`, 40,604 bytes,
+file SHA-256
+`e2922ebb8d6a9295ef1fcdc24c309a94429570a23f86ea88703d6980d540e5f6`,
+with deterministic summary SHA-256
+`5a6770b428c3f55bd4af8eadc48fb8a2cae28f4bafa37120af4ec016718de30d`.
 Rust checks that its shared production-output hashes are identical to the
 ADR-0050 cross-language source vectors; the existing Rust-generated EXP-0010
 fixture remains the record/sample and segment-topology gate. No provider or
@@ -429,7 +446,7 @@ synthetic/fault-injection evidence, not the pending EXP-0011 natural-record
 verdict, physical authority, detector selection, latency, warning, or
 operational qualification.
 
-The complete local public gate passed with 1,402/1,402 Rust tests, 226/226
+The complete local public gate passed with 1,402/1,402 Rust tests, 232/232
 locked Python tests, Rust/Python formatting and strict lint/type checks,
 doctests, all-feature rustdoc, dependency policy, the 22-case EarthScope
 libmseed differential, bundled-context verification, 28,107 deterministic
