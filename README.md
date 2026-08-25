@@ -448,6 +448,21 @@ fallback. This is registered synthetic/component evidence, not representative
 natural-record validation, passband suitability, scientific accuracy, or
 public-candidate qualification.
 
+The ADR-0050 public contract audit follows the terminal EXP-0010 numerical
+failure without opening provider data or changing its frozen limits. Its
+project-authored fixture covers every registered bounded-full `0/4`, `2/4`, and
+`4/6` root family; impulse, sinusoid, and deterministic broadband inputs;
+transport-boundary state preservation; gap/overlap resets; warm-up and
+resampling validity edges; and oblique canonical orientation. An independent
+SciPy oracle is bound to the actual Rust cascade, residual FIR, 100-to-50 Hz
+decimator, and orientation transform. Passband controls agree, while a 0.3 Hz
+transition signal fails the frozen waveform limits only when the finalized
+reference applies its additional permanent 0.25/0.4/22/25 Hz spectral taper.
+Removing that extra taper makes every family pass with normalized RMSE below
+0.00035. This is a value-independent contract counterexample, not proof that
+either implementation is physically authoritative, an explanation of any
+private value, a Gate-A pass, or operational evidence.
+
 `--resample-hz` is optional and requires `--correct-response`; response
 correction in turn requires the complete explicit passband configuration.
 There is no resampling default. The first boundary accepts only corrected,

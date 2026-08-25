@@ -2017,14 +2017,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        ComponentAssembler, ComponentAssemblyConfig, ResponseRootKind, WaveformHealthAnalyzer,
-        normalization::normalize_admitted_waveform,
+        CanonicalOrientationConfig, CanonicalOrientationDesign, CausalResamplingConfig,
+        CausalResamplingDesign, ComponentAssembler, ComponentAssemblyConfig, ResponseRootKind,
+        WaveformHealthAnalyzer, normalization::normalize_admitted_waveform,
     };
 
     const SCIPY_REFERENCE: &str =
         include_str!("../../../tests/fixtures/scipy-response-correction/v1/reference.json");
     const SCIPY_BOUNDED_REFERENCE: &str =
         include_str!("../../../tests/fixtures/scipy-response-correction/v2/reference.json");
+    const ADR0050_CONTRACT_AUDIT: &str =
+        include_str!("../../../tests/fixtures/gate-a-contract-audit/v1/reference.json");
 
     #[derive(Debug, Deserialize)]
     struct ReferenceCorpus {
@@ -2160,6 +2163,80 @@ mod tests {
         one_shot_maximum_absolute_delta: f64,
         first_output: Vec<f64>,
         second_output: Vec<f64>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractAuditReference {
+        schema_version: String,
+        audit_identity: String,
+        families: Vec<ContractAuditFamily>,
+        orientation_contract: ContractOrientation,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractAuditFamily {
+        family: String,
+        selected_tap_count: usize,
+        selected_ridge_exponent: u32,
+        base_sos: Vec<[f64; 6]>,
+        residual_fir_taps: Vec<f64>,
+        cross_language_vector: ContractAuditVector,
+        segment_state_contract: ContractSegmentState,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractAuditVector {
+        input: Vec<f64>,
+        correction_output: Vec<f64>,
+        resampled_output: Vec<f64>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractSegmentState {
+        split_native_index: usize,
+        transport_record_boundary: ContractTransportBoundary,
+        discontinuities: Vec<ContractDiscontinuity>,
+        reset_suffix_vector: ContractAuditVector,
+        validity_edges: ContractValidityEdges,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractTransportBoundary {
+        state_action: String,
+        correction_maximum_absolute_delta_from_one_shot: f64,
+        resampling_maximum_absolute_delta_from_one_shot: f64,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct ContractDiscontinuity {
+        cause: String,
+        state_action: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractValidityEdges {
+        response_required_native_samples_after_reset: usize,
+        response_first_valid_native_index_after_reset: usize,
+        resampling_required_consecutive_valid_native_samples: usize,
+        combined_first_valid_target_output_index_after_reset: usize,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractOrientation {
+        identity: String,
+        source_response_families_by_canonical_axis: Vec<ContractOrientationSource>,
+        stationxml_azimuth_dip_degrees: [[f64; 2]; 3],
+        direction_cosine_rows_zne: [[f64; 3]; 3],
+        inverse_zne_from_sensor_rows: [[f64; 3]; 3],
+        sensor_vectors: Vec<[f64; 3]>,
+        canonical_zne_output: Vec<[f64; 3]>,
+        maximum_absolute_reconstruction_delta: f64,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct ContractOrientationSource {
+        axis: String,
+        family: String,
     }
 
     fn test_config() -> Result<CausalPassbandConfig, Box<dyn Error>> {
@@ -2299,6 +2376,41 @@ mod tests {
             .to_owned()
     }
 
+    fn bounded_root_family_stationxmls() -> Vec<(&'static str, String, usize, usize)> {
+        let full = bounded_full_response_stationxml();
+        let two_four = full
+            .replace(
+                "<Zero number=\"2\"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>",
+                "",
+            )
+            .replace(
+                "<Zero number=\"3\"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>",
+                "",
+            )
+            .replace(
+                "<Pole number=\"2\"><Real>-0.02</Real><Imaginary>0</Imaginary></Pole>",
+                "",
+            )
+            .replace(
+                "<Pole number=\"3\"><Real>-0.03</Real><Imaginary>0</Imaginary></Pole>",
+                "",
+            );
+        let zero_four = two_four
+            .replace(
+                "<Zero number=\"0\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+                "",
+            )
+            .replace(
+                "<Zero number=\"1\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+                "",
+            );
+        vec![
+            ("0/4", zero_four, 0, 4),
+            ("2/4", two_four, 2, 4),
+            ("4/6", full, 4, 6),
+        ]
+    }
+
     fn replace_stage(document: &str, stage_number: u32, replacement: &str) -> String {
         let marker = format!("<Stage number=\"{stage_number}\">");
         let start = document.find(&marker).expect("requested response stage");
@@ -2414,20 +2526,86 @@ mod tests {
         }
     }
 
-    fn process_reference(design: &CausalResponseCorrectionDesign, input: &[f64]) -> Vec<f64> {
+    fn process_reference_chunks(
+        design: &CausalResponseCorrectionDesign,
+        chunks: &[&[f64]],
+    ) -> Vec<f64> {
         let sections = design.implementation.sections();
         let mut states = vec![SectionState::default(); sections.len()];
         let mut fir = FirState::new(design.residual_fir_tap_count);
-        input
-            .iter()
-            .map(|value| {
+        let mut values = Vec::new();
+        for chunk in chunks {
+            for value in *chunk {
                 let mut output = *value;
                 for (section, state) in sections.iter().copied().zip(&mut states) {
                     output = state.run(section, output);
                 }
-                fir.run(design.implementation.residual_fir_taps(), output)
+                values.push(fir.run(design.implementation.residual_fir_taps(), output));
+            }
+        }
+        values
+    }
+
+    fn process_reference(design: &CausalResponseCorrectionDesign, input: &[f64]) -> Vec<f64> {
+        process_reference_chunks(design, &[input])
+    }
+
+    fn causal_fir_and_decimate(input: &[f64], taps: &[f64], factor: usize) -> Vec<f64> {
+        input
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| index.is_multiple_of(factor))
+            .map(|(index, _)| {
+                taps.iter()
+                    .enumerate()
+                    .take(index + 1)
+                    .map(|(lag, tap)| *tap * input[index - lag])
+                    .sum()
             })
             .collect()
+    }
+
+    fn sos_cascade_response(
+        sections: impl IntoIterator<Item = [f64; 6]>,
+        frequency_hz: f64,
+    ) -> (f64, f64) {
+        let omega = std::f64::consts::TAU * frequency_hz / 100.0;
+        let (sine, cosine) = omega.sin_cos();
+        let (sine_two, cosine_two) = (2.0 * omega).sin_cos();
+        sections
+            .into_iter()
+            .fold((1.0, 0.0), |(real, imaginary), section| {
+                let numerator = (
+                    section[0] + section[1] * cosine + section[2] * cosine_two,
+                    -(section[1] * sine + section[2] * sine_two),
+                );
+                let denominator = (
+                    section[3] + section[4] * cosine + section[5] * cosine_two,
+                    -(section[4] * sine + section[5] * sine_two),
+                );
+                let norm = denominator
+                    .0
+                    .mul_add(denominator.0, denominator.1 * denominator.1);
+                let quotient = (
+                    numerator
+                        .0
+                        .mul_add(denominator.0, numerator.1 * denominator.1)
+                        / norm,
+                    numerator
+                        .1
+                        .mul_add(denominator.0, -(numerator.0 * denominator.1))
+                        / norm,
+                );
+                (
+                    real.mul_add(quotient.0, -(imaginary * quotient.1)),
+                    real.mul_add(quotient.1, imaginary * quotient.0),
+                )
+            })
+    }
+
+    fn assert_relative_close(actual: f64, expected: f64, absolute: f64, relative: f64) {
+        let tolerance = absolute.max(relative * expected.abs());
+        assert_close(actual, expected, tolerance);
     }
 
     fn assert_close(actual: f64, expected: f64, tolerance: f64) {
@@ -2993,36 +3171,7 @@ mod tests {
     #[test]
     fn every_registered_synthetic_root_family_is_finite_and_prefix_causal()
     -> Result<(), Box<dyn Error>> {
-        let full = bounded_full_response_stationxml();
-        let two_four = full
-            .replace(
-                "<Zero number=\"2\"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>",
-                "",
-            )
-            .replace(
-                "<Zero number=\"3\"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>",
-                "",
-            )
-            .replace(
-                "<Pole number=\"2\"><Real>-0.02</Real><Imaginary>0</Imaginary></Pole>",
-                "",
-            )
-            .replace(
-                "<Pole number=\"3\"><Real>-0.03</Real><Imaginary>0</Imaginary></Pole>",
-                "",
-            );
-        let zero_four = two_four
-            .replace(
-                "<Zero number=\"0\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
-                "",
-            )
-            .replace(
-                "<Zero number=\"1\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
-                "",
-            );
-        for (document, expected_zeros, expected_poles) in
-            [(zero_four, 0, 4), (two_four, 2, 4), (full, 4, 6)]
-        {
+        for (_, document, expected_zeros, expected_poles) in bounded_root_family_stationxmls() {
             let snapshot = admitted_response(&document)?;
             let response = snapshot.catalog().epochs()[0]
                 .instrument_response()
@@ -3056,6 +3205,297 @@ mod tests {
             assert!(output.iter().all(|value| value.is_finite()));
             let prefix = process_reference(&design, &input[..3_072]);
             assert_eq!(prefix, output[..prefix.len()]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adr0050_public_contract_vectors_bind_every_registered_rust_family()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ContractAuditReference = serde_json::from_str(ADR0050_CONTRACT_AUDIT)?;
+        assert_eq!(
+            reference.schema_version,
+            "eew.adr0050-natural-signal-contract-audit/1"
+        );
+        assert_eq!(
+            reference.audit_identity,
+            "eew-reference/adr0050-public-stage-contract-audit/1"
+        );
+        assert_eq!(reference.families.len(), 3);
+
+        let resampling = CausalResamplingDesign::for_input_rate(
+            CausalResamplingConfig::new(50, 16, 8, 512, 512)?,
+            100.0,
+        )
+        .map_err(|error| format!("registered resampling design unavailable: {error:?}"))?;
+        assert_eq!(resampling.summary().decimation_factor, 2);
+        assert_eq!(resampling.coefficients().len(), 65);
+
+        for (family, document, expected_zeros, expected_poles) in bounded_root_family_stationxmls()
+        {
+            let expected = reference
+                .families
+                .iter()
+                .find(|candidate| candidate.family == family)
+                .ok_or_else(|| format!("missing ADR-0050 family {family}"))?;
+            let snapshot = admitted_response(&document)?;
+            let response = snapshot.catalog().epochs()[0]
+                .instrument_response()
+                .ok_or("missing full response")?;
+            let design =
+                CausalResponseCorrectionDesign::for_response(test_config()?, 100.0, 1.0, response)
+                    .map_err(|error| format!("synthetic {family}: {error:?}"))?;
+            let ResponseCorrectionImplementation::BoundedFull { design: bounded } =
+                &design.implementation
+            else {
+                return Err(format!("synthetic {family} did not select bounded correction").into());
+            };
+
+            assert_eq!(bounded.analog_zeros.len(), expected_zeros);
+            assert_eq!(bounded.analog_poles.len(), expected_poles);
+            assert_eq!(bounded.selected_tap_count, expected.selected_tap_count);
+            assert_eq!(
+                bounded.selected_ridge_exponent,
+                expected.selected_ridge_exponent
+            );
+            assert_eq!(bounded.sos_sections.len(), expected.base_sos.len());
+            for frequency_hz in [0.5, 1.0, 4.0, 10.0, 20.0, 24.0] {
+                let actual = sos_cascade_response(
+                    bounded
+                        .sos_sections
+                        .iter()
+                        .map(|section| section.as_sos_row()),
+                    frequency_hz,
+                );
+                let expected =
+                    sos_cascade_response(expected.base_sos.iter().copied(), frequency_hz);
+                assert_relative_close(actual.0, expected.0, 2.0e-10, 2.0e-11);
+                assert_relative_close(actual.1, expected.1, 2.0e-10, 2.0e-11);
+            }
+            assert_eq!(
+                bounded.residual_fir_taps.len(),
+                expected.residual_fir_taps.len()
+            );
+            let residual_maximum_delta = bounded
+                .residual_fir_taps
+                .iter()
+                .zip(&expected.residual_fir_taps)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                residual_maximum_delta <= 1.0e-8,
+                "{family} residual FIR delta {residual_maximum_delta:.17e} exceeds 1e-8"
+            );
+
+            let correction = process_reference(&design, &expected.cross_language_vector.input);
+            assert_eq!(
+                correction.len(),
+                expected.cross_language_vector.correction_output.len()
+            );
+            let correction_maximum_delta = correction
+                .iter()
+                .zip(&expected.cross_language_vector.correction_output)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f64, f64::max);
+            let correction_scale = expected
+                .cross_language_vector
+                .correction_output
+                .iter()
+                .map(|value| value.abs())
+                .fold(1.0_f64, f64::max);
+
+            let resampled = causal_fir_and_decimate(
+                &correction,
+                resampling.coefficients(),
+                usize::try_from(resampling.summary().decimation_factor)?,
+            );
+            assert_eq!(
+                resampled.len(),
+                expected.cross_language_vector.resampled_output.len()
+            );
+            let resampling_maximum_delta = resampled
+                .iter()
+                .zip(&expected.cross_language_vector.resampled_output)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f64, f64::max);
+            let resampling_scale = expected
+                .cross_language_vector
+                .resampled_output
+                .iter()
+                .map(|value| value.abs())
+                .fold(1.0_f64, f64::max);
+            assert!(
+                correction_maximum_delta <= 5.0e-8 * correction_scale,
+                "{family} correction delta {correction_maximum_delta:.17e} exceeds its cross-runtime tolerance"
+            );
+            assert!(
+                resampling_maximum_delta <= 5.0e-11 * resampling_scale,
+                "{family} resampling delta {resampling_maximum_delta:.17e} exceeds its cross-runtime tolerance"
+            );
+
+            let state = &expected.segment_state_contract;
+            assert_eq!(state.transport_record_boundary.state_action, "preserve");
+            assert!(
+                state
+                    .transport_record_boundary
+                    .correction_maximum_absolute_delta_from_one_shot
+                    <= 5.0e-14
+            );
+            assert!(
+                state
+                    .transport_record_boundary
+                    .resampling_maximum_absolute_delta_from_one_shot
+                    <= 5.0e-14
+            );
+            let (first, second) = expected
+                .cross_language_vector
+                .input
+                .split_at(state.split_native_index);
+            let streamed = process_reference_chunks(&design, &[first, second]);
+            assert_eq!(streamed, correction);
+            let streamed_resampled = causal_fir_and_decimate(
+                &streamed,
+                resampling.coefficients(),
+                usize::try_from(resampling.summary().decimation_factor)?,
+            );
+            assert_eq!(streamed_resampled, resampled);
+            assert_eq!(
+                state.discontinuities,
+                [
+                    ContractDiscontinuity {
+                        cause: "gap".to_owned(),
+                        state_action: "reset_to_zero".to_owned(),
+                    },
+                    ContractDiscontinuity {
+                        cause: "overlap".to_owned(),
+                        state_action: "reset_to_zero".to_owned(),
+                    },
+                ]
+            );
+
+            let reset = &state.reset_suffix_vector;
+            assert_eq!(reset.input, second);
+            let reset_correction = process_reference(&design, &reset.input);
+            let reset_correction_scale = reset
+                .correction_output
+                .iter()
+                .map(|value| value.abs())
+                .fold(1.0_f64, f64::max);
+            let reset_correction_delta = reset_correction
+                .iter()
+                .zip(&reset.correction_output)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                reset_correction_delta <= 5.0e-8 * reset_correction_scale,
+                "{family} reset correction delta {reset_correction_delta:.17e} exceeds its cross-runtime tolerance"
+            );
+            let reset_resampled = causal_fir_and_decimate(
+                &reset_correction,
+                resampling.coefficients(),
+                usize::try_from(resampling.summary().decimation_factor)?,
+            );
+            let reset_resampling_scale = reset
+                .resampled_output
+                .iter()
+                .map(|value| value.abs())
+                .fold(1.0_f64, f64::max);
+            let reset_resampling_delta = reset_resampled
+                .iter()
+                .zip(&reset.resampled_output)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                reset_resampling_delta <= 5.0e-11 * reset_resampling_scale,
+                "{family} reset resampling delta {reset_resampling_delta:.17e} exceeds its cross-runtime tolerance"
+            );
+
+            let validity = &state.validity_edges;
+            assert_eq!(
+                bounded.minimum_startup_samples,
+                validity.response_required_native_samples_after_reset
+            );
+            assert_eq!(
+                validity.response_first_valid_native_index_after_reset,
+                bounded.minimum_startup_samples
+            );
+            assert_eq!(
+                resampling
+                    .summary()
+                    .required_consecutive_valid_input_samples,
+                validity.resampling_required_consecutive_valid_native_samples
+            );
+            let first_resampling_valid_native_index = bounded.minimum_startup_samples
+                + resampling
+                    .summary()
+                    .required_consecutive_valid_input_samples
+                - 1;
+            let first_valid_output_index = first_resampling_valid_native_index
+                .div_ceil(usize::try_from(resampling.summary().decimation_factor)?);
+            assert_eq!(
+                first_valid_output_index,
+                validity.combined_first_valid_target_output_index_after_reset
+            );
+        }
+
+        let expected = &reference.orientation_contract;
+        assert_eq!(expected.identity, "adr0050-oblique-zne-stage-oracle/1");
+        assert_eq!(
+            expected.source_response_families_by_canonical_axis,
+            [
+                ContractOrientationSource {
+                    axis: "z_up".to_owned(),
+                    family: "0/4".to_owned(),
+                },
+                ContractOrientationSource {
+                    axis: "north".to_owned(),
+                    family: "2/4".to_owned(),
+                },
+                ContractOrientationSource {
+                    axis: "east".to_owned(),
+                    family: "4/6".to_owned(),
+                },
+            ]
+        );
+        assert!(expected.maximum_absolute_reconstruction_delta <= 2.0e-13);
+        let orientation = CanonicalOrientationDesign::for_stationxml(
+            CanonicalOrientationConfig::bounded(),
+            expected
+                .stationxml_azimuth_dip_degrees
+                .map(|value| (value[0], value[1])),
+        )
+        .map_err(|error| format!("orientation oracle geometry unavailable: {error:?}"))?;
+        for (actual, expected) in orientation
+            .summary()
+            .direction_cosine_rows_zne
+            .into_iter()
+            .flatten()
+            .zip(expected.direction_cosine_rows_zne.into_iter().flatten())
+        {
+            assert_close(actual, expected, 2.0e-15);
+        }
+        for (actual, expected) in orientation
+            .summary()
+            .inverse_zne_from_sensor_rows
+            .into_iter()
+            .flatten()
+            .zip(expected.inverse_zne_from_sensor_rows.into_iter().flatten())
+        {
+            assert_close(actual, expected, 5.0e-15);
+        }
+        assert_eq!(
+            expected.sensor_vectors.len(),
+            expected.canonical_zne_output.len()
+        );
+        for (sensor, expected) in expected
+            .sensor_vectors
+            .iter()
+            .zip(&expected.canonical_zne_output)
+        {
+            let actual = orientation.transform_vector(*sensor)?;
+            assert_close(actual.z_up, expected[0], 2.0e-12);
+            assert_close(actual.north, expected[1], 2.0e-12);
+            assert_close(actual.east, expected[2], 2.0e-12);
         }
         Ok(())
     }
