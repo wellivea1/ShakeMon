@@ -28,7 +28,7 @@ support that was not, and could not be, type-checked here.
 | `uv run --extra gate-a-stage-two ruff format --check .` | pass, 25 files |
 | `uv run --extra gate-a-stage-two ruff check .` | pass |
 | `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 23 files |
-| `uv run --extra gate-a-stage-two pytest` | pass, 193 tests |
+| `uv run --extra gate-a-stage-two pytest` | pass, 194 tests |
 | Double vector regeneration | byte-identical |
 
 Regeneration was confirmed two independent ways: the canonical hash reported by
@@ -203,7 +203,7 @@ evidence EXP-0008 exact-join lineage. It does not reinterpret or reuse the old
 private Stage-2 artifact. Its public implementation was validated without
 opening any private waveform or Stage-2 value.
 
-The 24 focused Python tests cover every registered pre-access case:
+The 25 focused Python tests cover every registered pre-access case:
 
 * exact, positive/negative within-precision, exact-boundary, one-nanosecond-
   outside, and half-period residual behavior;
@@ -220,6 +220,8 @@ The 24 focused Python tests cover every registered pre-access case:
 * station-local candidate timestamp selection even when streams have disjoint
   output grids, and exclusion of the frozen invalid warm-up prefix from the
   semantic target set.
+* unequal overlapping miniSEED traces remaining distinct and therefore
+  ambiguous under identical header-only and full-decode topology.
 
 The evaluator performs a header-only pass across all six streams before the
 first amplitude decode. It freezes a domain-separated plan hash, then verifies
@@ -260,6 +262,19 @@ regression coverage. The sealed production artifact from that attempt is not
 eligible for reuse; a scientific result requires a newly merged public commit,
 a separately merged replacement execution binding, and a completely fresh
 no-clobber private run without network access.
+
+After that target-set correction and replacement binding merged, a fresh
+exporter again completed atomically, but the evaluator stopped before metrics
+with `reference amplitude decode disagrees with header-only plan`. It emitted no
+aggregate or diagnostics, and no private value was inspected. Public-source
+inspection found that the supposedly header-only trace selector called ObsPy's
+cleanup merge: overlap cleanup compares waveform arrays, while head-only traces
+carry no arrays, so the planned and decoded segment topology can differ. The
+selector now preserves and deterministically orders the immutable trace-header
+topology instead. Overlaps remain separate, causing an explicit ambiguous-
+mapping verdict rather than a value-dependent merge. This correction again
+requires a new public merge, additive internal binding, and entirely new private
+parent; neither sealed production artifact is reusable.
 
 ## 4. Known limitations and what was not verified
 
