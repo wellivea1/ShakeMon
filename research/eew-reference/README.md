@@ -34,6 +34,7 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `viewer` | generator for the self-contained, dependency-free HTML viewer |
 | `gate_a_stage_two` | hash-bound offline ObsPy/SciPy response and natural-record comparator |
 | `gate_a_semantic_reference` | EXP-0009 value-free semantic-sample planner and comparator |
+| `gate_a_record_reference` | EXP-0010 raw-record/source-sample planner, fixture evaluator, and comparator |
 
 ## Usage
 
@@ -55,6 +56,8 @@ environment and is not installed by the default package profile:
 uv sync --locked --extra gate-a-stage-two
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-stage-two --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-semantic-reference --help
+uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-reference --help
+uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-reference-fixture --help
 ```
 
 Both commands accept only absolute, hash-bound inputs. Provider objects, the
@@ -72,6 +75,16 @@ result retains both timestamps and the signed precision residual for every
 target. It never fits a lag, interpolates a value, shifts a fractional grid, or
 relabels a timestamp. Any missing, duplicate, ambiguous, or outside-precision
 mapping produces `insufficient_evidence`.
+
+EXP-0010 preserves the exact raw miniSEED record and source sample that
+production consumed. It walks, hashes, and header-decodes each 512-byte record,
+freezes every `(interval, FDSN, raw-record SHA-256, source index)` mapping, then
+decodes amplitudes and processes each explicit uninterrupted segment once.
+Transport record boundaries do not reset response/filter state, and a
+whole-object ObsPy trace start can never stand in for a later record's time.
+The original EXP-0010 registration and its narrow ADR-0049 correction are both
+mandatory hash-bound inputs; the correction restores only the inherited
+EXP-0008/0009 response-grid cardinalities.
 
 Numerical success still leaves physical review pending and does not authorize
 detector selection, latency, warning-time, or operational claims.

@@ -80,6 +80,18 @@ pub(super) fn export_stage_two_semantic(
     stage_two::export_semantic(arguments)
 }
 
+pub(super) fn export_stage_two_record_sample(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    stage_two::export_record_sample(arguments)
+}
+
+pub(super) fn export_exp0010_public_fixture(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    stage_two::export_public_record_fixture(arguments)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfiguredRole {
@@ -2881,6 +2893,38 @@ mod tests {
                             .and_then(|observed| observed.checked_sub(selected_start))
                     );
                 }
+            }
+        }
+        let record_export = stage_two::build_record_sample_export(arguments.clone().into_iter())?;
+        assert!(record_export.len() < stage_two::MAX_STAGE_TWO_BYTES);
+        let record_sample: serde_json::Value = serde_json::from_slice(&record_export)?;
+        assert_eq!(
+            record_sample["schema_version"],
+            stage_two::RECORD_SAMPLE_EXPORT_SCHEMA
+        );
+        assert_ne!(
+            record_sample["deterministic_summary_sha256"],
+            semantic["deterministic_summary_sha256"]
+        );
+        for frame in record_sample["intervals"]
+            .as_array()
+            .ok_or("record-sample Stage-2 intervals are not an array")?
+            .iter()
+            .flat_map(|interval| interval["frames"].as_array().into_iter().flatten())
+        {
+            for channel in frame["channels"]
+                .as_array()
+                .ok_or("record-sample frame channels are not an array")?
+            {
+                let timing = channel["semantic_alignment_timing"]
+                    .as_object()
+                    .ok_or("record-sample timing evidence is absent")?;
+                assert_eq!(
+                    timing["alignment_identity"],
+                    "raw-record-content-sample-projection/1"
+                );
+                assert_eq!(timing["output_to_native_index_factor"], 2);
+                assert_eq!(timing["native_sample_count"], 100);
             }
         }
         assert!(
