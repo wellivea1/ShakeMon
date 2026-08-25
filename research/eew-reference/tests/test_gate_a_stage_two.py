@@ -597,9 +597,9 @@ class TestProductionFrameBoundary:
                                     "remaining_candidate_valid_samples": (
                                         expected_candidates
                                     )
-                                }
+                                },
                             }
-                        }
+                        },
                     },
                 }
             ]

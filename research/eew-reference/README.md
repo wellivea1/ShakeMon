@@ -33,6 +33,7 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `scenario` | the deterministic project-authored visualization vector |
 | `viewer` | generator for the self-contained, dependency-free HTML viewer |
 | `gate_a_stage_two` | hash-bound offline ObsPy/SciPy response and natural-record comparator |
+| `gate_a_semantic_reference` | EXP-0009 value-free semantic-sample planner and comparator |
 
 ## Usage
 
@@ -53,15 +54,27 @@ environment and is not installed by the default package profile:
 ```bash
 uv sync --locked --extra gate-a-stage-two
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-stage-two --help
+uv run --offline --locked --extra gate-a-stage-two eew-gate-a-semantic-reference --help
 ```
 
-It accepts only absolute, hash-bound inputs. Provider objects, the Stage-1
-authorization, the derived production export, the aggregate result, and review
-plots must remain outside every Git worktree. The registered configuration and
-criteria may be versioned, but no sample array or local path is emitted into the
-aggregate result. Numerical success still leaves physical review pending and
-does not authorize detector selection, latency, warning-time, or operational
-claims.
+Both commands accept only absolute, hash-bound inputs. Provider objects, the
+Stage-1 authorization, the derived production export, each private result, and
+review plots must remain outside every Git worktree. The registered
+configuration, criteria, and EXP-0009 registration may be versioned, but no
+waveform amplitude array or local path is emitted into an aggregate result.
+
+EXP-0009 does not reinterpret the failed EXP-0008 exact timestamp join. Its
+separate Rust export carries the value-free ADR-0036 timing basis for each
+candidate frame. The Python evaluator first reads miniSEED headers only, freezes
+all mappings from `(FDSN, window index, output index)` to native index `2j`, and
+then begins the unchanged ObsPy/SciPy response and filtering chain. The private
+result retains both timestamps and the signed precision residual for every
+target. It never fits a lag, interpolates a value, shifts a fractional grid, or
+relabels a timestamp. Any missing, duplicate, ambiguous, or outside-precision
+mapping produces `insufficient_evidence`.
+
+Numerical success still leaves physical review pending and does not authorize
+detector selection, latency, warning-time, or operational claims.
 
 ## Gates
 
