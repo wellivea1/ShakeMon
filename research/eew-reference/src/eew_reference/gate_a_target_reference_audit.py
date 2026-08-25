@@ -30,10 +30,13 @@ from eew_reference.canonical import canonical_sha256
 JsonObject = dict[str, Any]
 FloatArray = predecessor.FloatArray
 
-SCHEMA_VERSION: Final = "eew.exp0011-public-bounded-target-contract/1"
-AUDIT_IDENTITY: Final = "eew-reference/exp0011-public-bounded-target-audit/1"
+SCHEMA_VERSION: Final = "eew.exp0011-public-bounded-target-contract/2"
+AUDIT_IDENTITY: Final = "eew-reference/exp0011-public-bounded-target-audit/2"
 EVIDENCE_CLASS: Final = "registered_project_authored_synthetic_fault_injection"
-HASH_DOMAIN: Final = b"eew-exp0011-public-bounded-target-audit-v1\0"
+HASH_DOMAIN: Final = b"eew-exp0011-public-bounded-target-audit-v2\0"
+V1_SCHEMA_VERSION: Final = "eew.exp0011-public-bounded-target-contract/1"
+V1_AUDIT_IDENTITY: Final = "eew-reference/exp0011-public-bounded-target-audit/1"
+V1_HASH_DOMAIN: Final = b"eew-exp0011-public-bounded-target-audit-v1\0"
 SOURCE_FIXTURE_SHA256: Final = (
     "4e6555f8d2b819baeffbe7db1cab1d425b6b3465d94ebb9575c5ebc18a830a7c"
 )
@@ -250,6 +253,18 @@ def build_audit() -> JsonObject:
                 "provider_data": False,
             },
         },
+        "registration_correction": {
+            "schema_version": target.REGISTRATION_CORRECTION_SCHEMA,
+            "sha256": target.REGISTRATION_CORRECTION_SHA256,
+            "durable_decision": "ADR-0052",
+            "original_fft_identity": target.ORIGINAL_FFT_IDENTITY,
+            "effective_fft_identity": target.FFT_IDENTITY,
+            "first_even_next_fast_length_required": True,
+            "public_odd_length_counterexample_native_samples": 257,
+            "public_odd_default_next_fast_length": 525,
+            "corrected_even_next_fast_length": target._even_next_fast_len(257),
+            "private_value_or_segment_length_used": False,
+        },
         "processing_contract": target.processing_contract(),
         "frozen_natural_limits": {
             "normalized_rmse_maximum": predecessor.NATURAL_NRMSE_MAXIMUM,
@@ -291,6 +306,7 @@ def build_audit() -> JsonObject:
             "all_target_mutation_controls_fail": True,
             "rust_stage_contract_bound": True,
             "record_sample_contract_bound": True,
+            "even_fft_grid_correction_bound": True,
             "private_exp0010_or_exp0011_values_used": False,
             "scientific_gate_result": False,
         },
@@ -323,6 +339,34 @@ def serialized_audit() -> bytes:
     encoded = (json.dumps(build_audit(), indent=2, sort_keys=True) + "\n").encode()
     if len(encoded) > MAXIMUM_BYTES:
         raise RuntimeError("EXP-0011 public audit exceeds its artifact cap")
+    return encoded
+
+
+def build_audit_v1() -> JsonObject:
+    """Rebuild the immutable pre-correction v1 fixture for compatibility."""
+    result = build_audit()
+    result["schema_version"] = V1_SCHEMA_VERSION
+    result["audit_identity"] = V1_AUDIT_IDENTITY
+    result.pop("registration_correction")
+    processing = result["processing_contract"]
+    assert isinstance(processing, dict)
+    processing["fft_identity"] = target.ORIGINAL_FFT_IDENTITY
+    processing.pop("fft_length_even_required")
+    aggregate = result["aggregate"]
+    assert isinstance(aggregate, dict)
+    aggregate.pop("even_fft_grid_correction_bound")
+    result["deterministic_summary_sha256"] = "0" * 64
+    result["deterministic_summary_sha256"] = hashlib.sha256(
+        V1_HASH_DOMAIN + canonical_sha256(result).encode("ascii")
+    ).hexdigest()
+    return result
+
+
+def serialized_audit_v1() -> bytes:
+    """Return the immutable pre-correction v1 fixture bytes."""
+    encoded = (json.dumps(build_audit_v1(), indent=2, sort_keys=True) + "\n").encode()
+    if len(encoded) > MAXIMUM_BYTES:
+        raise RuntimeError("EXP-0011 v1 public audit exceeds its artifact cap")
     return encoded
 
 

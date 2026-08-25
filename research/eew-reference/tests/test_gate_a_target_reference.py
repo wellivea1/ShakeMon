@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -66,7 +67,7 @@ def _trace(values: np.ndarray[Any, Any]) -> Trace:
 def _manual_unit_response(
     values: np.ndarray[Any, Any], residual_delay_seconds: float
 ) -> np.ndarray[Any, Any]:
-    nfft = int(fft.next_fast_len(2 * len(values)))
+    nfft = target._even_next_fast_len(len(values))
     frequencies = np.fft.rfftfreq(nfft, 0.01)
     high = signal.butter(4, 0.5, btype="highpass", fs=100.0, output="sos")
     low = signal.butter(4, 20.0, btype="lowpass", fs=100.0, output="sos")
@@ -107,7 +108,10 @@ def test_combined_target_processor_matches_independent_manual_oracle() -> None:
 
 
 def test_combined_transfer_uses_exact_grid_zero_dc_and_real_nyquist() -> None:
-    nfft = int(fft.next_fast_len(2 * 257))
+    assert int(fft.next_fast_len(2 * 257)) == 525
+    nfft = target._even_next_fast_len(257)
+    assert nfft == 528
+    assert nfft % 2 == 0
     transfer, frequencies, observed_warnings = target._combined_transfer(
         _GridResponse(2.0 + 0.0j), 0.01, nfft, "VEL", 0.02
     )
@@ -115,14 +119,30 @@ def test_combined_transfer_uses_exact_grid_zero_dc_and_real_nyquist() -> None:
     assert np.array_equal(frequencies, np.fft.rfftfreq(nfft, 0.01))
     assert transfer.shape == frequencies.shape
     assert transfer[0] == 0.0j
-    if nfft % 2 == 0:
-        assert transfer[-1].imag == 0.0
+    assert transfer[-1].imag == 0.0
     assert np.isfinite(transfer.real).all()
     assert np.isfinite(transfer.imag).all()
+    with pytest.raises(target.StageTwoError, match="positive and even"):
+        target._combined_transfer(_GridResponse(), 0.01, 525, "ACC", 0.0)
+
+
+def test_even_next_fast_length_is_bounded_and_deterministic() -> None:
+    for native_samples in range(1, 10_001):
+        observed = target._even_next_fast_len(native_samples)
+        assert observed >= 2 * native_samples
+        assert observed % 2 == 0
+        assert target._even_next_fast_len(native_samples) == observed
+    with pytest.raises(target.StageTwoError, match="outside its bound"):
+        target._even_next_fast_len(0)
+    with pytest.raises(target.StageTwoError, match="outside its bound"):
+        target._even_next_fast_len(sys.maxsize)
 
 
 @pytest.mark.parametrize("family", ["0/4", "2/4", "4/6"])
-def test_actual_obspy_evalresp_root_families_are_supported(family: str) -> None:
+@pytest.mark.parametrize("native_samples", [257, 2_003])
+def test_actual_obspy_evalresp_root_families_are_supported(
+    family: str, native_samples: int
+) -> None:
     roots = {
         "0/4": (
             [],
@@ -162,7 +182,7 @@ def test_actual_obspy_evalresp_root_families_are_supported(family: str) -> None:
             )
         ],
     )
-    values = np.zeros(2_003, dtype=np.float64)
+    values = np.zeros(native_samples, dtype=np.float64)
     values[100] = 1.0
     observed, observed_warnings = target.process_reference_trace(
         _trace(values), _Inventory(response), "ACC", 0.02
@@ -231,6 +251,8 @@ def test_processor_rejects_wrong_rate_nonfinite_and_empty_segments() -> None:
 def test_processing_contract_excludes_old_reference_and_production_reuse() -> None:
     contract = target.processing_contract()
     assert contract["identity"] == "evalresp-composed-bounded-target/1"
+    assert contract["fft_identity"] == target.FFT_IDENTITY
+    assert contract["fft_length_even_required"] is True
     assert contract["water_level"] is None
     assert contract["pre_filt_hz"] is None
     assert contract["zero_mean"] is False
@@ -372,7 +394,7 @@ def test_registration_validator_rejects_identity_and_processing_mutation() -> No
                 },
                 "input": "exact_record_aware_uninterrupted_raw_count_segment",
                 "output_unit_by_station": {"GSC": "ACC", "PASC": "VEL"},
-                "fft_identity": target.FFT_IDENTITY,
+                "fft_identity": target.ORIGINAL_FFT_IDENTITY,
                 "fft_padding_minimum_factor": 2,
                 "evalresp_identity": target.EVALRESP_IDENTITY,
                 "target_high_pass_order": 4,
@@ -454,3 +476,109 @@ def test_registration_validator_rejects_identity_and_processing_mutation() -> No
     changed["experiment_id"] = "EXP-0010"
     with pytest.raises(target.StageTwoError, match="identity changed"):
         target.validate_registration(changed)
+
+
+def _registration_correction() -> dict[str, Any]:
+    return {
+        "schema_version": target.REGISTRATION_CORRECTION_SCHEMA,
+        "experiment_id": "EXP-0011",
+        "date_registered": "2026-08-25",
+        "status": (
+            "registered_after_invalid_pre_metric_attempt_before_corrected_"
+            "implementation_or_private_reaccess"
+        ),
+        "durable_decision": "ADR-0052",
+        "source_registration": {
+            "schema_version": target.REGISTRATION_SCHEMA,
+            "sha256": target.REGISTRATION_SHA256,
+            "immutable": True,
+        },
+        "invalid_attempt": {
+            "attempt_id": "exp0011-bounded-target-1787696850",
+            "execution_binding_sha256": (
+                "3882d5e50f64969eb50ffb23f43801045dd00c14b5e53de6bd9a6cb1a0415ad5"
+            ),
+            "production_export_invocations": 1,
+            "production_export_exit": 0,
+            "production_export_sealed_and_nonreusable": True,
+            "offline_evaluator_invocations": 1,
+            "offline_evaluator_exit": 1,
+            "typed_error": "evalresp did not return the exact registered FFT grid",
+            "aggregate_created": False,
+            "diagnostic_directory_created": False,
+            "metric_or_mapping_report_observed": False,
+            "scientific_result": False,
+        },
+        "contradiction": {
+            "field_path": "independent_reference_processing.fft_identity",
+            "original_value": target.ORIGINAL_FFT_IDENTITY,
+            "effective_value": target.FFT_IDENTITY,
+            "original_failure": (
+                "default_next_fast_len_can_be_odd_while_ObsPy_get_evalresp_"
+                "response_always_includes_sample_interval_Nyquist"
+            ),
+            "effective_algorithm": (
+                "repeat_default_scipy_next_fast_len_from_twice_n_or_prior_odd_"
+                "plus_one_until_the_first_even_result"
+            ),
+            "minimum_padding_factor": 2,
+            "exact_evalresp_and_numpy_rfft_grid_equality_required": True,
+            "nyquist_bin_required": True,
+            "nyquist_imaginary_relative_tolerance": 1.0e-12,
+            "thresholds_changed": False,
+            "production_science_changed": False,
+            "corpus_or_slice_changed": False,
+            "combined_transfer_equation_changed": False,
+            "reference_response_target_or_delay_changed": False,
+            "edge_review_or_claim_changed": False,
+        },
+        "public_counterexample": {
+            "provider_data": False,
+            "native_samples": 257,
+            "twice_native_samples": 514,
+            "default_next_fast_len": 525,
+            "default_next_fast_len_is_odd": True,
+            "obspy_evalresp_last_frequency_hz": 50.0,
+            "numpy_rfft_last_frequency_hz": 49.904761904761905,
+            "grids_equal": False,
+            "typed_refusal_reproduced": True,
+            "private_value_or_size_used": False,
+        },
+        "pre_corrected_implementation_state": {},
+        "execution_rule": {
+            "original_registration_and_correction_both_required": True,
+            "exact_hash_binding_required": True,
+            "corrected_public_implementation_and_gate_must_merge_before_rebinding": (
+                True
+            ),
+            "new_additive_execution_binding_must_merge_before_private_reaccess": (True),
+            "entirely_new_verified_empty_no_clobber_parent_required": True,
+            "invalid_production_export_reuse": False,
+            "unlisted_field_change_authorized": False,
+            "same_exp0011_identity_retained": True,
+        },
+        "claim_limits": {
+            "scientific_result": False,
+            "detector_threshold_tuning": False,
+            "detector_or_picker_selection": False,
+            "protected_comparison": False,
+            "captured_or_modeled_latency": False,
+            "warning_time": False,
+            "warning_capability": False,
+            "operational_qualification": False,
+            "official_alert_equivalence": False,
+        },
+    }
+
+
+def test_registration_correction_is_mandatory_and_narrow() -> None:
+    correction = _registration_correction()
+    target.validate_registration_correction(correction)
+    changed = copy.deepcopy(correction)
+    changed["contradiction"]["effective_value"] = target.ORIGINAL_FFT_IDENTITY
+    with pytest.raises(target.StageTwoError, match="FFT contradiction changed"):
+        target.validate_registration_correction(changed)
+    changed = copy.deepcopy(correction)
+    changed["execution_rule"]["invalid_production_export_reuse"] = True
+    with pytest.raises(target.StageTwoError, match="execution rule changed"):
+        target.validate_registration_correction(changed)

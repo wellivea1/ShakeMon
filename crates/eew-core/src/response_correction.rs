@@ -2029,7 +2029,7 @@ mod tests {
     const ADR0050_CONTRACT_AUDIT: &str =
         include_str!("../../../tests/fixtures/gate-a-contract-audit/v1/reference.json");
     const EXP0011_TARGET_AUDIT: &str =
-        include_str!("../../../tests/fixtures/gate-a-bounded-target-reference/v1/reference.json");
+        include_str!("../../../tests/fixtures/gate-a-bounded-target-reference/v2/reference.json");
 
     #[derive(Debug, Deserialize)]
     struct ReferenceCorpus {
@@ -3509,11 +3509,19 @@ mod tests {
         let successor: serde_json::Value = serde_json::from_str(EXP0011_TARGET_AUDIT)?;
         assert_eq!(
             successor["schema_version"],
-            "eew.exp0011-public-bounded-target-contract/1"
+            "eew.exp0011-public-bounded-target-contract/2"
         );
         assert_eq!(
             successor["audit_identity"],
-            "eew-reference/exp0011-public-bounded-target-audit/1"
+            "eew-reference/exp0011-public-bounded-target-audit/2"
+        );
+        assert_eq!(
+            successor["registration_correction"]["sha256"],
+            "999154881a155fde430fa93be71df0952857c5c495c1acd66cd295e436306e17"
+        );
+        assert_eq!(
+            successor["aggregate"]["even_fft_grid_correction_bound"],
+            true
         );
         assert_eq!(
             successor["source_contracts"]["rust_stage_contract"]["schema_version"],
