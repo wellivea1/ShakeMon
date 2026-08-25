@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from eew_reference import gate_a_target_reference_audit as audit
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+FIXTURE = (
+    REPOSITORY_ROOT
+    / "tests"
+    / "fixtures"
+    / "gate-a-bounded-target-reference"
+    / "v1"
+    / "reference.json"
+)
+
+
+@pytest.fixture(scope="module")
+def result() -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(FIXTURE.read_text(encoding="utf-8")))
+
+
+def test_generated_audit_matches_committed_fixture() -> None:
+    encoded = audit.serialized_audit()
+    assert encoded == FIXTURE.read_bytes()
+    parsed = json.loads(encoded)
+    assert parsed["schema_version"] == audit.SCHEMA_VERSION
+    assert parsed["audit_identity"] == audit.AUDIT_IDENTITY
+    assert len(parsed["deterministic_summary_sha256"]) == 64
+
+
+def test_every_registered_family_and_signal_passes(result: dict[str, Any]) -> None:
+    assert result["signals"] == [
+        "impulse",
+        "step",
+        "passband_multitone",
+        "low_transition",
+        "high_transition",
+        "deterministic_broadband",
+    ]
+    assert {family["family"] for family in result["families"]} == {
+        "0/4",
+        "2/4",
+        "4/6",
+    }
+    for family in result["families"]:
+        assert set(family["cases"]) == set(result["signals"])
+        for case in family["cases"].values():
+            assert case["registered_comparison"]["verdict"] == "pass"
+            assert case["registered_comparison"]["normalized_rmse"] < 0.001
+            assert case["registered_comparison"]["best_lag"] == 0
+
+
+def test_old_prefilter_and_mutation_controls_fail(result: dict[str, Any]) -> None:
+    for family in result["families"]:
+        low = family["cases"]["low_transition"]
+        assert low["old_permanent_prefilter_comparison"]["verdict"] == "fail"
+        for case in family["cases"].values():
+            assert case["response_gain_mutation_comparison"]["verdict"] == "fail"
+            assert case["target_gain_mutation_comparison"]["verdict"] == "fail"
+
+
+def test_source_contracts_and_claim_limits_stay_closed(
+    result: dict[str, Any],
+) -> None:
+    source = result["source_contracts"]
+    assert source["rust_stage_contract"] == {
+        "schema_version": "eew.adr0050-natural-signal-contract-audit/1",
+        "audit_identity": "eew-reference/adr0050-public-stage-contract-audit/1",
+        "serialized_sha256": audit.SOURCE_FIXTURE_SHA256,
+        "deterministic_summary_sha256": audit.SOURCE_SUMMARY_SHA256,
+        "rust_binding_test": (
+            "response_correction::tests::adr0050_public_contract_vectors_"
+            "bind_every_registered_rust_family"
+        ),
+    }
+    assert source["record_sample_contract"]["candidate_target_count"] == 60
+    assert source["record_sample_contract"]["provider_data"] is False
+    assert result["aggregate"] == {
+        "family_count": 3,
+        "signal_count": 6,
+        "comparison_count": 18,
+        "all_registered_root_families_covered": True,
+        "all_required_signals_covered": True,
+        "all_combined_target_comparisons_pass": True,
+        "all_old_prefilter_low_transition_controls_fail": True,
+        "all_response_mutation_controls_fail": True,
+        "all_target_mutation_controls_fail": True,
+        "rust_stage_contract_bound": True,
+        "record_sample_contract_bound": True,
+        "private_exp0010_or_exp0011_values_used": False,
+        "scientific_gate_result": False,
+    }
+    assert not any(result["claim_limits"].values())
+
+
+def test_audit_cli_is_no_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "result.json"
+    encoded = json.dumps(
+        {
+            "schema_version": audit.SCHEMA_VERSION,
+            "audit_identity": audit.AUDIT_IDENTITY,
+            "aggregate": {"all_combined_target_comparisons_pass": True},
+            "deterministic_summary_sha256": "0" * 64,
+        }
+    ).encode()
+    monkeypatch.setattr(audit, "serialized_audit", lambda: encoded)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["eew-gate-a-record-target-reference-audit", "--output", str(output)],
+    )
+    assert audit.main() == 0
+    retained = output.read_bytes()
+    assert audit.main() == 1
+    assert output.read_bytes() == retained
+
+
+def test_serialized_audit_enforces_artifact_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(audit, "MAXIMUM_BYTES", 1)
+    monkeypatch.setattr(audit, "build_audit", lambda: {"larger": True})
+    with pytest.raises(RuntimeError, match="artifact cap"):
+        audit.serialized_audit()

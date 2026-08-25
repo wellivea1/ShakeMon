@@ -17,6 +17,7 @@ import shutil
 import sys
 import warnings
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from io import BytesIO
 from itertools import pairwise
@@ -31,6 +32,7 @@ from eew_reference import gate_a_stage_two as legacy
 JsonObject = legacy.JsonObject
 FloatArray = legacy.FloatArray
 StageTwoError = legacy.StageTwoError
+ReferenceProcessor = Callable[[Any, Any, str, float], tuple[FloatArray, list[str]]]
 
 RESULT_SCHEMA: Final = "eew.gate-a-event-rich-stage-2-evaluation/9"
 EVALUATOR_IDENTITY: Final = "eew-reference/exp0010-record-sample-gate-a-stage-2/1"
@@ -1899,7 +1901,10 @@ def _decoded_segments(
     inventory: Any,
     output_unit: str,
     residual_delay_seconds: float,
+    reference_processor: ReferenceProcessor | None = None,
 ) -> tuple[dict[str, FloatArray], list[str]]:
+    if reference_processor is None:
+        reference_processor = legacy._process_reference_trace
     data = _read_bounded_bytes(binding.waveform_path, "reference waveform object")
     if _sha256_bytes(data) != binding.object_identity:
         raise StageTwoError("reference object changed after topology planning")
@@ -1960,7 +1965,7 @@ def _decoded_segments(
             or int(first_trace.stats.npts) != segment.sample_count
         ):
             raise StageTwoError("full decode segment shape changed after planning")
-        values, processing_warnings = legacy._process_reference_trace(
+        values, processing_warnings = reference_processor(
             first_trace,
             inventory,
             output_unit,
@@ -1981,6 +1986,7 @@ def record_reference_streams(
     receipt: JsonObject,
     object_root: Path,
     production: dict[str, legacy.ProductionStation],
+    reference_processor: ReferenceProcessor | None = None,
 ) -> tuple[dict[str, legacy.ReferenceStream], JsonObject]:
     """Plan exact owners globally, then decode and process uninterrupted segments."""
     targets_by_fdsn = record_targets(production_export, configuration, production)
@@ -2159,6 +2165,7 @@ def record_reference_streams(
                 plan.inventory,
                 plan.output_unit,
                 plan.residual_delay_seconds,
+                reference_processor,
             )
             overlap = processed.keys() & segment_values.keys()
             if overlap:

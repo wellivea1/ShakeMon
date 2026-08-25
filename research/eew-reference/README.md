@@ -36,6 +36,8 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `gate_a_semantic_reference` | EXP-0009 value-free semantic-sample planner and comparator |
 | `gate_a_record_reference` | EXP-0010 raw-record/source-sample planner, fixture evaluator, and comparator |
 | `gate_a_contract_audit` | ADR-0050 public-only production/finalized-reference stage-contract audit |
+| `gate_a_target_reference` | EXP-0011 hash-bound raw-record comparator with one bounded combined-transfer oracle |
+| `gate_a_target_reference_audit` | EXP-0011 public synthetic and Rust-lineage contract audit |
 
 ## Usage
 
@@ -60,6 +62,8 @@ uv run --offline --locked --extra gate-a-stage-two eew-gate-a-semantic-reference
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-reference --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-reference-fixture --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-contract-audit --help
+uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-target-reference --help
+uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-target-reference-audit --help
 ```
 
 Both commands accept only absolute, hash-bound inputs. Provider objects, the
@@ -99,6 +103,31 @@ permanent 0.25/0.4/22/25 Hz spectral taper: low-transition comparisons fail
 when that extra taper is present and pass when it is absent. This establishes a
 value-independent contract divergence, not that either side is physically
 authoritative or that the divergence caused any private EXP-0010 value.
+
+EXP-0011 is a separately registered successor and does not reinterpret or
+reuse any sealed EXP-0008/0009/0010 output. It preserves the EXP-0010 production
+export, exact raw-record/source-sample mapping, uninterrupted segment topology,
+response grids, natural limits, edge exclusions, and review rules. Its sole
+change is the finalized offline oracle. On one exact
+`scipy.fft.next_fast_len(2 * segment_samples)` grid, the oracle evaluates the
+complete ObsPy response and independently evaluates the fourth-order 0.5 Hz
+high-pass, fourth-order 20 Hz low-pass, and declared fixed residual delay. It
+forms `target / response` only as one bounded combined transfer, sets DC to
+zero, validates finite non-DC response and transfer bins, enforces real
+Nyquist output when that bin exists, transforms once, and then applies the
+unchanged causal 65-tap anti-alias filter. It does not use a water level,
+response prefilter, mean removal, time taper, production coefficient, or
+production value, and it is never a production fallback.
+
+The committed EXP-0011 public audit covers all three registered response-root
+families and impulse, step, passband, low/high-transition, and deterministic
+broadband signals. All eighteen bounded-target comparisons pass the frozen
+limits; the retained old-prefilter low-transition controls and every registered
+response/target mutation control fail. Rust verifies that the shared
+production hashes remain identical to the ADR-0050 vectors, while the existing
+Rust-generated EXP-0010 fixture retains the exact record/sample and segment
+contract. This is synthetic/component evidence only and authorizes no private
+or operational claim.
 
 Numerical success still leaves physical review pending and does not authorize
 detector selection, latency, warning-time, or operational claims.
