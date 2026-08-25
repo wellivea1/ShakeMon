@@ -11,7 +11,8 @@ use std::{collections::BTreeMap, error::Error, path::PathBuf};
 use eew_core::{
     CanonicalOrientationValidity, CausalResamplingAvailability, CausalResamplingConfig,
     CausalResamplingDesignSummary, CausalResamplingValidity, CausalResponseCorrectionBasis,
-    ComponentEligibility, PhysicalUnit, ResamplingContinuity,
+    ComponentEligibility, ComponentSliceTimingObservation, ComponentWindowTimingBasis,
+    PhysicalUnit, ResamplingContinuity,
 };
 use eew_domain::{ContentHash, UtcTimestamp};
 use eew_ingest::TimingPrecisionBasis;
@@ -30,7 +31,45 @@ use super::{
 
 pub(super) const EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/7";
 const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-export/7";
+pub(super) const SEMANTIC_EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/8";
+const SEMANTIC_EXPORTER_IDENTITY: &str =
+    "eew-core/exp0009-semantic-gate-a-stage-2-production-export/1";
+const SEMANTIC_TIMING_SCHEMA: &str = "eew.gate-a-semantic-alignment-timing/1";
+const SEMANTIC_ALIGNMENT_IDENTITY: &str = "metadata-derived-semantic-sample-projection/1";
 pub(super) const MAX_STAGE_TWO_BYTES: usize = 256 * 1_048_576;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExportLineage {
+    Exp0008ExactJoin,
+    Exp0009SemanticIdentity,
+}
+
+impl ExportLineage {
+    const fn schema(self) -> &'static str {
+        match self {
+            Self::Exp0008ExactJoin => EXPORT_SCHEMA,
+            Self::Exp0009SemanticIdentity => SEMANTIC_EXPORT_SCHEMA,
+        }
+    }
+
+    const fn exporter_identity(self) -> &'static str {
+        match self {
+            Self::Exp0008ExactJoin => EXPORTER_IDENTITY,
+            Self::Exp0009SemanticIdentity => SEMANTIC_EXPORTER_IDENTITY,
+        }
+    }
+
+    const fn deterministic_hash_domain(self) -> &'static [u8] {
+        match self {
+            Self::Exp0008ExactJoin => b"eew-gate-a-event-rich-stage-2-production-v7\0",
+            Self::Exp0009SemanticIdentity => b"eew-gate-a-exp0009-semantic-stage-2-production-v1\0",
+        }
+    }
+
+    const fn includes_semantic_timing(self) -> bool {
+        matches!(self, Self::Exp0009SemanticIdentity)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct StageTwoStreamDesign {
@@ -116,7 +155,19 @@ struct StageTwoChannelValues {
     output_grid_phase_nanos: Option<i64>,
     timing_precision_basis: TimingPrecisionBasis,
     timing_quantum_nanos: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic_alignment_timing: Option<StageTwoSemanticAlignmentTiming>,
     values: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Serialize)]
+struct StageTwoSemanticAlignmentTiming {
+    schema_version: &'static str,
+    alignment_identity: &'static str,
+    output_to_native_index_factor: u32,
+    native_sample_count: u32,
+    input_timing_basis: ComponentWindowTimingBasis,
+    input_slice_timing: Vec<ComponentSliceTimingObservation>,
 }
 
 #[derive(Debug, Serialize)]
@@ -219,8 +270,31 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     write_result_to_path(&configured_path, &json)
 }
 
+pub(super) fn export_semantic(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    let json = build_semantic_export(arguments)?;
+    let configured_path = std::env::var_os("EEW_GATE_A_EXP0009_PRODUCTION_PATH")
+        .map(PathBuf::from)
+        .ok_or("EEW_GATE_A_EXP0009_PRODUCTION_PATH is required")?;
+    write_result_to_path(&configured_path, &json)
+}
+
 pub(super) fn build_export(
     arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_export_for(arguments, ExportLineage::Exp0008ExactJoin)
+}
+
+pub(super) fn build_semantic_export(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_export_for(arguments, ExportLineage::Exp0009SemanticIdentity)
+}
+
+fn build_export_for(
+    arguments: impl Iterator<Item = String>,
+    lineage: ExportLineage,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
     if fields.len() != 6 {
@@ -304,7 +378,7 @@ pub(super) fn build_export(
                     && timing.window_end_exclusive_utc.unix_nanos()
                         <= interval.end_exclusive_unix_nanos
             })
-            .map(|frame| export_frame(frame, &mut stream_designs))
+            .map(|frame| export_frame(frame, &mut stream_designs, lineage))
             .collect::<Result<Vec<_>, _>>()?;
         let mut frame_count_by_group = BTreeMap::<String, u64>::new();
         for frame in &frames {
@@ -358,7 +432,7 @@ pub(super) fn build_export(
         return Err("Stage-2 production rerun no longer meets the frozen sample floor".into());
     }
     let deterministic_summary_sha256 = event_hash(
-        b"eew-gate-a-event-rich-stage-2-production-v7\0",
+        lineage.deterministic_hash_domain(),
         &(
             &configuration_sha256,
             expected_evaluation_sha256,
@@ -372,8 +446,8 @@ pub(super) fn build_export(
         ),
     )?;
     let result = StageTwoProductionExport {
-        schema_version: EXPORT_SCHEMA,
-        exporter_identity: EXPORTER_IDENTITY,
+        schema_version: lineage.schema(),
+        exporter_identity: lineage.exporter_identity(),
         evidence_class: EVIDENCE_CLASS,
         qualification: concat!(
             "private Stage-2 production values for offline registered comparison only; ",
@@ -570,6 +644,7 @@ fn verify_stage_one_authorization(
 fn export_frame(
     frame: &DetectorInputFrame,
     stream_designs: &mut BTreeMap<String, StageTwoStreamDesign>,
+    lineage: ExportLineage,
 ) -> Result<StageTwoProductionFrame, Box<dyn Error>> {
     let component = frame.component_window().summary();
     let group = group_label(&component.group);
@@ -605,6 +680,10 @@ fn export_frame(
                 Some(values) => Some(values?),
                 None => None,
             };
+            let semantic_alignment_timing = lineage
+                .includes_semantic_timing()
+                .then(|| semantic_alignment_timing(frame, &summary.canonical_source))
+                .transpose()?;
             Ok(StageTwoChannelValues {
                 fdsn,
                 continuity: summary.continuity.clone(),
@@ -615,6 +694,7 @@ fn export_frame(
                 output_grid_phase_nanos: summary.output_grid_phase_nanos,
                 timing_precision_basis: summary.timing_precision_basis,
                 timing_quantum_nanos: summary.timing_quantum_nanos,
+                semantic_alignment_timing,
                 values,
             })
         })
@@ -674,6 +754,40 @@ fn export_frame(
         instrument_residual_delay_nanos: frame.summary().instrument_residual_delay_nanos,
         channels,
         canonical,
+    })
+}
+
+fn semantic_alignment_timing(
+    frame: &DetectorInputFrame,
+    canonical_source: &str,
+) -> Result<StageTwoSemanticAlignmentTiming, Box<dyn Error>> {
+    let channel = frame
+        .component_window()
+        .channels()
+        .iter()
+        .find(|channel| channel.canonical_source() == canonical_source)
+        .ok_or("semantic Stage-2 timing has no matching component channel")?;
+    let processing = channel.processing();
+    if processing.timing_basis.window_index
+        != frame
+            .component_window()
+            .summary()
+            .window_timing_basis
+            .window_index
+        || processing.timing_basis.sample_rate_hz != 100
+        || processing.timing_basis.sample_period_nanos != 10_000_000
+        || channel.expected_samples() != 100
+        || processing.slice_timing.is_empty()
+    {
+        return Err("semantic Stage-2 timing evidence has an unsupported native grid".into());
+    }
+    Ok(StageTwoSemanticAlignmentTiming {
+        schema_version: SEMANTIC_TIMING_SCHEMA,
+        alignment_identity: SEMANTIC_ALIGNMENT_IDENTITY,
+        output_to_native_index_factor: 2,
+        native_sample_count: channel.expected_samples(),
+        input_timing_basis: processing.timing_basis.clone(),
+        input_slice_timing: processing.slice_timing.clone(),
     })
 }
 
@@ -737,7 +851,8 @@ fn group_label(group: &eew_core::ComponentGroupKey) -> String {
 
 fn usage() -> &'static str {
     concat!(
-        "usage: gate_a_coverage event-rich-stage-2-export <private-object-root> ",
+        "usage: gate_a_coverage <event-rich-stage-2-export|",
+        "event-rich-stage-2-semantic-export> <private-object-root> ",
         "<private-acquisition-receipt> <run-configuration-json> ",
         "<run-configuration-sha256> <stage-1-evaluation-json> ",
         "<stage-1-evaluation-sha256>"

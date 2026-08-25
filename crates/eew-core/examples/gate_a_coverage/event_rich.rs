@@ -74,6 +74,12 @@ pub(super) fn export_stage_two(
     stage_two::export(arguments)
 }
 
+pub(super) fn export_stage_two_semantic(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    stage_two::export_semantic(arguments)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfiguredRole {
@@ -2781,6 +2787,7 @@ mod tests {
                 channel["output_grid_phase_nanos"].as_i64() == Some(expected_phase_nanos)
                     && channel["timing_precision_basis"] == "mini_seed3_nanosecond"
                     && channel["timing_quantum_nanos"] == 1
+                    && channel.get("semantic_alignment_timing").is_none()
             }));
             assert_eq!(
                 available_channels
@@ -2800,6 +2807,82 @@ mod tests {
                 .as_array()
                 .is_some_and(|values| !values.is_empty())
         }));
+        let semantic_export = stage_two::build_semantic_export(arguments.clone().into_iter())?;
+        assert!(semantic_export.len() < stage_two::MAX_STAGE_TWO_BYTES);
+        assert!(
+            semantic_export.len().saturating_sub(export.len()) < 32 * 1_048_576,
+            "semantic timing evidence exceeded its synthetic overhead bound"
+        );
+        let semantic: serde_json::Value = serde_json::from_slice(&semantic_export)?;
+        assert_eq!(
+            semantic["schema_version"],
+            stage_two::SEMANTIC_EXPORT_SCHEMA
+        );
+        assert_ne!(
+            semantic["deterministic_summary_sha256"],
+            value["deterministic_summary_sha256"]
+        );
+        for frame in semantic["intervals"]
+            .as_array()
+            .ok_or("semantic Stage-2 intervals are not an array")?
+            .iter()
+            .flat_map(|interval| interval["frames"].as_array().into_iter().flatten())
+        {
+            let window_index = frame["window_index"]
+                .as_i64()
+                .ok_or("semantic frame window index is not signed")?;
+            for channel in frame["channels"]
+                .as_array()
+                .ok_or("semantic frame channels are not an array")?
+            {
+                let timing = channel["semantic_alignment_timing"]
+                    .as_object()
+                    .ok_or("semantic timing evidence is absent")?;
+                assert_eq!(
+                    timing["schema_version"],
+                    "eew.gate-a-semantic-alignment-timing/1"
+                );
+                assert_eq!(
+                    timing["alignment_identity"],
+                    "metadata-derived-semantic-sample-projection/1"
+                );
+                assert_eq!(timing["output_to_native_index_factor"], 2);
+                assert_eq!(timing["native_sample_count"], 100);
+                let basis = timing["input_timing_basis"]
+                    .as_object()
+                    .ok_or("semantic input timing basis is absent")?;
+                assert_eq!(basis["window_index"].as_i64(), Some(window_index));
+                assert_eq!(basis["sample_rate_hz"], 100);
+                assert_eq!(basis["sample_period_nanos"], 10_000_000);
+                let selected_quantum = basis["timing_quantum_nanos"]
+                    .as_u64()
+                    .ok_or("selected timing quantum is not unsigned")?;
+                let selected_start = basis["window_start_utc"]
+                    .as_i64()
+                    .ok_or("selected window start is not signed")?;
+                let observations = timing["input_slice_timing"]
+                    .as_array()
+                    .ok_or("semantic slice timing is not an array")?;
+                assert!(!observations.is_empty());
+                for observation in observations {
+                    let observed_quantum = observation["timing_quantum_nanos"]
+                        .as_u64()
+                        .ok_or("observed timing quantum is not unsigned")?;
+                    assert_eq!(
+                        observation["allowed_residual_nanos"].as_u64(),
+                        selected_quantum
+                            .checked_add(observed_quantum)
+                            .and_then(|value| value.checked_add(1))
+                    );
+                    assert_eq!(
+                        observation["residual_nanos"].as_i64(),
+                        observation["observed_window_start_utc"]
+                            .as_i64()
+                            .and_then(|observed| observed.checked_sub(selected_start))
+                    );
+                }
+            }
+        }
         assert!(
             stage_two::build_export(
                 arguments

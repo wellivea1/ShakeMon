@@ -305,6 +305,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("event-rich") => event_rich::run(std::env::args().skip(2)),
         Some("event-rich-evaluate") => event_rich::evaluate(std::env::args().skip(2)),
         Some("event-rich-stage-2-export") => event_rich::export_stage_two(std::env::args().skip(2)),
+        Some("event-rich-stage-2-semantic-export") => {
+            event_rich::export_stage_two_semantic(std::env::args().skip(2))
+        }
         _ => run_legacy(),
     }
 }

@@ -1307,9 +1307,7 @@ def production_station_data(
             summary.get("stations"), "interval station summaries"
         )
         interval_start = _utc_nanos(summary.get("start_utc"), "interval start")
-        interval_end = _utc_nanos(
-            summary.get("end_exclusive_utc"), "interval end"
-        )
+        interval_end = _utc_nanos(summary.get("end_exclusive_utc"), "interval end")
         if interval_end <= interval_start:
             raise StageTwoError("production interval duration is not positive")
         expected_groups = {
@@ -1595,6 +1593,39 @@ def _select_exact_reference_timestamps(
     }
 
 
+def _process_reference_trace(
+    work: Any,
+    inventory: Inventory,
+    output_unit: str,
+    residual_delay_seconds: float,
+) -> tuple[FloatArray, list[str]]:
+    """Apply the one shared EXP-0008/0009 offline reference chain."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        work.remove_response(
+            inventory=inventory,
+            output=output_unit,
+            water_level=None,
+            pre_filt=(0.25, 0.4, 22.0, 25.0),
+            zero_mean=True,
+            taper=True,
+            taper_fraction=0.05,
+        )
+    values = np.asarray(work.data, dtype=np.float64)
+    high = signal.butter(4, 0.5, btype="highpass", fs=100.0, output="sos")
+    low = signal.butter(4, 20.0, btype="lowpass", fs=100.0, output="sos")
+    values = np.asarray(signal.sosfilt(high, values), dtype=np.float64)
+    values = np.asarray(signal.sosfilt(low, values), dtype=np.float64)
+    values = fractional_delay_fft(values, residual_delay_seconds, 100.0)
+    anti_alias = signal.firwin(
+        65, 20.0, window="hamming", pass_zero="lowpass", fs=100.0, scale=True
+    )
+    values = np.asarray(signal.lfilter(anti_alias, [1.0], values), dtype=np.float64)
+    if values.ndim != 1 or not np.isfinite(values).all():
+        raise StageTwoError("processed reference values are invalid")
+    return values, [str(item.message) for item in caught]
+
+
 def _reference_segment(
     waveform_path: Path,
     inventory: Inventory,
@@ -1631,28 +1662,13 @@ def _reference_segment(
         )
         if int(work.stats.npts) == 0:
             continue
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            work.remove_response(
-                inventory=inventory,
-                output=output_unit,
-                water_level=None,
-                pre_filt=(0.25, 0.4, 22.0, 25.0),
-                zero_mean=True,
-                taper=True,
-                taper_fraction=0.05,
-            )
-        retained_warnings.extend(str(item.message) for item in caught)
-        values = np.asarray(work.data, dtype=np.float64)
-        high = signal.butter(4, 0.5, btype="highpass", fs=100.0, output="sos")
-        low = signal.butter(4, 20.0, btype="lowpass", fs=100.0, output="sos")
-        values = np.asarray(signal.sosfilt(high, values), dtype=np.float64)
-        values = np.asarray(signal.sosfilt(low, values), dtype=np.float64)
-        values = fractional_delay_fft(values, residual_delay_seconds, 100.0)
-        anti_alias = signal.firwin(
-            65, 20.0, window="hamming", pass_zero="lowpass", fs=100.0, scale=True
+        values, observed_warnings = _process_reference_trace(
+            work,
+            inventory,
+            output_unit,
+            residual_delay_seconds,
         )
-        values = np.asarray(signal.lfilter(anti_alias, [1.0], values), dtype=np.float64)
+        retained_warnings.extend(observed_warnings)
         start = int(work.stats.starttime.ns)
         segment_values = _select_exact_reference_timestamps(
             values, start, required_output_timestamps
@@ -1816,6 +1832,8 @@ def _metric_or_insufficient(
     production: dict[int, float],
     reference: dict[int, float],
     timestamps: list[int],
+    *,
+    missing_reason: str = "missing_timestamp_join",
 ) -> tuple[NaturalMetric, int]:
     joined = [timestamp for timestamp in timestamps if timestamp in reference]
     missing = len(timestamps) - len(joined)
@@ -1833,7 +1851,7 @@ def _metric_or_insufficient(
             normalized_cross_correlation_by_lag={},
             best_lag=None,
             verdict="insufficient_evidence",
-            failures=["missing_timestamp_join"],
+            failures=[missing_reason],
         )
         return metric, missing
     metric = natural_metric(
@@ -1845,7 +1863,7 @@ def _metric_or_insufficient(
             **{
                 **asdict(metric),
                 "verdict": "insufficient_evidence",
-                "failures": [*metric.failures, "missing_timestamp_join"],
+                "failures": [*metric.failures, missing_reason],
             }
         )
     return metric, missing
@@ -1855,6 +1873,9 @@ def natural_comparisons(
     configuration: JsonObject,
     production: dict[str, ProductionStation],
     reference: dict[str, ReferenceStream],
+    *,
+    missing_reason: str = "missing_timestamp_join",
+    missing_count_field: str = "missing_exact_timestamps",
 ) -> tuple[JsonObject, dict[str, dict[str, dict[int, float]]]]:
     """Compare all six channels and both canonical station products."""
     results: JsonObject = {}
@@ -1875,11 +1896,14 @@ def natural_comparisons(
         station_failures: list[str] = []
         for fdsn in stream_ids:
             metric, missing = _metric_or_insufficient(
-                state.channels[fdsn], reference[fdsn].values, state.timestamps
+                state.channels[fdsn],
+                reference[fdsn].values,
+                state.timestamps,
+                missing_reason=missing_reason,
             )
             channel_results[fdsn] = {
                 **asdict(metric),
-                "missing_exact_timestamps": missing,
+                missing_count_field: missing,
             }
             if metric.verdict != "pass":
                 station_failures.append(fdsn)
@@ -1897,11 +1921,14 @@ def natural_comparisons(
         ]
         for axis in ("z_up", "north", "east"):
             metric, missing = _metric_or_insufficient(
-                state.canonical[axis], canonical_reference[axis], state.timestamps
+                state.canonical[axis],
+                canonical_reference[axis],
+                state.timestamps,
+                missing_reason=missing_reason,
             )
             axis_results[axis] = {
                 **asdict(metric),
-                "missing_exact_timestamps": missing,
+                missing_count_field: missing,
             }
             if metric.verdict != "pass":
                 station_failures.append(f"canonical_{axis}")
@@ -1931,21 +1958,21 @@ def natural_comparisons(
                 **asdict(aggregate),
                 "compared_samples": len(joined),
                 "scalar_components_compared": int(production_vectors.size),
-                "missing_exact_timestamps": len(canonical_missing),
+                missing_count_field: len(canonical_missing),
             }
             if canonical_missing:
                 aggregate_value["verdict"] = "insufficient_evidence"
                 aggregate_value["failures"] = [
                     *cast(list[str], aggregate_value["failures"]),
-                    "missing_timestamp_join",
+                    missing_reason,
                 ]
         else:
             aggregate_value = {
                 "compared_samples": 0,
                 "scalar_components_compared": 0,
-                "missing_exact_timestamps": len(state.timestamps),
+                missing_count_field: len(state.timestamps),
                 "verdict": "insufficient_evidence",
-                "failures": ["missing_timestamp_join"],
+                "failures": [missing_reason],
             }
         if aggregate_value["verdict"] != "pass":
             station_failures.append("canonical_station_output")
@@ -2201,6 +2228,10 @@ def write_review_plots(
     production: dict[str, ProductionStation],
     reference_streams_by_fdsn: dict[str, ReferenceStream],
     reference_canonical: dict[str, dict[str, dict[int, float]]],
+    *,
+    experiment_label: str = "EXP-0008",
+    evaluator_identity: str = EVALUATOR_IDENTITY,
+    missing_reason: str = "missing_timestamp_join",
 ) -> JsonObject:
     """Atomically publish private review aids selected without disagreement."""
     _require_private_path(diagnostic_directory, "diagnostic directory", existing=False)
@@ -2217,6 +2248,9 @@ def write_review_plots(
             production,
             reference_streams_by_fdsn,
             reference_canonical,
+            experiment_label=experiment_label,
+            evaluator_identity=evaluator_identity,
+            missing_reason=missing_reason,
         )
         if diagnostic_directory.exists():
             raise StageTwoError("diagnostic directory must remain no-clobber")
@@ -2233,6 +2267,10 @@ def _write_review_plots_in_directory(
     production: dict[str, ProductionStation],
     reference_streams_by_fdsn: dict[str, ReferenceStream],
     reference_canonical: dict[str, dict[str, dict[int, float]]],
+    *,
+    experiment_label: str = "EXP-0008",
+    evaluator_identity: str = EVALUATOR_IDENTITY,
+    missing_reason: str = "missing_timestamp_join",
 ) -> JsonObject:
     import matplotlib
 
@@ -2342,7 +2380,7 @@ def _write_review_plots_in_directory(
                 else:
                     channel_metrics[fdsn] = {
                         "verdict": "insufficient_evidence",
-                        "failures": ["missing_timestamp_join"],
+                        "failures": [missing_reason],
                         "compared_samples": 0,
                     }
                 axis_plot.set_ylabel(fdsn)
@@ -2401,7 +2439,7 @@ def _write_review_plots_in_directory(
             axes[0].legend(loc="upper right")
             axes[-1].set_xlabel("seconds from slice start")
             figure.suptitle(
-                f"EXP-0008 {station_id} {label} — {station_unit}; "
+                f"{experiment_label} {station_id} {label} — {station_unit}; "
                 f"residual delay {residual_delay_seconds:.9f} s; "
                 "review aid only"
             )
@@ -2410,7 +2448,7 @@ def _write_review_plots_in_directory(
             path = diagnostic_directory / filename
             if path.exists():
                 raise StageTwoError("diagnostic plot target unexpectedly exists")
-            figure.savefig(path, dpi=140, metadata={"Software": EVALUATOR_IDENTITY})
+            figure.savefig(path, dpi=140, metadata={"Software": evaluator_identity})
             plt.close(figure)
             size = path.stat().st_size
             total_bytes += size
@@ -2437,7 +2475,7 @@ def _write_review_plots_in_directory(
                         if canonical_timestamps
                         else {
                             "verdict": "insufficient_evidence",
-                            "failures": ["missing_timestamp_join"],
+                            "failures": [missing_reason],
                             "compared_samples": 0,
                         }
                     ),
@@ -2732,7 +2770,11 @@ def _sanitize_result(value: Any) -> None:
 
 
 def _encode_result_with_budget(
-    result: JsonObject, production_export_bytes: int, private_plot_bytes: int
+    result: JsonObject,
+    production_export_bytes: int,
+    private_plot_bytes: int,
+    *,
+    deterministic_hash_domain: bytes = b"eew-gate-a-stage-2-evaluation-v7\0",
 ) -> bytes:
     if production_export_bytes <= 0 or private_plot_bytes < 0:
         raise StageTwoError("Stage-2 artifact sizes are invalid")
@@ -2768,7 +2810,7 @@ def _encode_result_with_budget(
         result, sort_keys=True, separators=(",", ":"), allow_nan=False
     ).encode()
     result["deterministic_summary_sha256"] = _sha256_bytes(
-        b"eew-gate-a-stage-2-evaluation-v7\0" + canonical
+        deterministic_hash_domain + canonical
     )
     _sanitize_result(result)
     encoded = (

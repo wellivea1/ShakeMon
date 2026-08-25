@@ -25,10 +25,10 @@ support that was not, and could not be, type-checked here.
 | Gate | Result |
 | --- | --- |
 | `uv sync --locked --extra gate-a-stage-two` | pass |
-| `uv run --extra gate-a-stage-two ruff format --check .` | pass, 23 files |
+| `uv run --extra gate-a-stage-two ruff format --check .` | pass, 25 files |
 | `uv run --extra gate-a-stage-two ruff check .` | pass |
-| `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 21 files |
-| `uv run --extra gate-a-stage-two pytest` | pass, 168 tests |
+| `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 23 files |
+| `uv run --extra gate-a-stage-two pytest` | pass, 191 tests |
 | Double vector regeneration | byte-identical |
 
 Regeneration was confirmed two independent ways: the canonical hash reported by
@@ -188,10 +188,67 @@ explicit null. These checks prevent Rust tuple hashes and hand-authored text
 timestamps from drifting across the Python boundary.
 Workspace Clippy with every target/feature and warnings denied passed.
 
-This is registered synthetic/fault-injection evidence, not a Stage-2 scientific
-outcome. The exact private ObsPy/evalresp and natural-record run remains
-unexecuted until the public implementation and separate execution binding are
-merged and frozen.
+This section's implementation checks are registered synthetic/fault-injection
+evidence. A later exact-bound private EXP-0008 run completed as historical
+scientific replay without a latency claim: all six response grids passed, but
+the frozen exact timestamp join produced zero natural-record matches for every
+channel and canonical axis. EXP-0008 and Gate C1 therefore closed at
+`insufficient_evidence`; no detector selection or warning claim was authorized.
+No private amplitude, plot, or reconstructive provider payload is included here.
+
+### 3.6 EXP-0009 semantic-sample successor implementation
+
+EXP-0009 is a distinct registered successor to the completed, insufficient-
+evidence EXP-0008 exact-join lineage. It does not reinterpret or reuse the old
+private Stage-2 artifact. Its public implementation was validated without
+opening any private waveform or Stage-2 value.
+
+The 22 focused Python tests cover every registered pre-access case:
+
+* exact, positive/negative within-precision, exact-boundary, one-nanosecond-
+  outside, and half-period residual behavior;
+* fixed 100-to-50 Hz index projection, wrong-rate/factor rejection, duplicate
+  candidates, discontinuous-segment locality, and first/last output samples;
+* miniSEED record-packetization and input-permutation invariance;
+* frame-local phase and precision changes;
+* amplitude mutation leaving the value-free plan hash unchanged;
+* immutability of the EXP-0008 exact-join identities;
+* no-clobber output and the combined 256 MiB artifact cap;
+* exact frozen-registration validation, cross-stream isolation, typed source-
+  timing failures, mapping completeness as a verdict precondition, and a
+  compact-mapping evidence-size invariant that preserves artifact-cap headroom.
+
+The evaluator performs a header-only pass across all six streams before the
+first amplitude decode. It freezes a domain-separated plan hash, then verifies
+that the later full decode has exactly the planned segment grid before invoking
+the one shared EXP-0008/0009 ObsPy/SciPy response and filtering chain. The
+private result retains each target's production timestamp, independently
+decoded reference timestamp, signed residual, allowance, segment identity, and
+mapping status in a compact dictionary-coded row format. No waveform amplitude
+is an input to alignment, and no interpolation, fractional grid shift, fitted
+lag, timestamp relabeling, or selected exclusion exists.
+
+The paired Rust exporter passed all 22 `gate_a_coverage` example tests in both
+debug and release profiles. The legacy `/7` export remains byte-contract
+separate and omits semantic timing; the new `/8` export has a distinct schema,
+identity, hash domain, and environment-selected output path. Its tests traverse
+every semantic channel frame and verify the ADR-0036 timing basis, native count,
+2:1 index factor, retained slice observations, signed residual arithmetic, and
+precision allowance arithmetic. The synthetic export also caps semantic timing
+overhead at 32 MiB relative to its immutable `/7` counterpart.
+
+The repository-wide `cargo xtask ci` gate also passed after these changes:
+1,400/1,400 Rust tests, doctests, all-feature documentation, workspace and fuzz
+Clippy with warnings denied, dependency policy checks, 28,107 deterministic
+fuzz-smoke cases, typo/workflow/TOML checks, and the Python gates above. The
+separate completion-status audit returned its expected checkpoint exit because
+26 required matrix rows remain partial and 50 remain unimplemented; it reported
+zero invalid or stale rows.
+
+This remains registered synthetic/fault-injection and component evidence only.
+No EXP-0009 scientific result exists until the public implementation is merged,
+an exact internal execution binding is separately frozen and merged, and the
+fresh no-clobber private run is executed without network access.
 
 ## 4. Known limitations and what was not verified
 
