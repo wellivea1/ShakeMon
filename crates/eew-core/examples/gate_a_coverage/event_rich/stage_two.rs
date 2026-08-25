@@ -6,6 +6,8 @@
 //! and coefficient lineage it must compare. The resulting artifact is private,
 //! bounded, atomic, and never suitable for publication.
 
+mod public_record_fixture;
+
 use std::{collections::BTreeMap, error::Error, path::PathBuf};
 
 use eew_core::{
@@ -34,14 +36,19 @@ const EXPORTER_IDENTITY: &str = "eew-core/event-rich-gate-a-stage-2-production-e
 pub(super) const SEMANTIC_EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/8";
 const SEMANTIC_EXPORTER_IDENTITY: &str =
     "eew-core/exp0009-semantic-gate-a-stage-2-production-export/1";
+pub(super) const RECORD_SAMPLE_EXPORT_SCHEMA: &str = "eew.gate-a-event-rich-stage-2-production/9";
+const RECORD_SAMPLE_EXPORTER_IDENTITY: &str =
+    "eew-core/exp0010-record-sample-gate-a-stage-2-production-export/1";
 const SEMANTIC_TIMING_SCHEMA: &str = "eew.gate-a-semantic-alignment-timing/1";
 const SEMANTIC_ALIGNMENT_IDENTITY: &str = "metadata-derived-semantic-sample-projection/1";
+const RECORD_SAMPLE_ALIGNMENT_IDENTITY: &str = "raw-record-content-sample-projection/1";
 pub(super) const MAX_STAGE_TWO_BYTES: usize = 256 * 1_048_576;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ExportLineage {
     Exp0008ExactJoin,
     Exp0009SemanticIdentity,
+    Exp0010RecordSampleIdentity,
 }
 
 impl ExportLineage {
@@ -49,6 +56,7 @@ impl ExportLineage {
         match self {
             Self::Exp0008ExactJoin => EXPORT_SCHEMA,
             Self::Exp0009SemanticIdentity => SEMANTIC_EXPORT_SCHEMA,
+            Self::Exp0010RecordSampleIdentity => RECORD_SAMPLE_EXPORT_SCHEMA,
         }
     }
 
@@ -56,6 +64,7 @@ impl ExportLineage {
         match self {
             Self::Exp0008ExactJoin => EXPORTER_IDENTITY,
             Self::Exp0009SemanticIdentity => SEMANTIC_EXPORTER_IDENTITY,
+            Self::Exp0010RecordSampleIdentity => RECORD_SAMPLE_EXPORTER_IDENTITY,
         }
     }
 
@@ -63,11 +72,24 @@ impl ExportLineage {
         match self {
             Self::Exp0008ExactJoin => b"eew-gate-a-event-rich-stage-2-production-v7\0",
             Self::Exp0009SemanticIdentity => b"eew-gate-a-exp0009-semantic-stage-2-production-v1\0",
+            Self::Exp0010RecordSampleIdentity => {
+                b"eew-gate-a-exp0010-record-sample-stage-2-production-v1\0"
+            }
         }
     }
 
     const fn includes_semantic_timing(self) -> bool {
-        matches!(self, Self::Exp0009SemanticIdentity)
+        matches!(
+            self,
+            Self::Exp0009SemanticIdentity | Self::Exp0010RecordSampleIdentity
+        )
+    }
+
+    const fn alignment_identity(self) -> &'static str {
+        match self {
+            Self::Exp0008ExactJoin | Self::Exp0009SemanticIdentity => SEMANTIC_ALIGNMENT_IDENTITY,
+            Self::Exp0010RecordSampleIdentity => RECORD_SAMPLE_ALIGNMENT_IDENTITY,
+        }
     }
 }
 
@@ -280,6 +302,22 @@ pub(super) fn export_semantic(
     write_result_to_path(&configured_path, &json)
 }
 
+pub(super) fn export_record_sample(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    let json = build_record_sample_export(arguments)?;
+    let configured_path = std::env::var_os("EEW_GATE_A_EXP0010_PRODUCTION_PATH")
+        .map(PathBuf::from)
+        .ok_or("EEW_GATE_A_EXP0010_PRODUCTION_PATH is required")?;
+    write_result_to_path(&configured_path, &json)
+}
+
+pub(super) fn export_public_record_fixture(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    public_record_fixture::export(arguments)
+}
+
 pub(super) fn build_export(
     arguments: impl Iterator<Item = String>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
@@ -290,6 +328,12 @@ pub(super) fn build_semantic_export(
     arguments: impl Iterator<Item = String>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     build_export_for(arguments, ExportLineage::Exp0009SemanticIdentity)
+}
+
+pub(super) fn build_record_sample_export(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_export_for(arguments, ExportLineage::Exp0010RecordSampleIdentity)
 }
 
 fn build_export_for(
@@ -682,7 +726,7 @@ fn export_frame(
             };
             let semantic_alignment_timing = lineage
                 .includes_semantic_timing()
-                .then(|| semantic_alignment_timing(frame, &summary.canonical_source))
+                .then(|| semantic_alignment_timing(frame, &summary.canonical_source, lineage))
                 .transpose()?;
             Ok(StageTwoChannelValues {
                 fdsn,
@@ -760,6 +804,7 @@ fn export_frame(
 fn semantic_alignment_timing(
     frame: &DetectorInputFrame,
     canonical_source: &str,
+    lineage: ExportLineage,
 ) -> Result<StageTwoSemanticAlignmentTiming, Box<dyn Error>> {
     let channel = frame
         .component_window()
@@ -783,7 +828,7 @@ fn semantic_alignment_timing(
     }
     Ok(StageTwoSemanticAlignmentTiming {
         schema_version: SEMANTIC_TIMING_SCHEMA,
-        alignment_identity: SEMANTIC_ALIGNMENT_IDENTITY,
+        alignment_identity: lineage.alignment_identity(),
         output_to_native_index_factor: 2,
         native_sample_count: channel.expected_samples(),
         input_timing_basis: processing.timing_basis.clone(),

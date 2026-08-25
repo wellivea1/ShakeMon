@@ -1,6 +1,6 @@
 # Validation and limitations
 
-_Last updated: 2026-08-24._
+_Last updated: 2026-08-25._
 
 This document records what was actually executed, what it established, and what
 remains unverified. A check is listed as passing only if it ran.
@@ -27,8 +27,8 @@ support that was not, and could not be, type-checked here.
 | `uv sync --locked --extra gate-a-stage-two` | pass |
 | `uv run --extra gate-a-stage-two ruff format --check .` | pass, 25 files |
 | `uv run --extra gate-a-stage-two ruff check .` | pass |
-| `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 23 files |
-| `uv run --extra gate-a-stage-two pytest` | pass, 194 tests |
+| `uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests` | pass, 25 files |
+| `uv run --extra gate-a-stage-two pytest` | pass, 205 tests |
 | Double vector regeneration | byte-identical |
 
 Regeneration was confirmed two independent ways: the canonical hash reported by
@@ -275,6 +275,69 @@ topology instead. Overlaps remain separate, causing an explicit ambiguous-
 mapping verdict rather than a value-dependent merge. This correction again
 requires a new public merge, additive internal binding, and entirely new private
 parent; neither sealed production artifact is reusable.
+
+### 3.7 EXP-0010 raw-record/source-sample successor implementation
+
+EXP-0010 is a new pre-access lineage under ADR-0048. It does not reinterpret
+EXP-0009 or reuse either prior sealed production artifact. Its reference key is
+the exact interval, FDSN stream, SHA-256 of one complete raw miniSEED record,
+and source sample index. The implementation walks and hashes every exact
+512-byte record, independently decodes each header and timing precision, and
+freezes the complete owner-to-segment table before the first decoded amplitude
+array becomes available. Whole-object/coalesced trace start time is never used
+as the identity of a later record sample.
+
+A fail-closed implementation check also found that the original EXP-0010
+machine registration mistyped its claimed-unchanged response-grid
+cardinalities as `20001/5001`. Before implementation completed or any private
+EXP-0010 access occurred, ADR-0049 added correction 1, SHA-256
+`e034cd936c1022fb1f466578e8733c9af9cc28cd3e686f0fad30a5c97d8c82d7`.
+The original registration remains immutable and is still required; the
+correction restores only the frozen EXP-0008/0009 `16385/4097` grids. No
+threshold, production science, corpus, slice, reference identity, or claim
+boundary changed.
+
+The actual Rust generator and actual Python evaluator passed one project-
+authored public cross-language fixture with:
+
+* two stations, two intervals, three components per station, different station
+  and interval phases, twelve nonzero warm-up suffixes, and twelve left/right
+  boundary-overlap objects;
+* 24 independently hashed records, 12 precision-bounded uninterrupted
+  segments, 12 internal transport-record boundaries, and zero signal-state
+  resets at those boundaries;
+* all 60 expected exact raw-record/source-index owners mapped once, including
+  the registered positive 93,000 ns fixed-header-to-Blockette-1001 boundary;
+* exact Rust production, expected-owner, object-manifest, and Python aggregate
+  JSON with deterministic regeneration; and
+* public result deterministic summary SHA-256
+  `8014b27a6598a9bcfb285e3550d730ae4a21c9058a60b847a6b1920c21c20325`.
+
+The 11 focused Python tests cover deterministic Rust regeneration; exact owner
+rows; station/input permutation invariance; amplitude mutation with an
+unchanged value-free plan hash; header-only/full-decode disagreement; one
+processing invocation per uninterrupted two-record segment; gap and overlap
+splits; duplicate identity refusal; wrong owner, source index, record hash,
+header, and sample rate; malformed records; atomic no-clobber behavior; and the
+public JSON artifact cap. The Rust `gate_a_coverage` example has 23 passing
+tests and retains separate `/7`, `/8`, and `/9` schemas, exporter identities,
+and deterministic hash domains.
+
+The complete local `cargo xtask ci` gate passed after these changes:
+1,400/1,400 Rust tests, doctests, all-feature rustdoc, workspace/fuzz strict
+Clippy, dependency policy, EarthScope libmseed differential verification,
+28,107 deterministic fuzz-smoke cases, repository lints, and all 205 Python
+tests with Ruff and strict mypy. The completion-status audit returned its
+expected checkpoint exit with 20 implemented, 26 partial, 50 unimplemented,
+zero externally blocked, and zero invalid/stale required rows.
+
+This is registered project-authored synthetic/fault-injection and component
+evidence only. No provider payload, private waveform, prior sealed export,
+reference value, plot, protected outcome, or detector result was opened. It
+does not establish a scientific Gate-A result, detector performance, latency,
+warning capability, or operational qualification. A private scientific run
+still requires this public implementation to merge and a separate exact
+internal source/lock/package/schema/command binding to merge afterward.
 
 ## 4. Known limitations and what was not verified
 

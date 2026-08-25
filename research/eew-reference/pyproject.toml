@@ -17,6 +17,8 @@ gate-a-stage-two = [
 eew-reference-scenario = "eew_reference.cli:main"
 eew-gate-a-stage-two = "eew_reference.gate_a_stage_two:main"
 eew-gate-a-semantic-reference = "eew_reference.gate_a_semantic_reference:main"
+eew-gate-a-record-reference = "eew_reference.gate_a_record_reference:main"
+eew-gate-a-record-reference-fixture = "eew_reference.gate_a_record_reference:public_fixture_main"
 
 [build-system]
 requires = ["hatchling"]
@@ -48,6 +50,8 @@ ignore = ["D203", "D213"]
 "src/eew_reference/gate_a_stage_two.py" = ["ANN401"]
 # The semantic evaluator has the same dynamic JSON and untyped ObsPy boundary.
 "src/eew_reference/gate_a_semantic_reference.py" = ["ANN401"]
+# The record-aware evaluator has the same dynamic JSON and ObsPy boundaries.
+"src/eew_reference/gate_a_record_reference.py" = ["ANN401"]
 # The viewer embeds self-contained JavaScript/HTML. Its line layout and en-dash
 # typography belong to that output language rather than Python source style.
 "src/eew_reference/viewer.py" = ["E501", "RUF001"]

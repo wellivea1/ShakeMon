@@ -308,6 +308,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("event-rich-stage-2-semantic-export") => {
             event_rich::export_stage_two_semantic(std::env::args().skip(2))
         }
+        Some("event-rich-stage-2-record-sample-export") => {
+            event_rich::export_stage_two_record_sample(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0010-public-fixture") => {
+            event_rich::export_exp0010_public_fixture(std::env::args().skip(2))
+        }
         _ => run_legacy(),
     }
 }
