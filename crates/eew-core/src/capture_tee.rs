@@ -269,6 +269,12 @@ impl CaptureTeePipeline {
         })
     }
 
+    /// Returns the immutable bounds registered for this pipeline run.
+    #[must_use]
+    pub const fn bounds(&self) -> CaptureRunLedgerBounds {
+        self.bounds
+    }
+
     pub async fn submit(
         &mut self,
         record: RawTransportRecord,

@@ -257,6 +257,43 @@ impl From<&CaptureReceipt> for CaptureReceiptReference {
     }
 }
 
+impl CaptureReceiptReference {
+    /// Reconstructs the released capture receipt after strict reference validation.
+    ///
+    /// Callers reading a run-ledger resolution must still validate that resolution
+    /// against its registration and admission before using this conversion. This
+    /// method independently rejects unknown schemas, evidence classes, hashes, and
+    /// object names so the owned strings cannot bypass the released receipt shape.
+    pub fn into_capture_receipt(self) -> Result<CaptureReceipt, CaptureRunLedgerError> {
+        validate_capture_receipt_reference(&self)?;
+        let evidence_class = match self.evidence_class.as_str() {
+            "prospective" => "prospective",
+            "captured_latency_replay" => "captured_latency_replay",
+            "modeled_latency_replay" => "modeled_latency_replay",
+            "historical_scientific_replay" => "historical_scientific_replay",
+            "synthetic_fault_injection" => "synthetic_fault_injection",
+            "component_only" => "component_only",
+            observed => {
+                return Err(CaptureRunLedgerError::InvalidField {
+                    field: "capture.evidence_class",
+                    reason: format!("unsupported evidence class `{observed}`"),
+                });
+            }
+        };
+        Ok(CaptureReceipt {
+            result_schema_version: "eew.capture.receipt/1",
+            evidence_class,
+            record_id: self.record_id,
+            chunk_id: self.chunk_id,
+            payload_sha256: self.payload_sha256,
+            manifest_sha256: self.manifest_sha256,
+            chunk_file: self.chunk_file,
+            manifest_file: self.manifest_file,
+            payload_size_bytes: self.payload_size_bytes,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersistenceCaptureDisposition {
@@ -2188,6 +2225,27 @@ mod tests {
             )
             .is_ok()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_reference_strictly_reconstructs_released_receipt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let capture_dir = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(capture_dir.path())?);
+        let receipt = CaptureWriter::new(storage).capture(&record(1, &[1, 2, 3])?)?;
+        let reference = CaptureReceiptReference::from(&receipt);
+        assert_eq!(reference.clone().into_capture_receipt()?, receipt);
+
+        let mut unknown_evidence = reference;
+        unknown_evidence.evidence_class = "unregistered_component_claim".to_owned();
+        assert!(matches!(
+            unknown_evidence.into_capture_receipt(),
+            Err(CaptureRunLedgerError::InvalidField {
+                field: "capture.evidence_class",
+                ..
+            })
+        ));
         Ok(())
     }
 
