@@ -69,9 +69,12 @@ warning time, provider latency, availability, or operational qualification.
 - `crates/eew-domain` contains validated identity, time, evidence, version, and
   record invariants without filesystem, network, or Tokio coupling.
 - `crates/eew-capture` implements the version-1 opaque envelope, immutable
-  writes, manifests, hashes, and read-back verification.
+  writes, manifests, hashes, read-back verification, and a separate strict
+  capture-run ledger with ordered admission/resolution chains and explicit
+  non-guessing recovery.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
+  a bounded component-only priority-verifier/off-path-persistence tee,
   deterministic replay ordering/pacing, canonical input-ledger version 1,
   exact waveform/metadata joining, bounded causal complete-record archive
   scheduling and final flush, typed sensitivity scaling, local doctor checks,
@@ -178,6 +181,22 @@ throughput, latency, or operational capacity claims. There is no broker,
 database cluster, microservice topology, plugin framework, or operationally
 qualified provider service.
 
+A separate component-test tee durably admits one stamped immutable record, then
+offers the same `Arc<RawTransportRecord>` first to a bounded non-scientific
+fingerprint verifier and second to bounded off-path format-1 persistence. Both
+offers are zero-wait and every full, closed, failed, persisted, verified, or
+shutdown-incomplete outcome is retained in a separate hash-chained run ledger.
+The raw and ledger stores must expose stable unequal opaque identities, and
+version 1 admits only component-only or synthetic fault-injection evidence.
+Normal shutdown drains within a registered monotonic deadline; a timeout leaves
+the ledger open for explicit recovery that never guesses branch success and
+retains the shutdown-incomplete count. A stronger cross-check binds every
+persisted receipt to the exact captured payload and all stamped transport
+metadata. This component does not replace the current serial SeedLink path,
+feed normalization, advance a provider cursor, or establish throughput,
+latency, crash-durability, complete-exposure, scientific, or operational
+evidence.
+
 ## Quick start
 
 The workspace uses Rust 2024 and pins Rust 1.97.0.
@@ -216,8 +235,10 @@ cargo run -p eewctl -- --config path/to/operator-config.toml --json provider ver
 The daemon uses the same finite path and ends intake at its registered duration,
 record, byte, file, reconnect, or capacity boundary, or on Ctrl-C. A received
 frame refused at a pre-write boundary is counted as excluded; format 1 never
-claims complete exposure because it still lacks the future priority tee and
-durable loss ledger. Plaintext remains visibly unauthenticated; configured TLS
+claims complete exposure because the released provider path is not integrated
+with the component-only priority tee/run ledger and still lacks the full live
+loss, clock, retention, and recovery contract. Plaintext remains visibly
+unauthenticated; configured TLS
 never falls back to plaintext. Captured provider bytes retain their own terms
 and must not be committed or redistributed without permission. The sample
 policy is not provider-rights evidence and does not authorize a campaign.
@@ -866,12 +887,14 @@ cargo +nightly-2026-08-11 fuzz run inventory_text -- -runs=100000 -max_len=26214
 cargo +nightly-2026-08-11 fuzz run http_response -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_envelope -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run capture_run_ledger -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
 ```
 
 These exercise only the bounded audit framing/INFO parser, FDSN channel-text
 metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
-envelope/manifest readers, and exact StationXML admission boundary. They do not
+envelope/manifest readers, capture-run-ledger object reader, and exact
+StationXML admission boundary. They do not
 connect to a provider or authorize production ingestion. Live provider tests
 are separate, explicit operator actions; the deterministic default suite uses
 only local mock sessions and synthetic waveforms.
