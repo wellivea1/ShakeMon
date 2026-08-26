@@ -47,8 +47,10 @@ fn run() -> Result<(), TaskError> {
         "docs" if arguments.next().is_none() => run_docs(&root),
         "deny" if arguments.next().is_none() => run_deny(&root),
         "check" if arguments.next().is_none() => run_check(&root),
+        "python" if arguments.next().is_none() => run_python_quality(&root),
         "ci" if arguments.next().is_none() => {
             run_check(&root)?;
+            run_python_quality(&root)?;
             run_repository_lints(&root)
         }
         "alpha" => alpha::run(&root, arguments),
@@ -179,6 +181,78 @@ fn run_fuzz_smoke(root: &Path) -> Result<(), TaskError> {
     fuzz_smoke::run(root, [OsString::from("smoke")].into_iter())
 }
 
+fn run_python_quality(root: &Path) -> Result<(), TaskError> {
+    let reference_root = root.join("research/eew-reference");
+    let environment = [(
+        OsString::from("UV_PYTHON_DOWNLOADS"),
+        OsString::from("never"),
+    )];
+    run_command(
+        &reference_root,
+        OsString::from("uv"),
+        ["sync", "--offline", "--locked", "--all-extras"],
+        &environment,
+    )?;
+    run_command(
+        &reference_root,
+        OsString::from("uv"),
+        [
+            "run",
+            "--offline",
+            "--locked",
+            "--all-extras",
+            "ruff",
+            "format",
+            "--check",
+            ".",
+        ],
+        &environment,
+    )?;
+    run_command(
+        &reference_root,
+        OsString::from("uv"),
+        [
+            "run",
+            "--offline",
+            "--locked",
+            "--all-extras",
+            "ruff",
+            "check",
+            ".",
+        ],
+        &environment,
+    )?;
+    run_command(
+        &reference_root,
+        OsString::from("uv"),
+        [
+            "run",
+            "--offline",
+            "--locked",
+            "--all-extras",
+            "mypy",
+            "--strict",
+            "src/eew_reference",
+            "tests",
+        ],
+        &environment,
+    )?;
+    run_command(
+        &reference_root,
+        OsString::from("uv"),
+        [
+            "run",
+            "--offline",
+            "--locked",
+            "--all-extras",
+            "pytest",
+            "-m",
+            "not requires_fdsn_stationxml_xsd",
+        ],
+        &environment,
+    )
+}
+
 fn run_repository_lints(root: &Path) -> Result<(), TaskError> {
     run_command(root, OsString::from("typos"), ["--format", "brief"], &[])?;
     run_command(
@@ -295,7 +369,7 @@ impl fmt::Display for TaskError {
             Self::Usage => {
                 formatter
                     .write_str("completion status: cargo xtask completion-status [--json]\n")?;
-                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|ci> | cargo xtask fuzz smoke | cargo xtask map-context <verify-natural-earth --source-dir DIR|build-natural-earth --source-dir DIR --output-dir DIR|verify-bundled-natural-earth> | cargo xtask miniseed-differential <generate --output DIR|observe --oracle FILE --libmseed-source DIR --output FILE|verify [--oracle FILE --libmseed-source DIR]> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provider-audit <compare-inventory|compare-inventory-fixture> --registration <internal/audits/registration.json> --output <internal/evidence/reports/file.json> | cargo xtask provider-audit france-doc-clarification-v2 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-doc-clarification-v2-fixture --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provider-audit france-seedlink-identity-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-identity-v1-fixture --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
+                formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|python|ci> | cargo xtask fuzz smoke | cargo xtask map-context <verify-natural-earth --source-dir DIR|build-natural-earth --source-dir DIR --output-dir DIR|verify-bundled-natural-earth> | cargo xtask miniseed-differential <generate --output DIR|observe --oracle FILE --libmseed-source DIR --output FILE|verify [--oracle FILE --libmseed-source DIR]> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provider-audit <compare-inventory|compare-inventory-fixture> --registration <internal/audits/registration.json> --output <internal/evidence/reports/file.json> | cargo xtask provider-audit france-doc-clarification-v2 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-doc-clarification-v2-fixture --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provider-audit france-seedlink-identity-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-identity-v1-fixture --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
             }
             Self::WorkspaceRoot => formatter.write_str("could not resolve workspace root"),
             Self::Io(operation, source) => write!(formatter, "{operation}: {source}"),

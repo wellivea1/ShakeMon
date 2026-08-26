@@ -76,3 +76,6 @@ files = ["src/eew_reference", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "requires_fdsn_stationxml_xsd: requires the caller-supplied exact FDSN StationXML 1.2 XSD",
+]
