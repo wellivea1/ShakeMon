@@ -36,7 +36,7 @@ const STATIONXML_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1";
 /// is required is validated on the parsed document rather than assumed from the
 /// declared version.
 const SUPPORTED_STATIONXML_SCHEMA_VERSIONS: [&str; 2] = ["1.1", "1.2"];
-const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/1";
+const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/2";
 /// Stable schema for the project-owned response model retained after parsing.
 pub const ADMITTED_INSTRUMENT_RESPONSE_SCHEMA: &str = "eew.stationxml.instrument-response/1";
 const MAX_SOURCE_URL_BYTES: usize = 2048;
@@ -825,7 +825,57 @@ struct TimestampCapture {
     value: String,
 }
 
-/// Admits one exact FDSN StationXML 1.2 document after bounded XML preflight,
+#[derive(Debug, Default)]
+struct RootChildSequence {
+    last_rank: Option<u8>,
+    seen_once: [bool; 5],
+    networks: usize,
+}
+
+impl RootChildSequence {
+    fn observe(&mut self, name: &[u8]) -> Result<(), StationXmlError> {
+        let (rank, repeatable) = match name {
+            b"Source" => (0_u8, false),
+            b"Sender" => (1, false),
+            b"Module" => (2, false),
+            b"ModuleURI" => (3, false),
+            b"Created" => (4, false),
+            b"Network" => (5, true),
+            _ => {
+                return Err(StationXmlError::InvalidRoot {
+                    reason: "root contains an unsupported FDSN-namespace child",
+                });
+            }
+        };
+        if (rank != 0 && !self.seen_once[0])
+            || self.last_rank.is_some_and(|last| rank < last)
+            || (!repeatable && self.seen_once[usize::from(rank)])
+            || (rank == 5 && !self.seen_once[4])
+        {
+            return Err(StationXmlError::InvalidRoot {
+                reason: "root child elements must follow the StationXML schema sequence",
+            });
+        }
+        if repeatable {
+            self.networks = self.networks.saturating_add(1);
+        } else {
+            self.seen_once[usize::from(rank)] = true;
+        }
+        self.last_rank = Some(rank);
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), StationXmlError> {
+        if !self.seen_once[0] || !self.seen_once[4] || self.networks == 0 {
+            return Err(StationXmlError::InvalidRoot {
+                reason: "root requires Source, Created, and at least one Network",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Admits one exact FDSN StationXML 1.1 or 1.2 document after bounded XML preflight,
 /// reviewed dependency decoding, count cross-checks, and project semantic checks.
 pub fn admit_stationxml(
     document: &[u8],
@@ -884,6 +934,7 @@ fn preflight_document(
     let mut root_closed = false;
     let mut declaration_seen = false;
     let mut timestamp = None::<TimestampCapture>;
+    let mut root_children = RootChildSequence::default();
 
     loop {
         let event = reader.read_event_into(&mut buffer).map_err(|error| {
@@ -903,6 +954,9 @@ fn preflight_document(
                     root_seen = true;
                 } else {
                     reject_namespace_redeclaration(&start)?;
+                    if depth == 1 {
+                        root_children.observe(start.name().as_ref())?;
+                    }
                 }
                 count_element(start.name().as_ref(), &mut counts, config)?;
                 depth = depth
@@ -935,6 +989,9 @@ fn preflight_document(
                     root_closed = true;
                 } else {
                     reject_namespace_redeclaration(&start)?;
+                    if depth == 1 {
+                        root_children.observe(start.name().as_ref())?;
+                    }
                 }
                 count_element(start.name().as_ref(), &mut counts, config)?;
                 if depth.saturating_add(1) > config.max_depth {
@@ -1061,6 +1118,7 @@ fn preflight_document(
     if timestamp.is_some() {
         return Err(invalid_xml("timestamp element was not closed"));
     }
+    root_children.finish()?;
     let schema_version = schema_version.ok_or(StationXmlError::InvalidRoot {
         reason: "one complete FDSNStationXML root is required",
     })?;
@@ -3022,6 +3080,40 @@ mod tests {
         ] {
             assert!(matches!(
                 admit(invalid.as_bytes()),
+                Err(StationXmlError::InvalidRoot { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn required_root_children_follow_the_stationxml_schema_sequence() {
+        let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
+        let valid = String::from_utf8_lossy(&valid);
+        let invalid = [
+            valid.replace("  <Source>fixture-authority</Source>\n", ""),
+            valid.replace(
+                "  <Source>fixture-authority</Source>\n  <Sender>fixture-sender</Sender>\n  <Created>2026-08-14T00:00:00Z</Created>",
+                "  <Created>2026-08-14T00:00:00Z</Created>\n  <Source>fixture-authority</Source>\n  <Sender>fixture-sender</Sender>",
+            ),
+            valid.replace(
+                "  <Source>fixture-authority</Source>",
+                "  <Source>fixture-authority</Source>\n  <Source>duplicate</Source>",
+            ),
+            valid.replace(
+                "  <Created>2026-08-14T00:00:00Z</Created>",
+                "  <Created>2026-08-14T00:00:00Z</Created>\n  <Unexpected/>",
+            ),
+            valid.replace("  <Created>2026-08-14T00:00:00Z</Created>\n", ""),
+            concat!(
+                "<FDSNStationXML xmlns=\"http://www.fdsn.org/xml/station/1\" ",
+                "schemaVersion=\"1.2\"><Source>fixture</Source>",
+                "<Created>2026-08-14T00:00:00Z</Created></FDSNStationXML>"
+            )
+            .to_owned(),
+        ];
+        for document in invalid {
+            assert!(matches!(
+                admit(document.as_bytes()),
                 Err(StationXmlError::InvalidRoot { .. })
             ));
         }

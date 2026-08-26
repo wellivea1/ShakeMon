@@ -1,0 +1,188 @@
+{
+  "aggregate": {
+    "all_registered_xsd_verdicts_match": true,
+    "case_count": 13,
+    "quadrants": {
+      "xsd_invalid_semantic_admitted": 0,
+      "xsd_invalid_semantic_rejected": 9,
+      "xsd_valid_semantic_admitted": 2,
+      "xsd_valid_semantic_rejected": 2
+    },
+    "xsd_invalid_semantic_admitted_count": 0
+  },
+  "cases": [
+    {
+      "case_id": "valid_stationxml_1_2",
+      "fixture_bytes": 1126,
+      "fixture_sha256": "71f7b374d33b6bc54c1f800aaf0fa9a6da37aa1ce2853234b1cb101628d7cfdd",
+      "quadrant": "xsd_valid_semantic_admitted",
+      "registered_semantic_admitted": true,
+      "registered_semantic_category": null,
+      "stricter_policy_basis": null,
+      "xsd_valid": true
+    },
+    {
+      "case_id": "valid_stationxml_1_1",
+      "fixture_bytes": 1126,
+      "fixture_sha256": "2ff0ca86198909453f574d8e95a03c52a2fc51b5a973461c876b8d559e025b50",
+      "quadrant": "xsd_valid_semantic_admitted",
+      "registered_semantic_admitted": true,
+      "registered_semantic_category": null,
+      "stricter_policy_basis": null,
+      "xsd_valid": true
+    },
+    {
+      "case_id": "xsd_valid_schema_version_1_0",
+      "fixture_bytes": 1126,
+      "fixture_sha256": "2cb01f2508ac94690aa1c70aacd4552f66b7bf66b17fd4865890789bc1b5011f",
+      "quadrant": "xsd_valid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "invalid_root",
+      "stricter_policy_basis": "production admits only the reviewed compatible 1.1 and 1.2 declarations",
+      "xsd_valid": true
+    },
+    {
+      "case_id": "xsd_valid_timezone_free_created",
+      "fixture_bytes": 1125,
+      "fixture_sha256": "2dddb87cec054a17247adf567168033379008f3dfac6401db2f16e049214d5c4",
+      "quadrant": "xsd_valid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "invalid_timestamp",
+      "stricter_policy_basis": "production requires explicit-offset RFC 3339 timestamps",
+      "xsd_valid": true
+    },
+    {
+      "case_id": "xsd_invalid_missing_source",
+      "fixture_bytes": 1074,
+      "fixture_sha256": "a609739d7a2a18966a7a328d570ef73c3bbc0562f23ec2a219bed42c301c447a",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "invalid_root",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_created_before_source",
+      "fixture_bytes": 1126,
+      "fixture_sha256": "1c3ef6dbf8d35e7965ad5594c7964cc4cf1e198a68ee560ec438c524f4e78bbd",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "invalid_root",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_duplicate_source",
+      "fixture_bytes": 1170,
+      "fixture_sha256": "8076e99c50f62d4f1a452189e42c4170c7eba72bbb56b87b365a4f92cb5fb3cf",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "invalid_root",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_missing_network_code",
+      "fixture_bytes": 1116,
+      "fixture_sha256": "b61824dce878446152cede2290d393088f0b51e07ed122c482a19c159f8df186",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "decoder_rejected",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_unknown_root_child",
+      "fixture_bytes": 1170,
+      "fixture_sha256": "37e401afb79494f6ca05ddacc5544700b2cd6d59f8930c7ee2531bba760560d1",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "invalid_root",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_created_datatype",
+      "fixture_bytes": 1121,
+      "fixture_sha256": "e13cf771c19fbd7aaae1bfb28e01c3274618c23cdeaa530f07eec95ba233c2e6",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "invalid_timestamp",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_missing_site_name",
+      "fixture_bytes": 1083,
+      "fixture_sha256": "b6488cd29106fc65bd8e6811f0ba2e718fb10b56d3358880e29033cd4bf814c2",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "decoder_rejected",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_duplicate_instrument_sensitivity",
+      "fixture_bytes": 1374,
+      "fixture_sha256": "e7844610d30d5b2f1f9cabc12c1ce54fc23980e7ae4469a61ae7015f5cbb0bab",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "decoder_rejected",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    },
+    {
+      "case_id": "xsd_invalid_latitude_datatype",
+      "fixture_bytes": 1129,
+      "fixture_sha256": "8cbbd34ff22257d3201c407cc6a5839fdf1390f576a071c68df0f88e31961dfe",
+      "quadrant": "xsd_invalid_semantic_rejected",
+      "registered_semantic_admitted": false,
+      "registered_semantic_category": "decoder_rejected",
+      "stricter_policy_basis": null,
+      "xsd_valid": false
+    }
+  ],
+  "claim_limits": {
+    "inventory_completeness": false,
+    "latency_performance": false,
+    "live_retrieval": false,
+    "operational_qualification": false,
+    "provider_metadata_correctness": false,
+    "response_calibration": false,
+    "scientific_performance": false,
+    "warning_capability": false
+  },
+  "deterministic_summary_sha256": "a05585229c6904cbefff9c78b304259b4c47f68227bfae6aa978e24fb04e2159",
+  "evidence_class": "registered_project_authored_synthetic_fault_injection",
+  "fixture_manifest_sha256": "ede551ac0f4df4f5f59cc6a8aef3a4c4d781ae6470ecf52da6d63a167d389282",
+  "network_access": false,
+  "provider_data": false,
+  "qualification": "project-authored offline StationXML grammar and production semantic-boundary evidence only; not provider metadata, scientific calibration, live retrieval, latency, warning, or operational qualification",
+  "reference_identity": "eew-reference/stationxml-xsd-lxml/1",
+  "schema_bytes_committed": false,
+  "schema_reference": {
+    "bytes": 86162,
+    "caller_supplied_path_required": true,
+    "git_blob_sha1": "38778f825dd2b390176e047af9420265885c4d5d",
+    "git_commit": "0f948e2a665e183ad2171e0c0efa8daa84e0b0dd",
+    "git_tag": "v1.2",
+    "license_expression": "UNKNOWN",
+    "official_url": "https://www.fdsn.org/xml/station/fdsn-station-1.2.xsd",
+    "redistribution_allowed": "unknown",
+    "release_date": "2022-02-25",
+    "repository": "https://github.com/FDSN/StationXML",
+    "schema_bytes_committed": false,
+    "sha256": "5d5ce5e6fd26510f87a15bce194894bfaacd3e38a8d04ee26123e8a07da56096",
+    "standard": "FDSN StationXML",
+    "version": "1.2"
+  },
+  "schema_version": "eew.stationxml-xsd-reference/1",
+  "validator": {
+    "diagnostic_text_retained": false,
+    "engine": "libxml2_xsd_1_0",
+    "implementation": "lxml",
+    "network_access": false,
+    "production_dependency": false,
+    "version": "6.1.2"
+  }
+}

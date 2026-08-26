@@ -296,6 +296,30 @@ units, stage-local hashes, gains, transfer parameters, and decimation fields.
 CLI output exposes only fixed-size stage-family counts and lineage hashes; it
 never emits response coefficients, raw samples, or converted sample values.
 
+The offline research package also registers a value-free FDSN StationXML 1.2
+XSD conformance reference for the production semantic admission boundary. The
+official schema is not redistributed because no upstream redistribution
+license was observed. Supply a local byte-exact copy of release `v1.2` with
+SHA-256
+`5d5ce5e6fd26510f87a15bce194894bfaacd3e38a8d04ee26123e8a07da56096`:
+
+```text
+cd research/eew-reference
+uv run --offline --locked --all-extras eew-stationxml-xsd-reference \
+  --schema path/to/fdsn-station-1.2.xsd \
+  --fixture-root ../../tests/fixtures/stationxml-xsd-reference/v1 \
+  --output path/to/new-reference.json
+```
+
+The command checks the caller-supplied schema identity before opening the
+bounded project-authored fixtures, disables network and entity resolution, and
+creates its result without replacing an existing file. Its locked lxml/libxml2
+validator is an offline test reference, not a production dependency or runtime
+fallback. The committed oracle establishes only synthetic grammar/semantic
+boundary evidence; it says nothing about provider metadata correctness,
+calibration, live retrieval, latency, scientific performance, warning
+capability, or operational qualification.
+
 `eew-core` also provides the live metadata ownership and bounded retrieval
 composition seams. The ownership boundary stages an already admitted StationXML candidate, atomically activates one
 immutable content hash, pins that exact snapshot to a record before

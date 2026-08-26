@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>eew-project-authored-xsd-fixture</Source>
+  <Created>2026-08-26T00:00:00Z</Created>
+  <Unexpected>project mutation</Unexpected>
+  <Network code="XF" startDate="2026-01-01T00:00:00Z">
+    <Station code="DIF01" startDate="2026-01-01T00:00:00Z">
+      <Latitude>34</Latitude>
+      <Longitude>-118</Longitude>
+      <Elevation>100</Elevation>
+      <Site><Name>Project-authored fixture</Name></Site>
+      <Channel code="HHZ" locationCode="00" startDate="2026-01-01T00:00:00Z">
+        <Latitude>34</Latitude>
+        <Longitude>-118</Longitude>
+        <Elevation>100</Elevation>
+        <Depth>0</Depth>
+        <Azimuth>0</Azimuth>
+        <Dip>-90</Dip>
+        <SampleRate>100</SampleRate>
+        <Response>
+          <InstrumentSensitivity>
+            <Value>2</Value>
+            <Frequency>1</Frequency>
+            <InputUnits><Name>M/S</Name></InputUnits>
+            <OutputUnits><Name>COUNTS</Name></OutputUnits>
+          </InstrumentSensitivity>
+        </Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>
