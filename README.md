@@ -297,9 +297,19 @@ and refuses new pins at the configured monotonic stale cutoff. Invalid refresh
 observations retain the active version; rollback requires an exact retained
 hash and expected active version and creates a new forward version. State,
 transition, and pin summaries contain fixed-size lineage and explicit claim
-limits. This component does not retrieve provider metadata, persist an
-activation journal, or integrate live normalization into `eewd`; those remain
-separate unimplemented packages, so no live metadata or warning claim follows.
+limits. A separate network-free filesystem boundary now stores exact raw
+StationXML bytes under their content hash, a strict canonical provenance
+manifest for the first stored admission, and create-only per-process transition
+records with contiguous ordinals, previous-record hashes, and active-version
+and content continuity. Every
+read is bounded and re-admits the original bytes; whole-store verification
+rejects tampering, unknown or temporary entries, orphan objects, broken chains,
+and successful transitions whose snapshot is absent. Stored history never
+restores live freshness after restart; later identical-content confirmations
+retain their new retrieval provenance in transitions without rewriting that
+manifest. Provider retrieval and `eewd` live-path
+integration remain separate unimplemented packages, so no live metadata or
+warning claim follows.
 
 All verified captures in one bounded directory can then be normalized and
 assembled through the reference CLI:

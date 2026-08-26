@@ -68,6 +68,15 @@ impl UtcTimestamp {
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ServerReceiptTimestamp(UtcTimestamp);
 
+impl<'de> Deserialize<'de> for ServerReceiptTimestamp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Self::new(UtcTimestamp::deserialize(deserializer)?))
+    }
+}
+
 impl ServerReceiptTimestamp {
     /// Marks a validated UTC value as a server-receipt boundary timestamp.
     #[must_use]
@@ -188,11 +197,14 @@ mod tests {
     fn timestamp_readers_preserve_validation() -> Result<(), Box<dyn std::error::Error>> {
         let utc: UtcTimestamp = serde_json::from_str("123")?;
         let monotonic: MonotonicTimestamp = serde_json::from_str("456")?;
+        let receipt: ServerReceiptTimestamp = serde_json::from_str("789")?;
         assert_eq!(utc.unix_nanos(), 123);
         assert_eq!(monotonic.nanos(), 456);
+        assert_eq!(receipt.utc().unix_nanos(), 789);
 
         assert!(serde_json::from_str::<UtcTimestamp>("-1").is_err());
         assert!(serde_json::from_str::<MonotonicTimestamp>("-1").is_err());
+        assert!(serde_json::from_str::<ServerReceiptTimestamp>("-1").is_err());
         Ok(())
     }
 
