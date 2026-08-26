@@ -398,12 +398,14 @@ finalized offline reference identity,
 `evalresp-composed-bounded-target/1`. It evaluates the complete ObsPy response
 and the independently designed fourth-order 0.5-20 Hz Butterworth target on the
 same first-even default SciPy next-fast grid at or above twice the native
-segment length, composes the target and declared delay directly with the
-response denominator, makes no separate inverse, and refuses zero/non-finite
-non-DC response bins or a non-finite transfer. DC is zero; the required Nyquist
-bin must meet the registered relative reality tolerance before being made
-exactly real. The transformed segment then enters the unchanged causal 65-tap
-Hamming anti-alias stage.
+segment length. It constructs one exact NumPy `rfftfreq` array and passes that
+unchanged to ObsPy's `get_evalresp_response_for_frequencies` and the independent
+target. It composes the target and declared delay directly with the response
+denominator, makes no separate inverse, and refuses a wrong response shape,
+zero/non-finite non-DC response bins, or a non-finite transfer. DC is zero; the
+required Nyquist bin must meet the registered relative reality tolerance before
+being made exactly real. The transformed segment then enters the unchanged
+causal 65-tap Hamming anti-alias stage.
 
 The initial public v1 identity used the default next-fast result directly. A
 project-authored 257-sample counterexample exposes a cross-library contradiction
@@ -412,8 +414,19 @@ ends its grid at 50 Hz, and NumPy's odd RFFT ends at
 49.904761904761905 Hz. The exact grids therefore differ. The additive
 correction retains the response, target, delay, thresholds, and every other
 boundary while selecting the first even default next-fast length (528 in that
-case). Tests cover 10,000 segment lengths and actual ObsPy evalresp for every
-root family at both the counterexample and original even-grid lengths.
+case).
+
+The first even-grid attempt still refused before metrics because exact topology
+does not guarantee byte-identical floating arrays from separate constructors.
+ObsPy 1.5.0 uses `linspace`; NumPy 2.5.2 uses `rfftfreq`. A public exhaustive
+scan of native lengths 1–100,000 reached 1,197 distinct even next-fast lengths;
+344 arrays differed by floating rounding. The first counterexample is native
+length 7 and `nfft=14`, where six bins differ and the first values are
+`7.142857142857143` versus `7.142857142857142 Hz`; the maximum difference is
+`7.105427357601002e-15 Hz`. Correction 2 passes the one exact NumPy array
+directly to evalresp and the target, with no tolerance, interpolation, or
+relabeling. Tests cover the full public scan and actual ObsPy evalresp for every
+root family at native lengths 7, 11, 257, and 2,003.
 
 The public audit uses only project-authored impulse, step, passband multitone,
 low-transition, high-transition, and deterministic broadband signals for the
@@ -432,21 +445,28 @@ file SHA-256
 `b6567b0d0c7e0e230ce758cee7b6c1feb7cb0b2ea982862eb5f49020d125ba10`,
 with deterministic summary SHA-256
 `cc827b8b383203f3142d63d206a66f1aded3fbfffb3dc7e3c5a6d3b588d3757c`.
-The corrected current artifact is
+The even-grid artifact remains
 `tests/fixtures/gate-a-bounded-target-reference/v2/reference.json`, 40,604 bytes,
 file SHA-256
 `e2922ebb8d6a9295ef1fcdc24c309a94429570a23f86ea88703d6980d540e5f6`,
 with deterministic summary SHA-256
 `5a6770b428c3f55bd4af8eadc48fb8a2cae28f4bafa37120af4ec016718de30d`.
+The exact-frequency current artifact is
+`tests/fixtures/gate-a-bounded-target-reference/v3/reference.json`, 41,567 bytes,
+file SHA-256
+`13c24835e8e86c710c91a1ef4f65c2eac59297970cde57baaa4ec0a4aadcffce`,
+with deterministic summary SHA-256
+`6229643d8451584224b312d1bba8ac89ee03446fc743b1e65d5411c8a720fbd8`.
 Rust checks that its shared production-output hashes are identical to the
 ADR-0050 cross-language source vectors; the existing Rust-generated EXP-0010
-fixture remains the record/sample and segment-topology gate. No provider or
-sealed private value was accessed. This is registered project-authored
+fixture remains the record/sample and segment-topology gate. No provider value,
+sealed artifact content, private segment length, or protected outcome was used
+in the public correction or audit. This is registered project-authored
 synthetic/fault-injection evidence, not the pending EXP-0011 natural-record
 verdict, physical authority, detector selection, latency, warning, or
 operational qualification.
 
-The complete local public gate passed with 1,402/1,402 Rust tests, 232/232
+The complete local public gate passed with 1,402/1,402 Rust tests, 241/241
 locked Python tests, Rust/Python formatting and strict lint/type checks,
 doctests, all-feature rustdoc, dependency policy, the 22-case EarthScope
 libmseed differential, bundled-context verification, 28,107 deterministic

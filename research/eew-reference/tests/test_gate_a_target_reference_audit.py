@@ -15,7 +15,8 @@ FIXTURE_ROOT = (
     REPOSITORY_ROOT / "tests" / "fixtures" / "gate-a-bounded-target-reference"
 )
 V1_FIXTURE = FIXTURE_ROOT / "v1" / "reference.json"
-FIXTURE = FIXTURE_ROOT / "v2" / "reference.json"
+V2_FIXTURE = FIXTURE_ROOT / "v2" / "reference.json"
+FIXTURE = FIXTURE_ROOT / "v3" / "reference.json"
 
 
 @pytest.fixture(scope="module")
@@ -38,6 +39,14 @@ def test_pre_correction_v1_fixture_remains_reproducible() -> None:
     parsed = json.loads(encoded)
     assert parsed["schema_version"] == audit.V1_SCHEMA_VERSION
     assert parsed["audit_identity"] == audit.V1_AUDIT_IDENTITY
+
+
+def test_even_grid_v2_fixture_remains_reproducible() -> None:
+    encoded = audit.serialized_audit_v2()
+    assert encoded == V2_FIXTURE.read_bytes()
+    parsed = json.loads(encoded)
+    assert parsed["schema_version"] == audit.V2_SCHEMA_VERSION
+    assert parsed["audit_identity"] == audit.V2_AUDIT_IDENTITY
 
 
 def test_every_registered_family_and_signal_passes(result: dict[str, Any]) -> None:
@@ -99,6 +108,22 @@ def test_source_contracts_and_claim_limits_stay_closed(
         "corrected_even_next_fast_length": 528,
         "private_value_or_segment_length_used": False,
     }
+    assert result["registration_correction_2"] == {
+        "schema_version": target.REGISTRATION_CORRECTION_2_SCHEMA,
+        "sha256": target.REGISTRATION_CORRECTION_2_SHA256,
+        "durable_decision": "ADR-0053",
+        "original_evalresp_identity": target.ORIGINAL_EVALRESP_IDENTITY,
+        "effective_evalresp_identity": target.EVALRESP_IDENTITY,
+        "one_exact_numpy_rfftfreq_array_required": True,
+        "frequency_tolerance_or_ulp_acceptance": False,
+        "frequency_interpolation": False,
+        "public_scan_native_lengths": 100_000,
+        "public_scan_distinct_even_nfft": 1_197,
+        "public_scan_mismatching_even_nfft": 344,
+        "first_public_counterexample_native_samples": 7,
+        "first_public_counterexample_nfft": 14,
+        "private_value_or_segment_length_used": False,
+    }
     assert result["aggregate"] == {
         "family_count": 3,
         "signal_count": 6,
@@ -112,6 +137,7 @@ def test_source_contracts_and_claim_limits_stay_closed(
         "rust_stage_contract_bound": True,
         "record_sample_contract_bound": True,
         "even_fft_grid_correction_bound": True,
+        "exact_frequency_array_correction_bound": True,
         "private_exp0010_or_exp0011_values_used": False,
         "scientific_gate_result": False,
     }

@@ -2029,7 +2029,7 @@ mod tests {
     const ADR0050_CONTRACT_AUDIT: &str =
         include_str!("../../../tests/fixtures/gate-a-contract-audit/v1/reference.json");
     const EXP0011_TARGET_AUDIT: &str =
-        include_str!("../../../tests/fixtures/gate-a-bounded-target-reference/v2/reference.json");
+        include_str!("../../../tests/fixtures/gate-a-bounded-target-reference/v3/reference.json");
 
     #[derive(Debug, Deserialize)]
     struct ReferenceCorpus {
@@ -3509,11 +3509,11 @@ mod tests {
         let successor: serde_json::Value = serde_json::from_str(EXP0011_TARGET_AUDIT)?;
         assert_eq!(
             successor["schema_version"],
-            "eew.exp0011-public-bounded-target-contract/2"
+            "eew.exp0011-public-bounded-target-contract/3"
         );
         assert_eq!(
             successor["audit_identity"],
-            "eew-reference/exp0011-public-bounded-target-audit/2"
+            "eew-reference/exp0011-public-bounded-target-audit/3"
         );
         assert_eq!(
             successor["registration_correction"]["sha256"],
@@ -3521,6 +3521,14 @@ mod tests {
         );
         assert_eq!(
             successor["aggregate"]["even_fft_grid_correction_bound"],
+            true
+        );
+        assert_eq!(
+            successor["registration_correction_2"]["sha256"],
+            "2adc3deb7770f9cd0e820527933d292474acfb138fd582eb8935f08400e5c09e"
+        );
+        assert_eq!(
+            successor["aggregate"]["exact_frequency_array_correction_bound"],
             true
         );
         assert_eq!(

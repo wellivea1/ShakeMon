@@ -30,10 +30,13 @@ from eew_reference.canonical import canonical_sha256
 JsonObject = dict[str, Any]
 FloatArray = predecessor.FloatArray
 
-SCHEMA_VERSION: Final = "eew.exp0011-public-bounded-target-contract/2"
-AUDIT_IDENTITY: Final = "eew-reference/exp0011-public-bounded-target-audit/2"
+SCHEMA_VERSION: Final = "eew.exp0011-public-bounded-target-contract/3"
+AUDIT_IDENTITY: Final = "eew-reference/exp0011-public-bounded-target-audit/3"
 EVIDENCE_CLASS: Final = "registered_project_authored_synthetic_fault_injection"
-HASH_DOMAIN: Final = b"eew-exp0011-public-bounded-target-audit-v2\0"
+HASH_DOMAIN: Final = b"eew-exp0011-public-bounded-target-audit-v3\0"
+V2_SCHEMA_VERSION: Final = "eew.exp0011-public-bounded-target-contract/2"
+V2_AUDIT_IDENTITY: Final = "eew-reference/exp0011-public-bounded-target-audit/2"
+V2_HASH_DOMAIN: Final = b"eew-exp0011-public-bounded-target-audit-v2\0"
 V1_SCHEMA_VERSION: Final = "eew.exp0011-public-bounded-target-contract/1"
 V1_AUDIT_IDENTITY: Final = "eew-reference/exp0011-public-bounded-target-audit/1"
 V1_HASH_DOMAIN: Final = b"eew-exp0011-public-bounded-target-audit-v1\0"
@@ -51,17 +54,13 @@ class _AnalyticResponse:
         self.family = family
         self.scale = scale
 
-    def get_evalresp_response(
-        self, delta: float, nfft: int, *, output: str
-    ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
-        if delta != 0.01 or output != "ACC":
+    def get_evalresp_response_for_frequencies(
+        self, frequencies: np.ndarray[Any, Any], *, output: str
+    ) -> np.ndarray[Any, Any]:
+        if output != "ACC":
             raise RuntimeError("synthetic evalresp boundary changed")
-        frequencies = np.fft.rfftfreq(nfft, delta)
         response = predecessor._observed_response(self.family, frequencies)
-        return (
-            np.asarray(response * self.scale, dtype=np.complex128),
-            frequencies,
-        )
+        return np.asarray(response * self.scale, dtype=np.complex128)
 
 
 class _AnalyticInventory:
@@ -265,6 +264,22 @@ def build_audit() -> JsonObject:
             "corrected_even_next_fast_length": target._even_next_fast_len(257),
             "private_value_or_segment_length_used": False,
         },
+        "registration_correction_2": {
+            "schema_version": target.REGISTRATION_CORRECTION_2_SCHEMA,
+            "sha256": target.REGISTRATION_CORRECTION_2_SHA256,
+            "durable_decision": "ADR-0053",
+            "original_evalresp_identity": target.ORIGINAL_EVALRESP_IDENTITY,
+            "effective_evalresp_identity": target.EVALRESP_IDENTITY,
+            "one_exact_numpy_rfftfreq_array_required": True,
+            "frequency_tolerance_or_ulp_acceptance": False,
+            "frequency_interpolation": False,
+            "public_scan_native_lengths": 100_000,
+            "public_scan_distinct_even_nfft": 1_197,
+            "public_scan_mismatching_even_nfft": 344,
+            "first_public_counterexample_native_samples": 7,
+            "first_public_counterexample_nfft": 14,
+            "private_value_or_segment_length_used": False,
+        },
         "processing_contract": target.processing_contract(),
         "frozen_natural_limits": {
             "normalized_rmse_maximum": predecessor.NATURAL_NRMSE_MAXIMUM,
@@ -307,6 +322,7 @@ def build_audit() -> JsonObject:
             "rust_stage_contract_bound": True,
             "record_sample_contract_bound": True,
             "even_fft_grid_correction_bound": True,
+            "exact_frequency_array_correction_bound": True,
             "private_exp0010_or_exp0011_values_used": False,
             "scientific_gate_result": False,
         },
@@ -342,9 +358,36 @@ def serialized_audit() -> bytes:
     return encoded
 
 
+def build_audit_v2() -> JsonObject:
+    """Rebuild the immutable even-grid v2 fixture for compatibility."""
+    result = build_audit()
+    result["schema_version"] = V2_SCHEMA_VERSION
+    result["audit_identity"] = V2_AUDIT_IDENTITY
+    result.pop("registration_correction_2")
+    processing = result["processing_contract"]
+    assert isinstance(processing, dict)
+    processing["evalresp_identity"] = target.ORIGINAL_EVALRESP_IDENTITY
+    aggregate = result["aggregate"]
+    assert isinstance(aggregate, dict)
+    aggregate.pop("exact_frequency_array_correction_bound")
+    result["deterministic_summary_sha256"] = "0" * 64
+    result["deterministic_summary_sha256"] = hashlib.sha256(
+        V2_HASH_DOMAIN + canonical_sha256(result).encode("ascii")
+    ).hexdigest()
+    return result
+
+
+def serialized_audit_v2() -> bytes:
+    """Return the immutable even-grid v2 fixture bytes."""
+    encoded = (json.dumps(build_audit_v2(), indent=2, sort_keys=True) + "\n").encode()
+    if len(encoded) > MAXIMUM_BYTES:
+        raise RuntimeError("EXP-0011 v2 public audit exceeds its artifact cap")
+    return encoded
+
+
 def build_audit_v1() -> JsonObject:
     """Rebuild the immutable pre-correction v1 fixture for compatibility."""
-    result = build_audit()
+    result = build_audit_v2()
     result["schema_version"] = V1_SCHEMA_VERSION
     result["audit_identity"] = V1_AUDIT_IDENTITY
     result.pop("registration_correction")
