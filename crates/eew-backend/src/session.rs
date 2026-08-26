@@ -136,8 +136,8 @@ where
             direction: HelloDirection::ServerToClient,
             message_id: identity("message.server-hello")?,
             generated_utc: service.clock().observed_at_utc,
-            service_instance_id: service.snapshot().service_instance_id,
-            stream_epoch: service.snapshot().stream_epoch,
+            service_instance_id: service.service_instance_id().clone(),
+            stream_epoch: service.stream_epoch().clone(),
             mode: service.mode(),
             build: service.producer().build.clone(),
             selected_protocol_version: PROTOCOL_VERSION.to_owned(),
@@ -182,13 +182,21 @@ where
         service: &mut BackendService,
     ) -> Result<(), SessionError> {
         let snapshot = service.snapshot();
-        self.send_snapshot_message(&snapshot).await
+        self.send_snapshot_message(service, &snapshot).await
     }
 
-    async fn send_snapshot_message(&mut self, snapshot: &Snapshot) -> Result<(), SessionError> {
+    async fn send_snapshot_message(
+        &mut self,
+        service: &mut BackendService,
+        snapshot: &Snapshot,
+    ) -> Result<(), SessionError> {
+        let mut published = snapshot.clone();
+        published.validate_publication_draft(service.capabilities().limits)?;
+        published.backend_publication = Some(service.begin_state_message_publication()?);
+        published.validate(service.capabilities().limits)?;
         write_bounded(
             &mut self.stream,
-            &LogicalMessage::Snapshot(Box::new(snapshot.clone())),
+            &LogicalMessage::Snapshot(Box::new(published)),
             self.maximum_frame_bytes,
         )
         .await?;
@@ -200,10 +208,18 @@ where
     /// # Errors
     ///
     /// Returns [`SessionError`] when the stream fails.
-    pub async fn send_delta(&mut self, delta: &Delta) -> Result<(), SessionError> {
+    pub async fn send_delta(
+        &mut self,
+        service: &mut BackendService,
+        delta: &Delta,
+    ) -> Result<(), SessionError> {
+        let mut published = delta.clone();
+        published.validate_publication_draft(service.capabilities().limits)?;
+        published.backend_publication = Some(service.begin_state_message_publication()?);
+        published.validate(service.capabilities().limits)?;
         write_bounded(
             &mut self.stream,
-            &LogicalMessage::Delta(Box::new(delta.clone())),
+            &LogicalMessage::Delta(Box::new(published)),
             self.maximum_frame_bytes,
         )
         .await?;
@@ -309,10 +325,10 @@ where
         // had not reached yet would have to hold the result until the delta
         // arrived, and that is state it should not have to keep.
         if let Some(delta) = &outcome.delta {
-            self.send_delta(delta).await?;
+            self.send_delta(service, delta).await?;
         }
         if let Some(snapshot) = &outcome.snapshot {
-            self.send_snapshot_message(snapshot).await?;
+            self.send_snapshot_message(service, snapshot).await?;
         }
         write_bounded(
             &mut self.stream,
@@ -357,14 +373,13 @@ fn protocol_error(
     message: &str,
     recoverability: Recoverability,
 ) -> Result<ProtocolErrorMessage, BackendError> {
-    let snapshot = service.snapshot();
     Ok(ProtocolErrorMessage {
         schema_version: PROTOCOL_ERROR_SCHEMA.to_owned(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
         message_id: identity("message.protocol-error")?,
-        generated_utc: snapshot.generated_utc,
-        service_instance_id: Some(snapshot.service_instance_id),
-        stream_epoch: Some(snapshot.stream_epoch),
+        generated_utc: service.clock().observed_at_utc,
+        service_instance_id: Some(service.service_instance_id().clone()),
+        stream_epoch: Some(service.stream_epoch().clone()),
         expected_sequence: None,
         error: TypedError {
             category,

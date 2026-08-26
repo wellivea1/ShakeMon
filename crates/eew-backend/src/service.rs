@@ -12,12 +12,15 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
+    sync::Arc,
 };
 
+use eew_core::{Clock, SystemClock};
+use eew_domain::MonotonicTimestamp;
 use eew_protocol::{
-    BackendMode, Capabilities, Change, ClockRunState, ClockState, Command, CommandArtifact,
-    CommandResult, CommandStatus, CommandType, DELTA_SCHEMA, Delta, ErrorCategory, Limits,
-    Operation, PROTOCOL_VERSION, ProducerIdentity, ProductStore, ProtocolTimestamp, Rate,
+    BackendMode, BackendPublication, Capabilities, Change, ClockRunState, ClockState, Command,
+    CommandArtifact, CommandResult, CommandStatus, CommandType, DELTA_SCHEMA, Delta, ErrorCategory,
+    Limits, Operation, PROTOCOL_VERSION, ProducerIdentity, ProductStore, ProtocolTimestamp, Rate,
     Recoverability, Revision, RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Snapshot, TypedError,
 };
 
@@ -82,6 +85,10 @@ pub struct BackendService {
     mode: BackendMode,
     producer: ProducerIdentity,
     limits: Limits,
+    /// One backend-process clock timeline used only at state-message writer
+    /// admission. It is never substituted for replay or product clocks.
+    publication_clock: Arc<dyn Clock>,
+    last_publication_monotonic: Option<MonotonicTimestamp>,
     store: ProductStore,
     scenario: BundledScenario,
     demo_origin: ProtocolTimestamp,
@@ -136,14 +143,38 @@ impl BackendService {
         origin: ProtocolTimestamp,
         limits: Limits,
     ) -> Result<Self, BackendError> {
+        Self::new_with_publication_clock(
+            service_instance_id,
+            stream_epoch,
+            producer,
+            origin,
+            limits,
+            Arc::new(SystemClock::new()),
+        )
+    }
+
+    /// Opens a service with an injected backend-publication clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the scenario or journal cannot be built.
+    pub fn new_with_publication_clock(
+        service_instance_id: &str,
+        stream_epoch: &str,
+        producer: ProducerIdentity,
+        origin: ProtocolTimestamp,
+        limits: Limits,
+        publication_clock: Arc<dyn Clock>,
+    ) -> Result<Self, BackendError> {
         let sites = crate::site::SiteRegistry::ephemeral(limits.maximum_monitored_sites)?;
-        Self::new_with_site_registry(
+        Self::new_with_site_registry_and_publication_clock(
             service_instance_id,
             stream_epoch,
             producer,
             origin,
             limits,
             sites,
+            publication_clock,
         )
     }
 
@@ -162,6 +193,34 @@ impl BackendService {
         origin: ProtocolTimestamp,
         limits: Limits,
         sites: crate::site::SiteRegistry,
+    ) -> Result<Self, BackendError> {
+        Self::new_with_site_registry_and_publication_clock(
+            service_instance_id,
+            stream_epoch,
+            producer,
+            origin,
+            limits,
+            sites,
+            Arc::new(SystemClock::new()),
+        )
+    }
+
+    /// Opens a service over an admitted site registry and injected publication
+    /// clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the registry bound disagrees with the
+    /// advertised protocol limit, or when the scenario/projection cannot be
+    /// built.
+    pub fn new_with_site_registry_and_publication_clock(
+        service_instance_id: &str,
+        stream_epoch: &str,
+        producer: ProducerIdentity,
+        origin: ProtocolTimestamp,
+        limits: Limits,
+        sites: crate::site::SiteRegistry,
+        publication_clock: Arc<dyn Clock>,
     ) -> Result<Self, BackendError> {
         if sites.maximum_sites() != limits.maximum_monitored_sites {
             return Err(crate::site::SiteRegistryError::CapacityMismatch {
@@ -188,6 +247,8 @@ impl BackendService {
             mode: BackendMode::OfflineDemo,
             producer,
             limits,
+            publication_clock,
+            last_publication_monotonic: None,
             store: ProductStore::new(journal),
             scenario,
             demo_origin: origin,
@@ -333,6 +394,7 @@ impl BackendService {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id,
             generated_utc: self.origin,
+            backend_publication: None,
             service_instance_id: self.service_instance_id.clone(),
             stream_epoch: self.stream_epoch.clone(),
             mode: self.mode,
@@ -409,6 +471,7 @@ impl BackendService {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id,
             generated_utc: self.origin,
+            backend_publication: None,
             service_instance_id: self.service_instance_id.clone(),
             stream_epoch: self.stream_epoch.clone(),
             previous_sequence,
@@ -887,6 +950,7 @@ impl BackendService {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id,
             generated_utc: self.origin,
+            backend_publication: None,
             service_instance_id: self.service_instance_id.clone(),
             stream_epoch: self.stream_epoch.clone(),
             previous_sequence: after,
@@ -905,6 +969,7 @@ impl BackendService {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id: self.next_message_id("clock"),
             generated_utc: self.origin,
+            backend_publication: None,
             service_instance_id: self.service_instance_id.clone(),
             stream_epoch: self.stream_epoch.clone(),
             previous_sequence: sequence,
@@ -1248,6 +1313,43 @@ impl BackendService {
         &self.service_instance_id
     }
 
+    /// This backend stream's current epoch.
+    #[must_use]
+    pub const fn stream_epoch(&self) -> &eew_protocol::OpaqueId {
+        &self.stream_epoch
+    }
+
+    /// Admits one preflighted snapshot/delta to the local state-message writer.
+    ///
+    /// This is deliberately called by the session rather than by scientific
+    /// publication: the reading identifies one exact framed-message attempt,
+    /// not replay generation, product creation, or delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the injected clock fails, moves backwards
+    /// in its process-monotonic domain, or creates contradictory evidence.
+    pub(crate) fn begin_state_message_publication(
+        &mut self,
+    ) -> Result<BackendPublication, BackendError> {
+        let reading = self.publication_clock.now()?;
+        if let Some(previous) = self.last_publication_monotonic
+            && reading.monotonic < previous
+        {
+            return Err(BackendError::PublicationClockMovedBackwards {
+                previous_nanos: previous.nanos(),
+                observed_nanos: reading.monotonic.nanos(),
+            });
+        }
+        let publication = BackendPublication::host_unqualified(
+            ProtocolTimestamp::from_utc(reading.utc.utc()),
+            reading.monotonic,
+        );
+        publication.validate()?;
+        self.last_publication_monotonic = Some(reading.monotonic);
+        Ok(publication)
+    }
+
     /// The producer identity every product carries.
     #[must_use]
     pub const fn producer(&self) -> &ProducerIdentity {
@@ -1282,11 +1384,13 @@ mod tests {
         scenario::DURATION_NS,
         test_support::{limits, origin, producer},
     };
+    use eew_domain::MonotonicTimestamp;
     use eew_protocol::{
-        COMMAND_SCHEMA, ClientReducer, ClockRunState, Command, CommandArguments, CommandStatus,
-        CommandType, DeleteMonitoredSite, ErrorCategory, LocationSource, MonitoredSiteDraft,
-        PROTOCOL_VERSION, Rate, Recoverability, ReplaceMonitoredSite, Revision, Sequence,
-        SitePersistencePolicy, SitePrivacyPolicy,
+        BackendPublication, COMMAND_SCHEMA, ClientReducer, ClockRunState, Command,
+        CommandArguments, CommandStatus, CommandType, DeleteMonitoredSite, Delta, ErrorCategory,
+        LocationSource, MonitoredSiteDraft, PROTOCOL_VERSION, Rate, Recoverability,
+        ReplaceMonitoredSite, Revision, Sequence, SitePersistencePolicy, SitePrivacyPolicy,
+        Snapshot,
     };
 
     fn service() -> BackendService {
@@ -1298,6 +1402,22 @@ mod tests {
             limits(),
         )
         .expect("the bundled service opens")
+    }
+
+    fn published_snapshot(mut draft: Snapshot) -> Snapshot {
+        draft.backend_publication = Some(BackendPublication::host_unqualified(
+            origin(),
+            MonotonicTimestamp::from_nanos(0),
+        ));
+        draft
+    }
+
+    fn published_delta(mut draft: Delta) -> Delta {
+        draft.backend_publication = Some(BackendPublication::host_unqualified(
+            origin(),
+            MonotonicTimestamp::from_nanos(0),
+        ));
+        draft
     }
 
     fn command(id: &str, command_type: CommandType, arguments: CommandArguments) -> Command {
@@ -1338,6 +1458,16 @@ mod tests {
         assert_eq!(service.run_state(), ClockRunState::Paused);
         assert_eq!(service.position_ns(), 0);
         let snapshot = service.snapshot();
+        assert!(
+            snapshot.backend_publication.is_none(),
+            "the IO-free backend exposes a draft; only the session writer stamps publication"
+        );
+        assert!(snapshot.products.iter().all(|product| {
+            !serde_json::to_value(product)
+                .expect("product serializes")
+                .as_object()
+                .is_some_and(|value| value.contains_key("backend_publication"))
+        }));
         // The opening state is present without anything having been played.
         // Publishing it only on the first advance was a real defect: a
         // straight play-through skips position zero, so the service never said
@@ -1727,7 +1857,7 @@ mod tests {
         assert_eq!(selected.result.status, CommandStatus::Completed);
         assert!(selected.delta.is_none(), "selection is presentation state");
 
-        let snapshot = service.snapshot();
+        let snapshot = published_snapshot(service.snapshot());
         let mut reconnect = ClientReducer::new(limits());
         reconnect
             .apply_snapshot(&snapshot)
@@ -1907,13 +2037,15 @@ mod tests {
         let mut reducer = ClientReducer::new(limits());
         // Connect first, then follow: the ordering a real client sees.
         reducer
-            .apply_snapshot(&streamed.snapshot())
+            .apply_snapshot(&published_snapshot(streamed.snapshot()))
             .expect("coherent");
         let mut at = 0_u64;
         while at < DURATION_NS {
             at += 1_000_000_000;
             if let Some(delta) = streamed.advance_to(at).expect("advanced") {
-                reducer.apply_delta(&delta).expect("ordered");
+                reducer
+                    .apply_delta(&published_delta(delta))
+                    .expect("ordered");
             }
         }
 

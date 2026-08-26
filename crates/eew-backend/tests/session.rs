@@ -6,18 +6,28 @@
 //! and invisible in unit tests: what the client is sent first, in what order,
 //! and what happens when it sends something the backend was not expecting.
 
-use std::error::Error;
+use std::{
+    collections::VecDeque,
+    error::Error,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use eew_backend::{
-    BackendService, ClientSession, DEFAULT_MAX_FRAME_BYTES, DURATION_NS, QUALIFICATION, Served,
-    client_hello, read_frame, write_frame,
+    BackendService, ClientSession, DEFAULT_MAX_FRAME_BYTES, DURATION_NS, FrameError, QUALIFICATION,
+    Served, SessionError, client_hello, read_frame, write_frame,
 };
+use eew_core::{Clock, ClockError, ClockReading, ManualClock};
+use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use eew_protocol::{
-    BuildIdentity, COMMAND_SCHEMA, ClientHello, ClientReducer, ClockRunState, Command,
-    CommandArguments, CommandStatus, CommandType, DeleteMonitoredSite, HelloDirection, Limits,
-    LocationSource, LogicalMessage, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
-    ProducerIdentity, ProductKind, ProtocolTimestamp, ReducerState, Revision, Sha256Hex,
-    SitePersistencePolicy, SitePrivacyPolicy,
+    BackendPublication, BoundaryClockQuality, BuildIdentity, COMMAND_SCHEMA, ClientHello,
+    ClientReducer, ClockRunState, Command, CommandArguments, CommandStatus, CommandType,
+    DeleteMonitoredSite, HelloDirection, Limits, LocationSource, LogicalMessage,
+    MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION, ProducerIdentity, ProductKind,
+    ProtocolTimestamp, ReducerState, Revision, Sha256Hex, SitePersistencePolicy, SitePrivacyPolicy,
 };
 use tokio::io::{DuplexStream, duplex};
 
@@ -59,13 +69,61 @@ const fn limits() -> Limits {
 }
 
 fn service() -> Result<BackendService, Box<dyn Error>> {
-    Ok(BackendService::new(
+    let clock = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(origin()?.unix_nanos())?),
+        MonotonicTimestamp::from_nanos(1_000),
+    ));
+    service_with_clock(clock)
+}
+
+fn service_with_clock(clock: Arc<dyn Clock>) -> Result<BackendService, Box<dyn Error>> {
+    Ok(BackendService::new_with_publication_clock(
         "service.demo.1",
         "epoch.demo.1",
         producer()?,
         origin()?,
         limits(),
+        clock,
     )?)
+}
+
+#[derive(Debug)]
+struct ScriptClock {
+    readings: Mutex<VecDeque<Result<ClockReading, ClockError>>>,
+    calls: AtomicUsize,
+}
+
+impl ScriptClock {
+    fn new(readings: Vec<Result<ClockReading, ClockError>>) -> Self {
+        Self {
+            readings: Mutex::new(VecDeque::from(readings)),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Clock for ScriptClock {
+    fn now(&self) -> Result<ClockReading, ClockError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.readings
+            .lock()
+            .map_err(|_| ClockError::Poisoned)?
+            .pop_front()
+            .unwrap_or(Err(ClockError::Overflow))
+    }
+}
+
+fn reading(utc_offset_nanos: i64, monotonic_nanos: u64) -> Result<ClockReading, Box<dyn Error>> {
+    Ok(ClockReading {
+        utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            origin()?.unix_nanos() + utc_offset_nanos,
+        )?),
+        monotonic: MonotonicTimestamp::from_nanos(monotonic_nanos),
+    })
 }
 
 fn command(
@@ -128,6 +186,183 @@ async fn a_client_is_told_who_it_reached_and_then_given_a_snapshot() -> Result<(
         !snapshot.products.is_empty(),
         "the opening state reaches the client without it asking"
     );
+    let publication = snapshot
+        .backend_publication
+        .as_ref()
+        .ok_or("the wire snapshot is missing backend publication")?;
+    publication.validate()?;
+    assert_eq!(publication.at_monotonic.nanos(), 1_000);
+    assert_eq!(
+        publication.utc_clock.quality,
+        BoundaryClockQuality::HostUnqualified
+    );
+    assert!(publication.utc_clock.uncertainty.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn state_message_preflight_happens_before_publication_clock_admission()
+-> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ScriptClock::new(vec![
+        Ok(reading(10, 100)?),
+        Ok(reading(20, 200)?),
+    ]));
+    let mut service = service_with_clock(clock.clone())?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert_eq!(clock.calls(), 1, "only the opening snapshot used the clock");
+
+    let mut draft = service
+        .advance_to(6_000_000_000)?
+        .ok_or("the scenario must publish at six seconds")?;
+    draft.backend_publication = Some(BackendPublication::host_unqualified(
+        origin()?,
+        MonotonicTimestamp::from_nanos(999),
+    ));
+    assert!(session.send_delta(&mut service, &draft).await.is_err());
+    assert_eq!(
+        clock.calls(),
+        1,
+        "an already-stamped invalid draft must fail before reading the clock"
+    );
+
+    draft.backend_publication = None;
+    session.send_delta(&mut service, &draft).await?;
+    assert_eq!(clock.calls(), 2);
+    let message: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Delta(delta) = message else {
+        return Err("the valid draft must cross as a delta".into());
+    };
+    assert_eq!(
+        delta
+            .backend_publication
+            .as_ref()
+            .ok_or("publication missing")?
+            .at_monotonic
+            .nanos(),
+        200
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_backwards_publication_clock_writes_no_frame_and_reconnects_from_state()
+-> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ScriptClock::new(vec![
+        Ok(reading(10, 100)?),
+        Ok(reading(20, 90)?),
+        Ok(reading(30, 200)?),
+    ]));
+    let mut service = service_with_clock(clock)?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+
+    let draft = service
+        .advance_to(6_000_000_000)?
+        .ok_or("the scenario must publish at six seconds")?;
+    let sequence_after_commit = service.sequence();
+    let error = session
+        .send_delta(&mut service, &draft)
+        .await
+        .expect_err("a backwards clock must stop publication");
+    assert!(error.to_string().contains("moved backwards"));
+    drop(session);
+    let unread: Result<LogicalMessage, FrameError> =
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await;
+    assert!(matches!(unread, Err(FrameError::Closed)));
+    drop(client);
+
+    let (_replacement_session, mut replacement_client) = connect(&mut service).await?;
+    let _hello: LogicalMessage =
+        read_frame(&mut replacement_client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let replacement: LogicalMessage =
+        read_frame(&mut replacement_client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(replacement) = replacement else {
+        return Err("reconnect must receive a coherent snapshot".into());
+    };
+    assert_eq!(replacement.sequence, sequence_after_commit);
+    assert_eq!(
+        replacement
+            .backend_publication
+            .as_ref()
+            .ok_or("replacement publication missing")?
+            .at_monotonic
+            .nanos(),
+        200
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_publication_clock_writes_no_state_frame() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(ScriptClock::new(vec![
+        Ok(reading(10, 100)?),
+        Err(ClockError::Poisoned),
+    ]));
+    let mut service = service_with_clock(clock)?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+
+    let draft = service
+        .advance_to(6_000_000_000)?
+        .ok_or("the scenario must publish at six seconds")?;
+    let error = session
+        .send_delta(&mut service, &draft)
+        .await
+        .expect_err("a failed clock must stop publication");
+    assert!(error.to_string().contains("clock"));
+    drop(session);
+    let unread: Result<LogicalMessage, FrameError> =
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await;
+    assert!(matches!(unread, Err(FrameError::Closed)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_writer_timeout_preserves_committed_state_for_a_fresh_snapshot()
+-> Result<(), Box<dyn Error>> {
+    let mut service = service()?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _hello: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+
+    let draft = service
+        .advance_to(6_000_000_000)?
+        .ok_or("the scenario must publish at six seconds")?;
+    let committed_sequence = service.sequence();
+    let timeout = tokio::time::timeout(Duration::from_secs(7), async {
+        for _attempt in 0..4_096 {
+            if let Err(error) = session.send_delta(&mut service, &draft).await {
+                return Some(error);
+            }
+        }
+        None
+    })
+    .await
+    .map_err(|_| "the bounded writer did not return within seven seconds")?
+    .ok_or("the unread bounded pipe never produced a writer failure")?;
+    assert!(matches!(
+        timeout,
+        SessionError::Timeout {
+            operation: "writing a frame"
+        }
+    ));
+    drop(session);
+    drop(client);
+
+    let (_replacement_session, mut replacement_client) = connect(&mut service).await?;
+    let _hello: LogicalMessage =
+        read_frame(&mut replacement_client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let replacement: LogicalMessage =
+        read_frame(&mut replacement_client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::Snapshot(replacement) = replacement else {
+        return Err("reconnect must receive a coherent snapshot".into());
+    };
+    assert_eq!(replacement.sequence, committed_sequence);
+    assert!(replacement.backend_publication.is_some());
     Ok(())
 }
 
@@ -350,6 +585,8 @@ async fn a_client_that_follows_the_stream_holds_what_the_backend_holds()
     assert_eq!(reducer.state(), ReducerState::Coherent);
 
     // Play the whole scenario through in steps, applying everything sent.
+    let mut saw_detection = false;
+    let mut saw_pick = false;
     for step in 1..=8_u64 {
         write_frame(
             &mut client,
@@ -369,7 +606,19 @@ async fn a_client_that_follows_the_stream_holds_what_the_backend_holds()
         loop {
             let message: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
             match message {
-                LogicalMessage::Delta(delta) => reducer.apply_delta(&delta)?,
+                LogicalMessage::Delta(delta) => {
+                    delta
+                        .backend_publication
+                        .as_ref()
+                        .ok_or("every wire delta needs publication")?
+                        .validate()?;
+                    for change in &delta.changes {
+                        saw_detection |=
+                            change.product.product_kind == ProductKind::DetectionObservation;
+                        saw_pick |= change.product.product_kind == ProductKind::PhasePick;
+                    }
+                    reducer.apply_delta(&delta)?;
+                }
                 LogicalMessage::CommandResult(_) => break,
                 other => return Err(format!("unexpected message: {other:?}").into()),
             }
@@ -380,6 +629,11 @@ async fn a_client_that_follows_the_stream_holds_what_the_backend_holds()
     let held = reducer.products().len();
     assert_eq!(held, service.store().products().len());
     assert!(held > 0, "the demo publishes something");
+    assert!(
+        saw_detection,
+        "a backend detection crossed the framed session"
+    );
+    assert!(saw_pick, "a backend phase pick crossed the framed session");
     Ok(())
 }
 

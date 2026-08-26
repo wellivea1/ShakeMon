@@ -4,9 +4,9 @@
 //! Three pieces, one contract:
 //!
 //! * [`message`] is the language-neutral logical protocol. Its canonical
-//!   current description lives at `schemas/local-client/v2/protocol.schema.json`.
-//!   Frozen version-1 and current version-2 vectors are both run as tests rather
-//!   than described only in prose.
+//!   current description lives at `schemas/local-client/v3/protocol.schema.json`.
+//!   Frozen version-1/version-2 and current version-3 vectors all run as tests
+//!   rather than being described only in prose.
 //! * [`store`] and [`journal`] are the backend's authority. One current
 //!   revision per product identity, every accepted mutation ordered and
 //!   replayable, nothing removed without a reason.
@@ -45,13 +45,15 @@ pub use hash::Sha256Hex;
 pub use identity::{IdentityError, MAX_IDENTIFIER_BYTES, OpaqueId, Revision, Sequence};
 pub use journal::{JournalEntry, JournalError, RevisionJournal};
 pub use message::{
-    BackendMode, CLIENT_HELLO_SCHEMA, CLIENT_HELLO_SCHEMA_V1, COMMAND_RESULT_SCHEMA,
-    COMMAND_RESULT_SCHEMA_V1, COMMAND_SCHEMA, COMMAND_SCHEMA_V1, Capabilities, Change, ClientHello,
-    Command, CommandArguments, CommandArtifact, CommandResult, CommandStatus, CommandType,
-    DELTA_SCHEMA, DELTA_SCHEMA_V1, Delta, ErrorCategory, HelloDirection, Limits, LogicalMessage,
-    MessageError, PROTOCOL_ERROR_SCHEMA, PROTOCOL_ERROR_SCHEMA_V1, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V1, ProtocolErrorMessage, Recoverability, SERVER_HELLO_SCHEMA,
-    SERVER_HELLO_SCHEMA_V1, SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_V1, ServerHello, Snapshot, TypedError,
+    BackendMode, CLIENT_HELLO_SCHEMA, CLIENT_HELLO_SCHEMA_V1, CLIENT_HELLO_SCHEMA_V2,
+    COMMAND_RESULT_SCHEMA, COMMAND_RESULT_SCHEMA_V1, COMMAND_RESULT_SCHEMA_V2, COMMAND_SCHEMA,
+    COMMAND_SCHEMA_V1, COMMAND_SCHEMA_V2, Capabilities, Change, ClientHello, Command,
+    CommandArguments, CommandArtifact, CommandResult, CommandStatus, CommandType, DELTA_SCHEMA,
+    DELTA_SCHEMA_V1, DELTA_SCHEMA_V2, Delta, ErrorCategory, HelloDirection, Limits, LogicalMessage,
+    MessageError, PROTOCOL_ERROR_SCHEMA, PROTOCOL_ERROR_SCHEMA_V1, PROTOCOL_ERROR_SCHEMA_V2,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolErrorMessage,
+    Recoverability, SERVER_HELLO_SCHEMA, SERVER_HELLO_SCHEMA_V1, SERVER_HELLO_SCHEMA_V2,
+    SNAPSHOT_SCHEMA, SNAPSHOT_SCHEMA_V1, SNAPSHOT_SCHEMA_V2, ServerHello, Snapshot, TypedError,
     WaveformRepresentation, WaveformViewportRequest,
 };
 pub use reducer::{ClientReducer, Recovery, ReducerError, ReducerState};
@@ -65,6 +67,8 @@ pub use site::{
 pub use store::{ProductStore, StoreError};
 pub use time::{ClockRunState, ClockState, ProtocolTimestamp, Rate, TimeError};
 pub use transit::{
-    BoundaryClockQuality, BoundaryUnavailableReason, CrossProcessDuration,
-    MESSAGE_TRANSIT_TIMING_SCHEMA, MessageTransitTiming, TransitTimingError, UtcBoundaryEvidence,
+    BACKEND_PUBLICATION_SCHEMA, BackendPublication, BackendPublicationBoundary,
+    BackendPublicationError, BackendUtcClockEvidence, BoundaryClockQuality,
+    BoundaryUnavailableReason, CrossProcessDuration, MESSAGE_TRANSIT_TIMING_SCHEMA,
+    MessageTransitTiming, TransitTimingError, UtcBoundaryEvidence,
 };

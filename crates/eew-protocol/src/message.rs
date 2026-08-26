@@ -13,12 +13,15 @@ use crate::{
     identity::{OpaqueId, Sequence},
     site::{DeleteMonitoredSite, MonitoredSiteDraft, ReplaceMonitoredSite},
     time::{ClockState, ProtocolTimestamp, Rate},
+    transit::{BackendPublication, BackendPublicationError},
 };
 
 /// Frozen prior protocol identity retained for strict version-1 readers.
 pub const PROTOCOL_VERSION_V1: &str = "eew.local-client.protocol/1";
+/// Frozen prior protocol identity retained for strict version-2 readers.
+pub const PROTOCOL_VERSION_V2: &str = "eew.local-client.protocol/2";
 /// The protocol version current backend and console sessions speak.
-pub const PROTOCOL_VERSION: &str = "eew.local-client.protocol/2";
+pub const PROTOCOL_VERSION: &str = "eew.local-client.protocol/3";
 
 pub const CLIENT_HELLO_SCHEMA_V1: &str = "eew.local-client.client-hello/1";
 pub const SERVER_HELLO_SCHEMA_V1: &str = "eew.local-client.server-hello/1";
@@ -28,13 +31,21 @@ pub const COMMAND_SCHEMA_V1: &str = "eew.local-client.command/1";
 pub const COMMAND_RESULT_SCHEMA_V1: &str = "eew.local-client.command-result/1";
 pub const PROTOCOL_ERROR_SCHEMA_V1: &str = "eew.local-client.protocol-error/1";
 
-pub const CLIENT_HELLO_SCHEMA: &str = "eew.local-client.client-hello/2";
-pub const SERVER_HELLO_SCHEMA: &str = "eew.local-client.server-hello/2";
-pub const SNAPSHOT_SCHEMA: &str = "eew.local-client.snapshot/2";
-pub const DELTA_SCHEMA: &str = "eew.local-client.delta/2";
-pub const COMMAND_SCHEMA: &str = "eew.local-client.command/2";
-pub const COMMAND_RESULT_SCHEMA: &str = "eew.local-client.command-result/2";
-pub const PROTOCOL_ERROR_SCHEMA: &str = "eew.local-client.protocol-error/2";
+pub const CLIENT_HELLO_SCHEMA_V2: &str = "eew.local-client.client-hello/2";
+pub const SERVER_HELLO_SCHEMA_V2: &str = "eew.local-client.server-hello/2";
+pub const SNAPSHOT_SCHEMA_V2: &str = "eew.local-client.snapshot/2";
+pub const DELTA_SCHEMA_V2: &str = "eew.local-client.delta/2";
+pub const COMMAND_SCHEMA_V2: &str = "eew.local-client.command/2";
+pub const COMMAND_RESULT_SCHEMA_V2: &str = "eew.local-client.command-result/2";
+pub const PROTOCOL_ERROR_SCHEMA_V2: &str = "eew.local-client.protocol-error/2";
+
+pub const CLIENT_HELLO_SCHEMA: &str = "eew.local-client.client-hello/3";
+pub const SERVER_HELLO_SCHEMA: &str = "eew.local-client.server-hello/3";
+pub const SNAPSHOT_SCHEMA: &str = "eew.local-client.snapshot/3";
+pub const DELTA_SCHEMA: &str = "eew.local-client.delta/3";
+pub const COMMAND_SCHEMA: &str = "eew.local-client.command/3";
+pub const COMMAND_RESULT_SCHEMA: &str = "eew.local-client.command-result/3";
+pub const PROTOCOL_ERROR_SCHEMA: &str = "eew.local-client.protocol-error/3";
 
 /// What the backend is doing with time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -82,7 +93,7 @@ impl Limits {
                 return Err(MessageError::InvalidLimit { field, observed });
             }
         }
-        if protocol_version == PROTOCOL_VERSION
+        if matches!(protocol_version, PROTOCOL_VERSION | PROTOCOL_VERSION_V2)
             && !(1..=crate::site::MAX_PROTOCOL_MONITORED_SITES)
                 .contains(&self.maximum_monitored_sites)
         {
@@ -171,6 +182,7 @@ impl ClientHello {
             &self.protocol_version,
             &self.schema_version,
             CLIENT_HELLO_SCHEMA,
+            CLIENT_HELLO_SCHEMA_V2,
             CLIENT_HELLO_SCHEMA_V1,
         )?;
         if self.direction != HelloDirection::ClientToServer {
@@ -208,6 +220,7 @@ impl ServerHello {
             &self.protocol_version,
             &self.schema_version,
             SERVER_HELLO_SCHEMA,
+            SERVER_HELLO_SCHEMA_V2,
             SERVER_HELLO_SCHEMA_V1,
         )?;
         self.capabilities
@@ -242,6 +255,10 @@ pub struct Snapshot {
     pub protocol_version: String,
     pub message_id: OpaqueId,
     pub generated_utc: ProtocolTimestamp,
+    /// Per-publication writer boundary. Required only on a version-3 wire
+    /// message; backend drafts carry `None` until the session admits them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_publication: Option<BackendPublication>,
     pub service_instance_id: OpaqueId,
     pub stream_epoch: OpaqueId,
     pub mode: BackendMode,
@@ -277,6 +294,10 @@ pub struct Delta {
     pub protocol_version: String,
     pub message_id: OpaqueId,
     pub generated_utc: ProtocolTimestamp,
+    /// Per-publication writer boundary. Required only on a version-3 wire
+    /// message; backend drafts carry `None` until the session admits them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_publication: Option<BackendPublication>,
     pub service_instance_id: OpaqueId,
     pub stream_epoch: OpaqueId,
     /// The sequence a client must already have applied.
@@ -522,6 +543,17 @@ pub enum MessageError {
         message: &'static str,
         observed: String,
     },
+    #[error("a version-3 {message} is missing its backend publication boundary")]
+    MissingBackendPublication { message: &'static str },
+    #[error("a {message} for protocol {protocol_version} must not carry backend publication")]
+    UnexpectedBackendPublication {
+        message: &'static str,
+        protocol_version: String,
+    },
+    #[error("a version-3 {message} publication draft was already stamped")]
+    PublicationDraftAlreadyStamped { message: &'static str },
+    #[error("only a version-3 {message} may enter publication-draft validation")]
+    PublicationDraftWrongProtocol { message: &'static str },
     #[error("a coalesced delta must name the sequence it coalesced from")]
     CoalescedWithoutSource,
     #[error("a delta must not name a coalescing source when it did not coalesce")]
@@ -588,6 +620,8 @@ pub enum MessageError {
     },
     #[error("monitored site: {0}")]
     MonitoredSite(#[from] crate::site::SiteContractError),
+    #[error("backend publication: {0}")]
+    BackendPublication(#[from] BackendPublicationError),
     #[error("envelope: {0}")]
     Envelope(#[from] crate::envelope::EnvelopeError),
 }
@@ -597,15 +631,19 @@ fn validate_schema_pair(
     protocol_version: &str,
     schema_version: &str,
     current_schema: &str,
+    version_2_schema: &str,
     version_1_schema: &str,
 ) -> Result<(), MessageError> {
     match protocol_version {
         PROTOCOL_VERSION if schema_version == current_schema => Ok(()),
+        PROTOCOL_VERSION_V2 if schema_version == version_2_schema => Ok(()),
         PROTOCOL_VERSION_V1 if schema_version == version_1_schema => Ok(()),
-        PROTOCOL_VERSION | PROTOCOL_VERSION_V1 => Err(MessageError::UnsupportedSchema {
-            message,
-            observed: schema_version.to_owned(),
-        }),
+        PROTOCOL_VERSION | PROTOCOL_VERSION_V2 | PROTOCOL_VERSION_V1 => {
+            Err(MessageError::UnsupportedSchema {
+                message,
+                observed: schema_version.to_owned(),
+            })
+        }
         observed => Err(MessageError::UnsupportedProtocol {
             observed: observed.to_owned(),
         }),
@@ -617,7 +655,7 @@ fn validate_envelope_protocol_pair(
     envelope: &ProductEnvelope,
 ) -> Result<(), MessageError> {
     let expected = match protocol_version {
-        PROTOCOL_VERSION => crate::PRODUCT_ENVELOPE_SCHEMA,
+        PROTOCOL_VERSION | PROTOCOL_VERSION_V2 => crate::PRODUCT_ENVELOPE_SCHEMA,
         PROTOCOL_VERSION_V1 => crate::PRODUCT_ENVELOPE_SCHEMA_V1,
         observed => {
             return Err(MessageError::UnsupportedProtocol {
@@ -634,6 +672,34 @@ fn validate_envelope_protocol_pair(
     Ok(())
 }
 
+fn validate_backend_publication(
+    message: &'static str,
+    protocol_version: &str,
+    publication: Option<&BackendPublication>,
+    draft: bool,
+) -> Result<(), MessageError> {
+    match (protocol_version, publication, draft) {
+        (PROTOCOL_VERSION, Some(_), true) => {
+            Err(MessageError::PublicationDraftAlreadyStamped { message })
+        }
+        (PROTOCOL_VERSION, None, true) => Ok(()),
+        (PROTOCOL_VERSION, Some(publication), false) => publication.validate().map_err(Into::into),
+        (PROTOCOL_VERSION, None, false) => Err(MessageError::MissingBackendPublication { message }),
+        (PROTOCOL_VERSION_V1 | PROTOCOL_VERSION_V2, _, true) => {
+            Err(MessageError::PublicationDraftWrongProtocol { message })
+        }
+        (PROTOCOL_VERSION_V1 | PROTOCOL_VERSION_V2, None, false) => Ok(()),
+        (PROTOCOL_VERSION_V1 | PROTOCOL_VERSION_V2, Some(_), false) => {
+            Err(MessageError::UnexpectedBackendPublication {
+                message,
+                protocol_version: protocol_version.to_owned(),
+            })
+        }
+        // Schema validation reports unsupported protocols before this helper.
+        _ => Ok(()),
+    }
+}
+
 impl Delta {
     /// Checks everything a delta can be judged on without other messages.
     ///
@@ -641,11 +707,30 @@ impl Delta {
     ///
     /// Returns [`MessageError`] naming the invariant that failed.
     pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
+        self.validate_with_publication_mode(limits, false)
+    }
+
+    /// Preflights a current backend draft before the session writer stamps it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the draft is not a structurally valid
+    /// version-3 delta or was already stamped.
+    pub fn validate_publication_draft(&self, limits: Limits) -> Result<(), MessageError> {
+        self.validate_with_publication_mode(limits, true)
+    }
+
+    fn validate_with_publication_mode(
+        &self,
+        limits: Limits,
+        draft: bool,
+    ) -> Result<(), MessageError> {
         validate_schema_pair(
             "delta",
             &self.protocol_version,
             &self.schema_version,
             DELTA_SCHEMA,
+            DELTA_SCHEMA_V2,
             DELTA_SCHEMA_V1,
         )?;
         limits.validate_for_protocol(&self.protocol_version)?;
@@ -697,6 +782,12 @@ impl Delta {
                 });
             }
         }
+        validate_backend_publication(
+            "delta",
+            &self.protocol_version,
+            self.backend_publication.as_ref(),
+            draft,
+        )?;
         Ok(())
     }
 }
@@ -708,11 +799,30 @@ impl Snapshot {
     ///
     /// Returns [`MessageError`] naming the invariant that failed.
     pub fn validate(&self, limits: Limits) -> Result<(), MessageError> {
+        self.validate_with_publication_mode(limits, false)
+    }
+
+    /// Preflights a current backend draft before the session writer stamps it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the draft is not a structurally valid
+    /// version-3 snapshot or was already stamped.
+    pub fn validate_publication_draft(&self, limits: Limits) -> Result<(), MessageError> {
+        self.validate_with_publication_mode(limits, true)
+    }
+
+    fn validate_with_publication_mode(
+        &self,
+        limits: Limits,
+        draft: bool,
+    ) -> Result<(), MessageError> {
         validate_schema_pair(
             "snapshot",
             &self.protocol_version,
             &self.schema_version,
             SNAPSHOT_SCHEMA,
+            SNAPSHOT_SCHEMA_V2,
             SNAPSHOT_SCHEMA_V1,
         )?;
         limits.validate_for_protocol(&self.protocol_version)?;
@@ -741,6 +851,12 @@ impl Snapshot {
                 });
             }
         }
+        validate_backend_publication(
+            "snapshot",
+            &self.protocol_version,
+            self.backend_publication.as_ref(),
+            draft,
+        )?;
         Ok(())
     }
 
@@ -771,6 +887,7 @@ impl Command {
             &self.protocol_version,
             &self.schema_version,
             COMMAND_SCHEMA,
+            COMMAND_SCHEMA_V2,
             COMMAND_SCHEMA_V1,
         )?;
         limits.validate_for_protocol(&self.protocol_version)?;
@@ -946,6 +1063,7 @@ impl CommandResult {
             &self.protocol_version,
             &self.schema_version,
             COMMAND_RESULT_SCHEMA,
+            COMMAND_RESULT_SCHEMA_V2,
             COMMAND_RESULT_SCHEMA_V1,
         )?;
         match (self.status, self.error.is_some()) {
@@ -963,6 +1081,25 @@ impl CommandResult {
             }
             _ => Ok(()),
         }
+    }
+}
+
+impl ProtocolErrorMessage {
+    /// Checks that a stream-level failure carries a released schema pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when protocol and schema identities disagree or
+    /// name an unsupported version.
+    pub fn validate(&self) -> Result<(), MessageError> {
+        validate_schema_pair(
+            "protocol error",
+            &self.protocol_version,
+            &self.schema_version,
+            PROTOCOL_ERROR_SCHEMA,
+            PROTOCOL_ERROR_SCHEMA_V2,
+            PROTOCOL_ERROR_SCHEMA_V1,
+        )
     }
 }
 
