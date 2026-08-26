@@ -27,17 +27,18 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 class _GridResponse:
     def __init__(self, values: complex | np.ndarray[Any, Any] = 1.0 + 0.0j) -> None:
         self.values = values
+        self.frequencies: np.ndarray[Any, Any] | None = None
 
-    def get_evalresp_response(
-        self, delta: float, nfft: int, *, output: str
-    ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
-        assert delta == 0.01
+    def get_evalresp_response_for_frequencies(
+        self, frequencies: np.ndarray[Any, Any], *, output: str
+    ) -> np.ndarray[Any, Any]:
         assert output in {"ACC", "VEL"}
-        frequencies = np.fft.rfftfreq(nfft, delta)
+        assert frequencies.dtype == np.float64
+        self.frequencies = frequencies
         response = np.asarray(self.values, dtype=np.complex128)
         if response.ndim == 0:
             response = np.full(frequencies.shape, response, dtype=np.complex128)
-        return response, frequencies
+        return response
 
 
 class _Inventory:
@@ -112,11 +113,13 @@ def test_combined_transfer_uses_exact_grid_zero_dc_and_real_nyquist() -> None:
     nfft = target._even_next_fast_len(257)
     assert nfft == 528
     assert nfft % 2 == 0
+    response = _GridResponse(2.0 + 0.0j)
     transfer, frequencies, observed_warnings = target._combined_transfer(
-        _GridResponse(2.0 + 0.0j), 0.01, nfft, "VEL", 0.02
+        response, 0.01, nfft, "VEL", 0.02
     )
     assert observed_warnings == []
     assert np.array_equal(frequencies, np.fft.rfftfreq(nfft, 0.01))
+    assert response.frequencies is frequencies
     assert transfer.shape == frequencies.shape
     assert transfer[0] == 0.0j
     assert transfer[-1].imag == 0.0
@@ -138,8 +141,33 @@ def test_even_next_fast_length_is_bounded_and_deterministic() -> None:
         target._even_next_fast_len(sys.maxsize)
 
 
+def test_public_even_grids_expose_linspace_rfftfreq_rounding_difference() -> None:
+    first_native_for_nfft: dict[int, int] = {}
+    for native_samples in range(1, 100_001):
+        first_native_for_nfft.setdefault(
+            target._even_next_fast_len(native_samples), native_samples
+        )
+    mismatches: list[tuple[int, int, int, float]] = []
+    for nfft, native_samples in sorted(first_native_for_nfft.items()):
+        obspy_grid = np.linspace(0.0, 50.0, nfft // 2 + 1, dtype=np.float64)
+        numpy_grid = np.fft.rfftfreq(nfft, 0.01)
+        if not np.array_equal(obspy_grid, numpy_grid):
+            mismatches.append(
+                (
+                    native_samples,
+                    nfft,
+                    int(np.count_nonzero(obspy_grid != numpy_grid)),
+                    float(np.max(np.abs(obspy_grid - numpy_grid))),
+                )
+            )
+    assert len(first_native_for_nfft) == 1_197
+    assert len(mismatches) == 344
+    assert mismatches[0] == (7, 14, 6, 7.105427357601002e-15)
+    assert max(item[3] for item in mismatches) == 1.4210854715202004e-14
+
+
 @pytest.mark.parametrize("family", ["0/4", "2/4", "4/6"])
-@pytest.mark.parametrize("native_samples", [257, 2_003])
+@pytest.mark.parametrize("native_samples", [7, 11, 257, 2_003])
 def test_actual_obspy_evalresp_root_families_are_supported(
     family: str, native_samples: int
 ) -> None:
@@ -183,7 +211,7 @@ def test_actual_obspy_evalresp_root_families_are_supported(
         ],
     )
     values = np.zeros(native_samples, dtype=np.float64)
-    values[100] = 1.0
+    values[min(100, native_samples // 2)] = 1.0
     observed, observed_warnings = target.process_reference_trace(
         _trace(values), _Inventory(response), "ACC", 0.02
     )
@@ -193,7 +221,7 @@ def test_actual_obspy_evalresp_root_families_are_supported(
     assert all(isinstance(item, str) for item in observed_warnings)
 
 
-def test_nonfinite_zero_wrong_grid_and_nyquist_response_fail_closed(
+def test_nonfinite_zero_wrong_shape_and_nyquist_response_fail_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     nfft = 600
@@ -208,20 +236,17 @@ def test_nonfinite_zero_wrong_grid_and_nyquist_response_fail_closed(
             0.0,
         )
 
-    wrong_grid = _GridResponse()
+    wrong_shape = _GridResponse()
 
-    def changed_grid(
-        delta: float, count: int, *, output: str
-    ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
-        response, frequencies = _GridResponse().get_evalresp_response(
-            delta, count, output=output
-        )
-        frequencies[1] += 1.0e-12
-        return response, frequencies
+    def changed_shape(
+        frequencies: np.ndarray[Any, Any], *, output: str
+    ) -> np.ndarray[Any, Any]:
+        assert output == "ACC"
+        return np.ones(frequencies.size - 1, dtype=np.complex128)
 
-    wrong_grid.get_evalresp_response = changed_grid  # type: ignore[assignment]
-    with pytest.raises(target.StageTwoError, match="exact registered FFT grid"):
-        target._combined_transfer(wrong_grid, 0.01, nfft, "ACC", 0.0)
+    wrong_shape.get_evalresp_response_for_frequencies = changed_shape  # type: ignore[method-assign]
+    with pytest.raises(target.StageTwoError, match="registered response shape"):
+        target._combined_transfer(wrong_shape, 0.01, nfft, "ACC", 0.0)
 
     identity = np.asarray([[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], dtype=np.float64)
     monkeypatch.setattr(target, "_target_sections", lambda: (identity, identity))
@@ -253,6 +278,7 @@ def test_processing_contract_excludes_old_reference_and_production_reuse() -> No
     assert contract["identity"] == "evalresp-composed-bounded-target/1"
     assert contract["fft_identity"] == target.FFT_IDENTITY
     assert contract["fft_length_even_required"] is True
+    assert contract["evalresp_identity"] == target.EVALRESP_IDENTITY
     assert contract["water_level"] is None
     assert contract["pre_filt_hz"] is None
     assert contract["zero_mean"] is False
@@ -396,7 +422,7 @@ def test_registration_validator_rejects_identity_and_processing_mutation() -> No
                 "output_unit_by_station": {"GSC": "ACC", "PASC": "VEL"},
                 "fft_identity": target.ORIGINAL_FFT_IDENTITY,
                 "fft_padding_minimum_factor": 2,
-                "evalresp_identity": target.EVALRESP_IDENTITY,
+                "evalresp_identity": target.ORIGINAL_EVALRESP_IDENTITY,
                 "target_high_pass_order": 4,
                 "target_high_pass_hz": 0.5,
                 "target_low_pass_order": 4,
@@ -582,3 +608,161 @@ def test_registration_correction_is_mandatory_and_narrow() -> None:
     changed["execution_rule"]["invalid_production_export_reuse"] = True
     with pytest.raises(target.StageTwoError, match="execution rule changed"):
         target.validate_registration_correction(changed)
+
+
+def _registration_correction_2() -> dict[str, Any]:
+    return {
+        "schema_version": target.REGISTRATION_CORRECTION_2_SCHEMA,
+        "experiment_id": "EXP-0011",
+        "date_registered": "2026-08-25",
+        "status": (
+            "registered_after_second_invalid_pre_metric_attempt_before_exact_"
+            "frequency_implementation_or_private_reaccess"
+        ),
+        "durable_decision": "ADR-0053",
+        "source_registration": {
+            "schema_version": target.REGISTRATION_SCHEMA,
+            "sha256": target.REGISTRATION_SHA256,
+            "immutable": True,
+        },
+        "source_correction_1": {
+            "schema_version": target.REGISTRATION_CORRECTION_SCHEMA,
+            "sha256": target.REGISTRATION_CORRECTION_SHA256,
+            "immutable": True,
+            "effective_fft_identity_retained": target.FFT_IDENTITY,
+        },
+        "second_invalid_attempt": {
+            "execution_binding_sha256": (
+                "215b3ac3185c2772a5984fb10e2caa0969ebed4ee40dc5077956c59ef39bfdcc"
+            ),
+            "corrected_public_merge_commit": (
+                "7d8eb48bad28e07d78ce0e8579a846bd6a3e76f3"
+            ),
+            "corrected_public_tree": ("51dc419a1995cfaf376dc8f59a808d1c2c1c0b6d"),
+            "fresh_parent_verified_empty_before_execution": True,
+            "receipt_stage_one_and_33_objects_reverified": True,
+            "production_export_invocations": 1,
+            "production_export_exit": 0,
+            "production_export_freshly_generated": True,
+            "production_export_matches_prior_deterministic_hash": True,
+            "prior_invalid_production_export_reused": False,
+            "production_export_sealed_and_nonreusable": True,
+            "offline_evaluator_invocations": 1,
+            "offline_evaluator_exit": 1,
+            "typed_error": "evalresp did not return the exact registered FFT grid",
+            "aggregate_created": False,
+            "diagnostic_directory_created": False,
+            "metric_or_mapping_report_observed": False,
+            "private_waveform_value_or_segment_length_inspected": False,
+            "old_sealed_artifact_opened_or_reused": False,
+            "network_access_used": False,
+            "scientific_result": False,
+        },
+        "contradiction": {
+            "field_path": "independent_reference_processing.evalresp_identity",
+            "original_value": target.ORIGINAL_EVALRESP_IDENTITY,
+            "effective_value": target.EVALRESP_IDENTITY,
+            "original_failure": (
+                "ObsPy_get_evalresp_response_constructs_linspace_frequencies_that_"
+                "can_differ_by_floating_point_rounding_from_numpy_rfftfreq_even_"
+                "when_nfft_is_even"
+            ),
+            "effective_algorithm": (
+                "construct_numpy_rfftfreq_once_then_supply_that_exact_array_to_"
+                "ObsPy_get_evalresp_response_for_frequencies_and_the_independent_"
+                "target"
+            ),
+            "exact_shared_frequency_array_required": True,
+            "frequency_tolerance_or_ulp_acceptance": False,
+            "frequency_interpolation": False,
+            "frequency_relabeling": False,
+            "response_length_must_equal_frequency_length": True,
+            "source_correction_1_even_fft_rule_retained": True,
+            "nyquist_bin_required": True,
+            "nyquist_imaginary_relative_tolerance": 1.0e-12,
+            "thresholds_changed": False,
+            "production_science_changed": False,
+            "corpus_or_slice_changed": False,
+            "combined_transfer_equation_changed": False,
+            "reference_response_target_or_delay_changed": False,
+            "edge_review_or_claim_changed": False,
+        },
+        "public_counterexample": {
+            "provider_data": False,
+            "private_value_or_segment_length_used": False,
+            "native_lengths_scanned_inclusive": [1, 100_000],
+            "distinct_even_next_fast_lengths": 1_197,
+            "mismatching_even_next_fast_lengths": 344,
+            "first_native_samples": 7,
+            "first_even_nfft": 14,
+            "different_bins": 6,
+            "first_obspy_linspace_frequency_hz": 7.142857142857143,
+            "first_numpy_rfftfreq_frequency_hz": 7.142857142857142,
+            "first_maximum_absolute_difference_hz": 7.105427357601002e-15,
+            "scan_maximum_absolute_difference_hz": 1.4210854715202004e-14,
+            "arrays_exactly_equal": False,
+            "typed_refusal_reproduced": True,
+            "obspy_frequency_constructor": (
+                "numpy.linspace(0,1/(2*sample_interval),floor(nfft/2)+1,float64)"
+            ),
+            "numpy_frequency_constructor": ("numpy.fft.rfftfreq(nfft,sample_interval)"),
+        },
+        "pre_exact_frequency_implementation_state": {
+            "original_public_implementation_pull_request": 104,
+            "even_grid_correction_pull_request": 105,
+            "even_grid_public_merge_commit": (
+                "7d8eb48bad28e07d78ce0e8579a846bd6a3e76f3"
+            ),
+            "two_private_attempts_occurred": True,
+            "scientific_metric_or_result_observed": False,
+            "private_reaccess_after_second_typed_failure": False,
+            "old_exp0008_exp0009_or_exp0010_artifact_reuse": False,
+            "prior_exp0011_artifact_reuse": False,
+            "provider_listing_request_download_or_substitution": False,
+            "protected_access": False,
+            "allowed_evidence": (
+                "typed_error_artifact_existence_and_size_hash_only_plus_project_"
+                "authored_public_frequency_constructor_scan"
+            ),
+        },
+        "execution_rule": {
+            "original_registration_and_both_corrections_required": True,
+            "exact_hash_binding_required": True,
+            "exact_frequency_public_implementation_and_gate_must_merge_before_"
+            "rebinding": True,
+            "new_additive_execution_binding_must_merge_before_private_reaccess": (True),
+            "entirely_new_verified_empty_no_clobber_parent_required": True,
+            "first_invalid_production_export_reuse": False,
+            "second_invalid_production_export_reuse": False,
+            "unlisted_field_change_authorized": False,
+            "same_exp0011_identity_retained": True,
+        },
+        "claim_limits": {
+            "scientific_result": False,
+            "detector_threshold_tuning": False,
+            "detector_or_picker_selection": False,
+            "protected_comparison": False,
+            "captured_or_modeled_latency": False,
+            "warning_time": False,
+            "warning_capability": False,
+            "operational_qualification": False,
+            "official_alert_equivalence": False,
+        },
+    }
+
+
+def test_registration_correction_2_is_mandatory_and_narrow() -> None:
+    correction = _registration_correction_2()
+    target.validate_registration_correction_2(correction)
+    changed = copy.deepcopy(correction)
+    changed["contradiction"]["frequency_tolerance_or_ulp_acceptance"] = True
+    with pytest.raises(target.StageTwoError, match="exact-frequency contradiction"):
+        target.validate_registration_correction_2(changed)
+    changed = copy.deepcopy(correction)
+    changed["execution_rule"]["second_invalid_production_export_reuse"] = True
+    with pytest.raises(target.StageTwoError, match="exact-frequency execution rule"):
+        target.validate_registration_correction_2(changed)
+    changed = copy.deepcopy(correction)
+    changed["second_invalid_attempt"]["metric_or_mapping_report_observed"] = True
+    with pytest.raises(target.StageTwoError, match="second invalid-attempt"):
+        target.validate_registration_correction_2(changed)

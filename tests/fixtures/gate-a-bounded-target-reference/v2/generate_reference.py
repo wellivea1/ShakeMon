@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from eew_reference.gate_a_target_reference_audit import serialized_audit
+from eew_reference.gate_a_target_reference_audit import serialized_audit_v2
 
 
 def main() -> None:
     output = Path(__file__).with_name("reference.json")
-    output.write_bytes(serialized_audit())
+    output.write_bytes(serialized_audit_v2())
 
 
 if __name__ == "__main__":

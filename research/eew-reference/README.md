@@ -112,20 +112,31 @@ change is the finalized offline oracle. On one exact
 first-even default `scipy.fft.next_fast_len` grid at or above
 `2 * segment_samples`, the oracle evaluates the complete ObsPy response and
 independently evaluates the fourth-order 0.5 Hz high-pass, fourth-order 20 Hz
-low-pass, and declared fixed residual delay. It forms `target / response` only
-as one bounded combined transfer, sets DC to zero, validates finite non-DC
-response and transfer bins, enforces real Nyquist output, transforms once, and
-then applies the unchanged causal 65-tap anti-alias filter. It does not use a
-water level, response prefilter, mean removal, time taper, production
-coefficient, or production value, and it is never a production fallback.
+low-pass, and declared fixed residual delay. It constructs one exact NumPy
+`rfftfreq` array, supplies that unchanged to ObsPy's
+`get_evalresp_response_for_frequencies` and the independent target, forms
+`target / response` only as one bounded combined transfer, sets DC to zero,
+validates finite non-DC response and transfer bins, enforces real Nyquist
+output, transforms once, and then applies the unchanged causal 65-tap
+anti-alias filter. It does not use a water level, response prefilter, mean
+removal, time taper, production coefficient, or production value, and it is
+never a production fallback.
 
 The original default-next-fast implementation remains reproducible as public
 fixture v1. A public 257-sample counterexample showed why it cannot execute the
 registered exact-grid contract: SciPy selects odd length 525, ObsPy evalresp
 includes 50 Hz, and NumPy's odd RFFT ends at 49.904761904761905 Hz. The additive
-correction is mandatory and selects even length 528 for that case; both
-registration hashes are required by the private command. Fixture v2 binds the
-correction while retaining v1 and every earlier reader.
+correction is mandatory and selects even length 528 for that case. Fixture v2
+binds correction 1 while retaining v1 and every earlier reader.
+
+A second public counterexample shows why even length is necessary but not
+sufficient for exact array equality. ObsPy's helper constructs frequencies with
+`linspace`; NumPy constructs RFFT bins with `rfftfreq`. Across project-authored
+native lengths 1–100,000, 344 of 1,197 distinct even fast lengths differ by
+floating rounding, first at native length 7 and `nfft=14`. Correction 2 passes
+the exact NumPy array directly to evalresp, uses no numeric grid tolerance or
+interpolation, and is a third required registration input. Fixture v3 binds the
+effective contract while retaining byte-reproducible v1 and v2 readers.
 
 The committed EXP-0011 public audit covers all three registered response-root
 families and impulse, step, passband, low/high-transition, and deterministic

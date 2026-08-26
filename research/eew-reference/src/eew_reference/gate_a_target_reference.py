@@ -46,6 +46,12 @@ REGISTRATION_CORRECTION_SCHEMA: Final = (
 REGISTRATION_CORRECTION_SHA256: Final = (
     "999154881a155fde430fa93be71df0952857c5c495c1acd66cd295e436306e17"
 )
+REGISTRATION_CORRECTION_2_SCHEMA: Final = (
+    "eew.exp0011-bounded-target-reference-registration-correction/2"
+)
+REGISTRATION_CORRECTION_2_SHA256: Final = (
+    "2adc3deb7770f9cd0e820527933d292474acfb138fd582eb8935f08400e5c09e"
+)
 EXP0010_REGISTRATION_SHA256: Final = (
     "696d15cdc04d4210573bfd783e6eff3d6c61153b2c77694b15de837ccef4b260"
 )
@@ -60,7 +66,11 @@ ORIGINAL_FFT_IDENTITY: Final = (
 FFT_IDENTITY: Final = (
     "scipy.fft.first-even-next-fast-len-at-or-above-twice-native-segment/2"
 )
-EVALRESP_IDENTITY: Final = "ObsPy-1.5.0-Response.get_evalresp_response/1"
+ORIGINAL_EVALRESP_IDENTITY: Final = "ObsPy-1.5.0-Response.get_evalresp_response/1"
+EVALRESP_IDENTITY: Final = (
+    "ObsPy-1.5.0-Response.get_evalresp_response_for_frequencies-on-exact-"
+    "numpy-rfftfreq/2"
+)
 TARGET_DESIGN_IDENTITY: Final = "scipy.signal.butter+sosfreqz/1.18.0"
 ANTI_ALIAS_IDENTITY: Final = "scipy.signal.firwin+lfilter/1.18.0"
 SAMPLE_RATE_HZ: Final = 100.0
@@ -158,23 +168,23 @@ def _combined_transfer(
     if not math.isfinite(residual_delay_seconds):
         raise StageTwoError("EXP-0011 residual delay must be finite")
 
+    frequency_values = np.asarray(
+        np.fft.rfftfreq(nfft, sample_interval_seconds),
+        dtype=np.float64,
+    )
+    expected_shape = (nfft // 2 + 1,)
+    if frequency_values.shape != expected_shape:
+        raise StageTwoError("NumPy did not construct the registered RFFT grid")
+
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        observed_response, frequencies = response.get_evalresp_response(
-            sample_interval_seconds,
-            nfft,
+        observed_response = response.get_evalresp_response_for_frequencies(
+            frequency_values,
             output=output_unit,
         )
     response_values = np.asarray(observed_response, dtype=np.complex128)
-    frequency_values = np.asarray(frequencies, dtype=np.float64)
-    expected_frequencies = np.fft.rfftfreq(nfft, sample_interval_seconds)
-    expected_shape = (nfft // 2 + 1,)
-    if (
-        response_values.shape != expected_shape
-        or frequency_values.shape != expected_shape
-        or not np.array_equal(frequency_values, expected_frequencies)
-    ):
-        raise StageTwoError("evalresp did not return the exact registered FFT grid")
+    if response_values.shape != expected_shape:
+        raise StageTwoError("evalresp did not return the registered response shape")
     if (
         not np.isfinite(response_values.real).all()
         or not np.isfinite(response_values.imag).all()
@@ -372,7 +382,7 @@ def validate_registration(registration: JsonObject) -> None:
         "output_unit_by_station": {"GSC": "ACC", "PASC": "VEL"},
         "fft_identity": ORIGINAL_FFT_IDENTITY,
         "fft_padding_minimum_factor": 2,
-        "evalresp_identity": EVALRESP_IDENTITY,
+        "evalresp_identity": ORIGINAL_EVALRESP_IDENTITY,
         "target_high_pass_order": FILTER_ORDER,
         "target_high_pass_hz": HIGH_PASS_HZ,
         "target_low_pass_order": FILTER_ORDER,
@@ -651,6 +661,203 @@ def validate_registration_correction(correction: JsonObject) -> None:
     )
 
 
+def validate_registration_correction_2(correction: JsonObject) -> None:
+    """Reject any broadening of the additive ADR-0053 correction."""
+    record._require_exact_fields(
+        correction,
+        {
+            "schema_version",
+            "experiment_id",
+            "date_registered",
+            "status",
+            "durable_decision",
+            "source_registration",
+            "source_correction_1",
+            "second_invalid_attempt",
+            "contradiction",
+            "public_counterexample",
+            "pre_exact_frequency_implementation_state",
+            "execution_rule",
+            "claim_limits",
+        },
+        "EXP-0011 registration correction 2",
+    )
+    if (
+        correction.get("schema_version") != REGISTRATION_CORRECTION_2_SCHEMA
+        or correction.get("experiment_id") != "EXP-0011"
+        or correction.get("date_registered") != "2026-08-25"
+        or correction.get("status")
+        != "registered_after_second_invalid_pre_metric_attempt_before_exact_"
+        "frequency_implementation_or_private_reaccess"
+        or correction.get("durable_decision") != "ADR-0053"
+    ):
+        raise StageTwoError("EXP-0011 registration correction 2 identity changed")
+
+    record._exact_object(
+        correction.get("source_registration"),
+        {
+            "schema_version": REGISTRATION_SCHEMA,
+            "sha256": REGISTRATION_SHA256,
+            "immutable": True,
+        },
+        "EXP-0011 correction 2 source registration",
+    )
+    record._exact_object(
+        correction.get("source_correction_1"),
+        {
+            "schema_version": REGISTRATION_CORRECTION_SCHEMA,
+            "sha256": REGISTRATION_CORRECTION_SHA256,
+            "immutable": True,
+            "effective_fft_identity_retained": FFT_IDENTITY,
+        },
+        "EXP-0011 correction 2 source correction",
+    )
+    attempt = legacy._object(
+        correction.get("second_invalid_attempt"), "EXP-0011 second invalid attempt"
+    )
+    if (
+        attempt.get("execution_binding_sha256")
+        != "215b3ac3185c2772a5984fb10e2caa0969ebed4ee40dc5077956c59ef39bfdcc"
+        or attempt.get("corrected_public_merge_commit")
+        != "7d8eb48bad28e07d78ce0e8579a846bd6a3e76f3"
+        or attempt.get("corrected_public_tree")
+        != "51dc419a1995cfaf376dc8f59a808d1c2c1c0b6d"
+        or attempt.get("fresh_parent_verified_empty_before_execution") is not True
+        or attempt.get("receipt_stage_one_and_33_objects_reverified") is not True
+        or attempt.get("production_export_invocations") != 1
+        or attempt.get("production_export_exit") != 0
+        or attempt.get("production_export_freshly_generated") is not True
+        or attempt.get("production_export_matches_prior_deterministic_hash") is not True
+        or attempt.get("prior_invalid_production_export_reused") is not False
+        or attempt.get("production_export_sealed_and_nonreusable") is not True
+        or attempt.get("offline_evaluator_invocations") != 1
+        or attempt.get("offline_evaluator_exit") != 1
+        or attempt.get("typed_error")
+        != "evalresp did not return the exact registered FFT grid"
+        or attempt.get("aggregate_created") is not False
+        or attempt.get("diagnostic_directory_created") is not False
+        or attempt.get("metric_or_mapping_report_observed") is not False
+        or attempt.get("private_waveform_value_or_segment_length_inspected")
+        is not False
+        or attempt.get("old_sealed_artifact_opened_or_reused") is not False
+        or attempt.get("network_access_used") is not False
+        or attempt.get("scientific_result") is not False
+    ):
+        raise StageTwoError("EXP-0011 second invalid-attempt boundary changed")
+    record._exact_object(
+        correction.get("contradiction"),
+        {
+            "field_path": "independent_reference_processing.evalresp_identity",
+            "original_value": ORIGINAL_EVALRESP_IDENTITY,
+            "effective_value": EVALRESP_IDENTITY,
+            "original_failure": (
+                "ObsPy_get_evalresp_response_constructs_linspace_frequencies_that_"
+                "can_differ_by_floating_point_rounding_from_numpy_rfftfreq_even_"
+                "when_nfft_is_even"
+            ),
+            "effective_algorithm": (
+                "construct_numpy_rfftfreq_once_then_supply_that_exact_array_to_"
+                "ObsPy_get_evalresp_response_for_frequencies_and_the_independent_"
+                "target"
+            ),
+            "exact_shared_frequency_array_required": True,
+            "frequency_tolerance_or_ulp_acceptance": False,
+            "frequency_interpolation": False,
+            "frequency_relabeling": False,
+            "response_length_must_equal_frequency_length": True,
+            "source_correction_1_even_fft_rule_retained": True,
+            "nyquist_bin_required": True,
+            "nyquist_imaginary_relative_tolerance": (
+                NYQUIST_IMAGINARY_RELATIVE_TOLERANCE
+            ),
+            "thresholds_changed": False,
+            "production_science_changed": False,
+            "corpus_or_slice_changed": False,
+            "combined_transfer_equation_changed": False,
+            "reference_response_target_or_delay_changed": False,
+            "edge_review_or_claim_changed": False,
+        },
+        "EXP-0011 exact-frequency contradiction",
+    )
+    record._exact_object(
+        correction.get("public_counterexample"),
+        {
+            "provider_data": False,
+            "private_value_or_segment_length_used": False,
+            "native_lengths_scanned_inclusive": [1, 100_000],
+            "distinct_even_next_fast_lengths": 1_197,
+            "mismatching_even_next_fast_lengths": 344,
+            "first_native_samples": 7,
+            "first_even_nfft": 14,
+            "different_bins": 6,
+            "first_obspy_linspace_frequency_hz": 7.142857142857143,
+            "first_numpy_rfftfreq_frequency_hz": 7.142857142857142,
+            "first_maximum_absolute_difference_hz": 7.105427357601002e-15,
+            "scan_maximum_absolute_difference_hz": 1.4210854715202004e-14,
+            "arrays_exactly_equal": False,
+            "typed_refusal_reproduced": True,
+            "obspy_frequency_constructor": (
+                "numpy.linspace(0,1/(2*sample_interval),floor(nfft/2)+1,float64)"
+            ),
+            "numpy_frequency_constructor": ("numpy.fft.rfftfreq(nfft,sample_interval)"),
+        },
+        "EXP-0011 public frequency-constructor counterexample",
+    )
+    record._exact_object(
+        correction.get("pre_exact_frequency_implementation_state"),
+        {
+            "original_public_implementation_pull_request": 104,
+            "even_grid_correction_pull_request": 105,
+            "even_grid_public_merge_commit": (
+                "7d8eb48bad28e07d78ce0e8579a846bd6a3e76f3"
+            ),
+            "two_private_attempts_occurred": True,
+            "scientific_metric_or_result_observed": False,
+            "private_reaccess_after_second_typed_failure": False,
+            "old_exp0008_exp0009_or_exp0010_artifact_reuse": False,
+            "prior_exp0011_artifact_reuse": False,
+            "provider_listing_request_download_or_substitution": False,
+            "protected_access": False,
+            "allowed_evidence": (
+                "typed_error_artifact_existence_and_size_hash_only_plus_project_"
+                "authored_public_frequency_constructor_scan"
+            ),
+        },
+        "EXP-0011 pre-exact-frequency state",
+    )
+    record._exact_object(
+        correction.get("execution_rule"),
+        {
+            "original_registration_and_both_corrections_required": True,
+            "exact_hash_binding_required": True,
+            "exact_frequency_public_implementation_and_gate_must_merge_before_"
+            "rebinding": True,
+            "new_additive_execution_binding_must_merge_before_private_reaccess": (True),
+            "entirely_new_verified_empty_no_clobber_parent_required": True,
+            "first_invalid_production_export_reuse": False,
+            "second_invalid_production_export_reuse": False,
+            "unlisted_field_change_authorized": False,
+            "same_exp0011_identity_retained": True,
+        },
+        "EXP-0011 exact-frequency execution rule",
+    )
+    record._exact_object(
+        correction.get("claim_limits"),
+        {
+            "scientific_result": False,
+            "detector_threshold_tuning": False,
+            "detector_or_picker_selection": False,
+            "protected_comparison": False,
+            "captured_or_modeled_latency": False,
+            "warning_time": False,
+            "warning_capability": False,
+            "operational_qualification": False,
+            "official_alert_equivalence": False,
+        },
+        "EXP-0011 correction 2 claim limits",
+    )
+
+
 @dataclass
 class _ProcessingCounter:
     calls: int = 0
@@ -690,6 +897,11 @@ def run(args: argparse.Namespace) -> JsonObject:
         "EXP-0011 registration correction SHA-256",
     )
     _require_exact_sha(
+        args.registration_correction_2_sha256,
+        REGISTRATION_CORRECTION_2_SHA256,
+        "EXP-0011 registration correction 2 SHA-256",
+    )
+    _require_exact_sha(
         args.exp0010_registration_sha256,
         EXP0010_REGISTRATION_SHA256,
         "EXP-0010 registration SHA-256",
@@ -723,6 +935,9 @@ def run(args: argparse.Namespace) -> JsonObject:
     )
     registration_correction_path = legacy._absolute_argument_path(
         args.registration_correction, "EXP-0011 registration correction"
+    )
+    registration_correction_2_path = legacy._absolute_argument_path(
+        args.registration_correction_2, "EXP-0011 registration correction 2"
     )
     output_path = legacy._absolute_argument_path(args.output, "EXP-0011 output")
     diagnostic_directory = legacy._absolute_argument_path(
@@ -779,11 +994,17 @@ def run(args: argparse.Namespace) -> JsonObject:
         args.registration_correction_sha256,
         "EXP-0011 registration correction",
     )
+    registration_correction_2 = legacy._read_bound_json(
+        registration_correction_2_path,
+        args.registration_correction_2_sha256,
+        "EXP-0011 registration correction 2",
+    )
     legacy.validate_criteria(criteria)
     record.validate_registration(old_registration)
     record.validate_registration_correction(old_correction)
     validate_registration(registration)
     validate_registration_correction(registration_correction)
+    validate_registration_correction_2(registration_correction_2)
     record._validate_lineage(
         production_export,
         configuration,
@@ -871,6 +1092,9 @@ def run(args: argparse.Namespace) -> JsonObject:
                 "exp0011_registration_correction": (
                     args.registration_correction_sha256
                 ),
+                "exp0011_registration_correction_2": (
+                    args.registration_correction_2_sha256
+                ),
             },
             "runtime": {
                 **legacy._runtime_versions(),
@@ -946,6 +1170,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--registration-sha256", required=True)
     parser.add_argument("--registration-correction", required=True)
     parser.add_argument("--registration-correction-sha256", required=True)
+    parser.add_argument("--registration-correction-2", required=True)
+    parser.add_argument("--registration-correction-2-sha256", required=True)
     parser.add_argument("--diagnostic-directory", required=True)
     parser.add_argument("--output", required=True)
     return parser
