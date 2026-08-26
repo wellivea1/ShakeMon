@@ -1,6 +1,6 @@
 # Disabled example of the selected experimental EPOS-France development profile.
 # This file does not authorize a connection or raw retention as committed.
-schema_version = 1
+schema_version = 2
 
 [runtime]
 channel_capacity = 64
@@ -9,6 +9,21 @@ channel_capacity = 64
 # Large enough for the independently bounded complete SeedLink frame.
 max_payload_bytes = 2097152
 
+[capture.run_safety]
+# Software-only finite-run envelope. These values do not authorize provider
+# contact or establish retention rights; an activation registration remains required.
+max_duration_millis = 3600000
+capacity_check_interval_millis = 5000
+max_records = 256
+max_original_payload_bytes = 536870912
+max_finalized_bytes = 1073741824
+max_temporary_bytes = 4194304
+max_file_count = 512
+max_staging_bytes = 4194304
+warning_free_bytes = 2147483648
+stop_free_bytes = 1610612736
+reserved_operator_bytes = 1073741824
+
 [capture.data_directory]
 kind = "platform_data"
 relative = "experimental-eew/live-seedlink-capture"
@@ -16,7 +31,8 @@ relative = "experimental-eew/live-seedlink-capture"
 [provider]
 # Fail closed. To run, an operator must deliberately set this true, set
 # live_raw_retention_permitted = true, and add a non-empty retention_basis that
-# reflects their actual permission. Captured provider bytes must not be committed.
+# reflects their actual permission. The finite policy above is mandatory but is
+# not permission. Captured provider bytes must not be committed.
 enabled = false
 id = "epos-france"
 

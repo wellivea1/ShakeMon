@@ -131,8 +131,9 @@ warning time, provider latency, availability, or operational qualification.
   SeedLink connection/reconnect primitives, and indexes bounded exact
   StationXML 1.2 channel epochs with explicit calibration support and retained
   project-owned poles/zeros, coefficient, FIR, gain, and decimation stages.
-- `apps/eewd` continuously runs the configured SeedLink capture path when
-  explicitly enabled, retains a no-connect dry-run mode, and serves the local
+- `apps/eewd` runs the configured SeedLink capture path only inside a finite,
+  capacity-guarded policy when explicitly enabled, retains a no-connect dry-run
+  mode, and serves the local
   authoritative backend used by the console. It also owns a separately bounded
   StationXML pin-before-normalization worker seam: production activation and
   provider contact remain configuration-forbidden, while injected fixture tests
@@ -168,10 +169,14 @@ warning time, provider latency, availability, or operational qualification.
 
 The initial deployment shape is a single-host modular monolith. Its current
 capture queue has explicit backpressure, a 256 MiB payload-slot admission
-ceiling, two async executor threads, and one serial persistence consumer. These
-are software safety bounds, not throughput, latency, or operational capacity
-claims. There is no broker, database cluster, microservice topology, plugin
-framework, or operationally qualified provider service.
+ceiling, two async executor threads, and one serial persistence consumer.
+Enabled configuration schema 2 also requires finite duration, record, original-
+byte, finalized-byte, temporary-byte, file, reconnect, staging, warning, stop,
+and operator-reserve bounds. A quota-aware filesystem check runs before contact,
+periodically, and before each chunk. These are software safety bounds, not
+throughput, latency, or operational capacity claims. There is no broker,
+database cluster, microservice topology, plugin framework, or operationally
+qualified provider service.
 
 ## Quick start
 
@@ -197,18 +202,25 @@ exist.
 [`config/seedlink.example.toml`](config/seedlink.example.toml) contains a
 disabled, credential-free development profile. A provider connection still
 fails closed unless the operator deliberately enables it, explicitly permits
-local raw retention, supplies a non-empty permission basis, and uses a capture
-directory outside the Git worktree. A bounded run is then:
+local raw retention, supplies a non-empty permission basis, uses configuration
+schema 2 with a complete `capture.run_safety` table, and supplies an empty
+capture directory outside the Git worktree with enough available space for the
+entire registered finalized budget plus staging and operator reserve. A bounded
+run is then:
 
 ```text
 cargo run -p eewctl -- --config path/to/operator-config.toml --json provider capture --frames 1
 cargo run -p eewctl -- --config path/to/operator-config.toml --json provider verify
 ```
 
-The daemon uses the same path continuously and drains accepted persistence work
-on Ctrl-C. Plaintext remains visibly unauthenticated; configured TLS never
-falls back to plaintext. Captured provider bytes retain their own terms and
-must not be committed or redistributed without permission.
+The daemon uses the same finite path and ends intake at its registered duration,
+record, byte, file, reconnect, or capacity boundary, or on Ctrl-C. A received
+frame refused at a pre-write boundary is counted as excluded; format 1 never
+claims complete exposure because it still lacks the future priority tee and
+durable loss ledger. Plaintext remains visibly unauthenticated; configured TLS
+never falls back to plaintext. Captured provider bytes retain their own terms
+and must not be committed or redistributed without permission. The sample
+policy is not provider-rights evidence and does not authorize a campaign.
 
 Replay always verifies every immutable manifest, envelope, and payload hash
 before delivery. It orders records by the versioned UTC-plus-identity contract,

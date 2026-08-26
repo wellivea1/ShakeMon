@@ -7,14 +7,20 @@ use std::{
 use serde::Deserialize;
 use thiserror::Error;
 
-use eew_capture::MAX_CAPTURE_PAYLOAD_BYTES;
+use eew_capture::{CaptureFormatV1StorageBudget, MAX_CAPTURE_PAYLOAD_BYTES};
 use eew_domain::{EndpointId, ProviderId, SourceIdentity};
 use eew_ingest::{
     FrameLimits, ReconnectPolicy, SeedLinkEndpoint, SeedLinkProtocol, SeedLinkSessionConfig,
     SeedLinkStationKey, SeedLinkStationSubscription, SeedLinkTransportSecurity,
 };
 
-const CONFIG_SCHEMA_VERSION: u16 = 1;
+const CONFIG_SCHEMA_VERSION_V1: u16 = 1;
+const CONFIG_SCHEMA_VERSION: u16 = 2;
+const MAX_CAPTURE_RUN_DURATION_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const MAX_CAPACITY_CHECK_INTERVAL_MILLIS: u64 = 60_000;
+const MAX_CAPTURE_RUN_RECORDS: u64 = 1_000_000;
+const MAX_CAPTURE_RUN_BYTES: u64 = 1_u64 << 40;
+const MAX_CAPTURE_RUN_FILES: u64 = 2_000_000;
 
 /// Largest channel slot count accepted by configuration and direct construction.
 pub const MAX_CHANNEL_CAPACITY: usize = 4_096;
@@ -45,6 +51,24 @@ struct RuntimeConfig {
 struct CaptureConfig {
     max_payload_bytes: usize,
     data_directory: DataDirectoryConfig,
+    #[serde(default)]
+    run_safety: Option<CaptureRunSafetyConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureRunSafetyConfig {
+    max_duration_millis: u64,
+    capacity_check_interval_millis: u64,
+    max_records: u64,
+    max_original_payload_bytes: u64,
+    max_finalized_bytes: u64,
+    max_temporary_bytes: u64,
+    max_file_count: u64,
+    max_staging_bytes: u64,
+    warning_free_bytes: u64,
+    stop_free_bytes: u64,
+    reserved_operator_bytes: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -144,12 +168,116 @@ impl ConfigValidationContext {
 /// Validated runtime values with a resolved absolute capture directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidatedConfig {
+    schema_version: u16,
     channel_capacity: usize,
     max_payload_bytes: usize,
     queued_payload_capacity_bytes: usize,
     capture_directory: PathBuf,
+    capture_run_policy: Option<ValidatedCaptureRunPolicy>,
     provider: ValidatedProvider,
     live_stationxml: ValidatedLiveStationXmlActivation,
+}
+
+/// Checked finite storage and duration envelope for one enabled capture run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ValidatedCaptureRunPolicy {
+    max_duration: Duration,
+    capacity_check_interval: Duration,
+    max_records: u64,
+    max_original_payload_bytes: u64,
+    max_finalized_bytes: u64,
+    max_temporary_bytes: u64,
+    max_file_count: u64,
+    max_staging_bytes: u64,
+    warning_free_bytes: u64,
+    stop_free_bytes: u64,
+    reserved_operator_bytes: u64,
+    required_start_available_bytes: u64,
+}
+
+impl ValidatedCaptureRunPolicy {
+    #[cfg(test)]
+    pub(crate) fn with_test_free_thresholds(
+        mut self,
+        warning_free_bytes: u64,
+        stop_free_bytes: u64,
+    ) -> Self {
+        self.warning_free_bytes = warning_free_bytes;
+        self.stop_free_bytes = stop_free_bytes;
+        self
+    }
+
+    /// Process-monotonic intake deadline.
+    #[must_use]
+    pub const fn max_duration(self) -> Duration {
+        self.max_duration
+    }
+
+    /// Process-monotonic interval between capacity checks during quiet waits.
+    #[must_use]
+    pub const fn capacity_check_interval(self) -> Duration {
+        self.capacity_check_interval
+    }
+
+    /// Maximum records durably accepted by this run.
+    #[must_use]
+    pub const fn max_records(self) -> u64 {
+        self.max_records
+    }
+
+    /// Maximum original transport bytes durably accepted by this run.
+    #[must_use]
+    pub const fn max_original_payload_bytes(self) -> u64 {
+        self.max_original_payload_bytes
+    }
+
+    /// Maximum logical bytes in finalized capture files.
+    #[must_use]
+    pub const fn max_finalized_bytes(self) -> u64 {
+        self.max_finalized_bytes
+    }
+
+    /// Maximum logical bytes in recognized temporary objects.
+    #[must_use]
+    pub const fn max_temporary_bytes(self) -> u64 {
+        self.max_temporary_bytes
+    }
+
+    /// Maximum finalized plus temporary file count.
+    #[must_use]
+    pub const fn max_file_count(self) -> u64 {
+        self.max_file_count
+    }
+
+    /// Registered staging allocation including operator-selected overhead.
+    #[must_use]
+    pub const fn max_staging_bytes(self) -> u64 {
+        self.max_staging_bytes
+    }
+
+    /// Free-space threshold below which structured health is degraded.
+    #[must_use]
+    pub const fn warning_free_bytes(self) -> u64 {
+        self.warning_free_bytes
+    }
+
+    /// Free-space threshold at or below which no new chunk may start.
+    #[must_use]
+    pub const fn stop_free_bytes(self) -> u64 {
+        self.stop_free_bytes
+    }
+
+    /// Free space never authorized for capture consumption.
+    #[must_use]
+    pub const fn reserved_operator_bytes(self) -> u64 {
+        self.reserved_operator_bytes
+    }
+
+    /// Minimum caller-available bytes required before provider contact.
+    #[must_use]
+    pub const fn required_start_available_bytes(self) -> u64 {
+        self.required_start_available_bytes
+    }
 }
 
 /// Whether the daemon may own a live StationXML retrieval profile.
@@ -261,13 +389,28 @@ impl ValidatedConfig {
         raw: AppConfig,
         context: &ConfigValidationContext,
     ) -> Result<Self, ConfigError> {
-        if raw.schema_version != CONFIG_SCHEMA_VERSION {
+        if !matches!(
+            raw.schema_version,
+            CONFIG_SCHEMA_VERSION_V1 | CONFIG_SCHEMA_VERSION
+        ) {
             return Err(ConfigError::field(
                 "schema_version",
                 format!(
-                    "unsupported version {}; expected {CONFIG_SCHEMA_VERSION}",
+                    "unsupported version {}; supported versions are {CONFIG_SCHEMA_VERSION_V1} and {CONFIG_SCHEMA_VERSION}",
                     raw.schema_version
                 ),
+            ));
+        }
+        if raw.schema_version == CONFIG_SCHEMA_VERSION_V1 && raw.provider.enabled {
+            return Err(ConfigError::field(
+                "schema_version",
+                "version 1 remains readable only with provider.enabled = false; enabled providers require version 2 finite run safety",
+            ));
+        }
+        if raw.schema_version == CONFIG_SCHEMA_VERSION_V1 && raw.capture.run_safety.is_some() {
+            return Err(ConfigError::field(
+                "capture.run_safety",
+                "is a version 2 field and must be absent from version 1 configuration",
             ));
         }
         if !(1..=MAX_CHANNEL_CAPACITY).contains(&raw.runtime.channel_capacity) {
@@ -301,6 +444,12 @@ impl ValidatedConfig {
             ));
         }
         let provider = validate_provider(raw.provider, raw.capture.max_payload_bytes)?;
+        let capture_run_policy = validate_capture_run_policy(
+            raw.schema_version,
+            provider.is_enabled(),
+            raw.capture.run_safety,
+            raw.capture.max_payload_bytes,
+        )?;
         let live_stationxml = validate_live_stationxml(raw.live_stationxml)?;
         let capture_directory = match raw.capture.data_directory {
             DataDirectoryConfig::PlatformData { relative } => {
@@ -331,13 +480,21 @@ impl ValidatedConfig {
             }
         }
         Ok(Self {
+            schema_version: raw.schema_version,
             channel_capacity: raw.runtime.channel_capacity,
             max_payload_bytes: raw.capture.max_payload_bytes,
             queued_payload_capacity_bytes,
             capture_directory,
+            capture_run_policy,
             provider,
             live_stationxml,
         })
+    }
+
+    /// Strict configuration schema admitted at startup.
+    #[must_use]
+    pub const fn schema_version(&self) -> u16 {
+        self.schema_version
     }
 
     /// Returns the exact bounded channel capacity.
@@ -362,6 +519,12 @@ impl ValidatedConfig {
     #[must_use]
     pub fn capture_directory(&self) -> &Path {
         &self.capture_directory
+    }
+
+    /// Finite run policy required by every enabled provider configuration.
+    #[must_use]
+    pub const fn capture_run_policy(&self) -> Option<&ValidatedCaptureRunPolicy> {
+        self.capture_run_policy.as_ref()
     }
 
     /// Returns the fail-closed external provider mode.
@@ -400,6 +563,185 @@ impl ValidatedConfig {
         self.capture_directory = resolved;
         Ok(self)
     }
+}
+
+fn validate_capture_run_policy(
+    schema_version: u16,
+    provider_enabled: bool,
+    raw: Option<CaptureRunSafetyConfig>,
+    max_payload_bytes: usize,
+) -> Result<Option<ValidatedCaptureRunPolicy>, ConfigError> {
+    let Some(raw) = raw else {
+        if provider_enabled {
+            return Err(ConfigError::field(
+                "capture.run_safety",
+                "is required before an enabled provider can contact the network",
+            ));
+        }
+        return Ok(None);
+    };
+    if schema_version != CONFIG_SCHEMA_VERSION {
+        return Err(ConfigError::field(
+            "capture.run_safety",
+            "requires configuration schema version 2",
+        ));
+    }
+    validate_u64_range(
+        "capture.run_safety.max_duration_millis",
+        raw.max_duration_millis,
+        MAX_CAPTURE_RUN_DURATION_MILLIS,
+    )?;
+    validate_u64_range(
+        "capture.run_safety.capacity_check_interval_millis",
+        raw.capacity_check_interval_millis,
+        MAX_CAPACITY_CHECK_INTERVAL_MILLIS,
+    )?;
+    if raw.capacity_check_interval_millis > raw.max_duration_millis {
+        return Err(ConfigError::field(
+            "capture.run_safety.capacity_check_interval_millis",
+            "must be no greater than max_duration_millis",
+        ));
+    }
+    validate_u64_range(
+        "capture.run_safety.max_records",
+        raw.max_records,
+        MAX_CAPTURE_RUN_RECORDS,
+    )?;
+    for (field, value) in [
+        (
+            "capture.run_safety.max_original_payload_bytes",
+            raw.max_original_payload_bytes,
+        ),
+        (
+            "capture.run_safety.max_finalized_bytes",
+            raw.max_finalized_bytes,
+        ),
+        (
+            "capture.run_safety.max_temporary_bytes",
+            raw.max_temporary_bytes,
+        ),
+        (
+            "capture.run_safety.max_staging_bytes",
+            raw.max_staging_bytes,
+        ),
+        (
+            "capture.run_safety.warning_free_bytes",
+            raw.warning_free_bytes,
+        ),
+        ("capture.run_safety.stop_free_bytes", raw.stop_free_bytes),
+        (
+            "capture.run_safety.reserved_operator_bytes",
+            raw.reserved_operator_bytes,
+        ),
+    ] {
+        validate_u64_range(field, value, MAX_CAPTURE_RUN_BYTES)?;
+    }
+    validate_u64_range(
+        "capture.run_safety.max_file_count",
+        raw.max_file_count,
+        MAX_CAPTURE_RUN_FILES,
+    )?;
+    if raw.warning_free_bytes <= raw.stop_free_bytes {
+        return Err(ConfigError::field(
+            "capture.run_safety.warning_free_bytes",
+            "must be greater than stop_free_bytes",
+        ));
+    }
+    if raw.max_temporary_bytes < raw.max_staging_bytes {
+        return Err(ConfigError::field(
+            "capture.run_safety.max_temporary_bytes",
+            "must be at least max_staging_bytes",
+        ));
+    }
+    let format_budget = CaptureFormatV1StorageBudget::for_payload_bytes(max_payload_bytes)
+        .map_err(|error| ConfigError::field("capture.max_payload_bytes", error.to_string()))?;
+    if raw.max_staging_bytes < format_budget.worst_case_temporary_bytes() {
+        return Err(ConfigError::field(
+            "capture.run_safety.max_staging_bytes",
+            format!(
+                "must be at least the format-1 worst-case temporary allocation of {} bytes",
+                format_budget.worst_case_temporary_bytes()
+            ),
+        ));
+    }
+    if raw.max_original_payload_bytes < format_budget.original_payload_bytes() {
+        return Err(ConfigError::field(
+            "capture.run_safety.max_original_payload_bytes",
+            format!(
+                "must admit at least one maximum configured payload ({} bytes)",
+                format_budget.original_payload_bytes()
+            ),
+        ));
+    }
+    if raw.max_finalized_bytes < format_budget.worst_case_finalized_bytes() {
+        return Err(ConfigError::field(
+            "capture.run_safety.max_finalized_bytes",
+            format!(
+                "must admit at least one worst-case format-1 record ({} bytes)",
+                format_budget.worst_case_finalized_bytes()
+            ),
+        ));
+    }
+    if raw.max_file_count < format_budget.finalized_file_count() {
+        return Err(ConfigError::field(
+            "capture.run_safety.max_file_count",
+            format!(
+                "must admit the {} finalized files created by one format-1 record",
+                format_budget.finalized_file_count()
+            ),
+        ));
+    }
+    let staging_and_reserve = raw
+        .max_staging_bytes
+        .checked_add(raw.reserved_operator_bytes)
+        .ok_or_else(|| {
+            ConfigError::field(
+                "capture.run_safety.stop_free_bytes",
+                "max_staging_bytes + reserved_operator_bytes overflowed u64",
+            )
+        })?;
+    if raw.stop_free_bytes < staging_and_reserve {
+        return Err(ConfigError::field(
+            "capture.run_safety.stop_free_bytes",
+            format!(
+                "must be at least max_staging_bytes + reserved_operator_bytes ({staging_and_reserve})"
+            ),
+        ));
+    }
+    let required_start_available_bytes = raw
+        .max_finalized_bytes
+        .checked_add(raw.max_staging_bytes)
+        .and_then(|value| value.checked_add(raw.reserved_operator_bytes))
+        .ok_or_else(|| {
+            ConfigError::field(
+                "capture.run_safety.max_finalized_bytes",
+                "startup available-space requirement overflowed u64",
+            )
+        })?;
+    Ok(Some(ValidatedCaptureRunPolicy {
+        max_duration: Duration::from_millis(raw.max_duration_millis),
+        capacity_check_interval: Duration::from_millis(raw.capacity_check_interval_millis),
+        max_records: raw.max_records,
+        max_original_payload_bytes: raw.max_original_payload_bytes,
+        max_finalized_bytes: raw.max_finalized_bytes,
+        max_temporary_bytes: raw.max_temporary_bytes,
+        max_file_count: raw.max_file_count,
+        max_staging_bytes: raw.max_staging_bytes,
+        warning_free_bytes: raw.warning_free_bytes,
+        stop_free_bytes: raw.stop_free_bytes,
+        reserved_operator_bytes: raw.reserved_operator_bytes,
+        required_start_available_bytes,
+    }))
+}
+
+fn validate_u64_range(field: &'static str, value: u64, maximum: u64) -> Result<(), ConfigError> {
+    if !(1..=maximum).contains(&value) {
+        return Err(ConfigError::field(
+            field,
+            format!("must be between 1 and {maximum}"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_live_stationxml(
@@ -842,7 +1184,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let raw: AppConfig = toml::from_str(
             r#"
-                schema_version = 1
+                schema_version = 2
                 [runtime]
                 channel_capacity = 8
                 [capture]
@@ -865,15 +1207,92 @@ mod tests {
     }
 
     #[test]
-    fn complete_permitted_seedlink_profile_is_validated() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn schema_one_cannot_enable_a_provider() -> Result<(), Box<dyn std::error::Error>> {
         let raw: AppConfig = toml::from_str(
             r#"
                 schema_version = 1
                 [runtime]
                 channel_capacity = 8
                 [capture]
+                max_payload_bytes = 1024
+                [capture.data_directory]
+                kind = "platform_data"
+                relative = "experimental-eew/capture"
+                [provider]
+                enabled = true
+            "#,
+        )?;
+        let error = ValidatedConfig::validate(raw, &context())
+            .expect_err("schema 1 must never reach an enabled provider path");
+        assert!(error.to_string().contains("schema_version"));
+        Ok(())
+    }
+
+    #[test]
+    fn schema_two_enabled_provider_cannot_omit_finite_run_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw: AppConfig = toml::from_str(
+            r#"
+                schema_version = 2
+                [runtime]
+                channel_capacity = 8
+                [capture]
                 max_payload_bytes = 2048
+                [capture.data_directory]
+                kind = "platform_data"
+                relative = "experimental-eew/capture"
+                [provider]
+                enabled = true
+                id = "fixture-provider"
+                live_raw_retention_permitted = true
+                retention_basis = "registered synthetic integration fixture"
+                [provider.seedlink]
+                host = "rtserve.test"
+                port = 18000
+                protocol = "v4"
+                security = "tls"
+                network = "FR"
+                station = "ABJF"
+                selectors = ["00_HH?.D"]
+                user_agent = "experimental-eew/0.1"
+                connection_timeout_ms = 2000
+                negotiation_timeout_ms = 2000
+                frame_timeout_ms = 2000
+                max_v4_payload_bytes = 1024
+                max_frame_bytes = 1296
+                reconnect_initial_ms = 100
+                reconnect_maximum_ms = 1000
+                reconnect_maximum_attempts = 3
+            "#,
+        )?;
+        let error = ValidatedConfig::validate(raw, &context())
+            .expect_err("enabled provider must require capture.run_safety");
+        assert!(error.to_string().contains("capture.run_safety"));
+        Ok(())
+    }
+
+    #[test]
+    fn complete_permitted_seedlink_profile_is_validated() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let raw: AppConfig = toml::from_str(
+            r#"
+                schema_version = 2
+                [runtime]
+                channel_capacity = 8
+                [capture]
+                max_payload_bytes = 2048
+                [capture.run_safety]
+                max_duration_millis = 60000
+                capacity_check_interval_millis = 1000
+                max_records = 10
+                max_original_payload_bytes = 1048576
+                max_finalized_bytes = 1048576
+                max_temporary_bytes = 131072
+                max_file_count = 20
+                max_staging_bytes = 131072
+                warning_free_bytes = 3145728
+                stop_free_bytes = 2097152
+                reserved_operator_bytes = 1048576
                 [capture.data_directory]
                 kind = "platform_data"
                 relative = "experimental-eew/capture"
@@ -912,6 +1331,50 @@ mod tests {
             "seedlink4+tls://rtserve.test:18000"
         );
         assert_eq!(profile.station_key().station(), "ABJF");
+        let policy = validated
+            .capture_run_policy()
+            .ok_or("enabled provider is missing finite run policy")?;
+        assert_eq!(validated.schema_version(), 2);
+        assert_eq!(policy.max_records(), 10);
+        assert_eq!(policy.required_start_available_bytes(), 2_228_224);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_run_threshold_relationships_fail_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let raw: AppConfig = toml::from_str(
+            r#"
+                schema_version = 2
+                [runtime]
+                channel_capacity = 8
+                [capture]
+                max_payload_bytes = 2048
+                [capture.run_safety]
+                max_duration_millis = 60000
+                capacity_check_interval_millis = 1000
+                max_records = 10
+                max_original_payload_bytes = 1048576
+                max_finalized_bytes = 1048576
+                max_temporary_bytes = 131072
+                max_file_count = 20
+                max_staging_bytes = 131072
+                warning_free_bytes = 2097152
+                stop_free_bytes = 2097152
+                reserved_operator_bytes = 1048576
+                [capture.data_directory]
+                kind = "platform_data"
+                relative = "experimental-eew/capture"
+                [provider]
+                enabled = false
+            "#,
+        )?;
+        let error = ValidatedConfig::validate(raw, &context())
+            .expect_err("equal warning and stop thresholds must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("capture.run_safety.warning_free_bytes")
+        );
         Ok(())
     }
 

@@ -27,14 +27,15 @@ use eew_core::{
     GroundworkPipeline, HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary,
     RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions,
     ReplayResult, ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureSummary, StationHealthRegistration, StationProviderHealthAggregationAnalyzer,
-    StationProviderHealthAggregationConfig, StationProviderHealthAggregationSnapshot,
-    StationProviderHealthAggregationStatistics, SystemClock, ValidatedConfig,
-    WaveformHealthAnalyzer, WaveformHealthConfig, WaveformHealthStatistics,
-    WaveformNormalizationSummary, build_groundwork_runtime, find_repository_root,
-    normalize_verified_seedlink_capture, plan_capture_replay, read_replay_fault_plan_file,
-    run_doctor, run_fixture_capture, run_fixture_verify, run_seedlink_capture,
-    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
+    SeedLinkCaptureRunSafety, SeedLinkCaptureSummary, StationHealthRegistration,
+    StationProviderHealthAggregationAnalyzer, StationProviderHealthAggregationConfig,
+    StationProviderHealthAggregationSnapshot, StationProviderHealthAggregationStatistics,
+    SystemClock, ValidatedConfig, WaveformHealthAnalyzer, WaveformHealthConfig,
+    WaveformHealthStatistics, WaveformNormalizationSummary, build_groundwork_runtime,
+    find_repository_root, normalize_verified_seedlink_capture, plan_capture_replay,
+    read_replay_fault_plan_file, run_doctor, run_fixture_capture, run_fixture_verify,
+    run_seedlink_capture, verify_canonical_input_ledger_file_against_capture,
+    write_canonical_input_ledger_file,
 };
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -319,12 +320,14 @@ impl From<SeedLinkProtocolCli> for SeedLinkProtocol {
 #[derive(Serialize)]
 struct ConfigValidationOutput {
     schema_version: &'static str,
+    configuration_schema_version: u16,
     release_stage: &'static str,
     status: &'static str,
     channel_capacity: usize,
     max_payload_bytes: usize,
     capture_directory: String,
     provider_connections_enabled: bool,
+    finite_capture_run_policy_configured: bool,
     live_stationxml_enabled: bool,
     warning_capability: bool,
     qualification: &'static str,
@@ -524,13 +527,15 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
             let output = ConfigValidationOutput {
-                schema_version: "eewctl.config.validate/2",
+                schema_version: "eewctl.config.validate/3",
+                configuration_schema_version: config.schema_version(),
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 channel_capacity: config.channel_capacity(),
                 max_payload_bytes: config.max_payload_bytes(),
                 capture_directory: config.capture_directory().display().to_string(),
                 provider_connections_enabled: config.provider().is_enabled(),
+                finite_capture_run_policy_configured: config.capture_run_policy().is_some(),
                 live_stationxml_enabled: config.live_stationxml().is_enabled(),
                 warning_capability: false,
                 qualification: "configuration validity is not scientific or operational qualification",
@@ -607,9 +612,18 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 .provider()
                 .seedlink()
                 .context("provider capture requires provider.enabled = true and a validated SeedLink profile")?;
+            let policy = *config
+                .capture_run_policy()
+                .context("provider capture requires a finite schema-2 capture.run_safety policy")?;
+            if *frames > policy.max_records() {
+                anyhow::bail!(
+                    "requested frame limit {frames} exceeds registered capture.run_safety.max_records ({})",
+                    policy.max_records()
+                );
+            }
             let storage = Arc::new(FilesystemCaptureStorage::new(config.capture_directory())?);
             let pipeline = GroundworkPipeline::start(
-                storage,
+                storage.clone(),
                 config.channel_capacity(),
                 config.max_payload_bytes(),
             )?;
@@ -624,6 +638,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     profile,
                     &client,
                     &clock,
+                    SeedLinkCaptureRunSafety::new(policy, storage),
                     limit,
                     shutdown_receiver,
                     |event| {
@@ -648,7 +663,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             let summary = capture_result?;
             let _health = shutdown_result?;
             let output = ProviderCaptureOutput {
-                schema_version: "eewctl.provider.capture/1",
+                schema_version: "eewctl.provider.capture/2",
                 release_stage: RELEASE_STAGE_ID,
                 provider_id: profile.provider_id().as_str().to_owned(),
                 endpoint_id: profile.endpoint_id().as_str().to_owned(),

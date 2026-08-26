@@ -8,6 +8,72 @@ use tempfile::{Builder, NamedTempFile};
 
 use crate::CaptureError;
 
+/// Read-only storage/capacity observation used by the finite capture-run guard.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaptureStorageSnapshot {
+    available_bytes: u64,
+    finalized_bytes: u64,
+    temporary_bytes: u64,
+    finalized_file_count: u64,
+    temporary_file_count: u64,
+}
+
+impl CaptureStorageSnapshot {
+    /// Builds an injected snapshot for deterministic policy tests.
+    #[must_use]
+    pub const fn new(
+        available_bytes: u64,
+        finalized_bytes: u64,
+        temporary_bytes: u64,
+        finalized_file_count: u64,
+        temporary_file_count: u64,
+    ) -> Self {
+        Self {
+            available_bytes,
+            finalized_bytes,
+            temporary_bytes,
+            finalized_file_count,
+            temporary_file_count,
+        }
+    }
+
+    /// Bytes currently available to the calling identity, including quota semantics.
+    #[must_use]
+    pub const fn available_bytes(self) -> u64 {
+        self.available_bytes
+    }
+
+    /// Logical bytes in finalized immediate files.
+    #[must_use]
+    pub const fn finalized_bytes(self) -> u64 {
+        self.finalized_bytes
+    }
+
+    /// Logical bytes in recognized temporary immediate files.
+    #[must_use]
+    pub const fn temporary_bytes(self) -> u64 {
+        self.temporary_bytes
+    }
+
+    /// Number of finalized immediate files.
+    #[must_use]
+    pub const fn finalized_file_count(self) -> u64 {
+        self.finalized_file_count
+    }
+
+    /// Number of recognized temporary immediate files.
+    #[must_use]
+    pub const fn temporary_file_count(self) -> u64 {
+        self.temporary_file_count
+    }
+}
+
+/// Narrow injectable capacity and inventory seam for capture-run safety.
+pub trait CaptureStorageMonitor: Send + Sync {
+    /// Returns one bounded observation without exposing the configured path.
+    fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError>;
+}
+
 /// Narrow immutable-object operations required by the capture writer and reader.
 ///
 /// This is a failure-injection seam, not a generic storage framework.
@@ -49,6 +115,80 @@ impl FilesystemCaptureStorage {
     fn object_path(&self, file_name: &str) -> Result<PathBuf, CaptureError> {
         validate_file_name(file_name)?;
         Ok(self.root.join(file_name))
+    }
+
+    fn observe_storage(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+        let entries = fs::read_dir(&self.root)
+            .map_err(|source| CaptureError::io("monitor_capture_directory", &self.root, source))?;
+        let mut finalized_bytes = 0_u64;
+        let mut temporary_bytes = 0_u64;
+        let mut finalized_file_count = 0_u64;
+        let mut temporary_file_count = 0_u64;
+        for entry in entries {
+            let entry = entry.map_err(|source| {
+                CaptureError::io("monitor_capture_directory_entry", &self.root, source)
+            })?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                CaptureError::UnexpectedStorageEntry {
+                    file_name: "<non-UTF-8>".to_owned(),
+                }
+            })?;
+            let file_type = entry.file_type().map_err(|source| {
+                CaptureError::io("inspect_capture_directory_entry", entry.path(), source)
+            })?;
+            if !file_type.is_file() {
+                return Err(CaptureError::UnexpectedStorageEntry { file_name: name });
+            }
+            let length = entry
+                .metadata()
+                .map_err(|source| {
+                    CaptureError::io("measure_capture_directory_entry", entry.path(), source)
+                })?
+                .len();
+            if is_temporary_file_name(&name) {
+                temporary_bytes = temporary_bytes.checked_add(length).ok_or_else(|| {
+                    CaptureError::StorageFailure {
+                        operation: "sum_temporary_capture_bytes",
+                        message: "temporary byte count overflowed u64".to_owned(),
+                    }
+                })?;
+                temporary_file_count = temporary_file_count.checked_add(1).ok_or_else(|| {
+                    CaptureError::StorageFailure {
+                        operation: "count_temporary_capture_files",
+                        message: "temporary file count overflowed u64".to_owned(),
+                    }
+                })?;
+            } else {
+                finalized_bytes = finalized_bytes.checked_add(length).ok_or_else(|| {
+                    CaptureError::StorageFailure {
+                        operation: "sum_finalized_capture_bytes",
+                        message: "finalized byte count overflowed u64".to_owned(),
+                    }
+                })?;
+                finalized_file_count = finalized_file_count.checked_add(1).ok_or_else(|| {
+                    CaptureError::StorageFailure {
+                        operation: "count_finalized_capture_files",
+                        message: "finalized file count overflowed u64".to_owned(),
+                    }
+                })?;
+            }
+        }
+        let available_bytes = fs4::available_space(&self.root).map_err(|source| {
+            CaptureError::io("query_capture_available_space", &self.root, source)
+        })?;
+        Ok(CaptureStorageSnapshot::new(
+            available_bytes,
+            finalized_bytes,
+            temporary_bytes,
+            finalized_file_count,
+            temporary_file_count,
+        ))
+    }
+}
+
+impl CaptureStorageMonitor for FilesystemCaptureStorage {
+    fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+        self.observe_storage()
     }
 }
 
@@ -240,6 +380,11 @@ fn validate_file_name(file_name: &str) -> Result<(), CaptureError> {
     Ok(())
 }
 
+fn is_temporary_file_name(file_name: &str) -> bool {
+    file_name.ends_with(".tmp")
+        && (file_name.starts_with(".eew-capture-") || file_name.starts_with(".eew-object-"))
+}
+
 #[cfg(unix)]
 fn sync_directory(root: &Path) -> Result<(), CaptureError> {
     std::fs::File::open(root)
@@ -261,7 +406,9 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{CaptureStorage, FilesystemCaptureStorage, ImmutableObjectWriter};
+    use super::{
+        CaptureStorage, CaptureStorageMonitor, FilesystemCaptureStorage, ImmutableObjectWriter,
+    };
 
     #[test]
     fn immutable_write_never_replaces_existing_bytes() -> Result<(), Box<dyn std::error::Error>> {
@@ -346,6 +493,31 @@ mod tests {
         let temporary = TempDir::new()?;
         assert!(ImmutableObjectWriter::create(temporary.path(), "../escape").is_err());
         assert!(ImmutableObjectWriter::create(temporary.path(), "nested/file").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn filesystem_monitor_reports_quota_aware_space_and_flat_inventory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(temporary.path())?;
+        fs::write(temporary.path().join("final.eewc"), b"final")?;
+        fs::write(temporary.path().join(".eew-capture-test.tmp"), b"temp")?;
+        let snapshot = storage.snapshot()?;
+        assert!(snapshot.available_bytes() > 0);
+        assert_eq!(snapshot.finalized_bytes(), 5);
+        assert_eq!(snapshot.temporary_bytes(), 4);
+        assert_eq!(snapshot.finalized_file_count(), 1);
+        assert_eq!(snapshot.temporary_file_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn filesystem_monitor_rejects_non_file_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(temporary.path())?;
+        fs::create_dir(temporary.path().join("unexpected-directory"))?;
+        assert!(storage.snapshot().is_err());
         Ok(())
     }
 }

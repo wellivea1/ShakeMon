@@ -195,6 +195,15 @@ pub enum CaptureError {
         /// Orphan chunk file name.
         file_name: String,
     },
+
+    /// A capture root contained an entry the flat immutable store cannot account for.
+    #[error(
+        "unexpected capture-storage entry `{file_name}`; only immediate regular files are allowed"
+    )]
+    UnexpectedStorageEntry {
+        /// Non-sensitive immediate entry name.
+        file_name: String,
+    },
 }
 
 impl CaptureError {
@@ -220,9 +229,9 @@ impl CaptureError {
             Self::DuplicateRecord { .. } | Self::IdentityConflict { .. } => {
                 CaptureErrorCategory::Duplicate
             }
-            Self::IncompleteTemporaryWrite { .. } | Self::OrphanChunk { .. } => {
-                CaptureErrorCategory::IncompleteWrite
-            }
+            Self::IncompleteTemporaryWrite { .. }
+            | Self::OrphanChunk { .. }
+            | Self::UnexpectedStorageEntry { .. } => CaptureErrorCategory::IncompleteWrite,
             Self::Io { .. } | Self::StorageFailure { .. } | Self::ImmutableObjectExists { .. } => {
                 CaptureErrorCategory::Storage
             }
