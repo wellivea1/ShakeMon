@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use eew_domain::{
     ContentHash, DurationNanos, EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp,
-    SourceIdentity,
+    SourceIdentity, TransportSessionId,
 };
 use eew_ingest::AdmittedStationXmlSnapshot;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -199,7 +199,7 @@ impl LiveStationXmlRegistryConfig {
 }
 
 /// Why a refresh attempt failed without changing the active snapshot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveStationXmlFailureCategory {
     /// No response was obtained from the configured retrieval boundary.
@@ -231,7 +231,7 @@ pub enum LiveStationXmlFailureCategory {
 }
 
 /// Cause attached to a strictly increasing active content version.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveStationXmlActivationCause {
     /// First usable snapshot in a process.
@@ -243,7 +243,7 @@ pub enum LiveStationXmlActivationCause {
 }
 
 /// High-level outcome of one recorded state transition.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum LiveStationXmlTransitionOutcome {
     /// A content version became active.
@@ -271,7 +271,8 @@ pub enum LiveStationXmlTransitionOutcome {
 }
 
 /// Bounded retrieval provenance attached to a candidate transition.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiveStationXmlCandidateProvenanceSummary {
     /// Exact retrieval-session identity.
     pub metadata_session_id: String,
@@ -314,6 +315,51 @@ pub struct LiveStationXmlTransition {
     pub warning_capability: bool,
     /// Exact claim limit.
     pub qualification: &'static str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveStationXmlTransitionWire {
+    schema_version: String,
+    registry_identity: String,
+    transition_ordinal: u64,
+    observed_utc: ServerReceiptTimestamp,
+    observed_monotonic: MonotonicTimestamp,
+    active_version_before: Option<u64>,
+    active_version_after: Option<u64>,
+    snapshot_sha256: Option<String>,
+    candidate_provenance: Option<LiveStationXmlCandidateProvenanceSummary>,
+    transition: LiveStationXmlTransitionOutcome,
+    experimental: bool,
+    live_retrieval_implemented: bool,
+    warning_capability: bool,
+    qualification: String,
+}
+
+impl<'de> Deserialize<'de> for LiveStationXmlTransition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = LiveStationXmlTransitionWire::deserialize(deserializer)?;
+        validate_transition_wire(&wire).map_err(D::Error::custom)?;
+        Ok(Self {
+            schema_version: LIVE_STATIONXML_TRANSITION_SCHEMA,
+            registry_identity: LIVE_STATIONXML_REGISTRY_IDENTITY,
+            transition_ordinal: wire.transition_ordinal,
+            observed_utc: wire.observed_utc,
+            observed_monotonic: wire.observed_monotonic,
+            active_version_before: wire.active_version_before,
+            active_version_after: wire.active_version_after,
+            snapshot_sha256: wire.snapshot_sha256,
+            candidate_provenance: wire.candidate_provenance,
+            transition: wire.transition,
+            experimental: true,
+            live_retrieval_implemented: false,
+            warning_capability: false,
+            qualification: EXPERIMENTAL_QUALIFICATION,
+        })
+    }
 }
 
 /// Current health of the active metadata content.
@@ -1110,6 +1156,103 @@ pub enum LiveStationXmlRegistryError {
     Domain(#[from] eew_domain::DomainError),
 }
 
+fn validate_transition_wire(wire: &LiveStationXmlTransitionWire) -> Result<(), &'static str> {
+    if wire.schema_version != LIVE_STATIONXML_TRANSITION_SCHEMA {
+        return Err("unsupported live StationXML transition schema");
+    }
+    if wire.registry_identity != LIVE_STATIONXML_REGISTRY_IDENTITY {
+        return Err("live StationXML transition registry identity mismatch");
+    }
+    if wire.transition_ordinal == 0 {
+        return Err("live StationXML transition ordinal must be nonzero");
+    }
+    if wire.active_version_before == Some(0) || wire.active_version_after == Some(0) {
+        return Err("live StationXML active versions must be nonzero");
+    }
+    if !wire.experimental
+        || wire.live_retrieval_implemented
+        || wire.warning_capability
+        || wire.qualification != EXPERIMENTAL_QUALIFICATION
+    {
+        return Err("live StationXML transition claim boundary mismatch");
+    }
+    if let Some(hash) = &wire.snapshot_sha256 {
+        ContentHash::from_hex(hash)
+            .map_err(|_| "live StationXML transition snapshot hash is invalid")?;
+    }
+    if let Some(provenance) = &wire.candidate_provenance {
+        TransportSessionId::new(provenance.metadata_session_id.clone())
+            .map_err(|_| "live StationXML transition candidate session is invalid")?;
+        ContentHash::from_hex(&provenance.metadata_source_url_sha256)
+            .map_err(|_| "live StationXML transition candidate URL hash is invalid")?;
+        if provenance.metadata_retrieved_monotonic > wire.observed_monotonic
+            || provenance.metadata_retrieved_utc > wire.observed_utc
+        {
+            return Err("live StationXML candidate retrieval follows its transition observation");
+        }
+    }
+    let versions_advance = |before: Option<u64>, after: Option<u64>| {
+        before
+            .and_then(|before| before.checked_add(1))
+            .is_some_and(|expected| after == Some(expected))
+    };
+    match &wire.transition {
+        LiveStationXmlTransitionOutcome::Activated { cause } => {
+            let versions_valid = match cause {
+                LiveStationXmlActivationCause::InitialCandidate => {
+                    wire.active_version_before.is_none() && wire.active_version_after == Some(1)
+                }
+                LiveStationXmlActivationCause::ChangedCandidate => {
+                    versions_advance(wire.active_version_before, wire.active_version_after)
+                }
+                LiveStationXmlActivationCause::ExplicitRollback => false,
+            };
+            if !versions_valid
+                || wire.snapshot_sha256.is_none()
+                || wire.candidate_provenance.is_none()
+            {
+                return Err("live StationXML activation transition is inconsistent");
+            }
+        }
+        LiveStationXmlTransitionOutcome::ContentConfirmed => {
+            if wire.active_version_before.is_none()
+                || wire.active_version_before != wire.active_version_after
+                || wire.snapshot_sha256.is_none()
+                || wire.candidate_provenance.is_none()
+            {
+                return Err("live StationXML confirmation transition is inconsistent");
+            }
+        }
+        LiveStationXmlTransitionOutcome::CandidateRejected { .. } => {
+            if wire.active_version_before != wire.active_version_after
+                || wire.snapshot_sha256.is_none()
+                || wire.candidate_provenance.is_none()
+            {
+                return Err("live StationXML rejected-candidate transition is inconsistent");
+            }
+        }
+        LiveStationXmlTransitionOutcome::RefreshFailed { .. } => {
+            if wire.active_version_before != wire.active_version_after
+                || wire.snapshot_sha256.is_some()
+                || wire.candidate_provenance.is_some()
+            {
+                return Err("live StationXML refresh-failure transition is inconsistent");
+            }
+        }
+        LiveStationXmlTransitionOutcome::RolledBack { reason_sha256 } => {
+            ContentHash::from_hex(reason_sha256)
+                .map_err(|_| "live StationXML rollback reason hash is invalid")?;
+            if !versions_advance(wire.active_version_before, wire.active_version_after)
+                || wire.snapshot_sha256.is_none()
+                || wire.candidate_provenance.is_some()
+            {
+                return Err("live StationXML rollback transition is inconsistent");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn active_summary(
     active: ActiveSnapshot,
     retained: &RetainedSnapshot,
@@ -1344,6 +1487,36 @@ mod tests {
         assert_eq!(pin.version(), 1);
         assert_eq!(pin.snapshot_sha256(), hash);
         assert_eq!(pin.summary().confirmation_transition_ordinal, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn transition_json_reader_round_trips_and_rejects_claim_or_shape_tampering()
+    -> Result<(), Box<dyn Error>> {
+        let mut registry = LiveStationXmlRegistry::new(config(2)?);
+        let transition = registry.apply_candidate(
+            snapshot("2", "XF", "metadata-session-1", URL, 1_000)?,
+            reading(1_000, 10)?,
+            reading(1_001, 11)?,
+        )?;
+        let bytes = serde_json::to_vec(&transition)?;
+        let decoded: super::LiveStationXmlTransition = serde_json::from_slice(&bytes)?;
+        assert_eq!(decoded, transition);
+
+        let mut claim_tamper: serde_json::Value = serde_json::from_slice(&bytes)?;
+        claim_tamper["experimental"] = serde_json::Value::Bool(false);
+        assert!(serde_json::from_value::<super::LiveStationXmlTransition>(claim_tamper).is_err());
+
+        let mut unknown_field: serde_json::Value = serde_json::from_slice(&bytes)?;
+        unknown_field
+            .as_object_mut()
+            .ok_or("transition fixture was not an object")?
+            .insert("unexpected".to_owned(), serde_json::Value::Bool(true));
+        assert!(serde_json::from_value::<super::LiveStationXmlTransition>(unknown_field).is_err());
+
+        let mut invalid_shape: serde_json::Value = serde_json::from_slice(&bytes)?;
+        invalid_shape["active_version_after"] = serde_json::json!(2);
+        assert!(serde_json::from_value::<super::LiveStationXmlTransition>(invalid_shape).is_err());
         Ok(())
     }
 
