@@ -1,9 +1,10 @@
 use std::{
-    fs,
+    fmt, fs,
     io::Write,
     path::{Component, Path, PathBuf},
 };
 
+use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 
 use crate::CaptureError;
@@ -78,6 +79,15 @@ pub trait CaptureStorageMonitor: Send + Sync {
 ///
 /// This is a failure-injection seam, not a generic storage framework.
 pub trait CaptureStorage: Send + Sync {
+    /// Returns a stable opaque identity for the underlying storage root.
+    ///
+    /// Implementations that return `None` cannot be used by boundaries that
+    /// must prove two logical stores do not alias. Wrappers must forward the
+    /// identity of the storage they wrap rather than inventing a new identity.
+    fn storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        None
+    }
+
     /// Persists bytes under a single file name without replacing an existing file.
     fn write_immutable(&self, file_name: &str, bytes: &[u8]) -> Result<(), CaptureError>;
 
@@ -91,10 +101,40 @@ pub trait CaptureStorage: Send + Sync {
     fn list_file_names(&self) -> Result<Vec<String>, CaptureError>;
 }
 
+/// Opaque, process-comparable identity for one immutable storage root.
+///
+/// The digest is not persisted and is not evidence that a storage backend is
+/// durable. Its only purpose is to reject accidental aliasing at component
+/// boundaries. Implementers must use the same namespace and stable bytes for
+/// all handles that address the same logical root.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub struct CaptureStorageIdentity([u8; 32]);
+
+impl CaptureStorageIdentity {
+    /// Derives an opaque identity from an implementation namespace and stable
+    /// backend identifier bytes.
+    #[must_use]
+    pub fn from_stable_bytes(namespace: &str, stable_identifier: &[u8]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(namespace.len().to_le_bytes());
+        hasher.update(namespace.as_bytes());
+        hasher.update(stable_identifier.len().to_le_bytes());
+        hasher.update(stable_identifier);
+        Self(hasher.finalize().into())
+    }
+}
+
+impl fmt::Debug for CaptureStorageIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CaptureStorageIdentity(<redacted>)")
+    }
+}
+
 /// Filesystem-backed immutable capture storage rooted in one directory.
 #[derive(Clone, Debug)]
 pub struct FilesystemCaptureStorage {
     root: PathBuf,
+    identity: CaptureStorageIdentity,
 }
 
 impl FilesystemCaptureStorage {
@@ -103,7 +143,13 @@ impl FilesystemCaptureStorage {
         let root = root.into();
         fs::create_dir_all(&root)
             .map_err(|source| CaptureError::io("create_capture_directory", &root, source))?;
-        Ok(Self { root })
+        let canonical_root = fs::canonicalize(&root)
+            .map_err(|source| CaptureError::io("identify_capture_directory", &root, source))?;
+        let identity = CaptureStorageIdentity::from_stable_bytes(
+            "filesystem-canonical-root-v1",
+            &path_identity_bytes(&canonical_root),
+        );
+        Ok(Self { root, identity })
     }
 
     /// Returns the configured root.
@@ -193,6 +239,10 @@ impl CaptureStorageMonitor for FilesystemCaptureStorage {
 }
 
 impl CaptureStorage for FilesystemCaptureStorage {
+    fn storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        Some(self.identity)
+    }
+
     fn write_immutable(&self, file_name: &str, bytes: &[u8]) -> Result<(), CaptureError> {
         let final_path = self.object_path(file_name)?;
         let mut temporary = Builder::new()
@@ -266,6 +316,28 @@ impl CaptureStorage for FilesystemCaptureStorage {
         names.sort();
         Ok(names)
     }
+}
+
+#[cfg(unix)]
+fn path_identity_bytes(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn path_identity_bytes(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_identity_bytes(path: &Path) -> Vec<u8> {
+    path.as_os_str().to_string_lossy().into_owned().into_bytes()
 }
 
 /// Incremental writer for one immutable object that is too large to buffer.
@@ -417,6 +489,19 @@ mod tests {
         storage.write_immutable("object.bin", b"first")?;
         assert!(storage.write_immutable("object.bin", b"second").is_err());
         assert_eq!(storage.read("object.bin")?, b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn filesystem_identity_matches_for_independent_handles_to_one_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let direct = FilesystemCaptureStorage::new(temporary.path())?;
+        let aliased = FilesystemCaptureStorage::new(temporary.path().join("."))?;
+        let distinct = TempDir::new()?;
+        let distinct = FilesystemCaptureStorage::new(distinct.path())?;
+        assert_eq!(direct.storage_identity(), aliased.storage_identity());
+        assert_ne!(direct.storage_identity(), distinct.storage_identity());
         Ok(())
     }
 

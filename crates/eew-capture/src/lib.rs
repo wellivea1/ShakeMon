@@ -7,12 +7,13 @@ mod budget;
 mod envelope;
 mod error;
 mod manifest;
+mod run_ledger;
 mod storage;
 
 pub use budget::CaptureFormatV1StorageBudget;
 pub use envelope::{
     CAPTURE_ENVELOPE_PREFIX_BYTES, CAPTURE_FORMAT_VERSION, MAX_CAPTURE_HEADER_BYTES,
-    MAX_CAPTURE_PAYLOAD_BYTES, decode_envelope, encode_envelope,
+    MAX_CAPTURE_PAYLOAD_BYTES, capture_record_identity_hash, decode_envelope, encode_envelope,
 };
 pub use error::{CaptureError, CaptureErrorCategory};
 pub use manifest::{
@@ -20,7 +21,21 @@ pub use manifest::{
     VerifiedCapture, verify_capture_directory, verify_capture_directory_bounded,
     verify_manifest_bytes, verify_manifest_file,
 };
+pub use run_ledger::{
+    CAPTURE_RECORD_FINGERPRINT_ALGORITHM, CAPTURE_RUN_LEDGER_ADMISSION_SCHEMA,
+    CAPTURE_RUN_LEDGER_CROSS_CHECK_SCHEMA, CAPTURE_RUN_LEDGER_FINAL_SCHEMA,
+    CAPTURE_RUN_LEDGER_RESOLUTION_SCHEMA, CAPTURE_RUN_LEDGER_START_SCHEMA,
+    CAPTURE_RUN_LEDGER_VERIFICATION_SCHEMA, CaptureReceiptReference, CaptureRecordFingerprint,
+    CaptureRunLedgerAdmissionReceipt, CaptureRunLedgerBounds, CaptureRunLedgerCrossCheckSummary,
+    CaptureRunLedgerError, CaptureRunLedgerObjectKind, CaptureRunLedgerRegistration,
+    CaptureRunLedgerResolutionReceipt, CaptureRunLedgerStatus, CaptureRunLedgerTermination,
+    CaptureRunLedgerVerificationSummary, CaptureRunLedgerWriter,
+    MAX_CAPTURE_RUN_LEDGER_OBJECT_BYTES, PersistenceCaptureDisposition, PriorityCaptureDisposition,
+    VerifiedCaptureRunLedger, fingerprint_capture_record, recover_capture_run_ledger,
+    verify_capture_run_ledger, verify_capture_run_ledger_against_capture,
+    verify_capture_run_ledger_object_bytes,
+};
 pub use storage::{
-    CaptureStorage, CaptureStorageMonitor, CaptureStorageSnapshot, FilesystemCaptureStorage,
-    ImmutableObjectWriter,
+    CaptureStorage, CaptureStorageIdentity, CaptureStorageMonitor, CaptureStorageSnapshot,
+    FilesystemCaptureStorage, ImmutableObjectWriter,
 };
