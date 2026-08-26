@@ -20,6 +20,7 @@ pub use bounded_https::{
     BoundedHttpsFailureClass, BoundedHttpsLimits, BoundedHttpsPhaseTiming,
     BoundedHttpsPhaseTimings, BoundedHttpsRequest, BoundedHttpsResponse, BoundedHttpsSinkError,
     BoundedHttpsStreamAttempt, BoundedHttpsStreamOutcome, sha256_lower_hex, utc_now_rfc3339,
+    validate_bounded_https_request,
 };
 pub use entity_tag::{EntityTag, EntityTagAgreement};
 pub use error::{FrameError, FrameReadError, MiniSeedError, SequenceError, StationXmlError};

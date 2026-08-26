@@ -214,6 +214,8 @@ pub enum LiveStationXmlFailureCategory {
     DocumentBounds,
     /// Strict StationXML admission failed before this registry was called.
     StationXmlAdmission,
+    /// Exact admitted bytes could not be durably stored before activation.
+    Storage,
     /// Candidate provenance did not match the exact configured profile.
     ProfileIdentityMismatch,
     /// Candidate retrieval clocks did not agree with immutable provenance or activation order.
@@ -619,7 +621,7 @@ struct ActiveSnapshot {
 }
 
 /// Process-local state machine for exact live StationXML content selection.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LiveStationXmlRegistry {
     config: LiveStationXmlRegistryConfig,
     retained: Vec<RetainedSnapshot>,

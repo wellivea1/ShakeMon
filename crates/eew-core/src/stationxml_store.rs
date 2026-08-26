@@ -24,7 +24,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    LIVE_STATIONXML_TRANSITION_SCHEMA, LiveStationXmlTransition, LiveStationXmlTransitionOutcome,
+    LIVE_STATIONXML_TRANSITION_SCHEMA, LiveStationXmlRetrievalAdapterOutcome,
+    LiveStationXmlRetrievalAttemptEvidence, LiveStationXmlTransition,
+    LiveStationXmlTransitionOutcome,
 };
 
 /// Schema for the immutable snapshot manifest.
@@ -32,6 +34,10 @@ pub const STATIONXML_SNAPSHOT_MANIFEST_SCHEMA: &str = "eew.stationxml.snapshot-m
 
 /// Schema for one persisted live-registry transition record.
 pub const STATIONXML_TRANSITION_RECORD_SCHEMA: &str = "eew.stationxml.persisted-transition/1";
+
+/// Schema for one transition atomically paired with exact retrieval-attempt evidence.
+pub const STATIONXML_RETRIEVAL_TRANSITION_RECORD_SCHEMA: &str =
+    "eew.stationxml.persisted-transition/2";
 
 /// Schema for one verified immutable snapshot write receipt.
 pub const STATIONXML_SNAPSHOT_RECEIPT_SCHEMA: &str = "eew.stationxml.snapshot-receipt/1";
@@ -255,6 +261,17 @@ struct PersistedStationXmlTransitionV1 {
     transition: LiveStationXmlTransition,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedStationXmlTransitionV2 {
+    schema_version: String,
+    registry_session_id: String,
+    registry_session_sha256: String,
+    previous_record_sha256: Option<String>,
+    retrieval_attempt: LiveStationXmlRetrievalAttemptEvidence,
+    transition: LiveStationXmlTransition,
+}
+
 /// One snapshot re-admitted from exact stored bytes and strict provenance.
 #[derive(Clone, Debug)]
 pub struct VerifiedStoredStationXmlSnapshot {
@@ -297,6 +314,8 @@ pub struct VerifiedStoredStationXmlTransition {
     registry_session: TransportSessionId,
     registry_session_sha256: ContentHash,
     previous_record_sha256: Option<ContentHash>,
+    record_schema_version: &'static str,
+    retrieval_attempt: Option<LiveStationXmlRetrievalAttemptEvidence>,
     transition: LiveStationXmlTransition,
     transition_record_sha256: ContentHash,
 }
@@ -324,6 +343,19 @@ impl VerifiedStoredStationXmlTransition {
     #[must_use]
     pub const fn previous_record_sha256(&self) -> Option<ContentHash> {
         self.previous_record_sha256
+    }
+
+    /// Persisted record schema selected by the strict reader.
+    #[must_use]
+    pub const fn record_schema_version(&self) -> &'static str {
+        self.record_schema_version
+    }
+
+    /// Exact retrieval attempt paired with schema-2 records; absent for legacy
+    /// transitions and explicit operator rollbacks.
+    #[must_use]
+    pub const fn retrieval_attempt(&self) -> Option<&LiveStationXmlRetrievalAttemptEvidence> {
+        self.retrieval_attempt.as_ref()
     }
 
     /// Strict live-registry transition payload.
@@ -456,6 +488,60 @@ impl FilesystemStationXmlStore {
         })
     }
 
+    /// Ensures exact content bytes have one complete, strictly readable
+    /// snapshot/first-admission-manifest pair.
+    ///
+    /// When the same raw bytes are retrieved with later provenance, this reads
+    /// and verifies the original content pair instead of trying to rewrite its
+    /// immutable first-admission manifest. The later retrieval provenance must
+    /// be retained by the paired confirmation transition.
+    pub fn ensure_snapshot_content(
+        &self,
+        snapshot: &AdmittedStationXmlSnapshot,
+    ) -> Result<StationXmlSnapshotReceipt, StationXmlStoreError> {
+        let hash = snapshot.raw_sha256();
+        let snapshot_file = snapshot_file_name(hash);
+        let manifest_file = snapshot_manifest_file_name(hash);
+        let names = scan_store_names(self.root(), self.limits)?;
+        let object_exists = names.snapshots.contains(&snapshot_file);
+        let manifest_exists = names.manifests.contains(&manifest_file);
+        match (object_exists, manifest_exists) {
+            (false, false) => self.persist_snapshot(snapshot),
+            (true, true) => {
+                let verified = self.load_snapshot(hash)?;
+                if verified.snapshot().raw_document() != snapshot.raw_document() {
+                    return Err(StationXmlStoreError::ImmutableConflict {
+                        file_name: snapshot_file,
+                    });
+                }
+                Ok(StationXmlSnapshotReceipt {
+                    schema_version: STATIONXML_SNAPSHOT_RECEIPT_SCHEMA,
+                    snapshot_sha256: hash.to_hex(),
+                    snapshot_file,
+                    manifest_file,
+                    manifest_sha256: verified.manifest_sha256().to_hex(),
+                    snapshot_bytes: u64::try_from(snapshot.raw_document().len()).map_err(|_| {
+                        StationXmlStoreError::ObjectTooLarge {
+                            file_name: "candidate StationXML snapshot".to_owned(),
+                            observed: u64::MAX,
+                            maximum: u64::try_from(
+                                self.limits.stationxml.config().max_document_bytes,
+                            )
+                            .unwrap_or(u64::MAX),
+                        }
+                    })?,
+                    snapshot_disposition: StationXmlImmutableWriteDisposition::AlreadyPresent,
+                    manifest_disposition: StationXmlImmutableWriteDisposition::AlreadyPresent,
+                    experimental: true,
+                    network_access: false,
+                    warning_capability: false,
+                    qualification: STORE_QUALIFICATION,
+                })
+            }
+            _ => Err(StationXmlStoreError::OrphanOrMissingSnapshot),
+        }
+    }
+
     /// Reopens, bounds, strictly verifies, and re-admits one content hash.
     pub fn load_snapshot(
         &self,
@@ -575,6 +661,131 @@ impl FilesystemStationXmlStore {
             return Err(StationXmlStoreError::FieldMismatch {
                 field: "transition read-back",
                 expected: "exact submitted registry session and transition".to_owned(),
+                observed: "different decoded record".to_owned(),
+            });
+        }
+        Ok(StationXmlTransitionReceipt {
+            schema_version: STATIONXML_TRANSITION_RECEIPT_SCHEMA,
+            registry_session_sha256: session_hash.to_hex(),
+            transition_ordinal: transition.transition_ordinal,
+            transition_file: file_name,
+            transition_record_sha256: verified.transition_record_sha256.to_hex(),
+            previous_record_sha256: verified.previous_record_sha256.map(ContentHash::to_hex),
+            disposition,
+            experimental: true,
+            network_access: false,
+            warning_capability: false,
+            qualification: STORE_QUALIFICATION,
+        })
+    }
+
+    /// Appends one canonical schema-2 record that atomically pairs an executed
+    /// retrieval attempt with the exact registry transition it caused.
+    ///
+    /// Successful candidate transitions still require their immutable snapshot
+    /// to pass read-back first. The attempt is validated against the transition
+    /// both before serialization and after strict read-back.
+    pub fn persist_retrieval_transition(
+        &self,
+        registry_session: &TransportSessionId,
+        retrieval_attempt: &LiveStationXmlRetrievalAttemptEvidence,
+        transition: &LiveStationXmlTransition,
+    ) -> Result<StationXmlTransitionReceipt, StationXmlStoreError> {
+        retrieval_attempt
+            .validate_against_transition(transition)
+            .map_err(|error| StationXmlStoreError::RetrievalAttempt {
+                reason: error.to_string(),
+            })?;
+        validate_retrieval_attempt_snapshot_reference(self, retrieval_attempt)?;
+        validate_transition_snapshot_reference(self, transition)?;
+        let session_hash = registry_session_hash(registry_session);
+        let file_name = transition_file_name(session_hash, transition.transition_ordinal)?;
+        let names = scan_store_names(self.root(), self.limits)?;
+        let existing_current = names.transitions.contains(&file_name);
+        if !existing_current && names.transitions.len() >= self.limits.maximum_transitions {
+            return Err(StationXmlStoreError::DirectoryLimitExceeded {
+                kind: "transition records",
+                observed: names.transitions.len().saturating_add(1),
+                maximum: self.limits.maximum_transitions,
+            });
+        }
+        let previous_record_sha256 = if transition.transition_ordinal == 1 {
+            None
+        } else {
+            let previous_ordinal = transition.transition_ordinal - 1;
+            let previous_file = transition_file_name(session_hash, previous_ordinal)?;
+            let previous = self.load_transition(&previous_file).map_err(|error| {
+                StationXmlStoreError::MissingPreviousTransition {
+                    registry_session_sha256: session_hash.to_hex(),
+                    transition_ordinal: transition.transition_ordinal,
+                    detail: error.to_string(),
+                }
+            })?;
+            if previous.registry_session != *registry_session
+                || previous.transition.transition_ordinal != previous_ordinal
+            {
+                return Err(StationXmlStoreError::TransitionSequence {
+                    reason: "previous transition belongs to another session or ordinal",
+                });
+            }
+            Some(previous.transition_record_sha256)
+        };
+        let record = PersistedStationXmlTransitionV2 {
+            schema_version: STATIONXML_RETRIEVAL_TRANSITION_RECORD_SCHEMA.to_owned(),
+            registry_session_id: registry_session.as_str().to_owned(),
+            registry_session_sha256: session_hash.to_hex(),
+            previous_record_sha256: previous_record_sha256.map(ContentHash::to_hex),
+            retrieval_attempt: retrieval_attempt.clone(),
+            transition: transition.clone(),
+        };
+        let bytes =
+            serde_json::to_vec(&record).map_err(|source| StationXmlStoreError::JsonEncode {
+                kind: "StationXML retrieval transition record",
+                source,
+            })?;
+        if bytes.len() > MAX_STATIONXML_TRANSITION_RECORD_BYTES {
+            return Err(StationXmlStoreError::ObjectTooLarge {
+                file_name: file_name.clone(),
+                observed: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                maximum: MAX_STATIONXML_TRANSITION_RECORD_BYTES as u64,
+            });
+        }
+        let mut proposed = Some(verify_stationxml_transition_bytes(&file_name, &bytes)?);
+        let mut session_verifier = TransitionSessionVerifier::new();
+        for existing in &names.transitions {
+            let (existing_session, existing_ordinal) = parse_transition_file_name(existing)?;
+            if existing_session != session_hash {
+                continue;
+            }
+            if existing_ordinal > transition.transition_ordinal && !existing_current {
+                return Err(StationXmlStoreError::TransitionSequence {
+                    reason: "a later transition already exists before this append",
+                });
+            }
+            if existing_ordinal > transition.transition_ordinal
+                && let Some(record) = proposed.take()
+            {
+                session_verifier.advance(&record)?;
+            }
+            if existing != &file_name {
+                let record = self.load_transition(existing)?;
+                validate_transition_snapshot_reference(self, record.transition())?;
+                session_verifier.advance(&record)?;
+            }
+        }
+        if let Some(record) = proposed {
+            session_verifier.advance(&record)?;
+        }
+        let disposition =
+            self.write_or_verify(&file_name, &bytes, MAX_STATIONXML_TRANSITION_RECORD_BYTES)?;
+        let verified = self.load_transition(&file_name)?;
+        if verified.registry_session != *registry_session
+            || verified.transition != *transition
+            || verified.retrieval_attempt.as_ref() != Some(retrieval_attempt)
+        {
+            return Err(StationXmlStoreError::FieldMismatch {
+                field: "retrieval transition read-back",
+                expected: "exact submitted registry session, attempt, and transition".to_owned(),
                 observed: "different decoded record".to_owned(),
             });
         }
@@ -797,22 +1008,64 @@ pub fn verify_stationxml_transition_bytes(
             kind: "StationXML transition record schema",
             source,
         })?;
-    if probe.schema_version != STATIONXML_TRANSITION_RECORD_SCHEMA {
-        return Err(StationXmlStoreError::UnsupportedSchema {
-            kind: "StationXML transition record",
-            observed: probe.schema_version,
-            supported: STATIONXML_TRANSITION_RECORD_SCHEMA,
-        });
-    }
-    let record: PersistedStationXmlTransitionV1 =
-        serde_json::from_slice(bytes).map_err(|source| StationXmlStoreError::JsonParse {
-            kind: "StationXML transition record",
-            source,
-        })?;
-    require_canonical_json("StationXML transition record", bytes, &record)?;
-    let registry_session = TransportSessionId::new(record.registry_session_id)?;
+    let (
+        record_schema_version,
+        registry_session_id,
+        registry_session_sha256,
+        previous_record_sha256_text,
+        retrieval_attempt,
+        transition,
+    ) =
+        match probe.schema_version.as_str() {
+            STATIONXML_TRANSITION_RECORD_SCHEMA => {
+                let record: PersistedStationXmlTransitionV1 = serde_json::from_slice(bytes)
+                    .map_err(|source| StationXmlStoreError::JsonParse {
+                        kind: "StationXML transition record",
+                        source,
+                    })?;
+                require_canonical_json("StationXML transition record", bytes, &record)?;
+                (
+                    STATIONXML_TRANSITION_RECORD_SCHEMA,
+                    record.registry_session_id,
+                    record.registry_session_sha256,
+                    record.previous_record_sha256,
+                    None,
+                    record.transition,
+                )
+            }
+            STATIONXML_RETRIEVAL_TRANSITION_RECORD_SCHEMA => {
+                let record: PersistedStationXmlTransitionV2 = serde_json::from_slice(bytes)
+                    .map_err(|source| StationXmlStoreError::JsonParse {
+                        kind: "StationXML retrieval transition record",
+                        source,
+                    })?;
+                require_canonical_json("StationXML retrieval transition record", bytes, &record)?;
+                record
+                    .retrieval_attempt
+                    .validate_against_transition(&record.transition)
+                    .map_err(|error| StationXmlStoreError::RetrievalAttempt {
+                        reason: error.to_string(),
+                    })?;
+                (
+                    STATIONXML_RETRIEVAL_TRANSITION_RECORD_SCHEMA,
+                    record.registry_session_id,
+                    record.registry_session_sha256,
+                    record.previous_record_sha256,
+                    Some(record.retrieval_attempt),
+                    record.transition,
+                )
+            }
+            _ => {
+                return Err(StationXmlStoreError::UnsupportedSchema {
+                    kind: "StationXML transition record",
+                    observed: probe.schema_version,
+                    supported: "eew.stationxml.persisted-transition/1 or /2",
+                });
+            }
+        };
+    let registry_session = TransportSessionId::new(registry_session_id)?;
     let expected_session_hash = registry_session_hash(&registry_session);
-    let observed_session_hash = ContentHash::from_hex(&record.registry_session_sha256)?;
+    let observed_session_hash = ContentHash::from_hex(&registry_session_sha256)?;
     if observed_session_hash != expected_session_hash {
         return Err(StationXmlStoreError::HashMismatch {
             object: "registry session",
@@ -821,24 +1074,18 @@ pub fn verify_stationxml_transition_bytes(
         });
     }
     let (file_session_hash, file_ordinal) = parse_transition_file_name(transition_file)?;
-    if file_session_hash != expected_session_hash
-        || file_ordinal != record.transition.transition_ordinal
-    {
+    if file_session_hash != expected_session_hash || file_ordinal != transition.transition_ordinal {
         return Err(StationXmlStoreError::FieldMismatch {
             field: "transition_file",
-            expected: transition_file_name(
-                expected_session_hash,
-                record.transition.transition_ordinal,
-            )?,
+            expected: transition_file_name(expected_session_hash, transition.transition_ordinal)?,
             observed: transition_file.to_owned(),
         });
     }
-    let previous_record_sha256 = record
-        .previous_record_sha256
+    let previous_record_sha256 = previous_record_sha256_text
         .as_deref()
         .map(ContentHash::from_hex)
         .transpose()?;
-    if (record.transition.transition_ordinal == 1) != previous_record_sha256.is_none() {
+    if (transition.transition_ordinal == 1) != previous_record_sha256.is_none() {
         return Err(StationXmlStoreError::TransitionSequence {
             reason: "only transition ordinal one may omit the previous record hash",
         });
@@ -848,7 +1095,9 @@ pub fn verify_stationxml_transition_bytes(
         registry_session,
         registry_session_sha256: expected_session_hash,
         previous_record_sha256,
-        transition: record.transition,
+        record_schema_version,
+        retrieval_attempt,
+        transition,
         transition_record_sha256: sha256(bytes),
     })
 }
@@ -928,6 +1177,12 @@ pub enum StationXmlStoreError {
     TransitionSequence {
         /// Stable reason.
         reason: &'static str,
+    },
+    /// Schema-2 retrieval-attempt evidence disagreed with its transition.
+    #[error("invalid StationXML retrieval-attempt record: {reason}")]
+    RetrievalAttempt {
+        /// Claim-safe strict-validation diagnostic.
+        reason: String,
     },
     /// Canonical JSON encoding failed at a trusted boundary.
     #[error("could not encode {kind}: {source}")]
@@ -1202,6 +1457,40 @@ fn validate_verified_transition_snapshot_reference(
             });
         }
     }
+    if let Some(attempt) = record.retrieval_attempt()
+        && attempt.adapter_outcome == LiveStationXmlRetrievalAdapterOutcome::RegistryProcessed
+    {
+        let hash = attempt
+            .admitted_snapshot_sha256
+            .as_deref()
+            .ok_or(StationXmlStoreError::TransitionSequence {
+                reason: "registry-processed retrieval attempt omitted its admitted snapshot hash",
+            })
+            .and_then(|value| Ok(ContentHash::from_hex(value)?))?;
+        if !stored_snapshots.contains(&hash) {
+            return Err(StationXmlStoreError::TransitionSequence {
+                reason: "registry-processed retrieval attempt references an absent snapshot",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_retrieval_attempt_snapshot_reference(
+    store: &FilesystemStationXmlStore,
+    attempt: &LiveStationXmlRetrievalAttemptEvidence,
+) -> Result<(), StationXmlStoreError> {
+    if attempt.adapter_outcome != LiveStationXmlRetrievalAdapterOutcome::RegistryProcessed {
+        return Ok(());
+    }
+    let hash = attempt
+        .admitted_snapshot_sha256
+        .as_deref()
+        .ok_or(StationXmlStoreError::TransitionSequence {
+            reason: "registry-processed retrieval attempt omitted its admitted snapshot hash",
+        })
+        .and_then(|value| Ok(ContentHash::from_hex(value)?))?;
+    let _verified = store.load_snapshot(hash)?;
     Ok(())
 }
 

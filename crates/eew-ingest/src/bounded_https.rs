@@ -737,7 +737,7 @@ impl BoundedHttpsClient {
         evidence: &mut BoundedHttpsEvidence,
         writer: &mut impl BodyWriter,
     ) -> Result<ResponseHead, BoundedHttpsFailure> {
-        validate_request(request)?;
+        validate_bounded_https_request(request)?;
         let server_name = ServerName::try_from(request.host.clone()).map_err(|source| {
             BoundedHttpsFailure::new(
                 "request",
@@ -924,7 +924,16 @@ impl BoundedHttpsClient {
     }
 }
 
-fn validate_request(request: &BoundedHttpsRequest) -> Result<(), BoundedHttpsFailure> {
+/// Validates the exact request identity, header text, and resource/deadline
+/// bounds without performing DNS, opening a connection, or reading a clock.
+///
+/// Higher-level adapters use the same validation before recording a request
+/// profile, so an invalid profile fails before it could become acquisition
+/// evidence. [`BoundedHttpsClient::execute`] and
+/// [`BoundedHttpsClient::execute_streaming`] repeat this check at execution.
+pub fn validate_bounded_https_request(
+    request: &BoundedHttpsRequest,
+) -> Result<(), BoundedHttpsFailure> {
     if request.host.is_empty()
         || !request.host.is_ascii()
         || request.host.bytes().any(is_header_control)

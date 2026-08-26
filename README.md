@@ -289,8 +289,8 @@ units, stage-local hashes, gains, transfer parameters, and decimation fields.
 CLI output exposes only fixed-size stage-family counts and lineage hashes; it
 never emits response coefficients, raw samples, or converted sample values.
 
-`eew-core` also provides the first network-free live metadata ownership seam.
-It stages an already admitted StationXML candidate, atomically activates one
+`eew-core` also provides the live metadata ownership and bounded retrieval
+composition seams. The ownership boundary stages an already admitted StationXML candidate, atomically activates one
 immutable content hash, pins that exact snapshot to a record before
 normalization, confirms identical bytes without changing the content version,
 and refuses new pins at the configured monotonic stale cutoff. Invalid refresh
@@ -304,12 +304,28 @@ records with contiguous ordinals, previous-record hashes, and active-version
 and content continuity. Every
 read is bounded and re-admits the original bytes; whole-store verification
 rejects tampering, unknown or temporary entries, orphan objects, broken chains,
-and successful transitions whose snapshot is absent. Stored history never
+and successful transitions whose snapshot is absent. A retrieval controller
+now builds a fresh absolute-deadline request for each due attempt, binds exact
+provider/endpoint/URL/source-set identity, requires HTTP 200 FDSN StationXML as
+`application/xml` with identity content coding, revalidates one-shot TLS/HTTP
+evidence, strictly admits the bounded body, and stores a redacted schema-2
+attempt beside its transition. Status, redirect/authentication/cookie/upgrade,
+media, encoding, body-bound, parser, registry-selection, and storage failures
+are typed. ETags are retained only as hashed opaque header evidence and never
+used as content identity. The controller proposes changes on a cloned registry,
+persists exact content and the transition record, and exposes the new state only
+after read-back; a failed transition write therefore cannot activate metadata
+in memory. The configured refresh interval is enforced before transport and no
+polling interval is selected by the implementation.
+
+Stored history never
 restores live freshness after restart; later identical-content confirmations
 retain their new retrieval provenance in transitions without rewriting that
-manifest. Provider retrieval and `eewd` live-path
-integration remain separate unimplemented packages, so no live metadata or
-warning claim follows.
+manifest. All current retrieval tests use injected local fixtures and contact no
+provider. Provider-specific authorization/terms/rate configuration, actual live
+retrieval evidence, and `eewd` live-path integration remain unimplemented, so no
+provider, station inventory, operational metadata, latency, or warning claim
+follows.
 
 All verified captures in one bounded directory can then be normalized and
 assembled through the reference CLI:
