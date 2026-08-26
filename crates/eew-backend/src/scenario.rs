@@ -13,7 +13,7 @@
 //! carry no warning capability. Every product carries the synthetic evidence
 //! class, and the source is labelled as what it is.
 
-use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
 use eew_products::{
     arrival::{
         ArrivalField, ArrivalFieldRequest, Phase, VelocityModel, finite_fault_arrival_field,
@@ -32,6 +32,10 @@ use eew_products::{
     rupture::{FaultPatch, RectangularFault},
     source::{
         LifecycleState, MagnitudeEstimate, OriginTimeDistribution, SourceGeometry, SourceRevision,
+    },
+    timing::{
+        PickProcessingTiming, StationMonotonicBoundaries, StationProcessingTiming,
+        StationUtcBoundaries,
     },
 };
 use eew_protocol::{
@@ -401,6 +405,7 @@ fn timestamp_after(
 
 fn fixture_candidate(origin: ProtocolTimestamp) -> Result<DetectionCandidate, BackendError> {
     let first_crossing = timestamp_after(origin, 1_500_000_000)?.utc();
+    let timing = fixture_station_timing(origin)?;
     let candidate = DetectionCandidate {
         schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
         candidate_id: "bundled.synthetic.candidate.1".to_owned(),
@@ -445,11 +450,12 @@ fn fixture_candidate(origin: ProtocolTimestamp) -> Result<DetectionCandidate, Ba
             source_reference: None,
         },
         latency: CandidateLatency {
-            observation_wait_nanos: Some(500_000_000),
-            preprocessing_nanos: None,
-            queue_nanos: None,
-            compute_nanos: None,
+            observation_wait_nanos: Some(timing.arrival_to_product.duration.nanos()),
+            preprocessing_nanos: Some(timing.preprocessing_compute.duration.nanos()),
+            queue_nanos: Some(timing.adapter_handoff.duration.nanos()),
+            compute_nanos: Some(timing.adapter_compute.duration.nanos()),
         },
+        timing: Some(timing),
         declares_event: false,
         experimental: true,
         warning_capability: false,
@@ -463,6 +469,12 @@ fn fixture_candidate(origin: ProtocolTimestamp) -> Result<DetectionCandidate, Ba
 }
 
 fn fixture_pick(candidate: &DetectionCandidate) -> Result<PhasePick, BackendError> {
+    let station_timing = candidate
+        .timing
+        .clone()
+        .ok_or(BackendError::ScenarioUnavailable {
+            part: "detection fixture timing",
+        })?;
     let pick = PhasePick {
         schema_version: PHASE_PICK_SCHEMA.to_owned(),
         pick_id: "bundled.synthetic.pick.1".to_owned(),
@@ -503,6 +515,10 @@ fn fixture_pick(candidate: &DetectionCandidate) -> Result<PhasePick, BackendErro
         state: PickState::Refined,
         state_reason: None,
         refinement_wait_nanos: Some(500_000_000),
+        timing: Some(PickProcessingTiming::new(
+            station_timing,
+            DurationNanos::from_nanos(500_000_000),
+        )),
         experimental: true,
         warning_capability: false,
     };
@@ -511,6 +527,28 @@ fn fixture_pick(candidate: &DetectionCandidate) -> Result<PhasePick, BackendErro
             part: "phase-pick fixture",
         })?;
     Ok(pick)
+}
+
+fn fixture_station_timing(
+    origin: ProtocolTimestamp,
+) -> Result<StationProcessingTiming, BackendError> {
+    StationProcessingTiming::from_boundaries(
+        StationUtcBoundaries {
+            preprocessing_started_at: timestamp_after(origin, 1_800_000_000)?.utc(),
+            preprocessing_completed_at: timestamp_after(origin, 1_900_000_000)?.utc(),
+            product_created_at: timestamp_after(origin, 2_000_000_000)?.utc(),
+        },
+        StationMonotonicBoundaries {
+            first_observed_at: MonotonicTimestamp::from_nanos(0),
+            preprocessing_started_at: MonotonicTimestamp::from_nanos(1_800_000_000),
+            preprocessing_completed_at: MonotonicTimestamp::from_nanos(1_900_000_000),
+            adapter_started_at: MonotonicTimestamp::from_nanos(1_950_000_000),
+            product_created_at: MonotonicTimestamp::from_nanos(2_000_000_000),
+        },
+    )
+    .map_err(|_| BackendError::ScenarioUnavailable {
+        part: "station timing fixture",
+    })
 }
 
 fn lineage(kind: LineageKind, id: &str) -> Result<LineageReference, BackendError> {

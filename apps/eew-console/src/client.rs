@@ -26,8 +26,8 @@ use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame
 use eew_protocol::{
     BuildIdentity, COMMAND_SCHEMA, ClientReducer, ClockRunState, ClockState, Command,
     CommandArguments, CommandResult, CommandStatus, CommandType, DeleteMonitoredSite, Limits,
-    LogicalMessage, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION, ProtocolTimestamp, Recovery,
-    ReducerState, ReplaceMonitoredSite,
+    LogicalMessage, MessageTransitTiming, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
+    ProtocolTimestamp, Recovery, ReducerState, ReplaceMonitoredSite,
 };
 use tokio::io::AsyncRead;
 
@@ -167,6 +167,9 @@ pub struct BackendView {
     pub last_command_error: Option<String>,
     /// Bounded validated command answers for explicit multi-frame UI workflows.
     pub command_results: VecDeque<CommandResult>,
+    /// Timing evidence for the latest successfully applied state message. It
+    /// explicitly retains unavailable publication/delivery boundaries.
+    pub latest_message_transit: Option<MessageTransitTiming>,
 }
 
 impl Default for BackendView {
@@ -183,6 +186,7 @@ impl Default for BackendView {
             pending_commands: 0,
             last_command_error: None,
             command_results: VecDeque::new(),
+            latest_message_transit: None,
         }
     }
 }
@@ -616,38 +620,48 @@ fn apply_message(
         LogicalMessage::Snapshot(snapshot) => {
             let qualification = snapshot.qualification.clone();
             let epoch = snapshot.stream_epoch.as_str().to_owned();
+            let message_id = snapshot.message_id.clone();
+            let generated_utc = snapshot.generated_utc;
             reducer
                 .apply_snapshot(&snapshot)
                 .map_err(|error| error.to_string())?;
-            publish(view, reducer, service_instance_id, |view| {
+            let transit = current_message_transit(message_id, generated_utc)?;
+            publish(view, reducer, service_instance_id, Some(transit), |view| {
                 mark_snapshot_compatible(view);
                 view.qualification = qualification;
                 view.stream_epoch = Some(epoch);
             });
         }
-        LogicalMessage::Delta(delta) => match reducer.apply_delta(&delta) {
-            Ok(()) => publish(view, reducer, service_instance_id, |view| {
-                view.connection = Connection::Compatible;
-            }),
-            Err(error) => {
-                // The reducer refused and said what to do about it. The console
-                // reports that state rather than guessing at the missing
-                // entries, which is the whole point of carrying a recovery.
-                let recovery = error.recovery();
-                publish(view, reducer, service_instance_id, |view| {
-                    view.connection = match recovery {
-                        Some(Recovery::CatchUp) => Connection::CatchingUp,
-                        Some(Recovery::Resnapshot) => Connection::Resnapshotting,
-                        Some(Recovery::Reconnect) | None => Connection::Disconnected {
-                            since: Instant::now(),
-                        },
-                    };
-                });
-                if matches!(recovery, Some(Recovery::Reconnect)) {
-                    return Err(error.to_string());
+        LogicalMessage::Delta(delta) => {
+            let message_id = delta.message_id.clone();
+            let generated_utc = delta.generated_utc;
+            match reducer.apply_delta(&delta) {
+                Ok(()) => {
+                    let transit = current_message_transit(message_id, generated_utc)?;
+                    publish(view, reducer, service_instance_id, Some(transit), |view| {
+                        view.connection = Connection::Compatible;
+                    });
+                }
+                Err(error) => {
+                    // The reducer refused and said what to do about it. The console
+                    // reports that state rather than guessing at the missing
+                    // entries, which is the whole point of carrying a recovery.
+                    let recovery = error.recovery();
+                    publish(view, reducer, service_instance_id, None, |view| {
+                        view.connection = match recovery {
+                            Some(Recovery::CatchUp) => Connection::CatchingUp,
+                            Some(Recovery::Resnapshot) => Connection::Resnapshotting,
+                            Some(Recovery::Reconnect) | None => Connection::Disconnected {
+                                since: Instant::now(),
+                            },
+                        };
+                    });
+                    if matches!(recovery, Some(Recovery::Reconnect)) {
+                        return Err(error.to_string());
+                    }
                 }
             }
-        },
+        }
         LogicalMessage::CommandResult(result) => {
             result.validate().map_err(|error| error.to_string())?;
             if result.service_instance_id != *service_instance_id {
@@ -666,7 +680,7 @@ fn apply_message(
             let detail = result.error.as_ref().map(|error| error.message.clone());
             let recoverability = result.error.as_ref().map(|error| error.recoverability);
             let recorded = result.as_ref().clone();
-            publish(view, reducer, service_instance_id, |view| {
+            publish(view, reducer, service_instance_id, None, |view| {
                 view.pending_commands = view.pending_commands.saturating_sub(1);
                 retain_command_result(view, recorded);
                 if failed {
@@ -707,7 +721,7 @@ fn apply_message(
                 return Err("a protocol error came from a different service instance".to_owned());
             }
             let recoverability = error.error.recoverability;
-            publish(view, reducer, service_instance_id, |view| {
+            publish(view, reducer, service_instance_id, None, |view| {
                 view.last_command_error = Some(detail.clone());
                 view.connection = match recoverability {
                     eew_protocol::Recoverability::RetrySameConnection => view.connection.clone(),
@@ -759,6 +773,7 @@ fn publish(
     view: &Arc<Mutex<BackendView>>,
     reducer: &ClientReducer,
     service_instance_id: &OpaqueId,
+    transit: Option<MessageTransitTiming>,
     adjust: impl FnOnce(&mut BackendView),
 ) {
     let Ok(mut view) = view.lock() else {
@@ -771,7 +786,20 @@ fn publish(
     view.clock = reducer.clock();
     view.received_at = Instant::now();
     view.service_instance_id = Some(service_instance_id.as_str().to_owned());
+    if let Some(transit) = transit {
+        view.latest_message_transit = Some(transit);
+    }
     adjust(&mut view);
+}
+
+fn current_message_transit(
+    message_id: OpaqueId,
+    generated_utc: ProtocolTimestamp,
+) -> Result<MessageTransitTiming, String> {
+    let timing =
+        MessageTransitTiming::current_unavailable(message_id, generated_utc, now_timestamp()?);
+    timing.validate().map_err(|error| error.to_string())?;
+    Ok(timing)
 }
 
 fn build_command(
@@ -975,15 +1003,17 @@ async fn connect_stream(endpoint: &str) -> Result<tokio::net::UnixStream, String
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendClient, BackendView, Connection, Request, as_f64, build_command, client_limits,
-        console_build, mark_snapshot_compatible, read_pump, record_session_loss,
+        BackendClient, BackendView, Connection, Request, apply_message, as_f64, build_command,
+        client_limits, console_build, mark_snapshot_compatible, read_pump, record_session_loss,
         retain_command_result,
     };
     use eew_protocol::{
-        COMMAND_RESULT_SCHEMA, ClockRunState, ClockState, CommandArtifact, CommandResult,
-        CommandStatus, CommandType, DeleteMonitoredSite, LocationSource, LogicalMessage,
-        MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION, ProtocolTimestamp, Rate,
-        ReplaceMonitoredSite, Revision, SitePersistencePolicy, SitePrivacyPolicy,
+        BackendMode, BoundaryClockQuality, BoundaryUnavailableReason, COMMAND_RESULT_SCHEMA,
+        Capabilities, ClockRunState, ClockState, CommandArtifact, CommandResult, CommandStatus,
+        CommandType, CrossProcessDuration, DELTA_SCHEMA, DeleteMonitoredSite, Delta,
+        LocationSource, LogicalMessage, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
+        ProtocolTimestamp, Rate, ReplaceMonitoredSite, Revision, SNAPSHOT_SCHEMA, Sequence,
+        SitePersistencePolicy, SitePrivacyPolicy, Snapshot, UtcBoundaryEvidence,
     };
     use std::{
         sync::{Arc, Mutex, atomic::AtomicU64},
@@ -1039,6 +1069,97 @@ mod tests {
                 sha256: None,
             }),
         }
+    }
+
+    fn snapshot(service: &OpaqueId, stream: &OpaqueId) -> Snapshot {
+        Snapshot {
+            schema_version: SNAPSHOT_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            message_id: OpaqueId::new("test", "message.snapshot.transit").expect("valid ID"),
+            generated_utc: ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid"),
+            service_instance_id: service.clone(),
+            stream_epoch: stream.clone(),
+            mode: BackendMode::OfflineDemo,
+            sequence: Sequence::ORIGIN,
+            earliest_journal_sequence_available: Sequence::ORIGIN,
+            clock: clock(ClockRunState::Paused, 0, 0),
+            capabilities: Capabilities {
+                protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
+                product_schema_versions: Vec::new(),
+                commands: Vec::new(),
+                modes: vec![BackendMode::OfflineDemo],
+                limits: client_limits(),
+            },
+            products: Vec::new(),
+            qualification: Some("experimental test fixture".to_owned()),
+        }
+    }
+
+    #[test]
+    fn accepted_state_messages_record_validation_but_not_invented_delivery() {
+        let service = OpaqueId::new("test", "service.transit").expect("valid ID");
+        let stream = OpaqueId::new("test", "stream.transit").expect("valid ID");
+        let view = Arc::new(Mutex::new(BackendView::default()));
+        let mut reducer = eew_protocol::ClientReducer::new(client_limits());
+
+        apply_message(
+            LogicalMessage::Snapshot(Box::new(snapshot(&service, &stream))),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("snapshot applies");
+
+        let delta_id = OpaqueId::new("test", "message.delta.transit").expect("valid ID");
+        let delta = Delta {
+            schema_version: DELTA_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            message_id: delta_id.clone(),
+            generated_utc: ProtocolTimestamp::parse("2026-08-24T12:00:01Z").expect("valid"),
+            service_instance_id: service.clone(),
+            stream_epoch: stream,
+            previous_sequence: Sequence::ORIGIN,
+            sequence: Sequence::ORIGIN,
+            clock: clock(ClockRunState::Paused, 0, 0),
+            coalesced: false,
+            coalesced_from_sequence: None,
+            changes: Vec::new(),
+        };
+        apply_message(
+            LogicalMessage::Delta(Box::new(delta)),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("clock-only delta applies");
+
+        let view = view.lock().expect("view lock");
+        let timing = view
+            .latest_message_transit
+            .as_ref()
+            .expect("accepted message timing");
+        assert_eq!(timing.message_id, delta_id);
+        assert!(matches!(
+            timing.client_validated_utc,
+            UtcBoundaryEvidence::Observed {
+                clock_quality: BoundaryClockQuality::HostUnqualified,
+                uncertainty: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            timing.backend_publication_utc,
+            UtcBoundaryEvidence::Unavailable {
+                reason: BoundaryUnavailableReason::BackendPublicationNotInstrumented
+            }
+        ));
+        assert!(matches!(
+            timing.one_way_delivery,
+            CrossProcessDuration::Unavailable {
+                reason: BoundaryUnavailableReason::UnmonitoredClockRelation
+            }
+        ));
+        timing.validate().expect("honest local evidence");
     }
 
     #[test]

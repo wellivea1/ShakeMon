@@ -39,7 +39,8 @@ pub mod envelope;
 use std::collections::BTreeMap;
 
 use eew_core::{
-    Clock, ClockError, ComponentEligibility, ComponentGroupKey, DetectorInputFrame, PhysicalUnit,
+    Clock, ClockError, ComponentEligibility, ComponentGroupKey, DetectorInputFrame,
+    DetectorInputTimingError, PhysicalUnit,
 };
 use eew_detect::{
     AmplitudeEvolution, ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
@@ -55,8 +56,12 @@ use eew_detect::{
     polarization::{Covariance, Zne},
     refine::{self, Refinement, Window as RefinementWindow},
     s_pick::{self, Thresholds as SThresholds},
+    timing::{
+        PickProcessingTiming, StationMonotonicBoundaries, StationProcessingTiming,
+        StationTimingError, StationUtcBoundaries,
+    },
 };
-use eew_domain::UtcTimestamp;
+use eew_domain::{DurationNanos, UtcTimestamp};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -165,11 +170,10 @@ pub enum StationError {
     CounterOverflow,
     #[error("identity could not be serialized: {message}")]
     IdentitySerialization { message: String },
-    #[error("the processing clock moved backwards from {previous_nanos} to {current_nanos}")]
-    ProcessingClockMovedBackwards {
-        previous_nanos: u64,
-        current_nanos: u64,
-    },
+    #[error(transparent)]
+    DetectorInputTiming(#[from] DetectorInputTimingError),
+    #[error(transparent)]
+    StationTiming(#[from] StationTimingError),
     #[error(transparent)]
     Clock(#[from] ClockError),
 }
@@ -460,10 +464,26 @@ where
         frame: &DetectorInputFrame,
         clock: &dyn Clock,
     ) -> Result<FrameOutcome, StationError> {
+        // Reject a contradictory upstream timeline before advancing any
+        // station state or counter.
+        let frame_timing = frame.timing_breakdown()?;
         // The same injected monotonic clock the waveform chain used, so this
         // adapter's compute time and the preprocessing time already on the
         // frame are measured against one clock rather than two.
         let started = clock.now()?;
+        if started.monotonic < frame_timing.processing_completed_at_monotonic {
+            return Err(StationTimingError::IntervalReversed {
+                interval: "adapter_handoff",
+            }
+            .into());
+        }
+        if started.utc.utc() < frame_timing.processing_completed_at_utc {
+            return Err(StationTimingError::UtcBoundaryReversed {
+                earlier: "preprocessing_completed_at",
+                later: "adapter_started_at",
+            }
+            .into());
+        }
         bump(&mut self.counters.frames_observed)?;
         let summary = frame.component_window().summary();
         let group = summary.group.clone();
@@ -582,20 +602,46 @@ where
             bump(&mut self.counters.candidates)?;
         }
 
-        let completed = clock.now()?;
-        let compute_nanos = completed
-            .monotonic
-            .nanos()
-            .checked_sub(started.monotonic.nanos())
-            .ok_or(StationError::ProcessingClockMovedBackwards {
-                previous_nanos: started.monotonic.nanos(),
-                current_nanos: completed.monotonic.nanos(),
-            })?;
-        for candidate in &mut outcome.candidates {
-            candidate.latency.compute_nanos = Some(compute_nanos);
-        }
-
         outcome.picks = self.refine_pending(&group)?;
+        let completed = clock.now()?;
+        let processing_timing = StationProcessingTiming::from_boundaries(
+            StationUtcBoundaries {
+                preprocessing_started_at: frame_timing.processing_started_at_utc,
+                preprocessing_completed_at: frame_timing.processing_completed_at_utc,
+                product_created_at: completed.utc.utc(),
+            },
+            StationMonotonicBoundaries {
+                first_observed_at: frame_timing.first_observed_at_monotonic,
+                preprocessing_started_at: frame_timing.processing_started_at_monotonic,
+                preprocessing_completed_at: frame_timing.processing_completed_at_monotonic,
+                adapter_started_at: started.monotonic,
+                product_created_at: completed.monotonic,
+            },
+        )?;
+        for candidate in &mut outcome.candidates {
+            candidate.created_at_utc = processing_timing.utc.product_created_at;
+            candidate.created_at_monotonic = processing_timing.adapter_compute.completed_at;
+            candidate.latency = CandidateLatency {
+                // Preserved schema-1/2 meaning: this legacy field is the nested
+                // arrival-to-product total. Schema 3's typed intervals are the
+                // authoritative disjoint view.
+                observation_wait_nanos: Some(processing_timing.arrival_to_product.duration.nanos()),
+                preprocessing_nanos: Some(processing_timing.preprocessing_compute.duration.nanos()),
+                queue_nanos: Some(processing_timing.adapter_handoff.duration.nanos()),
+                compute_nanos: Some(processing_timing.adapter_compute.duration.nanos()),
+            };
+            candidate.timing = Some(processing_timing.clone());
+        }
+        for pick in &mut outcome.picks {
+            let refinement_wait = DurationNanos::from_nanos(
+                pick.refinement_wait_nanos
+                    .ok_or(StationError::CounterOverflow)?,
+            );
+            pick.timing = Some(PickProcessingTiming::new(
+                processing_timing.clone(),
+                refinement_wait,
+            ));
+        }
         for pick in &outcome.picks {
             bump(&mut self.counters.picks)?;
             match pick.family {
@@ -709,6 +755,7 @@ where
                 // is when this adapter's own compute for it is known.
                 compute_nanos: None,
             },
+            timing: None,
             declares_event: false,
             experimental: true,
             warning_capability: false,
@@ -941,6 +988,7 @@ fn build_pick(
         state: PickState::Refined,
         state_reason: None,
         refinement_wait_nanos: Some(samples_to_nanos(observation_wait_samples, sample_rate_hz)),
+        timing: None,
         experimental: true,
         warning_capability: false,
     }

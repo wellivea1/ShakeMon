@@ -151,7 +151,7 @@ impl MonotonicTimestamp {
 }
 
 /// A non-negative duration in nanoseconds.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DurationNanos(u64);
 
 impl DurationNanos {

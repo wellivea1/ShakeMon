@@ -11,12 +11,13 @@ use eew_detect::candidate::CandidateError;
 use eew_detect::pick::PickError;
 use eew_detect::{
     CandidateLatency, ComponentEvidence, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
-    DetectionCandidate, DetectorIdentity, Eligibility, EligibilityReason, InputCondition,
-    InputLineage, OnsetUncertainty, PHASE_PICK_SCHEMA, PHASE_PICK_SCHEMA_V1, PhaseFamily,
-    PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
-    StreamIdentity, ThresholdBasis,
+    DETECTION_CANDIDATE_SCHEMA_V2, DetectionCandidate, DetectorIdentity, Eligibility,
+    EligibilityReason, InputCondition, InputLineage, OnsetUncertainty, PHASE_PICK_SCHEMA,
+    PHASE_PICK_SCHEMA_V1, PHASE_PICK_SCHEMA_V2, PhaseFamily, PhasePick, PickConfidence, PickState,
+    PickerIdentity, Polarity, RefinerIdentity, StationMonotonicBoundaries, StationProcessingTiming,
+    StationUtcBoundaries, StreamIdentity, ThresholdBasis,
 };
-use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
 
 const ORIGIN_NANOS: i64 = 1_484_006_400_000_000_000;
 
@@ -24,7 +25,25 @@ fn utc(offset_nanos: i64) -> Result<UtcTimestamp, Box<dyn Error>> {
     Ok(UtcTimestamp::from_unix_nanos(ORIGIN_NANOS + offset_nanos)?)
 }
 
+fn station_timing() -> Result<StationProcessingTiming, Box<dyn Error>> {
+    Ok(StationProcessingTiming::from_boundaries(
+        StationUtcBoundaries {
+            preprocessing_started_at: utc(8_000_000_000)?,
+            preprocessing_completed_at: utc(9_000_000_000)?,
+            product_created_at: utc(10_000_000_000)?,
+        },
+        StationMonotonicBoundaries {
+            first_observed_at: MonotonicTimestamp::from_nanos(0),
+            preprocessing_started_at: MonotonicTimestamp::from_nanos(8_000_000_000),
+            preprocessing_completed_at: MonotonicTimestamp::from_nanos(9_000_000_000),
+            adapter_started_at: MonotonicTimestamp::from_nanos(9_500_000_000),
+            product_created_at: MonotonicTimestamp::from_nanos(10_000_000_000),
+        },
+    )?)
+}
+
 fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
+    let timing = station_timing()?;
     Ok(DetectionCandidate {
         schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
         candidate_id: "candidate.1".to_owned(),
@@ -64,7 +83,13 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
             reset_reasons: Vec::new(),
             source_reference: None,
         },
-        latency: CandidateLatency::default(),
+        latency: CandidateLatency {
+            observation_wait_nanos: Some(timing.arrival_to_product.duration.nanos()),
+            preprocessing_nanos: Some(timing.preprocessing_compute.duration.nanos()),
+            queue_nanos: Some(timing.adapter_handoff.duration.nanos()),
+            compute_nanos: Some(timing.adapter_compute.duration.nanos()),
+        },
+        timing: Some(timing),
         declares_event: false,
         experimental: true,
         warning_capability: false,
@@ -72,6 +97,7 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
 }
 
 fn pick() -> Result<PhasePick, Box<dyn Error>> {
+    let refinement_wait = DurationNanos::from_nanos(1_000_000_000);
     Ok(PhasePick {
         schema_version: PHASE_PICK_SCHEMA.to_owned(),
         pick_id: "pick.1".to_owned(),
@@ -107,7 +133,11 @@ fn pick() -> Result<PhasePick, Box<dyn Error>> {
         },
         state: PickState::Preliminary,
         state_reason: None,
-        refinement_wait_nanos: None,
+        refinement_wait_nanos: Some(refinement_wait.nanos()),
+        timing: Some(eew_detect::PickProcessingTiming::new(
+            station_timing()?,
+            refinement_wait,
+        )),
         experimental: true,
         warning_capability: false,
     })
@@ -380,6 +410,10 @@ fn immutable_version_one_payloads_remain_readable() -> Result<(), Box<dyn Error>
         .as_object_mut()
         .ok_or("candidate stream must be an object")?
         .remove("contributing_sources");
+    candidate
+        .as_object_mut()
+        .ok_or("candidate must be an object")?
+        .remove("timing");
     let candidate: DetectionCandidate = serde_json::from_value(candidate)?;
     candidate.validate()?;
     assert_eq!(candidate.detector.threshold_basis, None);
@@ -392,10 +426,79 @@ fn immutable_version_one_payloads_remain_readable() -> Result<(), Box<dyn Error>
         .ok_or("picker identity must be an object")?;
     picker.remove("threshold_basis");
     picker.remove("refiner");
+    pick.as_object_mut()
+        .ok_or("pick must be an object")?
+        .remove("timing");
     let pick: PhasePick = serde_json::from_value(pick)?;
     pick.validate()?;
     assert_eq!(pick.picker.threshold_basis, None);
     assert_eq!(pick.picker.refiner, None);
+    Ok(())
+}
+
+#[test]
+fn immutable_version_two_payloads_remain_readable() -> Result<(), Box<dyn Error>> {
+    let mut candidate = serde_json::to_value(candidate()?)?;
+    candidate["schema_version"] = serde_json::Value::String(DETECTION_CANDIDATE_SCHEMA_V2.into());
+    candidate
+        .as_object_mut()
+        .ok_or("candidate must be an object")?
+        .remove("timing");
+    let candidate: DetectionCandidate = serde_json::from_value(candidate)?;
+    candidate.validate()?;
+    assert_eq!(candidate.timing, None);
+
+    let mut pick = serde_json::to_value(pick()?)?;
+    pick["schema_version"] = serde_json::Value::String(PHASE_PICK_SCHEMA_V2.into());
+    pick.as_object_mut()
+        .ok_or("pick must be an object")?
+        .remove("timing");
+    let pick: PhasePick = serde_json::from_value(pick)?;
+    pick.validate()?;
+    assert_eq!(pick.timing, None);
+    Ok(())
+}
+
+#[test]
+fn legacy_schema_ids_cannot_smuggle_current_timing() -> Result<(), Box<dyn Error>> {
+    let mut candidate = candidate()?;
+    candidate.schema_version = DETECTION_CANDIDATE_SCHEMA_V2.to_owned();
+    assert_eq!(
+        candidate.validate(),
+        Err(CandidateError::TimingOnLegacySchema)
+    );
+
+    let mut pick = pick()?;
+    pick.schema_version = PHASE_PICK_SCHEMA_V2.to_owned();
+    assert_eq!(pick.validate(), Err(PickError::TimingOnLegacySchema));
+    Ok(())
+}
+
+#[test]
+fn current_timing_is_required_and_bound_to_legacy_fields() -> Result<(), Box<dyn Error>> {
+    let mut missing_timing = candidate()?;
+    missing_timing.timing = None;
+    assert_eq!(
+        missing_timing.validate(),
+        Err(CandidateError::MissingTiming)
+    );
+
+    let mut candidate = candidate()?;
+    candidate.latency.queue_nanos = None;
+    assert!(matches!(
+        candidate.validate(),
+        Err(CandidateError::LegacyTimingMismatch {
+            field: "queue_nanos",
+            ..
+        })
+    ));
+
+    let mut pick = pick()?;
+    pick.refinement_wait_nanos = None;
+    assert!(matches!(
+        pick.validate(),
+        Err(PickError::LegacyTimingMismatch { .. })
+    ));
     Ok(())
 }
 

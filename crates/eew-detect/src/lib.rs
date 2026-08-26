@@ -30,6 +30,10 @@ pub mod polarization;
 pub mod recursive_sta_lta;
 pub mod refine;
 pub mod s_pick;
+/// Compatibility path for the shared station-product timing contracts.
+pub mod timing {
+    pub use eew_products::timing::*;
+}
 
 pub use baer_kradolfer::{
     Config as BaerKradolferConfig, DETECTOR as BAER_KRADOLFER_DETECTOR,
@@ -37,8 +41,8 @@ pub use baer_kradolfer::{
 };
 pub use candidate::{
     CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
-    DetectionCandidate, DetectorIdentity, Eligibility, EligibilityReason, InputCondition,
-    InputLineage, StreamIdentity,
+    DETECTION_CANDIDATE_SCHEMA_V2, DetectionCandidate, DetectorIdentity, Eligibility,
+    EligibilityReason, InputCondition, InputLineage, StreamIdentity,
 };
 pub use detector::{CandidateDetector, Onset, Phase, ResetReason, Step, ThresholdBasis};
 pub use p_pick::{
@@ -46,7 +50,8 @@ pub use p_pick::{
 };
 pub use pick::{
     ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PHASE_PICK_SCHEMA_V1,
-    PhaseFamily, PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
+    PHASE_PICK_SCHEMA_V2, PhaseFamily, PhasePick, PickConfidence, PickState, PickerIdentity,
+    Polarity, RefinerIdentity,
 };
 pub use polarization::{Covariance, Polarization, Unavailable as PolarizationUnavailable, Zne};
 pub use recursive_sta_lta::{
@@ -56,4 +61,9 @@ pub use recursive_sta_lta::{
 pub use refine::{Refinement, Refused as RefinementRefused, Window as RefinementWindow};
 pub use s_pick::{
     AmplitudeEvolution, Outcome as SOutcome, Rejected as SRejected, Support as SSupport,
+};
+pub use timing::{
+    MonotonicClockScope, MonotonicInterval, PICK_PROCESSING_TIMING_SCHEMA, PickProcessingTiming,
+    RefinementWaitBasis, STATION_PROCESSING_TIMING_SCHEMA, StationMonotonicBoundaries,
+    StationProcessingTiming, StationTimingError, StationUtcBoundaries,
 };

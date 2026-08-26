@@ -34,6 +34,7 @@ pub mod reducer;
 pub mod site;
 pub mod store;
 pub mod time;
+pub mod transit;
 
 pub use envelope::{
     BuildIdentity, CANONICALIZATION, CanonicalContent, EnvelopeError, Lifecycle, LineageKind,
@@ -63,3 +64,7 @@ pub use site::{
 };
 pub use store::{ProductStore, StoreError};
 pub use time::{ClockRunState, ClockState, ProtocolTimestamp, Rate, TimeError};
+pub use transit::{
+    BoundaryClockQuality, BoundaryUnavailableReason, CrossProcessDuration,
+    MESSAGE_TRANSIT_TIMING_SCHEMA, MessageTransitTiming, TransitTimingError, UtcBoundaryEvidence,
+};

@@ -393,11 +393,6 @@ pub fn run(
 
     let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), build_detector)
         .map_err(station_failed)?;
-    let clock = eew_core::ManualClock::new(
-        eew_domain::ServerReceiptTimestamp::new(session_origin.utc()),
-        eew_domain::MonotonicTimestamp::from_nanos(0),
-    );
-
     let mut scheduled = Vec::new();
     let mut candidates = 0_u64;
     let mut picks = 0_u64;
@@ -405,6 +400,14 @@ pub fn run(
     for frame in result.frames() {
         let created_utc = frame.summary().processing_completed_at_utc;
         let scheduled_at_ns = offset_ns(session_start_nanos, created_utc.unix_nanos());
+        // Historical replay has no measured wall-runtime station latency. Its
+        // deterministic clock is placed exactly at the validated frame-ready
+        // boundary, in the same replay-monotonic domain, so zero handoff and
+        // compute are explicit rather than fabricated from host elapsed time.
+        let clock = eew_core::ManualClock::new(
+            eew_domain::ServerReceiptTimestamp::new(created_utc),
+            frame.summary().processing_completed_at_monotonic,
+        );
         let outcome = processor.observe(frame, &clock).map_err(station_failed)?;
         for candidate in outcome.candidates() {
             candidates = candidates.saturating_add(1);

@@ -19,6 +19,7 @@ use eew_products::{
     detection::{DetectionCandidate, Eligibility, ThresholdBasis},
     ground_motion::ProductKind,
     phase_pick::{OnsetUncertainty, PhaseFamily, PhasePick, PickState, Polarity},
+    timing::StationProcessingTiming,
 };
 use eew_viz::{
     format,
@@ -440,22 +441,27 @@ fn detection_card(ui: &mut Ui, product: &StationProduct<DetectionCandidate>) {
             "Reset lineage",
             &empty_as_unavailable(&candidate.lineage.reset_reasons),
         );
-        field(
-            ui,
-            "Observation wait",
-            &duration(candidate.latency.observation_wait_nanos),
-        );
-        field(
-            ui,
-            "Preprocessing",
-            &duration(candidate.latency.preprocessing_nanos),
-        );
-        field(ui, "Queue", &duration(candidate.latency.queue_nanos));
-        field(
-            ui,
-            "Detector compute",
-            &duration(candidate.latency.compute_nanos),
-        );
+        match &candidate.timing {
+            Some(timing) => station_timing_fields(ui, timing),
+            None => {
+                field(
+                    ui,
+                    "Legacy nested arrival-to-product",
+                    &duration(candidate.latency.observation_wait_nanos),
+                );
+                field(
+                    ui,
+                    "Legacy preprocessing",
+                    &duration(candidate.latency.preprocessing_nanos),
+                );
+                field(ui, "Legacy queue", &duration(candidate.latency.queue_nanos));
+                field(
+                    ui,
+                    "Legacy adapter compute",
+                    &duration(candidate.latency.compute_nanos),
+                );
+            }
+        }
     });
 }
 
@@ -510,7 +516,21 @@ fn pick_card(ui: &mut Ui, product: &StationProduct<PhasePick>) {
             }
             None => field(ui, "Refiner", "unavailable in payload schema"),
         }
-        field(ui, "Refinement wait", &duration(pick.refinement_wait_nanos));
+        match &pick.timing {
+            Some(timing) => {
+                station_timing_fields(ui, &timing.station_processing);
+                field(
+                    ui,
+                    "Refinement observation wait",
+                    &format!("{} ns", timing.refinement_observation_wait.nanos()),
+                );
+            }
+            None => field(
+                ui,
+                "Legacy refinement wait",
+                &duration(pick.refinement_wait_nanos),
+            ),
+        }
         field(
             ui,
             "State reason",
@@ -597,6 +617,27 @@ fn duration(nanos: Option<u64>) -> String {
         || format::UNAVAILABLE.to_owned(),
         |value| format!("{value} ns"),
     )
+}
+
+fn station_timing_fields(ui: &mut Ui, timing: &StationProcessingTiming) {
+    for (label, nanos) in [
+        (
+            "Observation accumulation",
+            timing.observation_accumulation.duration.nanos(),
+        ),
+        (
+            "Preprocessing compute",
+            timing.preprocessing_compute.duration.nanos(),
+        ),
+        ("Adapter handoff", timing.adapter_handoff.duration.nanos()),
+        ("Adapter compute", timing.adapter_compute.duration.nanos()),
+        (
+            "Arrival to completed product",
+            timing.arrival_to_product.duration.nanos(),
+        ),
+    ] {
+        field(ui, label, &format!("{nanos} ns"));
+    }
 }
 
 const fn yes_no(value: bool) -> &'static str {

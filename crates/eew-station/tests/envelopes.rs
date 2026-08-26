@@ -21,8 +21,12 @@ use eew_detect::{
         ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily,
         PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
     },
+    timing::{
+        PickProcessingTiming, StationMonotonicBoundaries, StationProcessingTiming,
+        StationUtcBoundaries,
+    },
 };
-use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
 use eew_protocol::{
     BuildIdentity, Lifecycle, LineageKind, OpaqueId, Operation, ProducerIdentity, ProductKind,
     ProtocolTimestamp, Revision, RevisionJournal, Sha256Hex, store::ProductStore,
@@ -53,6 +57,20 @@ fn origin() -> Result<ProtocolTimestamp, Box<dyn Error>> {
 
 fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
     let utc = UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?;
+    let timing = StationProcessingTiming::from_boundaries(
+        StationUtcBoundaries {
+            preprocessing_started_at: utc,
+            preprocessing_completed_at: utc,
+            product_created_at: utc,
+        },
+        StationMonotonicBoundaries {
+            first_observed_at: MonotonicTimestamp::from_nanos(0),
+            preprocessing_started_at: MonotonicTimestamp::from_nanos(0),
+            preprocessing_completed_at: MonotonicTimestamp::from_nanos(0),
+            adapter_started_at: MonotonicTimestamp::from_nanos(0),
+            product_created_at: MonotonicTimestamp::from_nanos(0),
+        },
+    )?;
     Ok(DetectionCandidate {
         schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
         candidate_id: "c".repeat(64),
@@ -104,11 +122,12 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
             source_reference: Some("d".repeat(64)),
         },
         latency: CandidateLatency {
-            observation_wait_nanos: Some(1_000),
-            preprocessing_nanos: Some(500),
-            queue_nanos: None,
-            compute_nanos: Some(100),
+            observation_wait_nanos: Some(0),
+            preprocessing_nanos: Some(0),
+            queue_nanos: Some(0),
+            compute_nanos: Some(0),
         },
+        timing: Some(timing),
         declares_event: false,
         experimental: true,
         warning_capability: false,
@@ -116,6 +135,7 @@ fn candidate() -> Result<DetectionCandidate, Box<dyn Error>> {
 }
 
 fn pick(candidate: &DetectionCandidate) -> Result<PhasePick, Box<dyn Error>> {
+    let refinement_wait = DurationNanos::from_nanos(1_000_000);
     Ok(PhasePick {
         schema_version: PHASE_PICK_SCHEMA.to_owned(),
         pick_id: format!("{}::three-component-p", candidate.candidate_id),
@@ -155,7 +175,11 @@ fn pick(candidate: &DetectionCandidate) -> Result<PhasePick, Box<dyn Error>> {
         },
         state: PickState::Refined,
         state_reason: None,
-        refinement_wait_nanos: Some(1_000_000),
+        refinement_wait_nanos: Some(refinement_wait.nanos()),
+        timing: Some(PickProcessingTiming::new(
+            candidate.timing.clone().ok_or("candidate timing")?,
+            refinement_wait,
+        )),
         experimental: true,
         warning_capability: false,
     })
