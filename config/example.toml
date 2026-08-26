@@ -18,3 +18,8 @@ relative = "experimental-eew/groundwork-capture"
 [provider]
 # No endpoint is present, so this configuration can never connect externally.
 enabled = false
+
+[live_stationxml]
+# Provider-backed metadata execution remains locked pending a separate
+# provider/rate/security authorization. Tests inject local transport evidence.
+enabled = false

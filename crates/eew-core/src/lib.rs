@@ -140,8 +140,8 @@ pub use components::{
 };
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
-    MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, ValidatedProvider, ValidatedSeedLinkProvider,
-    find_repository_root,
+    MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, ValidatedLiveStationXmlActivation,
+    ValidatedProvider, ValidatedSeedLinkProvider, find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,

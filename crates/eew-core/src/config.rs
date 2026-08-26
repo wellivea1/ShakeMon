@@ -30,6 +30,8 @@ pub struct AppConfig {
     runtime: RuntimeConfig,
     capture: CaptureConfig,
     provider: ProviderConfig,
+    #[serde(default)]
+    live_stationxml: LiveStationXmlActivationConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -64,6 +66,17 @@ struct ProviderConfig {
     retention_basis: Option<String>,
     #[serde(default)]
     seedlink: Option<SeedLinkProviderConfig>,
+}
+
+/// Fail-closed live StationXML activation switch.
+///
+/// The current release accepts only `enabled = false`. Exact injected fixture
+/// profiles are constructed through the separately validated daemon seam; a
+/// future provider-backed mode requires its own authorization and schema.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveStationXmlActivationConfig {
+    enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -136,6 +149,22 @@ pub struct ValidatedConfig {
     queued_payload_capacity_bytes: usize,
     capture_directory: PathBuf,
     provider: ValidatedProvider,
+    live_stationxml: ValidatedLiveStationXmlActivation,
+}
+
+/// Whether the daemon may own a live StationXML retrieval profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValidatedLiveStationXmlActivation {
+    /// No retrieval controller, provider contact, or live normalization is authorized.
+    Disabled,
+}
+
+impl ValidatedLiveStationXmlActivation {
+    /// Returns whether provider-backed live StationXML execution is authorized.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        false
+    }
 }
 
 /// A disabled provider or one fully validated SeedLink capture profile.
@@ -272,6 +301,7 @@ impl ValidatedConfig {
             ));
         }
         let provider = validate_provider(raw.provider, raw.capture.max_payload_bytes)?;
+        let live_stationxml = validate_live_stationxml(raw.live_stationxml)?;
         let capture_directory = match raw.capture.data_directory {
             DataDirectoryConfig::PlatformData { relative } => {
                 validate_relative_path("capture.data_directory.relative", &relative)?;
@@ -306,6 +336,7 @@ impl ValidatedConfig {
             queued_payload_capacity_bytes,
             capture_directory,
             provider,
+            live_stationxml,
         })
     }
 
@@ -339,6 +370,12 @@ impl ValidatedConfig {
         &self.provider
     }
 
+    /// Returns the fail-closed live StationXML activation state.
+    #[must_use]
+    pub const fn live_stationxml(&self) -> ValidatedLiveStationXmlActivation {
+        self.live_stationxml
+    }
+
     /// Applies an explicit command-line capture directory through the same
     /// repository-containment checks as TOML configuration.
     pub fn with_capture_directory_override(
@@ -363,6 +400,18 @@ impl ValidatedConfig {
         self.capture_directory = resolved;
         Ok(self)
     }
+}
+
+fn validate_live_stationxml(
+    raw: LiveStationXmlActivationConfig,
+) -> Result<ValidatedLiveStationXmlActivation, ConfigError> {
+    if raw.enabled {
+        return Err(ConfigError::field(
+            "live_stationxml.enabled",
+            "provider-backed metadata execution is not authorized in this release; use injected local fixtures in tests",
+        ));
+    }
+    Ok(ValidatedLiveStationXmlActivation::Disabled)
 }
 
 fn validate_provider(
@@ -658,7 +707,10 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{AppConfig, ConfigValidationContext, MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig};
+    use super::{
+        AppConfig, ConfigValidationContext, MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig,
+        ValidatedLiveStationXmlActivation,
+    };
 
     fn context() -> ConfigValidationContext {
         ConfigValidationContext::new(
@@ -687,6 +739,35 @@ mod tests {
         assert_eq!(validated.channel_capacity(), 8);
         assert_eq!(validated.max_payload_bytes(), 1024);
         assert_eq!(validated.queued_payload_capacity_bytes(), 8 * 1024);
+        assert_eq!(
+            validated.live_stationxml(),
+            ValidatedLiveStationXmlActivation::Disabled
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_stationxml_provider_execution_is_rejected_before_runtime()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw: AppConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                [runtime]
+                channel_capacity = 8
+                [capture]
+                max_payload_bytes = 1024
+                [capture.data_directory]
+                kind = "platform_data"
+                relative = "experimental-eew/capture"
+                [provider]
+                enabled = false
+                [live_stationxml]
+                enabled = true
+            "#,
+        )?;
+        let error = ValidatedConfig::validate(raw, &context())
+            .expect_err("live metadata provider execution must remain locked");
+        assert!(error.to_string().contains("live_stationxml.enabled"));
         Ok(())
     }
 

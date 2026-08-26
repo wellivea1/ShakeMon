@@ -325,6 +325,7 @@ struct ConfigValidationOutput {
     max_payload_bytes: usize,
     capture_directory: String,
     provider_connections_enabled: bool,
+    live_stationxml_enabled: bool,
     warning_capability: bool,
     qualification: &'static str,
 }
@@ -523,21 +524,27 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
             let output = ConfigValidationOutput {
-                schema_version: "eewctl.config.validate/1",
+                schema_version: "eewctl.config.validate/2",
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 channel_capacity: config.channel_capacity(),
                 max_payload_bytes: config.max_payload_bytes(),
                 capture_directory: config.capture_directory().display().to_string(),
                 provider_connections_enabled: config.provider().is_enabled(),
+                live_stationxml_enabled: config.live_stationxml().is_enabled(),
                 warning_capability: false,
                 qualification: "configuration validity is not scientific or operational qualification",
             };
             write_output(cli.json, &output, || {
                 format!(
-                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; provider connections: {}; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; provider connections: {}; live StationXML: {}; warning capability: none",
                     config.capture_directory().display(),
                     if config.provider().is_enabled() {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    if config.live_stationxml().is_enabled() {
                         "enabled"
                     } else {
                         "disabled"
