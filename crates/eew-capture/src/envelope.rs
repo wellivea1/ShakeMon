@@ -118,7 +118,7 @@ pub fn encode_envelope(record: &RawTransportRecord) -> Result<EncodedEnvelope, C
         });
     }
     let payload_hash = sha256(record.payload());
-    let record_id = record_identity_hash(record.metadata().identity())?;
+    let record_id = capture_record_identity_hash(record.metadata().identity())?;
     let identity = record.metadata().identity();
     let payload_length =
         u64::try_from(record.payload().len()).map_err(|_| CaptureError::MalformedLength {
@@ -274,7 +274,7 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<DecodedEnvelope, CaptureError> {
         SourceIdentity::new(header.source_original, header.source_canonical)?,
         RecordSequence::new(header.sequence)?,
     );
-    let record_id = record_identity_hash(&identity)?;
+    let record_id = capture_record_identity_hash(&identity)?;
     let expected_record_id = ContentHash::from_hex(&header.record_id)?;
     if record_id != expected_record_id {
         return Err(CaptureError::HashMismatch {
@@ -304,7 +304,10 @@ pub(crate) fn sha256(bytes: &[u8]) -> ContentHash {
     ContentHash::from_bytes(digest)
 }
 
-fn record_identity_hash(identity: &RecordIdentity) -> Result<ContentHash, CaptureError> {
+/// Returns the format-1 canonical hash of one validated transport identity.
+pub fn capture_record_identity_hash(
+    identity: &RecordIdentity,
+) -> Result<ContentHash, CaptureError> {
     let bytes = serde_json::to_vec(identity).map_err(|source| CaptureError::JsonEncode {
         kind: "record identity",
         source,
