@@ -398,15 +398,20 @@ fn exercise_mutations(
 
     if !seed.is_empty() {
         let position_count = seed.len().min(MUTATION_POSITIONS);
+        // Reuse one exact seed copy and restore every flipped bit after the
+        // exercise. This preserves byte-for-byte case order while avoiding an
+        // allocation and full seed copy for every one-bit mutation.
+        let mut mutated = seed.to_vec();
         for ordinal in 0..position_count {
             let position = ordinal
                 .checked_mul(seed.len())
                 .ok_or_else(|| TaskError::Fuzz("fuzz mutation position overflow".to_owned()))?
                 / position_count;
             for bit in 0..8 {
-                let mut mutated = seed.to_vec();
-                mutated[position] ^= 1_u8 << bit;
+                let mask = 1_u8 << bit;
+                mutated[position] ^= mask;
                 exercise_case(&mutated, exercise, case_count)?;
+                mutated[position] ^= mask;
             }
         }
     }
@@ -474,8 +479,23 @@ mod tests {
     #[test]
     fn committed_corpus_report_is_deterministic() {
         let root = super::super::workspace_root().expect("workspace root must resolve in tests");
-        let first = run_all_corpora(&root).expect("committed corpora must pass");
-        let second = run_all_corpora(&root).expect("committed corpora must repeat");
+        // Both complete passes are independent and read-only. Running them on
+        // two bounded scoped threads preserves every executed case while
+        // retaining enough wall-time margin for the unchanged CI timeout.
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| run_all_corpora(&root));
+            let second = scope.spawn(|| run_all_corpora(&root));
+            (
+                first
+                    .join()
+                    .expect("first committed corpus pass must not panic")
+                    .expect("committed corpora must pass"),
+                second
+                    .join()
+                    .expect("second committed corpus pass must not panic")
+                    .expect("committed corpora must repeat"),
+            )
+        });
         assert_eq!(first.schema_version, "eew.fuzz-smoke/8");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
