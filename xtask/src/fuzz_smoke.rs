@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     TaskError, capture_fuzz::exercise_fuzz_input as exercise_capture_fuzz_input,
+    capture_run_ledger_fuzz::exercise_fuzz_input as exercise_capture_run_ledger_fuzz_input,
     context_manifest_fuzz::exercise_fuzz_input as exercise_context_manifest_fuzz_input,
     context_package_fuzz::exercise_fuzz_input as exercise_context_package_fuzz_input,
     context_source_fuzz::exercise_fuzz_input as exercise_context_source_fuzz_input,
@@ -129,6 +130,16 @@ const CAPTURE_MANIFEST_CORPUS_FILES: [&str; 8] = [
     "unsupported-manifest-version",
     "valid-manifest",
 ];
+const CAPTURE_RUN_LEDGER_CORPUS_FILES: [&str; 8] = [
+    "empty-input",
+    "malformed-json",
+    "object-over-limit",
+    "unknown-schema",
+    "valid-admission",
+    "valid-final",
+    "valid-resolution",
+    "valid-start",
+];
 const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 9] = [
     "duplicate-layer",
     "empty-input",
@@ -182,7 +193,7 @@ struct TargetSpec {
     exercise: fn(&[u8]),
 }
 
-const TARGETS: [TargetSpec; 9] = [
+const TARGETS: [TargetSpec; 10] = [
     TargetSpec {
         name: "provider_audit",
         corpus_directory: "fuzz/corpus/provider_audit",
@@ -212,6 +223,12 @@ const TARGETS: [TargetSpec; 9] = [
         corpus_directory: "fuzz/corpus/capture_manifest",
         expected_files: &CAPTURE_MANIFEST_CORPUS_FILES,
         exercise: exercise_capture_manifest_fuzz_input,
+    },
+    TargetSpec {
+        name: "capture_run_ledger",
+        corpus_directory: "fuzz/corpus/capture_run_ledger",
+        expected_files: &CAPTURE_RUN_LEDGER_CORPUS_FILES,
+        exercise: exercise_capture_run_ledger_fuzz_input,
     },
     TargetSpec {
         name: "context_manifest",
@@ -278,7 +295,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
     }
 
     Ok(FuzzSmokeReport {
-        schema_version: "eew.fuzz-smoke/8",
+        schema_version: "eew.fuzz-smoke/9",
         targets: reports,
         total_corpus_files,
         total_corpus_bytes,
@@ -496,7 +513,7 @@ mod tests {
                     .expect("committed corpora must repeat"),
             )
         });
-        assert_eq!(first.schema_version, "eew.fuzz-smoke/8");
+        assert_eq!(first.schema_version, "eew.fuzz-smoke/9");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
         assert_eq!(first.total_executed_cases, second.total_executed_cases);

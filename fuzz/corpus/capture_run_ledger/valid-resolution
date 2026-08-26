@@ -1,0 +1,2 @@
+6dc3c39f60100580af7ed157624eb8bb482ac0612fd4b3246914e192c47ea643-00000000000000000001.capture-resolution.json
+{"schema_version":"eew.capture-run-ledger.resolution/1","run_id_sha256":"6dc3c39f60100580af7ed157624eb8bb482ac0612fd4b3246914e192c47ea643","ingress_ordinal":1,"admission_sha256":"0000000000000000000000000000000000000000000000000000000000000000","previous_resolution_sha256":null,"priority":{"status":"queue_full"},"persistence":{"status":"queue_full"},"complete_exposure":false}

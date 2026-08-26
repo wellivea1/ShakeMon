@@ -9,6 +9,7 @@ use std::{
 
 mod alpha;
 mod capture_fuzz;
+mod capture_run_ledger_fuzz;
 mod completion_status;
 mod context_manifest_fuzz;
 mod context_package_fuzz;
