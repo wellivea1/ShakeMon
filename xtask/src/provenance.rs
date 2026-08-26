@@ -15,11 +15,16 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::TaskError;
 
 const CURATED_SCHEMA: &str = "eew.provenance-curated-records/1";
-const INVENTORY_SCHEMA: &str = "eew.provenance-inventory/1";
+const INVENTORY_SCHEMA: &str = "eew.provenance-inventory/2";
 const CURATED_PATH: &str = "internal/provenance/curated-records-v1.json";
 const INTERNAL_REFERENCE_DIRECTORY: &str = "internal/user sources";
+const PYTHON_LOCK_PATH: &str = "research/eew-reference/uv.lock";
 const REPORT_DIRECTORY: &str = "internal/evidence/reports";
-const INVENTORY_SCOPE: &str = "GPL-3.0-only project workspace, locked Rust dependency graph, curated external dataset/model/provider records, pinned repository tools/actions, generated artifacts, and internal references";
+const INVENTORY_SCOPE: &str = "GPL-3.0-only project workspace, locked Rust and Python dependency graphs, curated external dataset/model/provider records, pinned repository tools/actions, generated artifacts, and internal references";
+const PYPI_REGISTRY: &str = "https://pypi.org/simple";
+const PYPI_FILE_PREFIX: &str = "https://files.pythonhosted.org/packages/";
+const MAX_PYTHON_LOCK_PACKAGES: usize = 256;
+const MAX_PYTHON_SDIST_SIZE_BYTES: u64 = 1_073_741_824;
 
 pub(crate) fn run(
     root: &Path,
@@ -68,6 +73,20 @@ pub(crate) fn run(
         })?)
         .map_err(|source| TaskError::Provenance(format!("could not parse Cargo.lock: {source}")))?;
     let cargo_checksums = cargo_lock.checksums()?;
+    let python_lock_path = root.join(PYTHON_LOCK_PATH);
+    let python_lock_bytes = fs::read(&python_lock_path).map_err(|source| {
+        TaskError::Provenance(format!(
+            "could not read {}: {source}",
+            python_lock_path.display()
+        ))
+    })?;
+    let python_lock: UvLock =
+        toml::from_str(std::str::from_utf8(&python_lock_bytes).map_err(|source| {
+            TaskError::Provenance(format!("{PYTHON_LOCK_PATH} is not valid UTF-8: {source}"))
+        })?)
+        .map_err(|source| {
+            TaskError::Provenance(format!("could not parse {PYTHON_LOCK_PATH}: {source}"))
+        })?;
     let metadata = cargo_metadata(root)?;
     let generated_at_utc = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -79,6 +98,7 @@ pub(crate) fn run(
         &cargo_checksums,
         &generated_at_utc,
     )?);
+    records.extend(python_records(&python_lock, &generated_at_utc)?);
     records.sort_by(|left, right| left.id.cmp(&right.id));
     validate_records(&records)?;
 
@@ -87,13 +107,19 @@ pub(crate) fn run(
         .iter()
         .filter(|record| record.id.starts_with("cargo-crates-io:"))
         .count();
+    let python_package_count = records
+        .iter()
+        .filter(|record| record.id.starts_with("python-pypi:"))
+        .count();
     let internal_reference_record_count = records
         .iter()
         .filter(|record| record.id.starts_with("internal-reference:"))
         .count();
-    let curated_record_count = records
-        .len()
-        .saturating_sub(cargo_package_count.saturating_add(internal_reference_record_count));
+    let curated_record_count = records.len().saturating_sub(
+        cargo_package_count
+            .saturating_add(python_package_count)
+            .saturating_add(internal_reference_record_count),
+    );
     let inventory = Inventory {
         schema_version: INVENTORY_SCHEMA.to_owned(),
         generated_at_utc,
@@ -104,6 +130,10 @@ pub(crate) fn run(
                 path: "Cargo.lock".to_owned(),
                 sha256: sha256_bytes(&cargo_lock_bytes),
             },
+            python_lock: FileEvidence {
+                path: PYTHON_LOCK_PATH.to_owned(),
+                sha256: sha256_bytes(&python_lock_bytes),
+            },
             curated_records: FileEvidence {
                 path: CURATED_PATH.to_owned(),
                 sha256: sha256_bytes(&curated_bytes),
@@ -112,6 +142,7 @@ pub(crate) fn run(
         summary: InventorySummary {
             workspace_component_count: components.len(),
             cargo_package_count,
+            python_package_count,
             curated_record_count,
             internal_reference_record_count,
             total_provenance_record_count: records.len(),
@@ -136,9 +167,10 @@ pub(crate) fn run(
     write_new_atomically(&output_path, &encoded)?;
     writeln!(
         std::io::stdout().lock(),
-        "wrote {} provenance records ({} locked Cargo packages) to {}",
+        "wrote {} provenance records ({} locked Cargo packages, {} locked Python packages) to {}",
         inventory.summary.total_provenance_record_count,
         inventory.summary.cargo_package_count,
+        inventory.summary.python_package_count,
         output_path.display()
     )
     .map_err(|source| TaskError::Provenance(format!("could not write diagnostic: {source}")))?;
@@ -396,6 +428,172 @@ fn cargo_records(
         });
     }
     Ok(records)
+}
+
+fn python_records(
+    lock: &UvLock,
+    observed_at_utc: &str,
+) -> Result<Vec<ProvenanceRecord>, TaskError> {
+    if lock.version != 1 || lock.revision != 3 {
+        return Err(TaskError::Provenance(format!(
+            "unsupported {PYTHON_LOCK_PATH} format: version {}, revision {}",
+            lock.version, lock.revision
+        )));
+    }
+    if lock.requires_python != ">=3.12" {
+        return Err(TaskError::Provenance(format!(
+            "unexpected {PYTHON_LOCK_PATH} requires-python `{}`",
+            lock.requires_python
+        )));
+    }
+    if lock.package.len() > MAX_PYTHON_LOCK_PACKAGES {
+        return Err(TaskError::Provenance(format!(
+            "{PYTHON_LOCK_PATH} contains {} packages; the bounded maximum is {MAX_PYTHON_LOCK_PACKAGES}",
+            lock.package.len()
+        )));
+    }
+
+    let mut editable_workspace_packages = 0_usize;
+    let mut records = Vec::new();
+    for package in &lock.package {
+        match (
+            package.source.registry.as_deref(),
+            package.source.editable.as_deref(),
+        ) {
+            (None, Some(".")) if package.name == "eew-reference" => {
+                editable_workspace_packages += 1;
+                if package.sdist.is_some() {
+                    return Err(TaskError::Provenance(
+                        "the editable eew-reference package must not declare an sdist".to_owned(),
+                    ));
+                }
+                continue;
+            }
+            (Some(PYPI_REGISTRY), None) => {}
+            (registry, editable) => {
+                return Err(TaskError::Provenance(format!(
+                    "{PYTHON_LOCK_PATH} package `{}` has unsupported source registry={registry:?}, editable={editable:?}",
+                    package.name
+                )));
+            }
+        }
+
+        let normalized_name = normalize_python_package_name(&package.name)?;
+        if normalized_name != package.name {
+            return Err(TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package name `{}` is not normalized as `{normalized_name}`",
+                package.name
+            )));
+        }
+        if package.version.trim().is_empty() {
+            return Err(TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{}` has an empty version",
+                package.name
+            )));
+        }
+        let sdist = package.sdist.as_ref().ok_or_else(|| {
+            TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{}@{}` has no source distribution",
+                package.name, package.version
+            ))
+        })?;
+        if !sdist.url.starts_with(PYPI_FILE_PREFIX) {
+            return Err(TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{}@{}` has an unsupported sdist URL `{}`",
+                package.name, package.version, sdist.url
+            )));
+        }
+        if sdist.size == 0 || sdist.size > MAX_PYTHON_SDIST_SIZE_BYTES {
+            return Err(TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{}@{}` has invalid sdist size {}",
+                package.name, package.version, sdist.size
+            )));
+        }
+        let record_id = format!("python-pypi:{}@{}", package.name, package.version);
+        let checksum = sdist.hash.strip_prefix("sha256:").ok_or_else(|| {
+            TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{}@{}` has a non-SHA-256 sdist hash",
+                package.name, package.version
+            ))
+        })?;
+        validate_sha256(&record_id, "package_checksum_sha256", checksum)?;
+
+        records.push(ProvenanceRecord {
+            id: record_id,
+            name: package.name.clone(),
+            kind: "code".to_owned(),
+            version: package.version.clone(),
+            source: format!(
+                "https://pypi.org/project/{}/{}/",
+                package.name, package.version
+            ),
+            retrieved_at: observed_at_utc.to_owned(),
+            license_expression: "UNKNOWN".to_owned(),
+            license_files: Vec::new(),
+            copyright_holders: Vec::new(),
+            patent_or_fto_notes: "No dependency-specific patent/FTO review has been performed; the package is confined to the non-authoritative Python reference environment.".to_owned(),
+            model_weight_terms: String::new(),
+            data_terms: String::new(),
+            redistribution_allowed: "unknown".to_owned(),
+            attribution_required: "Obtain and review upstream license and notice material before redistribution; uv.lock does not provide a trustworthy license expression.".to_owned(),
+            citation: String::new(),
+            integration_mode: "linked".to_owned(),
+            clean_room_record: None,
+            region_and_instruments: String::new(),
+            generated_method: format!(
+                "parsed uv lock format version {}, revision {}; exact source-distribution SHA-256 retained",
+                lock.version, lock.revision
+            ),
+            reviewer: "automated extraction; maintainer/legal review pending".to_owned(),
+            review_date: String::new(),
+            known_limitations: vec![
+                "uv.lock does not carry a trustworthy package license expression or packaged license-text digest; license status remains UNKNOWN until separately reviewed.".to_owned(),
+                "The record binds the source distribution while the complete uv.lock source-evidence digest also binds every platform wheel selected by the resolver.".to_owned(),
+                "The original package-download time is unavailable; retrieved_at records when the exact lock was inventoried.".to_owned(),
+            ],
+            canonical_repository: None,
+            package_source: Some(sdist.url.clone()),
+            package_checksum_sha256: Some(checksum.to_owned()),
+            dependency_roles: vec!["python-locked-reference-environment".to_owned()],
+        });
+    }
+
+    if editable_workspace_packages != 1 {
+        return Err(TaskError::Provenance(format!(
+            "{PYTHON_LOCK_PATH} must contain exactly one editable eew-reference package; found {editable_workspace_packages}"
+        )));
+    }
+    Ok(records)
+}
+
+fn normalize_python_package_name(name: &str) -> Result<String, TaskError> {
+    let mut normalized = String::with_capacity(name.len());
+    let mut previous_was_separator = false;
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            normalized.push(char::from(byte.to_ascii_lowercase()));
+            previous_was_separator = false;
+        } else if matches!(byte, b'-' | b'_' | b'.') {
+            if normalized.is_empty() || previous_was_separator {
+                continue;
+            }
+            normalized.push('-');
+            previous_was_separator = true;
+        } else {
+            return Err(TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package name `{name}` contains an unsupported character"
+            )));
+        }
+    }
+    if normalized.ends_with('-') {
+        normalized.pop();
+    }
+    if normalized.is_empty() {
+        return Err(TaskError::Provenance(format!(
+            "{PYTHON_LOCK_PATH} contains an empty package name"
+        )));
+    }
+    Ok(normalized)
 }
 
 fn direct_dependency_roles(metadata: &CargoMetadata) -> BTreeMap<String, BTreeSet<String>> {
@@ -830,6 +1028,37 @@ struct CargoLockPackage {
     checksum: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct UvLock {
+    version: u32,
+    revision: u32,
+    #[serde(rename = "requires-python")]
+    requires_python: String,
+    package: Vec<UvLockPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UvLockPackage {
+    name: String,
+    version: String,
+    source: UvLockSource,
+    sdist: Option<UvArtifact>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UvLockSource {
+    registry: Option<String>,
+    editable: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UvArtifact {
+    url: String,
+    hash: String,
+    size: u64,
+}
+
 #[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct LockPackageKey {
     name: String,
@@ -861,6 +1090,7 @@ struct Inventory {
 #[derive(Debug, Serialize)]
 struct SourceEvidence {
     cargo_lock: FileEvidence,
+    python_lock: FileEvidence,
     curated_records: FileEvidence,
 }
 
@@ -874,6 +1104,7 @@ struct FileEvidence {
 struct InventorySummary {
     workspace_component_count: usize,
     cargo_package_count: usize,
+    python_package_count: usize,
     curated_record_count: usize,
     internal_reference_record_count: usize,
     total_provenance_record_count: usize,
@@ -945,9 +1176,11 @@ struct LicenseFile {
 #[cfg(test)]
 mod tests {
     use super::{
-        INVENTORY_SCOPE, LicenseFile, ProvenanceRecord, is_license_file_name, sha256_bytes,
+        INVENTORY_SCOPE, LicenseFile, ProvenanceRecord, UvArtifact, UvLock, UvLockPackage,
+        UvLockSource, is_license_file_name, python_records, sha256_bytes,
         sha256_canonical_lf_bytes, validate_records,
     };
+    use std::collections::BTreeSet;
     use std::ffi::OsStr;
 
     #[test]
@@ -985,8 +1218,84 @@ mod tests {
 
     #[test]
     fn inventory_scope_names_curated_external_records() {
+        assert!(INVENTORY_SCOPE.contains("locked Rust and Python dependency graphs"));
         assert!(INVENTORY_SCOPE.contains("curated external dataset/model/provider records"));
         assert!(INVENTORY_SCOPE.contains("internal references"));
+    }
+
+    #[test]
+    fn committed_uv_lock_produces_all_locked_registry_records() {
+        let lock: UvLock = toml::from_str(include_str!("../../research/eew-reference/uv.lock"))
+            .expect("committed uv.lock should parse");
+        let records = python_records(&lock, "2026-08-26T00:00:00Z")
+            .expect("committed uv.lock should satisfy provenance invariants");
+        assert_eq!(records.len(), 35);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            records.len()
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.dependency_roles == ["python-locked-reference-environment"])
+        );
+    }
+
+    #[test]
+    fn refuses_unsupported_python_lock_sources_and_artifacts() {
+        let mut unsupported_registry = sample_uv_lock();
+        unsupported_registry.package[0].source.registry =
+            Some("https://example.invalid/simple".to_owned());
+        assert!(python_records(&unsupported_registry, "2026-08-26T00:00:00Z").is_err());
+
+        let mut missing_sdist = sample_uv_lock();
+        missing_sdist.package[0].sdist = None;
+        assert!(python_records(&missing_sdist, "2026-08-26T00:00:00Z").is_err());
+
+        let mut invalid_hash = sample_uv_lock();
+        invalid_hash.package[0]
+            .sdist
+            .as_mut()
+            .expect("sample registry package has an sdist")
+            .hash = "sha256:NOT-A-DIGEST".to_owned();
+        assert!(python_records(&invalid_hash, "2026-08-26T00:00:00Z").is_err());
+    }
+
+    fn sample_uv_lock() -> UvLock {
+        UvLock {
+            version: 1,
+            revision: 3,
+            requires_python: ">=3.12".to_owned(),
+            package: vec![
+                UvLockPackage {
+                    name: "example-package".to_owned(),
+                    version: "1.2.3".to_owned(),
+                    source: UvLockSource {
+                        registry: Some("https://pypi.org/simple".to_owned()),
+                        editable: None,
+                    },
+                    sdist: Some(UvArtifact {
+                        url: "https://files.pythonhosted.org/packages/aa/bb/example.tar.gz"
+                            .to_owned(),
+                        hash: format!("sha256:{}", "a".repeat(64)),
+                        size: 42,
+                    }),
+                },
+                UvLockPackage {
+                    name: "eew-reference".to_owned(),
+                    version: "0.1.0".to_owned(),
+                    source: UvLockSource {
+                        registry: None,
+                        editable: Some(".".to_owned()),
+                    },
+                    sdist: None,
+                },
+            ],
+        }
     }
 
     fn sample_record() -> ProvenanceRecord {

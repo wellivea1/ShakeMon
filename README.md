@@ -25,8 +25,10 @@ Use official native alerts as the primary source where available.
 Current candidate/pick schema 3 carries a validated process-local timeline with
 disjoint observation accumulation, preprocessing compute, adapter handoff, and
 adapter compute intervals. The local client separately records that backend
-publication time and one-way delivery remain unavailable; it does not subtract
-replay generation time from an unqualified host clock or claim live latency.
+publication at the bounded state-writer admission point using unqualified host
+UTC plus process-local monotonic time. One-way delivery remains unavailable
+because the backend and client clocks are not monitored as a disciplined pair;
+the client does not subtract replay generation time or claim live latency.
 
 The implemented path is deliberately non-scientific:
 
@@ -91,8 +93,9 @@ warning time, provider latency, availability, or operational qualification.
   lineage, and builds protocol product envelopes without selecting a method.
 - `crates/eew-protocol` defines the versioned snapshot/delta, command, product,
   lifecycle, journal, and client-reducer contract used across the local process
-  boundary, plus a client-local timing sidecar that represents unavailable
-  publication and delivery boundaries explicitly.
+  boundary, including an observed backend writer-admission boundary and a
+  client-local timing sidecar that keeps cross-process delivery unavailable
+  until both endpoint clocks are qualified.
 - `crates/eew-viz` owns pure deterministic rendering primitives and the
   client-local regional `MapCameraState`/display transform. The fitted fallback
   keeps one ground scale, validates CRS/viewport/DPI bounds, refuses unsupported
@@ -722,12 +725,28 @@ complete compatible resampled triad. Coherence summaries likewise omit canonical
 sample values. Calibrated station weights, detection, and warning capability do
 not yet exist.
 
-After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`, and
-`actionlint`, run the complete stable local gate with:
+After installing `cargo-nextest`, `cargo-deny`, `typos-cli`, `taplo-cli`,
+`actionlint`, CPython 3.14.7, and uv 0.11.17, populate the exact Python reference
+environment once while network access is available:
+
+```text
+cd research/eew-reference
+uv sync --locked --all-extras
+cd ../..
+```
+
+Then run the complete stable local gate. Its Python phase is locked and
+network-free:
 
 ```text
 cargo xtask ci
 ```
+
+That self-contained phase runs 251 Python tests with zero skips. The separate
+caller-supplied FDSN StationXML 1.2 XSD test remains an explicit local gate;
+set `EEW_FDSN_STATIONXML_1_2_XSD` to the exact XSD's absolute path and run
+`uv run --offline --locked --all-extras pytest` from
+`research/eew-reference` to execute all 252 tests.
 
 Query the canonical software-completion contract with:
 

@@ -115,6 +115,7 @@ def test_committed_reference_is_bounded_value_free_and_complete() -> None:
     assert_value_free(result)
 
 
+@pytest.mark.requires_fdsn_stationxml_xsd
 def test_exact_schema_regenerates_committed_reference() -> None:
     schema = _schema_from_environment()
 

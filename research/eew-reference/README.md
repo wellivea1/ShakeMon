@@ -153,12 +153,33 @@ detector selection, latency, warning-time, or operational claims.
 
 ## Gates
 
+The automated reference-quality environment pins CPython 3.14.7 in
+`.python-version`, uv 0.11.17 in CI, and every package artifact in `uv.lock`.
+Populate that exact environment once while network access is available:
+
 ```bash
-uv sync --locked --extra gate-a-stage-two
-uv run --extra gate-a-stage-two ruff format --check .
-uv run --extra gate-a-stage-two ruff check .
-uv run --extra gate-a-stage-two mypy --strict src/eew_reference tests
-uv run --extra gate-a-stage-two pytest
+uv sync --locked --all-extras
+```
+
+The self-contained quality gate then runs without network access and deliberately
+excludes only the test that requires the caller-supplied exact FDSN StationXML
+1.2 XSD:
+
+```bash
+uv run --offline --locked --all-extras ruff format --check .
+uv run --offline --locked --all-extras ruff check .
+uv run --offline --locked --all-extras mypy --strict src/eew_reference tests
+uv run --offline --locked --all-extras pytest -m "not requires_fdsn_stationxml_xsd"
+```
+
+From the repository root, `cargo xtask python` runs that same network-free gate,
+and `cargo xtask ci` includes it. The self-contained suite has 251 tests and
+zero skipped tests. To run the separate exact-schema gate, set
+`EEW_FDSN_STATIONXML_1_2_XSD` to the absolute path of the exact FDSN
+StationXML 1.2 XSD and run all 252 tests:
+
+```bash
+uv run --offline --locked --all-extras pytest
 ```
 
 Regenerate the vector twice and compare the hashes; they must be identical.
