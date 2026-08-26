@@ -1,8 +1,8 @@
 //! Runs the published conformance vectors as tests.
 //!
-//! `schemas/local-client/v1/` and `v2/` are the canonical descriptions. Both
-//! vector sets remain executable so advancing the current writer cannot erase
-//! the prior reader contract.
+//! `schemas/local-client/v1/`, `v2/`, and `v3/` are the canonical
+//! descriptions. Every vector set remains executable so advancing the current
+//! writer cannot erase a prior reader contract.
 //!
 //! A positive fixture must both deserialize into the typed message and satisfy
 //! its invariants. A negative fixture must fail at one of those two steps —
@@ -16,10 +16,10 @@ use eew_protocol::{
     COMMAND_RESULT_SCHEMA, COMMAND_SCHEMA, COMMAND_SCHEMA_V1, ClientHello, ClientReducer, Command,
     CommandArguments, CommandArtifact, CommandResult, CommandStatus, CommandType,
     DeleteMonitoredSite, Delta, Limits, LocationSource, LogicalMessage, MonitoredSiteDraft,
-    OpaqueId, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, ProtocolErrorMessage, ProtocolTimestamp, Rate,
-    Recovery, ReducerError, ReplaceMonitoredSite, Revision, Sequence, ServerHello, Sha256Hex,
-    SitePersistencePolicy, SitePrivacyPolicy, Snapshot, WaveformRepresentation,
-    WaveformViewportRequest,
+    OpaqueId, PROTOCOL_VERSION, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolErrorMessage,
+    ProtocolTimestamp, Rate, Recovery, ReducerError, ReplaceMonitoredSite, Revision,
+    SNAPSHOT_SCHEMA_V2, Sequence, ServerHello, Sha256Hex, SitePersistencePolicy, SitePrivacyPolicy,
+    Snapshot, WaveformRepresentation, WaveformViewportRequest,
 };
 use jsonschema::{Draft, JSONSchema};
 use serde_json::Value;
@@ -59,7 +59,7 @@ fn schema_accepts(
 }
 
 fn current_schema_accepts(definition: &str, instance: &Value) -> Result<bool, Box<dyn Error>> {
-    schema_accepts("v2", definition, instance)
+    schema_accepts("v3", definition, instance)
 }
 
 /// The limits the published vectors are written against.
@@ -123,15 +123,15 @@ fn check(definition: &str, instance: &Value) -> Result<(), String> {
             .map_err(|error| error.to_string())
             .and_then(|result| result.validate().map_err(|error| error.to_string())),
         "protocol_error" => serde_json::from_value::<ProtocolErrorMessage>(instance.clone())
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
+            .map_err(|error| error.to_string())
+            .and_then(|error| error.validate().map_err(|error| error.to_string())),
         other => Err(format!("vector names an unknown definition: {other}")),
     }
 }
 
 #[test]
 fn every_conformance_fixture_lands_on_its_expected_side() -> Result<(), Box<dyn Error>> {
-    for version in ["v1", "v2"] {
+    for version in ["v1", "v2", "v3"] {
         let vectors = vectors(version)?;
         let fixtures = field(&vectors, "fixtures")?
             .as_array()
@@ -187,6 +187,67 @@ fn every_conformance_fixture_lands_on_its_expected_side() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn version_two_reader_and_schema_refuse_version_three_publication() -> Result<(), Box<dyn Error>> {
+    let current = vectors("v3")?;
+    let fixture = field(&current, "fixtures")?
+        .as_array()
+        .ok_or("fixtures is not an array")?
+        .iter()
+        .find(|fixture| {
+            text(fixture, "definition").ok() == Some("snapshot")
+                && field(fixture, "expected_valid")
+                    .ok()
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        })
+        .ok_or("version 3 has no positive snapshot")?;
+    let mut instance = field(fixture, "instance")?.clone();
+    instance["protocol_version"] = Value::String(PROTOCOL_VERSION_V2.to_owned());
+    instance["schema_version"] = Value::String(SNAPSHOT_SCHEMA_V2.to_owned());
+
+    assert!(!schema_accepts("v2", "snapshot", &instance)?);
+    let snapshot: Snapshot = serde_json::from_value(instance)?;
+    assert!(snapshot.validate(limits()).is_err());
+    Ok(())
+}
+
+#[test]
+fn publication_clock_qualification_agrees_between_schema_and_rust() -> Result<(), Box<dyn Error>> {
+    let current = vectors("v3")?;
+    let fixture = field(&current, "fixtures")?
+        .as_array()
+        .ok_or("fixtures is not an array")?
+        .iter()
+        .find(|fixture| {
+            text(fixture, "definition").ok() == Some("snapshot")
+                && field(fixture, "expected_valid")
+                    .ok()
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        })
+        .ok_or("version 3 has no positive snapshot")?;
+
+    let mut disciplined = field(fixture, "instance")?.clone();
+    disciplined["backend_publication"]["utc_clock"] = serde_json::json!({
+        "quality": "disciplined",
+        "estimated_offset_nanos": -250,
+        "uncertainty": 1_000,
+        "synchronization_source": "clock.ntp.monitor.1"
+    });
+    assert!(schema_accepts("v3", "snapshot", &disciplined)?);
+    serde_json::from_value::<Snapshot>(disciplined)?.validate(limits())?;
+
+    let mut replay = field(fixture, "instance")?.clone();
+    replay["backend_publication"]["utc_clock"] = serde_json::json!({
+        "quality": "replay_exact"
+    });
+    assert!(!schema_accepts("v3", "snapshot", &replay)?);
+    let replay: Snapshot = serde_json::from_value(replay)?;
+    assert!(replay.validate(limits()).is_err());
+    Ok(())
+}
+
+#[test]
 fn version_one_reader_and_schema_refuse_version_two_site_extensions() -> Result<(), Box<dyn Error>>
 {
     let mut site_command = command(
@@ -228,7 +289,7 @@ fn version_one_reader_and_schema_refuse_version_two_site_extensions() -> Result<
 
 #[test]
 fn the_reducer_vector_reaches_its_stated_final_state() -> Result<(), Box<dyn Error>> {
-    for version in ["v1", "v2"] {
+    for version in ["v1", "v2", "v3"] {
         let vectors = vectors(version)?;
         let vector = field(&vectors, "reducer_vector")?;
         let mut reducer = ClientReducer::new(limits());
@@ -302,7 +363,7 @@ fn a_reducer_refuses_a_delta_before_it_has_a_snapshot() -> Result<(), Box<dyn Er
     // Not from the published vectors: they begin from a snapshot, so nothing in
     // them exercises the state a client is actually in when it connects, which
     // is the one moment it is most tempted to guess.
-    let vectors = vectors("v2")?;
+    let vectors = vectors("v3")?;
     let first = field(field(&vectors, "reducer_vector")?, "steps")?
         .get(0)
         .ok_or("the reducer vector has no steps")?;
@@ -471,7 +532,7 @@ fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn
 
 #[test]
 fn tagged_rust_wire_messages_match_the_logical_message_schema() -> Result<(), Box<dyn Error>> {
-    let vectors = vectors("v2")?;
+    let vectors = vectors("v3")?;
     let fixtures = field(&vectors, "fixtures")?
         .as_array()
         .ok_or("fixtures is not an array")?;

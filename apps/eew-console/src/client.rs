@@ -24,9 +24,9 @@ use std::{
 
 use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
 use eew_protocol::{
-    BuildIdentity, COMMAND_SCHEMA, ClientReducer, ClockRunState, ClockState, Command,
-    CommandArguments, CommandResult, CommandStatus, CommandType, DeleteMonitoredSite, Limits,
-    LogicalMessage, MessageTransitTiming, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
+    BackendPublication, BuildIdentity, COMMAND_SCHEMA, ClientReducer, ClockRunState, ClockState,
+    Command, CommandArguments, CommandResult, CommandStatus, CommandType, DeleteMonitoredSite,
+    Limits, LogicalMessage, MessageTransitTiming, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
     ProtocolTimestamp, Recovery, ReducerState, ReplaceMonitoredSite,
 };
 use tokio::io::AsyncRead;
@@ -479,6 +479,7 @@ async fn session(
             (hello.service_instance_id, hello.stream_epoch)
         }
         LogicalMessage::ProtocolError(error) => {
+            error.validate().map_err(|error| error.to_string())?;
             let detail = error.error.message.clone();
             if let Ok(mut view) = view.lock() {
                 view.connection = Connection::Incompatible {
@@ -622,10 +623,14 @@ fn apply_message(
             let epoch = snapshot.stream_epoch.as_str().to_owned();
             let message_id = snapshot.message_id.clone();
             let generated_utc = snapshot.generated_utc;
+            let backend_publication = snapshot
+                .backend_publication
+                .clone()
+                .ok_or_else(|| "the snapshot has no backend publication boundary".to_owned())?;
             reducer
                 .apply_snapshot(&snapshot)
                 .map_err(|error| error.to_string())?;
-            let transit = current_message_transit(message_id, generated_utc)?;
+            let transit = current_message_transit(message_id, generated_utc, &backend_publication)?;
             publish(view, reducer, service_instance_id, Some(transit), |view| {
                 mark_snapshot_compatible(view);
                 view.qualification = qualification;
@@ -635,9 +640,14 @@ fn apply_message(
         LogicalMessage::Delta(delta) => {
             let message_id = delta.message_id.clone();
             let generated_utc = delta.generated_utc;
+            let backend_publication = delta.backend_publication.clone();
             match reducer.apply_delta(&delta) {
                 Ok(()) => {
-                    let transit = current_message_transit(message_id, generated_utc)?;
+                    let backend_publication = backend_publication.ok_or_else(|| {
+                        "the delta has no backend publication boundary".to_owned()
+                    })?;
+                    let transit =
+                        current_message_transit(message_id, generated_utc, &backend_publication)?;
                     publish(view, reducer, service_instance_id, Some(transit), |view| {
                         view.connection = Connection::Compatible;
                     });
@@ -795,11 +805,15 @@ fn publish(
 fn current_message_transit(
     message_id: OpaqueId,
     generated_utc: ProtocolTimestamp,
+    backend_publication: &BackendPublication,
 ) -> Result<MessageTransitTiming, String> {
-    let timing =
-        MessageTransitTiming::current_unavailable(message_id, generated_utc, now_timestamp()?);
-    timing.validate().map_err(|error| error.to_string())?;
-    Ok(timing)
+    MessageTransitTiming::current_with_publication(
+        message_id,
+        generated_utc,
+        backend_publication,
+        now_timestamp()?,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn build_command(
@@ -1007,13 +1021,14 @@ mod tests {
         client_limits, console_build, mark_snapshot_compatible, read_pump, record_session_loss,
         retain_command_result,
     };
+    use eew_domain::MonotonicTimestamp;
     use eew_protocol::{
-        BackendMode, BoundaryClockQuality, BoundaryUnavailableReason, COMMAND_RESULT_SCHEMA,
-        Capabilities, ClockRunState, ClockState, CommandArtifact, CommandResult, CommandStatus,
-        CommandType, CrossProcessDuration, DELTA_SCHEMA, DeleteMonitoredSite, Delta,
-        LocationSource, LogicalMessage, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
-        ProtocolTimestamp, Rate, ReplaceMonitoredSite, Revision, SNAPSHOT_SCHEMA, Sequence,
-        SitePersistencePolicy, SitePrivacyPolicy, Snapshot, UtcBoundaryEvidence,
+        BackendMode, BackendPublication, BoundaryClockQuality, BoundaryUnavailableReason,
+        COMMAND_RESULT_SCHEMA, Capabilities, ClockRunState, ClockState, CommandArtifact,
+        CommandResult, CommandStatus, CommandType, CrossProcessDuration, DELTA_SCHEMA,
+        DeleteMonitoredSite, Delta, LocationSource, LogicalMessage, MonitoredSiteDraft, OpaqueId,
+        PROTOCOL_VERSION, ProtocolTimestamp, Rate, ReplaceMonitoredSite, Revision, SNAPSHOT_SCHEMA,
+        Sequence, SitePersistencePolicy, SitePrivacyPolicy, Snapshot, UtcBoundaryEvidence,
     };
     use std::{
         sync::{Arc, Mutex, atomic::AtomicU64},
@@ -1030,6 +1045,13 @@ mod tests {
             clock_uncertainty_ns: uncertainty_ns,
             rate: Rate::ORIGINAL,
         }
+    }
+
+    fn publication(monotonic_nanos: u64) -> BackendPublication {
+        BackendPublication::host_unqualified(
+            ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid"),
+            MonotonicTimestamp::from_nanos(monotonic_nanos),
+        )
     }
 
     fn site_draft() -> MonitoredSiteDraft {
@@ -1077,6 +1099,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id: OpaqueId::new("test", "message.snapshot.transit").expect("valid ID"),
             generated_utc: ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("valid"),
+            backend_publication: Some(publication(10)),
             service_instance_id: service.clone(),
             stream_epoch: stream.clone(),
             mode: BackendMode::OfflineDemo,
@@ -1116,6 +1139,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id: delta_id.clone(),
             generated_utc: ProtocolTimestamp::parse("2026-08-24T12:00:01Z").expect("valid"),
+            backend_publication: Some(publication(20)),
             service_instance_id: service.clone(),
             stream_epoch: stream,
             previous_sequence: Sequence::ORIGIN,
@@ -1149,8 +1173,10 @@ mod tests {
         ));
         assert!(matches!(
             timing.backend_publication_utc,
-            UtcBoundaryEvidence::Unavailable {
-                reason: BoundaryUnavailableReason::BackendPublicationNotInstrumented
+            UtcBoundaryEvidence::Observed {
+                clock_quality: BoundaryClockQuality::HostUnqualified,
+                uncertainty: None,
+                ..
             }
         ));
         assert!(matches!(
@@ -1262,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn every_site_request_builds_the_exact_version_two_command_shape() {
+    fn every_site_request_builds_the_exact_version_three_command_shape() {
         let service = OpaqueId::new("test", "service.1").expect("valid");
         let epoch = OpaqueId::new("test", "epoch.1").expect("valid");
         let site_id = OpaqueId::new("test", "site.local.1").expect("valid");

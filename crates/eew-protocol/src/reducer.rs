@@ -420,8 +420,11 @@ fn apply_change(
 
 #[cfg(test)]
 mod tests {
+    use eew_domain::MonotonicTimestamp;
+
     use super::{ClientReducer, Recovery, ReducerError, ReducerState};
     use crate::{
+        BackendPublication,
         envelope::{
             BuildIdentity, Lifecycle, Operation, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity,
             ProductEnvelope, ProductKind,
@@ -441,6 +444,10 @@ mod tests {
 
     fn now() -> ProtocolTimestamp {
         ProtocolTimestamp::parse("2026-08-19T06:50:01Z").expect("valid time")
+    }
+
+    fn publication() -> BackendPublication {
+        BackendPublication::host_unqualified(now(), MonotonicTimestamp::from_nanos(1))
     }
 
     fn limits() -> Limits {
@@ -511,6 +518,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id: id("message.snapshot"),
             generated_utc: now(),
+            backend_publication: Some(publication()),
             service_instance_id: id("service.1"),
             stream_epoch: id("epoch.1"),
             mode: BackendMode::OfflineDemo,
@@ -529,6 +537,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id: id("message.delta"),
             generated_utc: now(),
+            backend_publication: Some(publication()),
             service_instance_id: id("service.1"),
             stream_epoch: id("epoch.1"),
             previous_sequence: Sequence::new(previous),

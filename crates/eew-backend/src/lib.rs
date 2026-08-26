@@ -30,7 +30,7 @@ pub mod session;
 pub mod site;
 pub mod waveform;
 
-use eew_protocol::{IdentityError, JournalError, OpaqueId, StoreError};
+use eew_protocol::{BackendPublicationError, IdentityError, JournalError, OpaqueId, StoreError};
 
 pub use archive::{ArchiveRead, MAX_RECORDS_PER_OBJECT, read_session};
 pub use diagnostics::{
@@ -89,6 +89,17 @@ pub enum BackendError {
     Store(#[from] StoreError),
     #[error("monitored site: {0}")]
     Site(#[from] SiteRegistryError),
+    #[error("backend publication clock: {0}")]
+    PublicationClock(#[from] eew_core::ClockError),
+    #[error("backend publication contract: {0}")]
+    BackendPublication(#[from] BackendPublicationError),
+    #[error(
+        "backend publication monotonic clock moved backwards from {previous_nanos} ns to {observed_nanos} ns"
+    )]
+    PublicationClockMovedBackwards {
+        previous_nanos: u64,
+        observed_nanos: u64,
+    },
     #[error("stream epoch generation exhausted")]
     StreamEpochExhausted,
 }
