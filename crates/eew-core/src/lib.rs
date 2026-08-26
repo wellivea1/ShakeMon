@@ -10,6 +10,7 @@ mod archive_replay;
 mod archive_replay_tests;
 mod bounded_response_equalizer;
 mod capture_run;
+mod capture_tee;
 mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
@@ -90,6 +91,12 @@ pub use bounded_response_equalizer::{
 pub use capture_run::{
     CaptureCapacityState, CaptureRunPreflight, CaptureRunSafetyError, CaptureRunStopReason,
     CaptureStorageObservation, preflight_capture_run,
+};
+pub use capture_tee::{
+    CAPTURE_TEE_ADMISSION_SCHEMA, CAPTURE_TEE_COMPLETION_SCHEMA, CAPTURE_TEE_SHUTDOWN_SCHEMA,
+    CaptureTeeAdmission, CaptureTeeCompletion, CaptureTeeError, CaptureTeeOfferDisposition,
+    CaptureTeePipeline, CaptureTeeShutdown, ExactPriorityCaptureVerifier,
+    PriorityCaptureVerificationFailure, PriorityCaptureVerifier,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,
