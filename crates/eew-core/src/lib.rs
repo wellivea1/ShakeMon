@@ -35,6 +35,7 @@ mod health;
 mod health_aggregation;
 #[cfg(test)]
 mod incomplete_window_barrier_tests;
+mod live_stationxml;
 mod normalization;
 mod orientation_transform;
 #[cfg(test)]
@@ -203,11 +204,24 @@ pub use health_aggregation::{
     StationProviderHealthAggregationError, StationProviderHealthAggregationSnapshot,
     StationProviderHealthAggregationStatistics, StationProviderHealthAggregationTrigger,
 };
+pub use live_stationxml::{
+    LIVE_STATIONXML_PIN_SCHEMA, LIVE_STATIONXML_REGISTRY_IDENTITY, LIVE_STATIONXML_STATE_SCHEMA,
+    LIVE_STATIONXML_TRANSITION_SCHEMA, LiveStationXmlActivationCause, LiveStationXmlActiveSummary,
+    LiveStationXmlCandidateProvenanceSummary, LiveStationXmlFailureCategory,
+    LiveStationXmlFailureSummary, LiveStationXmlFreshness, LiveStationXmlPin,
+    LiveStationXmlPinOutcome, LiveStationXmlPinSummary, LiveStationXmlPinUnavailable,
+    LiveStationXmlPinUnavailableReason, LiveStationXmlRegistry, LiveStationXmlRegistryConfig,
+    LiveStationXmlRegistryError, LiveStationXmlStateSummary, LiveStationXmlTransition,
+    LiveStationXmlTransitionOutcome, MAX_LIVE_STATIONXML_DOCUMENT_BYTES,
+    MAX_LIVE_STATIONXML_REQUIRED_SOURCES, MAX_LIVE_STATIONXML_RETAINED_SNAPSHOTS,
+    MAX_LIVE_STATIONXML_ROLLBACK_REASON_BYTES, MAX_LIVE_STATIONXML_SOURCE_URL_BYTES,
+};
 pub use normalization::{
     InstrumentSensitivityBasis, JoinedChannelMetadata, MAX_SAMPLE_RATE_RELATIVE_ERROR,
     NonPhysicalReason, NormalizationError, NormalizedWaveformRecord, PhysicalSampleState,
     PhysicalSamples, PhysicalSummary, PhysicalUnit, ResponseModelSummary, ResponseStageKindCounts,
     StationXmlSnapshotReference, WaveformNormalizationSummary, normalize_verified_seedlink_capture,
+    normalize_verified_seedlink_capture_with_snapshot,
 };
 pub use orientation_transform::{
     CANONICAL_ORIENTATION_AXES, CANONICAL_ORIENTATION_IDENTITY,

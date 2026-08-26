@@ -630,6 +630,20 @@ pub fn normalize_verified_seedlink_capture(
     )
 }
 
+/// Normalizes one verified live capture against exactly one already pinned
+/// immutable StationXML snapshot.
+///
+/// Unlike the historical multi-snapshot boundary, this function has no other
+/// version to search or fall back to when the pinned content lacks or crosses
+/// an epoch.
+pub fn normalize_verified_seedlink_capture_with_snapshot(
+    capture: &VerifiedCapture,
+    protocol: SeedLinkProtocol,
+    snapshot: &AdmittedStationXmlSnapshot,
+) -> Result<NormalizedWaveformRecord, NormalizationError> {
+    normalize_verified_seedlink_capture(capture, protocol, &[snapshot])
+}
+
 fn configured_seedlink_station(original: &str) -> Option<&str> {
     let remainder = original.strip_prefix("SEEDLINK:")?;
     let (station, selectors) = remainder.split_once(':')?;
@@ -881,7 +895,8 @@ mod tests {
 
     use eew_capture::{CaptureWriter, FilesystemCaptureStorage, verify_capture_directory};
     use eew_domain::{
-        MonotonicTimestamp, RawTransportRecord, RecordIdentity, RecordSequence, SourceIdentity,
+        DurationNanos, MonotonicTimestamp, RawTransportRecord, RecordIdentity, RecordSequence,
+        SourceIdentity,
     };
     use eew_ingest::{
         MiniSeedLimits, StationXmlError, StationXmlLimits, StationXmlSnapshotProvenance,
@@ -1387,6 +1402,58 @@ mod tests {
             SeedLinkProtocol::V4,
             &[&metadata],
         )?;
+        let pinned = normalize_verified_seedlink_capture_with_snapshot(
+            verified.first().ok_or("missing verified capture")?,
+            SeedLinkProtocol::V4,
+            &metadata,
+        )?;
+        assert_eq!(pinned.summary(), normalized.summary());
+
+        let metadata_provenance = metadata.provenance();
+        let metadata_retrieved_at = metadata_provenance.retrieved_at();
+        let mut registry =
+            crate::LiveStationXmlRegistry::new(crate::LiveStationXmlRegistryConfig::new(
+                metadata_provenance.provider().clone(),
+                metadata_provenance.endpoint().clone(),
+                metadata_provenance.source_url(),
+                vec![
+                    metadata
+                        .catalog()
+                        .epochs()
+                        .first()
+                        .ok_or("metadata catalog is empty")?
+                        .source()
+                        .clone(),
+                ],
+                DurationNanos::from_nanos(10),
+                DurationNanos::from_nanos(100),
+                2,
+                metadata.raw_document().len(),
+            )?);
+        registry.apply_candidate(
+            metadata,
+            crate::ClockReading {
+                utc: metadata_retrieved_at,
+                monotonic: MonotonicTimestamp::from_nanos(500),
+            },
+            crate::ClockReading {
+                utc: metadata_retrieved_at,
+                monotonic: MonotonicTimestamp::from_nanos(501),
+            },
+        )?;
+        let crate::LiveStationXmlPinOutcome::Available(live_pin) =
+            registry.pin(crate::ClockReading {
+                utc: metadata_retrieved_at,
+                monotonic: MonotonicTimestamp::from_nanos(502),
+            })?
+        else {
+            return Err("live metadata pin is unavailable".into());
+        };
+        let pinned_live = live_pin.normalize_verified_capture(
+            verified.first().ok_or("missing verified capture")?,
+            SeedLinkProtocol::V4,
+        )?;
+        assert_eq!(pinned_live.summary(), normalized.summary());
         assert_eq!(
             normalized.capture().payload_sha256,
             verified[0].receipt().payload_sha256
