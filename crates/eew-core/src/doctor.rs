@@ -7,7 +7,9 @@ use eew_capture::{
     verify_capture_directory,
 };
 
-use crate::{Clock, RELEASE_STAGE_ID, SystemClock, ValidatedConfig};
+use crate::{
+    Clock, RELEASE_STAGE_ID, SystemClock, ValidatedConfig, ValidatedLiveStationXmlActivation,
+};
 
 /// Pass/fail state for one local prerequisite.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -121,6 +123,12 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
 
     if let Some(config) = config {
         check_storage(config.capture_directory(), &mut checks);
+        match config.live_stationxml() {
+            ValidatedLiveStationXmlActivation::Disabled => checks.push(pass(
+                "live_stationxml_activation",
+                "provider-backed StationXML execution is disabled by validated configuration",
+            )),
+        }
     } else {
         checks.push(fail(
             "data_directory_writable",
@@ -128,6 +136,10 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
         ));
         checks.push(fail(
             "manifest_verification",
+            "skipped because configuration is invalid",
+        ));
+        checks.push(fail(
+            "live_stationxml_activation",
             "skipped because configuration is invalid",
         ));
     }
@@ -147,7 +159,7 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
         "failed"
     };
     DoctorReport {
-        schema_version: "eewctl.doctor/1",
+        schema_version: "eewctl.doctor/2",
         release_stage: RELEASE_STAGE_ID,
         status,
         experimental: true,
@@ -240,5 +252,8 @@ mod tests {
         let report = run_doctor(Err("deliberately invalid test configuration".to_owned()));
         assert_eq!(report.release_stage, RELEASE_STAGE_ID);
         assert!(!report.passed());
+        assert!(report.checks.iter().any(|check| {
+            check.name == "live_stationxml_activation" && check.status == super::CheckStatus::Fail
+        }));
     }
 }

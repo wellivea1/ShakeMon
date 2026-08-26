@@ -130,7 +130,11 @@ warning time, provider latency, availability, or operational qualification.
   project-owned poles/zeros, coefficient, FIR, gain, and decimation stages.
 - `apps/eewd` continuously runs the configured SeedLink capture path when
   explicitly enabled, retains a no-connect dry-run mode, and serves the local
-  authoritative backend used by the console.
+  authoritative backend used by the console. It also owns a separately bounded
+  StationXML pin-before-normalization worker seam: production activation and
+  provider contact remain configuration-forbidden, while injected fixture tests
+  exercise durable-capture continuity, staleness, rollback, restart, and queue
+  overload without external network access.
 - `apps/eew-console` is the native client projection for deterministic and
   verified historical playback. Its Products and Stations views render
   validated station detection and phase-pick products with lifecycle,
@@ -179,10 +183,13 @@ cargo run -p eewctl -- fixture verify --json
 cargo run -p eewd -- --dry-run
 ```
 
-The example configuration keeps real-provider connections disabled and resolves
-capture storage through the platform data directory. Repeating the same fixture
-capture in one directory fails explicitly as a duplicate and does not overwrite
-the immutable first record.
+The example configuration keeps real-provider connections and live StationXML
+execution disabled and resolves capture storage through the platform data
+directory. Repeating the same fixture capture in one directory fails explicitly
+as a duplicate and does not overwrite the immutable first record. The local
+doctor reports this fail-closed metadata activation state; enabling it is
+rejected before runtime until provider, rate-limit, and security authorization
+exist.
 
 [`config/seedlink.example.toml`](config/seedlink.example.toml) contains a
 disabled, credential-free development profile. A provider connection still

@@ -138,6 +138,8 @@ async fn run(cli: Cli) -> Result<()> {
         config.channel_capacity(),
         config.max_payload_bytes(),
     )?;
+    let mut live_stationxml_owner =
+        eewd::live_stationxml::LiveStationXmlDaemonOwner::disabled(config.channel_capacity())?;
 
     tracing::info!(
         component = "eewd",
@@ -151,6 +153,7 @@ async fn run(cli: Cli) -> Result<()> {
         },
         experimental = true,
         provider_connections_enabled = config.provider().is_enabled(),
+        live_stationxml_enabled = config.live_stationxml().is_enabled(),
         warning_capability = false,
         queue_capacity = config.channel_capacity(),
         "bounded experimental pipeline started; no earthquake detector or warning service exists"
@@ -168,18 +171,43 @@ async fn run(cli: Cli) -> Result<()> {
             &clock,
             SeedLinkCaptureLimit::continuous(),
             shutdown_receiver,
-            |event| match serde_json::to_string(event) {
-                Ok(event_json) => tracing::info!(
-                    component = "seedlink_capture",
-                    event_json,
-                    "SeedLink capture state changed"
-                ),
-                Err(error) => tracing::error!(
-                    component = "seedlink_capture",
-                    error_category = "event_serialization",
-                    error = %error,
-                    "could not serialize SeedLink capture event"
-                ),
+            |event| {
+                if let eew_core::SeedLinkCaptureEvent::Captured { capture, .. } = event {
+                    match live_stationxml_owner.observe_durable_capture(capture, &clock) {
+                        Ok(dispatch) => match serde_json::to_string(&dispatch) {
+                            Ok(dispatch_json) => tracing::info!(
+                                component = "live_stationxml_owner",
+                                dispatch_json,
+                                "durable capture reached the live metadata ownership boundary"
+                            ),
+                            Err(error) => tracing::error!(
+                                component = "live_stationxml_owner",
+                                error_category = "dispatch_serialization",
+                                error = %error,
+                                "could not serialize live metadata dispatch"
+                            ),
+                        },
+                        Err(error) => tracing::error!(
+                            component = "live_stationxml_owner",
+                            error_category = "metadata_dispatch",
+                            error = %error,
+                            "live metadata processing is unavailable; durable capture remains retained"
+                        ),
+                    }
+                }
+                match serde_json::to_string(event) {
+                    Ok(event_json) => tracing::info!(
+                        component = "seedlink_capture",
+                        event_json,
+                        "SeedLink capture state changed"
+                    ),
+                    Err(error) => tracing::error!(
+                        component = "seedlink_capture",
+                        error_category = "event_serialization",
+                        error = %error,
+                        "could not serialize SeedLink capture event"
+                    ),
+                }
             },
         );
         tokio::pin!(acquisition);
@@ -209,8 +237,20 @@ async fn run(cli: Cli) -> Result<()> {
             .context("wait for shutdown signal")
     };
 
+    let live_stationxml_shutdown = live_stationxml_owner.shutdown().await;
     let shutdown_result = pipeline.shutdown().await;
     run_result?;
+    let live_stationxml_summary = live_stationxml_shutdown?;
+    tracing::info!(
+        component = "live_stationxml_owner",
+        mode = ?live_stationxml_summary.mode,
+        durable_captures_observed = live_stationxml_summary.durable_captures_observed,
+        normalized_records = live_stationxml_summary.normalized_records,
+        metadata_pins_unavailable = live_stationxml_summary.metadata_pins_unavailable,
+        provider_contact_enabled = false,
+        warning_capability = false,
+        "live metadata ownership shut down cleanly"
+    );
     let health = shutdown_result?;
     tracing::info!(
         component = "eewd",
