@@ -919,22 +919,26 @@ pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
 #[cfg(test)]
 mod tests {
     use super::Projected;
-    use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+    use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
     use eew_products::{
         CLAIM_BOUNDARY,
         detection::{
             CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
-            DetectionCandidate, DetectorIdentity, Eligibility, InputCondition, InputLineage,
-            StreamIdentity, ThresholdBasis,
+            DETECTION_CANDIDATE_SCHEMA_V2, DetectionCandidate, DetectorIdentity, Eligibility,
+            InputCondition, InputLineage, StreamIdentity, ThresholdBasis,
         },
         phase_pick::{
             ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA,
-            PHASE_PICK_SCHEMA_V1, PhaseFamily, PhasePick, PickConfidence, PickState,
-            PickerIdentity, Polarity, RefinerIdentity,
+            PHASE_PICK_SCHEMA_V1, PHASE_PICK_SCHEMA_V2, PhaseFamily, PhasePick, PickConfidence,
+            PickState, PickerIdentity, Polarity, RefinerIdentity,
         },
         site::{
             LocationUncertaintyHandling, SITE_IMPACT_UNAVAILABLE_SCHEMA, SiteImpactUnavailable,
             SiteImpactUnavailableReason,
+        },
+        timing::{
+            PickProcessingTiming, StationMonotonicBoundaries, StationProcessingTiming,
+            StationUtcBoundaries,
         },
     };
     use eew_protocol::{
@@ -1017,6 +1021,7 @@ mod tests {
     fn detection_candidate() -> DetectionCandidate {
         let origin =
             UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000).expect("valid fixture time");
+        let timing = station_timing(origin);
         DetectionCandidate {
             schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
             candidate_id: "candidate.console".to_owned(),
@@ -1060,7 +1065,13 @@ mod tests {
                 reset_reasons: vec!["first_frame".to_owned()],
                 source_reference: None,
             },
-            latency: CandidateLatency::default(),
+            latency: CandidateLatency {
+                observation_wait_nanos: Some(0),
+                preprocessing_nanos: Some(0),
+                queue_nanos: Some(0),
+                compute_nanos: Some(0),
+            },
+            timing: Some(timing),
             declares_event: false,
             experimental: true,
             warning_capability: false,
@@ -1110,9 +1121,31 @@ mod tests {
             state: PickState::Refined,
             state_reason: None,
             refinement_wait_nanos: Some(500_000_000),
+            timing: Some(PickProcessingTiming::new(
+                station_timing(origin),
+                DurationNanos::from_nanos(500_000_000),
+            )),
             experimental: true,
             warning_capability: false,
         }
+    }
+
+    fn station_timing(origin: UtcTimestamp) -> StationProcessingTiming {
+        StationProcessingTiming::from_boundaries(
+            StationUtcBoundaries {
+                preprocessing_started_at: origin,
+                preprocessing_completed_at: origin,
+                product_created_at: origin,
+            },
+            StationMonotonicBoundaries {
+                first_observed_at: MonotonicTimestamp::from_nanos(0),
+                preprocessing_started_at: MonotonicTimestamp::from_nanos(0),
+                preprocessing_completed_at: MonotonicTimestamp::from_nanos(0),
+                adapter_started_at: MonotonicTimestamp::from_nanos(0),
+                product_created_at: MonotonicTimestamp::from_nanos(0),
+            },
+        )
+        .expect("coherent fixture timing")
     }
 
     fn detection_envelope(product_id: &str) -> ProductEnvelope {
@@ -1466,6 +1499,11 @@ mod tests {
             .as_object_mut()
             .expect("stream object")
             .remove("contributing_sources");
+        detection
+            .payload
+            .as_object_mut()
+            .expect("detection object")
+            .remove("timing");
 
         let mut pick = pick_envelope("pick.v1");
         pick.payload_schema_version = PHASE_PICK_SCHEMA_V1.to_owned();
@@ -1475,6 +1513,10 @@ mod tests {
             .expect("picker object");
         picker.remove("threshold_basis");
         picker.remove("refiner");
+        pick.payload
+            .as_object_mut()
+            .expect("pick object")
+            .remove("timing");
 
         let projected = Projected::from_envelopes(&[detection, pick]);
         assert_eq!(projected.undecodable_count(), 0);
@@ -1491,6 +1533,34 @@ mod tests {
         );
         assert_eq!(projected.picks()[0].payload.picker.threshold_basis, None);
         assert_eq!(projected.picks()[0].payload.picker.refiner, None);
+    }
+
+    #[test]
+    fn immutable_version_two_station_payloads_remain_visible_without_timing() {
+        let mut detection = detection_envelope("detection.v2");
+        detection.payload_schema_version = DETECTION_CANDIDATE_SCHEMA_V2.to_owned();
+        detection.payload["schema_version"] =
+            serde_json::Value::String(DETECTION_CANDIDATE_SCHEMA_V2.to_owned());
+        detection
+            .payload
+            .as_object_mut()
+            .expect("detection object")
+            .remove("timing");
+
+        let mut pick = pick_envelope("pick.v2");
+        pick.payload_schema_version = PHASE_PICK_SCHEMA_V2.to_owned();
+        pick.payload["schema_version"] = serde_json::Value::String(PHASE_PICK_SCHEMA_V2.to_owned());
+        pick.payload
+            .as_object_mut()
+            .expect("pick object")
+            .remove("timing");
+
+        let projected = Projected::from_envelopes(&[detection, pick]);
+        assert_eq!(projected.undecodable_count(), 0);
+        assert_eq!(projected.detections().len(), 1);
+        assert_eq!(projected.picks().len(), 1);
+        assert_eq!(projected.detections()[0].payload.timing, None);
+        assert_eq!(projected.picks()[0].payload.timing, None);
     }
 
     #[test]

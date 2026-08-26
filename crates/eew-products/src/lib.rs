@@ -29,6 +29,7 @@ pub mod phase_pick;
 pub mod rupture;
 pub mod site;
 pub mod source;
+pub mod timing;
 
 use thiserror::Error;
 

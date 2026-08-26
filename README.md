@@ -13,7 +13,7 @@ Those detector thresholds are deliberately **unselected**. No real-data method
 comparison, tuning, accuracy, warning-time, or operational-latency claim has
 passed its scientific gate. The console can inspect validated station
 detection/pick products in Products and Stations and can align their retained
-crossing/onset times to waveform lanes only through schema-2 exact contributing
+crossing/onset times to waveform lanes only through current schema-3 exact contributing
 source identities; it does not turn them into an event. Association, location,
 magnitude, ground-motion/intensity production, scientific alert decisions,
 public feeds, and protective automation remain absent. Nothing here provides
@@ -21,6 +21,12 @@ earthquake warnings or is qualified for safety decisions. The authorized
 release stage is **R0 - offline research** for project researchers and research
 operators.
 Use official native alerts as the primary source where available.
+
+Current candidate/pick schema 3 carries a validated process-local timeline with
+disjoint observation accumulation, preprocessing compute, adapter handoff, and
+adapter compute intervals. The local client separately records that backend
+publication time and one-way delivery remain unavailable; it does not subtract
+replay generation time from an unqualified host clock or claim live latency.
 
 The implemented path is deliberately non-scientific:
 
@@ -74,7 +80,8 @@ warning time, provider latency, availability, or operational qualification.
   and bounded observation-only centered zero-lag component correlations.
 - `crates/eew-products` owns the versioned source, arrival, ground-motion,
   detection-candidate, and phase-pick contracts shared by producers and
-  clients, including compatible readers for released station-product schemas.
+  clients, including compatible readers for released station-product schemas
+  and schema-3 disjoint station-processing timing.
 - `crates/eew-detect` implements two interpretable causal candidate methods
   with unselected thresholds, AIC onset refinement, and explicit P/S assessment
   outcomes for engineering tests; its released record paths remain compatible
@@ -84,7 +91,8 @@ warning time, provider latency, availability, or operational qualification.
   lineage, and builds protocol product envelopes without selecting a method.
 - `crates/eew-protocol` defines the versioned snapshot/delta, command, product,
   lifecycle, journal, and client-reducer contract used across the local process
-  boundary.
+  boundary, plus a client-local timing sidecar that represents unavailable
+  publication and delivery boundaries explicitly.
 - `crates/eew-viz` owns pure deterministic rendering primitives and the
   client-local regional `MapCameraState`/display transform. The fitted fallback
   keeps one ground scale, validates CRS/viewport/DPI bounds, refuses unsupported

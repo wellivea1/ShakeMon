@@ -25,7 +25,7 @@ use eew_core::{
     normalize_archive_record,
 };
 use eew_detect::{
-    ThresholdBasis,
+    StationTimingError, ThresholdBasis,
     pick::{PhaseFamily, PickState},
     recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector},
 };
@@ -257,9 +257,14 @@ fn waveform(count: usize, onset: usize) -> [Vec<i32>; 3] {
 /// makes the preprocessing time already on a frame and the adapter's own
 /// compute time comparable at all.
 fn manual_clock() -> Result<ManualClock, Box<dyn Error>> {
+    let offset = 120_000_000_000_i64;
     Ok(ManualClock::new(
-        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
-        MonotonicTimestamp::from_nanos(0),
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            1_786_672_800_000_000_000_i64
+                .checked_add(offset)
+                .ok_or("station fixture UTC overflow")?,
+        )?),
+        MonotonicTimestamp::from_nanos(u64::try_from(offset)?),
     ))
 }
 
@@ -362,6 +367,36 @@ fn processor() -> Result<Processor, Box<dyn Error>> {
 }
 
 #[test]
+fn a_clock_behind_the_frame_fails_before_station_state_advances() -> Result<(), Box<dyn Error>> {
+    let archive = Archive::new()?;
+    let metadata = snapshot(STATION)?;
+    let traces = waveform(300, 200);
+    let produced = frames(&archive, &metadata, &traces, 100)?;
+    let frame = produced
+        .iter()
+        .find(|frame| frame.canonical().is_some())
+        .ok_or("no canonical frame")?;
+    let clock = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    );
+    let mut processor = processor()?;
+
+    assert!(matches!(
+        processor.observe(frame, &clock),
+        Err(StationError::StationTiming(
+            StationTimingError::IntervalReversed {
+                interval: "adapter_handoff"
+            }
+        ))
+    ));
+    let statistics = processor.statistics();
+    assert_eq!(statistics.frames_observed, 0);
+    assert_eq!(statistics.tracked_stations, 0);
+    Ok(())
+}
+
+#[test]
 fn a_frame_reaches_the_detector_and_produces_a_candidate() -> Result<(), Box<dyn Error>> {
     let archive = Archive::new()?;
     let metadata = snapshot(STATION)?;
@@ -435,17 +470,38 @@ fn a_candidate_carries_the_lineage_the_contract_asks_for() -> Result<(), Box<dyn
     assert!(!candidate.lineage.pipeline_identity.is_empty());
     assert!(candidate.lineage.source_reference.is_some());
 
-    // Latency is decomposed into the parts that were separately measured, and
-    // the part that was not is absent rather than zero. Nothing queues frames
-    // on the way in, so there is no queue time to report and reporting a zero
-    // would claim one was measured.
-    assert!(candidate.latency.observation_wait_nanos.is_some());
-    assert!(candidate.latency.preprocessing_nanos.is_some());
-    assert!(
-        candidate.latency.compute_nanos.is_some(),
-        "the adapter did not report its own compute time"
+    let timing = candidate.timing.as_ref().ok_or("candidate timing absent")?;
+    timing.validate()?;
+    let recomposed = timing
+        .observation_accumulation
+        .duration
+        .nanos()
+        .checked_add(timing.preprocessing_compute.duration.nanos())
+        .and_then(|value| value.checked_add(timing.adapter_handoff.duration.nanos()))
+        .and_then(|value| value.checked_add(timing.adapter_compute.duration.nanos()))
+        .ok_or("fixture timing overflow")?;
+    assert_eq!(recomposed, timing.arrival_to_product.duration.nanos());
+    assert_eq!(
+        candidate.created_at_monotonic,
+        timing.adapter_compute.completed_at
     );
-    assert_eq!(candidate.latency.queue_nanos, None);
+    assert_eq!(candidate.created_at_utc, timing.utc.product_created_at);
+    assert_eq!(
+        candidate.latency.observation_wait_nanos,
+        Some(timing.arrival_to_product.duration.nanos())
+    );
+    assert_eq!(
+        candidate.latency.preprocessing_nanos,
+        Some(timing.preprocessing_compute.duration.nanos())
+    );
+    assert_eq!(
+        candidate.latency.queue_nanos,
+        Some(timing.adapter_handoff.duration.nanos())
+    );
+    assert_eq!(
+        candidate.latency.compute_nanos,
+        Some(timing.adapter_compute.duration.nanos())
+    );
 
     // Every stage the samples passed through is named, not just the composed
     // pipeline. A consumer comparing two runs needs to know which stage
@@ -535,6 +591,20 @@ fn a_pick_names_the_candidate_it_refines_and_claims_no_more_than_it_can()
         assert_eq!(pick.state, PickState::Refined);
         // The refinement wait is observation, not compute, and it is reported.
         assert!(pick.refinement_wait_nanos.is_some_and(|wait| wait > 0));
+        let timing = pick.timing.as_ref().ok_or("pick timing absent")?;
+        timing.validate()?;
+        assert_eq!(
+            pick.refinement_wait_nanos,
+            Some(timing.refinement_observation_wait.nanos())
+        );
+        assert_eq!(
+            timing.station_processing.adapter_compute.completed_at,
+            timing.station_processing.arrival_to_product.completed_at
+        );
+        assert!(
+            timing.station_processing.utc.product_created_at
+                >= timing.station_processing.utc.preprocessing_completed_at
+        );
         // An indeterminate family may not carry a detailed code; this path
         // never emits one either way.
         assert_eq!(pick.detailed_phase, None);

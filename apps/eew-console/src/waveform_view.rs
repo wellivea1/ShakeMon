@@ -9,7 +9,7 @@
 //! Everything drawn here came from a backend viewport. The console does not
 //! resample, interpolate across a gap, or convert units — it draws what it was
 //! sent, at the resolution it asked for, and says what that was. Candidate and
-//! pick marks are placed only on exact schema-2 contributing-source identities;
+//! pick marks are placed only on exact current-schema contributing-source identities;
 //! no station, suffix, component, or display-order inference is permitted.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,7 +130,7 @@ pub enum MarkerKind {
 /// One station product projected onto one explicitly contributing channel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaveformMarker {
-    /// Exact canonical source copied from candidate schema 2.
+    /// Exact canonical source copied from the current candidate schema.
     pub canonical_source: String,
     /// Retained evidence time: first crossing or pick onset.
     pub evidence_unix_nanos: i64,
@@ -199,7 +199,7 @@ impl MarkerProjection {
     }
 }
 
-/// Projects current detections and picks onto exact schema-2 contributor
+/// Projects current detections and picks onto exact current-schema contributor
 /// identities.
 ///
 /// No fallback uses `canonical_source`, component suffixes, station identity,
@@ -1050,7 +1050,7 @@ mod tests {
     };
     use crate::projection::StationProduct;
     use eew_backend::{EnvelopeColumn, GapSpan, Reduction, Representation, WaveformViewport};
-    use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+    use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
     use eew_products::{
         detection::{
             CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DETECTION_CANDIDATE_SCHEMA_V1,
@@ -1060,6 +1060,10 @@ mod tests {
         phase_pick::{
             ComponentEvidence, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily, PhasePick,
             PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
+        },
+        timing::{
+            PickProcessingTiming, StationMonotonicBoundaries, StationProcessingTiming,
+            StationUtcBoundaries,
         },
     };
     use eew_protocol::{Lifecycle, OpaqueId, ProtocolTimestamp, Revision};
@@ -1147,6 +1151,7 @@ mod tests {
     }
 
     fn candidate() -> DetectionCandidate {
+        let timing = station_timing();
         DetectionCandidate {
             schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
             candidate_id: "candidate.exact".to_owned(),
@@ -1193,7 +1198,13 @@ mod tests {
                 reset_reasons: vec!["fixture_start".to_owned()],
                 source_reference: None,
             },
-            latency: CandidateLatency::default(),
+            latency: CandidateLatency {
+                observation_wait_nanos: Some(timing.arrival_to_product.duration.nanos()),
+                preprocessing_nanos: Some(timing.preprocessing_compute.duration.nanos()),
+                queue_nanos: Some(timing.adapter_handoff.duration.nanos()),
+                compute_nanos: Some(timing.adapter_compute.duration.nanos()),
+            },
+            timing: Some(timing),
             declares_event: false,
             experimental: true,
             warning_capability: false,
@@ -1242,9 +1253,31 @@ mod tests {
             state: PickState::Refined,
             state_reason: None,
             refinement_wait_nanos: Some(100_000_000),
+            timing: Some(PickProcessingTiming::new(
+                station_timing(),
+                DurationNanos::from_nanos(100_000_000),
+            )),
             experimental: true,
             warning_capability: false,
         }
+    }
+
+    fn station_timing() -> StationProcessingTiming {
+        StationProcessingTiming::from_boundaries(
+            StationUtcBoundaries {
+                preprocessing_started_at: utc(400_000_000),
+                preprocessing_completed_at: utc(500_000_000),
+                product_created_at: utc(600_000_000),
+            },
+            StationMonotonicBoundaries {
+                first_observed_at: MonotonicTimestamp::from_nanos(0),
+                preprocessing_started_at: MonotonicTimestamp::from_nanos(400_000_000),
+                preprocessing_completed_at: MonotonicTimestamp::from_nanos(500_000_000),
+                adapter_started_at: MonotonicTimestamp::from_nanos(550_000_000),
+                product_created_at: MonotonicTimestamp::from_nanos(600_000_000),
+            },
+        )
+        .expect("coherent fixture timing")
     }
 
     fn exact_projection() -> MarkerProjection {
@@ -1359,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn only_schema_two_exact_contributors_receive_candidate_and_pick_markers() {
+    fn only_current_schema_exact_contributors_receive_candidate_and_pick_markers() {
         let projection = exact_projection();
         let sources: Vec<_> = projection
             .markers
@@ -1464,6 +1497,7 @@ mod tests {
         legacy.schema_version = DETECTION_CANDIDATE_SCHEMA_V1.to_owned();
         legacy.stream.contributing_sources.clear();
         legacy.detector.threshold_basis = None;
+        legacy.timing = None;
         let detection = station_product("detection.legacy", 600_000_000, legacy);
         let linked_pick = station_product("pick.linked", 700_000_000, pick());
         let legacy_projection = project_markers(&[detection], &[linked_pick]);
@@ -1497,6 +1531,7 @@ mod tests {
         legacy_pick.schema_version = eew_products::phase_pick::PHASE_PICK_SCHEMA_V1.to_owned();
         legacy_pick.picker.threshold_basis = None;
         legacy_pick.picker.refiner = None;
+        legacy_pick.timing = None;
         let legacy_pick = station_product("pick.legacy", 700_000_000, legacy_pick);
         let projection = project_markers(&[detection], &[legacy_pick]);
         assert_eq!(projection.markers.len(), 4);

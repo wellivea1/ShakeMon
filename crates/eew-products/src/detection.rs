@@ -8,11 +8,15 @@
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 
+use crate::timing::{StationProcessingTiming, StationTimingError};
+
 /// The immutable first released candidate contract.
 pub const DETECTION_CANDIDATE_SCHEMA_V1: &str = "eew.detection-candidate/1";
-/// The current contract. Version 2 adds explicit threshold basis and the exact
-/// contributing sources of a composed station representation.
-pub const DETECTION_CANDIDATE_SCHEMA: &str = "eew.detection-candidate/2";
+/// The immutable second candidate contract. Version 2 added explicit threshold
+/// basis and the exact sources of a composed station representation.
+pub const DETECTION_CANDIDATE_SCHEMA_V2: &str = "eew.detection-candidate/2";
+/// The current contract. Version 3 adds a disjoint station-processing timeline.
+pub const DETECTION_CANDIDATE_SCHEMA: &str = "eew.detection-candidate/3";
 
 /// How a threshold set was selected.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -56,7 +60,11 @@ pub struct DetectorIdentity {
     pub threshold_basis: Option<ThresholdBasis>,
 }
 
-/// Separate observation and processing latency components.
+/// Legacy scalar timing retained for schema compatibility.
+///
+/// `observation_wait_nanos` was historically a nested arrival-to-frame total,
+/// not an observation-only interval. Schema 3 binds it to arrival-to-product;
+/// consumers must use [`StationProcessingTiming`] for disjoint arithmetic.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct CandidateLatency {
     pub observation_wait_nanos: Option<u64>,
@@ -130,6 +138,10 @@ pub struct DetectionCandidate {
     pub condition: InputCondition,
     pub lineage: InputLineage,
     pub latency: CandidateLatency,
+    /// Authoritative disjoint timing. Absent only in released schema 1 and 2
+    /// payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<StationProcessingTiming>,
     /// Always false: a candidate cannot declare an event.
     pub declares_event: bool,
     pub experimental: bool,
@@ -145,19 +157,65 @@ impl DetectionCandidate {
     /// contradictory.
     pub fn validate(&self) -> Result<(), CandidateError> {
         match self.schema_version.as_str() {
-            DETECTION_CANDIDATE_SCHEMA_V1 => {}
-            DETECTION_CANDIDATE_SCHEMA => {
+            DETECTION_CANDIDATE_SCHEMA_V1 => {
+                if self.timing.is_some() {
+                    return Err(CandidateError::TimingOnLegacySchema);
+                }
+            }
+            DETECTION_CANDIDATE_SCHEMA_V2 | DETECTION_CANDIDATE_SCHEMA => {
                 if self.detector.threshold_basis.is_none() {
                     return Err(CandidateError::MissingThresholdBasis);
                 }
                 if self.stream.contributing_sources.is_empty() {
                     return Err(CandidateError::MissingContributingSources);
                 }
+                if self.schema_version == DETECTION_CANDIDATE_SCHEMA_V2 && self.timing.is_some() {
+                    return Err(CandidateError::TimingOnLegacySchema);
+                }
             }
             _ => {
                 return Err(CandidateError::UnsupportedSchema {
                     observed: self.schema_version.clone(),
                 });
+            }
+        }
+        if self.schema_version == DETECTION_CANDIDATE_SCHEMA {
+            let timing = self.timing.as_ref().ok_or(CandidateError::MissingTiming)?;
+            timing.validate()?;
+            if self.created_at_utc != timing.utc.product_created_at
+                || self.created_at_monotonic != timing.adapter_compute.completed_at
+            {
+                return Err(CandidateError::CreationBoundaryMismatch);
+            }
+            for (field, observed, expected) in [
+                (
+                    "observation_wait_nanos",
+                    self.latency.observation_wait_nanos,
+                    timing.arrival_to_product.duration.nanos(),
+                ),
+                (
+                    "preprocessing_nanos",
+                    self.latency.preprocessing_nanos,
+                    timing.preprocessing_compute.duration.nanos(),
+                ),
+                (
+                    "queue_nanos",
+                    self.latency.queue_nanos,
+                    timing.adapter_handoff.duration.nanos(),
+                ),
+                (
+                    "compute_nanos",
+                    self.latency.compute_nanos,
+                    timing.adapter_compute.duration.nanos(),
+                ),
+            ] {
+                if observed != Some(expected) {
+                    return Err(CandidateError::LegacyTimingMismatch {
+                        field,
+                        observed,
+                        expected,
+                    });
+                }
             }
         }
         if self.declares_event || self.warning_capability {
@@ -202,6 +260,20 @@ pub enum CandidateError {
     MissingThresholdBasis,
     #[error("the current candidate schema requires exact contributing sources")]
     MissingContributingSources,
+    #[error("the current candidate schema requires disjoint station timing")]
+    MissingTiming,
+    #[error("station timing requires candidate schema 3")]
+    TimingOnLegacySchema,
+    #[error("candidate creation timestamps do not match completed station timing")]
+    CreationBoundaryMismatch,
+    #[error("legacy candidate timing field {field} is {observed:?}, expected {expected} ns")]
+    LegacyTimingMismatch {
+        field: &'static str,
+        observed: Option<u64>,
+        expected: u64,
+    },
+    #[error(transparent)]
+    InvalidTiming(#[from] StationTimingError),
     #[error("a candidate may not declare an event or a warning capability")]
     DeclaresMoreThanACandidate,
     #[error("the latest sample precedes the first")]
