@@ -12,6 +12,7 @@ gate-a-stage-two = [
   "obspy==1.5.0",
   "scipy==1.18.0",
 ]
+stationxml-xsd = ["lxml==6.1.2"]
 
 [project.scripts]
 eew-reference-scenario = "eew_reference.cli:main"
@@ -22,6 +23,7 @@ eew-gate-a-record-reference-fixture = "eew_reference.gate_a_record_reference:pub
 eew-gate-a-record-target-reference = "eew_reference.gate_a_target_reference:main"
 eew-gate-a-record-target-reference-audit = "eew_reference.gate_a_target_reference_audit:main"
 eew-gate-a-contract-audit = "eew_reference.gate_a_contract_audit:main"
+eew-stationxml-xsd-reference = "eew_reference.stationxml_xsd_reference:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -59,6 +61,8 @@ ignore = ["D203", "D213"]
 "src/eew_reference/gate_a_target_reference.py" = ["ANN401"]
 # The public audit uses dynamic machine-report and synthetic evalresp boundaries.
 "src/eew_reference/gate_a_target_reference_audit.py" = ["ANN401"]
+# lxml's extension types are intentionally kept behind a bounded offline API.
+"src/eew_reference/stationxml_xsd_reference.py" = ["ANN401"]
 # The viewer embeds self-contained JavaScript/HTML. Its line layout and en-dash
 # typography belong to that output language rather than Python source style.
 "src/eew_reference/viewer.py" = ["E501", "RUF001"]

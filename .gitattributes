@@ -16,9 +16,11 @@
 /.gitignore text eol=lf
 /fuzz/Cargo.lock text eol=lf
 /Cargo.lock text eol=lf
+/research/eew-reference/uv.lock text eol=lf
 /LICENSE text eol=lf
 /NOTICE text eol=lf
 /tests/fixtures/inventory-compare/** text eol=lf
+/tests/fixtures/stationxml-xsd-reference/** text eol=lf
 /tests/fixtures/france-fdsn-metadata/** binary
 /tests/fixtures/provider-audit/** binary
 /fuzz/corpus/** binary
