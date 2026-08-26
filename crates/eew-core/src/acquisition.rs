@@ -21,6 +21,7 @@ use tokio::{
 use crate::{
     CaptureCapacityState, CaptureRunPreflight, CaptureRunSafetyError, CaptureRunStopReason,
     CaptureStorageObservation, Clock, ClockError, PipelineClient, PipelineError,
+    SingleUnresolvedCaptureTeeIngress, SingleUnresolvedCaptureTeeIngressError,
     ValidatedCaptureRunPolicy, ValidatedSeedLinkProvider,
     capture_run::{CaptureRunGuard, CaptureStorageCheck},
 };
@@ -338,6 +339,33 @@ pub enum AcquisitionError {
     Transport(#[from] SeedLinkTransportError),
     #[error(transparent)]
     Pipeline(#[from] PipelineError),
+    #[error(transparent)]
+    CaptureTeeIngress(#[from] SingleUnresolvedCaptureTeeIngressError),
+}
+
+trait AcquisitionCaptureSink {
+    async fn capture_record(
+        &mut self,
+        record: RawTransportRecord,
+    ) -> Result<CaptureReceipt, AcquisitionError>;
+}
+
+impl AcquisitionCaptureSink for PipelineClient {
+    async fn capture_record(
+        &mut self,
+        record: RawTransportRecord,
+    ) -> Result<CaptureReceipt, AcquisitionError> {
+        Ok(self.submit(record).await?)
+    }
+}
+
+impl AcquisitionCaptureSink for SingleUnresolvedCaptureTeeIngress {
+    async fn capture_record(
+        &mut self,
+        record: RawTransportRecord,
+    ) -> Result<CaptureReceipt, AcquisitionError> {
+        Ok(self.capture_receipt(record).await?)
+    }
 }
 
 enum SessionEnd {
@@ -546,6 +574,7 @@ where
     let mut sequences = SequenceTracker::new(profile.session().protocol(), 1)?;
     let mut reconnect = ReconnectSchedule::new(profile.reconnect());
     let mut connection_attempt = 0_u64;
+    let mut capture_sink = pipeline.clone();
 
     loop {
         if shutdown_requested(&shutdown) {
@@ -640,7 +669,7 @@ where
         let captured_before = summary.captured_frames;
         let end = capture_session(
             profile,
-            pipeline,
+            &mut capture_sink,
             clock,
             limit,
             &session_id,
@@ -754,9 +783,9 @@ fn finish_from_session_end(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn capture_session<S, F>(
+async fn capture_session<S, F, C>(
     profile: &ValidatedSeedLinkProvider,
-    pipeline: &PipelineClient,
+    capture_sink: &mut C,
     clock: &dyn Clock,
     limit: SeedLinkCaptureLimit,
     session_id: &TransportSessionId,
@@ -772,6 +801,7 @@ async fn capture_session<S, F>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut(&SeedLinkCaptureEvent),
+    C: AcquisitionCaptureSink,
 {
     let station_id = format!(
         "{}_{}",
@@ -885,11 +915,11 @@ where
             ),
             frame.raw_bytes().to_vec(),
         )?;
-        let capture = match pipeline.submit(record).await {
+        let capture = match capture_sink.capture_record(record).await {
             Ok(receipt) => receipt,
             Err(error) => {
                 *sequences = tracker_before;
-                return Err(error.into());
+                return Err(error);
             }
         };
         let cursor = sequences
@@ -1126,8 +1156,9 @@ mod tests {
     };
 
     use eew_capture::{
-        CaptureError, CaptureStorageMonitor, CaptureStorageSnapshot, FilesystemCaptureStorage,
-        verify_capture_directory,
+        CaptureError, CaptureRunLedgerBounds, CaptureRunLedgerRegistration, CaptureStorage,
+        CaptureStorageIdentity, CaptureStorageMonitor, CaptureStorageSnapshot,
+        FilesystemCaptureStorage, verify_capture_directory,
     };
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
     use eew_ingest::{FrameError, SeedLinkProtocol, negotiate_seedlink_stream};
@@ -1136,7 +1167,9 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 
     use crate::{
-        AppConfig, ConfigValidationContext, GroundworkPipeline, ManualClock, ValidatedConfig,
+        AppConfig, ConfigValidationContext, ExactPriorityCaptureVerifier, GroundworkPipeline,
+        ManualClock, PriorityCaptureVerificationFailure, PriorityCaptureVerifier,
+        SingleUnresolvedCaptureTeeIngress, SingleUnresolvedCaptureTeeIngressError, ValidatedConfig,
     };
 
     use super::*;
@@ -1213,6 +1246,65 @@ mod tests {
         let summary =
             SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
         Ok((guard, CaptureRunTimers::new(policy), summary))
+    }
+
+    fn tee_registration(
+        run_id: &str,
+        config: &ValidatedConfig,
+    ) -> Result<CaptureRunLedgerRegistration, Box<dyn Error>> {
+        let policy = *config
+            .capture_run_policy()
+            .ok_or("capture run policy missing")?;
+        Ok(CaptureRunLedgerRegistration::new(
+            run_id,
+            EvidenceClass::ComponentOnly,
+            CaptureRunLedgerBounds::new(policy.max_records(), 1, 1, 1, 1_000, 2_000)?,
+        )?)
+    }
+
+    struct FailingPriorityVerifier;
+
+    impl PriorityCaptureVerifier for FailingPriorityVerifier {
+        fn verify(
+            &self,
+            _record: &RawTransportRecord,
+            _admitted: &eew_capture::CaptureRecordFingerprint,
+        ) -> Result<eew_capture::CaptureRecordFingerprint, PriorityCaptureVerificationFailure>
+        {
+            match PriorityCaptureVerificationFailure::new("fixture_failure") {
+                Ok(failure) => Err(failure),
+                Err(_) => unreachable!("static verifier category must be valid"),
+            }
+        }
+    }
+
+    struct FailingWriteStorage {
+        inner: FilesystemCaptureStorage,
+    }
+
+    impl CaptureStorage for FailingWriteStorage {
+        fn storage_identity(&self) -> Option<CaptureStorageIdentity> {
+            self.inner.storage_identity()
+        }
+
+        fn write_immutable(&self, _file_name: &str, _bytes: &[u8]) -> Result<(), CaptureError> {
+            Err(CaptureError::StorageFailure {
+                operation: "fixture_write",
+                message: "injected persistence failure".to_owned(),
+            })
+        }
+
+        fn read(&self, file_name: &str) -> Result<Vec<u8>, CaptureError> {
+            self.inner.read(file_name)
+        }
+
+        fn read_optional(&self, file_name: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+            self.inner.read_optional(file_name)
+        }
+
+        fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+            self.inner.list_file_names()
+        }
     }
 
     struct ScriptedMonitor {
@@ -1429,6 +1521,337 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tee_composition_advances_resume_and_event_only_after_durable_success()
+    -> Result<(), Box<dyn Error>> {
+        let capture_dir = TempDir::new()?;
+        let ledger_dir = TempDir::new()?;
+        let config = validated_config(capture_dir.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let payload = valid_miniseed_v3()?;
+        let exact_frame = v4_frame(10, &payload)?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(capture_dir.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
+        let mut ingress = SingleUnresolvedCaptureTeeIngress::start(
+            storage.clone(),
+            Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?),
+            tee_registration("acquisition-tee-success", &config)?,
+            Arc::new(ExactPriorityCaptureVerifier),
+        )?;
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let mut events = Vec::new();
+        let end = capture_session(
+            profile,
+            &mut ingress,
+            &clock()?,
+            SeedLinkCaptureLimit::frames(1)?,
+            &TransportSessionId::new("fixture-tee-success")?,
+            &mut session,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut |event| events.push(event.clone()),
+        )
+        .await?;
+        assert!(matches!(end, SessionEnd::FrameLimit));
+        assert_eq!(summary.captured_frames, 1);
+        assert_eq!(summary.durable_resume_sequence, Some(10));
+        assert_eq!(resume.cursor(profile.station_key()), Some(10));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, SeedLinkCaptureEvent::Captured { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 1);
+
+        let tee = ingress.shutdown().await?;
+        assert_eq!(tee.admitted_records, 1);
+        assert_eq!(tee.resolved_records, 1);
+        assert_eq!(tee.acquisition_committed_records, 1);
+        assert!(tee.normal_final_verified);
+        assert!(tee.capture_cross_check_passed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tee_priority_loss_keeps_raw_but_rolls_back_sequence_resume_and_event()
+    -> Result<(), Box<dyn Error>> {
+        let capture_dir = TempDir::new()?;
+        let ledger_dir = TempDir::new()?;
+        let config = validated_config(capture_dir.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let exact_frame = v4_frame(10, &valid_miniseed_v3()?)?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(capture_dir.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
+        let mut ingress = SingleUnresolvedCaptureTeeIngress::start(
+            storage.clone(),
+            Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?),
+            tee_registration("acquisition-tee-priority-loss", &config)?,
+            Arc::new(FailingPriorityVerifier),
+        )?;
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let mut events = Vec::new();
+        let result = capture_session(
+            profile,
+            &mut ingress,
+            &clock()?,
+            SeedLinkCaptureLimit::frames(1)?,
+            &TransportSessionId::new("fixture-tee-priority-loss")?,
+            &mut session,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut |event| events.push(event.clone()),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(AcquisitionError::CaptureTeeIngress(
+                SingleUnresolvedCaptureTeeIngressError::BranchLoss(_)
+            ))
+        ));
+        assert!(resume.is_empty());
+        assert_eq!(sequences.highest_seen("FR_ABJF"), None);
+        assert_eq!(summary.captured_frames, 0);
+        assert_eq!(summary.captured_original_payload_bytes, 0);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SeedLinkCaptureEvent::Captured { .. }))
+        );
+        assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 1);
+
+        let tee = ingress.shutdown().await?;
+        assert_eq!(tee.acquisition_committed_records, 0);
+        assert_eq!(tee.branch_loss_records, 1);
+        assert_eq!(tee.raw_only_retained_records, 1);
+        assert_eq!(tee.persistence_persisted_records, 1);
+        assert!(tee.capture_cross_check_passed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tee_persistence_loss_rolls_back_without_raw_or_captured_event()
+    -> Result<(), Box<dyn Error>> {
+        let capture_dir = TempDir::new()?;
+        let ledger_dir = TempDir::new()?;
+        let config = validated_config(capture_dir.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let exact_frame = v4_frame(10, &valid_miniseed_v3()?)?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(capture_dir.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
+        let failing_storage: Arc<dyn CaptureStorage> = Arc::new(FailingWriteStorage {
+            inner: FilesystemCaptureStorage::new(capture_dir.path())?,
+        });
+        let mut ingress = SingleUnresolvedCaptureTeeIngress::start(
+            failing_storage,
+            Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?),
+            tee_registration("acquisition-tee-persistence-loss", &config)?,
+            Arc::new(ExactPriorityCaptureVerifier),
+        )?;
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let mut events = Vec::new();
+        let result = capture_session(
+            profile,
+            &mut ingress,
+            &clock()?,
+            SeedLinkCaptureLimit::frames(1)?,
+            &TransportSessionId::new("fixture-tee-persistence-loss")?,
+            &mut session,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut |event| events.push(event.clone()),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(AcquisitionError::CaptureTeeIngress(
+                SingleUnresolvedCaptureTeeIngressError::BranchLoss(_)
+            ))
+        ));
+        assert!(resume.is_empty());
+        assert_eq!(sequences.highest_seen("FR_ABJF"), None);
+        assert_eq!(summary.captured_frames, 0);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SeedLinkCaptureEvent::Captured { .. }))
+        );
+        assert!(verify_capture_directory(storage.as_ref())?.is_empty());
+
+        let tee = ingress.shutdown().await?;
+        assert_eq!(tee.acquisition_committed_records, 0);
+        assert_eq!(tee.branch_loss_records, 1);
+        assert_eq!(tee.persistence_persisted_records, 0);
+        assert_eq!(tee.capture_cross_check.verified_capture_records, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tee_overlap_skip_creates_no_second_durable_admission() -> Result<(), Box<dyn Error>> {
+        let capture_dir = TempDir::new()?;
+        let ledger_dir = TempDir::new()?;
+        let config = validated_config(capture_dir.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let payload = valid_miniseed_v3()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(capture_dir.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
+        let mut ingress = SingleUnresolvedCaptureTeeIngress::start(
+            storage.clone(),
+            Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?),
+            tee_registration("acquisition-tee-overlap", &config)?,
+            Arc::new(ExactPriorityCaptureVerifier),
+        )?;
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let mut events = Vec::new();
+
+        let mut first = session(profile, &resume, "DATA", vec![v4_frame(10, &payload)?]).await?;
+        let first_end = capture_session(
+            profile,
+            &mut ingress,
+            &clock()?,
+            SeedLinkCaptureLimit::continuous(),
+            &TransportSessionId::new("fixture-tee-overlap-1")?,
+            &mut first,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut |event| events.push(event.clone()),
+        )
+        .await?;
+        assert!(matches!(first_end, SessionEnd::Transport(_)));
+
+        let mut second =
+            session(profile, &resume, "DATA 10", vec![v4_frame(10, &payload)?]).await?;
+        let second_end = capture_session(
+            profile,
+            &mut ingress,
+            &clock()?,
+            SeedLinkCaptureLimit::continuous(),
+            &TransportSessionId::new("fixture-tee-overlap-2")?,
+            &mut second,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut |event| events.push(event.clone()),
+        )
+        .await?;
+        assert!(matches!(second_end, SessionEnd::Transport(_)));
+        assert_eq!(summary.captured_frames, 1);
+        assert_eq!(summary.skipped_overlaps, 1);
+        assert_eq!(resume.cursor(profile.station_key()), Some(10));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, SeedLinkCaptureEvent::Captured { .. }))
+                .count(),
+            1
+        );
+
+        let tee = ingress.shutdown().await?;
+        assert_eq!(tee.admitted_records, 1);
+        assert_eq!(tee.resolved_records, 1);
+        assert_eq!(tee.acquisition_committed_records, 1);
+        assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tee_prewrite_capacity_stop_creates_no_admission_or_capture()
+    -> Result<(), Box<dyn Error>> {
+        let capture_dir = TempDir::new()?;
+        let ledger_dir = TempDir::new()?;
+        let config = validated_config(capture_dir.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let policy = *config.capture_run_policy().ok_or("policy missing")?;
+        let exact_frame = v4_frame(77, &valid_miniseed_v3()?)?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(capture_dir.path())?);
+        let (mut guard, mut timers, mut summary) = scripted_capture_state(
+            &config,
+            vec![
+                CaptureStorageSnapshot::new(policy.required_start_available_bytes(), 0, 0, 0, 0),
+                CaptureStorageSnapshot::new(policy.stop_free_bytes(), 0, 0, 0, 0),
+            ],
+        )?;
+        let mut ingress = SingleUnresolvedCaptureTeeIngress::start(
+            storage.clone(),
+            Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?),
+            tee_registration("acquisition-tee-capacity-stop", &config)?,
+            Arc::new(ExactPriorityCaptureVerifier),
+        )?;
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let mut events = Vec::new();
+        let end = capture_session(
+            profile,
+            &mut ingress,
+            &clock()?,
+            SeedLinkCaptureLimit::continuous(),
+            &TransportSessionId::new("fixture-tee-capacity-stop")?,
+            &mut session,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut |event| events.push(event.clone()),
+        )
+        .await?;
+        assert!(matches!(
+            end,
+            SessionEnd::RunSafety(CaptureRunStopReason::CapacityThreshold)
+        ));
+        assert!(resume.is_empty());
+        assert_eq!(summary.captured_frames, 0);
+        assert_eq!(summary.excluded_frames, 1);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SeedLinkCaptureEvent::Captured { .. }))
+        );
+        assert!(verify_capture_directory(storage.as_ref())?.is_empty());
+
+        let tee = ingress.shutdown().await?;
+        assert_eq!(tee.admitted_records, 0);
+        assert_eq!(tee.resolved_records, 0);
+        assert_eq!(tee.acquisition_committed_records, 0);
+        assert!(tee.normal_final_verified);
+        assert!(tee.capture_cross_check_passed);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn configured_frame_is_persisted_read_back_then_age_observed()
     -> Result<(), Box<dyn Error>> {
         let directory = TempDir::new()?;
@@ -1439,7 +1862,7 @@ mod tests {
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
         let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let mut session = session(profile, &resume, "DATA", vec![exact_frame.clone()]).await?;
@@ -1448,7 +1871,7 @@ mod tests {
         let mut events = Vec::new();
         let end = capture_session(
             profile,
-            &client,
+            &mut client,
             &clock()?,
             SeedLinkCaptureLimit::frames(1)?,
             &session_id,
@@ -1496,7 +1919,7 @@ mod tests {
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
         let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let mut session = session(profile, &resume, "DATA", Vec::new()).await?;
@@ -1504,7 +1927,7 @@ mod tests {
         let mut events = Vec::new();
         let end = capture_session(
             profile,
-            &client,
+            &mut client,
             &clock()?,
             SeedLinkCaptureLimit::frames(1)?,
             &TransportSessionId::new("fixture-disconnect")?,
@@ -1537,7 +1960,7 @@ mod tests {
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
         let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let mut malformed = vec![0_u8; 17];
@@ -1548,7 +1971,7 @@ mod tests {
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let end = capture_session(
             profile,
-            &client,
+            &mut client,
             &clock()?,
             SeedLinkCaptureLimit::frames(1)?,
             &TransportSessionId::new("fixture-malformed")?,
@@ -1584,7 +2007,7 @@ mod tests {
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
         let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let mut session = session(
@@ -1597,7 +2020,7 @@ mod tests {
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let end = capture_session(
             profile,
-            &client,
+            &mut client,
             &clock()?,
             SeedLinkCaptureLimit::frames(2)?,
             &TransportSessionId::new("fixture-reset")?,
@@ -1635,7 +2058,7 @@ mod tests {
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
         let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let (mut session, release_sender, server_task) = holding_session(profile, &resume).await?;
@@ -1646,7 +2069,7 @@ mod tests {
             let mut observer = ignore_capture_event;
             let capture = capture_session(
                 profile,
-                &client,
+                &mut client,
                 &capture_clock,
                 SeedLinkCaptureLimit::continuous(),
                 &session_id,
@@ -1688,7 +2111,7 @@ mod tests {
             ],
         )?;
         let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let (mut session, release_sender, server_task) = holding_session(profile, &resume).await?;
@@ -1700,7 +2123,7 @@ mod tests {
             let mut observer = |event: &SeedLinkCaptureEvent| events.push(event.clone());
             let capture = capture_session(
                 profile,
-                &client,
+                &mut client,
                 &capture_clock,
                 SeedLinkCaptureLimit::continuous(),
                 &session_id,
@@ -1754,7 +2177,7 @@ mod tests {
             ],
         )?;
         let pipeline = GroundworkPipeline::start(storage.clone(), 2, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let mut session = session(profile, &resume, "DATA", vec![exact_frame.clone()]).await?;
@@ -1763,7 +2186,7 @@ mod tests {
         let mut events = Vec::new();
         let end = capture_session(
             profile,
-            &client,
+            &mut client,
             &clock()?,
             SeedLinkCaptureLimit::continuous(),
             &session_id,
@@ -1811,7 +2234,7 @@ mod tests {
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
         let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
-        let client = pipeline.client();
+        let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
@@ -1820,7 +2243,7 @@ mod tests {
         let mut first = session(profile, &resume, "DATA", vec![v4_frame(10, &payload)?]).await?;
         let first_end = capture_session(
             profile,
-            &client,
+            &mut client,
             &clock()?,
             SeedLinkCaptureLimit::continuous(),
             &TransportSessionId::new("fixture-resume-1")?,
@@ -1846,7 +2269,7 @@ mod tests {
         .await?;
         let second_end = capture_session(
             profile,
-            &client,
+            &mut client,
             &clock()?,
             SeedLinkCaptureLimit::frames(2)?,
             &TransportSessionId::new("fixture-resume-2")?,

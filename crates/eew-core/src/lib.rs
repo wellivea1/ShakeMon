@@ -11,6 +11,7 @@ mod archive_replay_tests;
 mod bounded_response_equalizer;
 mod capture_run;
 mod capture_tee;
+mod capture_tee_ingress;
 mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
@@ -97,6 +98,11 @@ pub use capture_tee::{
     CaptureTeeAdmission, CaptureTeeCompletion, CaptureTeeError, CaptureTeeOfferDisposition,
     CaptureTeePipeline, CaptureTeeShutdown, ExactPriorityCaptureVerifier,
     PriorityCaptureVerificationFailure, PriorityCaptureVerifier,
+};
+pub use capture_tee_ingress::{
+    CaptureTeeBranchLoss, SINGLE_UNRESOLVED_CAPTURE_TEE_SHUTDOWN_SCHEMA,
+    SingleUnresolvedCaptureTeeIngress, SingleUnresolvedCaptureTeeIngressError,
+    SingleUnresolvedCaptureTeeShutdown,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,
