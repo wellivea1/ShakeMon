@@ -9,6 +9,7 @@ mod archive_replay;
 #[cfg(test)]
 mod archive_replay_tests;
 mod bounded_response_equalizer;
+mod capture_run;
 mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
@@ -52,8 +53,9 @@ mod stationxml_store;
 mod waveform_health;
 
 pub use acquisition::{
-    AcquisitionError, SeedLinkCaptureEvent, SeedLinkCaptureLimit, SeedLinkCaptureSummary,
-    SeedLinkCaptureTermination, WaveformObservation, run_seedlink_capture,
+    AcquisitionError, CaptureRunPolicySummary, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
+    SeedLinkCaptureRunSafety, SeedLinkCaptureSummary, SeedLinkCaptureTermination,
+    WaveformObservation, run_seedlink_capture,
 };
 pub use archive_ingest::{
     ArchiveCaptureOutcome, ArchiveIngestError, ArchiveOrigin, ArchiveRecordWalker,
@@ -84,6 +86,10 @@ pub use bounded_response_equalizer::{
     FULL_RESPONSE_TARGET_HIGH_PASS_ORDER, FULL_RESPONSE_TARGET_LOW_PASS_ORDER,
     FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES, FULL_RESPONSE_TRANSIENT_SAMPLES,
     FULL_RESPONSE_VALIDATION_POINTS, ResponseRootKind,
+};
+pub use capture_run::{
+    CaptureCapacityState, CaptureRunPreflight, CaptureRunSafetyError, CaptureRunStopReason,
+    CaptureStorageObservation, preflight_capture_run,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,
@@ -140,8 +146,9 @@ pub use components::{
 };
 pub use config::{
     AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
-    MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig, ValidatedLiveStationXmlActivation,
-    ValidatedProvider, ValidatedSeedLinkProvider, find_repository_root,
+    MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureRunPolicy, ValidatedConfig,
+    ValidatedLiveStationXmlActivation, ValidatedProvider, ValidatedSeedLinkProvider,
+    find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,

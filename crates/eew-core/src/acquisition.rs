@@ -1,6 +1,6 @@
-use std::{collections::BTreeMap, process, time::Duration};
+use std::{collections::BTreeMap, future::Future, process, sync::Arc, time::Duration};
 
-use eew_capture::CaptureReceipt;
+use eew_capture::{CaptureReceipt, CaptureStorageMonitor};
 use eew_domain::{
     DomainError, EvidenceClass, RawRecordMetadata, RawTransportRecord, RecordIdentity,
     RecordSequence, TransportSessionId,
@@ -15,19 +15,51 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::watch,
+    time::{Instant, Interval, MissedTickBehavior},
 };
 
-use crate::{Clock, ClockError, PipelineClient, PipelineError, ValidatedSeedLinkProvider};
+use crate::{
+    CaptureCapacityState, CaptureRunPreflight, CaptureRunSafetyError, CaptureRunStopReason,
+    CaptureStorageObservation, Clock, ClockError, PipelineClient, PipelineError,
+    ValidatedCaptureRunPolicy, ValidatedSeedLinkProvider,
+    capture_run::{CaptureRunGuard, CaptureStorageCheck},
+};
 
 const MAX_CAPTURE_COMMAND_FRAMES: u64 = 4_096;
 const MAX_SUMMARY_STREAMS: usize = 256;
+
+/// Validated finite policy and read-only storage monitor for one acquisition run.
+pub struct SeedLinkCaptureRunSafety {
+    policy: ValidatedCaptureRunPolicy,
+    storage_monitor: Arc<dyn CaptureStorageMonitor>,
+}
+
+impl SeedLinkCaptureRunSafety {
+    /// Binds an already validated policy to the exact storage root used by persistence.
+    #[must_use]
+    pub fn new(
+        policy: ValidatedCaptureRunPolicy,
+        storage_monitor: Arc<dyn CaptureStorageMonitor>,
+    ) -> Self {
+        Self {
+            policy,
+            storage_monitor,
+        }
+    }
+
+    /// Registered finite run policy.
+    #[must_use]
+    pub const fn policy(&self) -> ValidatedCaptureRunPolicy {
+        self.policy
+    }
+}
 
 /// A validated continuous or bounded acquisition request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SeedLinkCaptureLimit(Option<u64>);
 
 impl SeedLinkCaptureLimit {
-    /// Runs until explicit shutdown or the finite reconnect budget is exhausted.
+    /// Uses no narrower command-frame limit. The mandatory run policy remains finite.
     #[must_use]
     pub const fn continuous() -> Self {
         Self(None)
@@ -58,6 +90,14 @@ impl SeedLinkCaptureLimit {
 pub enum SeedLinkCaptureTermination {
     /// The configured durable-frame limit was reached.
     FrameLimit,
+    /// The registered maximum durable-record count was reached.
+    RegisteredRecordLimit,
+    /// The registered process-monotonic duration elapsed.
+    DurationLimit,
+    /// The registered total reconnect count was exhausted.
+    ReconnectLimit,
+    /// A registered storage, byte, or file safety stop ended intake.
+    RunSafety,
     /// The caller requested bounded shutdown.
     Shutdown,
 }
@@ -88,6 +128,25 @@ pub enum WaveformObservation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SeedLinkCaptureEvent {
+    /// One preflight, periodic, pre-write, or post-write capacity observation.
+    StorageHealth {
+        phase: &'static str,
+        storage: CaptureStorageObservation,
+        state_changed: bool,
+        stop_reason: Option<CaptureRunStopReason>,
+    },
+    /// A capacity probe failed and continuation became unauthorized.
+    StorageProbeFailure {
+        phase: &'static str,
+        category: &'static str,
+    },
+    /// A complete transport frame was received but deliberately not persisted.
+    ExposureExcluded {
+        session_id: String,
+        wire_sequence: u64,
+        original_payload_bytes: u64,
+        reason: CaptureRunStopReason,
+    },
     /// A configured connection completed security establishment and negotiation.
     Connected {
         connection_attempt: u64,
@@ -127,13 +186,67 @@ pub enum SeedLinkCaptureEvent {
     ReconnectScheduled { attempt: u32, delay_millis: u64 },
 }
 
+/// Exact registered finite-run values copied into every capture summary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CaptureRunPolicySummary {
+    pub max_duration_millis: u64,
+    pub capacity_check_interval_millis: u64,
+    pub max_records: u64,
+    pub max_original_payload_bytes: u64,
+    pub max_finalized_bytes: u64,
+    pub max_temporary_bytes: u64,
+    pub max_file_count: u64,
+    pub max_staging_bytes: u64,
+    pub warning_free_bytes: u64,
+    pub stop_free_bytes: u64,
+    pub reserved_operator_bytes: u64,
+    pub required_start_available_bytes: u64,
+    pub max_reconnects: u32,
+}
+
+impl CaptureRunPolicySummary {
+    fn new(policy: ValidatedCaptureRunPolicy, max_reconnects: u32) -> Self {
+        Self {
+            max_duration_millis: duration_millis(policy.max_duration()),
+            capacity_check_interval_millis: duration_millis(policy.capacity_check_interval()),
+            max_records: policy.max_records(),
+            max_original_payload_bytes: policy.max_original_payload_bytes(),
+            max_finalized_bytes: policy.max_finalized_bytes(),
+            max_temporary_bytes: policy.max_temporary_bytes(),
+            max_file_count: policy.max_file_count(),
+            max_staging_bytes: policy.max_staging_bytes(),
+            warning_free_bytes: policy.warning_free_bytes(),
+            stop_free_bytes: policy.stop_free_bytes(),
+            reserved_operator_bytes: policy.reserved_operator_bytes(),
+            required_start_available_bytes: policy.required_start_available_bytes(),
+            max_reconnects,
+        }
+    }
+}
+
 /// Versioned aggregate from one bounded or cancelled capture run.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SeedLinkCaptureSummary {
     pub schema_version: &'static str,
     pub evidence_class: &'static str,
     pub termination: SeedLinkCaptureTermination,
+    pub stop_reason: Option<CaptureRunStopReason>,
+    pub registered_run_policy: CaptureRunPolicySummary,
+    pub elapsed_millis: u64,
+    pub received_frames: u64,
     pub captured_frames: u64,
+    pub captured_original_payload_bytes: u64,
+    pub excluded_frames: u64,
+    pub excluded_original_payload_bytes: u64,
+    pub unresolved_transport_boundaries: u64,
+    pub capacity_checks: u64,
+    pub capacity_probe_failures: u64,
+    pub minimum_available_bytes: u64,
+    pub storage_warning_observed: bool,
+    pub finalized_bytes: u64,
+    pub temporary_bytes: u64,
+    pub finalized_file_count: u64,
+    pub temporary_file_count: u64,
     pub skipped_overlaps: u64,
     pub sequence_discontinuities: u64,
     pub sequence_resets: u64,
@@ -143,18 +256,41 @@ pub struct SeedLinkCaptureSummary {
     pub durable_resume_sequence: Option<u64>,
     pub latest_data_age_nanos_by_stream: BTreeMap<String, u64>,
     pub summary_stream_capacity_exceeded: u64,
+    pub complete_exposure: bool,
+    pub exposure_qualification: &'static str,
     pub experimental: bool,
     pub warning_capability: bool,
     pub qualification: &'static str,
 }
 
 impl SeedLinkCaptureSummary {
-    fn new() -> Self {
+    fn new(
+        policy: ValidatedCaptureRunPolicy,
+        max_reconnects: u32,
+        preflight: CaptureRunPreflight,
+    ) -> Self {
         Self {
-            schema_version: "eew.seedlink.capture.summary/1",
+            schema_version: "eew.seedlink.capture.summary/2",
             evidence_class: "component_only",
             termination: SeedLinkCaptureTermination::Shutdown,
+            stop_reason: None,
+            registered_run_policy: CaptureRunPolicySummary::new(policy, max_reconnects),
+            elapsed_millis: 0,
+            received_frames: 0,
             captured_frames: 0,
+            captured_original_payload_bytes: 0,
+            excluded_frames: 0,
+            excluded_original_payload_bytes: 0,
+            unresolved_transport_boundaries: 0,
+            capacity_checks: 1,
+            capacity_probe_failures: 0,
+            minimum_available_bytes: preflight.storage.available_bytes,
+            storage_warning_observed: preflight.storage.capacity_state
+                != CaptureCapacityState::Healthy,
+            finalized_bytes: preflight.storage.finalized_bytes,
+            temporary_bytes: preflight.storage.temporary_bytes,
+            finalized_file_count: preflight.storage.finalized_file_count,
+            temporary_file_count: preflight.storage.temporary_file_count,
             skipped_overlaps: 0,
             sequence_discontinuities: 0,
             sequence_resets: 0,
@@ -164,10 +300,22 @@ impl SeedLinkCaptureSummary {
             durable_resume_sequence: None,
             latest_data_age_nanos_by_stream: BTreeMap::new(),
             summary_stream_capacity_exceeded: 0,
+            complete_exposure: false,
+            exposure_qualification: "not claimed: format 1 has no durable ordered loss ledger or priority tee",
             experimental: true,
             warning_capability: false,
             qualification: "raw transport capture evidence only; not scientific or operational qualification",
         }
+    }
+
+    fn record_storage(&mut self, guard: &CaptureRunGuard, check: CaptureStorageCheck) {
+        self.capacity_checks = guard.capacity_checks();
+        self.minimum_available_bytes = guard.minimum_available_bytes();
+        self.storage_warning_observed = guard.warning_observed();
+        self.finalized_bytes = check.observation.finalized_bytes;
+        self.temporary_bytes = check.observation.temporary_bytes;
+        self.finalized_file_count = check.observation.finalized_file_count;
+        self.temporary_file_count = check.observation.temporary_file_count;
     }
 }
 
@@ -176,6 +324,10 @@ impl SeedLinkCaptureSummary {
 pub enum AcquisitionError {
     #[error("bounded capture frame limit must be between 1 and {maximum}, not {actual}")]
     InvalidFrameLimit { actual: u64, maximum: u64 },
+    #[error("capture-run accounting overflowed field `{field}`")]
+    RunAccountingOverflow { field: &'static str },
+    #[error(transparent)]
+    RunSafety(#[from] CaptureRunSafetyError),
     #[error(transparent)]
     Clock(#[from] ClockError),
     #[error(transparent)]
@@ -186,20 +338,183 @@ pub enum AcquisitionError {
     Transport(#[from] SeedLinkTransportError),
     #[error(transparent)]
     Pipeline(#[from] PipelineError),
-    #[error(
-        "SeedLink reconnect budget exhausted after {attempts} attempt(s); last failure category: {last_category}: {last_message}"
-    )]
-    ReconnectExhausted {
-        attempts: u32,
-        last_category: &'static str,
-        last_message: String,
-    },
 }
 
 enum SessionEnd {
     FrameLimit,
+    RegisteredRecordLimit,
+    DurationLimit,
+    ReconnectLimit,
+    RunSafety(CaptureRunStopReason),
     Shutdown,
     Transport(SeedLinkTransportError),
+}
+
+struct CaptureRunTimers {
+    started: Instant,
+    deadline: Instant,
+    capacity_interval: Interval,
+}
+
+impl CaptureRunTimers {
+    fn new(policy: ValidatedCaptureRunPolicy) -> Self {
+        let started = Instant::now();
+        let deadline = started + policy.max_duration();
+        let mut capacity_interval = tokio::time::interval_at(
+            started + policy.capacity_check_interval(),
+            policy.capacity_check_interval(),
+        );
+        capacity_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            started,
+            deadline,
+            capacity_interval,
+        }
+    }
+}
+
+enum GuardedAwait<T> {
+    Completed(T),
+    Shutdown,
+    DurationLimit,
+    RunSafety(CaptureRunStopReason),
+}
+
+async fn await_guarded<T, FutureT, Observe>(
+    future: FutureT,
+    timers: &mut CaptureRunTimers,
+    guard: &mut CaptureRunGuard,
+    summary: &mut SeedLinkCaptureSummary,
+    shutdown: &mut watch::Receiver<bool>,
+    observe: &mut Observe,
+) -> GuardedAwait<T>
+where
+    FutureT: Future<Output = T>,
+    Observe: FnMut(&SeedLinkCaptureEvent),
+{
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || shutdown_requested(shutdown) {
+                    return GuardedAwait::Shutdown;
+                }
+            }
+            () = tokio::time::sleep_until(timers.deadline) => {
+                return GuardedAwait::DurationLimit;
+            }
+            _ = timers.capacity_interval.tick() => {
+                match guard.check_storage(summary.captured_frames) {
+                    Ok(check) => {
+                        if let Some(reason) = record_storage_check(
+                            summary,
+                            guard,
+                            check,
+                            "periodic",
+                            observe,
+                        ) {
+                            return GuardedAwait::RunSafety(reason);
+                        }
+                    }
+                    Err(error) => {
+                        let reason = record_probe_failure(summary, &error, "periodic", observe);
+                        return GuardedAwait::RunSafety(reason);
+                    }
+                }
+            }
+            output = &mut future => return GuardedAwait::Completed(output),
+        }
+    }
+}
+
+fn record_storage_check<Observe>(
+    summary: &mut SeedLinkCaptureSummary,
+    guard: &CaptureRunGuard,
+    check: CaptureStorageCheck,
+    phase: &'static str,
+    observe: &mut Observe,
+) -> Option<CaptureRunStopReason>
+where
+    Observe: FnMut(&SeedLinkCaptureEvent),
+{
+    summary.record_storage(guard, check);
+    if check.state_changed || check.stop_reason.is_some() {
+        observe(&SeedLinkCaptureEvent::StorageHealth {
+            phase,
+            storage: check.observation,
+            state_changed: check.state_changed,
+            stop_reason: check.stop_reason,
+        });
+    }
+    check.stop_reason
+}
+
+fn record_probe_failure<Observe>(
+    summary: &mut SeedLinkCaptureSummary,
+    error: &eew_capture::CaptureError,
+    phase: &'static str,
+    observe: &mut Observe,
+) -> CaptureRunStopReason
+where
+    Observe: FnMut(&SeedLinkCaptureEvent),
+{
+    summary.capacity_checks = summary.capacity_checks.saturating_add(1);
+    summary.capacity_probe_failures = summary.capacity_probe_failures.saturating_add(1);
+    observe(&SeedLinkCaptureEvent::StorageProbeFailure {
+        phase,
+        category: error.category().as_str(),
+    });
+    CaptureRunStopReason::CapacityProbeFailure
+}
+
+fn record_excluded_frame<Observe>(
+    summary: &mut SeedLinkCaptureSummary,
+    session_id: &TransportSessionId,
+    wire_sequence: u64,
+    original_payload_bytes: u64,
+    reason: CaptureRunStopReason,
+    observe: &mut Observe,
+) -> Result<(), AcquisitionError>
+where
+    Observe: FnMut(&SeedLinkCaptureEvent),
+{
+    summary.excluded_frames =
+        summary
+            .excluded_frames
+            .checked_add(1)
+            .ok_or(AcquisitionError::RunAccountingOverflow {
+                field: "excluded_frames",
+            })?;
+    summary.excluded_original_payload_bytes = summary
+        .excluded_original_payload_bytes
+        .checked_add(original_payload_bytes)
+        .ok_or(AcquisitionError::RunAccountingOverflow {
+            field: "excluded_original_payload_bytes",
+        })?;
+    observe(&SeedLinkCaptureEvent::ExposureExcluded {
+        session_id: session_id.as_str().to_owned(),
+        wire_sequence,
+        original_payload_bytes,
+        reason,
+    });
+    Ok(())
+}
+
+fn finish_summary(
+    mut summary: SeedLinkCaptureSummary,
+    termination: SeedLinkCaptureTermination,
+    stop_reason: Option<CaptureRunStopReason>,
+    timers: &CaptureRunTimers,
+    guard: &CaptureRunGuard,
+) -> SeedLinkCaptureSummary {
+    summary.termination = termination;
+    summary.stop_reason = stop_reason;
+    summary.elapsed_millis = duration_millis(timers.started.elapsed());
+    summary.capacity_checks = guard.capacity_checks().max(summary.capacity_checks);
+    summary.minimum_available_bytes = guard.minimum_available_bytes();
+    summary.storage_warning_observed = guard.warning_observed();
+    summary
 }
 
 /// Connects the configured provider and persists exact frames through the shared
@@ -208,6 +523,7 @@ pub async fn run_seedlink_capture<F>(
     profile: &ValidatedSeedLinkProvider,
     pipeline: &PipelineClient,
     clock: &dyn Clock,
+    safety: SeedLinkCaptureRunSafety,
     limit: SeedLinkCaptureLimit,
     mut shutdown: watch::Receiver<bool>,
     mut observe: F,
@@ -215,7 +531,17 @@ pub async fn run_seedlink_capture<F>(
 where
     F: FnMut(&SeedLinkCaptureEvent),
 {
-    let mut summary = SeedLinkCaptureSummary::new();
+    let policy = safety.policy;
+    let (mut guard, preflight) = CaptureRunGuard::start(policy, safety.storage_monitor)?;
+    let mut summary =
+        SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
+    observe(&SeedLinkCaptureEvent::StorageHealth {
+        phase: "preflight",
+        storage: preflight.storage,
+        state_changed: true,
+        stop_reason: None,
+    });
+    let mut timers = CaptureRunTimers::new(policy);
     let mut resume = ResumeState::new(profile.session());
     let mut sequences = SequenceTracker::new(profile.session().protocol(), 1)?;
     let mut reconnect = ReconnectSchedule::new(profile.reconnect());
@@ -223,18 +549,54 @@ where
 
     loop {
         if shutdown_requested(&shutdown) {
-            return Ok(summary);
+            return Ok(finish_summary(
+                summary,
+                SeedLinkCaptureTermination::Shutdown,
+                None,
+                &timers,
+                &guard,
+            ));
         }
         connection_attempt = connection_attempt.saturating_add(1);
         let session_id = new_session_id(clock, connection_attempt)?;
-        let connection = tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || shutdown_requested(&shutdown) {
-                    return Ok(summary);
-                }
-                continue;
+        let connection = match await_guarded(
+            connect_seedlink(profile.session(), &resume),
+            &mut timers,
+            &mut guard,
+            &mut summary,
+            &mut shutdown,
+            &mut observe,
+        )
+        .await
+        {
+            GuardedAwait::Completed(result) => result,
+            GuardedAwait::Shutdown => {
+                return Ok(finish_summary(
+                    summary,
+                    SeedLinkCaptureTermination::Shutdown,
+                    None,
+                    &timers,
+                    &guard,
+                ));
             }
-            result = connect_seedlink(profile.session(), &resume) => result,
+            GuardedAwait::DurationLimit => {
+                return Ok(finish_summary(
+                    summary,
+                    SeedLinkCaptureTermination::DurationLimit,
+                    None,
+                    &timers,
+                    &guard,
+                ));
+            }
+            GuardedAwait::RunSafety(reason) => {
+                return Ok(finish_summary(
+                    summary,
+                    SeedLinkCaptureTermination::RunSafety,
+                    Some(reason),
+                    &timers,
+                    &guard,
+                ));
+            }
         };
 
         let mut session = match connection {
@@ -251,21 +613,26 @@ where
                 session
             }
             Err(error) => {
-                let end = record_transport_failure(
+                record_transport_failure(
                     &mut summary,
                     &mut observe,
                     connection_attempt,
                     None,
                     error,
                 );
-                schedule_reconnect(
+                if let Some(end) = schedule_reconnect(
                     &mut reconnect,
                     &mut summary,
                     &mut observe,
                     &mut shutdown,
-                    end,
+                    &mut timers,
+                    &mut guard,
+                    profile.reconnect().maximum_attempts(),
                 )
-                .await?;
+                .await?
+                {
+                    return finish_from_session_end(summary, end, &timers, &guard);
+                }
                 continue;
             }
         };
@@ -282,36 +649,107 @@ where
             &mut sequences,
             &mut summary,
             &mut shutdown,
+            &mut timers,
+            &mut guard,
             &mut observe,
         )
         .await?;
         match end {
             SessionEnd::FrameLimit => {
-                summary.termination = SeedLinkCaptureTermination::FrameLimit;
-                return Ok(summary);
+                return Ok(finish_summary(
+                    summary,
+                    SeedLinkCaptureTermination::FrameLimit,
+                    None,
+                    &timers,
+                    &guard,
+                ));
             }
-            SessionEnd::Shutdown => return Ok(summary),
+            SessionEnd::RegisteredRecordLimit
+            | SessionEnd::DurationLimit
+            | SessionEnd::ReconnectLimit
+            | SessionEnd::RunSafety(_)
+            | SessionEnd::Shutdown => {
+                return finish_from_session_end(summary, end, &timers, &guard);
+            }
             SessionEnd::Transport(error) => {
                 if summary.captured_frames > captured_before {
                     reconnect.record_success();
                 }
-                let end = record_transport_failure(
+                record_transport_failure(
                     &mut summary,
                     &mut observe,
                     connection_attempt,
                     Some(session_id.as_str()),
                     error,
                 );
-                schedule_reconnect(
+                if let Some(end) = schedule_reconnect(
                     &mut reconnect,
                     &mut summary,
                     &mut observe,
                     &mut shutdown,
-                    end,
+                    &mut timers,
+                    &mut guard,
+                    profile.reconnect().maximum_attempts(),
                 )
-                .await?;
+                .await?
+                {
+                    return finish_from_session_end(summary, end, &timers, &guard);
+                }
             }
         }
+    }
+}
+
+fn finish_from_session_end(
+    summary: SeedLinkCaptureSummary,
+    end: SessionEnd,
+    timers: &CaptureRunTimers,
+    guard: &CaptureRunGuard,
+) -> Result<SeedLinkCaptureSummary, AcquisitionError> {
+    match end {
+        SessionEnd::FrameLimit => Ok(finish_summary(
+            summary,
+            SeedLinkCaptureTermination::FrameLimit,
+            None,
+            timers,
+            guard,
+        )),
+        SessionEnd::RegisteredRecordLimit => Ok(finish_summary(
+            summary,
+            SeedLinkCaptureTermination::RegisteredRecordLimit,
+            None,
+            timers,
+            guard,
+        )),
+        SessionEnd::DurationLimit => Ok(finish_summary(
+            summary,
+            SeedLinkCaptureTermination::DurationLimit,
+            None,
+            timers,
+            guard,
+        )),
+        SessionEnd::ReconnectLimit => Ok(finish_summary(
+            summary,
+            SeedLinkCaptureTermination::ReconnectLimit,
+            None,
+            timers,
+            guard,
+        )),
+        SessionEnd::RunSafety(reason) => Ok(finish_summary(
+            summary,
+            SeedLinkCaptureTermination::RunSafety,
+            Some(reason),
+            timers,
+            guard,
+        )),
+        SessionEnd::Shutdown => Ok(finish_summary(
+            summary,
+            SeedLinkCaptureTermination::Shutdown,
+            None,
+            timers,
+            guard,
+        )),
+        SessionEnd::Transport(error) => Err(error.into()),
     }
 }
 
@@ -327,6 +765,8 @@ async fn capture_session<S, F>(
     sequences: &mut SequenceTracker,
     summary: &mut SeedLinkCaptureSummary,
     shutdown: &mut watch::Receiver<bool>,
+    timers: &mut CaptureRunTimers,
+    guard: &mut CaptureRunGuard,
     observe: &mut F,
 ) -> Result<SessionEnd, AcquisitionError>
 where
@@ -342,18 +782,40 @@ where
         if limit.reached(summary.captured_frames) {
             return Ok(SessionEnd::FrameLimit);
         }
-        let frame = tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || shutdown_requested(shutdown) {
-                    return Ok(SessionEnd::Shutdown);
-                }
-                continue;
-            }
-            result = session.next_frame() => match result {
+        if summary.captured_frames >= guard.policy().max_records() {
+            return Ok(SessionEnd::RegisteredRecordLimit);
+        }
+        let frame = match await_guarded(
+            session.next_frame(),
+            timers,
+            guard,
+            summary,
+            shutdown,
+            observe,
+        )
+        .await
+        {
+            GuardedAwait::Completed(result) => match result {
                 Ok(frame) => frame,
                 Err(error) => return Ok(SessionEnd::Transport(error)),
             },
+            GuardedAwait::Shutdown => return Ok(SessionEnd::Shutdown),
+            GuardedAwait::DurationLimit => {
+                summary.unresolved_transport_boundaries =
+                    summary.unresolved_transport_boundaries.saturating_add(1);
+                return Ok(SessionEnd::DurationLimit);
+            }
+            GuardedAwait::RunSafety(reason) => {
+                summary.unresolved_transport_boundaries =
+                    summary.unresolved_transport_boundaries.saturating_add(1);
+                return Ok(SessionEnd::RunSafety(reason));
+            }
         };
+        summary.received_frames = summary.received_frames.checked_add(1).ok_or(
+            AcquisitionError::RunAccountingOverflow {
+                field: "received_frames",
+            },
+        )?;
         let tracker_before = sequences.clone();
         let disposition = sequences.observe(&station_id, frame.sequence())?;
         if matches!(
@@ -367,6 +829,43 @@ where
                 sequence: disposition,
             });
             continue;
+        }
+
+        let original_payload_bytes = u64::try_from(frame.raw_bytes().len()).map_err(|_| {
+            AcquisitionError::RunAccountingOverflow {
+                field: "original_payload_bytes",
+            }
+        })?;
+        let check = match guard.project_record(
+            summary.captured_frames,
+            summary.captured_original_payload_bytes,
+            frame.raw_bytes().len(),
+        ) {
+            Ok(check) => check,
+            Err(error) => {
+                let reason = record_probe_failure(summary, &error, "before_record", observe);
+                record_excluded_frame(
+                    summary,
+                    session_id,
+                    frame.sequence(),
+                    original_payload_bytes,
+                    reason,
+                    observe,
+                )?;
+                return Ok(SessionEnd::RunSafety(reason));
+            }
+        };
+        if let Some(reason) = record_storage_check(summary, guard, check, "before_record", observe)
+        {
+            record_excluded_frame(
+                summary,
+                session_id,
+                frame.sequence(),
+                original_payload_bytes,
+                reason,
+                observe,
+            )?;
+            return Ok(SessionEnd::RunSafety(reason));
         }
 
         let reading = clock.now()?;
@@ -398,7 +897,17 @@ where
             .ok_or(SequenceError::InvalidStationId)?;
         resume.set_cursor(profile.session(), profile.station_key(), cursor)?;
         summary.durable_resume_sequence = Some(cursor);
-        summary.captured_frames = summary.captured_frames.saturating_add(1);
+        summary.captured_frames = summary.captured_frames.checked_add(1).ok_or(
+            AcquisitionError::RunAccountingOverflow {
+                field: "captured_frames",
+            },
+        )?;
+        summary.captured_original_payload_bytes = summary
+            .captured_original_payload_bytes
+            .checked_add(original_payload_bytes)
+            .ok_or(AcquisitionError::RunAccountingOverflow {
+                field: "captured_original_payload_bytes",
+            })?;
         match disposition {
             SequenceDisposition::Discontinuity { .. } => {
                 summary.sequence_discontinuities =
@@ -425,6 +934,19 @@ where
             capture: Box::new(capture),
             waveform,
         });
+        match guard.check_storage(summary.captured_frames) {
+            Ok(check) => {
+                if let Some(reason) =
+                    record_storage_check(summary, guard, check, "after_capture", observe)
+                {
+                    return Ok(SessionEnd::RunSafety(reason));
+                }
+            }
+            Err(error) => {
+                let reason = record_probe_failure(summary, &error, "after_capture", observe);
+                return Ok(SessionEnd::RunSafety(reason));
+            }
+        }
     }
 }
 
@@ -486,8 +1008,7 @@ fn record_transport_failure<F>(
     connection_attempt: u64,
     session_id: Option<&str>,
     error: SeedLinkTransportError,
-) -> SeedLinkTransportError
-where
+) where
     F: FnMut(&SeedLinkCaptureEvent),
 {
     summary.transport_failures = summary.transport_failures.saturating_add(1);
@@ -497,7 +1018,6 @@ where
         category: transport_error_category(&error),
         message: error.to_string(),
     });
-    error
 }
 
 async fn schedule_reconnect<F>(
@@ -505,33 +1025,44 @@ async fn schedule_reconnect<F>(
     summary: &mut SeedLinkCaptureSummary,
     observe: &mut F,
     shutdown: &mut watch::Receiver<bool>,
-    error: SeedLinkTransportError,
-) -> Result<(), AcquisitionError>
+    timers: &mut CaptureRunTimers,
+    guard: &mut CaptureRunGuard,
+    maximum_total_reconnects: u32,
+) -> Result<Option<SessionEnd>, AcquisitionError>
 where
     F: FnMut(&SeedLinkCaptureEvent),
 {
+    if summary.reconnects_scheduled >= u64::from(maximum_total_reconnects) {
+        return Ok(Some(SessionEnd::ReconnectLimit));
+    }
     match reconnect.after_failure() {
         ReconnectDecision::Retry { attempt, delay } => {
-            summary.reconnects_scheduled = summary.reconnects_scheduled.saturating_add(1);
+            summary.reconnects_scheduled = summary.reconnects_scheduled.checked_add(1).ok_or(
+                AcquisitionError::RunAccountingOverflow {
+                    field: "reconnects_scheduled",
+                },
+            )?;
             observe(&SeedLinkCaptureEvent::ReconnectScheduled {
                 attempt,
                 delay_millis: duration_millis(delay),
             });
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || shutdown_requested(shutdown) {
-                        return Ok(());
-                    }
-                }
-                () = tokio::time::sleep(delay) => {}
+            match await_guarded(
+                tokio::time::sleep(delay),
+                timers,
+                guard,
+                summary,
+                shutdown,
+                observe,
+            )
+            .await
+            {
+                GuardedAwait::Completed(()) => Ok(None),
+                GuardedAwait::Shutdown => Ok(Some(SessionEnd::Shutdown)),
+                GuardedAwait::DurationLimit => Ok(Some(SessionEnd::DurationLimit)),
+                GuardedAwait::RunSafety(reason) => Ok(Some(SessionEnd::RunSafety(reason))),
             }
-            Ok(())
         }
-        ReconnectDecision::Exhausted { attempts } => Err(AcquisitionError::ReconnectExhausted {
-            attempts,
-            last_category: transport_error_category(&error),
-            last_message: error.to_string(),
-        }),
+        ReconnectDecision::Exhausted { .. } => Ok(Some(SessionEnd::ReconnectLimit)),
     }
 }
 
@@ -586,9 +1117,18 @@ fn transport_error_category(error: &SeedLinkTransportError) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, io, path::Path, sync::Arc};
+    use std::{
+        collections::VecDeque,
+        error::Error,
+        io,
+        path::Path,
+        sync::{Arc, Mutex},
+    };
 
-    use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
+    use eew_capture::{
+        CaptureError, CaptureStorageMonitor, CaptureStorageSnapshot, FilesystemCaptureStorage,
+        verify_capture_directory,
+    };
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
     use eew_ingest::{FrameError, SeedLinkProtocol, negotiate_seedlink_stream};
     use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
@@ -604,15 +1144,29 @@ mod tests {
     const GREETING_V4: &[u8] =
         b"SeedLink v4.0 (fixture) :: SLPROTO:4.0 SLPROTO:3.1\r\nFixture network\r\n";
 
+    fn ignore_capture_event(_event: &SeedLinkCaptureEvent) {}
+
     fn validated_config(path: &Path) -> Result<ValidatedConfig, Box<dyn Error>> {
         let path = path.to_string_lossy().replace('\\', "/");
         let raw: AppConfig = toml::from_str(&format!(
             r#"
-                schema_version = 1
+                schema_version = 2
                 [runtime]
                 channel_capacity = 4
                 [capture]
                 max_payload_bytes = 8192
+                [capture.run_safety]
+                max_duration_millis = 60000
+                capacity_check_interval_millis = 1000
+                max_records = 100
+                max_original_payload_bytes = 1048576
+                max_finalized_bytes = 33554432
+                max_temporary_bytes = 1048576
+                max_file_count = 200
+                max_staging_bytes = 1048576
+                warning_free_bytes = 4194304
+                stop_free_bytes = 2097152
+                reserved_operator_bytes = 1048576
                 [capture.data_directory]
                 kind = "absolute"
                 path = "{path}"
@@ -644,6 +1198,64 @@ mod tests {
             raw,
             &ConfigValidationContext::new(None, path.into()),
         )?)
+    }
+
+    fn capture_state(
+        config: &ValidatedConfig,
+        storage: &Arc<FilesystemCaptureStorage>,
+    ) -> Result<(CaptureRunGuard, CaptureRunTimers, SeedLinkCaptureSummary), Box<dyn Error>> {
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let policy = *config
+            .capture_run_policy()
+            .ok_or("capture run policy missing")?;
+        let monitor: Arc<dyn CaptureStorageMonitor> = storage.clone();
+        let (guard, preflight) = CaptureRunGuard::start(policy, monitor)?;
+        let summary =
+            SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
+        Ok((guard, CaptureRunTimers::new(policy), summary))
+    }
+
+    struct ScriptedMonitor {
+        snapshots: Mutex<VecDeque<CaptureStorageSnapshot>>,
+    }
+
+    impl ScriptedMonitor {
+        fn new(snapshots: Vec<CaptureStorageSnapshot>) -> Self {
+            Self {
+                snapshots: Mutex::new(snapshots.into()),
+            }
+        }
+    }
+
+    impl CaptureStorageMonitor for ScriptedMonitor {
+        fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+            self.snapshots
+                .lock()
+                .map_err(|_| CaptureError::StorageFailure {
+                    operation: "scripted_acquisition_monitor",
+                    message: "lock poisoned".to_owned(),
+                })?
+                .pop_front()
+                .ok_or(CaptureError::StorageFailure {
+                    operation: "scripted_acquisition_monitor",
+                    message: "script exhausted".to_owned(),
+                })
+        }
+    }
+
+    fn scripted_capture_state(
+        config: &ValidatedConfig,
+        snapshots: Vec<CaptureStorageSnapshot>,
+    ) -> Result<(CaptureRunGuard, CaptureRunTimers, SeedLinkCaptureSummary), Box<dyn Error>> {
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let policy = *config
+            .capture_run_policy()
+            .ok_or("capture run policy missing")?;
+        let monitor: Arc<dyn CaptureStorageMonitor> = Arc::new(ScriptedMonitor::new(snapshots));
+        let (guard, preflight) = CaptureRunGuard::start(policy, monitor)?;
+        let summary =
+            SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
+        Ok((guard, CaptureRunTimers::new(policy), summary))
     }
 
     fn clock() -> Result<ManualClock, Box<dyn Error>> {
@@ -745,6 +1357,42 @@ mod tests {
         stream.flush().await
     }
 
+    async fn mock_v4_server_holding<S>(
+        mut stream: S,
+        expected_data: String,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) -> io::Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let expected = [
+            "HELLO",
+            "SLPROTO 4.0",
+            "USERAGENT experimental-eew/0.1",
+            "STATION FR_ABJF",
+            "SELECT 00_HH?.D",
+            expected_data.as_str(),
+            "END",
+        ];
+        for (index, expected_line) in expected.iter().enumerate() {
+            let actual = read_line(&mut stream).await?;
+            if actual != *expected_line {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected {expected_line}, received {actual}"),
+                ));
+            }
+            if index == 0 {
+                stream.write_all(GREETING_V4).await?;
+            } else if *expected_line != "END" {
+                stream.write_all(b"OK\r\n").await?;
+            }
+            stream.flush().await?;
+        }
+        let _release_result = release.await;
+        Ok(())
+    }
+
     async fn session(
         profile: &ValidatedSeedLinkProvider,
         resume: &ResumeState,
@@ -758,6 +1406,28 @@ mod tests {
         Ok(session)
     }
 
+    async fn holding_session(
+        profile: &ValidatedSeedLinkProvider,
+        resume: &ResumeState,
+    ) -> Result<
+        (
+            SeedLinkSession<DuplexStream>,
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<io::Result<()>>,
+        ),
+        Box<dyn Error>,
+    > {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
+        let server_task = tokio::spawn(mock_v4_server_holding(
+            server,
+            "DATA".to_owned(),
+            release_receiver,
+        ));
+        let session = negotiate_seedlink_stream(client, profile.session(), resume).await?;
+        Ok((session, release_sender, server_task))
+    }
+
     #[tokio::test]
     async fn configured_frame_is_persisted_read_back_then_age_observed()
     -> Result<(), Box<dyn Error>> {
@@ -767,12 +1437,12 @@ mod tests {
         let payload = valid_miniseed_v3()?;
         let exact_frame = v4_frame(10, &payload)?;
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
         let client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let mut session = session(profile, &resume, "DATA", vec![exact_frame.clone()]).await?;
-        let mut summary = SeedLinkCaptureSummary::new();
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let session_id = TransportSessionId::new("fixture-session-1")?;
         let mut events = Vec::new();
@@ -787,6 +1457,8 @@ mod tests {
             &mut sequences,
             &mut summary,
             &mut shutdown,
+            &mut timers,
+            &mut guard,
             &mut |event| events.push(event.clone()),
         )
         .await?;
@@ -822,12 +1494,12 @@ mod tests {
         let config = validated_config(directory.path())?;
         let profile = config.provider().seedlink().ok_or("provider disabled")?;
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
         let client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
         let mut session = session(profile, &resume, "DATA", Vec::new()).await?;
-        let mut summary = SeedLinkCaptureSummary::new();
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
         let end = capture_session(
@@ -841,6 +1513,8 @@ mod tests {
             &mut sequences,
             &mut summary,
             &mut shutdown,
+            &mut timers,
+            &mut guard,
             &mut |event| events.push(event.clone()),
         )
         .await?;
@@ -861,6 +1535,7 @@ mod tests {
         let config = validated_config(directory.path())?;
         let profile = config.provider().seedlink().ok_or("provider disabled")?;
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
         let client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
@@ -870,7 +1545,6 @@ mod tests {
         malformed[2] = b'?';
         malformed[3] = b'D';
         let mut session = session(profile, &resume, "DATA", vec![malformed]).await?;
-        let mut summary = SeedLinkCaptureSummary::new();
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let end = capture_session(
             profile,
@@ -883,6 +1557,8 @@ mod tests {
             &mut sequences,
             &mut summary,
             &mut shutdown,
+            &mut timers,
+            &mut guard,
             &mut |_| {},
         )
         .await?;
@@ -906,6 +1582,7 @@ mod tests {
         let profile = config.provider().seedlink().ok_or("provider disabled")?;
         let payload = valid_miniseed_v3()?;
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
         let client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
@@ -917,7 +1594,6 @@ mod tests {
             vec![v4_frame(10, &payload)?, v4_frame(0, &payload)?],
         )
         .await?;
-        let mut summary = SeedLinkCaptureSummary::new();
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let end = capture_session(
             profile,
@@ -930,6 +1606,8 @@ mod tests {
             &mut sequences,
             &mut summary,
             &mut shutdown,
+            &mut timers,
+            &mut guard,
             &mut |_| {},
         )
         .await?;
@@ -947,6 +1625,182 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn quiet_transport_stops_at_registered_monotonic_duration_without_wall_sleep()
+    -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let config = validated_config(directory.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let policy = *config.capture_run_policy().ok_or("policy missing")?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
+        let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
+        let client = pipeline.client();
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let (mut session, release_sender, server_task) = holding_session(profile, &resume).await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let session_id = TransportSessionId::new("fixture-duration-stop")?;
+        let end = {
+            let capture_clock = clock()?;
+            let mut observer = ignore_capture_event;
+            let capture = capture_session(
+                profile,
+                &client,
+                &capture_clock,
+                SeedLinkCaptureLimit::continuous(),
+                &session_id,
+                &mut session,
+                &mut resume,
+                &mut sequences,
+                &mut summary,
+                &mut shutdown,
+                &mut timers,
+                &mut guard,
+                &mut observer,
+            );
+            tokio::pin!(capture);
+            tokio::time::advance(policy.max_duration()).await;
+            capture.await?
+        };
+        assert!(matches!(end, SessionEnd::DurationLimit));
+        assert_eq!(summary.captured_frames, 0);
+        assert_eq!(summary.unresolved_transport_boundaries, 1);
+        let _send_result = release_sender.send(());
+        server_task.await??;
+        let _health = pipeline.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_transport_periodically_stops_at_capacity_threshold() -> Result<(), Box<dyn Error>>
+    {
+        let directory = TempDir::new()?;
+        let config = validated_config(directory.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let policy = *config.capture_run_policy().ok_or("policy missing")?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = scripted_capture_state(
+            &config,
+            vec![
+                CaptureStorageSnapshot::new(policy.required_start_available_bytes(), 0, 0, 0, 0),
+                CaptureStorageSnapshot::new(policy.stop_free_bytes(), 0, 0, 0, 0),
+            ],
+        )?;
+        let pipeline = GroundworkPipeline::start(storage, 2, 8192)?;
+        let client = pipeline.client();
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let (mut session, release_sender, server_task) = holding_session(profile, &resume).await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let session_id = TransportSessionId::new("fixture-periodic-capacity-stop")?;
+        let mut events = Vec::new();
+        let end = {
+            let capture_clock = clock()?;
+            let mut observer = |event: &SeedLinkCaptureEvent| events.push(event.clone());
+            let capture = capture_session(
+                profile,
+                &client,
+                &capture_clock,
+                SeedLinkCaptureLimit::continuous(),
+                &session_id,
+                &mut session,
+                &mut resume,
+                &mut sequences,
+                &mut summary,
+                &mut shutdown,
+                &mut timers,
+                &mut guard,
+                &mut observer,
+            );
+            tokio::pin!(capture);
+            tokio::time::advance(policy.capacity_check_interval()).await;
+            capture.await?
+        };
+        assert!(matches!(
+            end,
+            SessionEnd::RunSafety(CaptureRunStopReason::CapacityThreshold)
+        ));
+        assert_eq!(summary.unresolved_transport_boundaries, 1);
+        assert!(summary.storage_warning_observed);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SeedLinkCaptureEvent::StorageHealth {
+                stop_reason: Some(CaptureRunStopReason::CapacityThreshold),
+                ..
+            }
+        )));
+        let _send_result = release_sender.send(());
+        server_task.await??;
+        let _health = pipeline.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn received_frame_is_explicitly_excluded_when_prewrite_capacity_stops()
+    -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let config = validated_config(directory.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let policy = *config.capture_run_policy().ok_or("policy missing")?;
+        let payload = valid_miniseed_v3()?;
+        let exact_frame = v4_frame(77, &payload)?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = scripted_capture_state(
+            &config,
+            vec![
+                CaptureStorageSnapshot::new(policy.required_start_available_bytes(), 0, 0, 0, 0),
+                CaptureStorageSnapshot::new(policy.stop_free_bytes(), 0, 0, 0, 0),
+            ],
+        )?;
+        let pipeline = GroundworkPipeline::start(storage.clone(), 2, 8192)?;
+        let client = pipeline.client();
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut session = session(profile, &resume, "DATA", vec![exact_frame.clone()]).await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let session_id = TransportSessionId::new("fixture-excluded-capacity")?;
+        let mut events = Vec::new();
+        let end = capture_session(
+            profile,
+            &client,
+            &clock()?,
+            SeedLinkCaptureLimit::continuous(),
+            &session_id,
+            &mut session,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut |event| events.push(event.clone()),
+        )
+        .await?;
+        assert!(matches!(
+            end,
+            SessionEnd::RunSafety(CaptureRunStopReason::CapacityThreshold)
+        ));
+        assert_eq!(summary.received_frames, 1);
+        assert_eq!(summary.captured_frames, 0);
+        assert_eq!(summary.excluded_frames, 1);
+        assert_eq!(
+            summary.excluded_original_payload_bytes,
+            u64::try_from(exact_frame.len())?
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SeedLinkCaptureEvent::ExposureExcluded {
+                wire_sequence: 77,
+                reason: CaptureRunStopReason::CapacityThreshold,
+                ..
+            }
+        )));
+        let _health = pipeline.shutdown().await?;
+        assert!(verify_capture_directory(storage.as_ref())?.is_empty());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn resume_repetition_is_explicitly_skipped_without_duplicate_capture()
     -> Result<(), Box<dyn Error>> {
@@ -955,11 +1809,11 @@ mod tests {
         let profile = config.provider().seedlink().ok_or("provider disabled")?;
         let payload = valid_miniseed_v3()?;
         let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
         let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
         let client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
-        let mut summary = SeedLinkCaptureSummary::new();
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
 
@@ -975,6 +1829,8 @@ mod tests {
             &mut sequences,
             &mut summary,
             &mut shutdown,
+            &mut timers,
+            &mut guard,
             &mut |event| events.push(event.clone()),
         )
         .await?;
@@ -999,6 +1855,8 @@ mod tests {
             &mut sequences,
             &mut summary,
             &mut shutdown,
+            &mut timers,
+            &mut guard,
             &mut |event| events.push(event.clone()),
         )
         .await?;

@@ -11,8 +11,8 @@ use clap::Parser;
 use eew_capture::FilesystemCaptureStorage;
 use eew_core::{
     ConfigValidationContext, GroundworkPipeline, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
-    SeedLinkCaptureLimit, SystemClock, ValidatedConfig, build_groundwork_runtime,
-    find_repository_root, run_seedlink_capture,
+    SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SystemClock, ValidatedConfig,
+    build_groundwork_runtime, find_repository_root, preflight_capture_run, run_seedlink_capture,
 };
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -133,8 +133,22 @@ async fn run(cli: Cli) -> Result<()> {
     let context = ConfigValidationContext::from_process(repository_root)?;
     let config = ValidatedConfig::load(&cli.config, &context)?;
     let storage = Arc::new(FilesystemCaptureStorage::new(config.capture_directory())?);
+    if config.provider().is_enabled() {
+        let policy = *config
+            .capture_run_policy()
+            .context("enabled provider is missing mandatory finite capture-run policy")?;
+        let preflight = preflight_capture_run(policy, storage.as_ref())?;
+        tracing::info!(
+            component = "capture_run_safety",
+            available_bytes = preflight.storage.available_bytes,
+            required_start_available_bytes = preflight.required_start_available_bytes,
+            capacity_state = ?preflight.storage.capacity_state,
+            provider_contacted = false,
+            "finite capture-run storage preflight passed"
+        );
+    }
     let pipeline = GroundworkPipeline::start(
-        storage,
+        storage.clone(),
         config.channel_capacity(),
         config.max_payload_bytes(),
     )?;
@@ -162,6 +176,9 @@ async fn run(cli: Cli) -> Result<()> {
     let run_result = if cli.dry_run {
         Ok(())
     } else if let Some(profile) = config.provider().seedlink() {
+        let policy = *config
+            .capture_run_policy()
+            .context("enabled provider is missing mandatory finite capture-run policy")?;
         let client = pipeline.client();
         let clock = SystemClock::new();
         let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
@@ -169,6 +186,7 @@ async fn run(cli: Cli) -> Result<()> {
             profile,
             &client,
             &clock,
+            SeedLinkCaptureRunSafety::new(policy, storage),
             SeedLinkCaptureLimit::continuous(),
             shutdown_receiver,
             |event| {
