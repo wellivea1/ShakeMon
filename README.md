@@ -289,6 +289,18 @@ units, stage-local hashes, gains, transfer parameters, and decimation fields.
 CLI output exposes only fixed-size stage-family counts and lineage hashes; it
 never emits response coefficients, raw samples, or converted sample values.
 
+`eew-core` also provides the first network-free live metadata ownership seam.
+It stages an already admitted StationXML candidate, atomically activates one
+immutable content hash, pins that exact snapshot to a record before
+normalization, confirms identical bytes without changing the content version,
+and refuses new pins at the configured monotonic stale cutoff. Invalid refresh
+observations retain the active version; rollback requires an exact retained
+hash and expected active version and creates a new forward version. State,
+transition, and pin summaries contain fixed-size lineage and explicit claim
+limits. This component does not retrieve provider metadata, persist an
+activation journal, or integrate live normalization into `eewd`; those remain
+separate unimplemented packages, so no live metadata or warning claim follows.
+
 All verified captures in one bounded directory can then be normalized and
 assembled through the reference CLI:
 
