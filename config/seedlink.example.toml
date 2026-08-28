@@ -1,4 +1,5 @@
-# Disabled example of the selected experimental EPOS-France development profile.
+# Read-only schema-2 compatibility example of the selected experimental
+# EPOS-France development profile. Schema 2 can no longer enable a provider.
 # This file does not authorize a connection or raw retention as committed.
 schema_version = 2
 
@@ -29,10 +30,9 @@ kind = "platform_data"
 relative = "experimental-eew/live-seedlink-capture"
 
 [provider]
-# Fail closed. To run, an operator must deliberately set this true, set
-# live_raw_retention_permitted = true, and add a non-empty retention_basis that
-# reflects their actual permission. The finite policy above is mandatory but is
-# not permission. Captured provider bytes must not be committed.
+# Fail closed. Changing this to true is rejected: enabled profiles require the
+# complete schema-3 reserved_multi_inflight contract, and Package A still
+# authorizes no provider execution. The finite policy above is not permission.
 enabled = false
 id = "epos-france"
 

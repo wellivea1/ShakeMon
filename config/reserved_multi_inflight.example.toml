@@ -1,0 +1,50 @@
+# Schema-3 Package-A topology fixture. It is project-authored, local-only, and
+# cannot contact a provider. Package B application ownership is not yet present.
+schema_version = 3
+
+[runtime]
+channel_capacity = 4
+
+[capture]
+max_payload_bytes = 1048576
+
+[capture.run_safety]
+max_duration_millis = 3600000
+capacity_check_interval_millis = 5000
+max_records = 256
+max_original_payload_bytes = 536870912
+max_finalized_bytes = 1073741824
+max_temporary_bytes = 4194304
+max_file_count = 512
+max_staging_bytes = 4194304
+warning_free_bytes = 2147483648
+stop_free_bytes = 1610612736
+reserved_operator_bytes = 1073741824
+
+[capture.data_directory]
+kind = "platform_data"
+relative = "experimental-eew/reserved-capture/raw"
+
+[capture.ledger_parent]
+kind = "platform_data"
+relative = "experimental-eew/reserved-capture/ledgers"
+
+[capture.integration]
+mode = "reserved_multi_inflight"
+maximum_in_flight_records = 4
+priority_queue_capacity = 4
+persistence_queue_capacity = 4
+admission_timeout_millis = 1000
+shutdown_drain_timeout_millis = 30000
+maximum_exposure_events = 2048
+maximum_exposure_object_bytes = 65536
+capture_run_ledger_child_identity = "capture-run-ledger-v2"
+acquisition_exposure_child_identity = "acquisition-exposure-v1"
+execution_mode = "injected_local_fixture"
+evidence_class = "component_only"
+
+[provider]
+enabled = false
+
+[live_stationxml]
+enabled = false

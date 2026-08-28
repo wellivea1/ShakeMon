@@ -145,10 +145,10 @@ warning time, provider latency, availability, or operational qualification.
   SeedLink connection/reconnect primitives, and indexes bounded exact
   StationXML 1.2 channel epochs with explicit calibration support and retained
   project-owned poles/zeros, coefficient, FIR, gain, and decimation stages.
-- `apps/eewd` runs the configured SeedLink capture path only inside a finite,
-  capacity-guarded policy when explicitly enabled, retains a no-connect dry-run
-  mode, and serves the local
-  authoritative backend used by the console. It also owns a separately bounded
+- `apps/eewd` retains schema-1/2 provider-disabled compatibility, prepares the
+  strict empty schema-3 raw/ledger topology in no-connect dry-run mode, refuses
+  schema-3 acquisition until the single Package-B owner exists, and serves the
+  local authoritative backend used by the console. It also owns a separately bounded
   StationXML pin-before-normalization worker seam: production activation and
   provider contact remain configuration-forbidden, while injected fixture tests
   exercise durable-capture continuity, staleness, rollback, restart, and queue
@@ -165,8 +165,9 @@ warning time, provider latency, availability, or operational qualification.
   Loader/renderer failure falls back to the byte-exact no-basemap scientific
   scene. The console does not associate, estimate, warn, or author scientific
   state.
-- `apps/eewctl` validates configuration, exercises local fixture capture and
-  verification, can capture a bounded number of configured provider frames,
+- `apps/eewctl` validates configuration, prepares and diagnoses the schema-3
+  topology without network access, exercises legacy local fixture capture and
+  verification, refuses provider capture until Package B owns the full path,
   normalizes one exact verified capture against an explicitly provenanced
   StationXML snapshot, assembles bounded component windows from verified
   captures, optionally filters sensitivity-scaled physical samples under an
@@ -181,16 +182,17 @@ warning time, provider latency, availability, or operational qualification.
 - `fuzz` contains a separate locked cargo-fuzz package and synthetic parser
   corpus; ordinary CI also runs its deterministic stable smoke harness.
 
-The initial deployment shape is a single-host modular monolith. Its current
-capture queue has explicit backpressure, a 256 MiB payload-slot admission
-ceiling, two async executor threads, and one serial persistence consumer.
-Enabled configuration schema 2 also requires finite duration, record, original-
-byte, finalized-byte, temporary-byte, file, reconnect, staging, warning, stop,
-and operator-reserve bounds. A quota-aware filesystem check runs before contact,
-periodically, and before each chunk. These are software safety bounds, not
-throughput, latency, or operational capacity claims. There is no broker,
-database cluster, microservice topology, plugin framework, or operationally
-qualified provider service.
+The initial deployment shape is a single-host modular monolith. Configuration
+schemas 1 and 2 remain strict readers only with provider execution disabled.
+Schema 3 selects only `reserved_multi_inflight`: it binds equal priority and
+persistence queues to one finite in-flight bound, retains every duration,
+record, byte, file, reconnect, staging, warning, stop, and operator-reserve
+ceiling, and caps queued payload representation at 256 MiB. It also binds a
+separate raw root and ledger parent with fixed capture-run-ledger-v2 and
+acquisition-exposure-v1 children. This is a software safety contract, not a
+throughput, latency, provider-rights, or operational-capacity claim. There is no
+broker, database cluster, microservice topology, plugin framework, or
+operationally qualified provider service.
 
 A separate component-test tee durably admits one stamped immutable record, then
 offers the same `Arc<RawTransportRecord>` first to a bounded non-scientific
@@ -203,7 +205,7 @@ Normal shutdown drains within a registered monotonic deadline; a timeout leaves
 the ledger open for explicit recovery that never guesses branch success and
 retains the shutdown-incomplete count. A stronger cross-check binds every
 persisted receipt to the exact captured payload and all stamped transport
-metadata. This component does not replace the current serial SeedLink path,
+metadata. This component does not yet provide the Package-B application owner,
 feed normalization, advance a provider cursor, or establish throughput,
 latency, crash-durability, complete-exposure, scientific, or operational
 evidence.
@@ -231,6 +233,8 @@ cargo run -p eewctl -- doctor --json
 cargo run -p eewctl -- fixture capture --json
 cargo run -p eewctl -- fixture verify --json
 cargo run -p eewd -- --dry-run
+cargo run -p eewctl -- --config config/reserved_multi_inflight.example.toml config validate --json
+cargo run -p eewd -- --config config/reserved_multi_inflight.example.toml --dry-run
 ```
 
 The example configuration keeps real-provider connections and live StationXML
@@ -241,30 +245,34 @@ doctor reports this fail-closed metadata activation state; enabling it is
 rejected before runtime until provider, rate-limit, and security authorization
 exist.
 
-[`config/seedlink.example.toml`](config/seedlink.example.toml) contains a
-disabled, credential-free development profile. A provider connection still
-fails closed unless the operator deliberately enables it, explicitly permits
-local raw retention, supplies a non-empty permission basis, uses configuration
-schema 2 with a complete `capture.run_safety` table, and supplies an empty
-capture directory outside the Git worktree with enough available space for the
-entire registered finalized budget plus staging and operator reserve. A bounded
-run is then:
+[`config/seedlink.example.toml`](config/seedlink.example.toml) remains a
+disabled, credential-free schema-2 compatibility profile; changing it to
+enabled is rejected. [`config/reserved_multi_inflight.example.toml`](config/reserved_multi_inflight.example.toml)
+is the network-free schema-3 fixture. Its dry run creates or verifies only an
+empty raw root and an empty ledger parent with the two fixed children. It rejects
+root equality or containment, repository overlap, symlinks/junctions/reparse
+points, aliases, unstable identities, read-only roots, partial child creation,
+unexpected objects, and nonempty inspect/recover state. It never chooses the
+newest object or deletes, rewrites, moves, truncates, or promotes retained data.
+
+A structurally complete `registered_live` schema-3 profile additionally requires
+prospective evidence plus an activation-registration ID, absolute path, and
+canonical SHA-256. Parsing those fields neither validates provider rights nor
+authorizes execution. Both applications still refuse provider capture before
+transport construction because Package B and the separate activation gates are
+absent. Historical format-1 captures remain independently verifiable:
 
 ```text
-cargo run -p eewctl -- --config path/to/operator-config.toml --json provider capture --frames 1
-cargo run -p eewctl -- --config path/to/operator-config.toml --json provider verify
+cargo run -p eewctl -- --config path/to/provider-disabled-config.toml --json provider verify
 ```
 
-The daemon uses the same finite path and ends intake at its registered duration,
-record, byte, file, reconnect, or capacity boundary, or on Ctrl-C. A received
-frame refused at a pre-write boundary is counted as excluded; format 1 never
-claims complete exposure because the released provider path is not integrated
-with the component-only priority tee/run ledger and still lacks the full live
-loss, clock, retention, and recovery contract. Plaintext remains visibly
-unauthenticated; configured TLS
-never falls back to plaintext. Captured provider bytes retain their own terms
-and must not be committed or redistributed without permission. The sample
-policy is not provider-rights evidence and does not authorize a campaign.
+The future application owner must enforce the same finite duration, record,
+byte, file, reconnect, and capacity limits together with ordered exposure and
+tee resolution. Format 1 still never claims complete exposure. Plaintext remains
+visibly unauthenticated; configured TLS never falls back to plaintext. Captured
+provider bytes retain their own terms and must not be committed or redistributed
+without permission. Neither example is provider-rights evidence or campaign
+authorization.
 
 Replay always verifies every immutable manifest, envelope, and payload hash
 before delivery. It orders records by the versioned UTC-plus-identity contract,

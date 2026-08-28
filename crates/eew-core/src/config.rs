@@ -1,5 +1,7 @@
 use std::{
-    env, fs,
+    env,
+    fs::File,
+    io::Read,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -7,20 +9,32 @@ use std::{
 use serde::Deserialize;
 use thiserror::Error;
 
-use eew_capture::{CaptureFormatV1StorageBudget, MAX_CAPTURE_PAYLOAD_BYTES};
-use eew_domain::{EndpointId, ProviderId, SourceIdentity};
+use eew_capture::{
+    CaptureFormatV1StorageBudget, CaptureRunExecutionContext, CaptureRunLedgerBounds,
+    MAX_ACQUISITION_EXPOSURE_EVENTS, MAX_ACQUISITION_EXPOSURE_OBJECT_BYTES,
+    MAX_CAPTURE_PAYLOAD_BYTES, MIN_ACQUISITION_EXPOSURE_OBJECT_BYTES,
+};
+use eew_domain::{EndpointId, EvidenceClass, ProviderId, SourceIdentity};
 use eew_ingest::{
     FrameLimits, ReconnectPolicy, SeedLinkEndpoint, SeedLinkProtocol, SeedLinkSessionConfig,
     SeedLinkStationKey, SeedLinkStationSubscription, SeedLinkTransportSecurity,
 };
 
 const CONFIG_SCHEMA_VERSION_V1: u16 = 1;
-const CONFIG_SCHEMA_VERSION: u16 = 2;
+const CONFIG_SCHEMA_VERSION_V2: u16 = 2;
+const CONFIG_SCHEMA_VERSION: u16 = 3;
 const MAX_CAPTURE_RUN_DURATION_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const MAX_CAPACITY_CHECK_INTERVAL_MILLIS: u64 = 60_000;
 const MAX_CAPTURE_RUN_RECORDS: u64 = 1_000_000;
 const MAX_CAPTURE_RUN_BYTES: u64 = 1_u64 << 40;
 const MAX_CAPTURE_RUN_FILES: u64 = 2_000_000;
+/// Maximum bytes accepted by the strict application-configuration reader.
+pub const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
+
+/// Fixed ledger-parent child used for claim-aware capture-run-ledger objects.
+pub const CAPTURE_RUN_LEDGER_CHILD_IDENTITY: &str = "capture-run-ledger-v2";
+/// Fixed ledger-parent child used for acquisition-exposure objects.
+pub const ACQUISITION_EXPOSURE_CHILD_IDENTITY: &str = "acquisition-exposure-v1";
 
 /// Largest channel slot count accepted by configuration and direct construction.
 pub const MAX_CHANNEL_CAPACITY: usize = 4_096;
@@ -53,6 +67,49 @@ struct CaptureConfig {
     data_directory: DataDirectoryConfig,
     #[serde(default)]
     run_safety: Option<CaptureRunSafetyConfig>,
+    #[serde(default)]
+    integration: Option<CaptureIntegrationConfig>,
+    #[serde(default)]
+    ledger_parent: Option<DataDirectoryConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum CaptureIntegrationConfig {
+    ReservedMultiInflight {
+        maximum_in_flight_records: u64,
+        priority_queue_capacity: u64,
+        persistence_queue_capacity: u64,
+        admission_timeout_millis: u64,
+        shutdown_drain_timeout_millis: u64,
+        maximum_exposure_events: u64,
+        maximum_exposure_object_bytes: usize,
+        capture_run_ledger_child_identity: String,
+        acquisition_exposure_child_identity: String,
+        execution_mode: CaptureExecutionModeConfig,
+        evidence_class: CaptureEvidenceClassConfig,
+        #[serde(default)]
+        activation_registration_id: Option<String>,
+        #[serde(default)]
+        activation_registration_path: Option<PathBuf>,
+        #[serde(default)]
+        activation_registration_sha256: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CaptureExecutionModeConfig {
+    InjectedLocalFixture,
+    RegisteredLive,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CaptureEvidenceClassConfig {
+    Prospective,
+    SyntheticFaultInjection,
+    ComponentOnly,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -174,8 +231,51 @@ pub struct ValidatedConfig {
     queued_payload_capacity_bytes: usize,
     capture_directory: PathBuf,
     capture_run_policy: Option<ValidatedCaptureRunPolicy>,
+    capture_integration: ValidatedCaptureIntegration,
     provider: ValidatedProvider,
     live_stationxml: ValidatedLiveStationXmlActivation,
+}
+
+/// Strict capture execution shape selected by a validated configuration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ValidatedCaptureIntegration {
+    /// Released schema-1/2 compatibility parsing with provider execution disabled.
+    DisabledCompatibility,
+    /// Schema-3 reserved multi-inflight contract; application ownership is Package B.
+    ReservedMultiInflight(Box<ValidatedReservedMultiInflightCapture>),
+}
+
+/// Structurally selected execution mode; it is not evidence that contact occurred.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ValidatedCaptureExecutionMode {
+    /// Project-authored local transport fixture.
+    InjectedLocalFixture,
+    /// Live-shaped configuration that still requires activation and application gates.
+    RegisteredLive,
+}
+
+/// Resolved raw/ledger root plan whose filesystem identity is verified separately.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedCaptureStorageTopology {
+    raw_capture_root: PathBuf,
+    ledger_parent_root: PathBuf,
+    capture_run_ledger_root: PathBuf,
+    acquisition_exposure_root: PathBuf,
+    repository_root: Option<PathBuf>,
+}
+
+/// Schema-3 finite reservation, exposure, execution-context, and root contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedReservedMultiInflightCapture {
+    bounds: CaptureRunLedgerBounds,
+    maximum_exposure_events: u64,
+    maximum_exposure_object_bytes: usize,
+    execution_mode: ValidatedCaptureExecutionMode,
+    evidence_class: EvidenceClass,
+    activation_registration_id: Option<String>,
+    activation_registration_sha256: Option<String>,
+    activation_registration_path: Option<PathBuf>,
+    storage_topology: ValidatedCaptureStorageTopology,
 }
 
 /// Checked finite storage and duration envelope for one enabled capture run.
@@ -280,6 +380,92 @@ impl ValidatedCaptureRunPolicy {
     }
 }
 
+impl ValidatedCaptureStorageTopology {
+    /// Exact resolved raw-capture root.
+    #[must_use]
+    pub fn raw_capture_root(&self) -> &Path {
+        &self.raw_capture_root
+    }
+
+    /// Exact resolved parent that may contain only the two fixed ledger children.
+    #[must_use]
+    pub fn ledger_parent_root(&self) -> &Path {
+        &self.ledger_parent_root
+    }
+
+    /// Fixed capture-run-ledger-v2 child root.
+    #[must_use]
+    pub fn capture_run_ledger_root(&self) -> &Path {
+        &self.capture_run_ledger_root
+    }
+
+    /// Fixed acquisition-exposure-v1 child root.
+    #[must_use]
+    pub fn acquisition_exposure_root(&self) -> &Path {
+        &self.acquisition_exposure_root
+    }
+
+    pub(crate) fn repository_root(&self) -> Option<&Path> {
+        self.repository_root.as_deref()
+    }
+}
+
+impl ValidatedReservedMultiInflightCapture {
+    /// Exact capture-run-ledger bounds shared with the reservation tee.
+    #[must_use]
+    pub const fn bounds(&self) -> CaptureRunLedgerBounds {
+        self.bounds
+    }
+
+    /// Maximum acquisition-exposure event count.
+    #[must_use]
+    pub const fn maximum_exposure_events(&self) -> u64 {
+        self.maximum_exposure_events
+    }
+
+    /// Maximum bytes in one acquisition-exposure object.
+    #[must_use]
+    pub const fn maximum_exposure_object_bytes(&self) -> usize {
+        self.maximum_exposure_object_bytes
+    }
+
+    /// Structurally selected execution mode; this does not claim provider contact.
+    #[must_use]
+    pub const fn execution_mode(&self) -> ValidatedCaptureExecutionMode {
+        self.execution_mode
+    }
+
+    /// Evidence class structurally compatible with the selected execution mode.
+    #[must_use]
+    pub const fn evidence_class(&self) -> EvidenceClass {
+        self.evidence_class
+    }
+
+    /// Structurally validated activation-registration ID for registered-live mode only.
+    #[must_use]
+    pub fn activation_registration_id(&self) -> Option<&str> {
+        self.activation_registration_id.as_deref()
+    }
+
+    /// Structurally bound activation-registration path for registered-live mode only.
+    #[must_use]
+    pub fn activation_registration_path(&self) -> Option<&Path> {
+        self.activation_registration_path.as_deref()
+    }
+
+    /// Canonical activation-registration SHA-256 for registered-live mode only.
+    #[must_use]
+    pub fn activation_registration_sha256(&self) -> Option<&str> {
+        self.activation_registration_sha256.as_deref()
+    }
+
+    /// Resolved filesystem topology plan; no filesystem mutation occurs during parsing.
+    #[must_use]
+    pub const fn storage_topology(&self) -> &ValidatedCaptureStorageTopology {
+        &self.storage_topology
+    }
+}
+
 /// Whether the daemon may own a live StationXML retrieval profile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValidatedLiveStationXmlActivation {
@@ -300,12 +486,15 @@ impl ValidatedLiveStationXmlActivation {
 pub enum ValidatedProvider {
     /// No external network connection is authorized.
     Disabled,
-    /// A complete SeedLink profile whose live raw retention was explicitly permitted.
+    /// A complete structurally selected SeedLink profile; activation remains a separate gate.
     SeedLink(Box<ValidatedSeedLinkProvider>),
 }
 
 impl ValidatedProvider {
-    /// Returns whether this configuration authorizes an external provider connection.
+    /// Returns whether the configuration structurally selects a provider profile.
+    ///
+    /// This is not provider-contact authority. Applications must separately
+    /// require [`ValidatedConfig::provider_execution_ready`].
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         matches!(self, Self::SeedLink(_))
@@ -373,11 +562,56 @@ impl ValidatedSeedLinkProvider {
 impl ValidatedConfig {
     /// Loads strict TOML and validates every field relevant to this milestone.
     pub fn load(path: &Path, context: &ConfigValidationContext) -> Result<Self, ConfigError> {
-        let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        let file = File::open(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        let raw: AppConfig = toml::from_str(&text).map_err(|source| ConfigError::Parse {
+        let metadata = file.metadata().map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let actual = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+        if actual > MAX_CONFIGURATION_BYTES {
+            return Err(ConfigError::Size {
+                actual,
+                maximum: MAX_CONFIGURATION_BYTES,
+            });
+        }
+        let read_limit = u64::try_from(MAX_CONFIGURATION_BYTES)
+            .map_err(|_| ConfigError::field("configuration", "byte bound does not fit u64"))?
+            .checked_add(1)
+            .ok_or_else(|| ConfigError::field("configuration", "read bound overflowed u64"))?;
+        let mut bytes = Vec::with_capacity(actual.min(MAX_CONFIGURATION_BYTES));
+        file.take(read_limit)
+            .read_to_end(&mut bytes)
+            .map_err(|source| ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Self::from_toml_bytes_at_path(&bytes, path, context)
+    }
+
+    /// Parses bounded strict TOML bytes without filesystem access.
+    pub fn from_toml_bytes(
+        bytes: &[u8],
+        context: &ConfigValidationContext,
+    ) -> Result<Self, ConfigError> {
+        Self::from_toml_bytes_at_path(bytes, Path::new("<in-memory>"), context)
+    }
+
+    fn from_toml_bytes_at_path(
+        bytes: &[u8],
+        path: &Path,
+        context: &ConfigValidationContext,
+    ) -> Result<Self, ConfigError> {
+        if bytes.len() > MAX_CONFIGURATION_BYTES {
+            return Err(ConfigError::Size {
+                actual: bytes.len(),
+                maximum: MAX_CONFIGURATION_BYTES,
+            });
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| ConfigError::Encoding)?;
+        let raw: AppConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
@@ -389,46 +623,66 @@ impl ValidatedConfig {
         raw: AppConfig,
         context: &ConfigValidationContext,
     ) -> Result<Self, ConfigError> {
+        let AppConfig {
+            schema_version,
+            runtime,
+            capture,
+            provider,
+            live_stationxml,
+        } = raw;
+        let CaptureConfig {
+            max_payload_bytes,
+            data_directory,
+            run_safety,
+            integration,
+            ledger_parent,
+        } = capture;
         if !matches!(
-            raw.schema_version,
-            CONFIG_SCHEMA_VERSION_V1 | CONFIG_SCHEMA_VERSION
+            schema_version,
+            CONFIG_SCHEMA_VERSION_V1 | CONFIG_SCHEMA_VERSION_V2 | CONFIG_SCHEMA_VERSION
         ) {
             return Err(ConfigError::field(
                 "schema_version",
                 format!(
-                    "unsupported version {}; supported versions are {CONFIG_SCHEMA_VERSION_V1} and {CONFIG_SCHEMA_VERSION}",
-                    raw.schema_version
+                    "unsupported version {schema_version}; supported versions are {CONFIG_SCHEMA_VERSION_V1}, {CONFIG_SCHEMA_VERSION_V2}, and {CONFIG_SCHEMA_VERSION}",
                 ),
             ));
         }
-        if raw.schema_version == CONFIG_SCHEMA_VERSION_V1 && raw.provider.enabled {
+        if schema_version != CONFIG_SCHEMA_VERSION && provider.enabled {
             return Err(ConfigError::field(
                 "schema_version",
-                "version 1 remains readable only with provider.enabled = false; enabled providers require version 2 finite run safety",
+                "versions 1 and 2 remain readable only with provider.enabled = false; an enabled provider profile requires schema 3 reserved_multi_inflight configuration",
             ));
         }
-        if raw.schema_version == CONFIG_SCHEMA_VERSION_V1 && raw.capture.run_safety.is_some() {
+        if schema_version == CONFIG_SCHEMA_VERSION_V1 && run_safety.is_some() {
             return Err(ConfigError::field(
                 "capture.run_safety",
                 "is a version 2 field and must be absent from version 1 configuration",
             ));
         }
-        if !(1..=MAX_CHANNEL_CAPACITY).contains(&raw.runtime.channel_capacity) {
+        if schema_version != CONFIG_SCHEMA_VERSION
+            && (integration.is_some() || ledger_parent.is_some())
+        {
+            return Err(ConfigError::field(
+                "capture.integration",
+                "reserved_multi_inflight integration and ledger_parent require configuration schema version 3",
+            ));
+        }
+        if !(1..=MAX_CHANNEL_CAPACITY).contains(&runtime.channel_capacity) {
             return Err(ConfigError::field(
                 "runtime.channel_capacity",
                 format!("must be between 1 and {MAX_CHANNEL_CAPACITY}"),
             ));
         }
-        if !(1..=MAX_CAPTURE_PAYLOAD_BYTES).contains(&raw.capture.max_payload_bytes) {
+        if !(1..=MAX_CAPTURE_PAYLOAD_BYTES).contains(&max_payload_bytes) {
             return Err(ConfigError::field(
                 "capture.max_payload_bytes",
                 format!("must be between 1 and {MAX_CAPTURE_PAYLOAD_BYTES}"),
             ));
         }
-        let queued_payload_capacity_bytes = raw
-            .runtime
+        let queued_payload_capacity_bytes = runtime
             .channel_capacity
-            .checked_mul(raw.capture.max_payload_bytes)
+            .checked_mul(max_payload_bytes)
             .ok_or_else(|| {
                 ConfigError::field(
                     "runtime.channel_capacity * capture.max_payload_bytes",
@@ -443,49 +697,56 @@ impl ValidatedConfig {
                 ),
             ));
         }
-        let provider = validate_provider(raw.provider, raw.capture.max_payload_bytes)?;
+        let provider_configured = provider.enabled;
+        let provider = validate_provider(schema_version, provider, max_payload_bytes)?;
         let capture_run_policy = validate_capture_run_policy(
-            raw.schema_version,
-            provider.is_enabled(),
-            raw.capture.run_safety,
-            raw.capture.max_payload_bytes,
+            schema_version,
+            schema_version == CONFIG_SCHEMA_VERSION,
+            run_safety,
+            max_payload_bytes,
         )?;
-        let live_stationxml = validate_live_stationxml(raw.live_stationxml)?;
-        let capture_directory = match raw.capture.data_directory {
-            DataDirectoryConfig::PlatformData { relative } => {
-                validate_relative_path("capture.data_directory.relative", &relative)?;
-                normalize_path(&context.platform_data_root.join(relative))?
-            }
-            DataDirectoryConfig::Absolute { path } => {
-                if !path.is_absolute() {
-                    return Err(ConfigError::field(
-                        "capture.data_directory.path",
-                        "must be absolute when kind is `absolute`",
-                    ));
-                }
-                normalize_path(&path)?
-            }
-        };
-        if let Some(repository_root) = &context.repository_root {
-            let repository_root = normalize_path(repository_root)?;
-            if path_is_within(&capture_directory, &repository_root) {
-                return Err(ConfigError::field(
-                    "capture.data_directory",
-                    format!(
-                        "resolved path `{}` is inside Git worktree `{}`",
-                        capture_directory.display(),
-                        repository_root.display()
-                    ),
-                ));
-            }
+        let live_stationxml = validate_live_stationxml(live_stationxml)?;
+        let repository_root = context
+            .repository_root
+            .as_deref()
+            .map(normalize_path)
+            .transpose()?;
+        let capture_directory = resolve_data_directory(
+            "capture.data_directory",
+            data_directory,
+            &context.platform_data_root,
+        )?;
+        if let Some(repository_root) = repository_root.as_ref()
+            && paths_overlap(&capture_directory, repository_root)
+        {
+            return Err(ConfigError::field(
+                "capture.data_directory",
+                format!(
+                    "resolved path `{}` overlaps Git worktree `{}`",
+                    capture_directory.display(),
+                    repository_root.display()
+                ),
+            ));
         }
+        let capture_integration = validate_capture_integration(
+            schema_version,
+            integration,
+            ledger_parent,
+            &capture_directory,
+            repository_root.as_deref(),
+            &context.platform_data_root,
+            capture_run_policy.as_ref(),
+            max_payload_bytes,
+            provider_configured,
+        )?;
         Ok(Self {
-            schema_version: raw.schema_version,
-            channel_capacity: raw.runtime.channel_capacity,
-            max_payload_bytes: raw.capture.max_payload_bytes,
+            schema_version,
+            channel_capacity: runtime.channel_capacity,
+            max_payload_bytes,
             queued_payload_capacity_bytes,
             capture_directory,
             capture_run_policy,
+            capture_integration,
             provider,
             live_stationxml,
         })
@@ -527,6 +788,27 @@ impl ValidatedConfig {
         self.capture_run_policy.as_ref()
     }
 
+    /// Strict capture-integration shape selected by the configuration schema.
+    #[must_use]
+    pub const fn capture_integration(&self) -> &ValidatedCaptureIntegration {
+        &self.capture_integration
+    }
+
+    /// Returns the schema-3 reservation contract when configured.
+    #[must_use]
+    pub fn reserved_multi_inflight(&self) -> Option<&ValidatedReservedMultiInflightCapture> {
+        match &self.capture_integration {
+            ValidatedCaptureIntegration::DisabledCompatibility => None,
+            ValidatedCaptureIntegration::ReservedMultiInflight(config) => Some(config.as_ref()),
+        }
+    }
+
+    /// Package A validates configuration/topology but deliberately authorizes no contact.
+    #[must_use]
+    pub const fn provider_execution_ready(&self) -> bool {
+        false
+    }
+
     /// Returns the fail-closed external provider mode.
     #[must_use]
     pub const fn provider(&self) -> &ValidatedProvider {
@@ -546,14 +828,20 @@ impl ValidatedConfig {
         path: &Path,
         context: &ConfigValidationContext,
     ) -> Result<Self, ConfigError> {
+        if self.reserved_multi_inflight().is_some() {
+            return Err(ConfigError::field(
+                "capture.data_directory",
+                "schema 3 binds raw and ledger roots together; a raw-root-only override is forbidden",
+            ));
+        }
         let resolved = normalize_path(path)?;
         if let Some(repository_root) = &context.repository_root {
             let repository_root = normalize_path(repository_root)?;
-            if path_is_within(&resolved, &repository_root) {
+            if paths_overlap(&resolved, &repository_root) {
                 return Err(ConfigError::field(
                     "capture.data_directory",
                     format!(
-                        "resolved override `{}` is inside Git worktree `{}`",
+                        "resolved override `{}` overlaps Git worktree `{}`",
                         resolved.display(),
                         repository_root.display()
                     ),
@@ -565,25 +853,307 @@ impl ValidatedConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn validate_capture_integration(
+    schema_version: u16,
+    raw: Option<CaptureIntegrationConfig>,
+    ledger_parent: Option<DataDirectoryConfig>,
+    raw_capture_root: &Path,
+    repository_root: Option<&Path>,
+    platform_data_root: &Path,
+    policy: Option<&ValidatedCaptureRunPolicy>,
+    maximum_payload_bytes: usize,
+    provider_configured: bool,
+) -> Result<ValidatedCaptureIntegration, ConfigError> {
+    if schema_version != CONFIG_SCHEMA_VERSION {
+        return Ok(ValidatedCaptureIntegration::DisabledCompatibility);
+    }
+    let raw = raw.ok_or_else(|| {
+        ConfigError::field(
+            "capture.integration",
+            "schema 3 requires mode = `reserved_multi_inflight`",
+        )
+    })?;
+    let ledger_parent = resolve_data_directory(
+        "capture.ledger_parent",
+        ledger_parent.ok_or_else(|| {
+            ConfigError::field(
+                "capture.ledger_parent",
+                "schema 3 requires one explicit ledger parent root",
+            )
+        })?,
+        platform_data_root,
+    )?;
+    require_utf8_path("capture.data_directory", raw_capture_root)?;
+    require_utf8_path("capture.ledger_parent", &ledger_parent)?;
+    if paths_overlap(raw_capture_root, &ledger_parent) {
+        return Err(ConfigError::field(
+            "capture.ledger_parent",
+            "raw-capture root and ledger parent must not equal or contain one another",
+        ));
+    }
+    if let Some(repository_root) = repository_root
+        && paths_overlap(&ledger_parent, repository_root)
+    {
+        return Err(ConfigError::field(
+            "capture.ledger_parent",
+            format!(
+                "resolved path `{}` overlaps Git worktree `{}`",
+                ledger_parent.display(),
+                repository_root.display()
+            ),
+        ));
+    }
+    let policy = policy.ok_or_else(|| {
+        ConfigError::field(
+            "capture.run_safety",
+            "schema 3 reserved_multi_inflight capture requires the complete finite run policy",
+        )
+    })?;
+    let CaptureIntegrationConfig::ReservedMultiInflight {
+        maximum_in_flight_records,
+        priority_queue_capacity,
+        persistence_queue_capacity,
+        admission_timeout_millis,
+        shutdown_drain_timeout_millis,
+        maximum_exposure_events,
+        maximum_exposure_object_bytes,
+        capture_run_ledger_child_identity,
+        acquisition_exposure_child_identity,
+        execution_mode,
+        evidence_class,
+        activation_registration_id,
+        activation_registration_path,
+        activation_registration_sha256,
+    } = raw;
+    if capture_run_ledger_child_identity != CAPTURE_RUN_LEDGER_CHILD_IDENTITY {
+        return Err(ConfigError::field(
+            "capture.integration.capture_run_ledger_child_identity",
+            format!("must equal `{CAPTURE_RUN_LEDGER_CHILD_IDENTITY}`"),
+        ));
+    }
+    if acquisition_exposure_child_identity != ACQUISITION_EXPOSURE_CHILD_IDENTITY {
+        return Err(ConfigError::field(
+            "capture.integration.acquisition_exposure_child_identity",
+            format!("must equal `{ACQUISITION_EXPOSURE_CHILD_IDENTITY}`"),
+        ));
+    }
+    if policy.max_records() > crate::capture_tee_reservation::MAX_RESERVED_CAPTURE_TEE_RECORDS {
+        return Err(ConfigError::field(
+            "capture.run_safety.max_records",
+            format!(
+                "reserved_multi_inflight format-1 capture permits at most {} records",
+                crate::capture_tee_reservation::MAX_RESERVED_CAPTURE_TEE_RECORDS
+            ),
+        ));
+    }
+    let bounds = CaptureRunLedgerBounds::new(
+        policy.max_records(),
+        priority_queue_capacity,
+        persistence_queue_capacity,
+        maximum_in_flight_records,
+        admission_timeout_millis,
+        shutdown_drain_timeout_millis,
+    )
+    .map_err(|error| ConfigError::field("capture.integration", error.to_string()))?;
+    if bounds.maximum_in_flight() < 2 || bounds.maximum_in_flight() > bounds.max_records() {
+        return Err(ConfigError::field(
+            "capture.integration.maximum_in_flight_records",
+            format!("must be between 2 and {}", bounds.max_records()),
+        ));
+    }
+    if bounds.priority_queue_capacity() != bounds.maximum_in_flight()
+        || bounds.persistence_queue_capacity() != bounds.maximum_in_flight()
+    {
+        return Err(ConfigError::field(
+            "capture.integration.priority_queue_capacity",
+            "priority and persistence queue capacities must both equal maximum_in_flight_records",
+        ));
+    }
+    let maximum_in_flight = usize::try_from(bounds.maximum_in_flight()).map_err(|_| {
+        ConfigError::field(
+            "capture.integration.maximum_in_flight_records",
+            "does not fit this platform",
+        )
+    })?;
+    let reserved_payload_bytes = maximum_in_flight
+        .checked_mul(maximum_payload_bytes)
+        .ok_or_else(|| {
+            ConfigError::field(
+                "capture.integration.maximum_in_flight_records * capture.max_payload_bytes",
+                "product cannot be represented on this platform",
+            )
+        })?;
+    if reserved_payload_bytes > MAX_QUEUED_PAYLOAD_BYTES {
+        return Err(ConfigError::field(
+            "capture.integration.maximum_in_flight_records * capture.max_payload_bytes",
+            format!(
+                "product is {reserved_payload_bytes} bytes; must not exceed {MAX_QUEUED_PAYLOAD_BYTES} bytes"
+            ),
+        ));
+    }
+    if !(1..=MAX_ACQUISITION_EXPOSURE_EVENTS).contains(&maximum_exposure_events) {
+        return Err(ConfigError::field(
+            "capture.integration.maximum_exposure_events",
+            format!("must be between 1 and {MAX_ACQUISITION_EXPOSURE_EVENTS}"),
+        ));
+    }
+    let minimum_events =
+        crate::capture_exposure_ingress::minimum_acquisition_exposure_events(bounds.max_records())
+            .ok_or_else(|| {
+                ConfigError::field(
+                    "capture.integration.maximum_exposure_events",
+                    "required event budget overflowed u64",
+                )
+            })?;
+    if maximum_exposure_events < minimum_events {
+        return Err(ConfigError::field(
+            "capture.integration.maximum_exposure_events",
+            format!("must be at least {minimum_events} for the registered record bound"),
+        ));
+    }
+    if !(MIN_ACQUISITION_EXPOSURE_OBJECT_BYTES..=MAX_ACQUISITION_EXPOSURE_OBJECT_BYTES)
+        .contains(&maximum_exposure_object_bytes)
+    {
+        return Err(ConfigError::field(
+            "capture.integration.maximum_exposure_object_bytes",
+            format!(
+                "must be between {MIN_ACQUISITION_EXPOSURE_OBJECT_BYTES} and {MAX_ACQUISITION_EXPOSURE_OBJECT_BYTES}"
+            ),
+        ));
+    }
+    let evidence_class = match evidence_class {
+        CaptureEvidenceClassConfig::Prospective => EvidenceClass::Prospective,
+        CaptureEvidenceClassConfig::SyntheticFaultInjection => {
+            EvidenceClass::SyntheticFaultInjection
+        }
+        CaptureEvidenceClassConfig::ComponentOnly => EvidenceClass::ComponentOnly,
+    };
+    let (
+        execution_mode,
+        activation_registration_id,
+        activation_registration_sha256,
+        activation_registration_path,
+    ) = match execution_mode {
+        CaptureExecutionModeConfig::InjectedLocalFixture => {
+            if provider_configured {
+                return Err(ConfigError::field(
+                    "capture.integration.execution_mode",
+                    "injected_local_fixture requires provider.enabled = false",
+                ));
+            }
+            if activation_registration_id.is_some()
+                || activation_registration_path.is_some()
+                || activation_registration_sha256.is_some()
+            {
+                return Err(ConfigError::field(
+                    "capture.integration.activation_registration",
+                    "must be absent for injected_local_fixture execution",
+                ));
+            }
+            CaptureRunExecutionContext::injected_local_fixture(evidence_class).map_err(
+                |error| ConfigError::field("capture.integration.evidence_class", error.to_string()),
+            )?;
+            (
+                ValidatedCaptureExecutionMode::InjectedLocalFixture,
+                None,
+                None,
+                None,
+            )
+        }
+        CaptureExecutionModeConfig::RegisteredLive => {
+            if !provider_configured {
+                return Err(ConfigError::field(
+                    "capture.integration.execution_mode",
+                    "registered_live requires one enabled provider profile",
+                ));
+            }
+            let id = activation_registration_id.ok_or_else(|| {
+                ConfigError::field(
+                    "capture.integration.activation_registration_id",
+                    "is required for registered_live execution",
+                )
+            })?;
+            let hash = activation_registration_sha256.ok_or_else(|| {
+                ConfigError::field(
+                    "capture.integration.activation_registration_sha256",
+                    "is required for registered_live execution",
+                )
+            })?;
+            let path = activation_registration_path.ok_or_else(|| {
+                ConfigError::field(
+                    "capture.integration.activation_registration_path",
+                    "is required for registered_live execution",
+                )
+            })?;
+            if !path.is_absolute() {
+                return Err(ConfigError::field(
+                    "capture.integration.activation_registration_path",
+                    "must be absolute",
+                ));
+            }
+            let path = normalize_path(&path)?;
+            require_utf8_path("capture.integration.activation_registration_path", &path)?;
+            let context = CaptureRunExecutionContext::registered_live(evidence_class, id, hash)
+                .map_err(|error| {
+                    ConfigError::field(
+                        "capture.integration.activation_registration",
+                        error.to_string(),
+                    )
+                })?;
+            (
+                ValidatedCaptureExecutionMode::RegisteredLive,
+                context.activation_registration_id().map(str::to_owned),
+                context.activation_registration_sha256().map(str::to_owned),
+                Some(path),
+            )
+        }
+    };
+    let capture_run_ledger_root = ledger_parent.join(CAPTURE_RUN_LEDGER_CHILD_IDENTITY);
+    let acquisition_exposure_root = ledger_parent.join(ACQUISITION_EXPOSURE_CHILD_IDENTITY);
+    Ok(ValidatedCaptureIntegration::ReservedMultiInflight(
+        Box::new(ValidatedReservedMultiInflightCapture {
+            bounds,
+            maximum_exposure_events,
+            maximum_exposure_object_bytes,
+            execution_mode,
+            evidence_class,
+            activation_registration_id,
+            activation_registration_sha256,
+            activation_registration_path,
+            storage_topology: ValidatedCaptureStorageTopology {
+                raw_capture_root: raw_capture_root.to_path_buf(),
+                ledger_parent_root: ledger_parent,
+                capture_run_ledger_root,
+                acquisition_exposure_root,
+                repository_root: repository_root.map(Path::to_path_buf),
+            },
+        }),
+    ))
+}
+
 fn validate_capture_run_policy(
     schema_version: u16,
-    provider_enabled: bool,
+    required: bool,
     raw: Option<CaptureRunSafetyConfig>,
     max_payload_bytes: usize,
 ) -> Result<Option<ValidatedCaptureRunPolicy>, ConfigError> {
     let Some(raw) = raw else {
-        if provider_enabled {
+        if required {
             return Err(ConfigError::field(
                 "capture.run_safety",
-                "is required before an enabled provider can contact the network",
+                "is required by configuration schema 3 reserved_multi_inflight capture",
             ));
         }
         return Ok(None);
     };
-    if schema_version != CONFIG_SCHEMA_VERSION {
+    if !matches!(
+        schema_version,
+        CONFIG_SCHEMA_VERSION_V2 | CONFIG_SCHEMA_VERSION
+    ) {
         return Err(ConfigError::field(
             "capture.run_safety",
-            "requires configuration schema version 2",
+            "requires configuration schema version 2 or 3",
         ));
     }
     validate_u64_range(
@@ -757,6 +1327,7 @@ fn validate_live_stationxml(
 }
 
 fn validate_provider(
+    schema_version: u16,
     raw: ProviderConfig,
     capture_max_payload_bytes: usize,
 ) -> Result<ValidatedProvider, ConfigError> {
@@ -770,28 +1341,16 @@ fn validate_provider(
         return Ok(ValidatedProvider::Disabled);
     }
     if enabled {
-        if !raw.live_raw_retention_permitted {
+        if schema_version != CONFIG_SCHEMA_VERSION {
             return Err(ConfigError::field(
-                "provider.live_raw_retention_permitted",
-                "must be true before a live provider connection may persist raw bytes",
+                "schema_version",
+                "enabled provider profiles require schema 3 reserved_multi_inflight configuration",
             ));
         }
-        let basis = raw.retention_basis.as_deref().ok_or_else(|| {
-            ConfigError::field(
-                "provider.retention_basis",
-                "is required when live raw retention is permitted",
-            )
-        })?;
-        if basis.is_empty()
-            || basis.len() > 1_024
-            || basis.trim() != basis
-            || !basis
-                .bytes()
-                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
-        {
+        if raw.live_raw_retention_permitted || raw.retention_basis.is_some() {
             return Err(ConfigError::field(
-                "provider.retention_basis",
-                "must contain 1 to 1024 printable ASCII bytes without edge whitespace",
+                "provider.live_raw_retention_permitted",
+                "schema 3 rejects legacy permission booleans and free-text retention assertions; accountable activation and retention registration remain separate gates",
             ));
         }
     } else if raw.live_raw_retention_permitted || raw.retention_basis.is_some() {
@@ -892,6 +1451,12 @@ fn validate_provider(
 /// Strict configuration loading and validation failures.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// Configuration crossed the pre-allocation byte bound.
+    #[error("configuration is {actual} bytes; maximum is {maximum}")]
+    Size { actual: usize, maximum: usize },
+    /// Configuration bytes were not UTF-8.
+    #[error("configuration is not valid UTF-8")]
+    Encoding,
     /// Configuration file I/O failed.
     #[error("could not read configuration `{path}`: {source}")]
     Read {
@@ -983,6 +1548,37 @@ fn platform_data_root() -> Result<PathBuf, ConfigError> {
     }
 }
 
+fn resolve_data_directory(
+    field: &'static str,
+    raw: DataDirectoryConfig,
+    platform_data_root: &Path,
+) -> Result<PathBuf, ConfigError> {
+    let resolved = match raw {
+        DataDirectoryConfig::PlatformData { relative } => {
+            validate_relative_path(field, &relative)?;
+            normalize_path(&platform_data_root.join(relative))?
+        }
+        DataDirectoryConfig::Absolute { path } => {
+            if !path.is_absolute() {
+                return Err(ConfigError::field(
+                    field,
+                    "must be absolute when kind is `absolute`",
+                ));
+            }
+            normalize_path(&path)?
+        }
+    };
+    require_utf8_path(field, &resolved)?;
+    Ok(resolved)
+}
+
+fn require_utf8_path(field: &'static str, path: &Path) -> Result<(), ConfigError> {
+    if path.to_str().is_none() {
+        return Err(ConfigError::field(field, "must be valid UTF-8"));
+    }
+    Ok(())
+}
+
 fn validate_relative_path(field: &'static str, path: &Path) -> Result<(), ConfigError> {
     if path.as_os_str().is_empty() || path.is_absolute() {
         return Err(ConfigError::field(
@@ -1035,9 +1631,14 @@ fn normalize_path(path: &Path) -> Result<PathBuf, ConfigError> {
 
 #[cfg(target_os = "windows")]
 fn path_is_within(path: &Path, root: &Path) -> bool {
-    let path = path.to_string_lossy().to_lowercase();
-    let root = root.to_string_lossy().to_lowercase();
+    let path = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let root = root.to_string_lossy().replace('/', "\\").to_lowercase();
+    let root = root.trim_end_matches('\\');
     path == root || path.starts_with(&format!("{root}\\"))
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    path_is_within(left, right) || path_is_within(right, left)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1047,17 +1648,80 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        AppConfig, ConfigValidationContext, MAX_QUEUED_PAYLOAD_BYTES, ValidatedConfig,
+        AppConfig, ConfigError, ConfigValidationContext, MAX_CONFIGURATION_BYTES,
+        MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode, ValidatedConfig,
         ValidatedLiveStationXmlActivation,
     };
 
     fn context() -> ConfigValidationContext {
         ConfigValidationContext::new(
-            Some(PathBuf::from("C:/workspace")),
-            PathBuf::from("C:/platform-data"),
+            Some(absolute_test_path("workspace")),
+            absolute_test_path("platform-data"),
+        )
+    }
+
+    fn absolute_test_path(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join("experimental-eew-config-tests")
+            .join(name)
+    }
+
+    fn toml_path(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
+    fn injected_roots() -> (String, String) {
+        (
+            toml_path(&absolute_test_path("raw-capture")),
+            toml_path(&absolute_test_path("capture-ledgers")),
+        )
+    }
+
+    fn schema_three_injected(raw_root: &str, ledger_parent: &str) -> String {
+        format!(
+            r#"
+                schema_version = 3
+                [runtime]
+                channel_capacity = 8
+                [capture]
+                max_payload_bytes = 2048
+                [capture.run_safety]
+                max_duration_millis = 60000
+                capacity_check_interval_millis = 1000
+                max_records = 4
+                max_original_payload_bytes = 1048576
+                max_finalized_bytes = 1048576
+                max_temporary_bytes = 131072
+                max_file_count = 8
+                max_staging_bytes = 131072
+                warning_free_bytes = 3145728
+                stop_free_bytes = 2097152
+                reserved_operator_bytes = 1048576
+                [capture.data_directory]
+                kind = "absolute"
+                path = "{raw_root}"
+                [capture.ledger_parent]
+                kind = "absolute"
+                path = "{ledger_parent}"
+                [capture.integration]
+                mode = "reserved_multi_inflight"
+                maximum_in_flight_records = 2
+                priority_queue_capacity = 2
+                persistence_queue_capacity = 2
+                admission_timeout_millis = 1000
+                shutdown_drain_timeout_millis = 5000
+                maximum_exposure_events = 64
+                maximum_exposure_object_bytes = 4096
+                capture_run_ledger_child_identity = "capture-run-ledger-v2"
+                acquisition_exposure_child_identity = "acquisition-exposure-v1"
+                execution_mode = "injected_local_fixture"
+                evidence_class = "component_only"
+                [provider]
+                enabled = false
+            "#
         )
     }
 
@@ -1180,7 +1844,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_enablement_requires_explicit_raw_retention_permission()
+    fn schema_two_cannot_enable_a_provider_even_with_legacy_fields_absent()
     -> Result<(), Box<dyn std::error::Error>> {
         let raw: AppConfig = toml::from_str(
             r#"
@@ -1197,12 +1861,8 @@ mod tests {
             "#,
         )?;
         let error = ValidatedConfig::validate(raw, &context())
-            .expect_err("live retention must fail closed without permission");
-        assert!(
-            error
-                .to_string()
-                .contains("provider.live_raw_retention_permitted")
-        );
+            .expect_err("schema 2 must not select the legacy serial provider path");
+        assert!(error.to_string().contains("schema_version"));
         Ok(())
     }
 
@@ -1229,7 +1889,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_two_enabled_provider_cannot_omit_finite_run_policy()
+    fn schema_two_enabled_provider_is_rejected_before_runtime()
     -> Result<(), Box<dyn std::error::Error>> {
         let raw: AppConfig = toml::from_str(
             r#"
@@ -1266,17 +1926,19 @@ mod tests {
             "#,
         )?;
         let error = ValidatedConfig::validate(raw, &context())
-            .expect_err("enabled provider must require capture.run_safety");
-        assert!(error.to_string().contains("capture.run_safety"));
+            .expect_err("schema 2 provider execution must stay disabled");
+        assert!(error.to_string().contains("schema_version"));
         Ok(())
     }
 
     #[test]
-    fn complete_permitted_seedlink_profile_is_validated() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let raw: AppConfig = toml::from_str(
+    fn complete_schema_three_registered_live_profile_is_structurally_validated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activation_path = absolute_test_path("activation-fixture-0001.json");
+        let activation_path_text = toml_path(&activation_path);
+        let raw: AppConfig = toml::from_str(&format!(
             r#"
-                schema_version = 2
+                schema_version = 3
                 [runtime]
                 channel_capacity = 8
                 [capture]
@@ -1295,12 +1957,29 @@ mod tests {
                 reserved_operator_bytes = 1048576
                 [capture.data_directory]
                 kind = "platform_data"
-                relative = "experimental-eew/capture"
+                relative = "experimental-eew/raw-capture"
+                [capture.ledger_parent]
+                kind = "platform_data"
+                relative = "experimental-eew/capture-ledgers"
+                [capture.integration]
+                mode = "reserved_multi_inflight"
+                maximum_in_flight_records = 2
+                priority_queue_capacity = 2
+                persistence_queue_capacity = 2
+                admission_timeout_millis = 1000
+                shutdown_drain_timeout_millis = 5000
+                maximum_exposure_events = 128
+                maximum_exposure_object_bytes = 4096
+                capture_run_ledger_child_identity = "capture-run-ledger-v2"
+                acquisition_exposure_child_identity = "acquisition-exposure-v1"
+                execution_mode = "registered_live"
+                evidence_class = "prospective"
+                activation_registration_id = "activation-fixture-0001"
+                activation_registration_path = "{activation_path_text}"
+                activation_registration_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 [provider]
                 enabled = true
                 id = "epos-france"
-                live_raw_retention_permitted = true
-                retention_basis = "operator attests private experimental retention is permitted"
                 [provider.seedlink]
                 host = "rtserve.test"
                 port = 18000
@@ -1318,8 +1997,8 @@ mod tests {
                 reconnect_initial_ms = 100
                 reconnect_maximum_ms = 1000
                 reconnect_maximum_attempts = 3
-            "#,
-        )?;
+            "#
+        ))?;
         let validated = ValidatedConfig::validate(raw, &context())?;
         let profile = validated
             .provider()
@@ -1334,10 +2013,171 @@ mod tests {
         let policy = validated
             .capture_run_policy()
             .ok_or("enabled provider is missing finite run policy")?;
-        assert_eq!(validated.schema_version(), 2);
+        let reserved = validated
+            .reserved_multi_inflight()
+            .ok_or("schema 3 reservation contract missing")?;
+        assert_eq!(validated.schema_version(), 3);
         assert_eq!(policy.max_records(), 10);
         assert_eq!(policy.required_start_available_bytes(), 2_228_224);
+        assert_eq!(reserved.bounds().max_records(), policy.max_records());
+        assert_eq!(reserved.bounds().maximum_in_flight(), 2);
+        assert_eq!(
+            reserved.execution_mode(),
+            ValidatedCaptureExecutionMode::RegisteredLive
+        );
+        assert_eq!(
+            reserved.evidence_class(),
+            eew_domain::EvidenceClass::Prospective
+        );
+        assert_eq!(
+            reserved.activation_registration_id(),
+            Some("activation-fixture-0001")
+        );
+        assert_eq!(
+            reserved.activation_registration_sha256(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            reserved.activation_registration_path(),
+            Some(activation_path.as_path())
+        );
+        assert!(!validated.provider_execution_ready());
         Ok(())
+    }
+
+    #[test]
+    fn schema_three_injected_contract_binds_all_reservation_and_topology_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (raw_root, ledger_parent) = injected_roots();
+        let validated = ValidatedConfig::from_toml_bytes(
+            schema_three_injected(&raw_root, &ledger_parent).as_bytes(),
+            &context(),
+        )?;
+        let reserved = validated
+            .reserved_multi_inflight()
+            .ok_or("missing contract")?;
+        assert_eq!(reserved.bounds().max_records(), 4);
+        assert_eq!(reserved.bounds().priority_queue_capacity(), 2);
+        assert_eq!(reserved.bounds().persistence_queue_capacity(), 2);
+        assert_eq!(reserved.bounds().admission_timeout_millis(), 1_000);
+        assert_eq!(reserved.bounds().shutdown_drain_timeout_millis(), 5_000);
+        assert_eq!(reserved.maximum_exposure_events(), 64);
+        assert_eq!(reserved.maximum_exposure_object_bytes(), 4_096);
+        assert_eq!(
+            reserved.execution_mode(),
+            ValidatedCaptureExecutionMode::InjectedLocalFixture
+        );
+        assert_eq!(
+            reserved.evidence_class(),
+            eew_domain::EvidenceClass::ComponentOnly
+        );
+        assert!(reserved.activation_registration_id().is_none());
+        assert!(reserved.activation_registration_sha256().is_none());
+        assert!(reserved.activation_registration_path().is_none());
+        assert!(
+            reserved
+                .storage_topology()
+                .capture_run_ledger_root()
+                .ends_with("capture-run-ledger-v2")
+        );
+        assert!(
+            reserved
+                .storage_topology()
+                .acquisition_exposure_root()
+                .ends_with("acquisition-exposure-v1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_three_rejects_queue_exposure_and_root_contract_mismatch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (raw_root, ledger_parent) = injected_roots();
+        let base = schema_three_injected(&raw_root, &ledger_parent);
+        for (needle, replacement, expected) in [
+            (
+                "priority_queue_capacity = 2",
+                "priority_queue_capacity = 3",
+                "queue capacities",
+            ),
+            (
+                "maximum_exposure_events = 64",
+                "maximum_exposure_events = 27",
+                "maximum_exposure_events",
+            ),
+            (
+                "capture-run-ledger-v2",
+                "wrong-ledger-child",
+                "capture_run_ledger_child_identity",
+            ),
+        ] {
+            let error = ValidatedConfig::from_toml_bytes(
+                base.replacen(needle, replacement, 1).as_bytes(),
+                &context(),
+            )
+            .expect_err("contract mismatch must fail");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        let nested_parent = toml_path(&absolute_test_path("raw-capture").join("ledgers"));
+        let nested = schema_three_injected(&raw_root, &nested_parent);
+        assert!(
+            ValidatedConfig::from_toml_bytes(nested.as_bytes(), &context())
+                .expect_err("nested roots must fail")
+                .to_string()
+                .contains("must not equal or contain")
+        );
+        let equal = schema_three_injected(&raw_root, &raw_root);
+        assert!(
+            ValidatedConfig::from_toml_bytes(equal.as_bytes(), &context())
+                .expect_err("equal roots must fail")
+                .to_string()
+                .contains("must not equal or contain")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_three_rejects_activation_claim_mismatch_and_legacy_permission_text()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (raw_root, ledger_parent) = injected_roots();
+        let activation_path = toml_path(&absolute_test_path("activation-1.json"));
+        let local_with_activation = schema_three_injected(&raw_root, &ledger_parent).replace(
+            "evidence_class = \"component_only\"",
+            "evidence_class = \"component_only\"\nactivation_registration_id = \"forbidden\"",
+        );
+        assert!(
+            ValidatedConfig::from_toml_bytes(local_with_activation.as_bytes(), &context())
+                .expect_err("local activation identity must fail")
+                .to_string()
+                .contains("must be absent")
+        );
+        let mut live = schema_three_injected(&raw_root, &ledger_parent)
+            .replace("execution_mode = \"injected_local_fixture\"", "execution_mode = \"registered_live\"")
+            .replace("evidence_class = \"component_only\"", &format!("evidence_class = \"prospective\"\nactivation_registration_id = \"activation-1\"\nactivation_registration_path = \"{activation_path}\"\nactivation_registration_sha256 = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""))
+            .replace("enabled = false", "enabled = true\nid = \"fixture-provider\"\nlive_raw_retention_permitted = true\nretention_basis = \"legacy free text\"\n[provider.seedlink]\nhost = \"fixture.invalid\"\nport = 18000\nprotocol = \"v4\"\nsecurity = \"tls\"\nnetwork = \"FR\"\nstation = \"ABJF\"\nselectors = [\"00_HH?.D\"]\nuser_agent = \"experimental-eew/0.1\"\nconnection_timeout_ms = 2000\nnegotiation_timeout_ms = 2000\nframe_timeout_ms = 2000\nmax_v4_payload_bytes = 1024\nmax_frame_bytes = 1296\nreconnect_initial_ms = 100\nreconnect_maximum_ms = 1000\nreconnect_maximum_attempts = 3");
+        let error = ValidatedConfig::from_toml_bytes(live.as_bytes(), &context())
+            .expect_err("legacy permission assertion must fail");
+        assert!(error.to_string().contains("legacy permission"), "{error}");
+        live = live.replace(
+            "live_raw_retention_permitted = true\nretention_basis = \"legacy free text\"\n",
+            "",
+        );
+        let validated = ValidatedConfig::from_toml_bytes(live.as_bytes(), &context());
+        assert!(validated.is_ok(), "{validated:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_configuration_reader_rejects_overlimit_and_non_utf8_input() {
+        let overlimit = vec![b' '; MAX_CONFIGURATION_BYTES + 1];
+        assert!(matches!(
+            ValidatedConfig::from_toml_bytes(&overlimit, &context()),
+            Err(ConfigError::Size { .. })
+        ));
+        assert!(matches!(
+            ValidatedConfig::from_toml_bytes(&[0xff], &context()),
+            Err(ConfigError::Encoding)
+        ));
     }
 
     #[test]
@@ -1380,7 +2220,8 @@ mod tests {
 
     #[test]
     fn capture_inside_repository_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
-        let raw: AppConfig = toml::from_str(
+        let capture_path = toml_path(&absolute_test_path("workspace").join("local-capture"));
+        let raw: AppConfig = toml::from_str(&format!(
             r#"
                 schema_version = 1
                 [runtime]
@@ -1389,12 +2230,36 @@ mod tests {
                 max_payload_bytes = 1024
                 [capture.data_directory]
                 kind = "absolute"
-                path = "C:/workspace/local-capture"
+                path = "{capture_path}"
                 [provider]
                 enabled = false
-            "#,
-        )?;
+            "#
+        ))?;
         assert!(ValidatedConfig::validate(raw, &context()).is_err());
+
+        let capture_path = toml_path(
+            absolute_test_path("workspace")
+                .parent()
+                .ok_or("workspace has no parent")?,
+        );
+        let raw: AppConfig = toml::from_str(&format!(
+            r#"
+                schema_version = 1
+                [runtime]
+                channel_capacity = 8
+                [capture]
+                max_payload_bytes = 1024
+                [capture.data_directory]
+                kind = "absolute"
+                path = "{capture_path}"
+                [provider]
+                enabled = false
+            "#
+        ))?;
+        assert!(
+            ValidatedConfig::validate(raw, &context()).is_err(),
+            "a capture root containing the worktree must also fail"
+        );
         Ok(())
     }
 }

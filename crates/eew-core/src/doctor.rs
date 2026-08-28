@@ -9,6 +9,7 @@ use eew_capture::{
 
 use crate::{
     Clock, RELEASE_STAGE_ID, SystemClock, ValidatedConfig, ValidatedLiveStationXmlActivation,
+    prepare_capture_storage_topology,
 };
 
 /// Pass/fail state for one local prerequisite.
@@ -122,7 +123,15 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
     ));
 
     if let Some(config) = config {
-        check_storage(config.capture_directory(), &mut checks);
+        if let Some(reserved) = config.reserved_multi_inflight() {
+            check_schema_three_storage(reserved.storage_topology(), &mut checks);
+        } else {
+            checks.push(pass(
+                "capture_storage_topology",
+                "schema-1/2 compatibility mode has no provider execution and does not select the schema-3 topology",
+            ));
+            check_storage(config.capture_directory(), &mut checks);
+        }
         match config.live_stationxml() {
             ValidatedLiveStationXmlActivation::Disabled => checks.push(pass(
                 "live_stationxml_activation",
@@ -130,6 +139,10 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
             )),
         }
     } else {
+        checks.push(fail(
+            "capture_storage_topology",
+            "skipped because configuration is invalid",
+        ));
         checks.push(fail(
             "data_directory_writable",
             "skipped because configuration is invalid",
@@ -159,7 +172,7 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
         "failed"
     };
     DoctorReport {
-        schema_version: "eewctl.doctor/2",
+        schema_version: "eewctl.doctor/3",
         release_stage: RELEASE_STAGE_ID,
         status,
         experimental: true,
@@ -175,6 +188,43 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
             manifest_format_version: MANIFEST_FORMAT_VERSION,
         },
         checks,
+    }
+}
+
+fn check_schema_three_storage(
+    plan: &crate::ValidatedCaptureStorageTopology,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    match prepare_capture_storage_topology(plan) {
+        Ok(topology) => {
+            checks.push(pass(
+                "capture_storage_topology",
+                format!(
+                    "{} fixed empty raw/ledger topology {:?}; provider contact remained disabled",
+                    topology.schema_version(),
+                    topology.disposition()
+                ),
+            ));
+            checks.push(pass(
+                "data_directory_writable",
+                "dedicated schema-3 roots were created or verified with stable identities and no read-only marker; no destructive write probe was used",
+            ));
+            checks.push(pass(
+                "manifest_verification",
+                "new-run raw and fixed ledger child roots are empty; no existing object was selected or mutated",
+            ));
+        }
+        Err(error) => {
+            checks.push(fail("capture_storage_topology", error.to_string()));
+            checks.push(fail(
+                "data_directory_writable",
+                "schema-3 storage preparation failed before a writable empty topology was established",
+            ));
+            checks.push(fail(
+                "manifest_verification",
+                "schema-3 storage preparation requires explicit inspect/recover handling",
+            ));
+        }
     }
 }
 
@@ -243,7 +293,9 @@ fn fail(name: &'static str, detail: impl Into<String>) -> DoctorCheck {
 
 #[cfg(test)]
 mod tests {
-    use crate::RELEASE_STAGE_ID;
+    use tempfile::TempDir;
+
+    use crate::{ConfigValidationContext, RELEASE_STAGE_ID, ValidatedConfig};
 
     use super::run_doctor;
 
@@ -255,5 +307,29 @@ mod tests {
         assert!(report.checks.iter().any(|check| {
             check.name == "live_stationxml_activation" && check.status == super::CheckStatus::Fail
         }));
+    }
+
+    #[test]
+    fn schema_three_doctor_prepares_and_reverifies_only_the_fixed_empty_topology()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let context = ConfigValidationContext::new(None, temporary.path().join("platform"));
+        let config = ValidatedConfig::from_toml_bytes(
+            include_bytes!("../../../config/reserved_multi_inflight.example.toml"),
+            &context,
+        )?;
+        for _attempt in 0..2 {
+            let report = run_doctor(Ok(&config));
+            assert_eq!(report.schema_version, "eewctl.doctor/3");
+            assert!(report.passed());
+            assert!(report.checks.iter().any(|check| {
+                check.name == "capture_storage_topology" && check.status == super::CheckStatus::Pass
+            }));
+        }
+        let topology = config.reserved_multi_inflight().unwrap().storage_topology();
+        assert!(topology.raw_capture_root().is_dir());
+        assert!(topology.capture_run_ledger_root().is_dir());
+        assert!(topology.acquisition_exposure_root().is_dir());
+        Ok(())
     }
 }

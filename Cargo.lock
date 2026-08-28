@@ -1092,6 +1092,7 @@ dependencies = [
  "eew-ingest",
  "miniseed-rs",
  "proptest",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

@@ -50,6 +50,15 @@ const FIXED_EVENT_MARGIN: u64 = 8;
 // loss stop/invalidation pair; and requested/drained/final shutdown.
 const NEXT_FRAME_EVENT_RESERVE_BASE: u64 = 9;
 
+/// Minimum event budget that can account for every registered record and closure.
+#[must_use]
+pub const fn minimum_acquisition_exposure_events(maximum_records: u64) -> Option<u64> {
+    match maximum_records.checked_mul(EVENTS_PER_REGISTERED_RECORD) {
+        Some(record_events) => record_events.checked_add(FIXED_EVENT_MARGIN),
+        None => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum ExposureTrackedCaptureAdmission {
@@ -204,12 +213,9 @@ impl ExposureTrackedCaptureTeeIngress {
         {
             return Err(ExposureTrackedCaptureError::RegistrationMismatch);
         }
-        let maximum_events_required = tee_registration
-            .bounds()
-            .max_records()
-            .checked_mul(EVENTS_PER_REGISTERED_RECORD)
-            .and_then(|value| value.checked_add(FIXED_EVENT_MARGIN))
-            .ok_or(ExposureTrackedCaptureError::AccountingOverflow)?;
+        let maximum_events_required =
+            minimum_acquisition_exposure_events(tee_registration.bounds().max_records())
+                .ok_or(ExposureTrackedCaptureError::AccountingOverflow)?;
         if exposure_registration.maximum_events() < maximum_events_required {
             return Err(ExposureTrackedCaptureError::ExposureEventBudget {
                 observed: exposure_registration.maximum_events(),

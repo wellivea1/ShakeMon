@@ -1,0 +1,10 @@
+schema_version = 65535
+[runtime]
+channel_capacity = 1
+[capture]
+max_payload_bytes = 1
+[capture.data_directory]
+kind = "platform_data"
+relative = "fuzz/raw"
+[provider]
+enabled = false

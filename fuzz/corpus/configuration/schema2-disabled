@@ -1,0 +1,22 @@
+schema_version = 2
+[runtime]
+channel_capacity = 1
+[capture]
+max_payload_bytes = 1024
+[capture.run_safety]
+max_duration_millis = 60000
+capacity_check_interval_millis = 1000
+max_records = 2
+max_original_payload_bytes = 1048576
+max_finalized_bytes = 1048576
+max_temporary_bytes = 131072
+max_file_count = 4
+max_staging_bytes = 131072
+warning_free_bytes = 3145728
+stop_free_bytes = 2097152
+reserved_operator_bytes = 1048576
+[capture.data_directory]
+kind = "platform_data"
+relative = "fuzz/raw"
+[provider]
+enabled = false

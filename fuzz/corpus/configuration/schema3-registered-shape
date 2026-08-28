@@ -1,0 +1,41 @@
+schema_version = 3
+[runtime]
+channel_capacity = 2
+[capture]
+max_payload_bytes = 1024
+[capture.run_safety]
+max_duration_millis = 60000
+capacity_check_interval_millis = 1000
+max_records = 2
+max_original_payload_bytes = 1048576
+max_finalized_bytes = 1048576
+max_temporary_bytes = 131072
+max_file_count = 4
+max_staging_bytes = 131072
+warning_free_bytes = 3145728
+stop_free_bytes = 2097152
+reserved_operator_bytes = 1048576
+[capture.data_directory]
+kind = "platform_data"
+relative = "fuzz/raw"
+[capture.ledger_parent]
+kind = "platform_data"
+relative = "fuzz/ledgers"
+[capture.integration]
+mode = "reserved_multi_inflight"
+maximum_in_flight_records = 2
+priority_queue_capacity = 2
+persistence_queue_capacity = 2
+admission_timeout_millis = 1000
+shutdown_drain_timeout_millis = 5000
+maximum_exposure_events = 64
+maximum_exposure_object_bytes = 4096
+capture_run_ledger_child_identity = "capture-run-ledger-v2"
+acquisition_exposure_child_identity = "acquisition-exposure-v1"
+execution_mode = "registered_live"
+evidence_class = "prospective"
+activation_registration_id = "fuzz-registration"
+activation_registration_path = "relative-shape-refusal.json"
+activation_registration_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+[provider]
+enabled = true

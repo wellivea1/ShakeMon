@@ -11,6 +11,7 @@ mod archive_replay_tests;
 mod bounded_response_equalizer;
 mod capture_exposure_ingress;
 mod capture_run;
+mod capture_storage_topology;
 mod capture_tee;
 mod capture_tee_ingress;
 mod capture_tee_reservation;
@@ -96,11 +97,15 @@ pub use capture_exposure_ingress::{
     EXPOSURE_TRACKED_CAPTURE_SHUTDOWN_SCHEMA, ExposureTrackedCaptureAdmission,
     ExposureTrackedCaptureConfiguration, ExposureTrackedCaptureError,
     ExposureTrackedCaptureResolution, ExposureTrackedCaptureShutdown,
-    ExposureTrackedCaptureTeeIngress,
+    ExposureTrackedCaptureTeeIngress, minimum_acquisition_exposure_events,
 };
 pub use capture_run::{
     CaptureCapacityState, CaptureRunPreflight, CaptureRunSafetyError, CaptureRunStopReason,
     CaptureStorageObservation, preflight_capture_run,
+};
+pub use capture_storage_topology::{
+    CAPTURE_STORAGE_TOPOLOGY_SCHEMA, CaptureStorageTopologyDisposition,
+    CaptureStorageTopologyError, PreparedCaptureStorageTopology, prepare_capture_storage_topology,
 };
 pub use capture_tee::{
     CAPTURE_TEE_ADMISSION_SCHEMA, CAPTURE_TEE_COMPLETION_SCHEMA, CAPTURE_TEE_SHUTDOWN_SCHEMA,
@@ -179,10 +184,12 @@ pub use components::{
     SampleContinuity, SessionContinuity, classify_component_orientation,
 };
 pub use config::{
-    AppConfig, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
-    MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureRunPolicy, ValidatedConfig,
-    ValidatedLiveStationXmlActivation, ValidatedProvider, ValidatedSeedLinkProvider,
-    find_repository_root,
+    ACQUISITION_EXPOSURE_CHILD_IDENTITY, AppConfig, CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError,
+    ConfigValidationContext, MAX_CHANNEL_CAPACITY, MAX_CONFIGURATION_BYTES,
+    MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode, ValidatedCaptureIntegration,
+    ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology, ValidatedConfig,
+    ValidatedLiveStationXmlActivation, ValidatedProvider, ValidatedReservedMultiInflightCapture,
+    ValidatedSeedLinkProvider, find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,

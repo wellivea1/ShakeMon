@@ -12,6 +12,7 @@ mod alpha;
 mod capture_fuzz;
 mod capture_run_ledger_fuzz;
 mod completion_status;
+mod config_fuzz;
 mod context_manifest_fuzz;
 mod context_package_fuzz;
 mod context_source_fuzz;

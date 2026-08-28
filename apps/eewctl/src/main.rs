@@ -24,18 +24,16 @@ use eew_core::{
     ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyStatistics,
     ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceStatistics,
     ComponentCoherenceWindowSummary, ComponentInputObservation, ConfigValidationContext,
-    GroundworkPipeline, HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary,
-    RELEASE_STAGE_ID, RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions,
-    ReplayResult, ReplaySchedule, ReplaySession, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureRunSafety, SeedLinkCaptureSummary, StationHealthRegistration,
+    HealthAssessedComponentWindowSummary, ManualClock, PhysicalSummary, RELEASE_STAGE_ID,
+    RELEASE_STAGE_LABEL, ReplayAction, ReplayLimits, ReplayMode, ReplayOptions, ReplayResult,
+    ReplaySchedule, ReplaySession, StationHealthRegistration,
     StationProviderHealthAggregationAnalyzer, StationProviderHealthAggregationConfig,
     StationProviderHealthAggregationSnapshot, StationProviderHealthAggregationStatistics,
-    SystemClock, ValidatedConfig, WaveformHealthAnalyzer, WaveformHealthConfig,
-    WaveformHealthStatistics, WaveformNormalizationSummary, build_groundwork_runtime,
-    find_repository_root, normalize_verified_seedlink_capture, plan_capture_replay,
+    ValidatedConfig, WaveformHealthAnalyzer, WaveformHealthConfig, WaveformHealthStatistics,
+    WaveformNormalizationSummary, build_groundwork_runtime, find_repository_root,
+    normalize_verified_seedlink_capture, plan_capture_replay, prepare_capture_storage_topology,
     read_replay_fault_plan_file, run_doctor, run_fixture_capture, run_fixture_verify,
-    run_seedlink_capture, verify_canonical_input_ledger_file_against_capture,
-    write_canonical_input_ledger_file,
+    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
 };
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -49,7 +47,6 @@ use serde::Serialize;
 const FIXTURE_BYTES: &[u8] = include_bytes!("../../../tests/fixtures/synthetic-transport.bin");
 const FIXTURE_UTC_NANOS: i64 = 1_800_000_000_000_000_000;
 const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
-const MAX_PROVIDER_OUTPUT_EVENTS: usize = 8_192;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -84,7 +81,7 @@ enum Command {
         #[command(subcommand)]
         command: FixtureCommand,
     },
-    /// Connect an explicitly permitted provider through immutable raw capture.
+    /// Inspect provider captures; new provider contact remains Package-B locked.
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
@@ -125,7 +122,7 @@ enum FixtureCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
-    /// Capture and read back an exact bounded number of SeedLink frames.
+    /// Reserved capture command; Package A prepares topology then refuses contact.
     Capture {
         /// Number of non-overlap frames to durably capture.
         #[arg(long, default_value_t = 1)]
@@ -326,22 +323,12 @@ struct ConfigValidationOutput {
     channel_capacity: usize,
     max_payload_bytes: usize,
     capture_directory: String,
+    capture_integration_mode: &'static str,
+    ledger_parent_directory: Option<String>,
+    provider_profile_configured: bool,
     provider_connections_enabled: bool,
     finite_capture_run_policy_configured: bool,
     live_stationxml_enabled: bool,
-    warning_capability: bool,
-    qualification: &'static str,
-}
-
-#[derive(Serialize)]
-struct ProviderCaptureOutput {
-    schema_version: &'static str,
-    release_stage: &'static str,
-    provider_id: String,
-    endpoint_id: String,
-    summary: SeedLinkCaptureSummary,
-    events: Vec<SeedLinkCaptureEvent>,
-    omitted_event_count: u64,
     warning_capability: bool,
     qualification: &'static str,
 }
@@ -526,15 +513,29 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             command: ConfigCommand::Validate,
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
+            let reserved = config.reserved_multi_inflight();
             let output = ConfigValidationOutput {
-                schema_version: "eewctl.config.validate/3",
+                schema_version: "eewctl.config.validate/4",
                 configuration_schema_version: config.schema_version(),
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 channel_capacity: config.channel_capacity(),
                 max_payload_bytes: config.max_payload_bytes(),
                 capture_directory: config.capture_directory().display().to_string(),
-                provider_connections_enabled: config.provider().is_enabled(),
+                capture_integration_mode: if reserved.is_some() {
+                    "reserved_multi_inflight"
+                } else {
+                    "disabled_compatibility"
+                },
+                ledger_parent_directory: reserved.map(|config| {
+                    config
+                        .storage_topology()
+                        .ledger_parent_root()
+                        .display()
+                        .to_string()
+                }),
+                provider_profile_configured: config.provider().is_enabled(),
+                provider_connections_enabled: config.provider_execution_ready(),
                 finite_capture_run_policy_configured: config.capture_run_policy().is_some(),
                 live_stationxml_enabled: config.live_stationxml().is_enabled(),
                 warning_capability: false,
@@ -542,12 +543,13 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             };
             write_output(cli.json, &output, || {
                 format!(
-                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; provider connections: {}; live StationXML: {}; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; capture integration: {}; provider profile: {}; provider connections: disabled; live StationXML: {}; warning capability: none",
                     config.capture_directory().display(),
+                    output.capture_integration_mode,
                     if config.provider().is_enabled() {
-                        "enabled"
+                        "configured"
                     } else {
-                        "disabled"
+                        "absent"
                     },
                     if config.live_stationxml().is_enabled() {
                         "enabled"
@@ -605,81 +607,10 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             Ok(CommandStatus::Success)
         }
         Command::Provider {
-            command: ProviderCommand::Capture { frames },
+            command: ProviderCommand::Capture { frames: _ },
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
-            let profile = config
-                .provider()
-                .seedlink()
-                .context("provider capture requires provider.enabled = true and a validated SeedLink profile")?;
-            let policy = *config
-                .capture_run_policy()
-                .context("provider capture requires a finite schema-2 capture.run_safety policy")?;
-            if *frames > policy.max_records() {
-                anyhow::bail!(
-                    "requested frame limit {frames} exceeds registered capture.run_safety.max_records ({})",
-                    policy.max_records()
-                );
-            }
-            let storage = Arc::new(FilesystemCaptureStorage::new(config.capture_directory())?);
-            let pipeline = GroundworkPipeline::start(
-                storage.clone(),
-                config.channel_capacity(),
-                config.max_payload_bytes(),
-            )?;
-            let client = pipeline.client();
-            let limit = SeedLinkCaptureLimit::frames(*frames)?;
-            let clock = SystemClock::new();
-            let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
-            let mut events = Vec::new();
-            let mut omitted_event_count = 0_u64;
-            let capture_result = {
-                let capture = run_seedlink_capture(
-                    profile,
-                    &client,
-                    &clock,
-                    SeedLinkCaptureRunSafety::new(policy, storage),
-                    limit,
-                    shutdown_receiver,
-                    |event| {
-                        if events.len() < MAX_PROVIDER_OUTPUT_EVENTS {
-                            events.push(event.clone());
-                        } else {
-                            omitted_event_count = omitted_event_count.saturating_add(1);
-                        }
-                    },
-                );
-                tokio::pin!(capture);
-                tokio::select! {
-                    result = &mut capture => result,
-                    signal = tokio::signal::ctrl_c() => {
-                        signal.context("wait for provider-capture shutdown signal")?;
-                        let _previous_shutdown = shutdown_sender.send_replace(true);
-                        capture.as_mut().await
-                    }
-                }
-            };
-            let shutdown_result = pipeline.shutdown().await;
-            let summary = capture_result?;
-            let _health = shutdown_result?;
-            let output = ProviderCaptureOutput {
-                schema_version: "eewctl.provider.capture/2",
-                release_stage: RELEASE_STAGE_ID,
-                provider_id: profile.provider_id().as_str().to_owned(),
-                endpoint_id: profile.endpoint_id().as_str().to_owned(),
-                summary,
-                events,
-                omitted_event_count,
-                warning_capability: false,
-                qualification: "experimental raw capture only; not an earthquake warning or operational qualification",
-            };
-            write_output(cli.json, &output, || {
-                format!(
-                    "{RELEASE_STAGE_LABEL}; captured and read back {} exact provider frame(s); skipped {} explicit overlap(s); warning capability: none",
-                    output.summary.captured_frames, output.summary.skipped_overlaps
-                )
-            })?;
-            Ok(CommandStatus::Success)
+            prepare_provider_capture_package_a(&config)
         }
         Command::Provider {
             command: ProviderCommand::Verify { capture_dir },
@@ -1616,10 +1547,26 @@ fn apply_override(
     path: Option<&Path>,
     context: &ConfigValidationContext,
 ) -> Result<ValidatedConfig> {
+    if config.reserved_multi_inflight().is_some() {
+        anyhow::bail!(
+            "schema-3 raw and ledger roots are one reserved_multi_inflight topology; legacy fixture, verification, waveform, and replay commands cannot select the old serial path, and existing roots require the later Package-D inspect/recover owner"
+        );
+    }
     match path {
         Some(path) => Ok(config.with_capture_directory_override(path, context)?),
         None => Ok(config),
     }
+}
+
+fn prepare_provider_capture_package_a(config: &ValidatedConfig) -> Result<CommandStatus> {
+    let reserved = config.reserved_multi_inflight().context(
+        "provider capture requires configuration schema 3 reserved_multi_inflight; schemas 1 and 2 remain readable only with provider execution disabled",
+    )?;
+    let topology = prepare_capture_storage_topology(reserved.storage_topology())?;
+    anyhow::bail!(
+        "schema-3 storage topology is {:?}, but provider capture requires the Package B single acquisition owner; no provider was contacted",
+        topology.disposition()
+    )
 }
 
 fn causal_passband_config(
@@ -1734,6 +1681,31 @@ mod tests {
         std::fs::write(&path, b"1234")?;
         assert_eq!(read_bounded_file(&path, 4, "fixture")?, b"1234");
         assert!(read_bounded_file(&path, 3, "fixture").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn provider_capture_prepares_schema_three_topology_then_fails_before_transport() -> Result<()> {
+        let temporary = TempDir::new()?;
+        let context = ConfigValidationContext::new(None, temporary.path().join("platform"));
+        let config = ValidatedConfig::from_toml_bytes(
+            include_bytes!("../../../config/reserved_multi_inflight.example.toml"),
+            &context,
+        )?;
+        let error = prepare_provider_capture_package_a(&config)
+            .err()
+            .context("Package A unexpectedly executed provider capture")?;
+        assert!(error.to_string().contains("no provider was contacted"));
+        let topology = config
+            .reserved_multi_inflight()
+            .context("missing schema-3 contract")?
+            .storage_topology();
+        assert!(topology.raw_capture_root().is_dir());
+        assert!(topology.capture_run_ledger_root().is_dir());
+        assert!(topology.acquisition_exposure_root().is_dir());
+        let error = apply_override(config, None, &context)
+            .expect_err("schema 3 must not reach any legacy capture consumer");
+        assert!(error.to_string().contains("old serial path"));
         Ok(())
     }
 
