@@ -91,9 +91,11 @@ pub use run_ledger_v2::{
     verify_capture_run_ledger_v2, verify_capture_run_ledger_versioned,
 };
 pub use storage::{
-    CaptureStorage, CaptureStorageIdentity, CaptureStorageInventory,
-    CaptureStorageInventoryMonitor, CaptureStorageInventoryObject,
-    CaptureStorageInventoryObjectKind, CaptureStorageMonitor, CaptureStorageSnapshot,
-    FilesystemCaptureStorage, ImmutableObjectWriter, capture_temporary_file_belongs_to,
+    CaptureStorage, CaptureStorageDeletion, CaptureStorageDeletionDisposition,
+    CaptureStorageDeletionRequest, CaptureStorageEvidence, CaptureStorageExactObjectState,
+    CaptureStorageIdentity, CaptureStorageInventory, CaptureStorageInventoryMonitor,
+    CaptureStorageInventoryObject, CaptureStorageInventoryObjectKind, CaptureStorageMonitor,
+    CaptureStorageSnapshot, FilesystemCaptureStorage, ImmutableObjectWriter,
+    MAX_CAPTURE_STORAGE_DELETION_OBJECT_BYTES, capture_temporary_file_belongs_to,
     capture_temporary_file_prefix,
 };

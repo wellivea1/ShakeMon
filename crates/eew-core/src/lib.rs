@@ -56,6 +56,7 @@ mod record_ownership_tests;
 mod replay;
 mod response_correction;
 mod rt0_control;
+mod rt0_deletion;
 mod runtime;
 mod sample_grid;
 mod stationxml_refresh;
@@ -395,6 +396,10 @@ pub use rt0_control::{
     prepare_rt0_revocation, rt0_raw_inventory_sha256, verify_rt0_control_registration_bytes,
     verify_rt0_deletion_intent_bytes, verify_rt0_deletion_registration_bytes,
     verify_rt0_result_bytes, verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
+};
+pub use rt0_deletion::{
+    MAX_RT0_DELETION_EVIDENCE_OBJECTS, RT0_DELETION_EXECUTOR_IDENTITY, Rt0DeletionExecutionReceipt,
+    Rt0DeletionExecutor, Rt0DeletionExecutorError,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 pub use sample_grid::{

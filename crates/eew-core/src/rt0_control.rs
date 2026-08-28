@@ -341,6 +341,26 @@ impl Rt0StorageRootIdentities {
             retention,
         })
     }
+
+    #[must_use]
+    pub const fn raw(self) -> CaptureStorageIdentity {
+        self.raw
+    }
+
+    #[must_use]
+    pub const fn ledger(self) -> CaptureStorageIdentity {
+        self.ledger
+    }
+
+    #[must_use]
+    pub const fn output(self) -> CaptureStorageIdentity {
+        self.output
+    }
+
+    #[must_use]
+    pub const fn retention(self) -> CaptureStorageIdentity {
+        self.retention
+    }
 }
 
 /// Fully cross-checked pre-contact authority. It deliberately exposes no method

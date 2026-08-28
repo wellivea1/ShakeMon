@@ -1,13 +1,19 @@
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 use eew_capture::{
-    CAPTURE_COMPRESSION_PROFILE_V2, CaptureStorage, CaptureStorageIdentity,
+    CAPTURE_COMPRESSION_PROFILE_V2, CaptureError, CaptureStorage, CaptureStorageDeletion,
+    CaptureStorageDeletionDisposition, CaptureStorageDeletionRequest,
+    CaptureStorageExactObjectState, CaptureStorageIdentity, CaptureStorageInventory,
+    CaptureStorageInventoryMonitor, CaptureStorageMonitor, CaptureStorageSnapshot,
     FilesystemCaptureStorage,
 };
 use tempfile::TempDir;
 
 use super::*;
-use crate::{RawCaptureActivation, verify_raw_capture_activation_bytes};
+use crate::{
+    RT0_DELETION_EXECUTOR_IDENTITY, RawCaptureActivation, Rt0DeletionExecutor,
+    Rt0DeletionExecutorError, verify_raw_capture_activation_bytes,
+};
 
 fn hash(byte: char) -> String {
     std::iter::repeat_n(byte, 64).collect()
@@ -428,6 +434,847 @@ fn tombstone_record(
         prior_result_sha256: result.canonical_sha256().to_hex(),
         claims: Rt0ClaimLimits::conservative(),
     }
+}
+
+struct DeletionFixture {
+    _raw_dir: TempDir,
+    _ledger_dir: TempDir,
+    _output_dir: TempDir,
+    _retention_dir: TempDir,
+    raw: Arc<FilesystemCaptureStorage>,
+    output: Arc<FilesystemCaptureStorage>,
+    retention: Arc<FilesystemCaptureStorage>,
+    authority: PreparedRt0PrecontactAuthority,
+    result: ValidatedRt0Result,
+    revocation: ValidatedRt0Revocation,
+    deletion: ValidatedRt0DeletionRegistration,
+    intent: ValidatedRt0DeletionIntent,
+    intent_receipt: Rt0ControlArtifactReceipt,
+}
+
+fn deletion_fixture() -> Result<DeletionFixture, Box<dyn std::error::Error>> {
+    let raw_dir = TempDir::new()?;
+    let ledger_dir = TempDir::new()?;
+    let output_dir = TempDir::new()?;
+    let retention_dir = TempDir::new()?;
+    let raw = Arc::new(FilesystemCaptureStorage::new(raw_dir.path())?);
+    let ledger = Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?);
+    let output = Arc::new(FilesystemCaptureStorage::new(output_dir.path())?);
+    let retention = Arc::new(FilesystemCaptureStorage::new(retention_dir.path())?);
+
+    let mut activation_record = activation_record()?;
+    activation_record.host.capture_root_identity_sha256 = raw
+        .storage_identity()
+        .ok_or("raw identity absent")?
+        .registration_sha256()
+        .to_hex();
+    activation_record.host.ledger_root_identity_sha256 = ledger
+        .storage_identity()
+        .ok_or("ledger identity absent")?
+        .registration_sha256()
+        .to_hex();
+    activation_record.operations.output_root_identity_sha256 = output
+        .storage_identity()
+        .ok_or("output identity absent")?
+        .registration_sha256()
+        .to_hex();
+    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
+    let mut control_record = control_record(&activation);
+    control_record.retention_root_identity_sha256 = retention
+        .storage_identity()
+        .ok_or("retention identity absent")?
+        .registration_sha256()
+        .to_hex();
+    let control = prepare_rt0_control_registration(control_record, &activation)?;
+    let storage_roots = Rt0StorageRootIdentities::new(
+        raw.storage_identity().ok_or("raw identity absent")?,
+        ledger.storage_identity().ok_or("ledger identity absent")?,
+        output.storage_identity().ok_or("output identity absent")?,
+        retention
+            .storage_identity()
+            .ok_or("retention identity absent")?,
+    )?;
+    let authority = prepare_rt0_precontact_authority(
+        activation.clone(),
+        control.clone(),
+        runtime_binding(&activation, &control),
+        storage_roots,
+    )?;
+
+    let mut objects_and_bytes = vec![
+        (Rt0RawObjectKind::Chunk, b"registered chunk bytes".to_vec()),
+        (
+            Rt0RawObjectKind::Manifest,
+            b"registered manifest bytes".to_vec(),
+        ),
+    ];
+    let mut registered = Vec::new();
+    for (kind, bytes) in objects_and_bytes.drain(..) {
+        let object_hash = sha256(&bytes).to_hex();
+        let file_name = match kind {
+            Rt0RawObjectKind::Chunk => format!("{object_hash}.eewc"),
+            Rt0RawObjectKind::Manifest => format!("{object_hash}.manifest.json"),
+        };
+        registered.push((
+            Rt0RawObjectReference {
+                kind,
+                file_name,
+                sha256: object_hash,
+                bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            },
+            bytes,
+        ));
+    }
+    registered.sort_by(|left, right| left.0.file_name.cmp(&right.0.file_name));
+    for (object, bytes) in &registered {
+        raw.write_immutable(&object.file_name, bytes)?;
+    }
+
+    let mut result_record = result_record(&activation, &control);
+    result_record.raw_objects = registered
+        .iter()
+        .map(|(object, _)| object.clone())
+        .collect();
+    result_record.metrics =
+        metrics(u64::try_from(result_record.raw_objects.len()).unwrap_or(u64::MAX));
+    let result = prepare_rt0_result(result_record, &activation, &control, None, None, None)?;
+    let revocation = prepare_rt0_revocation(
+        revocation_record(&activation, &control, &result),
+        &activation,
+        &control,
+        &result,
+    )?;
+    let deletion = prepare_rt0_deletion_registration(
+        deletion_record(&activation, &control, &result, &revocation)?,
+        &activation,
+        &control,
+        &result,
+        &revocation,
+        None,
+    )?;
+    let intent = prepare_rt0_deletion_intent(
+        intent_record(&activation, &control, &deletion),
+        &activation,
+        &control,
+        &deletion,
+    )?;
+    let writer =
+        Rt0ControlArtifactWriter::new(authority.clone(), output.clone(), retention.clone())?;
+    writer.write_result(&result, None, None, None)?;
+    writer.write_revocation(&revocation, &result)?;
+    writer.write_deletion_registration(&deletion, &result, &revocation, None)?;
+    let intent_receipt = writer.write_deletion_intent(&intent, &deletion)?;
+
+    Ok(DeletionFixture {
+        _raw_dir: raw_dir,
+        _ledger_dir: ledger_dir,
+        _output_dir: output_dir,
+        _retention_dir: retention_dir,
+        raw,
+        output,
+        retention,
+        authority,
+        result,
+        revocation,
+        deletion,
+        intent,
+        intent_receipt,
+    })
+}
+
+#[derive(Clone)]
+struct FailingDeletionStorage {
+    inner: Arc<FilesystemCaptureStorage>,
+    fail_file_name: String,
+    claim_success_without_deleting: bool,
+    inject_unknown_after_deleting: bool,
+}
+
+impl CaptureStorageMonitor for FailingDeletionStorage {
+    fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+        self.inner.snapshot()
+    }
+}
+
+impl CaptureStorageInventoryMonitor for FailingDeletionStorage {
+    fn inventory_storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        self.inner.inventory_storage_identity()
+    }
+
+    fn inventory(&self, maximum_objects: usize) -> Result<CaptureStorageInventory, CaptureError> {
+        self.inner.inventory(maximum_objects)
+    }
+}
+
+impl CaptureStorage for FailingDeletionStorage {
+    fn storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        self.inner.storage_identity()
+    }
+
+    fn write_immutable(&self, file_name: &str, bytes: &[u8]) -> Result<(), CaptureError> {
+        self.inner.write_immutable(file_name, bytes)
+    }
+
+    fn read(&self, file_name: &str) -> Result<Vec<u8>, CaptureError> {
+        self.inner.read(file_name)
+    }
+
+    fn read_optional(&self, file_name: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+        self.inner.read_optional(file_name)
+    }
+
+    fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+        self.inner.list_file_names()
+    }
+}
+
+impl CaptureStorageDeletion for FailingDeletionStorage {
+    fn deletion_storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        self.inner.storage_identity()
+    }
+
+    fn verify_exact_object(
+        &self,
+        request: &CaptureStorageDeletionRequest,
+    ) -> Result<CaptureStorageExactObjectState, CaptureError> {
+        self.inner.verify_exact_object(request)
+    }
+
+    fn delete_exact_object(
+        &self,
+        request: &CaptureStorageDeletionRequest,
+    ) -> Result<CaptureStorageDeletionDisposition, CaptureError> {
+        if request.file_name() == self.fail_file_name {
+            if self.inject_unknown_after_deleting {
+                let disposition = self.inner.delete_exact_object(request)?;
+                self.inner
+                    .write_immutable("injected-after-deletion.bin", b"unexpected")?;
+                Ok(disposition)
+            } else if self.claim_success_without_deleting {
+                Ok(CaptureStorageDeletionDisposition::Deleted)
+            } else {
+                Err(CaptureError::StorageFailure {
+                    operation: "injected_exact_deletion",
+                    message: "injected deletion failure".to_owned(),
+                })
+            }
+        } else {
+            self.inner.delete_exact_object(request)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FailingTombstoneStorage {
+    inner: Arc<FilesystemCaptureStorage>,
+}
+
+impl CaptureStorageMonitor for FailingTombstoneStorage {
+    fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+        self.inner.snapshot()
+    }
+}
+
+impl CaptureStorageInventoryMonitor for FailingTombstoneStorage {
+    fn inventory_storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        self.inner.inventory_storage_identity()
+    }
+
+    fn inventory(&self, maximum_objects: usize) -> Result<CaptureStorageInventory, CaptureError> {
+        self.inner.inventory(maximum_objects)
+    }
+}
+
+impl CaptureStorage for FailingTombstoneStorage {
+    fn storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        self.inner.storage_identity()
+    }
+
+    fn write_immutable(&self, file_name: &str, bytes: &[u8]) -> Result<(), CaptureError> {
+        if file_name.ends_with(RT0_RETENTION_TOMBSTONE_FILE_SUFFIX) {
+            Err(CaptureError::StorageFailure {
+                operation: "injected_tombstone_write",
+                message: "injected tombstone failure".to_owned(),
+            })
+        } else {
+            self.inner.write_immutable(file_name, bytes)
+        }
+    }
+
+    fn read(&self, file_name: &str) -> Result<Vec<u8>, CaptureError> {
+        self.inner.read(file_name)
+    }
+
+    fn read_optional(&self, file_name: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+        self.inner.read_optional(file_name)
+    }
+
+    fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+        self.inner.list_file_names()
+    }
+}
+
+#[test]
+fn deletion_executor_removes_only_registered_objects_and_durably_tombstones()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = deletion_fixture()?;
+    let executor = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?;
+    let finalized = fixture.intent.record().created_utc_unix_nanos + 1;
+    let receipt = executor.execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        finalized,
+    )?;
+    assert_eq!(receipt.executor_identity(), RT0_DELETION_EXECUTOR_IDENTITY);
+    assert!(!receipt.provider_contact_performed_by_executor());
+    assert_eq!(receipt.attempted_objects(), 2);
+    assert_eq!(receipt.deleted_objects(), 2);
+    assert_eq!(receipt.already_missing_objects(), 0);
+    assert_eq!(receipt.failed_objects(), 0);
+    assert_eq!(receipt.not_attempted_objects(), 0);
+    assert_eq!(receipt.first_failure_category(), None);
+    assert_eq!(
+        receipt.tombstone_receipt().kind,
+        Rt0ControlArtifactKind::RetentionTombstone
+    );
+    assert_eq!(receipt.tombstone().record().raw_objects_remaining, 0);
+    assert!(!receipt.tombstone().record().incident_required);
+    assert!(
+        receipt
+            .tombstone()
+            .record()
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.disposition == Rt0DeletionOutcomeDisposition::Deleted)
+    );
+    assert!(fixture.raw.list_file_names()?.is_empty());
+    assert_eq!(fixture.output.list_file_names()?.len(), 2);
+    assert_eq!(fixture.retention.list_file_names()?.len(), 3);
+
+    let repeated = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        finalized + 1,
+    );
+    assert!(matches!(
+        repeated,
+        Err(Rt0DeletionExecutorError::AttemptAlreadyFinalized)
+    ));
+    Ok(())
+}
+
+#[test]
+fn deletion_executor_refuses_wrong_authority_receipt_and_inventory_without_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = deletion_fixture()?;
+    assert!(matches!(
+        Rt0DeletionExecutor::new(
+            fixture.authority.clone(),
+            fixture.output.clone(),
+            fixture.output.clone(),
+            fixture.retention.clone(),
+        ),
+        Err(Rt0DeletionExecutorError::AuthorityMismatch)
+    ));
+
+    let mut wrong_receipt = fixture.intent_receipt.clone();
+    wrong_receipt.sha256 = hash('0');
+    let wrong_receipt_result = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &wrong_receipt,
+        None,
+        fixture.intent.record().created_utc_unix_nanos + 1,
+    );
+    assert!(matches!(
+        wrong_receipt_result,
+        Err(Rt0DeletionExecutorError::IntentReceiptMismatch)
+    ));
+    assert_eq!(fixture.raw.list_file_names()?.len(), 2);
+
+    fixture
+        .raw
+        .write_immutable("unregistered.bin", b"unexpected")?;
+    let unknown_inventory_result = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        fixture.intent.record().created_utc_unix_nanos + 1,
+    );
+    assert!(matches!(
+        unknown_inventory_result,
+        Err(Rt0DeletionExecutorError::UnexpectedRawInventory)
+    ));
+    assert_eq!(fixture.raw.list_file_names()?.len(), 3);
+    assert_eq!(fixture.retention.list_file_names()?.len(), 2);
+
+    let tampered_fixture = deletion_fixture()?;
+    let tampered_name = tampered_fixture.intent.record().raw_inventory[0]
+        .file_name
+        .clone();
+    let tampered_length = usize::try_from(tampered_fixture.intent.record().raw_inventory[0].bytes)?;
+    fs::write(
+        tampered_fixture._raw_dir.path().join(&tampered_name),
+        vec![0x5a; tampered_length],
+    )?;
+    let tampered_result = Rt0DeletionExecutor::new(
+        tampered_fixture.authority.clone(),
+        tampered_fixture.raw.clone(),
+        tampered_fixture.output.clone(),
+        tampered_fixture.retention.clone(),
+    )?
+    .execute(
+        &tampered_fixture.result,
+        &tampered_fixture.revocation,
+        &tampered_fixture.deletion,
+        &tampered_fixture.intent,
+        &tampered_fixture.intent_receipt,
+        None,
+        tampered_fixture.intent.record().created_utc_unix_nanos + 1,
+    );
+    assert!(matches!(
+        tampered_result,
+        Err(Rt0DeletionExecutorError::StoragePreflight {
+            category: eew_capture::CaptureErrorCategory::Integrity
+        })
+    ));
+    assert_eq!(tampered_fixture.raw.list_file_names()?.len(), 2);
+    assert_eq!(tampered_fixture.retention.list_file_names()?.len(), 2);
+
+    let missing_intent_fixture = deletion_fixture()?;
+    fs::remove_file(
+        missing_intent_fixture
+            ._retention_dir
+            .path()
+            .join(&missing_intent_fixture.intent_receipt.file_name),
+    )?;
+    let missing_intent_result = Rt0DeletionExecutor::new(
+        missing_intent_fixture.authority.clone(),
+        missing_intent_fixture.raw.clone(),
+        missing_intent_fixture.output.clone(),
+        missing_intent_fixture.retention.clone(),
+    )?
+    .execute(
+        &missing_intent_fixture.result,
+        &missing_intent_fixture.revocation,
+        &missing_intent_fixture.deletion,
+        &missing_intent_fixture.intent,
+        &missing_intent_fixture.intent_receipt,
+        None,
+        missing_intent_fixture
+            .intent
+            .record()
+            .created_utc_unix_nanos
+            + 1,
+    );
+    assert!(matches!(
+        missing_intent_result,
+        Err(Rt0DeletionExecutorError::ReferencedArtifactNotDurable)
+    ));
+    assert_eq!(missing_intent_fixture.raw.list_file_names()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn deletion_executor_stops_after_missing_or_failed_object() -> Result<(), Box<dyn std::error::Error>>
+{
+    let missing_fixture = deletion_fixture()?;
+    let first_name = missing_fixture.intent.record().raw_inventory[0]
+        .file_name
+        .clone();
+    fs::remove_file(missing_fixture._raw_dir.path().join(&first_name))?;
+    let missing_receipt = Rt0DeletionExecutor::new(
+        missing_fixture.authority.clone(),
+        missing_fixture.raw.clone(),
+        missing_fixture.output.clone(),
+        missing_fixture.retention.clone(),
+    )?
+    .execute(
+        &missing_fixture.result,
+        &missing_fixture.revocation,
+        &missing_fixture.deletion,
+        &missing_fixture.intent,
+        &missing_fixture.intent_receipt,
+        None,
+        missing_fixture.intent.record().created_utc_unix_nanos + 1,
+    )?;
+    assert_eq!(missing_receipt.attempted_objects(), 1);
+    assert_eq!(missing_receipt.already_missing_objects(), 1);
+    assert_eq!(missing_receipt.not_attempted_objects(), 1);
+    assert_eq!(
+        missing_receipt.tombstone().record().raw_objects_remaining,
+        1
+    );
+    assert!(missing_receipt.tombstone().record().incident_required);
+    assert_eq!(missing_fixture.raw.list_file_names()?.len(), 1);
+
+    let failed_fixture = deletion_fixture()?;
+    let failing_raw = Arc::new(FailingDeletionStorage {
+        inner: failed_fixture.raw.clone(),
+        fail_file_name: failed_fixture.intent.record().raw_inventory[0]
+            .file_name
+            .clone(),
+        claim_success_without_deleting: false,
+        inject_unknown_after_deleting: false,
+    });
+    let failed_receipt = Rt0DeletionExecutor::new(
+        failed_fixture.authority.clone(),
+        failing_raw,
+        failed_fixture.output.clone(),
+        failed_fixture.retention.clone(),
+    )?
+    .execute(
+        &failed_fixture.result,
+        &failed_fixture.revocation,
+        &failed_fixture.deletion,
+        &failed_fixture.intent,
+        &failed_fixture.intent_receipt,
+        None,
+        failed_fixture.intent.record().created_utc_unix_nanos + 1,
+    )?;
+    assert_eq!(failed_receipt.attempted_objects(), 1);
+    assert_eq!(failed_receipt.failed_objects(), 1);
+    assert_eq!(failed_receipt.not_attempted_objects(), 1);
+    assert_eq!(
+        failed_receipt.first_failure_category(),
+        Some(eew_capture::CaptureErrorCategory::Storage)
+    );
+    assert_eq!(failed_receipt.tombstone().record().raw_objects_remaining, 2);
+    assert!(failed_receipt.tombstone().record().incident_required);
+    assert_eq!(failed_fixture.raw.list_file_names()?.len(), 2);
+
+    let false_success_fixture = deletion_fixture()?;
+    let false_success_raw = Arc::new(FailingDeletionStorage {
+        inner: false_success_fixture.raw.clone(),
+        fail_file_name: false_success_fixture.intent.record().raw_inventory[0]
+            .file_name
+            .clone(),
+        claim_success_without_deleting: true,
+        inject_unknown_after_deleting: false,
+    });
+    let false_success_receipt = Rt0DeletionExecutor::new(
+        false_success_fixture.authority.clone(),
+        false_success_raw,
+        false_success_fixture.output.clone(),
+        false_success_fixture.retention.clone(),
+    )?
+    .execute(
+        &false_success_fixture.result,
+        &false_success_fixture.revocation,
+        &false_success_fixture.deletion,
+        &false_success_fixture.intent,
+        &false_success_fixture.intent_receipt,
+        None,
+        false_success_fixture.intent.record().created_utc_unix_nanos + 1,
+    )?;
+    assert_eq!(false_success_receipt.deleted_objects(), 0);
+    assert_eq!(false_success_receipt.failed_objects(), 1);
+    assert_eq!(
+        false_success_receipt.first_failure_category(),
+        Some(eew_capture::CaptureErrorCategory::Integrity)
+    );
+    assert_eq!(false_success_fixture.raw.list_file_names()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn deletion_executor_requires_recovery_when_inventory_changes_during_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = deletion_fixture()?;
+    let mutating_raw = Arc::new(FailingDeletionStorage {
+        inner: fixture.raw.clone(),
+        fail_file_name: fixture.intent.record().raw_inventory[0].file_name.clone(),
+        claim_success_without_deleting: false,
+        inject_unknown_after_deleting: true,
+    });
+    let result = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        mutating_raw,
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        fixture.intent.record().created_utc_unix_nanos + 1,
+    );
+    assert!(matches!(
+        result,
+        Err(Rt0DeletionExecutorError::PostMutationInventoryRecoveryRequired)
+    ));
+    assert_eq!(
+        fixture.raw.list_file_names()?,
+        vec!["injected-after-deletion.bin".to_owned()]
+    );
+    assert_eq!(fixture.retention.list_file_names()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn deletion_executor_requires_the_exact_successor_result_and_tombstone_chain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = deletion_fixture()?;
+    let failing_raw = Arc::new(FailingDeletionStorage {
+        inner: fixture.raw.clone(),
+        fail_file_name: fixture.intent.record().raw_inventory[0].file_name.clone(),
+        claim_success_without_deleting: false,
+        inject_unknown_after_deleting: false,
+    });
+    let first_receipt = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        failing_raw,
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        fixture.intent.record().created_utc_unix_nanos + 1,
+    )?;
+    let first_tombstone = first_receipt.tombstone().clone();
+    assert_eq!(first_tombstone.record().raw_objects_remaining, 2);
+
+    let activation = fixture.authority.activation();
+    let control = fixture.authority.control();
+    let mut successor_record = fixture.result.record().clone();
+    successor_record.revision = 2;
+    successor_record.previous_result_sha256 = Some(fixture.result.canonical_sha256().to_hex());
+    successor_record.revocation_sha256 = Some(fixture.revocation.canonical_sha256().to_hex());
+    successor_record.retention_tombstone_sha256 = Some(first_tombstone.canonical_sha256().to_hex());
+    successor_record.metrics = metrics(2);
+    let successor = prepare_rt0_result(
+        successor_record,
+        activation,
+        control,
+        Some(&fixture.result),
+        Some(&fixture.revocation),
+        Some(&first_tombstone),
+    )?;
+    let writer = Rt0ControlArtifactWriter::new(
+        fixture.authority.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?;
+    writer.write_result(
+        &successor,
+        Some(&fixture.result),
+        Some(&fixture.revocation),
+        Some(&first_tombstone),
+    )?;
+
+    let mut second_record = deletion_record(activation, control, &successor, &fixture.revocation)?;
+    second_record.deletion_registration_id = "rt0-fr-delete-0002".to_owned();
+    second_record.attempt_ordinal = 2;
+    second_record.previous_tombstone_sha256 = Some(first_tombstone.canonical_sha256().to_hex());
+    second_record.registered_utc_unix_nanos = first_tombstone.record().finalized_utc_unix_nanos + 1;
+    let second_deletion = prepare_rt0_deletion_registration(
+        second_record,
+        activation,
+        control,
+        &successor,
+        &fixture.revocation,
+        Some(&first_tombstone),
+    )?;
+    writer.write_deletion_registration(
+        &second_deletion,
+        &successor,
+        &fixture.revocation,
+        Some(&first_tombstone),
+    )?;
+    let second_intent = prepare_rt0_deletion_intent(
+        intent_record(activation, control, &second_deletion),
+        activation,
+        control,
+        &second_deletion,
+    )?;
+    let second_intent_receipt = writer.write_deletion_intent(&second_intent, &second_deletion)?;
+
+    let missing_previous = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &successor,
+        &fixture.revocation,
+        &second_deletion,
+        &second_intent,
+        &second_intent_receipt,
+        None,
+        second_intent.record().created_utc_unix_nanos + 1,
+    );
+    assert!(matches!(
+        missing_previous,
+        Err(Rt0DeletionExecutorError::ArtifactBindingMismatch)
+    ));
+    assert_eq!(fixture.raw.list_file_names()?.len(), 2);
+
+    let second_receipt = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &successor,
+        &fixture.revocation,
+        &second_deletion,
+        &second_intent,
+        &second_intent_receipt,
+        Some(&first_tombstone),
+        second_intent.record().created_utc_unix_nanos + 1,
+    )?;
+    assert_eq!(second_receipt.deleted_objects(), 2);
+    assert_eq!(
+        second_receipt.tombstone().record().deletion_attempt_ordinal,
+        2
+    );
+    assert_eq!(second_receipt.tombstone().record().raw_objects_remaining, 0);
+    assert!(fixture.raw.list_file_names()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn deletion_executor_never_claims_success_when_tombstone_write_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = deletion_fixture()?;
+    let failing_retention = Arc::new(FailingTombstoneStorage {
+        inner: fixture.retention.clone(),
+    });
+    let result = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        failing_retention,
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        fixture.intent.record().created_utc_unix_nanos + 1,
+    );
+    assert!(matches!(
+        result,
+        Err(Rt0DeletionExecutorError::TombstoneDurabilityUnknown)
+    ));
+    assert!(fixture.raw.list_file_names()?.is_empty());
+    assert_eq!(fixture.retention.list_file_names()?.len(), 2);
+
+    let recovered = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        fixture.intent.record().created_utc_unix_nanos + 2,
+    )?;
+    assert_eq!(recovered.already_missing_objects(), 1);
+    assert_eq!(recovered.not_attempted_objects(), 1);
+    assert_eq!(recovered.tombstone().record().raw_objects_remaining, 1);
+    assert!(recovered.tombstone().record().incident_required);
+    Ok(())
+}
+
+#[test]
+fn deletion_executor_validates_time_before_mutation_and_marks_late_completion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = deletion_fixture()?;
+    let invalid_time = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        fixture.intent.record().created_utc_unix_nanos - 1,
+    );
+    assert!(matches!(
+        invalid_time,
+        Err(Rt0DeletionExecutorError::InvalidFinalizationTime)
+    ));
+    assert_eq!(fixture.raw.list_file_names()?.len(), 2);
+
+    let late = Rt0DeletionExecutor::new(
+        fixture.authority.clone(),
+        fixture.raw.clone(),
+        fixture.output.clone(),
+        fixture.retention.clone(),
+    )?
+    .execute(
+        &fixture.result,
+        &fixture.revocation,
+        &fixture.deletion,
+        &fixture.intent,
+        &fixture.intent_receipt,
+        None,
+        fixture.deletion.record().deletion_deadline_utc_unix_nanos + 1,
+    )?;
+    assert_eq!(late.deleted_objects(), 2);
+    assert_eq!(late.tombstone().record().raw_objects_remaining, 0);
+    assert!(late.tombstone().record().incident_required);
+    assert!(!late.tombstone().record().new_deletion_registration_required);
+    Ok(())
 }
 
 #[test]

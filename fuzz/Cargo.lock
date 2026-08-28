@@ -165,6 +165,7 @@ dependencies = [
  "eew-domain",
  "flate2",
  "fs4",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
