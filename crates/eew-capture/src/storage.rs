@@ -290,6 +290,16 @@ impl CaptureStorageIdentity {
         hasher.update(stable_identifier);
         Self(hasher.finalize().into())
     }
+
+    /// Derives the identity used by filesystem storage from an already
+    /// canonicalized root path.
+    #[must_use]
+    pub fn from_filesystem_canonical_root(canonical_root: &Path) -> Self {
+        Self::from_stable_bytes(
+            "filesystem-canonical-root-v1",
+            &path_identity_bytes(canonical_root),
+        )
+    }
 }
 
 impl fmt::Debug for CaptureStorageIdentity {
@@ -313,10 +323,7 @@ impl FilesystemCaptureStorage {
             .map_err(|source| CaptureError::io("create_capture_directory", &root, source))?;
         let canonical_root = fs::canonicalize(&root)
             .map_err(|source| CaptureError::io("identify_capture_directory", &root, source))?;
-        let identity = CaptureStorageIdentity::from_stable_bytes(
-            "filesystem-canonical-root-v1",
-            &path_identity_bytes(&canonical_root),
-        );
+        let identity = CaptureStorageIdentity::from_filesystem_canonical_root(&canonical_root);
         Ok(Self { root, identity })
     }
 

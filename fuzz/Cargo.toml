@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 eew-capture = { version = "=0.1.0", path = "../crates/eew-capture" }
+eew-core = { version = "=0.1.0", path = "../crates/eew-core" }
 eew-domain = { version = "=0.1.0", path = "../crates/eew-domain" }
 eew-ingest = { version = "=0.1.0", path = "../crates/eew-ingest" }
 eew-map-context = { version = "=0.1.0", path = "../crates/eew-map-context" }
@@ -19,6 +20,13 @@ quick-xml = { version = "=0.41.0", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 time = { version = "=0.3.55", features = ["parsing"] }
+
+[[bin]]
+name = "configuration"
+path = "fuzz_targets/configuration.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "capture_envelope"

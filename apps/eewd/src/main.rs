@@ -11,8 +11,8 @@ use clap::Parser;
 use eew_capture::FilesystemCaptureStorage;
 use eew_core::{
     ConfigValidationContext, GroundworkPipeline, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
-    SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SystemClock, ValidatedConfig,
-    build_groundwork_runtime, find_repository_root, preflight_capture_run, run_seedlink_capture,
+    ValidatedConfig, build_groundwork_runtime, find_repository_root,
+    prepare_capture_storage_topology,
 };
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -132,41 +132,25 @@ async fn run(cli: Cli) -> Result<()> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     let config = ValidatedConfig::load(&cli.config, &context)?;
-    let storage = Arc::new(FilesystemCaptureStorage::new(config.capture_directory())?);
-    if config.provider().is_enabled() {
-        let policy = *config
-            .capture_run_policy()
-            .context("enabled provider is missing mandatory finite capture-run policy")?;
-        let preflight = preflight_capture_run(policy, storage.as_ref())?;
-        tracing::info!(
-            component = "capture_run_safety",
-            available_bytes = preflight.storage.available_bytes,
-            required_start_available_bytes = preflight.required_start_available_bytes,
-            capacity_state = ?preflight.storage.capacity_state,
-            provider_contacted = false,
-            "finite capture-run storage preflight passed"
-        );
+    if prepare_schema_three_boundary(&config, cli.dry_run)? {
+        return Ok(());
     }
+    let storage = Arc::new(FilesystemCaptureStorage::new(config.capture_directory())?);
     let pipeline = GroundworkPipeline::start(
         storage.clone(),
         config.channel_capacity(),
         config.max_payload_bytes(),
     )?;
-    let mut live_stationxml_owner =
+    let live_stationxml_owner =
         eewd::live_stationxml::LiveStationXmlDaemonOwner::disabled(config.channel_capacity())?;
 
     tracing::info!(
         component = "eewd",
         release_stage = RELEASE_STAGE_ID,
-        mode = if cli.dry_run {
-            "dry_run"
-        } else if config.provider().is_enabled() {
-            "seedlink_capture"
-        } else {
-            "idle"
-        },
+        mode = if cli.dry_run { "dry_run" } else { "idle" },
         experimental = true,
-        provider_connections_enabled = config.provider().is_enabled(),
+        provider_profile_configured = config.provider().is_enabled(),
+        provider_connections_enabled = config.provider_execution_ready(),
         live_stationxml_enabled = config.live_stationxml().is_enabled(),
         warning_capability = false,
         queue_capacity = config.channel_capacity(),
@@ -175,80 +159,6 @@ async fn run(cli: Cli) -> Result<()> {
 
     let run_result = if cli.dry_run {
         Ok(())
-    } else if let Some(profile) = config.provider().seedlink() {
-        let policy = *config
-            .capture_run_policy()
-            .context("enabled provider is missing mandatory finite capture-run policy")?;
-        let client = pipeline.client();
-        let clock = SystemClock::new();
-        let (shutdown_sender, shutdown_receiver) = tokio::sync::watch::channel(false);
-        let acquisition = run_seedlink_capture(
-            profile,
-            &client,
-            &clock,
-            SeedLinkCaptureRunSafety::new(policy, storage),
-            SeedLinkCaptureLimit::continuous(),
-            shutdown_receiver,
-            |event| {
-                if let eew_core::SeedLinkCaptureEvent::Captured { capture, .. } = event {
-                    match live_stationxml_owner.observe_durable_capture(capture, &clock) {
-                        Ok(dispatch) => match serde_json::to_string(&dispatch) {
-                            Ok(dispatch_json) => tracing::info!(
-                                component = "live_stationxml_owner",
-                                dispatch_json,
-                                "durable capture reached the live metadata ownership boundary"
-                            ),
-                            Err(error) => tracing::error!(
-                                component = "live_stationxml_owner",
-                                error_category = "dispatch_serialization",
-                                error = %error,
-                                "could not serialize live metadata dispatch"
-                            ),
-                        },
-                        Err(error) => tracing::error!(
-                            component = "live_stationxml_owner",
-                            error_category = "metadata_dispatch",
-                            error = %error,
-                            "live metadata processing is unavailable; durable capture remains retained"
-                        ),
-                    }
-                }
-                match serde_json::to_string(event) {
-                    Ok(event_json) => tracing::info!(
-                        component = "seedlink_capture",
-                        event_json,
-                        "SeedLink capture state changed"
-                    ),
-                    Err(error) => tracing::error!(
-                        component = "seedlink_capture",
-                        error_category = "event_serialization",
-                        error = %error,
-                        "could not serialize SeedLink capture event"
-                    ),
-                }
-            },
-        );
-        tokio::pin!(acquisition);
-        let result = tokio::select! {
-            result = &mut acquisition => result,
-            signal = tokio::signal::ctrl_c() => {
-                signal.context("wait for shutdown signal")?;
-                let _previous_shutdown = shutdown_sender.send_replace(true);
-                acquisition.as_mut().await
-            }
-        };
-        result
-            .map(|summary| {
-                tracing::info!(
-                    component = "seedlink_capture",
-                    captured_frames = summary.captured_frames,
-                    skipped_overlaps = summary.skipped_overlaps,
-                    reconnects_scheduled = summary.reconnects_scheduled,
-                    termination = ?summary.termination,
-                    "SeedLink acquisition stopped"
-                );
-            })
-            .map_err(anyhow::Error::from)
     } else {
         tokio::signal::ctrl_c()
             .await
@@ -281,4 +191,61 @@ async fn run(cli: Cli) -> Result<()> {
         "groundwork pipeline shut down cleanly"
     );
     Ok(())
+}
+
+fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Result<bool> {
+    let Some(reserved) = config.reserved_multi_inflight() else {
+        return Ok(false);
+    };
+    let topology = prepare_capture_storage_topology(reserved.storage_topology())?;
+    tracing::info!(
+        component = "capture_storage_topology",
+        schema_version = topology.schema_version(),
+        disposition = ?topology.disposition(),
+        provider_profile_configured = config.provider().is_enabled(),
+        provider_connections_enabled = config.provider_execution_ready(),
+        provider_contacted = topology.provider_contacted(),
+        complete_exposure = topology.complete_exposure(),
+        "schema-3 empty storage topology is prepared"
+    );
+    if !dry_run {
+        anyhow::bail!(
+            "schema-3 reserved_multi_inflight execution requires the Package B single acquisition owner; Package A prepared the empty topology but provider contact remains disabled"
+        );
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn schema_three_dry_run_prepares_topology_and_non_dry_run_refuses_before_capture() -> Result<()>
+    {
+        let temporary = TempDir::new()?;
+        let context = ConfigValidationContext::new(None, temporary.path().join("platform"));
+        let config = ValidatedConfig::from_toml_bytes(
+            include_bytes!("../../../config/reserved_multi_inflight.example.toml"),
+            &context,
+        )?;
+        assert!(prepare_schema_three_boundary(&config, true)?);
+        let plan = config
+            .reserved_multi_inflight()
+            .context("missing schema-3 contract")?
+            .storage_topology();
+        assert!(plan.raw_capture_root().is_dir());
+        assert!(plan.capture_run_ledger_root().is_dir());
+        assert!(plan.acquisition_exposure_root().is_dir());
+        let error = prepare_schema_three_boundary(&config, false)
+            .expect_err("non-dry Package-A execution must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("provider contact remains disabled")
+        );
+        Ok(())
+    }
 }

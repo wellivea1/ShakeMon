@@ -13,6 +13,7 @@ use crate::{
     acquisition_exposure_fuzz::exercise_fuzz_input as exercise_acquisition_exposure_fuzz_input,
     capture_fuzz::exercise_fuzz_input as exercise_capture_fuzz_input,
     capture_run_ledger_fuzz::exercise_fuzz_input as exercise_capture_run_ledger_fuzz_input,
+    config_fuzz::exercise_fuzz_input as exercise_config_fuzz_input,
     context_manifest_fuzz::exercise_fuzz_input as exercise_context_manifest_fuzz_input,
     context_package_fuzz::exercise_fuzz_input as exercise_context_package_fuzz_input,
     context_source_fuzz::exercise_fuzz_input as exercise_context_source_fuzz_input,
@@ -200,6 +201,15 @@ const STATIONXML_CORPUS_FILES: [&str; 6] = [
     "valid-minimal",
     "wrong-namespace",
 ];
+const CONFIGURATION_CORPUS_FILES: [&str; 7] = [
+    "malformed-toml",
+    "schema1-disabled",
+    "schema2-disabled",
+    "schema3-injected",
+    "schema3-registered-shape",
+    "unknown-field",
+    "unknown-schema",
+];
 
 #[derive(Clone, Copy)]
 struct TargetSpec {
@@ -209,7 +219,13 @@ struct TargetSpec {
     exercise: fn(&[u8]),
 }
 
-const TARGETS: [TargetSpec; 11] = [
+const TARGETS: [TargetSpec; 12] = [
+    TargetSpec {
+        name: "configuration",
+        corpus_directory: "fuzz/corpus/configuration",
+        expected_files: &CONFIGURATION_CORPUS_FILES,
+        exercise: exercise_config_fuzz_input,
+    },
     TargetSpec {
         name: "provider_audit",
         corpus_directory: "fuzz/corpus/provider_audit",
@@ -317,7 +333,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
     }
 
     Ok(FuzzSmokeReport {
-        schema_version: "eew.fuzz-smoke/10",
+        schema_version: "eew.fuzz-smoke/11",
         targets: reports,
         total_corpus_files,
         total_corpus_bytes,
@@ -535,7 +551,7 @@ mod tests {
                     .expect("committed corpora must repeat"),
             )
         });
-        assert_eq!(first.schema_version, "eew.fuzz-smoke/10");
+        assert_eq!(first.schema_version, "eew.fuzz-smoke/11");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
         assert_eq!(first.total_executed_cases, second.total_executed_cases);

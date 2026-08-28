@@ -1181,9 +1181,11 @@ mod tests {
 
     fn validated_config(path: &Path) -> Result<ValidatedConfig, Box<dyn Error>> {
         let path = path.to_string_lossy().replace('\\', "/");
+        let ledger_parent = format!("{path}-ledgers");
+        let activation_path = format!("{path}-activation.json");
         let raw: AppConfig = toml::from_str(&format!(
             r#"
-                schema_version = 2
+                schema_version = 3
                 [runtime]
                 channel_capacity = 4
                 [capture]
@@ -1203,11 +1205,28 @@ mod tests {
                 [capture.data_directory]
                 kind = "absolute"
                 path = "{path}"
+                [capture.ledger_parent]
+                kind = "absolute"
+                path = "{ledger_parent}"
+                [capture.integration]
+                mode = "reserved_multi_inflight"
+                maximum_in_flight_records = 4
+                priority_queue_capacity = 4
+                persistence_queue_capacity = 4
+                admission_timeout_millis = 1000
+                shutdown_drain_timeout_millis = 5000
+                maximum_exposure_events = 1024
+                maximum_exposure_object_bytes = 65536
+                capture_run_ledger_child_identity = "capture-run-ledger-v2"
+                acquisition_exposure_child_identity = "acquisition-exposure-v1"
+                execution_mode = "registered_live"
+                evidence_class = "prospective"
+                activation_registration_id = "synthetic-acquisition-tests"
+                activation_registration_path = "{activation_path}"
+                activation_registration_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 [provider]
                 enabled = true
                 id = "fixture-provider"
-                live_raw_retention_permitted = true
-                retention_basis = "registered synthetic integration fixture"
                 [provider.seedlink]
                 host = "seedlink.test"
                 port = 18500

@@ -11,6 +11,7 @@ description = "Bounded modular-monolith orchestration for experimental EEW groun
 eew-capture.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
+same-file.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
