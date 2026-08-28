@@ -1,6 +1,6 @@
 use std::{
     fmt, fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -269,6 +269,105 @@ pub trait CaptureStorage: Send + Sync {
     fn list_file_names(&self) -> Result<Vec<String>, CaptureError>;
 }
 
+/// Maximum bytes admitted by the exact-object deletion seam.
+///
+/// This exceeds the registered format-2 maximum object size while keeping a
+/// corrupted caller from causing an unbounded verification read.
+pub const MAX_CAPTURE_STORAGE_DELETION_OBJECT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Exact bounded object identity accepted by the deletion-only storage seam.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureStorageDeletionRequest {
+    file_name: String,
+    expected_bytes: u64,
+    expected_sha256: ContentHash,
+}
+
+impl CaptureStorageDeletionRequest {
+    /// Validates one immediate file name and bounded nonempty object identity.
+    pub fn new(
+        file_name: impl Into<String>,
+        expected_bytes: u64,
+        expected_sha256: ContentHash,
+    ) -> Result<Self, CaptureError> {
+        let file_name = file_name.into();
+        validate_file_name(&file_name)?;
+        if expected_bytes == 0 || expected_bytes > MAX_CAPTURE_STORAGE_DELETION_OBJECT_BYTES {
+            return Err(CaptureError::InvalidDeletionRequest {
+                reason: "expected object bytes are zero or exceed the deletion bound",
+            });
+        }
+        Ok(Self {
+            file_name,
+            expected_bytes,
+            expected_sha256,
+        })
+    }
+
+    /// Registered immediate file name.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    /// Registered exact logical byte length.
+    #[must_use]
+    pub const fn expected_bytes(&self) -> u64 {
+        self.expected_bytes
+    }
+
+    /// Registered SHA-256 over the exact object bytes.
+    #[must_use]
+    pub const fn expected_sha256(&self) -> ContentHash {
+        self.expected_sha256
+    }
+}
+
+/// Exact-object presence observed through bounded verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureStorageExactObjectState {
+    /// The immediate regular object exists and matches its exact registration.
+    Present,
+    /// The registered name is absent.
+    Missing,
+}
+
+/// Result of one exact single-object deletion call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureStorageDeletionDisposition {
+    /// Exact bytes were verified, removed, and observed absent.
+    Deleted,
+    /// The registered name was absent before the destructive call completed.
+    AlreadyMissing,
+}
+
+/// Composite bounded read/inventory seam used by protected evidence owners.
+pub trait CaptureStorageEvidence: CaptureStorage + CaptureStorageInventoryMonitor {}
+
+impl<T> CaptureStorageEvidence for T where T: CaptureStorage + CaptureStorageInventoryMonitor {}
+
+/// Separate least-capability seam for exact registered-object removal.
+///
+/// Capture writers and ordinary readers do not receive this capability. The
+/// interface exposes no immutable-write method and accepts no directory,
+/// wildcard, recursive flag, or caller path.
+pub trait CaptureStorageDeletion: CaptureStorageInventoryMonitor {
+    /// Returns the identity of the root reached by the destructive seam.
+    fn deletion_storage_identity(&self) -> Option<CaptureStorageIdentity>;
+
+    /// Verifies one exact registered object without mutation.
+    fn verify_exact_object(
+        &self,
+        request: &CaptureStorageDeletionRequest,
+    ) -> Result<CaptureStorageExactObjectState, CaptureError>;
+
+    /// Re-verifies and removes only the exact registered object.
+    fn delete_exact_object(
+        &self,
+        request: &CaptureStorageDeletionRequest,
+    ) -> Result<CaptureStorageDeletionDisposition, CaptureError>;
+}
+
 /// Opaque, process-comparable identity for one immutable storage root.
 ///
 /// The storage layer does not persist the digest, and it is not evidence that a
@@ -375,6 +474,98 @@ impl FilesystemCaptureStorage {
     fn object_path(&self, file_name: &str) -> Result<PathBuf, CaptureError> {
         validate_file_name(file_name)?;
         Ok(self.root.join(file_name))
+    }
+
+    fn open_verified_exact_object(
+        &self,
+        request: &CaptureStorageDeletionRequest,
+    ) -> Result<Option<fs::File>, CaptureError> {
+        let path = self.object_path(request.file_name())?;
+        let path_metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(CaptureError::io(
+                    "inspect_exact_deletion_object",
+                    path,
+                    source,
+                ));
+            }
+        };
+        validate_exact_deletion_metadata(&path_metadata)?;
+
+        let mut file = fs::File::open(&path)
+            .map_err(|source| CaptureError::io("open_exact_deletion_object", &path, source))?;
+        let file_metadata = file
+            .metadata()
+            .map_err(|source| CaptureError::io("measure_exact_deletion_object", &path, source))?;
+        validate_exact_deletion_metadata(&file_metadata)?;
+        if file_metadata.len() != request.expected_bytes() {
+            return Err(CaptureError::FieldMismatch {
+                field: "exact_deletion_object_bytes",
+                expected: request.expected_bytes().to_string(),
+                observed: file_metadata.len().to_string(),
+            });
+        }
+
+        let file_handle =
+            same_file::Handle::from_file(file.try_clone().map_err(|source| {
+                CaptureError::io("clone_exact_deletion_object", &path, source)
+            })?)
+            .map_err(|source| CaptureError::io("identify_exact_deletion_object", &path, source))?;
+        let path_handle = same_file::Handle::from_path(&path).map_err(|source| {
+            CaptureError::io("reidentify_exact_deletion_object", &path, source)
+        })?;
+        if file_handle != path_handle {
+            return Err(CaptureError::UnsafeDeletionObject {
+                reason: "registered name changed identity during verification",
+            });
+        }
+
+        let expected_capacity = usize::try_from(request.expected_bytes()).map_err(|_| {
+            CaptureError::InvalidDeletionRequest {
+                reason: "expected object bytes do not fit usize",
+            }
+        })?;
+        let read_limit = request.expected_bytes().checked_add(1).ok_or(
+            CaptureError::InvalidDeletionRequest {
+                reason: "expected object read bound overflowed u64",
+            },
+        )?;
+        let mut observed = Vec::with_capacity(expected_capacity);
+        Read::by_ref(&mut file)
+            .take(read_limit)
+            .read_to_end(&mut observed)
+            .map_err(|source| CaptureError::io("read_exact_deletion_object", &path, source))?;
+        let observed_bytes = u64::try_from(observed.len()).unwrap_or(u64::MAX);
+        if observed_bytes != request.expected_bytes() {
+            return Err(CaptureError::FieldMismatch {
+                field: "exact_deletion_object_bytes",
+                expected: request.expected_bytes().to_string(),
+                observed: observed_bytes.to_string(),
+            });
+        }
+        let observed_sha256 = ContentHash::from_bytes(Sha256::digest(&observed).into());
+        if observed_sha256 != request.expected_sha256() {
+            return Err(CaptureError::HashMismatch {
+                object: "exact_deletion_object",
+                expected: request.expected_sha256().to_hex(),
+                observed: observed_sha256.to_hex(),
+            });
+        }
+
+        let current_metadata = fs::symlink_metadata(&path)
+            .map_err(|source| CaptureError::io("reinspect_exact_deletion_object", &path, source))?;
+        validate_exact_deletion_metadata(&current_metadata)?;
+        let current_handle = same_file::Handle::from_path(&path).map_err(|source| {
+            CaptureError::io("reidentify_exact_deletion_object", &path, source)
+        })?;
+        if current_handle != file_handle {
+            return Err(CaptureError::UnsafeDeletionObject {
+                reason: "registered name changed identity after byte verification",
+            });
+        }
+        Ok(Some(file))
     }
 
     fn observe_storage(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
@@ -595,6 +786,86 @@ impl CaptureStorage for FilesystemCaptureStorage {
     }
 }
 
+impl CaptureStorageDeletion for FilesystemCaptureStorage {
+    fn deletion_storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        Some(self.identity)
+    }
+
+    fn verify_exact_object(
+        &self,
+        request: &CaptureStorageDeletionRequest,
+    ) -> Result<CaptureStorageExactObjectState, CaptureError> {
+        Ok(match self.open_verified_exact_object(request)? {
+            Some(_) => CaptureStorageExactObjectState::Present,
+            None => CaptureStorageExactObjectState::Missing,
+        })
+    }
+
+    fn delete_exact_object(
+        &self,
+        request: &CaptureStorageDeletionRequest,
+    ) -> Result<CaptureStorageDeletionDisposition, CaptureError> {
+        let Some(file) = self.open_verified_exact_object(request)? else {
+            return Ok(CaptureStorageDeletionDisposition::AlreadyMissing);
+        };
+        let path = self.object_path(request.file_name())?;
+        let file_handle =
+            same_file::Handle::from_file(file.try_clone().map_err(|source| {
+                CaptureError::io("clone_exact_deletion_object", &path, source)
+            })?)
+            .map_err(|source| CaptureError::io("identify_exact_deletion_object", &path, source))?;
+        let current_metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CaptureStorageDeletionDisposition::AlreadyMissing);
+            }
+            Err(source) => {
+                return Err(CaptureError::io(
+                    "reinspect_exact_deletion_object",
+                    path,
+                    source,
+                ));
+            }
+        };
+        validate_exact_deletion_metadata(&current_metadata)?;
+        let current_handle = same_file::Handle::from_path(&path).map_err(|source| {
+            CaptureError::io("reidentify_exact_deletion_object", &path, source)
+        })?;
+        if current_handle != file_handle {
+            return Err(CaptureError::UnsafeDeletionObject {
+                reason: "registered name changed identity before removal",
+            });
+        }
+        drop(file);
+
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CaptureStorageDeletionDisposition::AlreadyMissing);
+            }
+            Err(source) => {
+                return Err(CaptureError::io(
+                    "remove_exact_deletion_object",
+                    path,
+                    source,
+                ));
+            }
+        }
+        sync_directory(&self.root)?;
+        match fs::symlink_metadata(&path) {
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(CaptureStorageDeletionDisposition::Deleted)
+            }
+            Ok(_) => Err(CaptureError::DeletionObjectStillPresent),
+            Err(source) => Err(CaptureError::io(
+                "observe_exact_deletion_absence",
+                path,
+                source,
+            )),
+        }
+    }
+}
+
 #[cfg(unix)]
 fn path_identity_bytes(path: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
@@ -729,6 +1000,39 @@ fn validate_file_name(file_name: &str) -> Result<(), CaptureError> {
     Ok(())
 }
 
+fn validate_exact_deletion_metadata(metadata: &fs::Metadata) -> Result<(), CaptureError> {
+    if !metadata.file_type().is_file() {
+        return Err(CaptureError::UnsafeDeletionObject {
+            reason: "registered deletion object is not an immediate regular file",
+        });
+    }
+    if exact_deletion_link_count(metadata).is_some_and(|count| count != 1) {
+        return Err(CaptureError::UnsafeDeletionObject {
+            reason: "registered deletion object has multiple hard links",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn exact_deletion_link_count(metadata: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    Some(metadata.nlink())
+}
+
+#[cfg(windows)]
+fn exact_deletion_link_count(_metadata: &fs::Metadata) -> Option<u64> {
+    // Stable safe Rust does not expose Windows link count. Exact Windows ACL,
+    // hard-link, and filesystem qualification remains a reference-host gate.
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn exact_deletion_link_count(_metadata: &fs::Metadata) -> Option<u64> {
+    None
+}
+
 /// Returns the target-bound prefix for one format-1 temporary object.
 pub fn capture_temporary_file_prefix(final_file_name: &str) -> Result<String, CaptureError> {
     validate_file_name(final_file_name)?;
@@ -783,14 +1087,29 @@ fn sync_directory(_root: &Path) -> Result<(), CaptureError> {
 mod tests {
     use std::{fs, sync::Arc};
 
+    use eew_domain::ContentHash;
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     use super::{
-        CaptureStorage, CaptureStorageIdentity, CaptureStorageInventory,
-        CaptureStorageInventoryMonitor, CaptureStorageInventoryObject,
+        CaptureStorage, CaptureStorageDeletion, CaptureStorageDeletionDisposition,
+        CaptureStorageDeletionRequest, CaptureStorageExactObjectState, CaptureStorageIdentity,
+        CaptureStorageInventory, CaptureStorageInventoryMonitor, CaptureStorageInventoryObject,
         CaptureStorageInventoryObjectKind, CaptureStorageMonitor, FilesystemCaptureStorage,
-        ImmutableObjectWriter, capture_temporary_file_belongs_to, capture_temporary_file_prefix,
+        ImmutableObjectWriter, MAX_CAPTURE_STORAGE_DELETION_OBJECT_BYTES,
+        capture_temporary_file_belongs_to, capture_temporary_file_prefix,
     };
+
+    fn deletion_request(
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<CaptureStorageDeletionRequest, crate::CaptureError> {
+        CaptureStorageDeletionRequest::new(
+            file_name,
+            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            ContentHash::from_bytes(Sha256::digest(bytes).into()),
+        )
+    }
 
     #[test]
     fn immutable_write_never_replaces_existing_bytes() -> Result<(), Box<dyn std::error::Error>> {
@@ -833,6 +1152,98 @@ mod tests {
         let storage = FilesystemCaptureStorage::new(temporary.path())?;
         assert!(storage.write_immutable("../escape", b"no").is_err());
         assert!(storage.read("nested/file").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_object_deletion_verifies_removes_and_observes_absence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(temporary.path())?;
+        let bytes = b"registered immutable bytes";
+        let request = deletion_request("registered.eewc", bytes)?;
+        storage.write_immutable(request.file_name(), bytes)?;
+
+        assert_eq!(
+            storage.verify_exact_object(&request)?,
+            CaptureStorageExactObjectState::Present
+        );
+        assert_eq!(
+            storage.delete_exact_object(&request)?,
+            CaptureStorageDeletionDisposition::Deleted
+        );
+        assert_eq!(
+            storage.verify_exact_object(&request)?,
+            CaptureStorageExactObjectState::Missing
+        );
+        assert_eq!(
+            storage.delete_exact_object(&request)?,
+            CaptureStorageDeletionDisposition::AlreadyMissing
+        );
+        assert!(storage.list_file_names()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_object_deletion_refuses_scope_and_identity_drift_without_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(temporary.path())?;
+        let bytes = b"registered immutable bytes";
+        let request = deletion_request("registered.eewc", bytes)?;
+        storage.write_immutable(request.file_name(), bytes)?;
+
+        let wrong_length = CaptureStorageDeletionRequest::new(
+            request.file_name(),
+            request.expected_bytes() + 1,
+            request.expected_sha256(),
+        )?;
+        assert!(storage.delete_exact_object(&wrong_length).is_err());
+        let wrong_hash = CaptureStorageDeletionRequest::new(
+            request.file_name(),
+            request.expected_bytes(),
+            ContentHash::from_bytes([7; 32]),
+        )?;
+        assert!(storage.delete_exact_object(&wrong_hash).is_err());
+        assert!(
+            CaptureStorageDeletionRequest::new("../escape", 1, request.expected_sha256()).is_err()
+        );
+        assert!(
+            CaptureStorageDeletionRequest::new(
+                "oversized.eewc",
+                MAX_CAPTURE_STORAGE_DELETION_OBJECT_BYTES + 1,
+                request.expected_sha256(),
+            )
+            .is_err()
+        );
+        assert_eq!(storage.read(request.file_name())?, bytes);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_object_deletion_rejects_symlinks_and_multiple_hard_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let temporary = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(temporary.path())?;
+        let bytes = b"registered immutable bytes";
+        let request = deletion_request("registered.eewc", bytes)?;
+        storage.write_immutable(request.file_name(), bytes)?;
+        fs::hard_link(
+            temporary.path().join(request.file_name()),
+            temporary.path().join("alias.eewc"),
+        )?;
+        assert!(storage.delete_exact_object(&request).is_err());
+        assert_eq!(storage.read(request.file_name())?, bytes);
+
+        let target = temporary.path().join("target.eewc");
+        fs::write(&target, bytes)?;
+        symlink(&target, temporary.path().join("link.eewc"))?;
+        let link_request = deletion_request("link.eewc", bytes)?;
+        assert!(storage.delete_exact_object(&link_request).is_err());
+        assert_eq!(fs::read(target)?, bytes);
         Ok(())
     }
 

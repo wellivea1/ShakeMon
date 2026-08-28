@@ -326,17 +326,31 @@ the remaining-object count and validated lifecycle-chain heads; a failed
 deletion attempt requires a new registration and can advance only through its
 exact prior result and tombstone. The immutable writer uses only the registered
 result and retention storage handles, creates without overwrite, reads every
-artifact back, and returns redacted receipts. It has no provider constructor,
-deletion executor, raw-root mutation, or ledger-root mutation.
+artifact back, and returns redacted receipts.
 
-The current Package-E disposition is `no_go`. No frozen provider-rights
-artifact, immutable live activation registration, retention/deletion/tombstone
-procedure, reference host/filesystem/clock profile, host abrupt-exit or long-run
-drill, named incident/operations authority, stop/revocation approval, or
-independent security/operations review exists. Schema-3 registered-live fields
-are structural constraints only; they create no authority. An RT0 raw
-acquisition shadow is not authorized, and neither application can contact a
-provider through this path.
+A separately constructible `eew.rt0-deletion-executor/1` component now owns a
+narrow exact-object raw deletion capability. Before mutation it revalidates the
+immediate result/revocation/deletion/intent chain, the exact intent receipt and
+stored bytes, all opaque storage identities, and a bounded raw inventory with no
+unknown or temporary object. It accepts only one registered content-addressed
+name/hash/length at a time, re-verifies bytes immediately before removal,
+observes absence afterward, stops after the first missing or failed object, and
+returns only after the schema-1 tombstone is created and read back. It has no
+directory, wildcard, recursive, timer, automatic cleanup, ledger mutation,
+configuration selection, transport, or provider interface. Secure erasure,
+Windows hard-link detection, crash durability, filesystem qualification, and
+operational retention compliance are explicitly not claimed.
+
+The current Package-E disposition is `no_go`. No accountable activation-bound
+provider-rights approval, immutable live activation registration,
+registered-live incremental format-2 owner, reference host/filesystem/clock
+profile, host abrupt-exit or long-run drill, named incident/operations
+authority, accepted stop/revocation/deletion approval, owned sanitizer
+campaign, or independent security/operations review exists. The reader,
+policy-shaped byte contracts, and local deletion component are structural
+safeguards only; they create no authority. An RT0 raw acquisition shadow is not
+yet gate-authorized, and neither application can contact a provider through
+this path.
 
 Historical format-1 captures remain independently verifiable:
 

@@ -176,6 +176,24 @@ pub enum CaptureError {
     #[error("capture-storage inventory maximum must be at least one object")]
     InvalidInventoryLimit,
 
+    /// An exact-object deletion request was empty or exceeded its fixed bound.
+    #[error("invalid exact-object deletion request: {reason}")]
+    InvalidDeletionRequest {
+        /// Stable non-sensitive validation reason.
+        reason: &'static str,
+    },
+
+    /// A destructive operation encountered an unsafe object topology.
+    #[error("exact-object deletion refused unsafe storage topology: {reason}")]
+    UnsafeDeletionObject {
+        /// Stable non-sensitive topology reason.
+        reason: &'static str,
+    },
+
+    /// A supposedly deleted registered name was still present afterward.
+    #[error("exact-object deletion did not produce observed absence")]
+    DeletionObjectStillPresent,
+
     /// A detailed storage inventory crossed its caller-supplied object bound.
     #[error(
         "capture storage contains at least {observed_at_least} objects; inventory maximum is {maximum}"
@@ -266,6 +284,8 @@ impl CaptureError {
             | Self::InvalidFileName { .. }
             | Self::InvalidVerificationLimit
             | Self::InvalidInventoryLimit
+            | Self::InvalidDeletionRequest { .. }
+            | Self::UnsafeDeletionObject { .. }
             | Self::InvalidFormatV2Field { .. }
             | Self::StorageInventoryLimitExceeded { .. }
             | Self::CaptureDirectoryLimitExceeded { .. } => CaptureErrorCategory::Validation,
@@ -287,7 +307,8 @@ impl CaptureError {
             | Self::NonCanonicalJson { .. }
             | Self::HashMismatch { .. }
             | Self::FieldMismatch { .. }
-            | Self::MissingChunk { .. } => CaptureErrorCategory::Integrity,
+            | Self::MissingChunk { .. }
+            | Self::DeletionObjectStillPresent => CaptureErrorCategory::Integrity,
         }
     }
 }
