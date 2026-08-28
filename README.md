@@ -293,6 +293,20 @@ authorizes execution. Both applications still refuse provider capture before
 transport construction: the Packages B-D ownership chain accepts injected local
 fixtures only while the separate Package-E activation gates remain unsatisfied.
 
+The public core now includes a bounded reader for canonical
+`eew.raw-capture.activation/1` registrations. It rejects unknown fields,
+noncanonical or over-limit input, incomplete or reordered G01-G11 decisions,
+unreviewed evidence, plaintext credentials, restricted-data or failover
+substitution, format-1 or uncompressed capture, unsafe retention, insufficient
+capacity, unbound metrics or redaction policy, unsafe logging, and any
+scientific, warning, latency, availability, qualification, distribution, or
+automation claim. Cross-field checks bind selectors to their registered
+network/stations, storage identities, tombstone format, and accountable stop and
+incident owners. A successful read returns a SHA-256-bound validated value; it
+verifies only the registration's structure and conservative claims. It does not
+prove referenced evidence, authorize a provider request, or enable a transport
+path.
+
 The current Package-E disposition is `no_go`. No frozen provider-rights
 artifact, immutable live activation registration, retention/deletion/tombstone
 procedure, reference host/filesystem/clock profile, host abrupt-exit or long-run
