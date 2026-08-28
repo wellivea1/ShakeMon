@@ -31,8 +31,8 @@ relative = "experimental-eew/live-seedlink-capture"
 
 [provider]
 # Fail closed. Changing this to true is rejected: enabled profiles require the
-# complete schema-3 reserved_multi_inflight contract, and Package A still
-# authorizes no provider execution. The finite policy above is not permission.
+# complete schema-3 reserved_multi_inflight contract, while the Package-B owner
+# accepts injected local transport only. The finite policy above is not permission.
 enabled = false
 id = "epos-france"
 

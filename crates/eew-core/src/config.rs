@@ -241,7 +241,7 @@ pub struct ValidatedConfig {
 pub enum ValidatedCaptureIntegration {
     /// Released schema-1/2 compatibility parsing with provider execution disabled.
     DisabledCompatibility,
-    /// Schema-3 reserved multi-inflight contract; application ownership is Package B.
+    /// Schema-3 reserved multi-inflight contract used by the injected Package-B owner.
     ReservedMultiInflight(Box<ValidatedReservedMultiInflightCapture>),
 }
 
@@ -803,7 +803,7 @@ impl ValidatedConfig {
         }
     }
 
-    /// Package A validates configuration/topology but deliberately authorizes no contact.
+    /// Configuration and the injected owner deliberately authorize no provider contact.
     #[must_use]
     pub const fn provider_execution_ready(&self) -> bool {
         false

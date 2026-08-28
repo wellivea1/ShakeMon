@@ -41,6 +41,7 @@ mod health;
 mod health_aggregation;
 #[cfg(test)]
 mod incomplete_window_barrier_tests;
+mod injected_acquisition_owner;
 mod live_stationxml;
 mod normalization;
 mod orientation_transform;
@@ -253,6 +254,15 @@ pub use health_aggregation::{
     StationProviderHealthAggregationAnalyzer, StationProviderHealthAggregationConfig,
     StationProviderHealthAggregationError, StationProviderHealthAggregationSnapshot,
     StationProviderHealthAggregationStatistics, StationProviderHealthAggregationTrigger,
+};
+pub use injected_acquisition_owner::{
+    INJECTED_ACQUISITION_COMMIT_SCHEMA, INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA,
+    InjectedAcquisitionCommit, InjectedAcquisitionConnectOutcome,
+    InjectedAcquisitionConnectionRequest, InjectedAcquisitionFrame, InjectedAcquisitionFuture,
+    InjectedAcquisitionOwner, InjectedAcquisitionOwnerError, InjectedAcquisitionOwnerSummary,
+    InjectedAcquisitionProfile, InjectedAcquisitionReadOutcome, InjectedAcquisitionRejectedFrame,
+    InjectedAcquisitionSession, InjectedAcquisitionSessionDescriptor, InjectedAcquisitionTransport,
+    InjectedAcquisitionTransportFailure, InjectedAcquisitionTransportKind,
 };
 pub use live_stationxml::{
     LIVE_STATIONXML_PIN_SCHEMA, LIVE_STATIONXML_REGISTRY_IDENTITY, LIVE_STATIONXML_STATE_SCHEMA,
