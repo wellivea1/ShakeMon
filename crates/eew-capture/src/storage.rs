@@ -1000,7 +1000,9 @@ fn validate_file_name(file_name: &str) -> Result<(), CaptureError> {
     Ok(())
 }
 
-fn validate_exact_deletion_metadata(metadata: &fs::Metadata) -> Result<(), CaptureError> {
+pub(crate) fn validate_exact_deletion_metadata(
+    metadata: &fs::Metadata,
+) -> Result<(), CaptureError> {
     if !metadata.file_type().is_file() {
         return Err(CaptureError::UnsafeDeletionObject {
             reason: "registered deletion object is not an immediate regular file",
@@ -1069,14 +1071,14 @@ fn is_temporary_file_name(file_name: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn sync_directory(root: &Path) -> Result<(), CaptureError> {
+pub(crate) fn sync_directory(root: &Path) -> Result<(), CaptureError> {
     std::fs::File::open(root)
         .and_then(|directory| directory.sync_all())
         .map_err(|source| CaptureError::io("sync_capture_directory", root, source))
 }
 
 #[cfg(not(unix))]
-fn sync_directory(_root: &Path) -> Result<(), CaptureError> {
+pub(crate) fn sync_directory(_root: &Path) -> Result<(), CaptureError> {
     // Rust's portable standard library does not expose a Windows directory handle
     // with backup semantics. Final files are flushed, and this limitation is
     // documented in the capture-format specification.
