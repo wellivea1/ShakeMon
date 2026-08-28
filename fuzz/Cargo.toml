@@ -42,6 +42,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "acquisition_exposure"
+path = "fuzz_targets/acquisition_exposure.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "context_manifest"
 path = "fuzz_targets/context_manifest.rs"
 test = false

@@ -1,0 +1,2 @@
+unknown-field.acquisition-exposure-event.json
+{"schema_version":"eew.acquisition-exposure.event/1","run_id_sha256":"1111111111111111111111111111111111111111111111111111111111111111","start_sha256":"2222222222222222222222222222222222222222222222222222222222222222","event_ordinal":1,"previous_event_sha256":null,"event":{"event_type":"connection_attempt","attempt_ordinal":1,"resume_cursor_sha256":null},"unknown":true}

@@ -7,6 +7,7 @@ use std::{
     process::{Command, ExitStatus},
 };
 
+mod acquisition_exposure_fuzz;
 mod alpha;
 mod capture_fuzz;
 mod capture_run_ledger_fuzz;

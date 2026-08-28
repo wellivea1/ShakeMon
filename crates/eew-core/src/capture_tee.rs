@@ -6,10 +6,11 @@ use std::{
 
 use eew_capture::{
     CaptureError, CaptureFormatV1ObjectPlan, CaptureReceiptReference, CaptureRecordFingerprint,
-    CaptureRunLedgerAdmissionReceipt, CaptureRunLedgerBounds, CaptureRunLedgerError,
-    CaptureRunLedgerRegistration, CaptureRunLedgerResolutionReceipt,
-    CaptureRunLedgerVerificationSummary, CaptureRunLedgerWriter, CaptureStorage,
-    CaptureStorageInventory, CaptureStorageInventoryMonitor, CaptureWriter,
+    CaptureRunExecutionMode, CaptureRunLedgerAdmissionReceipt, CaptureRunLedgerBounds,
+    CaptureRunLedgerError, CaptureRunLedgerRegistration, CaptureRunLedgerRegistrationV2,
+    CaptureRunLedgerResolutionReceipt, CaptureRunLedgerVerificationSummary,
+    CaptureRunLedgerVerificationSummaryV2, CaptureRunLedgerWriter, CaptureRunLedgerWriterV2,
+    CaptureStorage, CaptureStorageInventory, CaptureStorageInventoryMonitor, CaptureWriter,
     PersistenceCaptureDisposition, PriorityCaptureDisposition, fingerprint_capture_record,
 };
 use eew_domain::RawTransportRecord;
@@ -78,6 +79,14 @@ pub struct CaptureTeeShutdown {
     pub scientific_processing: bool,
     pub warning_capability: bool,
     pub qualification: &'static str,
+}
+
+/// Claim-aware local-fixture shutdown over a version-2 capture-run ledger.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct CaptureTeeShutdownV2 {
+    pub(crate) ledger: CaptureRunLedgerVerificationSummaryV2,
+    pub(crate) remaining_completions: Vec<CaptureTeeCompletion>,
+    pub(crate) normally_drained: bool,
 }
 
 #[derive(Clone, Debug, Error)]
@@ -260,6 +269,52 @@ struct PendingResolution {
     persistence: Option<(Arc<RawTransportRecord>, PersistenceCaptureDisposition)>,
 }
 
+enum CaptureTeeLedgerWriter {
+    V1(CaptureRunLedgerWriter),
+    V2(CaptureRunLedgerWriterV2),
+}
+
+impl CaptureTeeLedgerWriter {
+    fn admit(
+        &mut self,
+        record: &RawTransportRecord,
+    ) -> Result<CaptureRunLedgerAdmissionReceipt, CaptureRunLedgerError> {
+        match self {
+            Self::V1(writer) => writer.admit(record),
+            Self::V2(writer) => writer.admit(record),
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        ingress_ordinal: u64,
+        priority: PriorityCaptureDisposition,
+        persistence: PersistenceCaptureDisposition,
+    ) -> Result<CaptureRunLedgerResolutionReceipt, CaptureRunLedgerError> {
+        match self {
+            Self::V1(writer) => writer.resolve(ingress_ordinal, priority, persistence),
+            Self::V2(writer) => writer.resolve(ingress_ordinal, priority, persistence),
+        }
+    }
+
+    fn finalize(&mut self) -> Result<CaptureTeeLedgerSummary, CaptureRunLedgerError> {
+        match self {
+            Self::V1(writer) => writer.finalize().map(CaptureTeeLedgerSummary::V1),
+            Self::V2(writer) => writer.finalize().map(CaptureTeeLedgerSummary::V2),
+        }
+    }
+}
+
+enum CaptureTeeLedgerSummary {
+    V1(CaptureRunLedgerVerificationSummary),
+    V2(CaptureRunLedgerVerificationSummaryV2),
+}
+
+struct CaptureTeeShutdownCore {
+    ledger: CaptureTeeLedgerSummary,
+    remaining_completions: Vec<CaptureTeeCompletion>,
+}
+
 impl PendingResolution {
     fn new(admission: CaptureRunLedgerAdmissionReceipt) -> Self {
         Self {
@@ -276,14 +331,14 @@ impl PendingResolution {
 
 pub struct CaptureTeePipeline {
     bounds: CaptureRunLedgerBounds,
-    ledger: Arc<Mutex<CaptureRunLedgerWriter>>,
+    ledger: Arc<Mutex<CaptureTeeLedgerWriter>>,
     priority_sender: Option<mpsc::Sender<BranchWork>>,
     persistence_sender: Option<mpsc::Sender<BranchWork>>,
     result_sender: Option<mpsc::Sender<BranchResult>>,
     completion_receiver: mpsc::Receiver<CaptureTeeCompletion>,
     priority_worker: Option<JoinHandle<Result<(), CaptureTeeError>>>,
     persistence_worker: Option<JoinHandle<Result<(), CaptureTeeError>>>,
-    coordinator: Option<JoinHandle<Result<CaptureRunLedgerVerificationSummary, CaptureTeeError>>>,
+    coordinator: Option<JoinHandle<Result<CaptureTeeLedgerSummary, CaptureTeeError>>>,
     persistence_activity: PersistenceActivity,
     pending_admission:
         Option<JoinHandle<Result<CaptureRunLedgerAdmissionReceipt, CaptureTeeError>>>,
@@ -298,20 +353,44 @@ impl CaptureTeePipeline {
         registration: CaptureRunLedgerRegistration,
         verifier: Arc<dyn PriorityCaptureVerifier>,
     ) -> Result<Self, CaptureTeeError> {
-        let capture_identity = capture_storage.storage_identity().ok_or(
-            CaptureTeeError::StorageIdentityUnavailable {
-                branch: "raw_capture",
-            },
-        )?;
-        let ledger_identity = ledger_storage.storage_identity().ok_or(
-            CaptureTeeError::StorageIdentityUnavailable {
-                branch: "run_ledger",
-            },
-        )?;
-        if Arc::ptr_eq(&capture_storage, &ledger_storage) || capture_identity == ledger_identity {
-            return Err(CaptureTeeError::SameStorageRoot);
+        let bounds = registration.bounds();
+        validate_pipeline_start(&capture_storage, &ledger_storage, bounds)?;
+        let writer = CaptureTeeLedgerWriter::V1(CaptureRunLedgerWriter::start(
+            ledger_storage,
+            registration,
+        )?);
+        Self::start_with_writer(capture_storage, bounds, writer, verifier)
+    }
+
+    /// Starts the claim-aware successor under injected local fixtures.
+    ///
+    /// Registered-live construction remains unavailable until configuration,
+    /// application ownership, provider rights, and activation gates exist.
+    pub(crate) fn start_v2(
+        capture_storage: Arc<dyn CaptureStorage>,
+        ledger_storage: Arc<dyn CaptureStorage>,
+        registration: CaptureRunLedgerRegistrationV2,
+        verifier: Arc<dyn PriorityCaptureVerifier>,
+    ) -> Result<Self, CaptureTeeError> {
+        if registration.execution_context().mode() != CaptureRunExecutionMode::InjectedLocalFixture
+        {
+            return Err(CaptureTeeError::RegisteredLiveUnavailable);
         }
         let bounds = registration.bounds();
+        validate_pipeline_start(&capture_storage, &ledger_storage, bounds)?;
+        let writer = CaptureTeeLedgerWriter::V2(CaptureRunLedgerWriterV2::start(
+            ledger_storage,
+            registration,
+        )?);
+        Self::start_with_writer(capture_storage, bounds, writer, verifier)
+    }
+
+    fn start_with_writer(
+        capture_storage: Arc<dyn CaptureStorage>,
+        bounds: CaptureRunLedgerBounds,
+        writer: CaptureTeeLedgerWriter,
+        verifier: Arc<dyn PriorityCaptureVerifier>,
+    ) -> Result<Self, CaptureTeeError> {
         if bounds.maximum_in_flight() > u64::try_from(MAX_CHANNEL_CAPACITY).unwrap_or(u64::MAX) {
             return Err(CaptureTeeError::MaximumInFlightExceedsLimit {
                 observed: bounds.maximum_in_flight(),
@@ -327,10 +406,7 @@ impl CaptureTeePipeline {
         let result_capacity = maximum_in_flight
             .checked_mul(2)
             .ok_or(CaptureTeeError::CapacityDoesNotFitPlatform)?;
-        let ledger = Arc::new(Mutex::new(CaptureRunLedgerWriter::start(
-            ledger_storage,
-            registration,
-        )?));
+        let ledger = Arc::new(Mutex::new(writer));
         let (priority_sender, priority_receiver) = mpsc::channel(priority_capacity);
         let (persistence_sender, persistence_receiver) = mpsc::channel(persistence_capacity);
         let (result_sender, result_receiver) = mpsc::channel(result_capacity);
@@ -552,7 +628,45 @@ impl CaptureTeePipeline {
         Ok(completion)
     }
 
-    pub async fn shutdown(mut self) -> Result<CaptureTeeShutdown, CaptureTeeError> {
+    pub async fn shutdown(self) -> Result<CaptureTeeShutdown, CaptureTeeError> {
+        let result = self.shutdown_inner().await?;
+        let CaptureTeeLedgerSummary::V1(ledger) = result.ledger else {
+            return Err(CaptureTeeError::LedgerVersionMismatch);
+        };
+        Ok(CaptureTeeShutdown {
+            schema_version: CAPTURE_TEE_SHUTDOWN_SCHEMA,
+            ledger,
+            remaining_completions: result.remaining_completions,
+            normally_drained: true,
+            complete_exposure: false,
+            provider_contacted: false,
+            scientific_processing: false,
+            warning_capability: false,
+            qualification: QUALIFICATION,
+        })
+    }
+
+    pub(crate) async fn shutdown_v2(self) -> Result<CaptureTeeShutdownV2, CaptureTeeError> {
+        let result = self.shutdown_inner().await?;
+        let CaptureTeeLedgerSummary::V2(ledger) = result.ledger else {
+            return Err(CaptureTeeError::LedgerVersionMismatch);
+        };
+        if ledger.provider_contacted
+            || ledger.execution_mode != CaptureRunExecutionMode::InjectedLocalFixture
+            || ledger.complete_exposure
+            || ledger.scientific_processing
+            || ledger.warning_capability
+        {
+            return Err(CaptureTeeError::InvalidSuccessorClaims);
+        }
+        Ok(CaptureTeeShutdownV2 {
+            ledger,
+            remaining_completions: result.remaining_completions,
+            normally_drained: true,
+        })
+    }
+
+    async fn shutdown_inner(mut self) -> Result<CaptureTeeShutdownCore, CaptureTeeError> {
         self.accepting = false;
         self.priority_sender.take();
         self.persistence_sender.take();
@@ -597,16 +711,9 @@ impl CaptureTeePipeline {
                 }
                 remaining_completions.push(completion);
             }
-            Ok(CaptureTeeShutdown {
-                schema_version: CAPTURE_TEE_SHUTDOWN_SCHEMA,
+            Ok(CaptureTeeShutdownCore {
                 ledger,
                 remaining_completions,
-                normally_drained: true,
-                complete_exposure: false,
-                provider_contacted: false,
-                scientific_processing: false,
-                warning_capability: false,
-                qualification: QUALIFICATION,
             })
         };
         match tokio::time::timeout_at(deadline, drain).await {
@@ -653,6 +760,44 @@ impl Drop for CaptureTeePipeline {
         abort_handle(&self.persistence_worker);
         abort_handle(&self.coordinator);
     }
+}
+
+fn validate_pipeline_start(
+    capture_storage: &Arc<dyn CaptureStorage>,
+    ledger_storage: &Arc<dyn CaptureStorage>,
+    bounds: CaptureRunLedgerBounds,
+) -> Result<(), CaptureTeeError> {
+    let capture_identity =
+        capture_storage
+            .storage_identity()
+            .ok_or(CaptureTeeError::StorageIdentityUnavailable {
+                branch: "raw_capture",
+            })?;
+    let ledger_identity =
+        ledger_storage
+            .storage_identity()
+            .ok_or(CaptureTeeError::StorageIdentityUnavailable {
+                branch: "run_ledger",
+            })?;
+    if Arc::ptr_eq(capture_storage, ledger_storage) || capture_identity == ledger_identity {
+        return Err(CaptureTeeError::SameStorageRoot);
+    }
+    if bounds.maximum_in_flight() > u64::try_from(MAX_CHANNEL_CAPACITY).unwrap_or(u64::MAX) {
+        return Err(CaptureTeeError::MaximumInFlightExceedsLimit {
+            observed: bounds.maximum_in_flight(),
+            maximum: MAX_CHANNEL_CAPACITY,
+        });
+    }
+    usize::try_from(bounds.priority_queue_capacity())
+        .map_err(|_| CaptureTeeError::CapacityDoesNotFitPlatform)?;
+    usize::try_from(bounds.persistence_queue_capacity())
+        .map_err(|_| CaptureTeeError::CapacityDoesNotFitPlatform)?;
+    let maximum_in_flight = usize::try_from(bounds.maximum_in_flight())
+        .map_err(|_| CaptureTeeError::CapacityDoesNotFitPlatform)?;
+    maximum_in_flight
+        .checked_mul(2)
+        .ok_or(CaptureTeeError::CapacityDoesNotFitPlatform)?;
+    Ok(())
 }
 
 async fn run_priority_worker(
@@ -725,9 +870,9 @@ async fn run_persistence_worker(
 async fn run_tee_coordinator(
     mut receiver: mpsc::Receiver<BranchResult>,
     completion_sender: mpsc::Sender<CaptureTeeCompletion>,
-    ledger: Arc<Mutex<CaptureRunLedgerWriter>>,
+    ledger: Arc<Mutex<CaptureTeeLedgerWriter>>,
     maximum_in_flight: u64,
-) -> Result<CaptureRunLedgerVerificationSummary, CaptureTeeError> {
+) -> Result<CaptureTeeLedgerSummary, CaptureTeeError> {
     let mut pending = BTreeMap::<u64, PendingResolution>::new();
     let mut next_resolution = 1_u64;
     while let Some(result) = receiver.recv().await {
@@ -813,7 +958,7 @@ async fn flush_ready(
     pending: &mut BTreeMap<u64, PendingResolution>,
     next_resolution: &mut u64,
     completion_sender: &mpsc::Sender<CaptureTeeCompletion>,
-    ledger: &Arc<Mutex<CaptureRunLedgerWriter>>,
+    ledger: &Arc<Mutex<CaptureTeeLedgerWriter>>,
 ) -> Result<(), CaptureTeeError> {
     loop {
         if !pending
@@ -898,6 +1043,14 @@ fn validate_category(category: &str) -> Result<(), CaptureTeeError> {
 pub enum CaptureTeeError {
     #[error(transparent)]
     Ledger(#[from] CaptureRunLedgerError),
+    #[error(
+        "registered-live capture-tee construction is unavailable before application activation gates"
+    )]
+    RegisteredLiveUnavailable,
+    #[error("capture-tee method disagrees with the registered run-ledger version")]
+    LedgerVersionMismatch,
+    #[error("capture-tee successor returned incompatible execution or claim facts")]
+    InvalidSuccessorClaims,
     #[error("capture-tee could not prepare the exact format-1 object plan: {source}")]
     CapturePlan {
         #[source]

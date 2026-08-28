@@ -9,6 +9,7 @@ mod archive_replay;
 #[cfg(test)]
 mod archive_replay_tests;
 mod bounded_response_equalizer;
+mod capture_exposure_ingress;
 mod capture_run;
 mod capture_tee;
 mod capture_tee_ingress;
@@ -90,6 +91,13 @@ pub use bounded_response_equalizer::{
     FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES, FULL_RESPONSE_TRANSIENT_SAMPLES,
     FULL_RESPONSE_VALIDATION_POINTS, ResponseRootKind,
 };
+pub use capture_exposure_ingress::{
+    EXPOSURE_TRACKED_CAPTURE_ADMISSION_SCHEMA, EXPOSURE_TRACKED_CAPTURE_RESOLUTION_SCHEMA,
+    EXPOSURE_TRACKED_CAPTURE_SHUTDOWN_SCHEMA, ExposureTrackedCaptureAdmission,
+    ExposureTrackedCaptureConfiguration, ExposureTrackedCaptureError,
+    ExposureTrackedCaptureResolution, ExposureTrackedCaptureShutdown,
+    ExposureTrackedCaptureTeeIngress,
+};
 pub use capture_run::{
     CaptureCapacityState, CaptureRunPreflight, CaptureRunSafetyError, CaptureRunStopReason,
     CaptureStorageObservation, preflight_capture_run,
@@ -107,11 +115,15 @@ pub use capture_tee_ingress::{
 };
 pub use capture_tee_reservation::{
     MAX_RESERVED_CAPTURE_TEE_RECORDS, RESERVED_CAPTURE_TEE_ADMISSION_SCHEMA,
-    RESERVED_CAPTURE_TEE_RESOLUTION_SCHEMA, RESERVED_CAPTURE_TEE_SHUTDOWN_SCHEMA,
-    RESERVED_CAPTURE_TEE_STORAGE_SCHEMA, ReservedCaptureAuthorization, ReservedCaptureBudget,
-    ReservedCaptureStopReason, ReservedCaptureStorageObservation, ReservedCaptureTeeAdmission,
-    ReservedCaptureTeeError, ReservedCaptureTeeIngress, ReservedCaptureTeeResolution,
-    ReservedCaptureTeeShutdown,
+    RESERVED_CAPTURE_TEE_ADMISSION_SCHEMA_V2, RESERVED_CAPTURE_TEE_RESOLUTION_SCHEMA,
+    RESERVED_CAPTURE_TEE_RESOLUTION_SCHEMA_V2, RESERVED_CAPTURE_TEE_SHUTDOWN_SCHEMA,
+    RESERVED_CAPTURE_TEE_SHUTDOWN_SCHEMA_V2, RESERVED_CAPTURE_TEE_STORAGE_SCHEMA,
+    RESERVED_CAPTURE_TEE_STORAGE_SCHEMA_V2, ReservedCaptureAuthorization, ReservedCaptureBudget,
+    ReservedCaptureStopReason, ReservedCaptureStorageObservation,
+    ReservedCaptureStorageObservationV2, ReservedCaptureTeeAdmission,
+    ReservedCaptureTeeAdmissionV2, ReservedCaptureTeeError, ReservedCaptureTeeIngress,
+    ReservedCaptureTeeResolution, ReservedCaptureTeeResolutionV2, ReservedCaptureTeeShutdown,
+    ReservedCaptureTeeShutdownV2,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,

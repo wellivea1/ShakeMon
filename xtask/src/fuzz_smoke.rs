@@ -9,7 +9,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    TaskError, capture_fuzz::exercise_fuzz_input as exercise_capture_fuzz_input,
+    TaskError,
+    acquisition_exposure_fuzz::exercise_fuzz_input as exercise_acquisition_exposure_fuzz_input,
+    capture_fuzz::exercise_fuzz_input as exercise_capture_fuzz_input,
     capture_run_ledger_fuzz::exercise_fuzz_input as exercise_capture_run_ledger_fuzz_input,
     context_manifest_fuzz::exercise_fuzz_input as exercise_context_manifest_fuzz_input,
     context_package_fuzz::exercise_fuzz_input as exercise_context_package_fuzz_input,
@@ -144,6 +146,16 @@ const CAPTURE_RUN_LEDGER_CORPUS_FILES: [&str; 12] = [
     "valid-v2-resolution",
     "valid-v2-start",
 ];
+const ACQUISITION_EXPOSURE_CORPUS_FILES: [&str; 8] = [
+    "empty-input",
+    "malformed-json",
+    "object-over-limit",
+    "unknown-field",
+    "unknown-schema",
+    "valid-event",
+    "valid-final",
+    "valid-start",
+];
 const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 9] = [
     "duplicate-layer",
     "empty-input",
@@ -197,7 +209,7 @@ struct TargetSpec {
     exercise: fn(&[u8]),
 }
 
-const TARGETS: [TargetSpec; 10] = [
+const TARGETS: [TargetSpec; 11] = [
     TargetSpec {
         name: "provider_audit",
         corpus_directory: "fuzz/corpus/provider_audit",
@@ -233,6 +245,12 @@ const TARGETS: [TargetSpec; 10] = [
         corpus_directory: "fuzz/corpus/capture_run_ledger",
         expected_files: &CAPTURE_RUN_LEDGER_CORPUS_FILES,
         exercise: exercise_capture_run_ledger_fuzz_input,
+    },
+    TargetSpec {
+        name: "acquisition_exposure",
+        corpus_directory: "fuzz/corpus/acquisition_exposure",
+        expected_files: &ACQUISITION_EXPOSURE_CORPUS_FILES,
+        exercise: exercise_acquisition_exposure_fuzz_input,
     },
     TargetSpec {
         name: "context_manifest",
@@ -299,7 +317,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
     }
 
     Ok(FuzzSmokeReport {
-        schema_version: "eew.fuzz-smoke/9",
+        schema_version: "eew.fuzz-smoke/10",
         targets: reports,
         total_corpus_files,
         total_corpus_bytes,
@@ -517,7 +535,7 @@ mod tests {
                     .expect("committed corpora must repeat"),
             )
         });
-        assert_eq!(first.schema_version, "eew.fuzz-smoke/9");
+        assert_eq!(first.schema_version, "eew.fuzz-smoke/10");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
         assert_eq!(first.total_executed_cases, second.total_executed_cases);
