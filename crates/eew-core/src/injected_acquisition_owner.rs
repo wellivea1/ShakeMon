@@ -412,6 +412,7 @@ pub struct InjectedAcquisitionOwner {
     seen_sequences: BTreeMap<u64, SeenWireSequence>,
     seen_session_ids: BTreeSet<String>,
     maximum_seen_sequences: usize,
+    maximum_session_ids: usize,
     next_caller_token: u64,
     connection_attempts: u32,
     negotiated_sessions: u32,
@@ -536,6 +537,12 @@ impl InjectedAcquisitionOwner {
             .map_err(|_| InjectedAcquisitionOwnerError::AccountingOverflow {
                 field: "maximum_seen_sequences",
             })?;
+        let maximum_session_ids =
+            usize::try_from(ingress.remaining_exposure_events()).map_err(|_| {
+                InjectedAcquisitionOwnerError::AccountingOverflow {
+                    field: "maximum_session_ids",
+                }
+            })?;
         let commit_capacity = usize::try_from(ingress.maximum_records()).map_err(|_| {
             InjectedAcquisitionOwnerError::AccountingOverflow {
                 field: "commit_capacity",
@@ -554,6 +561,7 @@ impl InjectedAcquisitionOwner {
             seen_sequences: BTreeMap::new(),
             seen_session_ids: BTreeSet::new(),
             maximum_seen_sequences,
+            maximum_session_ids,
             next_caller_token: 1,
             connection_attempts: 0,
             negotiated_sessions: 0,
@@ -727,6 +735,18 @@ impl InjectedAcquisitionOwner {
                     self.transport_failures =
                         checked_add_u32(self.transport_failures, "transport_failures")?;
                     self.schedule_reconnect().await?;
+                    return Ok(());
+                }
+                if self.seen_session_ids.len() >= self.maximum_session_ids {
+                    self.ingress_mut()?.record_transport_failure(
+                        AcquisitionExposureTransportPhase::Handshake,
+                        AcquisitionExposureTransportFailure::Resource,
+                    )?;
+                    self.transport_failures =
+                        checked_add_u32(self.transport_failures, "transport_failures")?;
+                    self.ingress_mut()?
+                        .record_owner_stop(AcquisitionExposureStopReason::AdmissionFailure, None)?;
+                    self.permanently_stopped = true;
                     return Ok(());
                 }
                 self.ingress_mut()?
@@ -2349,6 +2369,48 @@ enabled = false
                 .collect::<Vec<_>>(),
             vec![1, 2, 3, 4]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_session_identity_registry_stops_before_reading_an_untracked_session()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = OwnerFixture::new(4, 2, 80)?;
+        let profile = profile(SeedLinkProtocol::V4)?;
+        let read_failure = InjectedAcquisitionTransportFailure::new(
+            AcquisitionExposureTransportPhase::Read,
+            AcquisitionExposureTransportFailure::Closed,
+        );
+        let (transport, trace) = ScriptedTransport::new(
+            InjectedAcquisitionTransportKind::InjectedLocalFixture,
+            vec![
+                ConnectStep::Session {
+                    descriptor: descriptor(&profile, "bounded-session-a")?,
+                    reads: VecDeque::from([Err(read_failure)]),
+                },
+                ConnectStep::Session {
+                    descriptor: descriptor(&profile, "bounded-session-b")?,
+                    reads: VecDeque::from([Ok(frame(1, b"must-not-be-read")?)]),
+                },
+            ],
+        );
+        let mut owner =
+            fixture.start("bounded-session-identities", profile, Box::new(transport))?;
+        owner.maximum_session_ids = 1;
+        let summary = owner.run(&fixed_clock()?).await?;
+        assert_eq!(summary.connection_attempts, 2);
+        assert_eq!(summary.negotiated_sessions, 1);
+        assert_eq!(summary.transport_failures, 2);
+        assert_eq!(summary.reconnects_scheduled, 1);
+        assert_eq!(summary.received_frames, 0);
+        assert_eq!(trace.read_calls.load(Ordering::SeqCst), 1);
+        assert!(fixture.exposure_events()?.iter().any(|event| matches!(
+            event,
+            AcquisitionExposureEvent::TransportFailure {
+                phase: AcquisitionExposureTransportPhase::Handshake,
+                category: AcquisitionExposureTransportFailure::Resource
+            }
+        )));
         Ok(())
     }
 
