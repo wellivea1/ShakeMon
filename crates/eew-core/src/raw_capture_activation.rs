@@ -1715,7 +1715,7 @@ mod tests {
                 capture_envelope_schema: "eew.capture-envelope/2".to_owned(),
                 chunk_schema: "eew.capture-chunk/2".to_owned(),
                 manifest_schema: "eew.capture-manifest/2".to_owned(),
-                compression: "registered-compression/1".to_owned(),
+                compression: "eew.capture-compression.zlib-deflate/1".to_owned(),
                 checksum: "sha256".to_owned(),
                 reader_schema: "eew.capture-reader/2".to_owned(),
                 capture_run_ledger_schema: "eew.capture-run-ledger/2".to_owned(),

@@ -169,6 +169,8 @@ jobs:
             max_len: 262144
           - target: capture_manifest
             max_len: 262144
+          - target: capture_v2
+            max_len: 524288
           - target: raw_capture_activation
             max_len: 262144
     steps:

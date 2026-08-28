@@ -43,6 +43,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "capture_v2"
+path = "fuzz_targets/capture_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "capture_run_ledger"
 path = "fuzz_targets/capture_run_ledger.rs"
 test = false

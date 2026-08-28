@@ -9,6 +9,7 @@ description = "Immutable raw transport capture and verification for experimental
 
 [dependencies]
 eew-domain.workspace = true
+flate2.workspace = true
 fs4.workspace = true
 serde.workspace = true
 serde_json.workspace = true

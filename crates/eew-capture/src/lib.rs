@@ -1,12 +1,15 @@
 //! Versioned byte-exact transport capture and integrity verification.
 //!
-//! Format 1 is deliberately a single-record groundwork format. It does not parse
-//! waveform samples and is not a decision ledger or external protocol.
+//! Format 1 remains the released single-record groundwork format. Format 2 adds
+//! bounded multi-record compression and causal operational provenance while
+//! retaining strict format-1 readers. Neither format parses waveform samples or
+//! acts as a scientific decision ledger or external protocol.
 
 mod acquisition_exposure;
 mod budget;
 mod envelope;
 mod error;
+mod format_v2;
 mod manifest;
 mod run_ledger;
 mod run_ledger_v2;
@@ -36,6 +39,26 @@ pub use envelope::{
     MAX_CAPTURE_PAYLOAD_BYTES, capture_record_identity_hash, decode_envelope, encode_envelope,
 };
 pub use error::{CaptureError, CaptureErrorCategory};
+pub use format_v2::{
+    CAPTURE_CHUNK_SCHEMA_V2, CAPTURE_COMPRESSION_PROFILE_V2, CAPTURE_ENVELOPE_SCHEMA_V2,
+    CAPTURE_FORMAT_V2_CHUNK_PREFIX_BYTES, CAPTURE_FORMAT_V2_VERSION, CAPTURE_MANIFEST_SCHEMA_V2,
+    CAPTURE_READER_SCHEMA_V2, CAPTURE_RECEIPT_SCHEMA_V2, CaptureClockObservationV2,
+    CaptureClockStateV2, CaptureConnectionObservationV2, CaptureExposureReferenceV2,
+    CaptureFormatV2ChunkObjectPlan, CaptureFormatV2ChunkReceipt, CaptureFormatV2Record,
+    CaptureFormatV2RecordReceipt, CaptureFormatV2Registration, CaptureFormatV2RunStorageBudget,
+    CaptureFormatV2Writer, CaptureGapLossDispositionV2, CaptureParserDispositionV2,
+    CaptureResumeDispositionV2, CaptureResumeObservationV2, CaptureSequenceDispositionV2,
+    CaptureTransportObservationV2, DecodedCaptureChunkV2, MAX_CAPTURE_FORMAT_V2_CHUNK_BYTES,
+    MAX_CAPTURE_FORMAT_V2_CHUNK_HEADER_BYTES, MAX_CAPTURE_FORMAT_V2_COMPRESSED_BODY_BYTES,
+    MAX_CAPTURE_FORMAT_V2_MANIFEST_BYTES, MAX_CAPTURE_FORMAT_V2_ORIGINAL_BYTES_PER_CHUNK,
+    MAX_CAPTURE_FORMAT_V2_PAYLOAD_BYTES, MAX_CAPTURE_FORMAT_V2_RECORD_HEADER_BYTES,
+    MAX_CAPTURE_FORMAT_V2_RECORDS_PER_CHUNK, MAX_CAPTURE_FORMAT_V2_RUN_ORIGINAL_BYTES,
+    MAX_CAPTURE_FORMAT_V2_RUN_RECORDS, MAX_CAPTURE_FORMAT_V2_UNCOMPRESSED_BODY_BYTES,
+    PreparedCaptureChunkV2, VerifiedCaptureChunkV2, VerifiedCaptureVersioned,
+    decode_capture_chunk_v2, prepare_capture_chunk_v2, verify_capture_directory_versioned_bounded,
+    verify_capture_manifest_bytes_versioned, verify_capture_manifest_file_versioned,
+    verify_capture_manifest_v2_bytes, verify_capture_manifest_v2_file,
+};
 pub use manifest::{
     CaptureFormatV1ObjectPlan, CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION,
     MAX_CAPTURE_MANIFEST_BYTES, VerifiedCapture, verify_capture_directory,

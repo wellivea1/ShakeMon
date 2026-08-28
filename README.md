@@ -77,7 +77,15 @@ warning time, provider latency, availability, or operational qualification.
   separate bounded acquisition-exposure ledger records value-free received,
   pre-admission, tee, reconnect/resume, continuity, and shutdown dispositions
   in an immutable chain without raw payload, paths, credentials, or free-form
-  peer errors.
+  peer errors. Its separately constructible format-2 component packs as many
+  as 256 exact opaque records or 16 MiB of original payload into one bounded
+  zlib-compressed, content-addressed chunk plus a content-addressed manifest.
+  Strict readers retain clock, session, resume, reconnect, continuity, parser,
+  and exposure-event provenance; reject noncanonical JSON, over-expansion,
+  trailing members, hash/offset disagreement, duplicates, and unknown storage;
+  and explicitly dispatch unchanged format-1 objects. The closed-chunk writer
+  is not selected by configuration or a provider path and supplies no live,
+  performance, latency, availability, scientific, or warning claim.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   a bounded component-only priority-verifier/off-path-persistence tee,
