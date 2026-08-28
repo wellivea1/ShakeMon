@@ -57,6 +57,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "raw_capture_activation"
+path = "fuzz_targets/raw_capture_activation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "context_manifest"
 path = "fuzz_targets/context_manifest.rs"
 test = false

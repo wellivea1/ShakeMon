@@ -24,6 +24,7 @@ mod miniseed_differential;
 mod perf;
 mod provenance;
 mod provider_audit;
+mod raw_capture_activation_fuzz;
 mod stationxml_fuzz;
 mod workload;
 

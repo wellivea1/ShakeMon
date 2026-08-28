@@ -50,6 +50,7 @@ mod orientation_transform;
 #[cfg(test)]
 mod orientation_transform_tests;
 mod pipeline;
+mod raw_capture_activation;
 #[cfg(test)]
 mod record_ownership_tests;
 mod replay;
@@ -330,6 +331,19 @@ pub use orientation_transform::{
     OrientationMetadataUncertaintyReason,
 };
 pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
+pub use raw_capture_activation::{
+    ActivationBackupRule, ActivationClaimLimits, ActivationClock, ActivationEncryptionDisposition,
+    ActivationEvidenceReference, ActivationFeed, ActivationFormats, ActivationGate,
+    ActivationGateDecision, ActivationGateVerdict, ActivationHost, ActivationIdentity,
+    ActivationLimits, ActivationOperations, ActivationReadinessLevel,
+    ActivationRedistributionDisposition, ActivationReleaseStage, ActivationRetention,
+    ActivationRetentionTier, ActivationReviewApproval, ActivationReviews, ActivationRights,
+    ActivationSeedLinkProtocol, ActivationSoftware, ActivationSourceDocument, ActivationStopRules,
+    ActivationTransportSecurity, MAX_ACTIVATION_COMMAND_ARGUMENTS,
+    MAX_ACTIVATION_EVIDENCE_REFERENCES, MAX_ACTIVATION_FEED_SELECTIONS,
+    MAX_RAW_CAPTURE_ACTIVATION_BYTES, RAW_CAPTURE_ACTIVATION_SCHEMA, RawCaptureActivation,
+    RawCaptureActivationError, ValidatedRawCaptureActivation, verify_raw_capture_activation_bytes,
+};
 pub use replay::{
     CANONICAL_INPUT_LEDGER_SCHEMA, CanonicalInputDecision, CanonicalInputLedger,
     MAX_CANONICAL_LEDGER_BYTES, MAX_REPLAY_DECISIONS, MAX_REPLAY_DUPLICATE_COPIES,
