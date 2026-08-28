@@ -1,0 +1,2 @@
+bf2fa4d4799e7e08a7d3b036e525878071952afd1939dd41d773d32fa82e28dc-00000000000000000001.acquisition-exposure-event.json
+{"schema_version":"eew.acquisition-exposure.event/1","run_id_sha256":"bf2fa4d4799e7e08a7d3b036e525878071952afd1939dd41d773d32fa82e28dc","start_sha256":"2222222222222222222222222222222222222222222222222222222222222222","event_ordinal":1,"previous_event_sha256":null,"event":{"event_type":"connection_attempt","attempt_ordinal":1,"resume_cursor_sha256":null}}

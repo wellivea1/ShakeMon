@@ -150,7 +150,7 @@ impl CaptureRunExecutionContext {
         self.activation_registration_sha256.as_deref()
     }
 
-    fn from_stored(
+    pub(crate) fn from_stored(
         mode: CaptureRunExecutionMode,
         evidence_class: EvidenceClass,
         activation_registration_id: Option<String>,
@@ -609,6 +609,62 @@ impl VerifiedCaptureRunLedgerV2 {
     #[must_use]
     pub const fn summary(&self) -> &CaptureRunLedgerVerificationSummaryV2 {
         &self.summary
+    }
+
+    /// Returns the exact verified admission receipt for one ordinal.
+    #[must_use]
+    pub fn admission_receipt(
+        &self,
+        ingress_ordinal: u64,
+    ) -> Option<CaptureRunLedgerAdmissionReceipt> {
+        let index = usize::try_from(ingress_ordinal.checked_sub(1)?).ok()?;
+        let admission = self.admissions.get(index)?;
+        if admission.record.ingress_ordinal != ingress_ordinal {
+            return None;
+        }
+        Some(CaptureRunLedgerAdmissionReceipt {
+            ingress_ordinal,
+            admission_file: admission_file_name(self.registration.run_id_sha256(), ingress_ordinal)
+                .ok()?,
+            admission_sha256: admission.sha256.to_hex(),
+            fingerprint: admission.record.fingerprint.clone(),
+        })
+    }
+
+    /// Returns the exact verified resolution receipt for one ordinal.
+    #[must_use]
+    pub fn resolution_receipt(
+        &self,
+        ingress_ordinal: u64,
+    ) -> Option<CaptureRunLedgerResolutionReceipt> {
+        let index = usize::try_from(ingress_ordinal.checked_sub(1)?).ok()?;
+        let resolution = self.resolutions.get(index)?;
+        if resolution.record.ingress_ordinal != ingress_ordinal {
+            return None;
+        }
+        Some(CaptureRunLedgerResolutionReceipt {
+            ingress_ordinal,
+            resolution_file: resolution_file_name(
+                self.registration.run_id_sha256(),
+                ingress_ordinal,
+            )
+            .ok()?,
+            resolution_sha256: resolution.sha256.to_hex(),
+        })
+    }
+
+    /// Returns the exact verified branch dispositions for one resolution.
+    #[must_use]
+    pub fn resolution_dispositions(
+        &self,
+        ingress_ordinal: u64,
+    ) -> Option<(&PriorityCaptureDisposition, &PersistenceCaptureDisposition)> {
+        let index = usize::try_from(ingress_ordinal.checked_sub(1)?).ok()?;
+        let resolution = self.resolutions.get(index)?;
+        if resolution.record.ingress_ordinal != ingress_ordinal {
+            return None;
+        }
+        Some((&resolution.record.priority, &resolution.record.persistence))
     }
 }
 

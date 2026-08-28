@@ -3,6 +3,7 @@
 //! Format 1 is deliberately a single-record groundwork format. It does not parse
 //! waveform samples and is not a decision ledger or external protocol.
 
+mod acquisition_exposure;
 mod budget;
 mod envelope;
 mod error;
@@ -11,6 +12,24 @@ mod run_ledger;
 mod run_ledger_v2;
 mod storage;
 
+pub use acquisition_exposure::{
+    ACQUISITION_EXPOSURE_EVENT_SCHEMA, ACQUISITION_EXPOSURE_FINAL_SCHEMA,
+    ACQUISITION_EXPOSURE_START_SCHEMA, ACQUISITION_EXPOSURE_VERIFICATION_SCHEMA,
+    AcquisitionExposureAuthorization, AcquisitionExposureError, AcquisitionExposureEvent,
+    AcquisitionExposureEventReceipt, AcquisitionExposureFrameDisposition,
+    AcquisitionExposureLedgerRegistration, AcquisitionExposureLedgerStatus,
+    AcquisitionExposureLedgerTermination, AcquisitionExposureLedgerVerificationSummary,
+    AcquisitionExposureLedgerWriter, AcquisitionExposureObjectKind,
+    AcquisitionExposureReconnectDisposition, AcquisitionExposureRecordReference,
+    AcquisitionExposureResumeDisposition, AcquisitionExposureSequenceDisposition,
+    AcquisitionExposureShutdownDisposition, AcquisitionExposureStopReason,
+    AcquisitionExposureTeeAdmissionReference, AcquisitionExposureTeeResolutionReference,
+    AcquisitionExposureTransportFailure, AcquisitionExposureTransportPhase,
+    AcquisitionExposureVerifiedEvent, MAX_ACQUISITION_EXPOSURE_EVENTS,
+    MAX_ACQUISITION_EXPOSURE_OBJECT_BYTES, MIN_ACQUISITION_EXPOSURE_OBJECT_BYTES,
+    VerifiedAcquisitionExposureLedger, recover_acquisition_exposure_ledger,
+    verify_acquisition_exposure_ledger, verify_acquisition_exposure_object_bytes,
+};
 pub use budget::CaptureFormatV1StorageBudget;
 pub use envelope::{
     CAPTURE_ENVELOPE_PREFIX_BYTES, CAPTURE_FORMAT_VERSION, MAX_CAPTURE_HEADER_BYTES,

@@ -10,20 +10,22 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use eew_capture::{
     CaptureError, CaptureFormatV1ObjectPlan, CaptureFormatV1StorageBudget, CaptureReceipt,
-    CaptureRunLedgerCrossCheckSummary, CaptureRunLedgerError, CaptureRunLedgerRegistration,
-    CaptureRunLedgerStatus, CaptureRunLedgerVerificationSummary, CaptureStorage,
-    CaptureStorageInventory, CaptureStorageInventoryMonitor, CaptureStorageInventoryObjectKind,
-    CaptureStorageSnapshot, PersistenceCaptureDisposition, PriorityCaptureDisposition,
-    capture_temporary_file_belongs_to, verify_capture_run_ledger_against_capture,
+    CaptureRunExecutionContext, CaptureRunExecutionMode, CaptureRunLedgerCrossCheckSummary,
+    CaptureRunLedgerCrossCheckSummaryV2, CaptureRunLedgerError, CaptureRunLedgerRegistration,
+    CaptureRunLedgerRegistrationV2, CaptureRunLedgerStatus, CaptureRunLedgerVerificationSummary,
+    CaptureRunLedgerVerificationSummaryV2, CaptureStorage, CaptureStorageInventory,
+    CaptureStorageInventoryMonitor, CaptureStorageInventoryObjectKind, CaptureStorageSnapshot,
+    PersistenceCaptureDisposition, PriorityCaptureDisposition, capture_temporary_file_belongs_to,
+    verify_capture_run_ledger_against_capture, verify_capture_run_ledger_against_capture_v2,
 };
-use eew_domain::RawTransportRecord;
+use eew_domain::{EvidenceClass, RawTransportRecord};
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
     CaptureCapacityState, CaptureRunSafetyError, CaptureTeeAdmission, CaptureTeeCompletion,
     CaptureTeeError, CaptureTeePipeline, PriorityCaptureVerifier, ValidatedCaptureRunPolicy,
-    config::MAX_QUEUED_PAYLOAD_BYTES, preflight_capture_run,
+    capture_tee::CaptureTeeShutdownV2, config::MAX_QUEUED_PAYLOAD_BYTES, preflight_capture_run,
 };
 
 /// Schema for one durable reservation-aware admission result.
@@ -34,10 +36,19 @@ pub const RESERVED_CAPTURE_TEE_RESOLUTION_SCHEMA: &str = "eew.capture-tee.reserv
 pub const RESERVED_CAPTURE_TEE_STORAGE_SCHEMA: &str = "eew.capture-tee.reserved-storage/1";
 /// Schema for one verified normal shutdown result.
 pub const RESERVED_CAPTURE_TEE_SHUTDOWN_SCHEMA: &str = "eew.capture-tee.reserved-shutdown/1";
+/// Claim-aware successor admission result schema.
+pub const RESERVED_CAPTURE_TEE_ADMISSION_SCHEMA_V2: &str = "eew.capture-tee.reserved-admission/2";
+/// Claim-aware successor ordered resolution result schema.
+pub const RESERVED_CAPTURE_TEE_RESOLUTION_SCHEMA_V2: &str = "eew.capture-tee.reserved-resolution/2";
+/// Claim-aware successor storage observation schema.
+pub const RESERVED_CAPTURE_TEE_STORAGE_SCHEMA_V2: &str = "eew.capture-tee.reserved-storage/2";
+/// Claim-aware successor shutdown result schema.
+pub const RESERVED_CAPTURE_TEE_SHUTDOWN_SCHEMA_V2: &str = "eew.capture-tee.reserved-shutdown/2";
 /// Maximum total records retained by the version-1 reservation component.
 pub const MAX_RESERVED_CAPTURE_TEE_RECORDS: u64 = 4_096;
 
 const QUALIFICATION: &str = "local reservation-aware multi-inflight capture-tee component evidence only; not live, scientific, latency, warning, or operational qualification";
+const QUALIFICATION_V2: &str = "claim-aware local reservation-aware capture-tee evidence; requires separate acquisition-exposure verification and application gates; not live, scientific, warning, or operational qualification";
 
 /// Whether an ordered durable resolution may advance acquisition state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -210,9 +221,133 @@ pub struct ReservedCaptureTeeShutdown {
     pub qualification: &'static str,
 }
 
+/// Claim-aware successor storage observation. The execution facts are copied
+/// from the validated version-2 run registration rather than caller booleans.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReservedCaptureStorageObservationV2 {
+    pub schema_version: &'static str,
+    pub execution_mode: CaptureRunExecutionMode,
+    pub evidence_class: EvidenceClass,
+    pub activation_registration_id: Option<String>,
+    pub activation_registration_sha256: Option<String>,
+    pub available_bytes: u64,
+    pub finalized_bytes: u64,
+    pub temporary_bytes: u64,
+    pub finalized_file_count: u64,
+    pub temporary_file_count: u64,
+    pub active_persistence_ordinal: Option<u64>,
+    pub admitted_plan_count: u64,
+    pub pending_resolution_count: u64,
+    pub cumulative_reserved_original_bytes: u64,
+    pub cumulative_reserved_finalized_bytes: u64,
+    pub cumulative_reserved_final_files: u64,
+    pub remaining_reserved_finalized_bytes: u64,
+    pub required_available_bytes_before_next_admission: u64,
+    pub capacity_state: CaptureCapacityState,
+    pub stop_reason: Option<ReservedCaptureStopReason>,
+    pub provider_contacted: bool,
+    pub scientific_processing: bool,
+    pub warning_capability: bool,
+    pub complete_exposure: bool,
+    pub qualification: &'static str,
+}
+
+/// Claim-aware successor durable admission.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReservedCaptureTeeAdmissionV2 {
+    pub schema_version: &'static str,
+    pub execution_mode: CaptureRunExecutionMode,
+    pub evidence_class: EvidenceClass,
+    pub activation_registration_id: Option<String>,
+    pub activation_registration_sha256: Option<String>,
+    pub ingress_ordinal: u64,
+    pub caller_token: u64,
+    pub tee: CaptureTeeAdmission,
+    pub budget: ReservedCaptureBudget,
+    pub cumulative_reserved_original_bytes: u64,
+    pub cumulative_reserved_finalized_bytes: u64,
+    pub cumulative_reserved_final_files: u64,
+    pub pending_resolution_count: u64,
+    pub pending_payload_bytes: u64,
+    pub provider_contacted: bool,
+    pub scientific_processing: bool,
+    pub warning_capability: bool,
+    pub complete_exposure: bool,
+    pub qualification: &'static str,
+}
+
+/// Claim-aware successor ordered durable resolution.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReservedCaptureTeeResolutionV2 {
+    pub schema_version: &'static str,
+    pub execution_mode: CaptureRunExecutionMode,
+    pub evidence_class: EvidenceClass,
+    pub activation_registration_id: Option<String>,
+    pub activation_registration_sha256: Option<String>,
+    pub ingress_ordinal: u64,
+    pub caller_token: u64,
+    pub authorization: ReservedCaptureAuthorization,
+    pub first_loss_ordinal: Option<u64>,
+    pub priority: PriorityCaptureDisposition,
+    pub persistence: PersistenceCaptureDisposition,
+    pub capture: Option<CaptureReceipt>,
+    pub resolution_file: String,
+    pub resolution_sha256: String,
+    pub provider_contacted: bool,
+    pub scientific_processing: bool,
+    pub warning_capability: bool,
+    pub complete_exposure: bool,
+    pub qualification: &'static str,
+}
+
+/// Claim-aware successor exact normal shutdown.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReservedCaptureTeeShutdownV2 {
+    pub schema_version: &'static str,
+    pub execution_mode: CaptureRunExecutionMode,
+    pub evidence_class: EvidenceClass,
+    pub activation_registration_id: Option<String>,
+    pub activation_registration_sha256: Option<String>,
+    pub admitted_records: u64,
+    pub resolved_records: u64,
+    pub acquisition_committed_records: u64,
+    pub branch_loss_records: u64,
+    pub withheld_after_prior_loss_records: u64,
+    pub storage_integrity_withheld_records: u64,
+    pub caller_cancelled_after_admission_records: u64,
+    pub priority_verified_records: u64,
+    pub persistence_persisted_records: u64,
+    pub first_loss_ordinal: Option<u64>,
+    pub stop_reason: Option<ReservedCaptureStopReason>,
+    pub maximum_pending_records_observed: u64,
+    pub maximum_pending_payload_bytes_observed: u64,
+    pub cumulative_reserved_original_bytes: u64,
+    pub cumulative_reserved_finalized_bytes: u64,
+    pub cumulative_reserved_final_files: u64,
+    pub shutdown_resolutions: Vec<ReservedCaptureTeeResolutionV2>,
+    pub final_storage: ReservedCaptureStorageObservationV2,
+    pub ledger: CaptureRunLedgerVerificationSummaryV2,
+    pub capture_cross_check: CaptureRunLedgerCrossCheckSummaryV2,
+    pub normal_final_verified: bool,
+    pub capture_cross_check_passed: bool,
+    pub all_observed_boundaries_accounted: bool,
+    pub provider_contacted: bool,
+    pub scientific_processing: bool,
+    pub warning_capability: bool,
+    pub throughput_improvement: bool,
+    pub latency_improvement: bool,
+    pub complete_exposure: bool,
+    pub experimental: bool,
+    pub qualification: &'static str,
+}
+
 /// Typed refusal, integrity, accounting, and recovery failures.
 #[derive(Debug, Error)]
 pub enum ReservedCaptureTeeError {
+    #[error("reservation-aware method disagrees with the registered run-ledger version")]
+    LedgerVersionMismatch,
+    #[error("reservation-aware successor is restricted to injected local fixtures")]
+    RegisteredLiveUnavailable,
     #[error("reservation-aware capture supports at most {maximum} records, not {observed}")]
     RecordBound { observed: u64, maximum: u64 },
     #[error("capture-run policy max_records {policy} disagrees with ledger max_records {ledger}")]
@@ -336,12 +471,157 @@ struct AdmittingCapture {
     payload_bytes: u64,
 }
 
+struct ReservedCaptureStartParts {
+    capture_storage: Arc<dyn CaptureStorage>,
+    inventory_monitor: Arc<dyn CaptureStorageInventoryMonitor>,
+    ledger_storage: Arc<dyn CaptureStorage>,
+    policy: ValidatedCaptureRunPolicy,
+    maximum_payload_bytes: usize,
+    maximum_inventory_objects: usize,
+}
+
+fn prepare_reserved_capture_start<S>(
+    capture_storage: Arc<S>,
+    ledger_storage: Arc<dyn CaptureStorage>,
+    bounds: eew_capture::CaptureRunLedgerBounds,
+    policy: ValidatedCaptureRunPolicy,
+    maximum_payload_bytes: usize,
+) -> Result<ReservedCaptureStartParts, ReservedCaptureTeeError>
+where
+    S: CaptureStorage + CaptureStorageInventoryMonitor + 'static,
+{
+    if bounds.max_records() > MAX_RESERVED_CAPTURE_TEE_RECORDS {
+        return Err(ReservedCaptureTeeError::RecordBound {
+            observed: bounds.max_records(),
+            maximum: MAX_RESERVED_CAPTURE_TEE_RECORDS,
+        });
+    }
+    if policy.max_records() != bounds.max_records() {
+        return Err(ReservedCaptureTeeError::RecordBoundMismatch {
+            policy: policy.max_records(),
+            ledger: bounds.max_records(),
+        });
+    }
+    if bounds.maximum_in_flight() < 2 || bounds.maximum_in_flight() > bounds.max_records() {
+        return Err(ReservedCaptureTeeError::InvalidMaximumInFlight {
+            observed: bounds.maximum_in_flight(),
+            maximum: bounds.max_records(),
+        });
+    }
+    if bounds.priority_queue_capacity() != bounds.maximum_in_flight()
+        || bounds.persistence_queue_capacity() != bounds.maximum_in_flight()
+    {
+        return Err(ReservedCaptureTeeError::QueueCapacityMismatch {
+            maximum_in_flight: bounds.maximum_in_flight(),
+            priority: bounds.priority_queue_capacity(),
+            persistence: bounds.persistence_queue_capacity(),
+        });
+    }
+    if maximum_payload_bytes == 0 || maximum_payload_bytes > eew_capture::MAX_CAPTURE_PAYLOAD_BYTES
+    {
+        return Err(ReservedCaptureTeeError::InvalidMaximumPayload {
+            observed: maximum_payload_bytes,
+        });
+    }
+    let maximum_in_flight = usize::try_from(bounds.maximum_in_flight()).map_err(|_| {
+        ReservedCaptureTeeError::AccountingOverflow {
+            field: "maximum_in_flight",
+        }
+    })?;
+    let queued_payload_budget = maximum_in_flight.checked_mul(maximum_payload_bytes).ok_or(
+        ReservedCaptureTeeError::AccountingOverflow {
+            field: "queued_payload_budget",
+        },
+    )?;
+    if queued_payload_budget > MAX_QUEUED_PAYLOAD_BYTES {
+        return Err(ReservedCaptureTeeError::QueuedPayloadBudget {
+            observed: queued_payload_budget,
+            maximum: MAX_QUEUED_PAYLOAD_BYTES,
+        });
+    }
+    let maximum_payload_budget =
+        CaptureFormatV1StorageBudget::for_payload_bytes(maximum_payload_bytes)?;
+    for (field, required, registered) in [
+        (
+            "max_original_payload_bytes",
+            maximum_payload_budget.original_payload_bytes(),
+            policy.max_original_payload_bytes(),
+        ),
+        (
+            "max_finalized_bytes",
+            maximum_payload_budget.worst_case_finalized_bytes(),
+            policy.max_finalized_bytes(),
+        ),
+        (
+            "max_temporary_bytes",
+            maximum_payload_budget.worst_case_temporary_bytes(),
+            policy.max_temporary_bytes(),
+        ),
+        (
+            "max_staging_bytes",
+            maximum_payload_budget.worst_case_temporary_bytes(),
+            policy.max_staging_bytes(),
+        ),
+        (
+            "max_file_count",
+            maximum_payload_budget.finalized_file_count(),
+            policy.max_file_count(),
+        ),
+    ] {
+        if registered < required {
+            return Err(ReservedCaptureTeeError::MaximumPayloadPolicyMismatch {
+                field,
+                required,
+                registered,
+            });
+        }
+    }
+    let writer_identity = CaptureStorage::storage_identity(capture_storage.as_ref())
+        .ok_or(ReservedCaptureTeeError::StorageIdentityUnavailable)?;
+    let monitor_identity =
+        CaptureStorageInventoryMonitor::inventory_storage_identity(capture_storage.as_ref())
+            .ok_or(ReservedCaptureTeeError::StorageIdentityUnavailable)?;
+    if writer_identity != monitor_identity {
+        return Err(ReservedCaptureTeeError::StorageMonitorIdentityMismatch);
+    }
+    let _preflight = preflight_capture_run(policy, capture_storage.as_ref())?;
+    let maximum_inventory_objects = usize::try_from(
+        bounds
+            .max_records()
+            .checked_mul(2)
+            .and_then(|value| value.checked_add(1))
+            .ok_or(ReservedCaptureTeeError::AccountingOverflow {
+                field: "maximum_inventory_objects",
+            })?,
+    )
+    .map_err(|_| ReservedCaptureTeeError::AccountingOverflow {
+        field: "maximum_inventory_objects",
+    })?;
+    let initial_inventory = capture_storage.inventory(maximum_inventory_objects)?;
+    if !initial_inventory.objects().is_empty() {
+        return Err(ReservedCaptureTeeError::StorageAggregateViolation {
+            reason: "capture root became nonempty after preflight",
+        });
+    }
+    let capture_storage_for_tee: Arc<dyn CaptureStorage> = capture_storage.clone();
+    let inventory_monitor: Arc<dyn CaptureStorageInventoryMonitor> = capture_storage;
+    Ok(ReservedCaptureStartParts {
+        capture_storage: capture_storage_for_tee,
+        inventory_monitor,
+        ledger_storage,
+        policy,
+        maximum_payload_bytes,
+        maximum_inventory_objects,
+    })
+}
+
 /// Local-fixture-only reservation-aware ingress over a bounded capture tee.
 pub struct ReservedCaptureTeeIngress {
     pipeline: Option<CaptureTeePipeline>,
     capture_storage: Arc<dyn CaptureStorage>,
     inventory_monitor: Arc<dyn CaptureStorageInventoryMonitor>,
     ledger_storage: Arc<dyn CaptureStorage>,
+    execution_context: Option<CaptureRunExecutionContext>,
     policy: ValidatedCaptureRunPolicy,
     maximum_payload_bytes: usize,
     maximum_in_flight: u64,
@@ -384,137 +664,76 @@ impl ReservedCaptureTeeIngress {
         S: CaptureStorage + CaptureStorageInventoryMonitor + 'static,
     {
         let bounds = registration.bounds();
-        if bounds.max_records() > MAX_RESERVED_CAPTURE_TEE_RECORDS {
-            return Err(ReservedCaptureTeeError::RecordBound {
-                observed: bounds.max_records(),
-                maximum: MAX_RESERVED_CAPTURE_TEE_RECORDS,
-            });
-        }
-        if policy.max_records() != bounds.max_records() {
-            return Err(ReservedCaptureTeeError::RecordBoundMismatch {
-                policy: policy.max_records(),
-                ledger: bounds.max_records(),
-            });
-        }
-        if bounds.maximum_in_flight() < 2 || bounds.maximum_in_flight() > bounds.max_records() {
-            return Err(ReservedCaptureTeeError::InvalidMaximumInFlight {
-                observed: bounds.maximum_in_flight(),
-                maximum: bounds.max_records(),
-            });
-        }
-        if bounds.priority_queue_capacity() != bounds.maximum_in_flight()
-            || bounds.persistence_queue_capacity() != bounds.maximum_in_flight()
-        {
-            return Err(ReservedCaptureTeeError::QueueCapacityMismatch {
-                maximum_in_flight: bounds.maximum_in_flight(),
-                priority: bounds.priority_queue_capacity(),
-                persistence: bounds.persistence_queue_capacity(),
-            });
-        }
-        if maximum_payload_bytes == 0
-            || maximum_payload_bytes > eew_capture::MAX_CAPTURE_PAYLOAD_BYTES
-        {
-            return Err(ReservedCaptureTeeError::InvalidMaximumPayload {
-                observed: maximum_payload_bytes,
-            });
-        }
-        let maximum_in_flight = usize::try_from(bounds.maximum_in_flight()).map_err(|_| {
-            ReservedCaptureTeeError::AccountingOverflow {
-                field: "maximum_in_flight",
-            }
-        })?;
-        let queued_payload_budget = maximum_in_flight.checked_mul(maximum_payload_bytes).ok_or(
-            ReservedCaptureTeeError::AccountingOverflow {
-                field: "queued_payload_budget",
-            },
+        let parts = prepare_reserved_capture_start(
+            capture_storage,
+            ledger_storage,
+            bounds,
+            policy,
+            maximum_payload_bytes,
         )?;
-        if queued_payload_budget > MAX_QUEUED_PAYLOAD_BYTES {
-            return Err(ReservedCaptureTeeError::QueuedPayloadBudget {
-                observed: queued_payload_budget,
-                maximum: MAX_QUEUED_PAYLOAD_BYTES,
-            });
-        }
-        let maximum_payload_budget =
-            CaptureFormatV1StorageBudget::for_payload_bytes(maximum_payload_bytes)?;
-        for (field, required, registered) in [
-            (
-                "max_original_payload_bytes",
-                maximum_payload_budget.original_payload_bytes(),
-                policy.max_original_payload_bytes(),
-            ),
-            (
-                "max_finalized_bytes",
-                maximum_payload_budget.worst_case_finalized_bytes(),
-                policy.max_finalized_bytes(),
-            ),
-            (
-                "max_temporary_bytes",
-                maximum_payload_budget.worst_case_temporary_bytes(),
-                policy.max_temporary_bytes(),
-            ),
-            (
-                "max_staging_bytes",
-                maximum_payload_budget.worst_case_temporary_bytes(),
-                policy.max_staging_bytes(),
-            ),
-            (
-                "max_file_count",
-                maximum_payload_budget.finalized_file_count(),
-                policy.max_file_count(),
-            ),
-        ] {
-            if registered < required {
-                return Err(ReservedCaptureTeeError::MaximumPayloadPolicyMismatch {
-                    field,
-                    required,
-                    registered,
-                });
-            }
-        }
-        let writer_identity = CaptureStorage::storage_identity(capture_storage.as_ref())
-            .ok_or(ReservedCaptureTeeError::StorageIdentityUnavailable)?;
-        let monitor_identity =
-            CaptureStorageInventoryMonitor::inventory_storage_identity(capture_storage.as_ref())
-                .ok_or(ReservedCaptureTeeError::StorageIdentityUnavailable)?;
-        if writer_identity != monitor_identity {
-            return Err(ReservedCaptureTeeError::StorageMonitorIdentityMismatch);
-        }
-        let _preflight = preflight_capture_run(policy, capture_storage.as_ref())?;
-        let maximum_inventory_objects = usize::try_from(
-            bounds
-                .max_records()
-                .checked_mul(2)
-                .and_then(|value| value.checked_add(1))
-                .ok_or(ReservedCaptureTeeError::AccountingOverflow {
-                    field: "maximum_inventory_objects",
-                })?,
-        )
-        .map_err(|_| ReservedCaptureTeeError::AccountingOverflow {
-            field: "maximum_inventory_objects",
-        })?;
-        let initial_inventory = capture_storage.inventory(maximum_inventory_objects)?;
-        if !initial_inventory.objects().is_empty() {
-            return Err(ReservedCaptureTeeError::StorageAggregateViolation {
-                reason: "capture root became nonempty after preflight",
-            });
-        }
-        let capture_storage_for_tee: Arc<dyn CaptureStorage> = capture_storage.clone();
-        let inventory_monitor: Arc<dyn CaptureStorageInventoryMonitor> = capture_storage;
         let pipeline = CaptureTeePipeline::start(
-            capture_storage_for_tee.clone(),
-            ledger_storage.clone(),
+            parts.capture_storage.clone(),
+            parts.ledger_storage.clone(),
             registration,
             verifier,
         )?;
-        Ok(Self {
-            pipeline: Some(pipeline),
-            capture_storage: capture_storage_for_tee,
-            inventory_monitor,
+        Ok(Self::from_start_parts(parts, pipeline, None, bounds))
+    }
+
+    /// Constructs the claim-aware successor under an injected local fixture.
+    pub fn start_v2<S>(
+        capture_storage: Arc<S>,
+        ledger_storage: Arc<dyn CaptureStorage>,
+        registration: CaptureRunLedgerRegistrationV2,
+        verifier: Arc<dyn PriorityCaptureVerifier>,
+        policy: ValidatedCaptureRunPolicy,
+        maximum_payload_bytes: usize,
+    ) -> Result<Self, ReservedCaptureTeeError>
+    where
+        S: CaptureStorage + CaptureStorageInventoryMonitor + 'static,
+    {
+        let context = registration.execution_context().clone();
+        if context.mode() != CaptureRunExecutionMode::InjectedLocalFixture {
+            return Err(ReservedCaptureTeeError::RegisteredLiveUnavailable);
+        }
+        let bounds = registration.bounds();
+        let parts = prepare_reserved_capture_start(
+            capture_storage,
             ledger_storage,
+            bounds,
             policy,
             maximum_payload_bytes,
+        )?;
+        let pipeline = CaptureTeePipeline::start_v2(
+            parts.capture_storage.clone(),
+            parts.ledger_storage.clone(),
+            registration,
+            verifier,
+        )?;
+        Ok(Self::from_start_parts(
+            parts,
+            pipeline,
+            Some(context),
+            bounds,
+        ))
+    }
+
+    fn from_start_parts(
+        parts: ReservedCaptureStartParts,
+        pipeline: CaptureTeePipeline,
+        execution_context: Option<CaptureRunExecutionContext>,
+        bounds: eew_capture::CaptureRunLedgerBounds,
+    ) -> Self {
+        Self {
+            pipeline: Some(pipeline),
+            capture_storage: parts.capture_storage,
+            inventory_monitor: parts.inventory_monitor,
+            ledger_storage: parts.ledger_storage,
+            execution_context,
+            policy: parts.policy,
+            maximum_payload_bytes: parts.maximum_payload_bytes,
             maximum_in_flight: bounds.maximum_in_flight(),
-            maximum_inventory_objects,
+            maximum_inventory_objects: parts.maximum_inventory_objects,
             plans: BTreeMap::new(),
             admitting: None,
             stopped: false,
@@ -536,7 +755,7 @@ impl ReservedCaptureTeeIngress {
             cumulative_reserved_original_bytes: 0,
             cumulative_reserved_finalized_bytes: 0,
             cumulative_reserved_final_files: 0,
-        })
+        }
     }
 
     #[must_use]
@@ -552,6 +771,40 @@ impl ReservedCaptureTeeIngress {
     /// Reserves an exact format-1 plan and durably admits one record without
     /// waiting for its two branch results.
     pub async fn submit(
+        &mut self,
+        record: RawTransportRecord,
+        caller_token: u64,
+    ) -> Result<ReservedCaptureTeeAdmission, ReservedCaptureTeeError> {
+        if self.execution_context.is_some() {
+            return Err(ReservedCaptureTeeError::LedgerVersionMismatch);
+        }
+        self.submit_core(record, caller_token).await
+    }
+
+    /// Claim-aware successor admission with the exact validated context.
+    pub async fn submit_v2(
+        &mut self,
+        record: RawTransportRecord,
+        caller_token: u64,
+    ) -> Result<ReservedCaptureTeeAdmissionV2, ReservedCaptureTeeError> {
+        let context = self
+            .execution_context
+            .clone()
+            .ok_or(ReservedCaptureTeeError::LedgerVersionMismatch)?;
+        if record.metadata().evidence_class() != context.evidence_class() {
+            return Err(ReservedCaptureTeeError::Ledger(
+                CaptureRunLedgerError::InvalidField {
+                    field: "evidence_class",
+                    reason: "record evidence disagrees with the reserved execution context"
+                        .to_owned(),
+                },
+            ));
+        }
+        let result = self.submit_core(record, caller_token).await?;
+        Ok(admission_v2(result, &context))
+    }
+
+    async fn submit_core(
         &mut self,
         record: RawTransportRecord,
         caller_token: u64,
@@ -851,6 +1104,28 @@ impl ReservedCaptureTeeIngress {
     pub async fn next_resolution(
         &mut self,
     ) -> Result<Option<ReservedCaptureTeeResolution>, ReservedCaptureTeeError> {
+        if self.execution_context.is_some() {
+            return Err(ReservedCaptureTeeError::LedgerVersionMismatch);
+        }
+        self.next_resolution_core().await
+    }
+
+    /// Consumes the next ordered successor resolution with copied execution facts.
+    pub async fn next_resolution_v2(
+        &mut self,
+    ) -> Result<Option<ReservedCaptureTeeResolutionV2>, ReservedCaptureTeeError> {
+        let context = self
+            .execution_context
+            .clone()
+            .ok_or(ReservedCaptureTeeError::LedgerVersionMismatch)?;
+        self.next_resolution_core()
+            .await
+            .map(|result| result.map(|value| resolution_v2(value, &context)))
+    }
+
+    async fn next_resolution_core(
+        &mut self,
+    ) -> Result<Option<ReservedCaptureTeeResolution>, ReservedCaptureTeeError> {
         if self.pending_records == 0 {
             return Ok(None);
         }
@@ -886,7 +1161,7 @@ impl ReservedCaptureTeeIngress {
                 return self.stop_with(ReservedCaptureStopReason::CompletionFailure, error);
             }
         };
-        if let Err(error) = self.observe_storage() {
+        if let Err(error) = self.observe_storage_core() {
             if resolution.authorization == ReservedCaptureAuthorization::AcquisitionCommitted {
                 self.acquisition_committed_records = self
                     .acquisition_committed_records
@@ -910,6 +1185,27 @@ impl ReservedCaptureTeeIngress {
     pub fn observe_storage(
         &mut self,
     ) -> Result<ReservedCaptureStorageObservation, ReservedCaptureTeeError> {
+        if self.execution_context.is_some() {
+            return Err(ReservedCaptureTeeError::LedgerVersionMismatch);
+        }
+        self.observe_storage_core()
+    }
+
+    /// Returns the successor value-free observation with copied execution facts.
+    pub fn observe_storage_v2(
+        &mut self,
+    ) -> Result<ReservedCaptureStorageObservationV2, ReservedCaptureTeeError> {
+        let context = self
+            .execution_context
+            .clone()
+            .ok_or(ReservedCaptureTeeError::LedgerVersionMismatch)?;
+        self.observe_storage_core()
+            .map(|value| storage_observation_v2(value, &context))
+    }
+
+    fn observe_storage_core(
+        &mut self,
+    ) -> Result<ReservedCaptureStorageObservation, ReservedCaptureTeeError> {
         match self.inspect_storage(None) {
             Ok(mut observation) => {
                 if let Some(reason) = observation.stop_reason {
@@ -928,6 +1224,9 @@ impl ReservedCaptureTeeIngress {
     /// Closes intake, drains all admitted records, verifies a normal ledger
     /// final, re-inventories idle storage, and cross-checks every raw receipt.
     pub async fn shutdown(mut self) -> Result<ReservedCaptureTeeShutdown, ReservedCaptureTeeError> {
+        if self.execution_context.is_some() {
+            return Err(ReservedCaptureTeeError::LedgerVersionMismatch);
+        }
         self.stopped = true;
         let pipeline = self
             .pipeline
@@ -1034,6 +1333,156 @@ impl ReservedCaptureTeeIngress {
             complete_exposure: false,
             experimental: true,
             qualification: QUALIFICATION,
+        })
+    }
+
+    /// Claim-aware successor shutdown with version-2 ledger and raw cross-check.
+    pub async fn shutdown_v2(
+        mut self,
+    ) -> Result<ReservedCaptureTeeShutdownV2, ReservedCaptureTeeError> {
+        let context = self
+            .execution_context
+            .clone()
+            .ok_or(ReservedCaptureTeeError::LedgerVersionMismatch)?;
+        self.stopped = true;
+        let pipeline = self
+            .pipeline
+            .take()
+            .ok_or(ReservedCaptureTeeError::PipelineMissing)?;
+        let CaptureTeeShutdownV2 {
+            ledger,
+            remaining_completions,
+            normally_drained,
+            ..
+        } = pipeline.shutdown_v2().await.map_err(|source| {
+            ReservedCaptureTeeError::RecoveryRequired {
+                source: Box::new(source),
+            }
+        })?;
+        let expected = usize::try_from(self.pending_records).map_err(|_| {
+            ReservedCaptureTeeError::AccountingOverflow {
+                field: "pending_records",
+            }
+        })?;
+        if remaining_completions.len() != expected {
+            return Err(ReservedCaptureTeeError::ShutdownCompletionCount {
+                expected,
+                observed: remaining_completions.len(),
+            });
+        }
+        let mut shutdown_resolutions = Vec::with_capacity(expected);
+        for completion in remaining_completions {
+            let resolution = self.apply_completion(completion, false)?;
+            self.caller_cancelled_after_admission_records = checked_add(
+                self.caller_cancelled_after_admission_records,
+                1,
+                "caller_cancelled_after_admission_records",
+            )?;
+            shutdown_resolutions.push(resolution_v2(resolution, &context));
+        }
+        if self.admitting.is_some() {
+            return Err(ReservedCaptureTeeError::FinalVerification {
+                reason: "shutdown finalized while an admission remained caller-owned",
+            });
+        }
+        if !normally_drained
+            || ledger.status != CaptureRunLedgerStatus::FinalizedNormal
+            || ledger.execution_mode != context.mode()
+            || ledger.evidence_class != context.evidence_class()
+            || ledger.activation_registration_id.as_deref() != context.activation_registration_id()
+            || ledger.activation_registration_sha256.as_deref()
+                != context.activation_registration_sha256()
+            || ledger.provider_contacted != context.provider_contacted()
+            || ledger.unresolved_count != 0
+            || ledger.admission_count != self.admitted_records
+            || ledger.resolution_count != self.resolved_records
+            || ledger.priority_verified_count != self.priority_verified_records
+            || ledger.persistence_persisted_count != self.persistence_persisted_records
+            || ledger.complete_exposure
+            || ledger.scientific_processing
+            || ledger.warning_capability
+            || self.pending_records != 0
+        {
+            return Err(ReservedCaptureTeeError::AccountingMismatch);
+        }
+        let final_inventory = self
+            .inventory_monitor
+            .inventory(self.maximum_inventory_objects)?;
+        let final_storage_v1 = self.validate_inventory(None, final_inventory, None)?;
+        if final_storage_v1.temporary_file_count != 0 {
+            return Err(ReservedCaptureTeeError::FinalVerification {
+                reason: "normal shutdown retained a temporary capture object",
+            });
+        }
+        let capture_cross_check = verify_capture_run_ledger_against_capture_v2(
+            self.ledger_storage.as_ref(),
+            self.capture_storage.as_ref(),
+            self.policy.max_records(),
+        )?;
+        if capture_cross_check.ledger_status != CaptureRunLedgerStatus::FinalizedNormal
+            || capture_cross_check.execution_mode != context.mode()
+            || capture_cross_check.evidence_class != context.evidence_class()
+            || capture_cross_check.activation_registration_id.as_deref()
+                != context.activation_registration_id()
+            || capture_cross_check
+                .activation_registration_sha256
+                .as_deref()
+                != context.activation_registration_sha256()
+            || capture_cross_check.provider_contacted != context.provider_contacted()
+            || capture_cross_check.ledger_admissions != self.admitted_records
+            || capture_cross_check.persisted_resolutions != self.persistence_persisted_records
+            || capture_cross_check.verified_capture_records != self.persistence_persisted_records
+            || capture_cross_check.referenced_capture_records != self.persistence_persisted_records
+            || capture_cross_check.unreferenced_capture_records != 0
+            || !capture_cross_check.all_persisted_resolutions_verified
+            || capture_cross_check.all_observed_boundaries_accounted
+            || capture_cross_check.complete_exposure
+            || capture_cross_check.scientific_processing
+            || capture_cross_check.warning_capability
+        {
+            return Err(ReservedCaptureTeeError::FinalVerification {
+                reason: "version-2 ledger-to-capture cross-check was not exact and claim-safe",
+            });
+        }
+        Ok(ReservedCaptureTeeShutdownV2 {
+            schema_version: RESERVED_CAPTURE_TEE_SHUTDOWN_SCHEMA_V2,
+            execution_mode: context.mode(),
+            evidence_class: context.evidence_class(),
+            activation_registration_id: context.activation_registration_id().map(str::to_owned),
+            activation_registration_sha256: context
+                .activation_registration_sha256()
+                .map(str::to_owned),
+            admitted_records: self.admitted_records,
+            resolved_records: self.resolved_records,
+            acquisition_committed_records: self.acquisition_committed_records,
+            branch_loss_records: self.branch_loss_records,
+            withheld_after_prior_loss_records: self.withheld_after_prior_loss_records,
+            storage_integrity_withheld_records: self.storage_integrity_withheld_records,
+            caller_cancelled_after_admission_records: self.caller_cancelled_after_admission_records,
+            priority_verified_records: self.priority_verified_records,
+            persistence_persisted_records: self.persistence_persisted_records,
+            first_loss_ordinal: self.first_loss_ordinal,
+            stop_reason: self.stop_reason,
+            maximum_pending_records_observed: self.maximum_pending_records_observed,
+            maximum_pending_payload_bytes_observed: self.maximum_pending_payload_bytes_observed,
+            cumulative_reserved_original_bytes: self.cumulative_reserved_original_bytes,
+            cumulative_reserved_finalized_bytes: self.cumulative_reserved_finalized_bytes,
+            cumulative_reserved_final_files: self.cumulative_reserved_final_files,
+            shutdown_resolutions,
+            final_storage: storage_observation_v2(final_storage_v1, &context),
+            ledger,
+            capture_cross_check,
+            normal_final_verified: true,
+            capture_cross_check_passed: true,
+            all_observed_boundaries_accounted: false,
+            provider_contacted: context.provider_contacted(),
+            scientific_processing: false,
+            warning_capability: false,
+            throughput_improvement: false,
+            latency_improvement: false,
+            complete_exposure: false,
+            experimental: true,
+            qualification: QUALIFICATION_V2,
         })
     }
 
@@ -1406,6 +1855,94 @@ impl ReservedCaptureTeeIngress {
             complete_exposure: false,
             qualification: QUALIFICATION,
         })
+    }
+}
+
+fn admission_v2(
+    value: ReservedCaptureTeeAdmission,
+    context: &CaptureRunExecutionContext,
+) -> ReservedCaptureTeeAdmissionV2 {
+    ReservedCaptureTeeAdmissionV2 {
+        schema_version: RESERVED_CAPTURE_TEE_ADMISSION_SCHEMA_V2,
+        execution_mode: context.mode(),
+        evidence_class: context.evidence_class(),
+        activation_registration_id: context.activation_registration_id().map(str::to_owned),
+        activation_registration_sha256: context.activation_registration_sha256().map(str::to_owned),
+        ingress_ordinal: value.ingress_ordinal,
+        caller_token: value.caller_token,
+        tee: value.tee,
+        budget: value.budget,
+        cumulative_reserved_original_bytes: value.cumulative_reserved_original_bytes,
+        cumulative_reserved_finalized_bytes: value.cumulative_reserved_finalized_bytes,
+        cumulative_reserved_final_files: value.cumulative_reserved_final_files,
+        pending_resolution_count: value.pending_resolution_count,
+        pending_payload_bytes: value.pending_payload_bytes,
+        provider_contacted: context.provider_contacted(),
+        scientific_processing: false,
+        warning_capability: false,
+        complete_exposure: false,
+        qualification: QUALIFICATION_V2,
+    }
+}
+
+fn resolution_v2(
+    value: ReservedCaptureTeeResolution,
+    context: &CaptureRunExecutionContext,
+) -> ReservedCaptureTeeResolutionV2 {
+    ReservedCaptureTeeResolutionV2 {
+        schema_version: RESERVED_CAPTURE_TEE_RESOLUTION_SCHEMA_V2,
+        execution_mode: context.mode(),
+        evidence_class: context.evidence_class(),
+        activation_registration_id: context.activation_registration_id().map(str::to_owned),
+        activation_registration_sha256: context.activation_registration_sha256().map(str::to_owned),
+        ingress_ordinal: value.ingress_ordinal,
+        caller_token: value.caller_token,
+        authorization: value.authorization,
+        first_loss_ordinal: value.first_loss_ordinal,
+        priority: value.priority,
+        persistence: value.persistence,
+        capture: value.capture,
+        resolution_file: value.resolution_file,
+        resolution_sha256: value.resolution_sha256,
+        provider_contacted: context.provider_contacted(),
+        scientific_processing: false,
+        warning_capability: false,
+        complete_exposure: false,
+        qualification: QUALIFICATION_V2,
+    }
+}
+
+fn storage_observation_v2(
+    value: ReservedCaptureStorageObservation,
+    context: &CaptureRunExecutionContext,
+) -> ReservedCaptureStorageObservationV2 {
+    ReservedCaptureStorageObservationV2 {
+        schema_version: RESERVED_CAPTURE_TEE_STORAGE_SCHEMA_V2,
+        execution_mode: context.mode(),
+        evidence_class: context.evidence_class(),
+        activation_registration_id: context.activation_registration_id().map(str::to_owned),
+        activation_registration_sha256: context.activation_registration_sha256().map(str::to_owned),
+        available_bytes: value.available_bytes,
+        finalized_bytes: value.finalized_bytes,
+        temporary_bytes: value.temporary_bytes,
+        finalized_file_count: value.finalized_file_count,
+        temporary_file_count: value.temporary_file_count,
+        active_persistence_ordinal: value.active_persistence_ordinal,
+        admitted_plan_count: value.admitted_plan_count,
+        pending_resolution_count: value.pending_resolution_count,
+        cumulative_reserved_original_bytes: value.cumulative_reserved_original_bytes,
+        cumulative_reserved_finalized_bytes: value.cumulative_reserved_finalized_bytes,
+        cumulative_reserved_final_files: value.cumulative_reserved_final_files,
+        remaining_reserved_finalized_bytes: value.remaining_reserved_finalized_bytes,
+        required_available_bytes_before_next_admission: value
+            .required_available_bytes_before_next_admission,
+        capacity_state: value.capacity_state,
+        stop_reason: value.stop_reason,
+        provider_contacted: context.provider_contacted(),
+        scientific_processing: false,
+        warning_capability: false,
+        complete_exposure: false,
+        qualification: QUALIFICATION_V2,
     }
 }
 

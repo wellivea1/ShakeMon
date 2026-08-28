@@ -73,10 +73,19 @@ warning time, provider latency, availability, or operational qualification.
   capture-run ledger with ordered admission/resolution chains and explicit
   non-guessing recovery. Its claim-aware ledger-v2 successor binds execution
   mode, evidence class, provider-contact state, and an optional activation
-  registration consistently while retaining strict version-1 readers.
+  registration consistently while retaining strict version-1 readers. A
+  separate bounded acquisition-exposure ledger records value-free received,
+  pre-admission, tee, reconnect/resume, continuity, and shutdown dispositions
+  in an immutable chain without raw payload, paths, credentials, or free-form
+  peer errors.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   a bounded component-only priority-verifier/off-path-persistence tee,
+  and a separately constructible injected-local claim-aware composition that
+  binds the reservation-aware multi-inflight tee to the acquisition-exposure
+  ledger, duplicate/conflict registry, ordered authorization frontier,
+  pre-read exposure-event reserve, continuity invalidation, and exact three-way
+  final cross-check,
   deterministic replay ordering/pacing, canonical input-ledger version 1,
   exact waveform/metadata joining, bounded causal complete-record archive
   scheduling and final flush, typed sensitivity scaling, local doctor checks,
@@ -902,14 +911,15 @@ cargo +nightly-2026-08-11 fuzz run http_response -- -runs=100000 -max_len=262144
 cargo +nightly-2026-08-11 fuzz run capture_envelope -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_run_ledger -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run acquisition_exposure -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
 ```
 
 These exercise only the bounded audit framing/INFO parser, FDSN channel-text
 metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
 envelope/manifest readers, version-dispatching capture-run-ledger object reader,
-and exact
-StationXML admission boundary. They do not
+strict acquisition-exposure object reader, and exact StationXML admission
+boundary. They do not
 connect to a provider or authorize production ingestion. Live provider tests
 are separate, explicit operator actions; the deterministic default suite uses
 only local mock sessions and synthetic waveforms.
