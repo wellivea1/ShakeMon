@@ -292,6 +292,16 @@ canonical SHA-256. Parsing those fields neither validates provider rights nor
 authorizes execution. Both applications still refuse provider capture before
 transport construction: the Packages B-D ownership chain accepts injected local
 fixtures only while the separate Package-E activation gates remain unsatisfied.
+
+The current Package-E disposition is `no_go`. No frozen provider-rights
+artifact, immutable live activation registration, retention/deletion/tombstone
+procedure, reference host/filesystem/clock profile, host abrupt-exit or long-run
+drill, named incident/operations authority, stop/revocation approval, or
+independent security/operations review exists. Schema-3 registered-live fields
+are structural constraints only; they create no authority. An RT0 raw
+acquisition shadow is not authorized, and neither application can contact a
+provider through this path.
+
 Historical format-1 captures remain independently verifiable:
 
 ```text
