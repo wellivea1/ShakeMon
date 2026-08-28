@@ -130,7 +130,7 @@ const CAPTURE_MANIFEST_CORPUS_FILES: [&str; 8] = [
     "unsupported-manifest-version",
     "valid-manifest",
 ];
-const CAPTURE_RUN_LEDGER_CORPUS_FILES: [&str; 8] = [
+const CAPTURE_RUN_LEDGER_CORPUS_FILES: [&str; 12] = [
     "empty-input",
     "malformed-json",
     "object-over-limit",
@@ -139,6 +139,10 @@ const CAPTURE_RUN_LEDGER_CORPUS_FILES: [&str; 8] = [
     "valid-final",
     "valid-resolution",
     "valid-start",
+    "valid-v2-admission",
+    "valid-v2-final",
+    "valid-v2-resolution",
+    "valid-v2-start",
 ];
 const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 9] = [
     "duplicate-layer",

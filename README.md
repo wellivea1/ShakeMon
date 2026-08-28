@@ -71,7 +71,9 @@ warning time, provider latency, availability, or operational qualification.
 - `crates/eew-capture` implements the version-1 opaque envelope, immutable
   writes, manifests, hashes, read-back verification, and a separate strict
   capture-run ledger with ordered admission/resolution chains and explicit
-  non-guessing recovery.
+  non-guessing recovery. Its claim-aware ledger-v2 successor binds execution
+  mode, evidence class, provider-contact state, and an optional activation
+  registration consistently while retaining strict version-1 readers.
 - `crates/eew-core` owns strict configuration, injected clocks, bounded
   orchestration, the shared SeedLink-to-capture runtime, fixture execution,
   a bounded component-only priority-verifier/off-path-persistence tee,
@@ -196,6 +198,18 @@ metadata. This component does not replace the current serial SeedLink path,
 feed normalization, advance a provider cursor, or establish throughput,
 latency, crash-durability, complete-exposure, scientific, or operational
 evidence.
+
+Capture-run-ledger version 2 is a separate successor schema, not an in-place
+upgrade. An injected-local context accepts only synthetic or component evidence
+and cannot claim provider contact. A registered-live context requires
+prospective evidence plus one structurally validated activation ID/hash and
+derives `provider_contacted = true`; callers cannot set those facts separately.
+Every admission and resolution binds the exact version-2 start hash, and all
+summaries still fix complete exposure, scientific processing, and warning
+capability to false. The version-dispatching reader returns version-1 evidence
+in its original type and never upgrades old claims. This package exercises both
+contexts with local fixtures only; it does not validate provider rights, contact
+a provider, or wire the successor ledger into an application.
 
 ## Quick start
 
@@ -893,7 +907,8 @@ cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -t
 
 These exercise only the bounded audit framing/INFO parser, FDSN channel-text
 metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
-envelope/manifest readers, capture-run-ledger object reader, and exact
+envelope/manifest readers, version-dispatching capture-run-ledger object reader,
+and exact
 StationXML admission boundary. They do not
 connect to a provider or authorize production ingestion. Live provider tests
 are separate, explicit operator actions; the deterministic default suite uses

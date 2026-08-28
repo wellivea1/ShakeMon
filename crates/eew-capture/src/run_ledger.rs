@@ -1339,7 +1339,7 @@ fn validate_standalone_final(
     Ok(())
 }
 
-fn validate_unbound_previous_hash(
+pub(crate) fn validate_unbound_previous_hash(
     field: &'static str,
     observed: Option<&str>,
     ordinal: u64,
@@ -1356,7 +1356,7 @@ fn validate_unbound_previous_hash(
     Ok(())
 }
 
-fn validate_count_head(
+pub(crate) fn validate_count_head(
     field: &'static str,
     head: Option<&str>,
     count: u64,
@@ -1373,7 +1373,7 @@ fn validate_count_head(
     Ok(())
 }
 
-fn validate_priority_shape(
+pub(crate) fn validate_priority_shape(
     priority: &PriorityCaptureDisposition,
 ) -> Result<(), CaptureRunLedgerError> {
     match priority {
@@ -1387,7 +1387,7 @@ fn validate_priority_shape(
     }
 }
 
-fn validate_persistence_shape(
+pub(crate) fn validate_persistence_shape(
     persistence: &PersistenceCaptureDisposition,
 ) -> Result<(), CaptureRunLedgerError> {
     match persistence {
@@ -1500,7 +1500,7 @@ fn verify_resolution_bytes(
     })
 }
 
-fn validate_dispositions(
+pub(crate) fn validate_dispositions(
     ingress_ordinal: u64,
     evidence_class: EvidenceClass,
     admitted: &CaptureRecordFingerprint,
@@ -1544,7 +1544,7 @@ fn validate_dispositions(
     Ok(())
 }
 
-fn validate_capture_receipt_reference(
+pub(crate) fn validate_capture_receipt_reference(
     capture: &CaptureReceiptReference,
 ) -> Result<(), CaptureRunLedgerError> {
     require_exact(
@@ -1585,7 +1585,7 @@ fn validate_capture_receipt_reference(
     Ok(())
 }
 
-const fn evidence_class_name(value: EvidenceClass) -> &'static str {
+pub(crate) const fn evidence_class_name(value: EvidenceClass) -> &'static str {
     match value {
         EvidenceClass::Prospective => "prospective",
         EvidenceClass::CapturedLatencyReplay => "captured_latency_replay",
@@ -1596,7 +1596,7 @@ const fn evidence_class_name(value: EvidenceClass) -> &'static str {
     }
 }
 
-fn validate_fingerprint(
+pub(crate) fn validate_fingerprint(
     fingerprint: &CaptureRecordFingerprint,
 ) -> Result<(), CaptureRunLedgerError> {
     ContentHash::from_hex(&fingerprint.record_id).map_err(|error| {
@@ -1826,7 +1826,7 @@ fn count_shutdown_incomplete_records(
         })
 }
 
-fn parse_canonical<T>(
+pub(crate) fn parse_canonical<T>(
     file_name: &str,
     bytes: &[u8],
     expected_schema: &'static str,
@@ -1859,7 +1859,7 @@ where
     Ok(value)
 }
 
-fn canonical_bytes(
+pub(crate) fn canonical_bytes(
     kind: &'static str,
     value: &impl Serialize,
 ) -> Result<Vec<u8>, CaptureRunLedgerError> {
@@ -1875,7 +1875,7 @@ fn canonical_bytes(
     Ok(bytes)
 }
 
-fn read_bounded(
+pub(crate) fn read_bounded(
     storage: &dyn CaptureStorage,
     file_name: &str,
 ) -> Result<Vec<u8>, CaptureRunLedgerError> {
@@ -1890,7 +1890,7 @@ fn read_bounded(
     Ok(bytes)
 }
 
-fn write_and_verify_exact(
+pub(crate) fn write_and_verify_exact(
     storage: &dyn CaptureStorage,
     file_name: &str,
     bytes: &[u8],
@@ -1935,7 +1935,7 @@ fn resolution_file_name(
     ))
 }
 
-fn validate_optional_hash(
+pub(crate) fn validate_optional_hash(
     field: &'static str,
     observed: Option<&str>,
     expected: Option<ContentHash>,
@@ -1950,7 +1950,7 @@ fn validate_optional_hash(
     require_optional_exact(field, observed, expected)
 }
 
-fn require_optional_exact(
+pub(crate) fn require_optional_exact(
     field: &'static str,
     observed: Option<&str>,
     expected: Option<ContentHash>,
@@ -1965,7 +1965,7 @@ fn require_optional_exact(
     }
 }
 
-fn require_schema(
+pub(crate) fn require_schema(
     kind: &'static str,
     observed: &str,
     expected: &'static str,
@@ -1981,7 +1981,7 @@ fn require_schema(
     }
 }
 
-fn require_exact(
+pub(crate) fn require_exact(
     field: &'static str,
     observed: &str,
     expected: &str,
@@ -1996,7 +1996,7 @@ fn require_exact(
     }
 }
 
-fn validate_range(
+pub(crate) fn validate_range(
     field: &'static str,
     value: u64,
     maximum: u64,
@@ -2011,7 +2011,7 @@ fn validate_range(
     }
 }
 
-fn validate_run_id(run_id: &str) -> Result<(), CaptureRunLedgerError> {
+pub(crate) fn validate_run_id(run_id: &str) -> Result<(), CaptureRunLedgerError> {
     if run_id.is_empty()
         || run_id.len() > 128
         || !run_id
@@ -2027,7 +2027,10 @@ fn validate_run_id(run_id: &str) -> Result<(), CaptureRunLedgerError> {
     Ok(())
 }
 
-fn validate_category(field: &'static str, category: &str) -> Result<(), CaptureRunLedgerError> {
+pub(crate) fn validate_category(
+    field: &'static str,
+    category: &str,
+) -> Result<(), CaptureRunLedgerError> {
     if category.is_empty()
         || category.len() > 64
         || !category
@@ -2043,7 +2046,10 @@ fn validate_category(field: &'static str, category: &str) -> Result<(), CaptureR
     Ok(())
 }
 
-fn validate_object_name(field: &'static str, value: &str) -> Result<(), CaptureRunLedgerError> {
+pub(crate) fn validate_object_name(
+    field: &'static str,
+    value: &str,
+) -> Result<(), CaptureRunLedgerError> {
     if value.is_empty()
         || value.len() > 255
         || value.contains('/')
@@ -2059,7 +2065,7 @@ fn validate_object_name(field: &'static str, value: &str) -> Result<(), CaptureR
     Ok(())
 }
 
-fn require_nonzero_ordinal(ordinal: u64) -> Result<(), CaptureRunLedgerError> {
+pub(crate) fn require_nonzero_ordinal(ordinal: u64) -> Result<(), CaptureRunLedgerError> {
     if ordinal == 0 {
         Err(CaptureRunLedgerError::InvalidField {
             field: "ingress_ordinal",
@@ -2071,7 +2077,10 @@ fn require_nonzero_ordinal(ordinal: u64) -> Result<(), CaptureRunLedgerError> {
 }
 
 impl CaptureRunLedgerBounds {
-    fn maximum_objects_for(self, maximum_records: u64) -> Result<usize, CaptureRunLedgerError> {
+    pub(crate) fn maximum_objects_for(
+        self,
+        maximum_records: u64,
+    ) -> Result<usize, CaptureRunLedgerError> {
         let count = maximum_records
             .checked_mul(2)
             .and_then(|value| value.checked_add(2))
