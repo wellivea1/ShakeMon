@@ -15,10 +15,12 @@ use eew_capture::{
     AcquisitionExposureAuthorization, AcquisitionExposureError, AcquisitionExposureEvent,
     AcquisitionExposureEventReceipt, AcquisitionExposureFrameDisposition,
     AcquisitionExposureLedgerRegistration, AcquisitionExposureLedgerVerificationSummary,
-    AcquisitionExposureLedgerWriter, AcquisitionExposureRecordReference,
+    AcquisitionExposureLedgerWriter, AcquisitionExposureReconnectDisposition,
+    AcquisitionExposureRecordReference, AcquisitionExposureResumeDisposition,
     AcquisitionExposureSequenceDisposition, AcquisitionExposureShutdownDisposition,
     AcquisitionExposureStopReason, AcquisitionExposureTeeAdmissionReference,
-    AcquisitionExposureTeeResolutionReference, CaptureReceiptReference, CaptureRunExecutionContext,
+    AcquisitionExposureTeeResolutionReference, AcquisitionExposureTransportFailure,
+    AcquisitionExposureTransportPhase, CaptureReceiptReference, CaptureRunExecutionContext,
     CaptureRunExecutionMode, CaptureRunLedgerRegistrationV2, CaptureRunLedgerResolutionReceipt,
     CaptureStorage, CaptureStorageIdentity, CaptureStorageInventoryMonitor,
     PersistenceCaptureDisposition, PriorityCaptureDisposition, VerifiedAcquisitionExposureLedger,
@@ -298,6 +300,165 @@ impl ExposureTrackedCaptureTeeIngress {
                 .tee
                 .as_ref()
                 .is_some_and(ReservedCaptureTeeIngress::accepting_records)
+    }
+
+    pub(crate) const fn execution_context(&self) -> &CaptureRunExecutionContext {
+        &self.context
+    }
+
+    pub(crate) const fn maximum_records(&self) -> u64 {
+        self.maximum_records
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) const fn continuity_generation(&self) -> u64 {
+        self.continuity_generation
+    }
+
+    pub(crate) fn remaining_exposure_events(&self) -> u64 {
+        self.exposure.remaining_event_capacity()
+    }
+
+    pub(crate) fn record_connection_attempt(
+        &mut self,
+        attempt_ordinal: u32,
+        resume_cursor_sha256: Option<String>,
+    ) -> Result<AcquisitionExposureEventReceipt, ExposureTrackedCaptureError> {
+        self.append_exposure(AcquisitionExposureEvent::ConnectionAttempt {
+            attempt_ordinal,
+            resume_cursor_sha256,
+        })
+    }
+
+    pub(crate) fn record_negotiated_session(
+        &mut self,
+        session_id_sha256: String,
+    ) -> Result<AcquisitionExposureEventReceipt, ExposureTrackedCaptureError> {
+        self.append_exposure(AcquisitionExposureEvent::NegotiatedSession { session_id_sha256 })
+    }
+
+    pub(crate) fn record_transport_failure(
+        &mut self,
+        phase: AcquisitionExposureTransportPhase,
+        category: AcquisitionExposureTransportFailure,
+    ) -> Result<AcquisitionExposureEventReceipt, ExposureTrackedCaptureError> {
+        self.append_exposure(AcquisitionExposureEvent::TransportFailure { phase, category })
+    }
+
+    pub(crate) fn record_reconnect(
+        &mut self,
+        disposition: AcquisitionExposureReconnectDisposition,
+        attempt_ordinal: u32,
+        delay_millis: Option<u64>,
+        resume_cursor_sha256: Option<String>,
+    ) -> Result<AcquisitionExposureEventReceipt, ExposureTrackedCaptureError> {
+        self.append_exposure(AcquisitionExposureEvent::Reconnect {
+            disposition,
+            attempt_ordinal,
+            delay_millis,
+            resume_cursor_sha256,
+        })
+    }
+
+    pub(crate) fn record_resume(
+        &mut self,
+        disposition: AcquisitionExposureResumeDisposition,
+        cursor_sha256: Option<String>,
+        related_event_ordinal: Option<u64>,
+    ) -> Result<AcquisitionExposureEventReceipt, ExposureTrackedCaptureError> {
+        self.append_exposure(AcquisitionExposureEvent::Resume {
+            disposition,
+            cursor_sha256,
+            related_event_ordinal,
+        })
+    }
+
+    pub(crate) fn record_owner_stop(
+        &mut self,
+        reason: AcquisitionExposureStopReason,
+        received_event_ordinal: Option<u64>,
+    ) -> Result<AcquisitionExposureEventReceipt, ExposureTrackedCaptureError> {
+        let receipt = self.append_exposure(AcquisitionExposureEvent::IntakeStopped {
+            reason,
+            received_event_ordinal,
+        })?;
+        self.stopped = true;
+        Ok(receipt)
+    }
+
+    pub(crate) fn record_complete_frame_terminal(
+        &mut self,
+        record: &RawTransportRecord,
+        sequence: AcquisitionExposureSequenceDisposition,
+        disposition: AcquisitionExposureFrameDisposition,
+        related_event_ordinal: Option<u64>,
+    ) -> Result<ExposureTrackedCaptureAdmission, ExposureTrackedCaptureError> {
+        if self.stopped {
+            return Err(ExposureTrackedCaptureError::IntakeStopped);
+        }
+        if !matches!(
+            disposition,
+            AcquisitionExposureFrameDisposition::FramingRejected
+                | AcquisitionExposureFrameDisposition::VersionRejected
+                | AcquisitionExposureFrameDisposition::LengthRejected
+                | AcquisitionExposureFrameDisposition::IdentityRejected
+                | AcquisitionExposureFrameDisposition::BoundRejected
+                | AcquisitionExposureFrameDisposition::DuplicateIdentical
+                | AcquisitionExposureFrameDisposition::DuplicateConflicting
+                | AcquisitionExposureFrameDisposition::ReorderedOverlap
+        ) {
+            return Err(ExposureTrackedCaptureError::InvalidOwnerTerminalDisposition);
+        }
+        let relation_required = matches!(
+            disposition,
+            AcquisitionExposureFrameDisposition::DuplicateIdentical
+                | AcquisitionExposureFrameDisposition::DuplicateConflicting
+                | AcquisitionExposureFrameDisposition::ReorderedOverlap
+        );
+        if relation_required != related_event_ordinal.is_some() {
+            return Err(ExposureTrackedCaptureError::InvalidOwnerTerminalRelation);
+        }
+        if record.metadata().evidence_class() != self.context.evidence_class() {
+            return Err(ExposureTrackedCaptureError::ContextMismatch);
+        }
+        let received_event = self.append_exposure(AcquisitionExposureEvent::FrameReceived {
+            record: AcquisitionExposureRecordReference::from_record(record)?,
+        })?;
+        let sequence_event =
+            self.append_exposure(AcquisitionExposureEvent::SequenceClassified {
+                received_event_ordinal: received_event.event_ordinal,
+                disposition: sequence,
+            })?;
+        let terminal_event = self.append_exposure(AcquisitionExposureEvent::FrameTerminal {
+            received_event_ordinal: received_event.event_ordinal,
+            disposition,
+            related_event_ordinal,
+        })?;
+        if disposition == AcquisitionExposureFrameDisposition::DuplicateConflicting {
+            self.append_exposure(AcquisitionExposureEvent::IntakeStopped {
+                reason: AcquisitionExposureStopReason::DuplicateConflict,
+                received_event_ordinal: None,
+            })?;
+            self.stopped = true;
+            self.invalidate_continuity(terminal_event.event_ordinal)?;
+            self.continuity_stop_recorded = true;
+        }
+        Ok(ExposureTrackedCaptureAdmission::Excluded {
+            schema_version: EXPOSURE_TRACKED_CAPTURE_ADMISSION_SCHEMA,
+            frame_disposition: disposition,
+            received_event,
+            sequence_event,
+            terminal_event,
+            all_observed_boundaries_accounted: false,
+            complete_exposure: false,
+            provider_contacted: false,
+            scientific_processing: false,
+            warning_capability: false,
+            qualification: QUALIFICATION,
+        })
     }
 
     /// Durably records one complete local fixture frame, its supplied sequence
@@ -1012,6 +1173,10 @@ pub enum ExposureTrackedCaptureError {
     RecoveryRequiredBoundary,
     #[error("exposure-tracked capture accounting overflowed")]
     AccountingOverflow,
+    #[error("application owner requested an unsupported terminal frame disposition")]
+    InvalidOwnerTerminalDisposition,
+    #[error("application owner supplied an invalid terminal-event relation")]
+    InvalidOwnerTerminalRelation,
 }
 
 #[cfg(test)]

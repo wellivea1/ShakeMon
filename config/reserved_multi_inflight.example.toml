@@ -1,5 +1,5 @@
-# Schema-3 Package-A topology fixture. It is project-authored, local-only, and
-# cannot contact a provider. Package B application ownership is not yet present.
+# Schema-3 injected-owner fixture. It is project-authored, local-only, and
+# cannot contact a provider. The applications inject no transport by default.
 schema_version = 3
 
 [runtime]

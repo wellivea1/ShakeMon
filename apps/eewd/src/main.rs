@@ -210,7 +210,7 @@ fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Res
     );
     if !dry_run {
         anyhow::bail!(
-            "schema-3 reserved_multi_inflight execution requires the Package B single acquisition owner; Package A prepared the empty topology but provider contact remains disabled"
+            "schema-3 reserved_multi_inflight has a Package-B injected acquisition owner, but eewd was given no injected local transport; registered-live/provider transport remains locked behind the later activation gates, and no provider was contacted"
         );
     }
     Ok(true)
@@ -223,8 +223,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_three_dry_run_prepares_topology_and_non_dry_run_refuses_before_capture() -> Result<()>
-    {
+    fn schema_three_dry_run_prepares_topology_and_non_dry_run_requires_injected_transport()
+    -> Result<()> {
         let temporary = TempDir::new()?;
         let context = ConfigValidationContext::new(None, temporary.path().join("platform"));
         let config = ValidatedConfig::from_toml_bytes(
@@ -240,12 +240,9 @@ mod tests {
         assert!(plan.capture_run_ledger_root().is_dir());
         assert!(plan.acquisition_exposure_root().is_dir());
         let error = prepare_schema_three_boundary(&config, false)
-            .expect_err("non-dry Package-A execution must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("provider contact remains disabled")
-        );
+            .expect_err("non-dry execution without an injected transport must fail closed");
+        assert!(error.to_string().contains("no injected local transport"));
+        assert!(error.to_string().contains("no provider was contacted"));
         Ok(())
     }
 }

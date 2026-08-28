@@ -122,7 +122,7 @@ enum FixtureCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
-    /// Reserved capture command; Package A prepares topology then refuses contact.
+    /// Reserved capture command; prepares topology then refuses network contact.
     Capture {
         /// Number of non-overlap frames to durably capture.
         #[arg(long, default_value_t = 1)]
@@ -610,7 +610,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             command: ProviderCommand::Capture { frames: _ },
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
-            prepare_provider_capture_package_a(&config)
+            prepare_provider_capture_boundary(&config)
         }
         Command::Provider {
             command: ProviderCommand::Verify { capture_dir },
@@ -1558,13 +1558,13 @@ fn apply_override(
     }
 }
 
-fn prepare_provider_capture_package_a(config: &ValidatedConfig) -> Result<CommandStatus> {
+fn prepare_provider_capture_boundary(config: &ValidatedConfig) -> Result<CommandStatus> {
     let reserved = config.reserved_multi_inflight().context(
         "provider capture requires configuration schema 3 reserved_multi_inflight; schemas 1 and 2 remain readable only with provider execution disabled",
     )?;
     let topology = prepare_capture_storage_topology(reserved.storage_topology())?;
     anyhow::bail!(
-        "schema-3 storage topology is {:?}, but provider capture requires the Package B single acquisition owner; no provider was contacted",
+        "schema-3 storage topology is {:?}; the Package-B owner accepts injected local transport only, while registered-live provider capture remains locked behind the later activation gates; no provider was contacted",
         topology.disposition()
     )
 }
@@ -1692,9 +1692,9 @@ mod tests {
             include_bytes!("../../../config/reserved_multi_inflight.example.toml"),
             &context,
         )?;
-        let error = prepare_provider_capture_package_a(&config)
+        let error = prepare_provider_capture_boundary(&config)
             .err()
-            .context("Package A unexpectedly executed provider capture")?;
+            .context("provider boundary unexpectedly executed provider capture")?;
         assert!(error.to_string().contains("no provider was contacted"));
         let topology = config
             .reserved_multi_inflight()

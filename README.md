@@ -146,9 +146,11 @@ warning time, provider latency, availability, or operational qualification.
   StationXML 1.2 channel epochs with explicit calibration support and retained
   project-owned poles/zeros, coefficient, FIR, gain, and decimation stages.
 - `apps/eewd` retains schema-1/2 provider-disabled compatibility, prepares the
-  strict empty schema-3 raw/ledger topology in no-connect dry-run mode, refuses
-  schema-3 acquisition until the single Package-B owner exists, and serves the
-  local authoritative backend used by the console. It also owns a separately bounded
+  strict empty schema-3 raw/ledger topology in no-connect dry-run mode, and
+  refuses non-dry schema-3 acquisition because the application supplies no
+  injected transport. The reusable Package-B owner is network-locked and is
+  exercised only by project-authored fixtures. `eewd` also serves the local
+  authoritative backend used by the console and owns a separately bounded
   StationXML pin-before-normalization worker seam: production activation and
   provider contact remain configuration-forbidden, while injected fixture tests
   exercise durable-capture continuity, staleness, rollback, restart, and queue
@@ -167,7 +169,8 @@ warning time, provider latency, availability, or operational qualification.
   state.
 - `apps/eewctl` validates configuration, prepares and diagnoses the schema-3
   topology without network access, exercises legacy local fixture capture and
-  verification, refuses provider capture until Package B owns the full path,
+  verification, and refuses provider capture because the Package-B owner is
+  injected-only and the later live-activation gates are not satisfied. It
   normalizes one exact verified capture against an explicitly provenanced
   StationXML snapshot, assembles bounded component windows from verified
   captures, optionally filters sensitivity-scaled physical samples under an
@@ -205,9 +208,14 @@ Normal shutdown drains within a registered monotonic deadline; a timeout leaves
 the ledger open for explicit recovery that never guesses branch success and
 retains the shutdown-incomplete count. A stronger cross-check binds every
 persisted receipt to the exact captured payload and all stamped transport
-metadata. This component does not yet provide the Package-B application owner,
-feed normalization, advance a provider cursor, or establish throughput,
-latency, crash-durability, complete-exposure, scientific, or operational
+metadata. The lower-level tee does not itself own transport or resume state.
+The Package-B injected acquisition owner now composes it with one session,
+speculative and durable sequence trackers, a durable resume cursor, a bounded
+pending map, continuity generation, and shutdown state. Only an ordered
+`acquisition_committed` resolution advances durable sequence/resume state,
+captured counters, or the returned downstream commit boundary. This still does
+not establish provider rights, feed normalization, throughput, latency,
+crash-durability, complete-exposure, scientific, warning, or operational
 evidence.
 
 Capture-run-ledger version 2 is a separate successor schema, not an in-place
@@ -219,8 +227,10 @@ Every admission and resolution binds the exact version-2 start hash, and all
 summaries still fix complete exposure, scientific processing, and warning
 capability to false. The version-dispatching reader returns version-1 evidence
 in its original type and never upgrades old claims. This package exercises both
-contexts with local fixtures only; it does not validate provider rights, contact
-a provider, or wire the successor ledger into an application.
+contexts with local fixtures only. The Package-B owner consumes the injected
+context and rejects both network-labelled transport and registered-live mode
+before constructing its ledgers; it does not validate provider rights or
+contact a provider.
 
 ## Quick start
 
@@ -259,16 +269,22 @@ A structurally complete `registered_live` schema-3 profile additionally requires
 prospective evidence plus an activation-registration ID, absolute path, and
 canonical SHA-256. Parsing those fields neither validates provider rights nor
 authorizes execution. Both applications still refuse provider capture before
-transport construction because Package B and the separate activation gates are
-absent. Historical format-1 captures remain independently verifiable:
+transport construction: Package B accepts injected local transport only, and
+Packages C-D plus the separate Package-E activation gates remain incomplete.
+Historical format-1 captures remain independently verifiable:
 
 ```text
 cargo run -p eewctl -- --config path/to/provider-disabled-config.toml --json provider verify
 ```
 
-The future application owner must enforce the same finite duration, record,
-byte, file, reconnect, and capacity limits together with ordered exposure and
-tee resolution. Format 1 still never claims complete exposure. Plaintext remains
+The injected owner enforces the same finite record, byte, file, reconnect,
+queue, exposure-event, and capacity limits together with ordered exposure and
+tee resolution. It drains pending work before reconnect, derives reconnect
+requests only from the durable cursor, terminally records rejected and duplicate
+complete frames, and reserves enough ledger events to close after saturation.
+Package C still must bind downstream continuity consumers and Package D must own
+application restart/recovery and full shutdown order. Format 1 still never
+claims complete exposure. Plaintext remains
 visibly unauthenticated; configured TLS never falls back to plaintext. Captured
 provider bytes retain their own terms and must not be committed or redistributed
 without permission. Neither example is provider-rights evidence or campaign
