@@ -315,6 +315,20 @@ verifies only the registration's structure and conservative claims. It does not
 prove referenced evidence, authorize a provider request, or enable a transport
 path.
 
+The public core also includes a deliberately pre-contact RT0 control-artifact
+boundary. Canonical `eew.rt0-control-registration/1` records bind one validated
+activation to exact evidence references, runtime and opaque storage identities,
+schema/file contracts, manual-deletion rules, and conservative claims. Strict
+bounded readers cover revisioned redacted results and fixed metrics,
+single-use revocation, individually registered deletion attempts, create-new
+deletion intents, and retention tombstones. Successor results may change only
+the remaining-object count and validated lifecycle-chain heads; a failed
+deletion attempt requires a new registration and can advance only through its
+exact prior result and tombstone. The immutable writer uses only the registered
+result and retention storage handles, creates without overwrite, reads every
+artifact back, and returns redacted receipts. It has no provider constructor,
+deletion executor, raw-root mutation, or ledger-root mutation.
+
 The current Package-E disposition is `no_go`. No frozen provider-rights
 artifact, immutable live activation registration, retention/deletion/tombstone
 procedure, reference host/filesystem/clock profile, host abrupt-exit or long-run

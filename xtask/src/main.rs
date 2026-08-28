@@ -26,6 +26,7 @@ mod perf;
 mod provenance;
 mod provider_audit;
 mod raw_capture_activation_fuzz;
+mod rt0_control_fuzz;
 mod stationxml_fuzz;
 mod workload;
 
