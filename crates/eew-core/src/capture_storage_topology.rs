@@ -15,12 +15,24 @@ use eew_capture::CaptureStorageIdentity;
 use thiserror::Error;
 
 use crate::{
-    ACQUISITION_EXPOSURE_CHILD_IDENTITY, CAPTURE_RUN_LEDGER_CHILD_IDENTITY,
-    ValidatedCaptureStorageTopology,
+    ACQUISITION_EXPOSURE_CHILD_IDENTITY, APPLICATION_DIAGNOSTICS_CHILD_IDENTITY,
+    CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ValidatedCaptureStorageTopology,
 };
 
-/// Versioned result identity for one topology preparation.
-pub const CAPTURE_STORAGE_TOPOLOGY_SCHEMA: &str = "eew.capture-storage-topology/1";
+/// Prior result identity retained for compatibility.
+pub const CAPTURE_STORAGE_TOPOLOGY_SCHEMA_V1: &str = "eew.capture-storage-topology/1";
+/// Versioned result identity including the fixed Package-D diagnostics child.
+pub const CAPTURE_STORAGE_TOPOLOGY_SCHEMA: &str = "eew.capture-storage-topology/2";
+
+const LEGACY_CHILDREN: [&str; 2] = [
+    ACQUISITION_EXPOSURE_CHILD_IDENTITY,
+    CAPTURE_RUN_LEDGER_CHILD_IDENTITY,
+];
+const EXPECTED_CHILDREN: [&str; 3] = [
+    ACQUISITION_EXPOSURE_CHILD_IDENTITY,
+    APPLICATION_DIAGNOSTICS_CHILD_IDENTITY,
+    CAPTURE_RUN_LEDGER_CHILD_IDENTITY,
+];
 
 /// Whether this call created the fixed empty topology or verified it unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,10 +49,12 @@ pub struct PreparedCaptureStorageTopology {
     ledger_parent_root: PathBuf,
     capture_run_ledger_root: PathBuf,
     acquisition_exposure_root: PathBuf,
+    application_diagnostics_root: PathBuf,
     raw_capture_identity: CaptureStorageIdentity,
     ledger_parent_identity: CaptureStorageIdentity,
     capture_run_ledger_identity: CaptureStorageIdentity,
     acquisition_exposure_identity: CaptureStorageIdentity,
+    application_diagnostics_identity: CaptureStorageIdentity,
 }
 
 impl PreparedCaptureStorageTopology {
@@ -75,6 +89,11 @@ impl PreparedCaptureStorageTopology {
     }
 
     #[must_use]
+    pub fn application_diagnostics_root(&self) -> &Path {
+        &self.application_diagnostics_root
+    }
+
+    #[must_use]
     pub const fn raw_capture_identity(&self) -> CaptureStorageIdentity {
         self.raw_capture_identity
     }
@@ -95,12 +114,95 @@ impl PreparedCaptureStorageTopology {
     }
 
     #[must_use]
+    pub const fn application_diagnostics_identity(&self) -> CaptureStorageIdentity {
+        self.application_diagnostics_identity
+    }
+
+    #[must_use]
     pub const fn provider_contacted(&self) -> bool {
         false
     }
 
     #[must_use]
     pub const fn complete_exposure(&self) -> bool {
+        false
+    }
+}
+
+/// Existing exact topology identified without creating, deleting, or rewriting
+/// any object. Strict ledger/raw inspection remains a separate Package-D step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InspectedCaptureStorageTopology {
+    raw_capture_root: PathBuf,
+    ledger_parent_root: PathBuf,
+    capture_run_ledger_root: PathBuf,
+    acquisition_exposure_root: PathBuf,
+    application_diagnostics_root: PathBuf,
+    raw_capture_identity: CaptureStorageIdentity,
+    ledger_parent_identity: CaptureStorageIdentity,
+    capture_run_ledger_identity: CaptureStorageIdentity,
+    acquisition_exposure_identity: CaptureStorageIdentity,
+    application_diagnostics_identity: CaptureStorageIdentity,
+}
+
+impl InspectedCaptureStorageTopology {
+    #[must_use]
+    pub const fn schema_version(&self) -> &'static str {
+        CAPTURE_STORAGE_TOPOLOGY_SCHEMA
+    }
+
+    #[must_use]
+    pub fn raw_capture_root(&self) -> &Path {
+        &self.raw_capture_root
+    }
+
+    #[must_use]
+    pub fn ledger_parent_root(&self) -> &Path {
+        &self.ledger_parent_root
+    }
+
+    #[must_use]
+    pub fn capture_run_ledger_root(&self) -> &Path {
+        &self.capture_run_ledger_root
+    }
+
+    #[must_use]
+    pub fn acquisition_exposure_root(&self) -> &Path {
+        &self.acquisition_exposure_root
+    }
+
+    #[must_use]
+    pub fn application_diagnostics_root(&self) -> &Path {
+        &self.application_diagnostics_root
+    }
+
+    #[must_use]
+    pub const fn raw_capture_identity(&self) -> CaptureStorageIdentity {
+        self.raw_capture_identity
+    }
+
+    #[must_use]
+    pub const fn ledger_parent_identity(&self) -> CaptureStorageIdentity {
+        self.ledger_parent_identity
+    }
+
+    #[must_use]
+    pub const fn capture_run_ledger_identity(&self) -> CaptureStorageIdentity {
+        self.capture_run_ledger_identity
+    }
+
+    #[must_use]
+    pub const fn acquisition_exposure_identity(&self) -> CaptureStorageIdentity {
+        self.acquisition_exposure_identity
+    }
+
+    #[must_use]
+    pub const fn application_diagnostics_identity(&self) -> CaptureStorageIdentity {
+        self.application_diagnostics_identity
+    }
+
+    #[must_use]
+    pub const fn provider_contacted(&self) -> bool {
         false
     }
 }
@@ -158,6 +260,72 @@ pub fn prepare_capture_storage_topology(
     prepare_capture_storage_topology_with_hook(plan, || Ok(()))
 }
 
+/// Identifies one existing Package-D topology without mutating it.
+///
+/// Missing roots, partial legacy topology, nonregular entries, aliases, and
+/// repository overlap remain typed failures for the restart classifier.
+pub fn inspect_capture_storage_topology(
+    plan: &ValidatedCaptureStorageTopology,
+) -> Result<InspectedCaptureStorageTopology, CaptureStorageTopologyError> {
+    let raw = identify_directory("raw_capture", plan.raw_capture_root(), false)?;
+    let parent = identify_directory("ledger_parent", plan.ledger_parent_root(), false)?;
+    require_separate_roots(&raw.canonical_path, &parent.canonical_path)?;
+    if raw.handle == parent.handle {
+        return Err(CaptureStorageTopologyError::AliasedIdentity {
+            left: "raw_capture",
+            right: "ledger_parent",
+        });
+    }
+    if let Some(repository_root) = plan.repository_root() {
+        let repository = identify_directory("repository", repository_root, false)?;
+        for (identity, root) in [(&raw, "raw_capture"), (&parent, "ledger_parent")] {
+            if paths_overlap(&identity.canonical_path, &repository.canonical_path)
+                || identity.handle == repository.handle
+            {
+                return Err(CaptureStorageTopologyError::RepositoryRoot { root });
+            }
+        }
+    }
+    require_regular_immediate_entries("raw_capture", plan.raw_capture_root())?;
+    verify_fixed_child_directories(plan)?;
+    require_regular_immediate_entries("capture_run_ledger", plan.capture_run_ledger_root())?;
+    require_regular_immediate_entries("acquisition_exposure", plan.acquisition_exposure_root())?;
+    require_regular_immediate_entries(
+        "application_diagnostics",
+        plan.application_diagnostics_root(),
+    )?;
+    let tee = identify_directory("capture_run_ledger", plan.capture_run_ledger_root(), false)?;
+    let exposure = identify_directory(
+        "acquisition_exposure",
+        plan.acquisition_exposure_root(),
+        false,
+    )?;
+    let diagnostics = identify_directory(
+        "application_diagnostics",
+        plan.application_diagnostics_root(),
+        false,
+    )?;
+    require_pairwise_distinct_identities([
+        (&raw, "raw_capture"),
+        (&parent, "ledger_parent"),
+        (&tee, "capture_run_ledger"),
+        (&exposure, "acquisition_exposure"),
+        (&diagnostics, "application_diagnostics"),
+    ])?;
+    Ok(InspectedCaptureStorageTopology {
+        raw_capture_root: plan.raw_capture_root().to_path_buf(),
+        ledger_parent_root: plan.ledger_parent_root().to_path_buf(),
+        capture_run_ledger_root: plan.capture_run_ledger_root().to_path_buf(),
+        acquisition_exposure_root: plan.acquisition_exposure_root().to_path_buf(),
+        application_diagnostics_root: plan.application_diagnostics_root().to_path_buf(),
+        raw_capture_identity: raw.storage_identity,
+        ledger_parent_identity: parent.storage_identity,
+        capture_run_ledger_identity: tee.storage_identity,
+        acquisition_exposure_identity: exposure.storage_identity,
+        application_diagnostics_identity: diagnostics.storage_identity,
+    })
+}
+
 fn prepare_capture_storage_topology_with_hook<F>(
     plan: &ValidatedCaptureStorageTopology,
     hook: F,
@@ -206,11 +374,17 @@ where
         plan.acquisition_exposure_root(),
         true,
     )?;
+    let initial_diagnostics = identify_directory(
+        "application_diagnostics",
+        plan.application_diagnostics_root(),
+        true,
+    )?;
     require_pairwise_distinct_identities([
         (&initial_raw, "raw_capture"),
         (&initial_parent, "ledger_parent"),
         (&initial_tee, "capture_run_ledger"),
         (&initial_exposure, "acquisition_exposure"),
+        (&initial_diagnostics, "application_diagnostics"),
     ])?;
 
     hook()?;
@@ -225,16 +399,27 @@ where
         plan.acquisition_exposure_root(),
         true,
     )?;
+    let final_diagnostics = identify_directory(
+        "application_diagnostics",
+        plan.application_diagnostics_root(),
+        true,
+    )?;
     require_unchanged("raw_capture", &initial_raw, &final_raw)?;
     require_unchanged("ledger_parent", &initial_parent, &final_parent)?;
     require_unchanged("capture_run_ledger", &initial_tee, &final_tee)?;
     require_unchanged("acquisition_exposure", &initial_exposure, &final_exposure)?;
+    require_unchanged(
+        "application_diagnostics",
+        &initial_diagnostics,
+        &final_diagnostics,
+    )?;
     require_separate_roots(&final_raw.canonical_path, &final_parent.canonical_path)?;
     require_pairwise_distinct_identities([
         (&final_raw, "raw_capture"),
         (&final_parent, "ledger_parent"),
         (&final_tee, "capture_run_ledger"),
         (&final_exposure, "acquisition_exposure"),
+        (&final_diagnostics, "application_diagnostics"),
     ])?;
 
     Ok(PreparedCaptureStorageTopology {
@@ -247,10 +432,12 @@ where
         ledger_parent_root: plan.ledger_parent_root().to_path_buf(),
         capture_run_ledger_root: plan.capture_run_ledger_root().to_path_buf(),
         acquisition_exposure_root: plan.acquisition_exposure_root().to_path_buf(),
+        application_diagnostics_root: plan.application_diagnostics_root().to_path_buf(),
         raw_capture_identity: final_raw.storage_identity,
         ledger_parent_identity: final_parent.storage_identity,
         capture_run_ledger_identity: final_tee.storage_identity,
         acquisition_exposure_identity: final_exposure.storage_identity,
+        application_diagnostics_identity: final_diagnostics.storage_identity,
     })
 }
 
@@ -327,21 +514,36 @@ fn prepare_or_verify_children(
     if entries.is_empty() {
         create_fixed_child("capture_run_ledger", plan.capture_run_ledger_root())?;
         create_fixed_child("acquisition_exposure", plan.acquisition_exposure_root())?;
+        create_fixed_child(
+            "application_diagnostics",
+            plan.application_diagnostics_root(),
+        )?;
         verify_existing_children(plan)?;
         return Ok(true);
     }
-    let expected = [
-        ACQUISITION_EXPOSURE_CHILD_IDENTITY,
-        CAPTURE_RUN_LEDGER_CHILD_IDENTITY,
-    ];
     let observed = entries
         .iter()
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>();
-    if observed.len() == 1 && expected.contains(&observed[0]) {
+    if observed == LEGACY_CHILDREN {
+        for (_, metadata) in &entries {
+            require_directory_metadata("ledger_parent_child", metadata)?;
+        }
+        require_empty_directory("capture_run_ledger", plan.capture_run_ledger_root())?;
+        require_empty_directory("acquisition_exposure", plan.acquisition_exposure_root())?;
+        create_fixed_child(
+            "application_diagnostics",
+            plan.application_diagnostics_root(),
+        )?;
+        verify_existing_children(plan)?;
+        return Ok(true);
+    }
+    if observed.len() < EXPECTED_CHILDREN.len()
+        && observed.iter().all(|name| EXPECTED_CHILDREN.contains(name))
+    {
         return Err(CaptureStorageTopologyError::PartialChildTopology);
     }
-    if observed != expected {
+    if observed != EXPECTED_CHILDREN {
         return Err(CaptureStorageTopologyError::UnexpectedEntry {
             root: "ledger_parent",
         });
@@ -373,19 +575,39 @@ fn verify_existing_children(
 ) -> Result<(), CaptureStorageTopologyError> {
     require_empty_directory("capture_run_ledger", plan.capture_run_ledger_root())?;
     require_empty_directory("acquisition_exposure", plan.acquisition_exposure_root())?;
+    require_empty_directory(
+        "application_diagnostics",
+        plan.application_diagnostics_root(),
+    )?;
+    verify_fixed_child_directories(plan)
+}
+
+fn verify_fixed_child_directories(
+    plan: &ValidatedCaptureStorageTopology,
+) -> Result<(), CaptureStorageTopologyError> {
     let entries = directory_entries("ledger_parent", plan.ledger_parent_root())?;
-    let expected = [
-        ACQUISITION_EXPOSURE_CHILD_IDENTITY,
-        CAPTURE_RUN_LEDGER_CHILD_IDENTITY,
-    ];
     let observed = entries
         .iter()
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>();
-    if observed != expected {
+    if observed != EXPECTED_CHILDREN {
         return Err(CaptureStorageTopologyError::UnexpectedEntry {
             root: "ledger_parent",
         });
+    }
+    for (_, metadata) in &entries {
+        require_directory_metadata("ledger_parent_child", metadata)?;
+    }
+    Ok(())
+}
+
+fn require_regular_immediate_entries(
+    root: &'static str,
+    path: &Path,
+) -> Result<(), CaptureStorageTopologyError> {
+    let entries = directory_entries(root, path)?;
+    if entries.iter().any(|(_, metadata)| !metadata.is_file()) {
+        return Err(CaptureStorageTopologyError::UnexpectedEntry { root });
     }
     Ok(())
 }
@@ -600,7 +822,10 @@ mod tests {
     use eew_capture::{CaptureStorage, FilesystemCaptureStorage};
     use tempfile::TempDir;
 
-    use crate::{ConfigValidationContext, ValidatedConfig};
+    use crate::{
+        ACQUISITION_EXPOSURE_CHILD_IDENTITY, CAPTURE_RUN_LEDGER_CHILD_IDENTITY,
+        ConfigValidationContext, ValidatedConfig,
+    };
 
     use super::{
         CaptureStorageTopologyDisposition, CaptureStorageTopologyError,
@@ -679,6 +904,7 @@ enabled = false
         );
         assert!(created.capture_run_ledger_root().is_dir());
         assert!(created.acquisition_exposure_root().is_dir());
+        assert!(created.application_diagnostics_root().is_dir());
         assert!(!created.provider_contacted());
         assert!(!created.complete_exposure());
         let verified = prepare_capture_storage_topology(plan)?;
@@ -694,6 +920,37 @@ enabled = false
         assert_eq!(
             raw_storage.storage_identity(),
             Some(created.raw_capture_identity())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_two_child_topology_upgrades_additively_for_package_d()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let raw = temporary.path().join("raw");
+        let ledger = temporary.path().join("ledger");
+        fs::create_dir(&raw)?;
+        fs::create_dir(&ledger)?;
+        fs::create_dir(ledger.join(ACQUISITION_EXPOSURE_CHILD_IDENTITY))?;
+        fs::create_dir(ledger.join(CAPTURE_RUN_LEDGER_CHILD_IDENTITY))?;
+        let config = config(&raw, &ledger)?;
+        let plan = config.reserved_multi_inflight().unwrap().storage_topology();
+        let prepared = prepare_capture_storage_topology(plan)?;
+        assert_eq!(
+            prepared.disposition(),
+            CaptureStorageTopologyDisposition::Created
+        );
+        assert!(plan.application_diagnostics_root().is_dir());
+        assert!(
+            fs::read_dir(plan.capture_run_ledger_root())?
+                .next()
+                .is_none()
+        );
+        assert!(
+            fs::read_dir(plan.acquisition_exposure_root())?
+                .next()
+                .is_none()
         );
         Ok(())
     }

@@ -62,10 +62,10 @@ pub use run_ledger_v2::{
     CaptureRunExecutionContext, CaptureRunExecutionMode, CaptureRunLedgerCrossCheckSummaryV2,
     CaptureRunLedgerRegistrationV2, CaptureRunLedgerVerificationSummaryV2, CaptureRunLedgerVersion,
     CaptureRunLedgerVersionedObject, CaptureRunLedgerWriterV2, VerifiedCaptureRunLedgerV2,
-    VerifiedCaptureRunLedgerVersioned, recover_capture_run_ledger_v2,
-    verify_capture_run_ledger_against_capture_v2, verify_capture_run_ledger_object_bytes_v2,
-    verify_capture_run_ledger_object_bytes_versioned, verify_capture_run_ledger_v2,
-    verify_capture_run_ledger_versioned,
+    VerifiedCaptureRunLedgerVersioned, inspect_capture_run_ledger_against_capture_v2,
+    recover_capture_run_ledger_v2, verify_capture_run_ledger_against_capture_v2,
+    verify_capture_run_ledger_object_bytes_v2, verify_capture_run_ledger_object_bytes_versioned,
+    verify_capture_run_ledger_v2, verify_capture_run_ledger_versioned,
 };
 pub use storage::{
     CaptureStorage, CaptureStorageIdentity, CaptureStorageInventory,

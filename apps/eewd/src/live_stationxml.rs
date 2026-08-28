@@ -223,6 +223,7 @@ impl LiveStationXmlDaemonSummary {
 
 enum OwnerMode {
     Disabled,
+    Finalized,
     Injected {
         controller: Box<LiveStationXmlRefreshController>,
         sender: mpsc::Sender<WorkerMessage>,
@@ -496,15 +497,10 @@ impl LiveStationXmlDaemonOwner {
             .map_err(|_| LiveStationXmlDaemonError::ContinuityAcknowledgementClosed)
     }
 
-    /// Returns one fixed-size local state snapshot.
-    pub fn summary(&self) -> Result<LiveStationXmlDaemonSummary, LiveStationXmlDaemonError> {
-        clone_summary(&self.summary)
-    }
-
-    /// Drains every accepted normalization job and returns final bounded state.
-    pub async fn shutdown(self) -> Result<LiveStationXmlDaemonSummary, LiveStationXmlDaemonError> {
-        match self.mode {
-            OwnerMode::Disabled => {}
+    async fn finalize_downstream(&mut self) -> Result<(), LiveStationXmlDaemonError> {
+        let mode = std::mem::replace(&mut self.mode, OwnerMode::Finalized);
+        match mode {
+            OwnerMode::Disabled | OwnerMode::Finalized => Ok(()),
             OwnerMode::Injected { sender, worker, .. } => {
                 let (acknowledgement, receiver) = oneshot::channel();
                 sender
@@ -519,8 +515,21 @@ impl LiveStationXmlDaemonOwner {
                     .map_err(|error| LiveStationXmlDaemonError::WorkerJoin {
                         message: error.to_string(),
                     })??;
+                Ok(())
             }
         }
+    }
+
+    /// Returns one fixed-size local state snapshot.
+    pub fn summary(&self) -> Result<LiveStationXmlDaemonSummary, LiveStationXmlDaemonError> {
+        clone_summary(&self.summary)
+    }
+
+    /// Drains every accepted normalization job and returns final bounded state.
+    pub async fn shutdown(
+        mut self,
+    ) -> Result<LiveStationXmlDaemonSummary, LiveStationXmlDaemonError> {
+        self.finalize_downstream().await?;
         clone_summary(&self.summary)
     }
 }
@@ -558,6 +567,13 @@ impl AcquisitionContinuityConsumer for LiveStationXmlDaemonOwner {
                 }
                 AcquisitionContinuityCommand::Invalidate(invalidation) => {
                     self.apply_continuity_invalidation(invalidation.clone())
+                        .await
+                        .map_err(continuity_consumer_failure)?;
+                    AcquisitionContinuityAcknowledgementOutcome::Applied
+                }
+                AcquisitionContinuityCommand::Finalize(finalization) => {
+                    confirm_application_finalization(&self.summary, finalization)?;
+                    self.finalize_downstream()
                         .await
                         .map_err(continuity_consumer_failure)?;
                     AcquisitionContinuityAcknowledgementOutcome::Applied
@@ -764,6 +780,22 @@ fn confirm_continuity_invalidation(
             previous: invalidation.previous_generation,
             next: invalidation.next_generation,
         });
+    }
+    Ok(())
+}
+
+fn confirm_application_finalization(
+    summary: &Arc<Mutex<LiveStationXmlDaemonSummary>>,
+    finalization: &eew_core::AcquisitionContinuityFinalization,
+) -> Result<(), AcquisitionContinuityConsumerFailure> {
+    let summary = summary
+        .lock()
+        .map_err(|_| AcquisitionContinuityConsumerFailure::InternalState)?;
+    if summary.current_continuity_generation != finalization.continuity_generation
+        || summary.durable_captures_observed != finalization.committed_records_acknowledged
+        || summary.continuity_invalidations_applied != finalization.invalidations_acknowledged
+    {
+        return Err(AcquisitionContinuityConsumerFailure::InvalidGeneration);
     }
     Ok(())
 }

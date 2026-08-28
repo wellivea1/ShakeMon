@@ -35,6 +35,11 @@ pub const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 pub const CAPTURE_RUN_LEDGER_CHILD_IDENTITY: &str = "capture-run-ledger-v2";
 /// Fixed ledger-parent child used for acquisition-exposure objects.
 pub const ACQUISITION_EXPOSURE_CHILD_IDENTITY: &str = "acquisition-exposure-v1";
+/// Fixed ledger-parent child used for versioned application final diagnostics.
+///
+/// This Package-D child is derived rather than configured so released schema-3
+/// configuration bytes remain compatible.
+pub const APPLICATION_DIAGNOSTICS_CHILD_IDENTITY: &str = "application-diagnostics-v1";
 
 /// Largest channel slot count accepted by configuration and direct construction.
 pub const MAX_CHANNEL_CAPACITY: usize = 4_096;
@@ -261,6 +266,7 @@ pub struct ValidatedCaptureStorageTopology {
     ledger_parent_root: PathBuf,
     capture_run_ledger_root: PathBuf,
     acquisition_exposure_root: PathBuf,
+    application_diagnostics_root: PathBuf,
     repository_root: Option<PathBuf>,
 }
 
@@ -387,7 +393,7 @@ impl ValidatedCaptureStorageTopology {
         &self.raw_capture_root
     }
 
-    /// Exact resolved parent that may contain only the two fixed ledger children.
+    /// Exact resolved parent that may contain only the three fixed evidence children.
     #[must_use]
     pub fn ledger_parent_root(&self) -> &Path {
         &self.ledger_parent_root
@@ -403,6 +409,12 @@ impl ValidatedCaptureStorageTopology {
     #[must_use]
     pub fn acquisition_exposure_root(&self) -> &Path {
         &self.acquisition_exposure_root
+    }
+
+    /// Fixed application-diagnostics-v1 child root.
+    #[must_use]
+    pub fn application_diagnostics_root(&self) -> &Path {
+        &self.application_diagnostics_root
     }
 
     pub(crate) fn repository_root(&self) -> Option<&Path> {
@@ -1111,6 +1123,7 @@ fn validate_capture_integration(
     };
     let capture_run_ledger_root = ledger_parent.join(CAPTURE_RUN_LEDGER_CHILD_IDENTITY);
     let acquisition_exposure_root = ledger_parent.join(ACQUISITION_EXPOSURE_CHILD_IDENTITY);
+    let application_diagnostics_root = ledger_parent.join(APPLICATION_DIAGNOSTICS_CHILD_IDENTITY);
     Ok(ValidatedCaptureIntegration::ReservedMultiInflight(
         Box::new(ValidatedReservedMultiInflightCapture {
             bounds,
@@ -1126,6 +1139,7 @@ fn validate_capture_integration(
                 ledger_parent_root: ledger_parent,
                 capture_run_ledger_root,
                 acquisition_exposure_root,
+                application_diagnostics_root,
                 repository_root: repository_root.map(Path::to_path_buf),
             },
         }),

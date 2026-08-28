@@ -10,9 +10,10 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use eew_capture::FilesystemCaptureStorage;
 use eew_core::{
+    AcquisitionApplicationInspectionFailure, AcquisitionApplicationRestartDisposition,
     ConfigValidationContext, GroundworkPipeline, RELEASE_STAGE_ID, RELEASE_STAGE_LABEL,
     ValidatedConfig, build_groundwork_runtime, find_repository_root,
-    prepare_capture_storage_topology,
+    inspect_acquisition_application_restart, prepare_capture_storage_topology,
 };
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -197,20 +198,47 @@ fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Res
     let Some(reserved) = config.reserved_multi_inflight() else {
         return Ok(false);
     };
-    let topology = prepare_capture_storage_topology(reserved.storage_topology())?;
-    tracing::info!(
-        component = "capture_storage_topology",
-        schema_version = topology.schema_version(),
-        disposition = ?topology.disposition(),
-        provider_profile_configured = config.provider().is_enabled(),
-        provider_connections_enabled = config.provider_execution_ready(),
-        provider_contacted = topology.provider_contacted(),
-        complete_exposure = topology.complete_exposure(),
-        "schema-3 empty storage topology is prepared"
+    let inspection = inspect_acquisition_application_restart(reserved);
+    let preparable = matches!(
+        inspection.failure,
+        Some(AcquisitionApplicationInspectionFailure::TopologyMissing)
+            | Some(AcquisitionApplicationInspectionFailure::EmptyTopology)
     );
+    if preparable {
+        let topology = prepare_capture_storage_topology(reserved.storage_topology())?;
+        tracing::info!(
+            component = "capture_storage_topology",
+            schema_version = topology.schema_version(),
+            disposition = ?topology.disposition(),
+            restart_disposition = ?inspection.disposition,
+            restart_failure = ?inspection.failure,
+            provider_profile_configured = config.provider().is_enabled(),
+            provider_connections_enabled = config.provider_execution_ready(),
+            provider_contacted = topology.provider_contacted(),
+            complete_exposure = topology.complete_exposure(),
+            "schema-3 empty storage topology is prepared"
+        );
+    } else {
+        tracing::info!(
+            component = "acquisition_application_restart_inspection",
+            schema_version = inspection.schema_version,
+            disposition = ?inspection.disposition,
+            failure = ?inspection.failure,
+            mutation_performed = inspection.mutation_performed,
+            provider_contacted = inspection.provider_contacted,
+            "schema-3 existing application state was inspected"
+        );
+        if inspection.disposition != AcquisitionApplicationRestartDisposition::CleanFinalizedRun {
+            anyhow::bail!(
+                "schema-3 application restart disposition is {:?} with failure {:?}; eewd refuses mutation or guessed recovery, and no provider was contacted",
+                inspection.disposition,
+                inspection.failure
+            );
+        }
+    }
     if !dry_run {
         anyhow::bail!(
-            "schema-3 reserved_multi_inflight has Package-B/C injected acquisition and acknowledged continuity ownership, but eewd was given no injected local transport or StationXML consumer; registered-live/provider transport remains locked behind the later shutdown/recovery and activation gates, and no provider was contacted"
+            "schema-3 reserved_multi_inflight has Package-D injected application finalization and inspect-only restart ownership, but eewd was given no injected local transport or StationXML consumer; registered-live/provider transport remains locked behind the separate Package-E activation gates, and no provider was contacted"
         );
     }
     Ok(true)
@@ -239,6 +267,7 @@ mod tests {
         assert!(plan.raw_capture_root().is_dir());
         assert!(plan.capture_run_ledger_root().is_dir());
         assert!(plan.acquisition_exposure_root().is_dir());
+        assert!(plan.application_diagnostics_root().is_dir());
         let error = prepare_schema_three_boundary(&config, false)
             .expect_err("non-dry execution without an injected transport must fail closed");
         assert!(error.to_string().contains("no injected local transport"));

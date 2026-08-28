@@ -1157,8 +1157,40 @@ pub fn verify_capture_run_ledger_against_capture_v2(
     capture_storage: &dyn CaptureStorage,
     maximum_records: u64,
 ) -> Result<CaptureRunLedgerCrossCheckSummaryV2, CaptureRunLedgerError> {
+    cross_check_capture_run_ledger_against_capture_v2(
+        ledger_storage,
+        capture_storage,
+        maximum_records,
+        true,
+    )
+}
+
+/// Read-only restart inspection of every currently resolved version-2
+/// persistence disposition against exact format-1 capture.
+///
+/// Unlike normal-final verification, an otherwise strict open ledger is
+/// accepted and reported as `Open`; no recovery object is appended.
+pub fn inspect_capture_run_ledger_against_capture_v2(
+    ledger_storage: &dyn CaptureStorage,
+    capture_storage: &dyn CaptureStorage,
+    maximum_records: u64,
+) -> Result<CaptureRunLedgerCrossCheckSummaryV2, CaptureRunLedgerError> {
+    cross_check_capture_run_ledger_against_capture_v2(
+        ledger_storage,
+        capture_storage,
+        maximum_records,
+        false,
+    )
+}
+
+fn cross_check_capture_run_ledger_against_capture_v2(
+    ledger_storage: &dyn CaptureStorage,
+    capture_storage: &dyn CaptureStorage,
+    maximum_records: u64,
+    require_final: bool,
+) -> Result<CaptureRunLedgerCrossCheckSummaryV2, CaptureRunLedgerError> {
     let ledger = verify_capture_run_ledger_v2(ledger_storage, maximum_records)?;
-    if ledger.final_record.is_none() {
+    if require_final && ledger.final_record.is_none() {
         return Err(CaptureRunLedgerError::LedgerOpen);
     }
     let maximum =

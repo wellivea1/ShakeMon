@@ -1048,6 +1048,27 @@ fn map_authorization(value: ReservedCaptureAuthorization) -> AcquisitionExposure
     }
 }
 
+pub(crate) fn cross_check_verified_exposure_and_tee(
+    exposure: &VerifiedAcquisitionExposureLedger,
+    tee: &VerifiedCaptureRunLedgerV2,
+) -> bool {
+    let mut expected_authorizations = BTreeMap::new();
+    for verified_event in exposure.events() {
+        if let AcquisitionExposureEvent::TeeResolution {
+            authorization,
+            resolution,
+            ..
+        } = verified_event.event()
+            && expected_authorizations
+                .insert(resolution.ingress_ordinal, *authorization)
+                .is_some()
+        {
+            return false;
+        }
+    }
+    cross_check_exposure_and_tee(exposure, tee, &expected_authorizations)
+}
+
 fn cross_check_exposure_and_tee(
     exposure: &VerifiedAcquisitionExposureLedger,
     tee: &VerifiedCaptureRunLedgerV2,

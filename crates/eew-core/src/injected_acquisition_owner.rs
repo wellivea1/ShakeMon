@@ -1,5 +1,5 @@
 //! One network-locked acquisition/session/sequence/resume/continuity owner for
-//! ADR-0064 Packages B and C.
+//! ADR-0064 Packages B through D.
 //!
 //! The owner consumes only an explicitly injected transport. It serializes
 //! connection and complete-frame exposure events, permits branch work to remain
@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    AcquisitionContinuityCommit, AcquisitionContinuityError, AcquisitionContinuityHub,
-    AcquisitionContinuityHubSummary, AcquisitionContinuityInvalidation,
+    AcquisitionContinuityCommit, AcquisitionContinuityError, AcquisitionContinuityFinalization,
+    AcquisitionContinuityHub, AcquisitionContinuityHubSummary, AcquisitionContinuityInvalidation,
     AcquisitionContinuityInvalidationCause, Clock, ClockError, ExactPriorityCaptureVerifier,
     ExposureTrackedCaptureAdmission, ExposureTrackedCaptureConfiguration,
     ExposureTrackedCaptureError, ExposureTrackedCaptureResolution, ExposureTrackedCaptureShutdown,
@@ -51,8 +51,10 @@ use crate::{
 pub const INJECTED_ACQUISITION_COMMIT_SCHEMA: &str = "eew.acquisition.injected-owner-commit/1";
 pub const INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA_V1: &str =
     "eew.acquisition.injected-owner-summary/1";
-pub const INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA: &str =
+pub const INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA_V2: &str =
     "eew.acquisition.injected-owner-summary/2";
+pub const INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA: &str =
+    "eew.acquisition.injected-owner-summary/3";
 
 const QUALIFICATION: &str = "network-locked injected acquisition ownership evidence only; not provider, complete-exposure, scientific, latency, warning, or operational qualification";
 const INJECTED_ENDPOINT_HOST: &str = "injected.invalid";
@@ -678,7 +680,21 @@ impl InjectedAcquisitionOwner {
         let continuity_generation = ingress.continuity_generation();
         let context = ingress.execution_context().clone();
         let shutdown = ingress.shutdown().await?;
+        let downstream_before_finalization = self.downstream_continuity.summary();
+        let finalization = AcquisitionContinuityFinalization::new(
+            continuity_generation,
+            downstream_before_finalization.committed_records_acknowledged,
+            downstream_before_finalization.invalidations_acknowledged,
+            clock.now()?,
+        )?;
+        self.downstream_continuity.finalize(finalization).await?;
         let downstream_continuity = self.downstream_continuity.summary();
+        let registered_consumer_count =
+            u64::try_from(downstream_continuity.registered_consumers.len()).map_err(|_| {
+                InjectedAcquisitionOwnerError::AccountingOverflow {
+                    field: "registered_consumer_count",
+                }
+            })?;
         if shutdown.tee.acquisition_committed_records != self.acquisition_committed_frames
             || shutdown.exposure.received_frame_count != self.received_frames
             || shutdown.exposure.terminal_pre_admission_count != self.terminal_frames
@@ -689,6 +705,9 @@ impl InjectedAcquisitionOwner {
             || downstream_continuity.committed_records_acknowledged
                 != self.acquisition_committed_frames
             || downstream_continuity.invalidations_acknowledged != continuity_generation
+            || downstream_continuity.finalization_acknowledged_consumers
+                != registered_consumer_count
+            || !downstream_continuity.finalized
             || downstream_continuity.poisoned
             || !shutdown.all_observed_boundaries_accounted
             || shutdown.provider_contacted
@@ -1508,7 +1527,7 @@ pub enum InjectedAcquisitionOwnerError {
     InvalidRejectedFrameDisposition,
     #[error("network-labelled acquisition transport is forbidden before construction")]
     NetworkTransportForbidden,
-    #[error("registered-live acquisition is forbidden in Packages B and C")]
+    #[error("registered-live acquisition is forbidden in ADR-0064 Packages A through D")]
     RegisteredLiveForbidden,
     #[error("prepared `{root}` filesystem identity changed before owner start")]
     StorageIdentityMismatch { root: &'static str },
@@ -2497,16 +2516,22 @@ enabled = false
         let commands = continuity_trace.lock().expect("continuity trace lock");
         assert!(matches!(
             commands.as_slice(),
-            [AcquisitionContinuityCommand::Invalidate(
-                AcquisitionContinuityInvalidation {
+            [
+                AcquisitionContinuityCommand::Invalidate(AcquisitionContinuityInvalidation {
                     cause: AcquisitionContinuityInvalidationCause::BranchLoss,
                     previous_generation: 0,
                     next_generation: 1,
                     last_durable_record_id: None,
                     last_durable_resume_cursor: None,
                     ..
-                }
-            )]
+                }),
+                AcquisitionContinuityCommand::Finalize(AcquisitionContinuityFinalization {
+                    continuity_generation: 1,
+                    committed_records_acknowledged: 0,
+                    invalidations_acknowledged: 1,
+                    ..
+                })
+            ]
         ));
         assert!(summary.commits.is_empty());
         assert_eq!(summary.shutdown.tee.branch_loss_records, 1);
@@ -2575,7 +2600,7 @@ enabled = false
         );
         assert_eq!(summary.downstream_continuity.invalidations_acknowledged, 3);
         let continuity_commands = continuity_trace.lock().expect("continuity trace lock");
-        assert_eq!(continuity_commands.len(), 7);
+        assert_eq!(continuity_commands.len(), 8);
         for (index, generation) in [0, 1, 2, 3].into_iter().enumerate() {
             let command_index = if index == 0 { 0 } else { index * 2 };
             let AcquisitionContinuityCommand::Commit(commit) = &continuity_commands[command_index]
@@ -2604,6 +2629,17 @@ enabled = false
             assert!(invalidation.triggering_exposure_event_ordinal > 0);
             assert!(invalidation.continuity_event_ordinal > 0);
         }
+        assert!(matches!(
+            continuity_commands.last(),
+            Some(AcquisitionContinuityCommand::Finalize(
+                AcquisitionContinuityFinalization {
+                    continuity_generation: 3,
+                    committed_records_acknowledged: 4,
+                    invalidations_acknowledged: 3,
+                    ..
+                }
+            ))
+        ));
         assert!(matches!(
             summary.commits[1].sequence,
             SequenceDisposition::Discontinuity {

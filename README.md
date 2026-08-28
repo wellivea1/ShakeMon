@@ -173,9 +173,9 @@ warning time, provider latency, availability, or operational qualification.
   state.
 - `apps/eewctl` validates configuration, prepares and diagnoses the schema-3
   topology without network access, exercises legacy local fixture capture and
-  verification, and refuses provider capture because the Package-B/C owner and
-  continuity consumers are injected-only and the later shutdown/recovery and
-  live-activation gates are not satisfied. It
+  verification, exposes an inspect-only four-way restart classification, and
+  refuses provider capture because the Package-D application owner is
+  injected-only and the separate live-activation gates are not satisfied. It
   normalizes one exact verified capture against an explicitly provenanced
   StationXML snapshot, assembles bounded component windows from verified
   captures, optionally filters sensitivity-scaled physical samples under an
@@ -196,9 +196,10 @@ Schema 3 selects only `reserved_multi_inflight`: it binds equal priority and
 persistence queues to one finite in-flight bound, retains every duration,
 record, byte, file, reconnect, staging, warning, stop, and operator-reserve
 ceiling, and caps queued payload representation at 256 MiB. It also binds a
-separate raw root and ledger parent with fixed capture-run-ledger-v2 and
-acquisition-exposure-v1 children. This is a software safety contract, not a
-throughput, latency, provider-rights, or operational-capacity claim. There is no
+separate raw root and ledger parent with fixed capture-run-ledger-v2,
+acquisition-exposure-v1, and application-diagnostics-v1 children. This is a
+software safety contract, not a throughput, latency, provider-rights, or
+operational-capacity claim. There is no
 broker, database cluster, microservice topology, plugin framework, or
 operationally qualified provider service.
 
@@ -258,6 +259,7 @@ cargo run -p eewctl -- fixture verify --json
 cargo run -p eewd -- --dry-run
 cargo run -p eewctl -- --config config/reserved_multi_inflight.example.toml config validate --json
 cargo run -p eewd -- --config config/reserved_multi_inflight.example.toml --dry-run
+cargo run -p eewctl -- --config config/reserved_multi_inflight.example.toml provider inspect --json
 ```
 
 The example configuration keeps real-provider connections and live StationXML
@@ -272,18 +274,24 @@ exist.
 disabled, credential-free schema-2 compatibility profile; changing it to
 enabled is rejected. [`config/reserved_multi_inflight.example.toml`](config/reserved_multi_inflight.example.toml)
 is the network-free schema-3 fixture. Its dry run creates or verifies only an
-empty raw root and an empty ledger parent with the two fixed children. It rejects
-root equality or containment, repository overlap, symlinks/junctions/reparse
-points, aliases, unstable identities, read-only roots, partial child creation,
-unexpected objects, and nonempty inspect/recover state. It never chooses the
-newest object or deletes, rewrites, moves, truncates, or promotes retained data.
+empty raw root and an empty ledger parent with the three fixed children. Storage
+preparation rejects root equality or containment, repository overlap,
+symlinks/junctions/reparse points, aliases, unstable identities, read-only roots,
+partial child creation, unexpected objects, and nonempty inspect/recover state.
+It never chooses the newest object or deletes, rewrites, moves, truncates, or
+promotes retained data.
+The application owner stops injected intake, reconciles and resolves admissions,
+drains workers and continuity consumers, verifies raw/ledger/exposure cross-links,
+then persists one immutable final diagnostic. Restart is inspect-only: it reports
+clean finalized, recoverable incomplete, conflicting/corrupt, or
+unknown/unregistered state and performs no recovery mutation.
 
 A structurally complete `registered_live` schema-3 profile additionally requires
 prospective evidence plus an activation-registration ID, absolute path, and
 canonical SHA-256. Parsing those fields neither validates provider rights nor
 authorizes execution. Both applications still refuse provider capture before
-transport construction: Packages B-C accept injected local fixtures only, and
-Package D plus the separate Package-E activation gates remain incomplete.
+transport construction: the Packages B-D ownership chain accepts injected local
+fixtures only while the separate Package-E activation gates remain unsatisfied.
 Historical format-1 captures remain independently verifiable:
 
 ```text
