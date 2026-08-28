@@ -55,6 +55,7 @@ mod raw_capture_activation;
 mod record_ownership_tests;
 mod replay;
 mod response_correction;
+mod rt0_control;
 mod runtime;
 mod sample_grid;
 mod stationxml_refresh;
@@ -368,6 +369,32 @@ pub use response_correction::{
     RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES, ResponseCorrectionContinuity,
     ResponseCorrectionImplementation, ResponseCorrectionResetReason,
     ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseRoot,
+};
+pub use rt0_control::{
+    MAX_RT0_CONTROL_ARTIFACT_BYTES, MAX_RT0_RAW_OBJECTS, MAX_RT0_RESULT_EVIDENCE_REFERENCES,
+    PreparedRt0PrecontactAuthority, RT0_ACQUISITION_EXPOSURE_SCHEMA, RT0_BYTE_HISTOGRAM_BOUNDS,
+    RT0_BYTE_HISTOGRAM_IDS, RT0_CAPTURE_RUN_LEDGER_SCHEMA, RT0_CLOCK_STATE_IDS,
+    RT0_CONTROL_READER_SCHEMA, RT0_CONTROL_RECEIPT_SCHEMA, RT0_CONTROL_REGISTRATION_SCHEMA,
+    RT0_COUNTER_IDS, RT0_DELETION_INTENT_FILE_SUFFIX, RT0_DELETION_INTENT_SCHEMA,
+    RT0_DELETION_REGISTRATION_FILE_SUFFIX, RT0_DELETION_REGISTRATION_SCHEMA,
+    RT0_DURATION_HISTOGRAM_BOUNDS, RT0_DURATION_HISTOGRAM_IDS, RT0_METRICS_SCHEMA,
+    RT0_RESULT_REVISION_FILE_SUFFIX, RT0_RESULT_SCHEMA, RT0_RETENTION_TOMBSTONE_FILE_SUFFIX,
+    RT0_RETENTION_TOMBSTONE_SCHEMA, RT0_REVOCATION_SCHEMA, RT0_SCALAR_IDS, Rt0ClaimLimits,
+    Rt0ClockObservationMetric, Rt0ClockStateMetric, Rt0ConditionalDataAgeMetric,
+    Rt0ContactAccounting, Rt0ControlArtifactKind, Rt0ControlArtifactReceipt,
+    Rt0ControlArtifactWriter, Rt0ControlError, Rt0ControlRegistration, Rt0CounterMetric,
+    Rt0DeletionDeadlineState, Rt0DeletionIntent, Rt0DeletionOutcome, Rt0DeletionOutcomeDisposition,
+    Rt0DeletionReason, Rt0DeletionRegistration, Rt0HistogramMetric, Rt0MetricUnit, Rt0Metrics,
+    Rt0RawObjectKind, Rt0RawObjectReference, Rt0Result, Rt0ResultStatus, Rt0RetentionTombstone,
+    Rt0Revocation, Rt0RevocationActorRole, Rt0RuntimeBinding, Rt0ScalarMetric, Rt0StopReason,
+    Rt0StorageRootIdentities, ValidatedRt0Artifact, ValidatedRt0ControlRegistration,
+    ValidatedRt0DeletionIntent, ValidatedRt0DeletionRegistration, ValidatedRt0Result,
+    ValidatedRt0RetentionTombstone, ValidatedRt0Revocation, prepare_rt0_control_registration,
+    prepare_rt0_deletion_intent, prepare_rt0_deletion_registration,
+    prepare_rt0_precontact_authority, prepare_rt0_result, prepare_rt0_retention_tombstone,
+    prepare_rt0_revocation, rt0_raw_inventory_sha256, verify_rt0_control_registration_bytes,
+    verify_rt0_deletion_intent_bytes, verify_rt0_deletion_registration_bytes,
+    verify_rt0_result_bytes, verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 pub use sample_grid::{

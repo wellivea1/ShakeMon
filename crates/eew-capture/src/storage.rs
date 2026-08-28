@@ -271,10 +271,12 @@ pub trait CaptureStorage: Send + Sync {
 
 /// Opaque, process-comparable identity for one immutable storage root.
 ///
-/// The digest is not persisted and is not evidence that a storage backend is
-/// durable. Its only purpose is to reject accidental aliasing at component
-/// boundaries. Implementers must use the same namespace and stable bytes for
-/// all handles that address the same logical root.
+/// The storage layer does not persist the digest, and it is not evidence that a
+/// storage backend is durable. Its purposes are to reject accidental aliasing
+/// at component boundaries and to bind an authorized activation to the same
+/// logical root. The registration digest is topology-sensitive evidence: do
+/// not put it in ordinary logs. Implementers must use the same namespace and
+/// stable bytes for all handles that address the same logical root.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct CaptureStorageIdentity([u8; 32]);
 
@@ -299,6 +301,22 @@ impl CaptureStorageIdentity {
             "filesystem-canonical-root-v1",
             &path_identity_bytes(canonical_root),
         )
+    }
+
+    /// Returns the canonical digest used only in protected registration
+    /// evidence. It must not be treated as a durability fact or ordinary-log
+    /// field.
+    #[must_use]
+    pub const fn registration_sha256(self) -> ContentHash {
+        ContentHash::from_bytes(self.0)
+    }
+
+    /// Matches an exact canonical SHA-256 registration without exposing this
+    /// opaque identity. Invalid or noncanonical hexadecimal never matches.
+    #[must_use]
+    pub fn matches_registered_sha256(&self, registered_sha256: &str) -> bool {
+        ContentHash::from_hex(registered_sha256)
+            .is_ok_and(|registered| registered.as_bytes() == &self.0)
     }
 }
 
@@ -768,10 +786,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CaptureStorage, CaptureStorageInventory, CaptureStorageInventoryMonitor,
-        CaptureStorageInventoryObject, CaptureStorageInventoryObjectKind, CaptureStorageMonitor,
-        FilesystemCaptureStorage, ImmutableObjectWriter, capture_temporary_file_belongs_to,
-        capture_temporary_file_prefix,
+        CaptureStorage, CaptureStorageIdentity, CaptureStorageInventory,
+        CaptureStorageInventoryMonitor, CaptureStorageInventoryObject,
+        CaptureStorageInventoryObjectKind, CaptureStorageMonitor, FilesystemCaptureStorage,
+        ImmutableObjectWriter, capture_temporary_file_belongs_to, capture_temporary_file_prefix,
     };
 
     #[test]
@@ -795,6 +813,18 @@ mod tests {
         assert_eq!(direct.storage_identity(), aliased.storage_identity());
         assert_ne!(direct.storage_identity(), distinct.storage_identity());
         Ok(())
+    }
+
+    #[test]
+    fn opaque_identity_matches_only_its_canonical_registered_digest() {
+        let namespace = "registered-test";
+        let stable = b"root-a";
+        let identity = CaptureStorageIdentity::from_stable_bytes(namespace, stable);
+        let registered = identity.registration_sha256().to_hex();
+        assert!(identity.matches_registered_sha256(&registered));
+        assert!(!identity.matches_registered_sha256(&registered.to_ascii_uppercase()));
+        assert!(!identity.matches_registered_sha256(&"0".repeat(64)));
+        assert!(!identity.matches_registered_sha256("not-a-hash"));
     }
 
     #[test]

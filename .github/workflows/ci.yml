@@ -172,7 +172,8 @@ jobs:
           - target: capture_v2
             max_len: 524288
           - target: raw_capture_activation
-            max_len: 262144
+          - target: rt0_control
+            max_len: 262146
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
