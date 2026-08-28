@@ -8,6 +8,7 @@ mod envelope;
 mod error;
 mod manifest;
 mod run_ledger;
+mod run_ledger_v2;
 mod storage;
 
 pub use budget::CaptureFormatV1StorageBudget;
@@ -34,6 +35,18 @@ pub use run_ledger::{
     VerifiedCaptureRunLedger, fingerprint_capture_record, recover_capture_run_ledger,
     verify_capture_run_ledger, verify_capture_run_ledger_against_capture,
     verify_capture_run_ledger_object_bytes,
+};
+pub use run_ledger_v2::{
+    CAPTURE_RUN_LEDGER_ADMISSION_SCHEMA_V2, CAPTURE_RUN_LEDGER_CROSS_CHECK_SCHEMA_V2,
+    CAPTURE_RUN_LEDGER_FINAL_SCHEMA_V2, CAPTURE_RUN_LEDGER_RESOLUTION_SCHEMA_V2,
+    CAPTURE_RUN_LEDGER_START_SCHEMA_V2, CAPTURE_RUN_LEDGER_VERIFICATION_SCHEMA_V2,
+    CaptureRunExecutionContext, CaptureRunExecutionMode, CaptureRunLedgerCrossCheckSummaryV2,
+    CaptureRunLedgerRegistrationV2, CaptureRunLedgerVerificationSummaryV2, CaptureRunLedgerVersion,
+    CaptureRunLedgerVersionedObject, CaptureRunLedgerWriterV2, VerifiedCaptureRunLedgerV2,
+    VerifiedCaptureRunLedgerVersioned, recover_capture_run_ledger_v2,
+    verify_capture_run_ledger_against_capture_v2, verify_capture_run_ledger_object_bytes_v2,
+    verify_capture_run_ledger_object_bytes_versioned, verify_capture_run_ledger_v2,
+    verify_capture_run_ledger_versioned,
 };
 pub use storage::{
     CaptureStorage, CaptureStorageIdentity, CaptureStorageInventory,

@@ -1,6 +1,8 @@
 use std::str;
 
-use eew_capture::{MAX_CAPTURE_RUN_LEDGER_OBJECT_BYTES, verify_capture_run_ledger_object_bytes};
+use eew_capture::{
+    MAX_CAPTURE_RUN_LEDGER_OBJECT_BYTES, verify_capture_run_ledger_object_bytes_versioned,
+};
 
 const DEFAULT_FILE_NAME: &str =
     "0000000000000000000000000000000000000000000000000000000000000000.capture-run-start.json";
@@ -30,7 +32,7 @@ fn exercise_case(data: &[u8]) {
         return;
     };
     let object_bytes = trim_one_line_ending(object_bytes);
-    let _result = verify_capture_run_ledger_object_bytes(file_name, object_bytes);
+    let _result = verify_capture_run_ledger_object_bytes_versioned(file_name, object_bytes);
 }
 
 fn decode_repeat_seed(data: &[u8]) -> Option<Vec<u8>> {
@@ -99,8 +101,8 @@ fn trim_one_line_ending(bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use eew_capture::{
-        CaptureRunLedgerObjectKind, MAX_CAPTURE_RUN_LEDGER_OBJECT_BYTES,
-        verify_capture_run_ledger_object_bytes,
+        CaptureRunLedgerObjectKind, CaptureRunLedgerVersion, MAX_CAPTURE_RUN_LEDGER_OBJECT_BYTES,
+        verify_capture_run_ledger_object_bytes_versioned,
     };
 
     use super::{decode_repeat_seed, exercise_fuzz_input};
@@ -126,8 +128,9 @@ mod tests {
             .expect("decoded harness must contain its separator");
         let file_name =
             std::str::from_utf8(&decoded[..separator]).expect("default file name must be UTF-8");
-        let error = verify_capture_run_ledger_object_bytes(file_name, &decoded[separator + 1..])
-            .expect_err("maximum-plus-one object must fail");
+        let error =
+            verify_capture_run_ledger_object_bytes_versioned(file_name, &decoded[separator + 1..])
+                .expect_err("maximum-plus-one object must fail");
         assert!(matches!(
             error,
             eew_capture::CaptureRunLedgerError::ObjectTooLarge { .. }
@@ -160,14 +163,51 @@ mod tests {
                 .expect("reviewed seed must contain its separator");
             let file_name =
                 std::str::from_utf8(&bytes[..separator]).expect("reviewed file name must be UTF-8");
-            assert_eq!(
-                verify_capture_run_ledger_object_bytes(
-                    file_name,
-                    super::trim_one_line_ending(&bytes[separator + 1..]),
-                )
-                .expect("reviewed ledger object must verify"),
-                expected
-            );
+            let observed = verify_capture_run_ledger_object_bytes_versioned(
+                file_name,
+                super::trim_one_line_ending(&bytes[separator + 1..]),
+            )
+            .expect("reviewed ledger object must verify");
+            assert_eq!(observed.version, CaptureRunLedgerVersion::V1);
+            assert_eq!(observed.kind, expected);
+        }
+    }
+
+    #[test]
+    fn reviewed_v2_seeds_reach_every_successor_object_success_path() {
+        for (bytes, expected) in [
+            (
+                include_bytes!("../../fuzz/corpus/capture_run_ledger/valid-v2-start").as_slice(),
+                CaptureRunLedgerObjectKind::Start,
+            ),
+            (
+                include_bytes!("../../fuzz/corpus/capture_run_ledger/valid-v2-admission")
+                    .as_slice(),
+                CaptureRunLedgerObjectKind::Admission,
+            ),
+            (
+                include_bytes!("../../fuzz/corpus/capture_run_ledger/valid-v2-resolution")
+                    .as_slice(),
+                CaptureRunLedgerObjectKind::Resolution,
+            ),
+            (
+                include_bytes!("../../fuzz/corpus/capture_run_ledger/valid-v2-final").as_slice(),
+                CaptureRunLedgerObjectKind::Final,
+            ),
+        ] {
+            let separator = bytes
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .expect("reviewed seed must contain its separator");
+            let file_name =
+                std::str::from_utf8(&bytes[..separator]).expect("reviewed file name must be UTF-8");
+            let observed = verify_capture_run_ledger_object_bytes_versioned(
+                file_name,
+                super::trim_one_line_ending(&bytes[separator + 1..]),
+            )
+            .expect("reviewed successor ledger object must verify");
+            assert_eq!(observed.version, CaptureRunLedgerVersion::V2);
+            assert_eq!(observed.kind, expected);
         }
     }
 }
