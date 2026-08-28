@@ -40,6 +40,7 @@ eew-products = { version = "=0.1.0", path = "crates/eew-products" }
 eew-protocol = { version = "=0.1.0", path = "crates/eew-protocol" }
 eew-station = { version = "=0.1.0", path = "crates/eew-station" }
 eew-viz = { version = "=0.1.0", path = "crates/eew-viz" }
+flate2 = { version = "=1.1.9", default-features = false, features = ["miniz_oxide"] }
 fs4 = { version = "=1.1.0", default-features = false, features = ["sync"] }
 hex = "0.4"
 httparse = "=1.10.1"

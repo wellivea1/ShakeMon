@@ -1054,6 +1054,7 @@ name = "eew-capture"
 version = "0.1.0"
 dependencies = [
  "eew-domain",
+ "flate2",
  "fs4",
  "proptest",
  "serde",

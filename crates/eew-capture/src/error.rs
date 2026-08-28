@@ -102,6 +102,32 @@ pub enum CaptureError {
         source: serde_json::Error,
     },
 
+    /// Compression or decompression failed at a bounded format-2 boundary.
+    #[error("capture compression operation `{operation}` failed")]
+    Compression {
+        /// Stable operation name; implementation text is retained only as a source.
+        operation: &'static str,
+        /// Original codec I/O error.
+        #[source]
+        source: io::Error,
+    },
+
+    /// A canonical JSON object was semantically valid but not byte canonical.
+    #[error("noncanonical JSON encoding for {kind}")]
+    NonCanonicalJson {
+        /// Stable object kind.
+        kind: &'static str,
+    },
+
+    /// A strict format-2 constructor or reader invariant failed.
+    #[error("invalid format-2 field `{field}`: {reason}")]
+    InvalidFormatV2Field {
+        /// Stable field path.
+        field: &'static str,
+        /// Stable non-sensitive failure reason.
+        reason: &'static str,
+    },
+
     /// The reader does not implement this format version.
     #[error("unsupported {kind} version {found}; supported version is {supported}")]
     UnsupportedVersion {
@@ -240,6 +266,7 @@ impl CaptureError {
             | Self::InvalidFileName { .. }
             | Self::InvalidVerificationLimit
             | Self::InvalidInventoryLimit
+            | Self::InvalidFormatV2Field { .. }
             | Self::StorageInventoryLimitExceeded { .. }
             | Self::CaptureDirectoryLimitExceeded { .. } => CaptureErrorCategory::Validation,
             Self::UnsupportedVersion { .. } => CaptureErrorCategory::UnsupportedVersion,
@@ -256,6 +283,8 @@ impl CaptureError {
             | Self::MalformedLength { .. }
             | Self::JsonEncode { .. }
             | Self::JsonParse { .. }
+            | Self::Compression { .. }
+            | Self::NonCanonicalJson { .. }
             | Self::HashMismatch { .. }
             | Self::FieldMismatch { .. }
             | Self::MissingChunk { .. } => CaptureErrorCategory::Integrity,

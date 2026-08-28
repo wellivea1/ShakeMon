@@ -11,6 +11,7 @@ mod acquisition_exposure_fuzz;
 mod alpha;
 mod capture_fuzz;
 mod capture_run_ledger_fuzz;
+mod capture_v2_fuzz;
 mod completion_status;
 mod config_fuzz;
 mod context_manifest_fuzz;
