@@ -1,17 +1,24 @@
-//! Network-locked `eewd` ownership of live StationXML pins and normalization.
+//! Network-locked `eewd` ownership of live StationXML pins, continuity, and
+//! normalization.
 //!
 //! The production configuration remains disabled in this release. Tests may
 //! inject the existing local-fixture transport into an exact validated
 //! controller. A durable capture is pinned synchronously before it enters this
-//! module's bounded normalization queue; verification and normalization then run
-//! on the blocking pool. Metadata failure, staleness, and queue pressure never
-//! roll back or suppress the already completed raw capture.
+//! module's bounded command/normalization queue; verification and normalization
+//! then run on the blocking pool. An acknowledged generation barrier prevents
+//! queued or active older-generation work from publishing a normalized result.
+//! Metadata failure, staleness, queue pressure, and invalidation never roll back
+//! or suppress the already completed raw capture.
 
 use std::sync::{Arc, Mutex};
 
 use eew_capture::{CaptureReceipt, CaptureStorage, verify_manifest_file};
 use eew_core::{
-    Clock, LiveStationXmlAttemptTransport, LiveStationXmlPinOutcome, LiveStationXmlPinSummary,
+    AcquisitionContinuityAcknowledgement, AcquisitionContinuityAcknowledgementOutcome,
+    AcquisitionContinuityCommand, AcquisitionContinuityConsumer,
+    AcquisitionContinuityConsumerFailure, AcquisitionContinuityConsumerKind,
+    AcquisitionContinuityFuture, AcquisitionContinuityInvalidation, Clock, ClockReading,
+    LiveStationXmlAttemptTransport, LiveStationXmlPinOutcome, LiveStationXmlPinSummary,
     LiveStationXmlPinUnavailable, LiveStationXmlRefreshController, LiveStationXmlRefreshError,
     LiveStationXmlRefreshResult, LiveStationXmlStateSummary, LiveStationXmlTransition,
     LiveStationXmlTransportKind, NormalizationError, StationXmlTransitionReceipt,
@@ -27,17 +34,21 @@ use tokio::{
 };
 
 /// Stable identity for the daemon ownership and pin-before-queue boundary.
-pub const LIVE_STATIONXML_DAEMON_OWNER_IDENTITY: &str =
+pub const LIVE_STATIONXML_DAEMON_OWNER_IDENTITY_V1: &str =
     "eewd/live-stationxml-owner/injected-fixture-1";
+pub const LIVE_STATIONXML_DAEMON_OWNER_IDENTITY: &str =
+    "eewd/live-stationxml-owner/injected-fixture-2";
 
 /// Fixed-size daemon state schema.
-pub const LIVE_STATIONXML_DAEMON_SUMMARY_SCHEMA: &str =
+pub const LIVE_STATIONXML_DAEMON_SUMMARY_SCHEMA_V1: &str =
     "eew.stationxml.live-daemon-owner-summary/1";
+pub const LIVE_STATIONXML_DAEMON_SUMMARY_SCHEMA: &str =
+    "eew.stationxml.live-daemon-owner-summary/2";
 
 /// Largest normalization queue accepted by this daemon seam.
 pub const MAX_LIVE_STATIONXML_NORMALIZATION_QUEUE_CAPACITY: usize = 4_096;
 
-const QUALIFICATION: &str = "network-locked daemon integration evidence only; provider retrieval, operational metadata, scientific performance, latency performance, and warning capability remain unavailable";
+const QUALIFICATION: &str = "network-locked acknowledged continuity and daemon integration evidence only; provider retrieval, operational metadata, scientific performance, latency performance, and warning capability remain unavailable";
 
 /// Execution mode visible in daemon diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -94,6 +105,7 @@ pub enum LiveStationXmlDispatchFailure {
     ConfigurationDisabled,
     Clock,
     Registry,
+    ContinuityGeneration,
     QueueFull,
     WorkerClosed,
 }
@@ -104,12 +116,14 @@ pub enum LiveStationXmlDispatchFailure {
 pub enum LiveStationXmlRecordDispatch {
     MetadataUnavailable {
         capture_record_id: String,
+        continuity_generation: u64,
         failure: LiveStationXmlDispatchFailure,
         unavailable: Option<LiveStationXmlPinUnavailable>,
         pinned: Option<LiveStationXmlPinSummary>,
     },
     Queued {
         capture_record_id: String,
+        continuity_generation: u64,
         pin: LiveStationXmlPinSummary,
     },
 }
@@ -122,6 +136,7 @@ pub enum LiveStationXmlProcessingFailureStage {
     ReceiptConsistency,
     PinConsistency,
     Normalization,
+    ContinuityInvalidated,
 }
 
 /// Last completed bounded normalization job.
@@ -130,11 +145,13 @@ pub enum LiveStationXmlProcessingFailureStage {
 pub enum LiveStationXmlProcessingSummary {
     Normalized {
         capture_record_id: String,
+        continuity_generation: u64,
         pin: LiveStationXmlPinSummary,
         normalization: Box<WaveformNormalizationSummary>,
     },
     Unavailable {
         capture_record_id: String,
+        continuity_generation: u64,
         pin: LiveStationXmlPinSummary,
         stage: LiveStationXmlProcessingFailureStage,
         category: &'static str,
@@ -160,8 +177,12 @@ pub struct LiveStationXmlDaemonSummary {
     pub capture_verification_failures: u64,
     pub normalization_failures: u64,
     pub normalized_records: u64,
+    pub current_continuity_generation: u64,
+    pub continuity_invalidations_applied: u64,
+    pub continuity_invalidated_jobs: u64,
     pub last_dispatch: Option<LiveStationXmlRecordDispatch>,
     pub last_processing: Option<LiveStationXmlProcessingSummary>,
+    pub last_invalidation: Option<AcquisitionContinuityInvalidation>,
     pub provider_contact_enabled: bool,
     pub experimental: bool,
     pub warning_capability: bool,
@@ -186,8 +207,12 @@ impl LiveStationXmlDaemonSummary {
             capture_verification_failures: 0,
             normalization_failures: 0,
             normalized_records: 0,
+            current_continuity_generation: 0,
+            continuity_invalidations_applied: 0,
+            continuity_invalidated_jobs: 0,
             last_dispatch: None,
             last_processing: None,
+            last_invalidation: None,
             provider_contact_enabled: false,
             experimental: true,
             warning_capability: false,
@@ -209,6 +234,11 @@ enum WorkerMessage {
     Normalize {
         capture: Box<CaptureReceipt>,
         pin: eew_core::LiveStationXmlPin,
+        continuity_generation: u64,
+    },
+    Invalidate {
+        invalidation: AcquisitionContinuityInvalidation,
+        acknowledgement: oneshot::Sender<()>,
     },
     Shutdown {
         acknowledgement: oneshot::Sender<()>,
@@ -327,26 +357,14 @@ impl LiveStationXmlDaemonOwner {
         capture: &CaptureReceipt,
         clock: &C,
     ) -> Result<LiveStationXmlRecordDispatch, LiveStationXmlDaemonError> {
-        increment_observed(&self.summary)?;
-        let OwnerMode::Injected {
-            controller, sender, ..
-        } = &mut self.mode
-        else {
-            let dispatch = LiveStationXmlRecordDispatch::MetadataUnavailable {
-                capture_record_id: capture.record_id.clone(),
-                failure: LiveStationXmlDispatchFailure::ConfigurationDisabled,
-                unavailable: None,
-                pinned: None,
-            };
-            record_dispatch(&self.summary, dispatch.clone())?;
-            return Ok(dispatch);
-        };
-
+        let continuity_generation = current_continuity_generation(&self.summary)?;
         let observed = match clock.now() {
             Ok(observed) => observed,
             Err(error) => {
+                increment_observed(&self.summary)?;
                 let dispatch = LiveStationXmlRecordDispatch::MetadataUnavailable {
                     capture_record_id: capture.record_id.clone(),
+                    continuity_generation,
                     failure: LiveStationXmlDispatchFailure::Clock,
                     unavailable: None,
                     pinned: None,
@@ -355,11 +373,51 @@ impl LiveStationXmlDaemonOwner {
                 return Err(error.into());
             }
         };
+        self.observe_durable_capture_at(capture, continuity_generation, observed)
+    }
+
+    fn observe_durable_capture_at(
+        &mut self,
+        capture: &CaptureReceipt,
+        continuity_generation: u64,
+        observed: ClockReading,
+    ) -> Result<LiveStationXmlRecordDispatch, LiveStationXmlDaemonError> {
+        increment_observed(&self.summary)?;
+        let current_generation = current_continuity_generation(&self.summary)?;
+        if continuity_generation != current_generation {
+            let dispatch = LiveStationXmlRecordDispatch::MetadataUnavailable {
+                capture_record_id: capture.record_id.clone(),
+                continuity_generation,
+                failure: LiveStationXmlDispatchFailure::ContinuityGeneration,
+                unavailable: None,
+                pinned: None,
+            };
+            record_dispatch(&self.summary, dispatch)?;
+            return Err(LiveStationXmlDaemonError::ContinuityGenerationMismatch {
+                expected: current_generation,
+                observed: continuity_generation,
+            });
+        }
+        let OwnerMode::Injected {
+            controller, sender, ..
+        } = &mut self.mode
+        else {
+            let dispatch = LiveStationXmlRecordDispatch::MetadataUnavailable {
+                capture_record_id: capture.record_id.clone(),
+                continuity_generation,
+                failure: LiveStationXmlDispatchFailure::ConfigurationDisabled,
+                unavailable: None,
+                pinned: None,
+            };
+            record_dispatch(&self.summary, dispatch.clone())?;
+            return Ok(dispatch);
+        };
         let pin = match controller.pin(observed) {
             Ok(pin) => pin,
             Err(error) => {
                 let dispatch = LiveStationXmlRecordDispatch::MetadataUnavailable {
                     capture_record_id: capture.record_id.clone(),
+                    continuity_generation,
                     failure: LiveStationXmlDispatchFailure::Registry,
                     unavailable: None,
                     pinned: None,
@@ -373,6 +431,7 @@ impl LiveStationXmlDaemonOwner {
             LiveStationXmlPinOutcome::Unavailable(unavailable) => {
                 let dispatch = LiveStationXmlRecordDispatch::MetadataUnavailable {
                     capture_record_id: capture.record_id.clone(),
+                    continuity_generation,
                     failure: LiveStationXmlDispatchFailure::Registry,
                     unavailable: Some(unavailable),
                     pinned: None,
@@ -385,15 +444,18 @@ impl LiveStationXmlDaemonOwner {
         let message = WorkerMessage::Normalize {
             capture: Box::new(capture.clone()),
             pin,
+            continuity_generation,
         };
         let dispatch = match sender.try_send(message) {
             Ok(()) => LiveStationXmlRecordDispatch::Queued {
                 capture_record_id: capture.record_id.clone(),
+                continuity_generation,
                 pin: pin_summary,
             },
             Err(mpsc::error::TrySendError::Full(_)) => {
                 LiveStationXmlRecordDispatch::MetadataUnavailable {
                     capture_record_id: capture.record_id.clone(),
+                    continuity_generation,
                     failure: LiveStationXmlDispatchFailure::QueueFull,
                     unavailable: None,
                     pinned: Some(pin_summary),
@@ -402,6 +464,7 @@ impl LiveStationXmlDaemonOwner {
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 LiveStationXmlRecordDispatch::MetadataUnavailable {
                     capture_record_id: capture.record_id.clone(),
+                    continuity_generation,
                     failure: LiveStationXmlDispatchFailure::WorkerClosed,
                     unavailable: None,
                     pinned: Some(pin_summary),
@@ -410,6 +473,27 @@ impl LiveStationXmlDaemonOwner {
         };
         record_dispatch(&self.summary, dispatch.clone())?;
         Ok(dispatch)
+    }
+
+    async fn apply_continuity_invalidation(
+        &mut self,
+        invalidation: AcquisitionContinuityInvalidation,
+    ) -> Result<(), LiveStationXmlDaemonError> {
+        begin_continuity_invalidation(&self.summary, &invalidation)?;
+        let OwnerMode::Injected { sender, .. } = &mut self.mode else {
+            return Ok(());
+        };
+        let (acknowledgement, receiver) = oneshot::channel();
+        sender
+            .send(WorkerMessage::Invalidate {
+                invalidation,
+                acknowledgement,
+            })
+            .await
+            .map_err(|_| LiveStationXmlDaemonError::WorkerClosed)?;
+        receiver
+            .await
+            .map_err(|_| LiveStationXmlDaemonError::ContinuityAcknowledgementClosed)
     }
 
     /// Returns one fixed-size local state snapshot.
@@ -441,6 +525,53 @@ impl LiveStationXmlDaemonOwner {
     }
 }
 
+impl AcquisitionContinuityConsumer for LiveStationXmlDaemonOwner {
+    fn kind(&self) -> AcquisitionContinuityConsumerKind {
+        AcquisitionContinuityConsumerKind::StationXml
+    }
+
+    fn apply<'a>(
+        &'a mut self,
+        command: AcquisitionContinuityCommand,
+    ) -> AcquisitionContinuityFuture<
+        'a,
+        Result<AcquisitionContinuityAcknowledgement, AcquisitionContinuityConsumerFailure>,
+    > {
+        Box::pin(async move {
+            let outcome = match &command {
+                AcquisitionContinuityCommand::Commit(commit) => {
+                    let dispatch = self
+                        .observe_durable_capture_at(
+                            &commit.capture,
+                            commit.continuity_generation,
+                            commit.effective_time,
+                        )
+                        .map_err(continuity_consumer_failure)?;
+                    match dispatch {
+                        LiveStationXmlRecordDispatch::Queued { .. } => {
+                            AcquisitionContinuityAcknowledgementOutcome::Applied
+                        }
+                        LiveStationXmlRecordDispatch::MetadataUnavailable { .. } => {
+                            AcquisitionContinuityAcknowledgementOutcome::DownstreamUnavailable
+                        }
+                    }
+                }
+                AcquisitionContinuityCommand::Invalidate(invalidation) => {
+                    self.apply_continuity_invalidation(invalidation.clone())
+                        .await
+                        .map_err(continuity_consumer_failure)?;
+                    AcquisitionContinuityAcknowledgementOutcome::Applied
+                }
+            };
+            Ok(AcquisitionContinuityAcknowledgement::new(
+                AcquisitionContinuityConsumerKind::StationXml,
+                command,
+                outcome,
+            ))
+        })
+    }
+}
+
 async fn run_worker(
     mut receiver: mpsc::Receiver<WorkerMessage>,
     storage: Arc<dyn CaptureStorage>,
@@ -449,16 +580,46 @@ async fn run_worker(
 ) -> Result<(), LiveStationXmlDaemonError> {
     while let Some(message) = receiver.recv().await {
         match message {
-            WorkerMessage::Normalize { capture, pin } => {
+            WorkerMessage::Normalize {
+                capture,
+                pin,
+                continuity_generation,
+            } => {
+                if continuity_generation != current_continuity_generation(&summary)? {
+                    record_processing(
+                        &summary,
+                        continuity_invalidated_processing(
+                            capture.record_id.clone(),
+                            continuity_generation,
+                            pin.summary(),
+                        ),
+                    )?;
+                    continue;
+                }
                 let storage = Arc::clone(&storage);
                 let processing = tokio::task::spawn_blocking(move || {
-                    process_capture(storage.as_ref(), protocol, *capture, pin)
+                    process_capture(
+                        storage.as_ref(),
+                        protocol,
+                        *capture,
+                        pin,
+                        continuity_generation,
+                    )
                 })
                 .await
                 .map_err(|error| LiveStationXmlDaemonError::WorkerJoin {
                     message: error.to_string(),
                 })?;
                 record_processing(&summary, processing)?;
+            }
+            WorkerMessage::Invalidate {
+                invalidation,
+                acknowledgement,
+            } => {
+                confirm_continuity_invalidation(&summary, &invalidation)?;
+                acknowledgement
+                    .send(())
+                    .map_err(|()| LiveStationXmlDaemonError::ContinuityAcknowledgementClosed)?;
             }
             WorkerMessage::Shutdown { acknowledgement } => {
                 acknowledgement
@@ -476,6 +637,7 @@ fn process_capture(
     protocol: SeedLinkProtocol,
     capture: CaptureReceipt,
     pin: eew_core::LiveStationXmlPin,
+    continuity_generation: u64,
 ) -> LiveStationXmlProcessingSummary {
     let pin_summary = pin.summary();
     let verified = match verify_manifest_file(storage, &capture.manifest_file) {
@@ -483,6 +645,7 @@ fn process_capture(
         Err(error) => {
             return LiveStationXmlProcessingSummary::Unavailable {
                 capture_record_id: capture.record_id,
+                continuity_generation,
                 pin: pin_summary,
                 stage: LiveStationXmlProcessingFailureStage::CaptureVerification,
                 category: error.category().as_str(),
@@ -492,6 +655,7 @@ fn process_capture(
     if verified.receipt() != &capture {
         return LiveStationXmlProcessingSummary::Unavailable {
             capture_record_id: capture.record_id,
+            continuity_generation,
             pin: pin_summary,
             stage: LiveStationXmlProcessingFailureStage::ReceiptConsistency,
             category: "receipt_mismatch",
@@ -505,6 +669,7 @@ fn process_capture(
             {
                 return LiveStationXmlProcessingSummary::Unavailable {
                     capture_record_id: capture.record_id,
+                    continuity_generation,
                     pin: pin_summary,
                     stage: LiveStationXmlProcessingFailureStage::PinConsistency,
                     category: "normalized_lineage_mismatch",
@@ -512,12 +677,14 @@ fn process_capture(
             }
             LiveStationXmlProcessingSummary::Normalized {
                 capture_record_id: capture.record_id,
+                continuity_generation,
                 pin: pin_summary,
                 normalization: Box::new(normalization),
             }
         }
         Err(error) => LiveStationXmlProcessingSummary::Unavailable {
             capture_record_id: capture.record_id,
+            continuity_generation,
             pin: pin_summary,
             stage: LiveStationXmlProcessingFailureStage::Normalization,
             category: normalization_error_category(&error),
@@ -539,6 +706,142 @@ fn normalization_error_category(error: &NormalizationError) -> &'static str {
         NormalizationError::AmbiguousEpoch { .. } => "ambiguous_metadata_epoch",
         NormalizationError::SampleRateMismatch { .. } => "sample_rate",
         NormalizationError::ResolutionInvariant => "resolution_invariant",
+    }
+}
+
+fn current_continuity_generation(
+    summary: &Arc<Mutex<LiveStationXmlDaemonSummary>>,
+) -> Result<u64, LiveStationXmlDaemonError> {
+    summary
+        .lock()
+        .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)
+        .map(|summary| summary.current_continuity_generation)
+}
+
+fn begin_continuity_invalidation(
+    summary: &Arc<Mutex<LiveStationXmlDaemonSummary>>,
+    invalidation: &AcquisitionContinuityInvalidation,
+) -> Result<(), LiveStationXmlDaemonError> {
+    let mut summary = summary
+        .lock()
+        .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?;
+    let expected_next = summary
+        .current_continuity_generation
+        .checked_add(1)
+        .ok_or(LiveStationXmlDaemonError::ContinuityGenerationOverflow)?;
+    if invalidation.previous_generation != summary.current_continuity_generation
+        || invalidation.next_generation != expected_next
+    {
+        return Err(LiveStationXmlDaemonError::ContinuityInvalidationMismatch {
+            current: summary.current_continuity_generation,
+            previous: invalidation.previous_generation,
+            next: invalidation.next_generation,
+        });
+    }
+    summary.current_continuity_generation = invalidation.next_generation;
+    summary.continuity_invalidations_applied = summary
+        .continuity_invalidations_applied
+        .checked_add(1)
+        .ok_or(LiveStationXmlDaemonError::ContinuityGenerationOverflow)?;
+    summary.last_dispatch = None;
+    summary.last_processing = None;
+    summary.last_invalidation = Some(invalidation.clone());
+    Ok(())
+}
+
+fn confirm_continuity_invalidation(
+    summary: &Arc<Mutex<LiveStationXmlDaemonSummary>>,
+    invalidation: &AcquisitionContinuityInvalidation,
+) -> Result<(), LiveStationXmlDaemonError> {
+    let summary = summary
+        .lock()
+        .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?;
+    if summary.current_continuity_generation != invalidation.next_generation
+        || summary.last_invalidation.as_ref() != Some(invalidation)
+    {
+        return Err(LiveStationXmlDaemonError::ContinuityInvalidationMismatch {
+            current: summary.current_continuity_generation,
+            previous: invalidation.previous_generation,
+            next: invalidation.next_generation,
+        });
+    }
+    Ok(())
+}
+
+fn continuity_invalidated_processing(
+    capture_record_id: String,
+    continuity_generation: u64,
+    pin: LiveStationXmlPinSummary,
+) -> LiveStationXmlProcessingSummary {
+    LiveStationXmlProcessingSummary::Unavailable {
+        capture_record_id,
+        continuity_generation,
+        pin,
+        stage: LiveStationXmlProcessingFailureStage::ContinuityInvalidated,
+        category: "continuity_invalidated",
+    }
+}
+
+fn invalidate_processing(
+    processing: LiveStationXmlProcessingSummary,
+) -> LiveStationXmlProcessingSummary {
+    match processing {
+        LiveStationXmlProcessingSummary::Normalized {
+            capture_record_id,
+            continuity_generation,
+            pin,
+            ..
+        }
+        | LiveStationXmlProcessingSummary::Unavailable {
+            capture_record_id,
+            continuity_generation,
+            pin,
+            ..
+        } => continuity_invalidated_processing(capture_record_id, continuity_generation, pin),
+    }
+}
+
+fn processing_generation(processing: &LiveStationXmlProcessingSummary) -> u64 {
+    match processing {
+        LiveStationXmlProcessingSummary::Normalized {
+            continuity_generation,
+            ..
+        }
+        | LiveStationXmlProcessingSummary::Unavailable {
+            continuity_generation,
+            ..
+        } => *continuity_generation,
+    }
+}
+
+fn continuity_consumer_failure(
+    error: LiveStationXmlDaemonError,
+) -> AcquisitionContinuityConsumerFailure {
+    match error {
+        LiveStationXmlDaemonError::WorkerClosed => {
+            AcquisitionContinuityConsumerFailure::QueueClosed
+        }
+        LiveStationXmlDaemonError::ContinuityAcknowledgementClosed
+        | LiveStationXmlDaemonError::ShutdownAcknowledgementClosed => {
+            AcquisitionContinuityConsumerFailure::AcknowledgementClosed
+        }
+        LiveStationXmlDaemonError::WorkerJoin { .. } => {
+            AcquisitionContinuityConsumerFailure::WorkerFailed
+        }
+        LiveStationXmlDaemonError::ContinuityGenerationMismatch { .. }
+        | LiveStationXmlDaemonError::ContinuityInvalidationMismatch { .. }
+        | LiveStationXmlDaemonError::ContinuityGenerationOverflow => {
+            AcquisitionContinuityConsumerFailure::InvalidGeneration
+        }
+        LiveStationXmlDaemonError::InvalidQueueCapacity { .. }
+        | LiveStationXmlDaemonError::ProviderContactForbidden
+        | LiveStationXmlDaemonError::MetadataDisabled
+        | LiveStationXmlDaemonError::SummaryPoisoned
+        | LiveStationXmlDaemonError::Clock(_)
+        | LiveStationXmlDaemonError::Registry(_)
+        | LiveStationXmlDaemonError::Refresh(_) => {
+            AcquisitionContinuityConsumerFailure::InternalState
+        }
     }
 }
 
@@ -584,7 +887,8 @@ fn record_dispatch(
                 }
                 LiveStationXmlDispatchFailure::ConfigurationDisabled
                 | LiveStationXmlDispatchFailure::Clock
-                | LiveStationXmlDispatchFailure::Registry => {}
+                | LiveStationXmlDispatchFailure::Registry
+                | LiveStationXmlDispatchFailure::ContinuityGeneration => {}
             }
         }
     }
@@ -594,11 +898,14 @@ fn record_dispatch(
 
 fn record_processing(
     summary: &Arc<Mutex<LiveStationXmlDaemonSummary>>,
-    processing: LiveStationXmlProcessingSummary,
+    mut processing: LiveStationXmlProcessingSummary,
 ) -> Result<(), LiveStationXmlDaemonError> {
     let mut summary = summary
         .lock()
         .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?;
+    if processing_generation(&processing) != summary.current_continuity_generation {
+        processing = invalidate_processing(processing);
+    }
     summary.normalization_jobs_processed = summary.normalization_jobs_processed.saturating_add(1);
     match &processing {
         LiveStationXmlProcessingSummary::Normalized { .. } => {
@@ -615,6 +922,10 @@ fn record_processing(
             | LiveStationXmlProcessingFailureStage::Normalization => {
                 summary.captures_reverified = summary.captures_reverified.saturating_add(1);
                 summary.normalization_failures = summary.normalization_failures.saturating_add(1);
+            }
+            LiveStationXmlProcessingFailureStage::ContinuityInvalidated => {
+                summary.continuity_invalidated_jobs =
+                    summary.continuity_invalidated_jobs.saturating_add(1);
             }
         },
     }
@@ -658,6 +969,22 @@ pub enum LiveStationXmlDaemonError {
     WorkerJoin { message: String },
     #[error("live StationXML shutdown acknowledgement channel closed")]
     ShutdownAcknowledgementClosed,
+    #[error("live StationXML continuity acknowledgement channel closed")]
+    ContinuityAcknowledgementClosed,
+    #[error(
+        "live StationXML continuity generation {observed} disagrees with current generation {expected}"
+    )]
+    ContinuityGenerationMismatch { expected: u64, observed: u64 },
+    #[error(
+        "live StationXML invalidation {previous} -> {next} disagrees with current generation {current}"
+    )]
+    ContinuityInvalidationMismatch {
+        current: u64,
+        previous: u64,
+        next: u64,
+    },
+    #[error("live StationXML continuity generation overflowed")]
+    ContinuityGenerationOverflow,
     #[error("live StationXML daemon summary lock is poisoned")]
     SummaryPoisoned,
     #[error(transparent)]

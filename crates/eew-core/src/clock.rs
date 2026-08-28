@@ -6,10 +6,11 @@ use std::{
 use eew_domain::{
     DomainError, DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp,
 };
+use serde::Serialize;
 use thiserror::Error;
 
 /// One coherent reading from separate UTC and monotonic clock domains.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ClockReading {
     /// Server UTC boundary timestamp.
     pub utc: ServerReceiptTimestamp,

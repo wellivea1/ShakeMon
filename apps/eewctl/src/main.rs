@@ -81,7 +81,7 @@ enum Command {
         #[command(subcommand)]
         command: FixtureCommand,
     },
-    /// Inspect provider captures; new provider contact remains Package-B locked.
+    /// Inspect provider captures; new provider contact remains activation-gate locked.
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
@@ -1564,7 +1564,7 @@ fn prepare_provider_capture_boundary(config: &ValidatedConfig) -> Result<Command
     )?;
     let topology = prepare_capture_storage_topology(reserved.storage_topology())?;
     anyhow::bail!(
-        "schema-3 storage topology is {:?}; the Package-B owner accepts injected local transport only, while registered-live provider capture remains locked behind the later activation gates; no provider was contacted",
+        "schema-3 storage topology is {:?}; the Package-B/C owner accepts injected local transport and acknowledged continuity consumers only, while registered-live provider capture remains locked behind the later shutdown/recovery and activation gates; no provider was contacted",
         topology.disposition()
     )
 }

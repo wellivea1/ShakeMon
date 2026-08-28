@@ -149,12 +149,16 @@ warning time, provider latency, availability, or operational qualification.
   strict empty schema-3 raw/ledger topology in no-connect dry-run mode, and
   refuses non-dry schema-3 acquisition because the application supplies no
   injected transport. The reusable Package-B owner is network-locked and is
-  exercised only by project-authored fixtures. `eewd` also serves the local
+  exercised only by project-authored fixtures. Package C adds a mandatory,
+  bounded continuity-command fan-out and wires the StationXML owner as its only
+  active consumer; future waveform/station/science/policy slots remain inert.
+  `eewd` also serves the local
   authoritative backend used by the console and owns a separately bounded
   StationXML pin-before-normalization worker seam: production activation and
   provider contact remain configuration-forbidden, while injected fixture tests
-  exercise durable-capture continuity, staleness, rollback, restart, and queue
-  overload without external network access.
+  exercise generation invalidation and acknowledgement, durable-capture
+  continuity, staleness, rollback, restart, and queue overload without external
+  network access.
 - `apps/eew-console` is the native client projection for deterministic and
   verified historical playback. Its Products and Stations views render
   validated station detection and phase-pick products with lifecycle,
@@ -169,8 +173,9 @@ warning time, provider latency, availability, or operational qualification.
   state.
 - `apps/eewctl` validates configuration, prepares and diagnoses the schema-3
   topology without network access, exercises legacy local fixture capture and
-  verification, and refuses provider capture because the Package-B owner is
-  injected-only and the later live-activation gates are not satisfied. It
+  verification, and refuses provider capture because the Package-B/C owner and
+  continuity consumers are injected-only and the later shutdown/recovery and
+  live-activation gates are not satisfied. It
   normalizes one exact verified capture against an explicitly provenanced
   StationXML snapshot, assembles bounded component windows from verified
   captures, optionally filters sensitivity-scaled physical samples under an
@@ -213,7 +218,15 @@ The Package-B injected acquisition owner now composes it with one session,
 speculative and durable sequence trackers, a durable resume cursor, a bounded
 pending map, continuity generation, and shutdown state. Only an ordered
 `acquisition_committed` resolution advances durable sequence/resume state,
-captured counters, or the returned downstream commit boundary. This still does
+captured counters, or the returned downstream commit boundary. Package C makes
+the downstream boundary mandatory: every committed record carries its
+generation, and every branch/storage/sequence/conflict invalidation carries a
+stable cause, exposure ordinals, previous/next generation, last durable record
+and cursor when available, and coherent effective time. A bounded deterministic
+fan-out requires exact acknowledgement from each registered consumer within the
+configuration-bound finite admission timeout before a later-generation commit
+becomes visible; failure or timeout poisons the hub and stops acquisition. This
+still does
 not establish provider rights, feed normalization, throughput, latency,
 crash-durability, complete-exposure, scientific, warning, or operational
 evidence.
@@ -269,8 +282,8 @@ A structurally complete `registered_live` schema-3 profile additionally requires
 prospective evidence plus an activation-registration ID, absolute path, and
 canonical SHA-256. Parsing those fields neither validates provider rights nor
 authorizes execution. Both applications still refuse provider capture before
-transport construction: Package B accepts injected local transport only, and
-Packages C-D plus the separate Package-E activation gates remain incomplete.
+transport construction: Packages B-C accept injected local fixtures only, and
+Package D plus the separate Package-E activation gates remain incomplete.
 Historical format-1 captures remain independently verifiable:
 
 ```text
@@ -282,8 +295,12 @@ queue, exposure-event, and capacity limits together with ordered exposure and
 tee resolution. It drains pending work before reconnect, derives reconnect
 requests only from the durable cursor, terminally records rejected and duplicate
 complete frames, and reserves enough ledger events to close after saturation.
-Package C still must bind downstream continuity consumers and Package D must own
-application restart/recovery and full shutdown order. Format 1 still never
+The Package-C StationXML consumer tags dispatch and processing state with the
+generation, converts queued or active older-generation work to explicit
+unavailable outcomes, clears stale last-result state, retains immutable raw and
+metadata objects, and acknowledges the barrier before acquisition continues.
+Package D must still own application restart/recovery and full shutdown order.
+Format 1 still never
 claims complete exposure. Plaintext remains
 visibly unauthenticated; configured TLS never falls back to plaintext. Captured
 provider bytes retain their own terms and must not be committed or redistributed

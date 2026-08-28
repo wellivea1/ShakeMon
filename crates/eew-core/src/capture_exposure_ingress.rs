@@ -83,6 +83,10 @@ pub enum ExposureTrackedCaptureAdmission {
         received_event: AcquisitionExposureEventReceipt,
         sequence_event: AcquisitionExposureEventReceipt,
         terminal_event: AcquisitionExposureEventReceipt,
+        /// Internal durable receipt used by the Package-C owner. Omitting it
+        /// preserves the released admission-schema-1 serialized shape.
+        #[serde(skip_serializing)]
+        continuity_event: Option<AcquisitionExposureEventReceipt>,
         all_observed_boundaries_accounted: bool,
         complete_exposure: bool,
         provider_contacted: bool,
@@ -437,21 +441,26 @@ impl ExposureTrackedCaptureTeeIngress {
             disposition,
             related_event_ordinal,
         })?;
-        if disposition == AcquisitionExposureFrameDisposition::DuplicateConflicting {
-            self.append_exposure(AcquisitionExposureEvent::IntakeStopped {
-                reason: AcquisitionExposureStopReason::DuplicateConflict,
-                received_event_ordinal: None,
-            })?;
-            self.stopped = true;
-            self.invalidate_continuity(terminal_event.event_ordinal)?;
-            self.continuity_stop_recorded = true;
-        }
+        let continuity_event =
+            if disposition == AcquisitionExposureFrameDisposition::DuplicateConflicting {
+                self.append_exposure(AcquisitionExposureEvent::IntakeStopped {
+                    reason: AcquisitionExposureStopReason::DuplicateConflict,
+                    received_event_ordinal: None,
+                })?;
+                self.stopped = true;
+                let continuity_event = self.invalidate_continuity(terminal_event.event_ordinal)?;
+                self.continuity_stop_recorded = true;
+                Some(continuity_event)
+            } else {
+                None
+            };
         Ok(ExposureTrackedCaptureAdmission::Excluded {
             schema_version: EXPOSURE_TRACKED_CAPTURE_ADMISSION_SCHEMA,
             frame_disposition: disposition,
             received_event,
             sequence_event,
             terminal_event,
+            continuity_event,
             all_observed_boundaries_accounted: false,
             complete_exposure: false,
             provider_contacted: false,
@@ -504,21 +513,27 @@ impl ExposureTrackedCaptureTeeIngress {
                 disposition,
                 related_event_ordinal: Some(seen.received_event_ordinal),
             })?;
-            if disposition == AcquisitionExposureFrameDisposition::DuplicateConflicting {
+            let continuity_event = if disposition
+                == AcquisitionExposureFrameDisposition::DuplicateConflicting
+            {
                 self.stopped = true;
                 self.append_exposure(AcquisitionExposureEvent::IntakeStopped {
                     reason: AcquisitionExposureStopReason::DuplicateConflict,
                     received_event_ordinal: None,
                 })?;
-                self.invalidate_continuity(terminal_event.event_ordinal)?;
+                let continuity_event = self.invalidate_continuity(terminal_event.event_ordinal)?;
                 self.continuity_stop_recorded = true;
-            }
+                Some(continuity_event)
+            } else {
+                None
+            };
             return Ok(ExposureTrackedCaptureAdmission::Excluded {
                 schema_version: EXPOSURE_TRACKED_CAPTURE_ADMISSION_SCHEMA,
                 frame_disposition: disposition,
                 received_event,
                 sequence_event,
                 terminal_event,
+                continuity_event,
                 all_observed_boundaries_accounted: false,
                 complete_exposure: false,
                 provider_contacted: false,
@@ -544,6 +559,7 @@ impl ExposureTrackedCaptureTeeIngress {
                 received_event,
                 sequence_event,
                 terminal_event,
+                continuity_event: None,
                 all_observed_boundaries_accounted: false,
                 complete_exposure: false,
                 provider_contacted: false,
@@ -588,6 +604,7 @@ impl ExposureTrackedCaptureTeeIngress {
                         received_event,
                         sequence_event,
                         terminal_event,
+                        continuity_event: None,
                         all_observed_boundaries_accounted: false,
                         complete_exposure: false,
                         provider_contacted: false,
@@ -1520,12 +1537,21 @@ mod tests {
             )
             .await?;
         assert!(matches!(
-            conflicting,
+            &conflicting,
             ExposureTrackedCaptureAdmission::Excluded {
                 frame_disposition: AcquisitionExposureFrameDisposition::DuplicateConflicting,
+                continuity_event: Some(_),
                 ..
             }
         ));
+        let serialized = serde_json::to_value(&conflicting)?;
+        assert_eq!(
+            serialized
+                .get("schema_version")
+                .and_then(|value| value.as_str()),
+            Some(EXPOSURE_TRACKED_CAPTURE_ADMISSION_SCHEMA)
+        );
+        assert!(serialized.get("continuity_event").is_none());
         assert!(!ingress.accepting_records());
         ingress
             .next_resolution()

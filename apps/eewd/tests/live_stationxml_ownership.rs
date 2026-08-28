@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     error::Error,
+    fs,
     sync::{Arc, Condvar, Mutex},
 };
 
@@ -8,9 +9,12 @@ use eew_capture::{
     CaptureError, CaptureStorage, FilesystemCaptureStorage, verify_capture_directory,
 };
 use eew_core::{
-    FilesystemStationXmlStore, GroundworkPipeline, LiveStationXmlAttemptTransport,
-    LiveStationXmlRefreshController, LiveStationXmlRetrievalLimits, LiveStationXmlRetrievalProfile,
-    LiveStationXmlTransportKind, ManualClock, StationXmlStoreLimits,
+    AcquisitionContinuityCommand, AcquisitionContinuityCommit, AcquisitionContinuityConsumer,
+    AcquisitionContinuityConsumerFailure, AcquisitionContinuityInvalidation,
+    AcquisitionContinuityInvalidationCause, Clock, FilesystemStationXmlStore, GroundworkPipeline,
+    LiveStationXmlAttemptTransport, LiveStationXmlRefreshController, LiveStationXmlRetrievalLimits,
+    LiveStationXmlRetrievalProfile, LiveStationXmlTransportKind, ManualClock,
+    StationXmlStoreLimits,
 };
 use eew_domain::{
     ContentHash, DurationNanos, EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId,
@@ -808,6 +812,131 @@ async fn restart_with_existing_store_is_unavailable_until_fresh_confirmation()
     assert_eq!(summary.normalized_records, 1);
     let _health = pipeline.shutdown().await?;
     assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledgement()
+-> Result<(), Box<dyn Error>> {
+    let capture_directory = TempDir::new()?;
+    let metadata_directory = TempDir::new()?;
+    let storage = Arc::new(BlockingReadStorage::new(FilesystemCaptureStorage::new(
+        capture_directory.path(),
+    )?));
+    let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8_192)?;
+    let receipts = [
+        capture(&pipeline.client(), 50).await?,
+        capture(&pipeline.client(), 51).await?,
+        capture(&pipeline.client(), 52).await?,
+    ];
+    let clock = clock()?;
+    let mut owner = LiveStationXmlDaemonOwner::start_injected(
+        LiveStationXmlDaemonConfig::new(SeedLinkProtocol::V4, 2)?,
+        controller(metadata_directory.path(), "registry-session-continuity")?,
+        storage.clone(),
+    );
+    let mut transport =
+        LocalTransport::new(clock.clone(), [ScriptedAttempt::StationXml("2".to_owned())]);
+    let _refresh = owner.refresh_injected(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("retrieval-continuity-1")?,
+    )?;
+    let metadata_objects_before = fs::read_dir(metadata_directory.path())?.count();
+
+    storage.block_reads()?;
+    for (index, receipt) in receipts[..2].iter().enumerate() {
+        let command = AcquisitionContinuityCommand::Commit(AcquisitionContinuityCommit::new(
+            0,
+            receipt.clone(),
+            u64::try_from(index + 1)?,
+            u64::try_from(index + 10)?,
+            clock.now()?,
+        )?);
+        let acknowledgement = owner.apply(command.clone()).await?;
+        assert_eq!(acknowledgement.command, command);
+    }
+    storage.wait_until_blocked().await?;
+
+    let invalidation = AcquisitionContinuityInvalidation::new(
+        AcquisitionContinuityInvalidationCause::SequenceDiscontinuity,
+        20,
+        21,
+        0,
+        1,
+        Some(receipts[1].record_id.clone()),
+        Some(51),
+        clock.now()?,
+    )?;
+    let invalidation_command = AcquisitionContinuityCommand::Invalidate(invalidation.clone());
+    let release_storage = Arc::clone(&storage);
+    let release = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        release_storage.release_reads()
+    });
+    let acknowledgement = owner.apply(invalidation_command.clone()).await?;
+    release.await??;
+    assert_eq!(acknowledgement.command, invalidation_command);
+    assert_eq!(
+        acknowledgement.outcome,
+        eew_core::AcquisitionContinuityAcknowledgementOutcome::Applied
+    );
+    let barrier_summary = owner.summary()?;
+    assert_eq!(barrier_summary.current_continuity_generation, 1);
+    assert_eq!(barrier_summary.continuity_invalidated_jobs, 2);
+    assert_eq!(barrier_summary.normalized_records, 0);
+    assert!(barrier_summary.last_dispatch.is_none());
+    assert!(matches!(
+        barrier_summary.last_processing,
+        Some(LiveStationXmlProcessingSummary::Unavailable {
+            continuity_generation: 0,
+            stage:
+                eewd::live_stationxml::LiveStationXmlProcessingFailureStage::ContinuityInvalidated,
+            ..
+        })
+    ));
+
+    let stale = AcquisitionContinuityCommand::Commit(AcquisitionContinuityCommit::new(
+        0,
+        receipts[2].clone(),
+        22,
+        23,
+        clock.now()?,
+    )?);
+    assert!(matches!(
+        owner.apply(stale).await,
+        Err(AcquisitionContinuityConsumerFailure::InvalidGeneration)
+    ));
+
+    let current = AcquisitionContinuityCommand::Commit(AcquisitionContinuityCommit::new(
+        1,
+        receipts[2].clone(),
+        24,
+        25,
+        clock.now()?,
+    )?);
+    let current_acknowledgement = owner.apply(current.clone()).await?;
+    assert_eq!(current_acknowledgement.command, current);
+
+    let summary = owner.shutdown().await?;
+    assert_eq!(summary.current_continuity_generation, 1);
+    assert_eq!(summary.continuity_invalidations_applied, 1);
+    assert_eq!(summary.continuity_invalidated_jobs, 2);
+    assert_eq!(summary.normalized_records, 1);
+    assert_eq!(summary.last_invalidation, Some(invalidation));
+    assert!(matches!(
+        summary.last_processing,
+        Some(LiveStationXmlProcessingSummary::Normalized {
+            continuity_generation: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        fs::read_dir(metadata_directory.path())?.count(),
+        metadata_objects_before
+    );
+    let _health = pipeline.shutdown().await?;
+    assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 3);
     Ok(())
 }
 
