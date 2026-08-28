@@ -17,9 +17,9 @@ pub use envelope::{
 };
 pub use error::{CaptureError, CaptureErrorCategory};
 pub use manifest::{
-    CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION, MAX_CAPTURE_MANIFEST_BYTES,
-    VerifiedCapture, verify_capture_directory, verify_capture_directory_bounded,
-    verify_manifest_bytes, verify_manifest_file,
+    CaptureFormatV1ObjectPlan, CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION,
+    MAX_CAPTURE_MANIFEST_BYTES, VerifiedCapture, verify_capture_directory,
+    verify_capture_directory_bounded, verify_manifest_bytes, verify_manifest_file,
 };
 pub use run_ledger::{
     CAPTURE_RECORD_FINGERPRINT_ALGORITHM, CAPTURE_RUN_LEDGER_ADMISSION_SCHEMA,
@@ -36,6 +36,9 @@ pub use run_ledger::{
     verify_capture_run_ledger_object_bytes,
 };
 pub use storage::{
-    CaptureStorage, CaptureStorageIdentity, CaptureStorageMonitor, CaptureStorageSnapshot,
-    FilesystemCaptureStorage, ImmutableObjectWriter,
+    CaptureStorage, CaptureStorageIdentity, CaptureStorageInventory,
+    CaptureStorageInventoryMonitor, CaptureStorageInventoryObject,
+    CaptureStorageInventoryObjectKind, CaptureStorageMonitor, CaptureStorageSnapshot,
+    FilesystemCaptureStorage, ImmutableObjectWriter, capture_temporary_file_belongs_to,
+    capture_temporary_file_prefix,
 };

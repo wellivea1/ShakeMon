@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use eew_domain::{ContentHash, RawTransportRecord};
 
 use crate::{
-    CAPTURE_FORMAT_VERSION, CaptureError, CaptureStorage, decode_envelope, encode_envelope,
-    envelope::sha256,
+    CAPTURE_FORMAT_VERSION, CaptureError, CaptureFormatV1StorageBudget, CaptureStorage,
+    decode_envelope, encode_envelope, envelope::sha256,
 };
 
 /// The only manifest schema version currently supported.
@@ -59,6 +59,108 @@ pub struct CaptureReceipt {
     pub payload_size_bytes: u64,
 }
 
+/// Exact value-free final-object plan for one format-1 capture record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureFormatV1ObjectPlan {
+    record_id: String,
+    chunk_id: String,
+    payload_sha256: String,
+    manifest_sha256: String,
+    chunk_file: String,
+    manifest_file: String,
+    payload_size_bytes: u64,
+    chunk_size_bytes: u64,
+    manifest_size_bytes: u64,
+    storage_budget: CaptureFormatV1StorageBudget,
+}
+
+impl CaptureFormatV1ObjectPlan {
+    /// Prepares the exact object identities and sizes through the writer's own
+    /// canonical envelope/manifest path without retaining any raw bytes.
+    pub fn for_record(record: &RawTransportRecord) -> Result<Self, CaptureError> {
+        Ok(prepare_capture(record)?.plan)
+    }
+
+    /// Record identity SHA-256.
+    #[must_use]
+    pub fn record_id(&self) -> &str {
+        &self.record_id
+    }
+
+    /// Complete envelope SHA-256 and chunk stem.
+    #[must_use]
+    pub fn chunk_id(&self) -> &str {
+        &self.chunk_id
+    }
+
+    /// Exact original payload SHA-256.
+    #[must_use]
+    pub fn payload_sha256(&self) -> &str {
+        &self.payload_sha256
+    }
+
+    /// Canonical manifest SHA-256.
+    #[must_use]
+    pub fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
+    }
+
+    /// Planned immutable chunk filename.
+    #[must_use]
+    pub fn chunk_file(&self) -> &str {
+        &self.chunk_file
+    }
+
+    /// Planned immutable manifest filename.
+    #[must_use]
+    pub fn manifest_file(&self) -> &str {
+        &self.manifest_file
+    }
+
+    /// Exact original payload byte count.
+    #[must_use]
+    pub const fn payload_size_bytes(&self) -> u64 {
+        self.payload_size_bytes
+    }
+
+    /// Exact encoded chunk byte count.
+    #[must_use]
+    pub const fn chunk_size_bytes(&self) -> u64 {
+        self.chunk_size_bytes
+    }
+
+    /// Exact canonical manifest byte count.
+    #[must_use]
+    pub const fn manifest_size_bytes(&self) -> u64 {
+        self.manifest_size_bytes
+    }
+
+    /// Conservative registered format-1 budget for this payload length.
+    #[must_use]
+    pub const fn storage_budget(&self) -> CaptureFormatV1StorageBudget {
+        self.storage_budget
+    }
+
+    /// Checks every released receipt identity produced by this exact plan.
+    #[must_use]
+    pub fn matches_receipt(&self, receipt: &CaptureReceipt) -> bool {
+        receipt.result_schema_version == "eew.capture.receipt/1"
+            && receipt.record_id == self.record_id
+            && receipt.chunk_id == self.chunk_id
+            && receipt.payload_sha256 == self.payload_sha256
+            && receipt.manifest_sha256 == self.manifest_sha256
+            && receipt.chunk_file == self.chunk_file
+            && receipt.manifest_file == self.manifest_file
+            && receipt.payload_size_bytes == self.payload_size_bytes
+    }
+}
+
+struct PreparedCapture {
+    encoded: crate::envelope::EncodedEnvelope,
+    manifest_bytes: Vec<u8>,
+    plan: CaptureFormatV1ObjectPlan,
+}
+
 /// A fully verified manifest, envelope, and exact payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifiedCapture {
@@ -95,49 +197,27 @@ impl CaptureWriter {
 
     /// Encodes, atomically finalizes, and reads back one fully verified record.
     pub fn capture(&self, record: &RawTransportRecord) -> Result<CaptureReceipt, CaptureError> {
-        let encoded = encode_envelope(record)?;
-        let record_id = encoded.record_id().to_hex();
-        let payload_hash = encoded.payload_hash().to_hex();
-        let chunk_id = encoded.chunk_id().to_hex();
-        let manifest_file = format!("{record_id}{MANIFEST_SUFFIX}");
+        let prepared = prepare_capture(record)?;
+        let plan = &prepared.plan;
 
-        if let Some(existing) = self.storage.read_optional(&manifest_file)? {
-            return classify_existing_manifest(&existing, &record_id, &payload_hash);
+        if let Some(existing) = self.storage.read_optional(plan.manifest_file())? {
+            return classify_existing_manifest(&existing, plan.record_id(), plan.payload_sha256());
         }
 
-        let chunk_file = format!("{chunk_id}{CHUNK_SUFFIX}");
-        let chunk_size_bytes =
-            u64::try_from(encoded.bytes().len()).map_err(|_| CaptureError::MalformedLength {
-                reason: "chunk length does not fit an unsigned 64-bit manifest field",
-            })?;
-        let payload_size_bytes =
-            u64::try_from(record.payload().len()).map_err(|_| CaptureError::MalformedLength {
-                reason: "payload length does not fit an unsigned 64-bit manifest field",
-            })?;
-        let manifest = ManifestV1 {
-            manifest_format_version: MANIFEST_FORMAT_VERSION,
-            capture_format_version: CAPTURE_FORMAT_VERSION,
-            record_id: record_id.clone(),
-            chunk_id: chunk_id.clone(),
-            chunk_file: chunk_file.clone(),
-            chunk_size_bytes,
-            payload_sha256: payload_hash.clone(),
-            payload_size_bytes,
-        };
-        let manifest_bytes =
-            serde_json::to_vec(&manifest).map_err(|source| CaptureError::JsonEncode {
-                kind: "capture manifest",
-                source,
-            })?;
-        self.storage.write_immutable(&chunk_file, encoded.bytes())?;
+        self.storage
+            .write_immutable(plan.chunk_file(), prepared.encoded.bytes())?;
         match self
             .storage
-            .write_immutable(&manifest_file, &manifest_bytes)
+            .write_immutable(plan.manifest_file(), &prepared.manifest_bytes)
         {
             Ok(()) => {}
             Err(CaptureError::ImmutableObjectExists { .. }) => {
-                if let Some(existing) = self.storage.read_optional(&manifest_file)? {
-                    return classify_existing_manifest(&existing, &record_id, &payload_hash);
+                if let Some(existing) = self.storage.read_optional(plan.manifest_file())? {
+                    return classify_existing_manifest(
+                        &existing,
+                        plan.record_id(),
+                        plan.payload_sha256(),
+                    );
                 }
                 return Err(CaptureError::StorageFailure {
                     operation: "finalize_manifest",
@@ -147,8 +227,15 @@ impl CaptureWriter {
             Err(error) => return Err(error),
         }
 
-        let verified = verify_manifest_file(self.storage.as_ref(), &manifest_file)?;
+        let verified = verify_manifest_file(self.storage.as_ref(), plan.manifest_file())?;
         let receipt = verified.receipt().clone();
+        if !plan.matches_receipt(&receipt) {
+            return Err(CaptureError::FieldMismatch {
+                field: "prepared_capture_receipt",
+                expected: plan.record_id().to_owned(),
+                observed: receipt.record_id,
+            });
+        }
 
         tracing::info!(
             component = "capture",
@@ -159,12 +246,66 @@ impl CaptureWriter {
             sequence = record.metadata().identity().sequence().get(),
             evidence_class = evidence_class_name(record.metadata().evidence_class()),
             format_version = CAPTURE_FORMAT_VERSION,
-            chunk_identifier = chunk_id,
+            chunk_identifier = plan.chunk_id(),
             "immutable transport record captured and read back"
         );
 
         Ok(receipt)
     }
+}
+
+fn prepare_capture(record: &RawTransportRecord) -> Result<PreparedCapture, CaptureError> {
+    let encoded = encode_envelope(record)?;
+    let record_id = encoded.record_id().to_hex();
+    let payload_sha256 = encoded.payload_hash().to_hex();
+    let chunk_id = encoded.chunk_id().to_hex();
+    let chunk_file = format!("{chunk_id}{CHUNK_SUFFIX}");
+    let manifest_file = format!("{record_id}{MANIFEST_SUFFIX}");
+    let chunk_size_bytes =
+        u64::try_from(encoded.bytes().len()).map_err(|_| CaptureError::MalformedLength {
+            reason: "chunk length does not fit an unsigned 64-bit manifest field",
+        })?;
+    let payload_size_bytes =
+        u64::try_from(record.payload().len()).map_err(|_| CaptureError::MalformedLength {
+            reason: "payload length does not fit an unsigned 64-bit manifest field",
+        })?;
+    let manifest = ManifestV1 {
+        manifest_format_version: MANIFEST_FORMAT_VERSION,
+        capture_format_version: CAPTURE_FORMAT_VERSION,
+        record_id: record_id.clone(),
+        chunk_id: chunk_id.clone(),
+        chunk_file: chunk_file.clone(),
+        chunk_size_bytes,
+        payload_sha256: payload_sha256.clone(),
+        payload_size_bytes,
+    };
+    let manifest_bytes =
+        serde_json::to_vec(&manifest).map_err(|source| CaptureError::JsonEncode {
+            kind: "capture manifest",
+            source,
+        })?;
+    let manifest_size_bytes =
+        u64::try_from(manifest_bytes.len()).map_err(|_| CaptureError::MalformedLength {
+            reason: "manifest length does not fit an unsigned 64-bit plan field",
+        })?;
+    let storage_budget = CaptureFormatV1StorageBudget::for_payload_bytes(record.payload().len())?;
+    let plan = CaptureFormatV1ObjectPlan {
+        record_id,
+        chunk_id,
+        payload_sha256,
+        manifest_sha256: sha256(&manifest_bytes).to_hex(),
+        chunk_file,
+        manifest_file,
+        payload_size_bytes,
+        chunk_size_bytes,
+        manifest_size_bytes,
+        storage_budget,
+    };
+    Ok(PreparedCapture {
+        encoded,
+        manifest_bytes,
+        plan,
+    })
 }
 
 /// Verifies every manifest and rejects temporary or orphaned capture objects.
@@ -445,9 +586,9 @@ mod tests {
     };
 
     use crate::{
-        CaptureError, CaptureStorage, CaptureWriter, FilesystemCaptureStorage,
-        MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory, verify_capture_directory_bounded,
-        verify_manifest_bytes, verify_manifest_file,
+        CaptureError, CaptureFormatV1ObjectPlan, CaptureStorage, CaptureWriter,
+        FilesystemCaptureStorage, MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory,
+        verify_capture_directory_bounded, verify_manifest_bytes, verify_manifest_file,
     };
 
     fn record(payload: &[u8]) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
@@ -485,6 +626,31 @@ mod tests {
             .capture(&record(&[9, 9, 9])?)
             .expect_err("same identity with different bytes must fail");
         assert!(matches!(conflict, CaptureError::IdentityConflict { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn value_free_object_plan_is_the_exact_writer_plan() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let original = record(&[0, 1, 0, 2, 255])?;
+        let plan = CaptureFormatV1ObjectPlan::for_record(&original)?;
+        let receipt = CaptureWriter::new(storage.clone()).capture(&original)?;
+        assert!(plan.matches_receipt(&receipt));
+        assert_eq!(
+            u64::try_from(storage.read(plan.chunk_file())?.len())?,
+            plan.chunk_size_bytes()
+        );
+        assert_eq!(
+            u64::try_from(storage.read(plan.manifest_file())?.len())?,
+            plan.manifest_size_bytes()
+        );
+        assert_eq!(plan.payload_size_bytes(), 5);
+        assert_eq!(
+            plan.storage_budget().original_payload_bytes(),
+            plan.payload_size_bytes()
+        );
+        assert!(plan.storage_budget().worst_case_finalized_bytes() >= 5);
         Ok(())
     }
 
