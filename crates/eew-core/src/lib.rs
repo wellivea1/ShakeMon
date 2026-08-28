@@ -4,6 +4,7 @@
 //! capability exists in this crate.
 
 mod acquisition;
+mod acquisition_continuity;
 mod archive_ingest;
 mod archive_replay;
 #[cfg(test)]
@@ -62,6 +63,19 @@ pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
     SeedLinkCaptureRunSafety, SeedLinkCaptureSummary, SeedLinkCaptureTermination,
     WaveformObservation, run_seedlink_capture,
+};
+pub use acquisition_continuity::{
+    ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_SCHEMA, ACQUISITION_CONTINUITY_COMMIT_SCHEMA,
+    ACQUISITION_CONTINUITY_HUB_SUMMARY_SCHEMA, ACQUISITION_CONTINUITY_INVALIDATION_SCHEMA,
+    AcquisitionContinuityAcknowledgement, AcquisitionContinuityAcknowledgementOutcome,
+    AcquisitionContinuityCommand, AcquisitionContinuityCommit, AcquisitionContinuityConsumer,
+    AcquisitionContinuityConsumerFailure, AcquisitionContinuityConsumerKind,
+    AcquisitionContinuityError, AcquisitionContinuityFuture, AcquisitionContinuityHub,
+    AcquisitionContinuityHubSummary, AcquisitionContinuityInvalidation,
+    AcquisitionContinuityInvalidationCause,
+    MAX_ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_TIMEOUT_MILLIS,
+    MAX_ACQUISITION_CONTINUITY_CONSUMERS,
+    MIN_ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_TIMEOUT_MILLIS,
 };
 pub use archive_ingest::{
     ArchiveCaptureOutcome, ArchiveIngestError, ArchiveOrigin, ArchiveRecordWalker,
@@ -257,11 +271,12 @@ pub use health_aggregation::{
 };
 pub use injected_acquisition_owner::{
     INJECTED_ACQUISITION_COMMIT_SCHEMA, INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA,
-    InjectedAcquisitionCommit, InjectedAcquisitionConnectOutcome,
-    InjectedAcquisitionConnectionRequest, InjectedAcquisitionFrame, InjectedAcquisitionFuture,
-    InjectedAcquisitionOwner, InjectedAcquisitionOwnerError, InjectedAcquisitionOwnerSummary,
-    InjectedAcquisitionProfile, InjectedAcquisitionReadOutcome, InjectedAcquisitionRejectedFrame,
-    InjectedAcquisitionSession, InjectedAcquisitionSessionDescriptor, InjectedAcquisitionTransport,
+    INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA_V1, InjectedAcquisitionCommit,
+    InjectedAcquisitionConnectOutcome, InjectedAcquisitionConnectionRequest,
+    InjectedAcquisitionFrame, InjectedAcquisitionFuture, InjectedAcquisitionOwner,
+    InjectedAcquisitionOwnerError, InjectedAcquisitionOwnerSummary, InjectedAcquisitionProfile,
+    InjectedAcquisitionReadOutcome, InjectedAcquisitionRejectedFrame, InjectedAcquisitionSession,
+    InjectedAcquisitionSessionDescriptor, InjectedAcquisitionTransport,
     InjectedAcquisitionTransportFailure, InjectedAcquisitionTransportKind,
 };
 pub use live_stationxml::{

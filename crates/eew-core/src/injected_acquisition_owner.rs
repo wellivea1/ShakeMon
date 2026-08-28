@@ -1,10 +1,11 @@
-//! One network-locked acquisition/session/sequence/resume owner for ADR-0064
-//! Package B.
+//! One network-locked acquisition/session/sequence/resume/continuity owner for
+//! ADR-0064 Packages B and C.
 //!
 //! The owner consumes only an explicitly injected transport. It serializes
 //! connection and complete-frame exposure events, permits branch work to remain
-//! in flight, and advances durable sequence/resume/downstream state only from
-//! the ordered `acquisition_committed` frontier.
+//! in flight, advances durable sequence/resume state only from the ordered
+//! `acquisition_committed` frontier, and requires acknowledged downstream
+//! generation barriers before a later generation becomes visible.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -37,17 +38,21 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    Clock, ClockError, ExactPriorityCaptureVerifier, ExposureTrackedCaptureAdmission,
-    ExposureTrackedCaptureConfiguration, ExposureTrackedCaptureError,
-    ExposureTrackedCaptureResolution, ExposureTrackedCaptureShutdown,
+    AcquisitionContinuityCommit, AcquisitionContinuityError, AcquisitionContinuityHub,
+    AcquisitionContinuityHubSummary, AcquisitionContinuityInvalidation,
+    AcquisitionContinuityInvalidationCause, Clock, ClockError, ExactPriorityCaptureVerifier,
+    ExposureTrackedCaptureAdmission, ExposureTrackedCaptureConfiguration,
+    ExposureTrackedCaptureError, ExposureTrackedCaptureResolution, ExposureTrackedCaptureShutdown,
     ExposureTrackedCaptureTeeIngress, PreparedCaptureStorageTopology, ReservedCaptureAuthorization,
     ValidatedCaptureExecutionMode, ValidatedCaptureRunPolicy,
     ValidatedReservedMultiInflightCapture,
 };
 
 pub const INJECTED_ACQUISITION_COMMIT_SCHEMA: &str = "eew.acquisition.injected-owner-commit/1";
-pub const INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA: &str =
+pub const INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA_V1: &str =
     "eew.acquisition.injected-owner-summary/1";
+pub const INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA: &str =
+    "eew.acquisition.injected-owner-summary/2";
 
 const QUALIFICATION: &str = "network-locked injected acquisition ownership evidence only; not provider, complete-exposure, scientific, latency, warning, or operational qualification";
 const INJECTED_ENDPOINT_HOST: &str = "injected.invalid";
@@ -386,6 +391,7 @@ pub struct InjectedAcquisitionOwnerSummary {
     pub speculative_highest_sequence: Option<u64>,
     pub durable_highest_sequence: Option<u64>,
     pub continuity_generation: u64,
+    pub downstream_continuity: AcquisitionContinuityHubSummary,
     pub commits: Vec<InjectedAcquisitionCommit>,
     pub shutdown: ExposureTrackedCaptureShutdown,
     pub all_observed_boundaries_accounted: bool,
@@ -408,6 +414,7 @@ pub struct InjectedAcquisitionOwner {
     durable_sequences: SequenceTracker,
     resume: ResumeState,
     reconnect: ReconnectSchedule,
+    downstream_continuity: AcquisitionContinuityHub,
     pending: BTreeMap<u64, PendingOwnerRecord>,
     seen_sequences: BTreeMap<u64, SeenWireSequence>,
     seen_session_ids: BTreeSet<String>,
@@ -438,6 +445,7 @@ impl InjectedAcquisitionOwner {
         run_id: impl Into<String>,
         profile: InjectedAcquisitionProfile,
         transport: Box<dyn InjectedAcquisitionTransport>,
+        downstream_continuity: AcquisitionContinuityHub,
     ) -> Result<Self, InjectedAcquisitionOwnerError> {
         Self::start_with_verifier(
             topology,
@@ -447,6 +455,7 @@ impl InjectedAcquisitionOwner {
             run_id,
             profile,
             transport,
+            downstream_continuity,
             Arc::new(ExactPriorityCaptureVerifier),
         )
     }
@@ -460,6 +469,7 @@ impl InjectedAcquisitionOwner {
         run_id: impl Into<String>,
         profile: InjectedAcquisitionProfile,
         transport: Box<dyn InjectedAcquisitionTransport>,
+        downstream_continuity: AcquisitionContinuityHub,
         verifier: Arc<dyn crate::PriorityCaptureVerifier>,
     ) -> Result<Self, InjectedAcquisitionOwnerError> {
         if transport.kind() != InjectedAcquisitionTransportKind::InjectedLocalFixture {
@@ -467,6 +477,17 @@ impl InjectedAcquisitionOwner {
         }
         if reserved.execution_mode() != ValidatedCaptureExecutionMode::InjectedLocalFixture {
             return Err(InjectedAcquisitionOwnerError::RegisteredLiveForbidden);
+        }
+        let registered_acknowledgement_timeout = reserved.bounds().admission_timeout_millis();
+        if downstream_continuity.acknowledgement_timeout_millis()
+            != registered_acknowledgement_timeout
+        {
+            return Err(
+                InjectedAcquisitionOwnerError::ContinuityAcknowledgementTimeoutMismatch {
+                    expected_millis: registered_acknowledgement_timeout,
+                    observed_millis: downstream_continuity.acknowledgement_timeout_millis(),
+                },
+            );
         }
         let context =
             CaptureRunExecutionContext::injected_local_fixture(reserved.evidence_class())?;
@@ -516,12 +537,13 @@ impl InjectedAcquisitionOwner {
                 maximum_payload_bytes,
             ),
         )?;
-        Self::from_ingress(profile, transport, ingress)
+        Self::from_ingress(profile, transport, downstream_continuity, ingress)
     }
 
     fn from_ingress(
         profile: InjectedAcquisitionProfile,
         transport: Box<dyn InjectedAcquisitionTransport>,
+        downstream_continuity: AcquisitionContinuityHub,
         ingress: ExposureTrackedCaptureTeeIngress,
     ) -> Result<Self, InjectedAcquisitionOwnerError> {
         let speculative_sequences = SequenceTracker::new(profile.session().protocol(), 1)?;
@@ -557,6 +579,7 @@ impl InjectedAcquisitionOwner {
             durable_sequences,
             resume,
             reconnect,
+            downstream_continuity,
             pending: BTreeMap::new(),
             seen_sequences: BTreeMap::new(),
             seen_session_ids: BTreeSet::new(),
@@ -589,7 +612,7 @@ impl InjectedAcquisitionOwner {
         while !self.shutdown_requested && !self.permanently_stopped {
             if self.active_session.is_none() {
                 if !self.pending.is_empty() {
-                    self.resolve_one().await?;
+                    self.resolve_one(clock).await?;
                     continue;
                 }
                 if !self.connection_event_capacity_available()? {
@@ -618,7 +641,7 @@ impl InjectedAcquisitionOwner {
                     }
                     self.permanently_stopped = true;
                 } else {
-                    self.resolve_one().await?;
+                    self.resolve_one(clock).await?;
                 }
                 continue;
             }
@@ -640,13 +663,13 @@ impl InjectedAcquisitionOwner {
                     self.active_session = None;
                 }
                 Err(failure) => {
-                    self.record_transport_failure(failure).await?;
+                    self.record_transport_failure(failure, clock).await?;
                 }
             }
         }
         self.active_session = None;
         while !self.pending.is_empty() {
-            self.resolve_one().await?;
+            self.resolve_one(clock).await?;
         }
         let ingress = self
             .ingress
@@ -655,12 +678,18 @@ impl InjectedAcquisitionOwner {
         let continuity_generation = ingress.continuity_generation();
         let context = ingress.execution_context().clone();
         let shutdown = ingress.shutdown().await?;
+        let downstream_continuity = self.downstream_continuity.summary();
         if shutdown.tee.acquisition_committed_records != self.acquisition_committed_frames
             || shutdown.exposure.received_frame_count != self.received_frames
             || shutdown.exposure.terminal_pre_admission_count != self.terminal_frames
             || shutdown.exposure.tee_admission_count != self.admitted_frames
             || shutdown.exposure.acquisition_committed_count != self.acquisition_committed_frames
             || shutdown.exposure.continuity_generation != continuity_generation
+            || downstream_continuity.current_generation != continuity_generation
+            || downstream_continuity.committed_records_acknowledged
+                != self.acquisition_committed_frames
+            || downstream_continuity.invalidations_acknowledged != continuity_generation
+            || downstream_continuity.poisoned
             || !shutdown.all_observed_boundaries_accounted
             || shutdown.provider_contacted
             || shutdown.complete_exposure
@@ -687,6 +716,7 @@ impl InjectedAcquisitionOwner {
             speculative_highest_sequence: self.speculative_sequences.highest_seen(&station_id),
             durable_highest_sequence: self.durable_sequences.highest_seen(&station_id),
             continuity_generation,
+            downstream_continuity,
             commits: self.commits,
             shutdown,
             all_observed_boundaries_accounted: true,
@@ -780,13 +810,14 @@ impl InjectedAcquisitionOwner {
     async fn record_transport_failure(
         &mut self,
         failure: InjectedAcquisitionTransportFailure,
+        clock: &dyn Clock,
     ) -> Result<(), InjectedAcquisitionOwnerError> {
         self.ingress_mut()?
             .record_transport_failure(failure.phase(), failure.category())?;
         self.transport_failures = checked_add_u32(self.transport_failures, "transport_failures")?;
         self.active_session = None;
         while !self.pending.is_empty() {
-            self.resolve_one().await?;
+            self.resolve_one(clock).await?;
         }
         if !self.permanently_stopped {
             self.schedule_reconnect().await?;
@@ -907,7 +938,7 @@ impl InjectedAcquisitionOwner {
                 AcquisitionExposureSequenceDisposition::Discontinuity,
                 |seen| seen.sequence_disposition,
             );
-            self.ingress_mut()?.record_complete_frame_terminal(
+            let terminal = self.ingress_mut()?.record_complete_frame_terminal(
                 &record,
                 classification,
                 disposition,
@@ -915,6 +946,8 @@ impl InjectedAcquisitionOwner {
             )?;
             self.received_frames = checked_add_u64(self.received_frames, "received_frames")?;
             self.terminal_frames = checked_add_u64(self.terminal_frames, "terminal_frames")?;
+            self.acknowledge_excluded_continuity(&terminal, reading)
+                .await?;
             if disposition == AcquisitionExposureFrameDisposition::DuplicateConflicting {
                 self.permanently_stopped = true;
             }
@@ -998,8 +1031,82 @@ impl InjectedAcquisitionOwner {
                 )?;
                 self.require_pending_alignment()?;
             }
-            ExposureTrackedCaptureAdmission::Excluded { .. } => {
+            ExposureTrackedCaptureAdmission::Excluded {
+                frame_disposition,
+                terminal_event,
+                continuity_event,
+                ..
+            } => {
                 self.terminal_frames = checked_add_u64(self.terminal_frames, "terminal_frames")?;
+                self.acknowledge_terminal_continuity(
+                    frame_disposition,
+                    terminal_event.event_ordinal,
+                    continuity_event.as_ref(),
+                    reading,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn acknowledge_excluded_continuity(
+        &mut self,
+        admission: &ExposureTrackedCaptureAdmission,
+        effective_time: crate::ClockReading,
+    ) -> Result<(), InjectedAcquisitionOwnerError> {
+        let ExposureTrackedCaptureAdmission::Excluded {
+            frame_disposition,
+            terminal_event,
+            continuity_event,
+            ..
+        } = admission
+        else {
+            self.permanently_stopped = true;
+            return Err(InjectedAcquisitionOwnerError::ContinuityBoundaryMismatch);
+        };
+        self.acknowledge_terminal_continuity(
+            *frame_disposition,
+            terminal_event.event_ordinal,
+            continuity_event.as_ref(),
+            effective_time,
+        )
+        .await
+    }
+
+    async fn acknowledge_terminal_continuity(
+        &mut self,
+        disposition: AcquisitionExposureFrameDisposition,
+        triggering_event_ordinal: u64,
+        continuity_event: Option<&eew_capture::AcquisitionExposureEventReceipt>,
+        effective_time: crate::ClockReading,
+    ) -> Result<(), InjectedAcquisitionOwnerError> {
+        let cause = (disposition == AcquisitionExposureFrameDisposition::DuplicateConflicting)
+            .then_some(AcquisitionContinuityInvalidationCause::DuplicateConflict);
+        if cause.is_some() != continuity_event.is_some() {
+            self.permanently_stopped = true;
+            return Err(InjectedAcquisitionOwnerError::ContinuityBoundaryMismatch);
+        }
+        if let (Some(cause), Some(continuity_event)) = (cause, continuity_event) {
+            let next_generation = self.ingress_ref()?.continuity_generation();
+            let previous_generation = next_generation
+                .checked_sub(1)
+                .ok_or(InjectedAcquisitionOwnerError::ContinuityBoundaryMismatch)?;
+            let invalidation = AcquisitionContinuityInvalidation::new(
+                cause,
+                triggering_event_ordinal,
+                continuity_event.event_ordinal,
+                previous_generation,
+                next_generation,
+                self.commits
+                    .last()
+                    .map(|commit| commit.capture.record_id.clone()),
+                self.resume.cursor(self.profile.station_key()),
+                effective_time,
+            )?;
+            if let Err(error) = self.downstream_continuity.invalidate(invalidation).await {
+                self.permanently_stopped = true;
+                return Err(error.into());
             }
         }
         Ok(())
@@ -1059,7 +1166,10 @@ impl InjectedAcquisitionOwner {
         Ok(())
     }
 
-    async fn resolve_one(&mut self) -> Result<(), InjectedAcquisitionOwnerError> {
+    async fn resolve_one(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<(), InjectedAcquisitionOwnerError> {
         self.require_pending_alignment()?;
         let resolution = self
             .ingress_mut()?
@@ -1077,6 +1187,15 @@ impl InjectedAcquisitionOwner {
                 expected: pending.caller_token,
                 observed: resolution.tee.caller_token,
             });
+        }
+        let continuity_event = resolution.continuity_event.clone();
+        let invalidation_cause = continuity_invalidation_cause(
+            resolution.tee.authorization,
+            pending.sequence_disposition,
+        );
+        if continuity_event.is_some() != invalidation_cause.is_some() {
+            self.permanently_stopped = true;
+            return Err(InjectedAcquisitionOwnerError::ContinuityBoundaryMismatch);
         }
         if resolution.tee.authorization == ReservedCaptureAuthorization::AcquisitionCommitted {
             let mut durable_candidate = self.durable_sequences.clone();
@@ -1104,6 +1223,8 @@ impl InjectedAcquisitionOwner {
                 .capture
                 .clone()
                 .ok_or(InjectedAcquisitionOwnerError::CommittedCaptureMissing)?;
+            let downstream_effective_time = clock.now()?;
+            let continuity_generation = self.ingress_ref()?.continuity_generation();
             self.durable_sequences = durable_candidate;
             self.resume = resume_candidate;
             self.reconnect.record_success();
@@ -1118,6 +1239,42 @@ impl InjectedAcquisitionOwner {
                 .ok_or(InjectedAcquisitionOwnerError::AccountingOverflow {
                     field: "acquisition_committed_original_bytes",
                 })?;
+            if let (Some(continuity_event), Some(cause)) =
+                (continuity_event.as_ref(), invalidation_cause)
+            {
+                let previous_generation = continuity_generation
+                    .checked_sub(1)
+                    .ok_or(InjectedAcquisitionOwnerError::ContinuityBoundaryMismatch)?;
+                let invalidation = AcquisitionContinuityInvalidation::new(
+                    cause,
+                    resolution.exposure_event.event_ordinal,
+                    continuity_event.event_ordinal,
+                    previous_generation,
+                    continuity_generation,
+                    Some(capture.record_id.clone()),
+                    Some(cursor),
+                    downstream_effective_time,
+                )?;
+                if let Err(error) = self.downstream_continuity.invalidate(invalidation).await {
+                    self.permanently_stopped = true;
+                    return Err(error.into());
+                }
+            }
+            let downstream_commit = AcquisitionContinuityCommit::new(
+                continuity_generation,
+                capture.clone(),
+                resolution.exposure_event.event_ordinal,
+                resume_event.event_ordinal,
+                downstream_effective_time,
+            )?;
+            if let Err(error) = self
+                .downstream_continuity
+                .dispatch_commit(downstream_commit)
+                .await
+            {
+                self.permanently_stopped = true;
+                return Err(error.into());
+            }
             self.commits.push(InjectedAcquisitionCommit {
                 schema_version: INJECTED_ACQUISITION_COMMIT_SCHEMA,
                 ingress_ordinal,
@@ -1128,7 +1285,7 @@ impl InjectedAcquisitionOwner {
                 capture,
                 resolution,
                 resume_event_ordinal: resume_event.event_ordinal,
-                continuity_generation: self.ingress_ref()?.continuity_generation(),
+                continuity_generation,
                 provider_contacted: false,
                 complete_exposure: false,
                 scientific_processing: false,
@@ -1137,6 +1294,30 @@ impl InjectedAcquisitionOwner {
             });
         } else {
             self.pending.remove(&ingress_ordinal);
+            if let (Some(continuity_event), Some(cause)) =
+                (continuity_event.as_ref(), invalidation_cause)
+            {
+                let continuity_generation = self.ingress_ref()?.continuity_generation();
+                let previous_generation = continuity_generation
+                    .checked_sub(1)
+                    .ok_or(InjectedAcquisitionOwnerError::ContinuityBoundaryMismatch)?;
+                let invalidation = AcquisitionContinuityInvalidation::new(
+                    cause,
+                    resolution.exposure_event.event_ordinal,
+                    continuity_event.event_ordinal,
+                    previous_generation,
+                    continuity_generation,
+                    self.commits
+                        .last()
+                        .map(|commit| commit.capture.record_id.clone()),
+                    self.resume.cursor(self.profile.station_key()),
+                    clock.now()?,
+                )?;
+                if let Err(error) = self.downstream_continuity.invalidate(invalidation).await {
+                    self.permanently_stopped = true;
+                    return Err(error.into());
+                }
+            }
             if matches!(
                 resolution.tee.authorization,
                 ReservedCaptureAuthorization::BranchLoss
@@ -1229,6 +1410,37 @@ fn exposure_sequence(
     }
 }
 
+fn continuity_invalidation_cause(
+    authorization: ReservedCaptureAuthorization,
+    sequence: SequenceDisposition,
+) -> Option<AcquisitionContinuityInvalidationCause> {
+    match authorization {
+        ReservedCaptureAuthorization::BranchLoss => {
+            Some(AcquisitionContinuityInvalidationCause::BranchLoss)
+        }
+        ReservedCaptureAuthorization::WithheldAfterStorageViolation => {
+            Some(AcquisitionContinuityInvalidationCause::StorageIntegrityLoss)
+        }
+        ReservedCaptureAuthorization::AcquisitionCommitted => match sequence {
+            SequenceDisposition::Discontinuity { .. } => {
+                Some(AcquisitionContinuityInvalidationCause::SequenceDiscontinuity)
+            }
+            SequenceDisposition::Reset { .. } => {
+                Some(AcquisitionContinuityInvalidationCause::SequenceReset)
+            }
+            SequenceDisposition::LegacyV3Wrap { .. } => {
+                Some(AcquisitionContinuityInvalidationCause::LegacySequenceWrap)
+            }
+            SequenceDisposition::First { .. }
+            | SequenceDisposition::Contiguous { .. }
+            | SequenceDisposition::Duplicate { .. }
+            | SequenceDisposition::Reordered { .. } => None,
+        },
+        ReservedCaptureAuthorization::WithheldAfterPriorLoss
+        | ReservedCaptureAuthorization::CallerCancelled => None,
+    }
+}
+
 fn resume_cursor_hash(profile: &InjectedAcquisitionProfile, cursor: u64) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"eew.injected-resume-cursor/1\0");
@@ -1288,13 +1500,15 @@ pub enum InjectedAcquisitionOwnerError {
     Sequence(#[from] SequenceError),
     #[error(transparent)]
     Resume(#[from] SeedLinkTransportError),
+    #[error(transparent)]
+    Continuity(#[from] AcquisitionContinuityError),
     #[error("injected acquisition profile is invalid: {reason}")]
     InvalidProfile { reason: &'static str },
     #[error("injected rejected-frame disposition is not a pre-admission refusal")]
     InvalidRejectedFrameDisposition,
     #[error("network-labelled acquisition transport is forbidden before construction")]
     NetworkTransportForbidden,
-    #[error("registered-live acquisition is forbidden in Package B")]
+    #[error("registered-live acquisition is forbidden in Packages B and C")]
     RegisteredLiveForbidden,
     #[error("prepared `{root}` filesystem identity changed before owner start")]
     StorageIdentityMismatch { root: &'static str },
@@ -1320,6 +1534,15 @@ pub enum InjectedAcquisitionOwnerError {
     DurableSequenceMissing,
     #[error("acquisition-committed resolution has no raw capture receipt")]
     CommittedCaptureMissing,
+    #[error("capture resolution and continuity invalidation boundary disagree")]
+    ContinuityBoundaryMismatch,
+    #[error(
+        "continuity acknowledgement timeout {observed_millis} ms disagrees with registered admission timeout {expected_millis} ms"
+    )]
+    ContinuityAcknowledgementTimeoutMismatch {
+        expected_millis: u64,
+        observed_millis: u64,
+    },
     #[error("caller token mismatch: expected {expected}, observed {observed}")]
     CallerTokenMismatch { expected: u64, observed: u64 },
     #[error("bounded seen-sequence capacity {maximum} is exhausted")]
@@ -1359,8 +1582,12 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::{
-        ConfigValidationContext, ManualClock, PriorityCaptureVerificationFailure,
-        PriorityCaptureVerifier, ValidatedConfig, prepare_capture_storage_topology,
+        AcquisitionContinuityAcknowledgement, AcquisitionContinuityAcknowledgementOutcome,
+        AcquisitionContinuityCommand, AcquisitionContinuityConsumer,
+        AcquisitionContinuityConsumerFailure, AcquisitionContinuityConsumerKind,
+        AcquisitionContinuityFuture, ConfigValidationContext, ManualClock,
+        PriorityCaptureVerificationFailure, PriorityCaptureVerifier, ValidatedConfig,
+        prepare_capture_storage_topology,
     };
 
     use super::*;
@@ -1369,6 +1596,89 @@ mod tests {
         _temporary: TempDir,
         config: ValidatedConfig,
         topology: PreparedCaptureStorageTopology,
+    }
+
+    struct AcknowledgingContinuityConsumer;
+
+    impl AcquisitionContinuityConsumer for AcknowledgingContinuityConsumer {
+        fn kind(&self) -> AcquisitionContinuityConsumerKind {
+            AcquisitionContinuityConsumerKind::StationXml
+        }
+
+        fn apply<'a>(
+            &'a mut self,
+            command: AcquisitionContinuityCommand,
+        ) -> AcquisitionContinuityFuture<
+            'a,
+            Result<AcquisitionContinuityAcknowledgement, AcquisitionContinuityConsumerFailure>,
+        > {
+            Box::pin(async move {
+                Ok(AcquisitionContinuityAcknowledgement::new(
+                    AcquisitionContinuityConsumerKind::StationXml,
+                    command,
+                    AcquisitionContinuityAcknowledgementOutcome::Applied,
+                ))
+            })
+        }
+    }
+
+    fn continuity_hub() -> Result<AcquisitionContinuityHub, InjectedAcquisitionOwnerError> {
+        Ok(AcquisitionContinuityHub::new(
+            vec![Box::new(AcknowledgingContinuityConsumer)],
+            Duration::from_millis(1_000),
+        )?)
+    }
+
+    type ContinuityTrace = Arc<Mutex<Vec<AcquisitionContinuityCommand>>>;
+
+    struct RecordingContinuityConsumer {
+        commands: ContinuityTrace,
+        fail_invalidation: bool,
+    }
+
+    impl AcquisitionContinuityConsumer for RecordingContinuityConsumer {
+        fn kind(&self) -> AcquisitionContinuityConsumerKind {
+            AcquisitionContinuityConsumerKind::StationXml
+        }
+
+        fn apply<'a>(
+            &'a mut self,
+            command: AcquisitionContinuityCommand,
+        ) -> AcquisitionContinuityFuture<
+            'a,
+            Result<AcquisitionContinuityAcknowledgement, AcquisitionContinuityConsumerFailure>,
+        > {
+            Box::pin(async move {
+                self.commands
+                    .lock()
+                    .expect("continuity trace lock")
+                    .push(command.clone());
+                if self.fail_invalidation
+                    && matches!(command, AcquisitionContinuityCommand::Invalidate(_))
+                {
+                    return Err(AcquisitionContinuityConsumerFailure::AcknowledgementClosed);
+                }
+                Ok(AcquisitionContinuityAcknowledgement::new(
+                    AcquisitionContinuityConsumerKind::StationXml,
+                    command,
+                    AcquisitionContinuityAcknowledgementOutcome::Applied,
+                ))
+            })
+        }
+    }
+
+    fn recording_continuity_hub(
+        fail_invalidation: bool,
+    ) -> Result<(AcquisitionContinuityHub, ContinuityTrace), InjectedAcquisitionOwnerError> {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let hub = AcquisitionContinuityHub::new(
+            vec![Box::new(RecordingContinuityConsumer {
+                commands: Arc::clone(&commands),
+                fail_invalidation,
+            })],
+            Duration::from_millis(1_000),
+        )?;
+        Ok((hub, commands))
     }
 
     impl OwnerFixture {
@@ -1447,6 +1757,16 @@ enabled = false
             profile: InjectedAcquisitionProfile,
             transport: Box<dyn InjectedAcquisitionTransport>,
         ) -> Result<InjectedAcquisitionOwner, InjectedAcquisitionOwnerError> {
+            self.start_with_continuity(run_id, profile, transport, continuity_hub()?)
+        }
+
+        fn start_with_continuity(
+            &self,
+            run_id: &str,
+            profile: InjectedAcquisitionProfile,
+            transport: Box<dyn InjectedAcquisitionTransport>,
+            downstream_continuity: AcquisitionContinuityHub,
+        ) -> Result<InjectedAcquisitionOwner, InjectedAcquisitionOwnerError> {
             InjectedAcquisitionOwner::start(
                 &self.topology,
                 self.config
@@ -1460,14 +1780,16 @@ enabled = false
                 run_id,
                 profile,
                 transport,
+                downstream_continuity,
             )
         }
 
-        fn start_with_verifier(
+        fn start_with_verifier_and_continuity(
             &self,
             run_id: &str,
             profile: InjectedAcquisitionProfile,
             transport: Box<dyn InjectedAcquisitionTransport>,
+            downstream_continuity: AcquisitionContinuityHub,
             verifier: Arc<dyn PriorityCaptureVerifier>,
         ) -> Result<InjectedAcquisitionOwner, InjectedAcquisitionOwnerError> {
             InjectedAcquisitionOwner::start_with_verifier(
@@ -1483,6 +1805,7 @@ enabled = false
                 run_id,
                 profile,
                 transport,
+                downstream_continuity,
                 verifier,
             )
         }
@@ -1549,7 +1872,7 @@ enabled = false
                 fixture.config.max_payload_bytes(),
             ),
         )?;
-        InjectedAcquisitionOwner::from_ingress(profile, transport, ingress)
+        InjectedAcquisitionOwner::from_ingress(profile, transport, continuity_hub()?, ingress)
     }
 
     struct FixedAvailableStorage {
@@ -1875,6 +2198,45 @@ enabled = false
         Ok(())
     }
 
+    #[test]
+    fn continuity_acknowledgement_timeout_must_match_registered_admission_timeout()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = OwnerFixture::new(4, 2, 64)?;
+        let profile = profile(SeedLinkProtocol::V4)?;
+        let (transport, trace) = ScriptedTransport::new(
+            InjectedAcquisitionTransportKind::InjectedLocalFixture,
+            vec![ConnectStep::Shutdown],
+        );
+        let continuity = AcquisitionContinuityHub::new(
+            vec![Box::new(AcknowledgingContinuityConsumer)],
+            Duration::from_millis(2_000),
+        )?;
+        let result = fixture.start_with_continuity(
+            "continuity-timeout-mismatch",
+            profile,
+            Box::new(transport),
+            continuity,
+        );
+        assert!(matches!(
+            result,
+            Err(
+                InjectedAcquisitionOwnerError::ContinuityAcknowledgementTimeoutMismatch {
+                    expected_millis: 1_000,
+                    observed_millis: 2_000,
+                }
+            )
+        ));
+        assert_eq!(trace.read_calls.load(Ordering::SeqCst), 0);
+        assert!(is_empty_directory(fixture.topology.raw_capture_root())?);
+        assert!(is_empty_directory(
+            fixture.topology.capture_run_ledger_root()
+        )?);
+        assert!(is_empty_directory(
+            fixture.topology.acquisition_exposure_root()
+        )?);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn shutdown_before_connect_has_no_transport_or_frame_boundary()
     -> Result<(), Box<dyn Error>> {
@@ -2108,11 +2470,13 @@ enabled = false
                 reads,
             }],
         );
+        let (continuity, continuity_trace) = recording_continuity_hub(false)?;
         let summary = fixture
-            .start_with_verifier(
+            .start_with_verifier_and_continuity(
                 "branch-loss-no-cursor",
                 profile,
                 Box::new(transport),
+                continuity,
                 Arc::new(RejectingVerifier),
             )?
             .run(&fixed_clock()?)
@@ -2125,6 +2489,25 @@ enabled = false
         assert_eq!(summary.durable_highest_sequence, None);
         assert_eq!(summary.reconnects_scheduled, 0);
         assert_eq!(summary.continuity_generation, 1);
+        assert_eq!(summary.downstream_continuity.invalidations_acknowledged, 1);
+        assert_eq!(
+            summary.downstream_continuity.committed_records_acknowledged,
+            0
+        );
+        let commands = continuity_trace.lock().expect("continuity trace lock");
+        assert!(matches!(
+            commands.as_slice(),
+            [AcquisitionContinuityCommand::Invalidate(
+                AcquisitionContinuityInvalidation {
+                    cause: AcquisitionContinuityInvalidationCause::BranchLoss,
+                    previous_generation: 0,
+                    next_generation: 1,
+                    last_durable_record_id: None,
+                    last_durable_resume_cursor: None,
+                    ..
+                }
+            )]
+        ));
         assert!(summary.commits.is_empty());
         assert_eq!(summary.shutdown.tee.branch_loss_records, 1);
         assert_eq!(
@@ -2162,8 +2545,14 @@ enabled = false
                 reads,
             }],
         );
+        let (continuity, continuity_trace) = recording_continuity_hub(false)?;
         let summary = fixture
-            .start("continuity-and-duplicates", profile, Box::new(transport))?
+            .start_with_continuity(
+                "continuity-and-duplicates",
+                profile,
+                Box::new(transport),
+                continuity,
+            )?
             .run(&fixed_clock()?)
             .await?;
         assert_eq!(summary.received_frames, 6);
@@ -2179,6 +2568,42 @@ enabled = false
         // record is still pending, so its stop barrier precedes publication of
         // that already durable record.
         assert_eq!(summary.commits[3].continuity_generation, 3);
+        assert_eq!(summary.downstream_continuity.current_generation, 3);
+        assert_eq!(
+            summary.downstream_continuity.committed_records_acknowledged,
+            4
+        );
+        assert_eq!(summary.downstream_continuity.invalidations_acknowledged, 3);
+        let continuity_commands = continuity_trace.lock().expect("continuity trace lock");
+        assert_eq!(continuity_commands.len(), 7);
+        for (index, generation) in [0, 1, 2, 3].into_iter().enumerate() {
+            let command_index = if index == 0 { 0 } else { index * 2 };
+            let AcquisitionContinuityCommand::Commit(commit) = &continuity_commands[command_index]
+            else {
+                return Err("expected generation-tagged downstream commit".into());
+            };
+            assert_eq!(commit.continuity_generation, generation);
+            assert_eq!(commit.capture, summary.commits[index].capture);
+        }
+        for (index, cause) in [
+            AcquisitionContinuityInvalidationCause::SequenceDiscontinuity,
+            AcquisitionContinuityInvalidationCause::SequenceReset,
+            AcquisitionContinuityInvalidationCause::DuplicateConflict,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let AcquisitionContinuityCommand::Invalidate(invalidation) =
+                &continuity_commands[index * 2 + 1]
+            else {
+                return Err("expected downstream invalidation barrier".into());
+            };
+            assert_eq!(invalidation.cause, cause);
+            assert_eq!(invalidation.previous_generation, u64::try_from(index)?);
+            assert_eq!(invalidation.next_generation, u64::try_from(index + 1)?);
+            assert!(invalidation.triggering_exposure_event_ordinal > 0);
+            assert!(invalidation.continuity_event_ordinal > 0);
+        }
         assert!(matches!(
             summary.commits[1].sequence,
             SequenceDisposition::Discontinuity {
@@ -2231,6 +2656,65 @@ enabled = false
                 .count(),
             3
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_invalidation_stops_before_later_generation_visibility()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = OwnerFixture::new(4, 2, 64)?;
+        let profile = profile(SeedLinkProtocol::V4)?;
+        let reads = VecDeque::from([
+            Ok(frame(10, b"ten")?),
+            Ok(frame(12, b"twelve")?),
+            Ok(frame(13, b"thirteen")?),
+            Ok(frame(14, b"fourteen")?),
+        ]);
+        let (transport, transport_trace) = ScriptedTransport::new(
+            InjectedAcquisitionTransportKind::InjectedLocalFixture,
+            vec![ConnectStep::Session {
+                descriptor: descriptor(&profile, "continuity-ack-failure-session")?,
+                reads,
+            }],
+        );
+        let (continuity, continuity_trace) = recording_continuity_hub(true)?;
+        let result = fixture
+            .start_with_continuity(
+                "continuity-ack-failure",
+                profile,
+                Box::new(transport),
+                continuity,
+            )?
+            .run(&fixed_clock()?)
+            .await;
+        assert!(matches!(
+            result,
+            Err(InjectedAcquisitionOwnerError::Continuity(
+                AcquisitionContinuityError::ConsumerFailure {
+                    source: AcquisitionContinuityConsumerFailure::AcknowledgementClosed,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(transport_trace.read_calls.load(Ordering::SeqCst), 3);
+        let commands = continuity_trace.lock().expect("continuity trace lock");
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(
+            commands[0],
+            AcquisitionContinuityCommand::Commit(AcquisitionContinuityCommit {
+                continuity_generation: 0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            commands[1],
+            AcquisitionContinuityCommand::Invalidate(AcquisitionContinuityInvalidation {
+                cause: AcquisitionContinuityInvalidationCause::SequenceDiscontinuity,
+                previous_generation: 0,
+                next_generation: 1,
+                ..
+            })
+        ));
         Ok(())
     }
 

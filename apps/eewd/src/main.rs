@@ -210,7 +210,7 @@ fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Res
     );
     if !dry_run {
         anyhow::bail!(
-            "schema-3 reserved_multi_inflight has a Package-B injected acquisition owner, but eewd was given no injected local transport; registered-live/provider transport remains locked behind the later activation gates, and no provider was contacted"
+            "schema-3 reserved_multi_inflight has Package-B/C injected acquisition and acknowledged continuity ownership, but eewd was given no injected local transport or StationXML consumer; registered-live/provider transport remains locked behind the later shutdown/recovery and activation gates, and no provider was contacted"
         );
     }
     Ok(true)
