@@ -57,6 +57,7 @@ mod replay;
 mod response_correction;
 mod rt0_control;
 mod rt0_deletion;
+mod rt0_format_v2_owner;
 mod runtime;
 mod sample_grid;
 mod stationxml_refresh;
@@ -400,6 +401,9 @@ pub use rt0_control::{
 pub use rt0_deletion::{
     MAX_RT0_DELETION_EVIDENCE_OBJECTS, RT0_DELETION_EXECUTOR_IDENTITY, Rt0DeletionExecutionReceipt,
     Rt0DeletionExecutor, Rt0DeletionExecutorError,
+};
+pub use rt0_format_v2_owner::{
+    PreparedRt0FormatV2Owner, Rt0FormatV2OwnerError, prepare_rt0_format_v2_owner,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 pub use sample_grid::{

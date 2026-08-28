@@ -804,6 +804,31 @@ pub struct CaptureFormatV2RecordReceipt {
     pub record_header_sha256: String,
 }
 
+/// Canonical uncompressed frame for one format-2 record.
+///
+/// Incremental owners persist these exact bytes before a closed compressed
+/// chunk exists. Concatenating verified frames in ingress order produces the
+/// uncompressed body consumed by [`prepare_capture_chunk_v2`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncodedCaptureFormatV2RecordFrame {
+    bytes: Vec<u8>,
+    receipt: CaptureFormatV2RecordReceipt,
+}
+
+impl EncodedCaptureFormatV2RecordFrame {
+    /// Exact canonical frame bytes: header length, payload length, header, payload.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Stable identities derived from the exact frame.
+    #[must_use]
+    pub const fn receipt(&self) -> &CaptureFormatV2RecordReceipt {
+        &self.receipt
+    }
+}
+
 /// Stable receipt returned only after chunk and manifest read-back verification.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CaptureFormatV2ChunkReceipt {
@@ -1165,6 +1190,61 @@ impl CaptureFormatV2RunStorageBudget {
     }
 }
 
+/// Encodes one exact record frame using the same canonical bytes embedded in a
+/// closed format-2 chunk.
+pub fn encode_capture_format_v2_record_frame(
+    registration: &CaptureFormatV2Registration,
+    value: &CaptureFormatV2Record,
+) -> Result<EncodedCaptureFormatV2RecordFrame, CaptureError> {
+    validate_record_against_registration(registration, value)?;
+    let record_header = record_header(registration, value)?;
+    let header_bytes = canonical_json(&record_header, "format-2 record header")?;
+    if header_bytes.len() > MAX_CAPTURE_FORMAT_V2_RECORD_HEADER_BYTES {
+        return Err(CaptureError::MalformedLength {
+            reason: "format-2 record header exceeds 4 KiB",
+        });
+    }
+    let header_length =
+        u32::try_from(header_bytes.len()).map_err(|_| CaptureError::MalformedLength {
+            reason: "format-2 record header length does not fit u32",
+        })?;
+    let payload_length = u64::try_from(value.record().payload().len()).map_err(|_| {
+        CaptureError::MalformedLength {
+            reason: "format-2 payload length does not fit u64",
+        }
+    })?;
+    let capacity = RECORD_FRAME_PREFIX_BYTES
+        .checked_add(header_bytes.len())
+        .and_then(|length| length.checked_add(value.record().payload().len()))
+        .ok_or(CaptureError::MalformedLength {
+            reason: "format-2 record frame length overflowed",
+        })?;
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(&header_length.to_be_bytes());
+    bytes.extend_from_slice(&payload_length.to_be_bytes());
+    bytes.extend_from_slice(&header_bytes);
+    bytes.extend_from_slice(value.record().payload());
+    if bytes.len()
+        > MAX_CAPTURE_FORMAT_V2_PAYLOAD_BYTES
+            + MAX_CAPTURE_FORMAT_V2_RECORD_HEADER_BYTES
+            + RECORD_FRAME_PREFIX_BYTES
+    {
+        return Err(CaptureError::MalformedLength {
+            reason: "format-2 record frame exceeds its bound",
+        });
+    }
+    Ok(EncodedCaptureFormatV2RecordFrame {
+        bytes,
+        receipt: CaptureFormatV2RecordReceipt {
+            ingress_ordinal: value.ingress_ordinal(),
+            record_id: record_header.record_id,
+            payload_sha256: record_header.payload_sha256,
+            payload_size_bytes: payload_length,
+            record_header_sha256: sha256(&header_bytes).to_hex(),
+        },
+    })
+}
+
 /// Encodes a complete, closed, bounded format-2 chunk and canonical manifest.
 pub fn prepare_capture_chunk_v2(
     registration: &CaptureFormatV2Registration,
@@ -1186,7 +1266,6 @@ pub fn prepare_capture_chunk_v2(
     let mut original_payload_bytes = 0_u64;
     let first_ingress_ordinal = records[0].ingress_ordinal();
     for (index, value) in records.iter().enumerate() {
-        validate_record_against_registration(registration, value)?;
         let expected_ordinal = first_ingress_ordinal
             .checked_add(
                 u64::try_from(index).map_err(|_| CaptureError::MalformedLength {
@@ -1201,13 +1280,11 @@ pub fn prepare_capture_chunk_v2(
             expected_ordinal,
             value.ingress_ordinal(),
         )?;
+        let encoded = encode_capture_format_v2_record_frame(registration, value)?;
+        let receipt = encoded.receipt();
         original_payload_bytes = checked_add(
             original_payload_bytes,
-            u64::try_from(value.record().payload().len()).map_err(|_| {
-                CaptureError::MalformedLength {
-                    reason: "format-2 payload length does not fit u64",
-                }
-            })?,
+            receipt.payload_size_bytes,
             "format-2 original payload bytes",
         )?;
         if original_payload_bytes
@@ -1218,35 +1295,12 @@ pub fn prepare_capture_chunk_v2(
             });
         }
 
-        let record_header = record_header(registration, value)?;
-        register_record_identity(
-            &mut identities,
-            &record_header.record_id,
-            &record_header.payload_sha256,
-        )?;
-        let header_bytes = canonical_json(&record_header, "format-2 record header")?;
-        if header_bytes.len() > MAX_CAPTURE_FORMAT_V2_RECORD_HEADER_BYTES {
-            return Err(CaptureError::MalformedLength {
-                reason: "format-2 record header exceeds 4 KiB",
-            });
-        }
+        register_record_identity(&mut identities, &receipt.record_id, &receipt.payload_sha256)?;
         let frame_offset_bytes =
             u64::try_from(body.len()).map_err(|_| CaptureError::MalformedLength {
                 reason: "format-2 frame offset does not fit u64",
             })?;
-        let header_length =
-            u32::try_from(header_bytes.len()).map_err(|_| CaptureError::MalformedLength {
-                reason: "format-2 record header length does not fit u32",
-            })?;
-        let payload_length = u64::try_from(value.record().payload().len()).map_err(|_| {
-            CaptureError::MalformedLength {
-                reason: "format-2 payload length does not fit u64",
-            }
-        })?;
-        body.extend_from_slice(&header_length.to_be_bytes());
-        body.extend_from_slice(&payload_length.to_be_bytes());
-        body.extend_from_slice(&header_bytes);
-        body.extend_from_slice(value.record().payload());
+        body.extend_from_slice(encoded.bytes());
         if body.len() > MAX_CAPTURE_FORMAT_V2_UNCOMPRESSED_BODY_BYTES {
             return Err(CaptureError::MalformedLength {
                 reason: "format-2 uncompressed chunk body exceeds its bound",
@@ -1262,10 +1316,10 @@ pub fn prepare_capture_chunk_v2(
             })?;
         entries.push(ManifestRecordV2 {
             ingress_ordinal: value.ingress_ordinal(),
-            record_id: record_header.record_id,
-            payload_sha256: record_header.payload_sha256,
-            payload_size_bytes: payload_length,
-            record_header_sha256: sha256(&header_bytes).to_hex(),
+            record_id: receipt.record_id.clone(),
+            payload_sha256: receipt.payload_sha256.clone(),
+            payload_size_bytes: receipt.payload_size_bytes,
+            record_header_sha256: receipt.record_header_sha256.clone(),
             frame_offset_bytes,
             frame_size_bytes,
         });
@@ -1973,6 +2027,81 @@ fn registration_from_header(
         &header.run_id_sha256,
     )?;
     Ok(registration)
+}
+
+/// Decodes and strictly verifies one canonical uncompressed record frame.
+///
+/// This is the incremental counterpart to
+/// [`encode_capture_format_v2_record_frame`]. It accepts exactly one frame and
+/// rejects trailing bytes, registration drift, or an unexpected ingress
+/// ordinal.
+pub fn decode_capture_format_v2_record_frame(
+    registration: &CaptureFormatV2Registration,
+    expected_ingress_ordinal: u64,
+    bytes: &[u8],
+) -> Result<(CaptureFormatV2Record, CaptureFormatV2RecordReceipt), CaptureError> {
+    if expected_ingress_ordinal == 0 {
+        return invalid_v2(
+            "record.ingress_ordinal",
+            "expected ingress ordinal must be nonzero",
+        );
+    }
+    if bytes.len()
+        > MAX_CAPTURE_FORMAT_V2_PAYLOAD_BYTES
+            + MAX_CAPTURE_FORMAT_V2_RECORD_HEADER_BYTES
+            + RECORD_FRAME_PREFIX_BYTES
+    {
+        return Err(CaptureError::MalformedLength {
+            reason: "format-2 record frame exceeds its bound",
+        });
+    }
+    let synthetic_header = ChunkHeaderV2 {
+        schema_version: CAPTURE_CHUNK_SCHEMA_V2.to_owned(),
+        capture_format_version: CAPTURE_FORMAT_V2_VERSION,
+        reader_schema: CAPTURE_READER_SCHEMA_V2.to_owned(),
+        compression_profile: CAPTURE_COMPRESSION_PROFILE_V2.to_owned(),
+        compression_level: COMPRESSION_LEVEL,
+        preset_dictionary: false,
+        concatenated_members: false,
+        run_id: registration.run_id.clone(),
+        run_id_sha256: registration.run_id_sha256.clone(),
+        execution_context: StoredExecutionContextV2::from_context(&registration.execution_context),
+        provider: registration.provider.as_str().to_owned(),
+        endpoint: registration.endpoint.as_str().to_owned(),
+        clock_profile_sha256: registration.clock_profile_sha256.clone(),
+        parser_profile_sha256: registration.parser_profile_sha256.clone(),
+        chunk_ordinal: 1,
+        first_ingress_ordinal: expected_ingress_ordinal,
+        last_ingress_ordinal: expected_ingress_ordinal,
+        record_count: 1,
+        original_payload_bytes: 0,
+        uncompressed_body_bytes: u64::try_from(bytes.len()).map_err(|_| {
+            CaptureError::MalformedLength {
+                reason: "format-2 record frame length does not fit u64",
+            }
+        })?,
+        compressed_body_bytes: 0,
+        uncompressed_body_sha256: sha256(bytes).to_hex(),
+        claims: ClaimLimitsV2::conservative(),
+    };
+    let (mut records, mut summaries, _original_payload_bytes) =
+        decode_record_frames(registration, &synthetic_header, bytes)?;
+    let record = records.pop().ok_or(CaptureError::MalformedLength {
+        reason: "format-2 record frame decoded no record",
+    })?;
+    let summary = summaries.pop().ok_or(CaptureError::MalformedLength {
+        reason: "format-2 record frame decoded no receipt",
+    })?;
+    Ok((
+        record,
+        CaptureFormatV2RecordReceipt {
+            ingress_ordinal: summary.ingress_ordinal,
+            record_id: summary.record_id,
+            payload_sha256: summary.payload_sha256,
+            payload_size_bytes: summary.payload_size_bytes,
+            record_header_sha256: summary.record_header_sha256,
+        },
+    ))
 }
 
 fn decode_record_frames(

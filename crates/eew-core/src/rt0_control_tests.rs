@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     RT0_DELETION_EXECUTOR_IDENTITY, RawCaptureActivation, Rt0DeletionExecutor,
-    Rt0DeletionExecutorError, verify_raw_capture_activation_bytes,
+    Rt0DeletionExecutorError, prepare_rt0_format_v2_owner, verify_raw_capture_activation_bytes,
 };
 
 fn hash(byte: char) -> String {
@@ -1955,5 +1955,113 @@ fn immutable_writer_uses_registered_roots_no_clobber_and_readback()
     assert_eq!(retention.list_file_names()?.len(), 3);
     assert!(raw.list_file_names()?.is_empty());
     assert!(ledger.list_file_names()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rt0_format2_owner_consumes_exact_authority_without_constructing_a_provider()
+-> Result<(), Box<dyn std::error::Error>> {
+    let raw_dir = TempDir::new()?;
+    let ledger_dir = TempDir::new()?;
+    let output_dir = TempDir::new()?;
+    let retention_dir = TempDir::new()?;
+    let raw = Arc::new(FilesystemCaptureStorage::new(raw_dir.path())?);
+    let ledger = Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?);
+    let output = Arc::new(FilesystemCaptureStorage::new(output_dir.path())?);
+    let retention = Arc::new(FilesystemCaptureStorage::new(retention_dir.path())?);
+
+    let mut activation_record = activation_record()?;
+    activation_record.limits.maximum_records = POLICY_RECORDS;
+    activation_record.limits.maximum_original_payload_bytes = POLICY_ORIGINAL_BYTES;
+    activation_record.limits.maximum_finalized_bytes = POLICY_FINALIZED_BYTES;
+    activation_record.limits.maximum_temporary_bytes = POLICY_TEMPORARY_BYTES;
+    activation_record.limits.maximum_file_count = POLICY_FILE_COUNT;
+    activation_record.limits.maximum_staging_bytes = POLICY_STAGING_BYTES;
+    activation_record.limits.warning_free_bytes = POLICY_WARNING_FREE_BYTES;
+    activation_record.limits.stop_free_bytes = POLICY_STOP_FREE_BYTES;
+    activation_record.limits.reserved_operator_bytes = POLICY_OPERATOR_RESERVE_BYTES;
+    activation_record.limits.available_bytes = POLICY_REQUIRED_AVAILABLE_BYTES;
+    activation_record.host.available_bytes = POLICY_REQUIRED_AVAILABLE_BYTES;
+    activation_record.host.capture_root_identity_sha256 = raw
+        .storage_identity()
+        .ok_or("raw identity absent")?
+        .registration_sha256()
+        .to_hex();
+    activation_record.host.ledger_root_identity_sha256 = ledger
+        .storage_identity()
+        .ok_or("ledger identity absent")?
+        .registration_sha256()
+        .to_hex();
+    activation_record.operations.output_root_identity_sha256 = output
+        .storage_identity()
+        .ok_or("output identity absent")?
+        .registration_sha256()
+        .to_hex();
+    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
+    let mut control_record = control_record(&activation);
+    control_record.retention_root_identity_sha256 = retention
+        .storage_identity()
+        .ok_or("retention identity absent")?
+        .registration_sha256()
+        .to_hex();
+    let control = prepare_rt0_control_registration(control_record, &activation)?;
+    let storage_roots = Rt0StorageRootIdentities::new(
+        raw.storage_identity().ok_or("raw identity absent")?,
+        ledger.storage_identity().ok_or("ledger identity absent")?,
+        output.storage_identity().ok_or("output identity absent")?,
+        retention
+            .storage_identity()
+            .ok_or("retention identity absent")?,
+    )?;
+    let authority = prepare_rt0_precontact_authority(
+        activation.clone(),
+        control.clone(),
+        runtime_binding(&activation, &control),
+        storage_roots,
+    )?;
+    let duplicate_authority = prepare_rt0_precontact_authority(
+        activation,
+        control,
+        runtime_binding(authority.activation(), authority.control()),
+        storage_roots,
+    )?;
+
+    let prepared = prepare_rt0_format_v2_owner(
+        authority,
+        raw.clone(),
+        raw.clone(),
+        raw.clone(),
+        ledger.clone(),
+    )?;
+    assert!(!prepared.provider_contacted());
+    assert_eq!(prepared.limits().maximum_chunks(), 24);
+    let mut owner = prepared.begin_registered_live_boundary(1_000_000)?;
+    assert!(
+        owner
+            .registration()
+            .capture()
+            .execution_context()
+            .provider_contacted()
+    );
+    assert_eq!(
+        owner.registration().capture().endpoint().as_str(),
+        "seedlink3+plaintext://rtserve.resif.fr:18000"
+    );
+    assert!(raw.list_file_names()?.is_empty());
+    assert_eq!(ledger.list_file_names()?.len(), 1);
+
+    let duplicate = prepare_rt0_format_v2_owner(
+        duplicate_authority,
+        raw.clone(),
+        raw.clone(),
+        raw.clone(),
+        ledger.clone(),
+    )?;
+    assert!(duplicate.begin_registered_live_boundary(1_000_001).is_err());
+    let finalization = owner.finalize_normal(1_000_002)?;
+    assert!(finalization.provider_contacted);
+    assert_eq!(finalization.record_count, 0);
+    assert!(raw.list_file_names()?.is_empty());
+    assert_eq!(ledger.list_file_names()?.len(), 2);
     Ok(())
 }

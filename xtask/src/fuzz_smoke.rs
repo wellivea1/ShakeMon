@@ -136,14 +136,17 @@ const CAPTURE_MANIFEST_CORPUS_FILES: [&str; 8] = [
     "unsupported-manifest-version",
     "valid-manifest",
 ];
-const CAPTURE_V2_CORPUS_FILES: [&str; 7] = [
+const CAPTURE_V2_CORPUS_FILES: [&str; 10] = [
     "empty-input",
     "fixed-prefix-only",
+    "fixed-provisional-prefix",
     "invalid-magic",
     "malformed-manifest",
     "manifest-over-limit",
     "uncompressed-over-limit",
     "valid-fixture",
+    "valid-owner",
+    "valid-owner-start",
 ];
 const CAPTURE_RUN_LEDGER_CORPUS_FILES: [&str; 12] = [
     "empty-input",

@@ -10,6 +10,7 @@ mod budget;
 mod envelope;
 mod error;
 mod format_v2;
+mod format_v2_owner;
 mod manifest;
 mod run_ledger;
 mod run_ledger_v2;
@@ -48,16 +49,31 @@ pub use format_v2::{
     CaptureFormatV2RecordReceipt, CaptureFormatV2Registration, CaptureFormatV2RunStorageBudget,
     CaptureFormatV2Writer, CaptureGapLossDispositionV2, CaptureParserDispositionV2,
     CaptureResumeDispositionV2, CaptureResumeObservationV2, CaptureSequenceDispositionV2,
-    CaptureTransportObservationV2, DecodedCaptureChunkV2, MAX_CAPTURE_FORMAT_V2_CHUNK_BYTES,
-    MAX_CAPTURE_FORMAT_V2_CHUNK_HEADER_BYTES, MAX_CAPTURE_FORMAT_V2_COMPRESSED_BODY_BYTES,
-    MAX_CAPTURE_FORMAT_V2_MANIFEST_BYTES, MAX_CAPTURE_FORMAT_V2_ORIGINAL_BYTES_PER_CHUNK,
-    MAX_CAPTURE_FORMAT_V2_PAYLOAD_BYTES, MAX_CAPTURE_FORMAT_V2_RECORD_HEADER_BYTES,
-    MAX_CAPTURE_FORMAT_V2_RECORDS_PER_CHUNK, MAX_CAPTURE_FORMAT_V2_RUN_ORIGINAL_BYTES,
-    MAX_CAPTURE_FORMAT_V2_RUN_RECORDS, MAX_CAPTURE_FORMAT_V2_UNCOMPRESSED_BODY_BYTES,
-    PreparedCaptureChunkV2, VerifiedCaptureChunkV2, VerifiedCaptureVersioned,
-    decode_capture_chunk_v2, prepare_capture_chunk_v2, verify_capture_directory_versioned_bounded,
-    verify_capture_manifest_bytes_versioned, verify_capture_manifest_file_versioned,
-    verify_capture_manifest_v2_bytes, verify_capture_manifest_v2_file,
+    CaptureTransportObservationV2, DecodedCaptureChunkV2, EncodedCaptureFormatV2RecordFrame,
+    MAX_CAPTURE_FORMAT_V2_CHUNK_BYTES, MAX_CAPTURE_FORMAT_V2_CHUNK_HEADER_BYTES,
+    MAX_CAPTURE_FORMAT_V2_COMPRESSED_BODY_BYTES, MAX_CAPTURE_FORMAT_V2_MANIFEST_BYTES,
+    MAX_CAPTURE_FORMAT_V2_ORIGINAL_BYTES_PER_CHUNK, MAX_CAPTURE_FORMAT_V2_PAYLOAD_BYTES,
+    MAX_CAPTURE_FORMAT_V2_RECORD_HEADER_BYTES, MAX_CAPTURE_FORMAT_V2_RECORDS_PER_CHUNK,
+    MAX_CAPTURE_FORMAT_V2_RUN_ORIGINAL_BYTES, MAX_CAPTURE_FORMAT_V2_RUN_RECORDS,
+    MAX_CAPTURE_FORMAT_V2_UNCOMPRESSED_BODY_BYTES, PreparedCaptureChunkV2, VerifiedCaptureChunkV2,
+    VerifiedCaptureVersioned, decode_capture_chunk_v2, decode_capture_format_v2_record_frame,
+    encode_capture_format_v2_record_frame, prepare_capture_chunk_v2,
+    verify_capture_directory_versioned_bounded, verify_capture_manifest_bytes_versioned,
+    verify_capture_manifest_file_versioned, verify_capture_manifest_v2_bytes,
+    verify_capture_manifest_v2_file,
+};
+pub use format_v2_owner::{
+    CAPTURE_FORMAT_V2_OWNER_CHUNK_COMMIT_SCHEMA, CAPTURE_FORMAT_V2_OWNER_FINAL_SCHEMA,
+    CAPTURE_FORMAT_V2_OWNER_INSPECTION_SCHEMA, CAPTURE_FORMAT_V2_OWNER_START_SCHEMA,
+    CAPTURE_FORMAT_V2_PROVISIONAL_SCHEMA, CaptureFormatV2AcquisitionCommit,
+    CaptureFormatV2AdmissionOutcome, CaptureFormatV2FlushReason, CaptureFormatV2IncrementalOwner,
+    CaptureFormatV2OwnerError, CaptureFormatV2OwnerFinalization, CaptureFormatV2OwnerInspection,
+    CaptureFormatV2OwnerInspectionStatus, CaptureFormatV2OwnerLedgerReceipt,
+    CaptureFormatV2OwnerLimits, CaptureFormatV2OwnerObjectKind, CaptureFormatV2OwnerRegistration,
+    CaptureFormatV2ProvisionalInspection, CaptureFormatV2ProvisionalReceipt,
+    CaptureFormatV2ProvisionalStatus, CaptureFormatV2StagingAppend, CaptureFormatV2StagingObject,
+    CaptureFormatV2StagingStorage, inspect_capture_format_v2_owner,
+    inspect_capture_format_v2_provisional_bytes, verify_capture_format_v2_owner_object_bytes,
 };
 pub use manifest::{
     CaptureFormatV1ObjectPlan, CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION,
