@@ -4,6 +4,7 @@
 //! capability exists in this crate.
 
 mod acquisition;
+mod acquisition_application;
 mod acquisition_continuity;
 mod archive_ingest;
 mod archive_replay;
@@ -64,14 +65,26 @@ pub use acquisition::{
     SeedLinkCaptureRunSafety, SeedLinkCaptureSummary, SeedLinkCaptureTermination,
     WaveformObservation, run_seedlink_capture,
 };
+pub use acquisition_application::{
+    ACQUISITION_APPLICATION_DIAGNOSTIC_SCHEMA, ACQUISITION_APPLICATION_RESTART_INSPECTION_SCHEMA,
+    ACQUISITION_APPLICATION_RESULT_SCHEMA, AcquisitionApplicationDiagnostic,
+    AcquisitionApplicationDiagnosticReceipt, AcquisitionApplicationError,
+    AcquisitionApplicationFailureCategory, AcquisitionApplicationFinalStatus,
+    AcquisitionApplicationFinalizationSteps, AcquisitionApplicationInspectionFailure,
+    AcquisitionApplicationRestartDisposition, AcquisitionApplicationRestartInspection,
+    AcquisitionApplicationResult, InjectedAcquisitionApplicationOwner,
+    MAX_ACQUISITION_APPLICATION_DIAGNOSTIC_BYTES, inspect_acquisition_application_restart,
+    verify_acquisition_application_diagnostic_bytes,
+};
 pub use acquisition_continuity::{
     ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_SCHEMA, ACQUISITION_CONTINUITY_COMMIT_SCHEMA,
-    ACQUISITION_CONTINUITY_HUB_SUMMARY_SCHEMA, ACQUISITION_CONTINUITY_INVALIDATION_SCHEMA,
+    ACQUISITION_CONTINUITY_FINALIZATION_SCHEMA, ACQUISITION_CONTINUITY_HUB_SUMMARY_SCHEMA,
+    ACQUISITION_CONTINUITY_HUB_SUMMARY_SCHEMA_V1, ACQUISITION_CONTINUITY_INVALIDATION_SCHEMA,
     AcquisitionContinuityAcknowledgement, AcquisitionContinuityAcknowledgementOutcome,
     AcquisitionContinuityCommand, AcquisitionContinuityCommit, AcquisitionContinuityConsumer,
     AcquisitionContinuityConsumerFailure, AcquisitionContinuityConsumerKind,
-    AcquisitionContinuityError, AcquisitionContinuityFuture, AcquisitionContinuityHub,
-    AcquisitionContinuityHubSummary, AcquisitionContinuityInvalidation,
+    AcquisitionContinuityError, AcquisitionContinuityFinalization, AcquisitionContinuityFuture,
+    AcquisitionContinuityHub, AcquisitionContinuityHubSummary, AcquisitionContinuityInvalidation,
     AcquisitionContinuityInvalidationCause,
     MAX_ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_TIMEOUT_MILLIS,
     MAX_ACQUISITION_CONTINUITY_CONSUMERS,
@@ -119,8 +132,10 @@ pub use capture_run::{
     CaptureStorageObservation, preflight_capture_run,
 };
 pub use capture_storage_topology::{
-    CAPTURE_STORAGE_TOPOLOGY_SCHEMA, CaptureStorageTopologyDisposition,
-    CaptureStorageTopologyError, PreparedCaptureStorageTopology, prepare_capture_storage_topology,
+    CAPTURE_STORAGE_TOPOLOGY_SCHEMA, CAPTURE_STORAGE_TOPOLOGY_SCHEMA_V1,
+    CaptureStorageTopologyDisposition, CaptureStorageTopologyError,
+    InspectedCaptureStorageTopology, PreparedCaptureStorageTopology,
+    inspect_capture_storage_topology, prepare_capture_storage_topology,
 };
 pub use capture_tee::{
     CAPTURE_TEE_ADMISSION_SCHEMA, CAPTURE_TEE_COMPLETION_SCHEMA, CAPTURE_TEE_SHUTDOWN_SCHEMA,
@@ -199,12 +214,12 @@ pub use components::{
     SampleContinuity, SessionContinuity, classify_component_orientation,
 };
 pub use config::{
-    ACQUISITION_EXPOSURE_CHILD_IDENTITY, AppConfig, CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError,
-    ConfigValidationContext, MAX_CHANNEL_CAPACITY, MAX_CONFIGURATION_BYTES,
-    MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode, ValidatedCaptureIntegration,
-    ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology, ValidatedConfig,
-    ValidatedLiveStationXmlActivation, ValidatedProvider, ValidatedReservedMultiInflightCapture,
-    ValidatedSeedLinkProvider, find_repository_root,
+    ACQUISITION_EXPOSURE_CHILD_IDENTITY, APPLICATION_DIAGNOSTICS_CHILD_IDENTITY, AppConfig,
+    CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
+    MAX_CONFIGURATION_BYTES, MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode,
+    ValidatedCaptureIntegration, ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology,
+    ValidatedConfig, ValidatedLiveStationXmlActivation, ValidatedProvider,
+    ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider, find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,
@@ -271,12 +286,12 @@ pub use health_aggregation::{
 };
 pub use injected_acquisition_owner::{
     INJECTED_ACQUISITION_COMMIT_SCHEMA, INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA,
-    INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA_V1, InjectedAcquisitionCommit,
-    InjectedAcquisitionConnectOutcome, InjectedAcquisitionConnectionRequest,
-    InjectedAcquisitionFrame, InjectedAcquisitionFuture, InjectedAcquisitionOwner,
-    InjectedAcquisitionOwnerError, InjectedAcquisitionOwnerSummary, InjectedAcquisitionProfile,
-    InjectedAcquisitionReadOutcome, InjectedAcquisitionRejectedFrame, InjectedAcquisitionSession,
-    InjectedAcquisitionSessionDescriptor, InjectedAcquisitionTransport,
+    INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA_V1, INJECTED_ACQUISITION_OWNER_SUMMARY_SCHEMA_V2,
+    InjectedAcquisitionCommit, InjectedAcquisitionConnectOutcome,
+    InjectedAcquisitionConnectionRequest, InjectedAcquisitionFrame, InjectedAcquisitionFuture,
+    InjectedAcquisitionOwner, InjectedAcquisitionOwnerError, InjectedAcquisitionOwnerSummary,
+    InjectedAcquisitionProfile, InjectedAcquisitionReadOutcome, InjectedAcquisitionRejectedFrame,
+    InjectedAcquisitionSession, InjectedAcquisitionSessionDescriptor, InjectedAcquisitionTransport,
     InjectedAcquisitionTransportFailure, InjectedAcquisitionTransportKind,
 };
 pub use live_stationxml::{

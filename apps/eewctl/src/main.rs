@@ -15,6 +15,7 @@ use eew_capture::{
     verify_capture_directory_bounded,
 };
 use eew_core::{
+    AcquisitionApplicationInspectionFailure, AcquisitionApplicationRestartDisposition,
     CanonicalOrientationAnalyzer, CanonicalOrientationComponentWindowSummary,
     CanonicalOrientationConfig, CanonicalOrientationStatistics, CausalPassbandAnalyzer,
     CausalPassbandComponentWindowSummary, CausalPassbandConfig, CausalPassbandStatistics,
@@ -31,9 +32,10 @@ use eew_core::{
     StationProviderHealthAggregationSnapshot, StationProviderHealthAggregationStatistics,
     ValidatedConfig, WaveformHealthAnalyzer, WaveformHealthConfig, WaveformHealthStatistics,
     WaveformNormalizationSummary, build_groundwork_runtime, find_repository_root,
-    normalize_verified_seedlink_capture, plan_capture_replay, prepare_capture_storage_topology,
-    read_replay_fault_plan_file, run_doctor, run_fixture_capture, run_fixture_verify,
-    verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
+    inspect_acquisition_application_restart, normalize_verified_seedlink_capture,
+    plan_capture_replay, prepare_capture_storage_topology, read_replay_fault_plan_file, run_doctor,
+    run_fixture_capture, run_fixture_verify, verify_canonical_input_ledger_file_against_capture,
+    write_canonical_input_ledger_file,
 };
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -134,6 +136,8 @@ enum ProviderCommand {
         #[arg(long)]
         capture_dir: Option<PathBuf>,
     },
+    /// Classify one schema-3 application run without mutation or provider contact.
+    Inspect,
 }
 
 #[derive(Debug, Subcommand)]
@@ -657,6 +661,33 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 )
             })?;
             Ok(CommandStatus::Success)
+        }
+        Command::Provider {
+            command: ProviderCommand::Inspect,
+        } => {
+            let config = ValidatedConfig::load(&cli.config, &context)?;
+            let reserved = config.reserved_multi_inflight().context(
+                "provider inspection requires configuration schema 3 reserved_multi_inflight",
+            )?;
+            let inspection = inspect_acquisition_application_restart(reserved);
+            write_output(cli.json, &inspection, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; schema-3 application restart disposition {:?}; failure {:?}; mutation performed: {}; provider contacted: {}; no warning capability",
+                    inspection.disposition,
+                    inspection.failure,
+                    inspection.mutation_performed,
+                    inspection.provider_contacted
+                )
+            })?;
+            Ok(
+                if inspection.disposition
+                    == AcquisitionApplicationRestartDisposition::CleanFinalizedRun
+                {
+                    CommandStatus::Success
+                } else {
+                    CommandStatus::Failure
+                },
+            )
         }
         Command::Waveform {
             command:
@@ -1562,9 +1593,21 @@ fn prepare_provider_capture_boundary(config: &ValidatedConfig) -> Result<Command
     let reserved = config.reserved_multi_inflight().context(
         "provider capture requires configuration schema 3 reserved_multi_inflight; schemas 1 and 2 remain readable only with provider execution disabled",
     )?;
+    let inspection = inspect_acquisition_application_restart(reserved);
+    if !matches!(
+        inspection.failure,
+        Some(AcquisitionApplicationInspectionFailure::TopologyMissing)
+            | Some(AcquisitionApplicationInspectionFailure::EmptyTopology)
+    ) {
+        anyhow::bail!(
+            "schema-3 application restart disposition is {:?} with failure {:?}; capture refuses to mutate, recover, or replace existing state, and no provider was contacted",
+            inspection.disposition,
+            inspection.failure
+        );
+    }
     let topology = prepare_capture_storage_topology(reserved.storage_topology())?;
     anyhow::bail!(
-        "schema-3 storage topology is {:?}; the Package-B/C owner accepts injected local transport and acknowledged continuity consumers only, while registered-live provider capture remains locked behind the later shutdown/recovery and activation gates; no provider was contacted",
+        "schema-3 storage topology is {:?}; the Package-D application owner accepts injected local transport, drains acknowledged continuity consumers, and persists a final diagnostic, while registered-live provider capture remains locked behind the separate Package-E activation gates; no provider was contacted",
         topology.disposition()
     )
 }
@@ -1703,6 +1746,22 @@ mod tests {
         assert!(topology.raw_capture_root().is_dir());
         assert!(topology.capture_run_ledger_root().is_dir());
         assert!(topology.acquisition_exposure_root().is_dir());
+        assert!(topology.application_diagnostics_root().is_dir());
+        let inspection = inspect_acquisition_application_restart(
+            config
+                .reserved_multi_inflight()
+                .context("missing schema-3 contract")?,
+        );
+        assert_eq!(
+            inspection.disposition,
+            AcquisitionApplicationRestartDisposition::UnknownOrUnregisteredRun
+        );
+        assert_eq!(
+            inspection.failure,
+            Some(AcquisitionApplicationInspectionFailure::EmptyTopology)
+        );
+        assert!(!inspection.mutation_performed);
+        assert!(!inspection.provider_contacted);
         let error = apply_override(config, None, &context)
             .expect_err("schema 3 must not reach any legacy capture consumer");
         assert!(error.to_string().contains("old serial path"));

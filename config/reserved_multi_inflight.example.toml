@@ -40,6 +40,8 @@ maximum_exposure_events = 2048
 maximum_exposure_object_bytes = 65536
 capture_run_ledger_child_identity = "capture-run-ledger-v2"
 acquisition_exposure_child_identity = "acquisition-exposure-v1"
+# Package D derives the third fixed child identity, application-diagnostics-v1,
+# without changing the released schema-3 configuration byte contract.
 execution_mode = "injected_local_fixture"
 evidence_class = "component_only"
 

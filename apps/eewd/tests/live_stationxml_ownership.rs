@@ -10,11 +10,11 @@ use eew_capture::{
 };
 use eew_core::{
     AcquisitionContinuityCommand, AcquisitionContinuityCommit, AcquisitionContinuityConsumer,
-    AcquisitionContinuityConsumerFailure, AcquisitionContinuityInvalidation,
-    AcquisitionContinuityInvalidationCause, Clock, FilesystemStationXmlStore, GroundworkPipeline,
-    LiveStationXmlAttemptTransport, LiveStationXmlRefreshController, LiveStationXmlRetrievalLimits,
-    LiveStationXmlRetrievalProfile, LiveStationXmlTransportKind, ManualClock,
-    StationXmlStoreLimits,
+    AcquisitionContinuityConsumerFailure, AcquisitionContinuityFinalization,
+    AcquisitionContinuityInvalidation, AcquisitionContinuityInvalidationCause, Clock,
+    FilesystemStationXmlStore, GroundworkPipeline, LiveStationXmlAttemptTransport,
+    LiveStationXmlRefreshController, LiveStationXmlRetrievalLimits, LiveStationXmlRetrievalProfile,
+    LiveStationXmlTransportKind, ManualClock, StationXmlStoreLimits,
 };
 use eew_domain::{
     ContentHash, DurationNanos, EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId,
@@ -937,6 +937,57 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
     );
     let _health = pipeline.shutdown().await?;
     assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn application_finalization_command_drains_worker_before_acknowledgement()
+-> Result<(), Box<dyn Error>> {
+    let capture_directory = TempDir::new()?;
+    let metadata_directory = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(capture_directory.path())?);
+    let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8_192)?;
+    let receipts = [
+        capture(&pipeline.client(), 60).await?,
+        capture(&pipeline.client(), 61).await?,
+    ];
+    let clock = clock()?;
+    let mut owner = LiveStationXmlDaemonOwner::start_injected(
+        LiveStationXmlDaemonConfig::new(SeedLinkProtocol::V4, 2)?,
+        controller(metadata_directory.path(), "registry-session-finalization")?,
+        storage.clone(),
+    );
+    let mut transport =
+        LocalTransport::new(clock.clone(), [ScriptedAttempt::StationXml("2".to_owned())]);
+    let _refresh = owner.refresh_injected(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("retrieval-finalization-1")?,
+    )?;
+    for (index, receipt) in receipts.iter().enumerate() {
+        let command = AcquisitionContinuityCommand::Commit(AcquisitionContinuityCommit::new(
+            0,
+            receipt.clone(),
+            u64::try_from(index + 1)?,
+            u64::try_from(index + 10)?,
+            clock.now()?,
+        )?);
+        let acknowledgement = owner.apply(command.clone()).await?;
+        assert_eq!(acknowledgement.command, command);
+    }
+    let finalization = AcquisitionContinuityCommand::Finalize(
+        AcquisitionContinuityFinalization::new(0, 2, 0, clock.now()?)?,
+    );
+    let acknowledgement = owner.apply(finalization.clone()).await?;
+    assert_eq!(acknowledgement.command, finalization);
+    let summary = owner.summary()?;
+    assert_eq!(summary.normalization_jobs_queued, 2);
+    assert_eq!(summary.normalization_jobs_processed, 2);
+    assert_eq!(summary.normalized_records, 2);
+    let shutdown = owner.shutdown().await?;
+    assert_eq!(shutdown, summary);
+    let _health = pipeline.shutdown().await?;
+    assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 2);
     Ok(())
 }
 

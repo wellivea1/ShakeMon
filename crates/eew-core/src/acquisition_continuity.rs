@@ -18,10 +18,14 @@ use crate::ClockReading;
 pub const ACQUISITION_CONTINUITY_COMMIT_SCHEMA: &str = "eew.acquisition-continuity.commit/1";
 pub const ACQUISITION_CONTINUITY_INVALIDATION_SCHEMA: &str =
     "eew.acquisition-continuity.invalidation/1";
+pub const ACQUISITION_CONTINUITY_FINALIZATION_SCHEMA: &str =
+    "eew.acquisition-continuity.finalization/1";
 pub const ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_SCHEMA: &str =
     "eew.acquisition-continuity.acknowledgement/1";
-pub const ACQUISITION_CONTINUITY_HUB_SUMMARY_SCHEMA: &str =
+pub const ACQUISITION_CONTINUITY_HUB_SUMMARY_SCHEMA_V1: &str =
     "eew.acquisition-continuity.hub-summary/1";
+pub const ACQUISITION_CONTINUITY_HUB_SUMMARY_SCHEMA: &str =
+    "eew.acquisition-continuity.hub-summary/2";
 pub const MAX_ACQUISITION_CONTINUITY_CONSUMERS: usize = 8;
 pub const MIN_ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_TIMEOUT_MILLIS: u64 = 1;
 pub const MAX_ACQUISITION_CONTINUITY_ACKNOWLEDGEMENT_TIMEOUT_MILLIS: u64 = 300_000;
@@ -144,11 +148,42 @@ impl AcquisitionContinuityInvalidation {
     }
 }
 
+/// Final downstream drain boundary after capture/raw/ledger final verification.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AcquisitionContinuityFinalization {
+    pub schema_version: &'static str,
+    pub continuity_generation: u64,
+    pub committed_records_acknowledged: u64,
+    pub invalidations_acknowledged: u64,
+    pub effective_time: ClockReading,
+}
+
+impl AcquisitionContinuityFinalization {
+    pub fn new(
+        continuity_generation: u64,
+        committed_records_acknowledged: u64,
+        invalidations_acknowledged: u64,
+        effective_time: ClockReading,
+    ) -> Result<Self, AcquisitionContinuityError> {
+        if continuity_generation != invalidations_acknowledged {
+            return Err(AcquisitionContinuityError::FinalizationMismatch);
+        }
+        Ok(Self {
+            schema_version: ACQUISITION_CONTINUITY_FINALIZATION_SCHEMA,
+            continuity_generation,
+            committed_records_acknowledged,
+            invalidations_acknowledged,
+            effective_time,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum AcquisitionContinuityCommand {
     Commit(AcquisitionContinuityCommit),
     Invalidate(AcquisitionContinuityInvalidation),
+    Finalize(AcquisitionContinuityFinalization),
 }
 
 impl AcquisitionContinuityCommand {
@@ -157,6 +192,7 @@ impl AcquisitionContinuityCommand {
         match self {
             Self::Commit(commit) => commit.continuity_generation,
             Self::Invalidate(invalidation) => invalidation.next_generation,
+            Self::Finalize(finalization) => finalization.continuity_generation,
         }
     }
 }
@@ -229,6 +265,8 @@ pub struct AcquisitionContinuityHubSummary {
     pub current_generation: u64,
     pub committed_records_acknowledged: u64,
     pub invalidations_acknowledged: u64,
+    pub finalization_acknowledged_consumers: u64,
+    pub finalized: bool,
     pub poisoned: bool,
     pub provider_contacted: bool,
     pub scientific_processing: bool,
@@ -242,6 +280,8 @@ pub struct AcquisitionContinuityHub {
     current_generation: u64,
     committed_records_acknowledged: u64,
     invalidations_acknowledged: u64,
+    finalization_acknowledged_consumers: u64,
+    finalized: bool,
     poisoned: bool,
 }
 
@@ -292,6 +332,8 @@ impl AcquisitionContinuityHub {
             current_generation: 0,
             committed_records_acknowledged: 0,
             invalidations_acknowledged: 0,
+            finalization_acknowledged_consumers: 0,
+            finalized: false,
             poisoned: false,
         })
     }
@@ -300,6 +342,7 @@ impl AcquisitionContinuityHub {
         &mut self,
         commit: AcquisitionContinuityCommit,
     ) -> Result<Vec<AcquisitionContinuityAcknowledgement>, AcquisitionContinuityError> {
+        self.require_open()?;
         if commit.continuity_generation != self.current_generation {
             self.poisoned = true;
             return Err(AcquisitionContinuityError::CommitGenerationMismatch {
@@ -322,6 +365,7 @@ impl AcquisitionContinuityHub {
         &mut self,
         invalidation: AcquisitionContinuityInvalidation,
     ) -> Result<Vec<AcquisitionContinuityAcknowledgement>, AcquisitionContinuityError> {
+        self.require_open()?;
         if invalidation.previous_generation != self.current_generation {
             self.poisoned = true;
             return Err(AcquisitionContinuityError::InvalidationGenerationMismatch {
@@ -340,6 +384,39 @@ impl AcquisitionContinuityHub {
         self.current_generation = next_generation;
         self.invalidations_acknowledged = next_invalidation_count;
         Ok(acknowledgements)
+    }
+
+    pub async fn finalize(
+        &mut self,
+        finalization: AcquisitionContinuityFinalization,
+    ) -> Result<Vec<AcquisitionContinuityAcknowledgement>, AcquisitionContinuityError> {
+        self.require_open()?;
+        if finalization.continuity_generation != self.current_generation
+            || finalization.committed_records_acknowledged != self.committed_records_acknowledged
+            || finalization.invalidations_acknowledged != self.invalidations_acknowledged
+        {
+            self.poisoned = true;
+            return Err(AcquisitionContinuityError::FinalizationMismatch);
+        }
+        let acknowledgements = self
+            .dispatch(AcquisitionContinuityCommand::Finalize(finalization))
+            .await?;
+        self.finalization_acknowledged_consumers =
+            u64::try_from(acknowledgements.len()).map_err(|_| {
+                self.poisoned = true;
+                AcquisitionContinuityError::AccountingOverflow
+            })?;
+        self.finalized = true;
+        Ok(acknowledgements)
+    }
+
+    fn require_open(&mut self) -> Result<(), AcquisitionContinuityError> {
+        if self.finalized {
+            self.poisoned = true;
+            Err(AcquisitionContinuityError::AlreadyFinalized)
+        } else {
+            Ok(())
+        }
     }
 
     async fn dispatch(
@@ -381,8 +458,11 @@ impl AcquisitionContinuityHub {
                 self.poisoned = true;
                 return Err(AcquisitionContinuityError::AcknowledgementMismatch { consumer: kind });
             }
-            if matches!(command, AcquisitionContinuityCommand::Invalidate(_))
-                && acknowledgement.outcome != AcquisitionContinuityAcknowledgementOutcome::Applied
+            if matches!(
+                command,
+                AcquisitionContinuityCommand::Invalidate(_)
+                    | AcquisitionContinuityCommand::Finalize(_)
+            ) && acknowledgement.outcome != AcquisitionContinuityAcknowledgementOutcome::Applied
             {
                 self.poisoned = true;
                 return Err(AcquisitionContinuityError::InvalidationUnavailable { consumer: kind });
@@ -405,6 +485,8 @@ impl AcquisitionContinuityHub {
             current_generation: self.current_generation,
             committed_records_acknowledged: self.committed_records_acknowledged,
             invalidations_acknowledged: self.invalidations_acknowledged,
+            finalization_acknowledged_consumers: self.finalization_acknowledged_consumers,
+            finalized: self.finalized,
             poisoned: self.poisoned,
             provider_contacted: false,
             scientific_processing: false,
@@ -444,6 +526,10 @@ pub enum AcquisitionContinuityError {
     InvalidGenerationTransition { previous: u64, next: u64 },
     #[error("acquisition-continuity last durable record identity is not canonical SHA-256")]
     InvalidLastDurableRecordId,
+    #[error("acquisition-continuity finalization disagrees with acknowledged state")]
+    FinalizationMismatch,
+    #[error("acquisition-continuity hub is already finalized")]
+    AlreadyFinalized,
     #[error("acquisition-continuity hub is poisoned")]
     Poisoned,
     #[error("commit generation {observed} disagrees with current generation {expected}")]
@@ -701,6 +787,47 @@ mod tests {
         assert_eq!(summary.invalidations_acknowledged, 1);
         assert_eq!(summary.committed_records_acknowledged, 1);
         assert!(!summary.poisoned);
+    }
+
+    #[tokio::test]
+    async fn finalization_is_exact_drained_once_and_closes_the_hub() {
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let mut hub = AcquisitionContinuityHub::new(
+            vec![
+                consumer(
+                    AcquisitionContinuityConsumerKind::StationXml,
+                    Arc::clone(&trace),
+                ),
+                consumer(AcquisitionContinuityConsumerKind::Waveform, trace),
+            ],
+            Duration::from_secs(1),
+        )
+        .expect("hub");
+        hub.dispatch_commit(
+            AcquisitionContinuityCommit::new(0, capture(), 1, 2, time()).expect("commit"),
+        )
+        .await
+        .expect("commit acknowledgement");
+        let finalization =
+            AcquisitionContinuityFinalization::new(0, 1, 0, time()).expect("finalization");
+        let acknowledgements = hub.finalize(finalization.clone()).await.expect("finalize");
+        assert_eq!(acknowledgements.len(), 2);
+        assert!(acknowledgements.iter().all(|acknowledgement| {
+            acknowledgement.command == AcquisitionContinuityCommand::Finalize(finalization.clone())
+                && acknowledgement.outcome == AcquisitionContinuityAcknowledgementOutcome::Applied
+        }));
+        let summary = hub.summary();
+        assert!(summary.finalized);
+        assert_eq!(summary.finalization_acknowledged_consumers, 2);
+        assert!(!summary.poisoned);
+        assert!(matches!(
+            hub.dispatch_commit(
+                AcquisitionContinuityCommit::new(0, capture(), 3, 4, time()).expect("commit")
+            )
+            .await,
+            Err(AcquisitionContinuityError::AlreadyFinalized)
+        ));
+        assert!(hub.summary().poisoned);
     }
 
     #[tokio::test]

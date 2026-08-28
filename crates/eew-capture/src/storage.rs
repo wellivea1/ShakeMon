@@ -327,6 +327,27 @@ impl FilesystemCaptureStorage {
         Ok(Self { root, identity })
     }
 
+    /// Opens an existing capture/evidence root without creating it.
+    ///
+    /// Restart inspection uses this constructor after the topology layer has
+    /// rejected links, aliases, and non-directory roots. A missing path remains
+    /// an error and is never created as a side effect of inspection.
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self, CaptureError> {
+        let root = root.into();
+        let metadata = fs::metadata(&root)
+            .map_err(|source| CaptureError::io("open_existing_capture_directory", &root, source))?;
+        if !metadata.is_dir() {
+            return Err(CaptureError::UnexpectedStorageEntry {
+                file_name: "<root-not-directory>".to_owned(),
+            });
+        }
+        let canonical_root = fs::canonicalize(&root).map_err(|source| {
+            CaptureError::io("identify_existing_capture_directory", &root, source)
+        })?;
+        let identity = CaptureStorageIdentity::from_filesystem_canonical_root(&canonical_root);
+        Ok(Self { root, identity })
+    }
+
     /// Returns the configured root.
     #[must_use]
     pub fn root(&self) -> &Path {
