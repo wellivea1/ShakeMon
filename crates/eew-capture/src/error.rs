@@ -146,6 +146,21 @@ pub enum CaptureError {
     #[error("capture-directory verification maximum must be at least one record")]
     InvalidVerificationLimit,
 
+    /// A detailed storage-inventory caller supplied a zero object bound.
+    #[error("capture-storage inventory maximum must be at least one object")]
+    InvalidInventoryLimit,
+
+    /// A detailed storage inventory crossed its caller-supplied object bound.
+    #[error(
+        "capture storage contains at least {observed_at_least} objects; inventory maximum is {maximum}"
+    )]
+    StorageInventoryLimitExceeded {
+        /// Lower bound proven before the scan stopped.
+        observed_at_least: usize,
+        /// Caller-supplied maximum retained object count.
+        maximum: usize,
+    },
+
     /// A capture directory exceeds the caller's bound before payloads are read.
     #[error("capture directory contains {observed} manifests; verification maximum is {maximum}")]
     CaptureDirectoryLimitExceeded {
@@ -224,6 +239,8 @@ impl CaptureError {
             Self::Domain(_)
             | Self::InvalidFileName { .. }
             | Self::InvalidVerificationLimit
+            | Self::InvalidInventoryLimit
+            | Self::StorageInventoryLimitExceeded { .. }
             | Self::CaptureDirectoryLimitExceeded { .. } => CaptureErrorCategory::Validation,
             Self::UnsupportedVersion { .. } => CaptureErrorCategory::UnsupportedVersion,
             Self::DuplicateRecord { .. } | Self::IdentityConflict { .. } => {

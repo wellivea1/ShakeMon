@@ -12,6 +12,7 @@ mod bounded_response_equalizer;
 mod capture_run;
 mod capture_tee;
 mod capture_tee_ingress;
+mod capture_tee_reservation;
 mod causal_filter;
 mod causal_resampling;
 #[cfg(test)]
@@ -103,6 +104,14 @@ pub use capture_tee_ingress::{
     CaptureTeeBranchLoss, SINGLE_UNRESOLVED_CAPTURE_TEE_SHUTDOWN_SCHEMA,
     SingleUnresolvedCaptureTeeIngress, SingleUnresolvedCaptureTeeIngressError,
     SingleUnresolvedCaptureTeeShutdown,
+};
+pub use capture_tee_reservation::{
+    MAX_RESERVED_CAPTURE_TEE_RECORDS, RESERVED_CAPTURE_TEE_ADMISSION_SCHEMA,
+    RESERVED_CAPTURE_TEE_RESOLUTION_SCHEMA, RESERVED_CAPTURE_TEE_SHUTDOWN_SCHEMA,
+    RESERVED_CAPTURE_TEE_STORAGE_SCHEMA, ReservedCaptureAuthorization, ReservedCaptureBudget,
+    ReservedCaptureStopReason, ReservedCaptureStorageObservation, ReservedCaptureTeeAdmission,
+    ReservedCaptureTeeError, ReservedCaptureTeeIngress, ReservedCaptureTeeResolution,
+    ReservedCaptureTeeShutdown,
 };
 pub use causal_filter::{
     BUTTERWORTH_Q, CAUSAL_PASSBAND_FILTER_IDENTITY, CAUSAL_PASSBAND_REFERENCE_IDENTITY,

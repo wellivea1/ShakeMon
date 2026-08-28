@@ -5,11 +5,12 @@ use std::{
 };
 
 use eew_capture::{
-    CaptureReceiptReference, CaptureRecordFingerprint, CaptureRunLedgerAdmissionReceipt,
-    CaptureRunLedgerBounds, CaptureRunLedgerError, CaptureRunLedgerRegistration,
-    CaptureRunLedgerResolutionReceipt, CaptureRunLedgerVerificationSummary, CaptureRunLedgerWriter,
-    CaptureStorage, CaptureWriter, PersistenceCaptureDisposition, PriorityCaptureDisposition,
-    fingerprint_capture_record,
+    CaptureError, CaptureFormatV1ObjectPlan, CaptureReceiptReference, CaptureRecordFingerprint,
+    CaptureRunLedgerAdmissionReceipt, CaptureRunLedgerBounds, CaptureRunLedgerError,
+    CaptureRunLedgerRegistration, CaptureRunLedgerResolutionReceipt,
+    CaptureRunLedgerVerificationSummary, CaptureRunLedgerWriter, CaptureStorage,
+    CaptureStorageInventory, CaptureStorageInventoryMonitor, CaptureWriter,
+    PersistenceCaptureDisposition, PriorityCaptureDisposition, fingerprint_capture_record,
 };
 use eew_domain::RawTransportRecord;
 use serde::Serialize;
@@ -131,6 +132,103 @@ impl PriorityCaptureVerifier for ExactPriorityCaptureVerifier {
 struct BranchWork {
     record: Arc<RawTransportRecord>,
     admission: CaptureRunLedgerAdmissionReceipt,
+    plan: Arc<CaptureFormatV1ObjectPlan>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ActivePersistenceCapture {
+    pub ingress_ordinal: u64,
+    pub plan: Arc<CaptureFormatV1ObjectPlan>,
+}
+
+#[derive(Default)]
+struct PersistenceActivityState {
+    active: Option<ActivePersistenceCapture>,
+    poisoned: bool,
+}
+
+#[derive(Clone, Default)]
+struct PersistenceActivity {
+    state: Arc<Mutex<PersistenceActivityState>>,
+}
+
+impl PersistenceActivity {
+    fn activate(
+        &self,
+        ingress_ordinal: u64,
+        plan: Arc<CaptureFormatV1ObjectPlan>,
+    ) -> Result<PersistenceActivityLease, CaptureTeeError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| CaptureTeeError::PersistenceActivityLockPoisoned)?;
+        if state.poisoned {
+            return Err(CaptureTeeError::PersistenceActivityPoisoned);
+        }
+        if let Some(active) = &state.active {
+            return Err(CaptureTeeError::PersistenceActivityOverlap {
+                active_ordinal: active.ingress_ordinal,
+                attempted_ordinal: ingress_ordinal,
+            });
+        }
+        state.active = Some(ActivePersistenceCapture {
+            ingress_ordinal,
+            plan,
+        });
+        Ok(PersistenceActivityLease {
+            activity: self.clone(),
+            ingress_ordinal,
+        })
+    }
+
+    fn observe_storage(
+        &self,
+        monitor: &dyn CaptureStorageInventoryMonitor,
+        maximum_objects: usize,
+    ) -> Result<CaptureTeePersistenceStorageObservation, CaptureTeeError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| CaptureTeeError::PersistenceActivityLockPoisoned)?;
+        if state.poisoned {
+            return Err(CaptureTeeError::PersistenceActivityPoisoned);
+        }
+        let inventory = monitor.inventory(maximum_objects).map_err(|source| {
+            CaptureTeeError::PersistenceStorageObservation {
+                source: Box::new(source),
+            }
+        })?;
+        Ok(CaptureTeePersistenceStorageObservation {
+            active: state.active.clone(),
+            inventory,
+        })
+    }
+}
+
+struct PersistenceActivityLease {
+    activity: PersistenceActivity,
+    ingress_ordinal: u64,
+}
+
+impl Drop for PersistenceActivityLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.activity.state.lock() {
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|active| active.ingress_ordinal == self.ingress_ordinal)
+            {
+                state.active = None;
+            } else {
+                state.poisoned = true;
+            }
+        }
+    }
+}
+
+pub(crate) struct CaptureTeePersistenceStorageObservation {
+    pub active: Option<ActivePersistenceCapture>,
+    pub inventory: CaptureStorageInventory,
 }
 
 enum BranchResult {
@@ -186,6 +284,7 @@ pub struct CaptureTeePipeline {
     priority_worker: Option<JoinHandle<Result<(), CaptureTeeError>>>,
     persistence_worker: Option<JoinHandle<Result<(), CaptureTeeError>>>,
     coordinator: Option<JoinHandle<Result<CaptureRunLedgerVerificationSummary, CaptureTeeError>>>,
+    persistence_activity: PersistenceActivity,
     pending_admission:
         Option<JoinHandle<Result<CaptureRunLedgerAdmissionReceipt, CaptureTeeError>>>,
     in_flight: u64,
@@ -237,6 +336,7 @@ impl CaptureTeePipeline {
         let (result_sender, result_receiver) = mpsc::channel(result_capacity);
         let (completion_sender, completion_receiver) = mpsc::channel(maximum_in_flight);
 
+        let persistence_activity = PersistenceActivity::default();
         let priority_worker = tokio::spawn(run_priority_worker(
             priority_receiver,
             result_sender.clone(),
@@ -246,6 +346,7 @@ impl CaptureTeePipeline {
             persistence_receiver,
             result_sender.clone(),
             CaptureWriter::new(capture_storage),
+            persistence_activity.clone(),
         ));
         let coordinator = tokio::spawn(run_tee_coordinator(
             result_receiver,
@@ -263,6 +364,7 @@ impl CaptureTeePipeline {
             priority_worker: Some(priority_worker),
             persistence_worker: Some(persistence_worker),
             coordinator: Some(coordinator),
+            persistence_activity,
             pending_admission: None,
             in_flight: 0,
             accepting: true,
@@ -275,9 +377,33 @@ impl CaptureTeePipeline {
         self.bounds
     }
 
+    pub(crate) fn observe_persistence_storage(
+        &self,
+        monitor: &dyn CaptureStorageInventoryMonitor,
+        maximum_objects: usize,
+    ) -> Result<CaptureTeePersistenceStorageObservation, CaptureTeeError> {
+        self.persistence_activity
+            .observe_storage(monitor, maximum_objects)
+    }
+
     pub async fn submit(
         &mut self,
         record: RawTransportRecord,
+    ) -> Result<CaptureTeeAdmission, CaptureTeeError> {
+        let plan = Arc::new(
+            CaptureFormatV1ObjectPlan::for_record(&record).map_err(|source| {
+                CaptureTeeError::CapturePlan {
+                    source: Box::new(source),
+                }
+            })?,
+        );
+        self.submit_with_plan(record, plan).await
+    }
+
+    pub(crate) async fn submit_with_plan(
+        &mut self,
+        record: RawTransportRecord,
+        plan: Arc<CaptureFormatV1ObjectPlan>,
     ) -> Result<CaptureTeeAdmission, CaptureTeeError> {
         if !self.accepting {
             return Err(CaptureTeeError::AdmissionClosed);
@@ -286,6 +412,13 @@ impl CaptureTeePipeline {
             return Err(CaptureTeeError::MaximumInFlight {
                 maximum: self.bounds.maximum_in_flight(),
             });
+        }
+        let fingerprint = fingerprint_capture_record(&record)?;
+        if fingerprint.record_id != plan.record_id()
+            || fingerprint.payload_sha256 != plan.payload_sha256()
+            || fingerprint.payload_size_bytes != plan.payload_size_bytes()
+        {
+            return Err(CaptureTeeError::CapturePlanMismatch);
         }
         self.accepting = false;
         let ledger = self.ledger.clone();
@@ -329,6 +462,7 @@ impl CaptureTeePipeline {
         let priority_work = BranchWork {
             record: record.clone(),
             admission: admission.clone(),
+            plan: plan.clone(),
         };
         let priority_offer = match self
             .priority_sender
@@ -358,6 +492,7 @@ impl CaptureTeePipeline {
         let persistence_work = BranchWork {
             record,
             admission: admission.clone(),
+            plan,
         };
         let persistence_offer = match self
             .persistence_sender
@@ -555,20 +690,26 @@ async fn run_persistence_worker(
     mut receiver: mpsc::Receiver<BranchWork>,
     result_sender: mpsc::Sender<BranchResult>,
     writer: CaptureWriter,
+    activity: PersistenceActivity,
 ) -> Result<(), CaptureTeeError> {
     while let Some(work) = receiver.recv().await {
         let record = work.record.clone();
         let writer = writer.clone();
-        let disposition =
-            match tokio::task::spawn_blocking(move || writer.capture(record.as_ref())).await {
-                Ok(Ok(capture)) => PersistenceCaptureDisposition::Persisted {
-                    capture: CaptureReceiptReference::from(&capture),
-                },
-                Ok(Err(error)) => {
-                    PersistenceCaptureDisposition::capture_failed(error.category().as_str())?
-                }
-                Err(_) => PersistenceCaptureDisposition::capture_failed("worker_join")?,
-            };
+        let lease = activity.activate(work.admission.ingress_ordinal, work.plan.clone())?;
+        let disposition = match tokio::task::spawn_blocking(move || {
+            let _activity_lease = lease;
+            writer.capture(record.as_ref())
+        })
+        .await
+        {
+            Ok(Ok(capture)) => PersistenceCaptureDisposition::Persisted {
+                capture: CaptureReceiptReference::from(&capture),
+            },
+            Ok(Err(error)) => {
+                PersistenceCaptureDisposition::capture_failed(error.category().as_str())?
+            }
+            Err(_) => PersistenceCaptureDisposition::capture_failed("worker_join")?,
+        };
         result_sender
             .send(BranchResult::Persistence {
                 record: work.record,
@@ -757,6 +898,18 @@ fn validate_category(category: &str) -> Result<(), CaptureTeeError> {
 pub enum CaptureTeeError {
     #[error(transparent)]
     Ledger(#[from] CaptureRunLedgerError),
+    #[error("capture-tee could not prepare the exact format-1 object plan: {source}")]
+    CapturePlan {
+        #[source]
+        source: Box<CaptureError>,
+    },
+    #[error("capture-tee exact format-1 object plan disagrees with its record")]
+    CapturePlanMismatch,
+    #[error("capture-tee could not observe persistence storage: {source}")]
+    PersistenceStorageObservation {
+        #[source]
+        source: Box<CaptureError>,
+    },
     #[error("capture and ledger storage must not use the same storage root")]
     SameStorageRoot,
     #[error("capture-tee `{branch}` storage does not expose a stable storage identity")]
@@ -782,6 +935,17 @@ pub enum CaptureTeeError {
     },
     #[error("capture-tee ledger lock is poisoned")]
     LedgerLockPoisoned,
+    #[error("capture-tee persistence-activity lock is poisoned")]
+    PersistenceActivityLockPoisoned,
+    #[error("capture-tee persistence activity is internally inconsistent")]
+    PersistenceActivityPoisoned,
+    #[error(
+        "capture-tee persistence ordinal {attempted_ordinal} started while ordinal {active_ordinal} was active"
+    )]
+    PersistenceActivityOverlap {
+        active_ordinal: u64,
+        attempted_ordinal: u64,
+    },
     #[error("capture-tee result queue filled despite the registered in-flight bound")]
     ResultQueueFull,
     #[error("capture-tee result channel is closed")]
@@ -821,7 +985,8 @@ mod tests {
     };
 
     use eew_capture::{
-        CaptureError, CaptureRunLedgerStatus, CaptureStorageIdentity, FilesystemCaptureStorage,
+        CaptureError, CaptureRunLedgerStatus, CaptureStorageIdentity, CaptureStorageInventory,
+        CaptureStorageInventoryMonitor, CaptureStorageMonitor, FilesystemCaptureStorage,
         recover_capture_run_ledger, verify_capture_run_ledger_against_capture,
     };
     use eew_domain::{
@@ -899,6 +1064,25 @@ mod tests {
 
         fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
             self.inner.list_file_names()
+        }
+    }
+
+    impl CaptureStorageMonitor for BlockingStorage {
+        fn snapshot(&self) -> Result<eew_capture::CaptureStorageSnapshot, CaptureError> {
+            self.inner.snapshot()
+        }
+    }
+
+    impl CaptureStorageInventoryMonitor for BlockingStorage {
+        fn inventory_storage_identity(&self) -> Option<CaptureStorageIdentity> {
+            self.inner.inventory_storage_identity()
+        }
+
+        fn inventory(
+            &self,
+            maximum_objects: usize,
+        ) -> Result<CaptureStorageInventory, CaptureError> {
+            self.inner.inventory(maximum_objects)
         }
     }
 
@@ -1184,6 +1368,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caller_supplied_object_plan_must_match_the_submitted_record()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let capture_dir = TempDir::new()?;
+        let ledger_dir = TempDir::new()?;
+        let mut tee = CaptureTeePipeline::start(
+            Arc::new(FilesystemCaptureStorage::new(capture_dir.path())?),
+            Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?),
+            registration(bounds(2, 2, 2, 2_000)?)?,
+            Arc::new(ExactPriorityCaptureVerifier),
+        )?;
+        let plan = Arc::new(CaptureFormatV1ObjectPlan::for_record(&record(1)?)?);
+        assert!(matches!(
+            tee.submit_with_plan(record(2)?, plan).await,
+            Err(CaptureTeeError::CapturePlanMismatch)
+        ));
+        let shutdown = tee.shutdown().await?;
+        assert_eq!(shutdown.ledger.admission_count, 0);
+        assert_eq!(shutdown.ledger.resolution_count, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn priority_verification_completes_while_persistence_is_blocked()
     -> Result<(), Box<dyn std::error::Error>> {
         let capture_dir = TempDir::new()?;
@@ -1456,14 +1662,44 @@ mod tests {
             registration(bounds(2, 2, 2, 10)?)?,
             Arc::new(ExactPriorityCaptureVerifier),
         )?;
+        let persistence_activity = tee.persistence_activity.clone();
         tee.submit(record(1)?).await?;
         tokio::time::timeout(Duration::from_secs(1), capture.entered.notified()).await?;
+        let active_before_timeout = persistence_activity.observe_storage(capture.as_ref(), 3)?;
+        assert_eq!(
+            active_before_timeout
+                .active
+                .as_ref()
+                .map(|active| active.ingress_ordinal),
+            Some(1)
+        );
         assert!(matches!(
             tee.shutdown().await,
             Err(CaptureTeeError::ShutdownTimeout { .. })
         ));
+        let active_after_async_abort = persistence_activity.observe_storage(capture.as_ref(), 3)?;
+        assert_eq!(
+            active_after_async_abort
+                .active
+                .as_ref()
+                .map(|active| active.ingress_ordinal),
+            Some(1)
+        );
         capture.release()?;
         tokio::time::timeout(Duration::from_secs(1), capture.finished.notified()).await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if persistence_activity
+                    .observe_storage(capture.as_ref(), 3)?
+                    .active
+                    .is_none()
+                {
+                    return Ok::<(), CaptureTeeError>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
         let recovered = recover_capture_run_ledger(ledger.clone(), 16)?;
         assert_eq!(recovered.status, CaptureRunLedgerStatus::FinalizedRecovered);
         assert_eq!(recovered.unresolved_count, 1);

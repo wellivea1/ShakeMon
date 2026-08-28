@@ -7,6 +7,8 @@ use std::{
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 
+use eew_domain::ContentHash;
+
 use crate::CaptureError;
 
 /// Read-only storage/capacity observation used by the finite capture-run guard.
@@ -73,6 +75,172 @@ impl CaptureStorageSnapshot {
 pub trait CaptureStorageMonitor: Send + Sync {
     /// Returns one bounded observation without exposing the configured path.
     fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError>;
+}
+
+/// Classification of one immediate object in a bounded capture-root inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptureStorageInventoryObjectKind {
+    /// A non-temporary immediate regular file.
+    Finalized,
+    /// A recognized capture/object-writer temporary file.
+    Temporary,
+}
+
+/// Exact name and logical size of one bounded immediate capture-root object.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureStorageInventoryObject {
+    file_name: String,
+    size_bytes: u64,
+    kind: CaptureStorageInventoryObjectKind,
+}
+
+impl CaptureStorageInventoryObject {
+    /// Constructs one exact inventory object and verifies that its supplied
+    /// classification agrees with the released temporary-name boundary.
+    pub fn new(
+        file_name: impl Into<String>,
+        size_bytes: u64,
+        kind: CaptureStorageInventoryObjectKind,
+    ) -> Result<Self, CaptureError> {
+        let file_name = file_name.into();
+        validate_file_name(&file_name)?;
+        let observed_kind = if is_temporary_file_name(&file_name) {
+            CaptureStorageInventoryObjectKind::Temporary
+        } else {
+            CaptureStorageInventoryObjectKind::Finalized
+        };
+        if observed_kind != kind {
+            return Err(CaptureError::FieldMismatch {
+                field: "capture_inventory_object_kind",
+                expected: inventory_kind_name(observed_kind).to_owned(),
+                observed: inventory_kind_name(kind).to_owned(),
+            });
+        }
+        Ok(Self {
+            file_name,
+            size_bytes,
+            kind,
+        })
+    }
+
+    /// Immediate file name without its storage-root path.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    /// Exact logical file length observed during this inventory.
+    #[must_use]
+    pub const fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    /// Finalized or recognized-temporary classification.
+    #[must_use]
+    pub const fn kind(&self) -> CaptureStorageInventoryObjectKind {
+        self.kind
+    }
+}
+
+/// One bounded, lexically ordered detailed observation of a capture root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureStorageInventory {
+    available_bytes: u64,
+    objects: Vec<CaptureStorageInventoryObject>,
+    snapshot: CaptureStorageSnapshot,
+}
+
+impl CaptureStorageInventory {
+    /// Constructs a deterministic inventory from injected exact objects.
+    ///
+    /// This is the value-free construction seam for non-filesystem monitors;
+    /// names are sorted, duplicate names are rejected, and aggregate counters
+    /// are derived rather than caller-supplied.
+    pub fn from_objects(
+        available_bytes: u64,
+        mut objects: Vec<CaptureStorageInventoryObject>,
+    ) -> Result<Self, CaptureError> {
+        objects.sort_by(|left, right| left.file_name.cmp(&right.file_name));
+        if let Some(duplicate) = objects
+            .windows(2)
+            .find(|pair| pair[0].file_name == pair[1].file_name)
+        {
+            return Err(CaptureError::FieldMismatch {
+                field: "capture_inventory_object_name",
+                expected: "unique immediate object names".to_owned(),
+                observed: duplicate[0].file_name.clone(),
+            });
+        }
+        let mut finalized_bytes = 0_u64;
+        let mut temporary_bytes = 0_u64;
+        let mut finalized_file_count = 0_u64;
+        let mut temporary_file_count = 0_u64;
+        for object in &objects {
+            let (bytes, count, operation) = match object.kind {
+                CaptureStorageInventoryObjectKind::Finalized => (
+                    &mut finalized_bytes,
+                    &mut finalized_file_count,
+                    "aggregate_inventory_finalized_objects",
+                ),
+                CaptureStorageInventoryObjectKind::Temporary => (
+                    &mut temporary_bytes,
+                    &mut temporary_file_count,
+                    "aggregate_inventory_temporary_objects",
+                ),
+            };
+            *bytes = bytes.checked_add(object.size_bytes).ok_or_else(|| {
+                CaptureError::StorageFailure {
+                    operation,
+                    message: "inventory byte count overflowed u64".to_owned(),
+                }
+            })?;
+            *count = count
+                .checked_add(1)
+                .ok_or_else(|| CaptureError::StorageFailure {
+                    operation,
+                    message: "inventory file count overflowed u64".to_owned(),
+                })?;
+        }
+        let snapshot = CaptureStorageSnapshot::new(
+            available_bytes,
+            finalized_bytes,
+            temporary_bytes,
+            finalized_file_count,
+            temporary_file_count,
+        );
+        Ok(Self {
+            available_bytes,
+            objects,
+            snapshot,
+        })
+    }
+
+    /// Caller-available bytes at the inventory boundary.
+    #[must_use]
+    pub const fn available_bytes(&self) -> u64 {
+        self.available_bytes
+    }
+
+    /// Lexically ordered immediate objects retained within the caller's bound.
+    #[must_use]
+    pub fn objects(&self) -> &[CaptureStorageInventoryObject] {
+        &self.objects
+    }
+
+    /// Aggregate byte/file counts derived from the same retained object set.
+    #[must_use]
+    pub const fn snapshot(&self) -> CaptureStorageSnapshot {
+        self.snapshot
+    }
+}
+
+/// Narrow bounded exact-inventory seam for reservation-aware capture.
+pub trait CaptureStorageInventoryMonitor: CaptureStorageMonitor {
+    /// Returns the same opaque root identity used by the corresponding writer.
+    fn inventory_storage_identity(&self) -> Option<CaptureStorageIdentity>;
+
+    /// Inventories at most `maximum_objects` immediate regular files.
+    fn inventory(&self, maximum_objects: usize) -> Result<CaptureStorageInventory, CaptureError>;
 }
 
 /// Narrow immutable-object operations required by the capture writer and reader.
@@ -238,6 +406,68 @@ impl CaptureStorageMonitor for FilesystemCaptureStorage {
     }
 }
 
+impl CaptureStorageInventoryMonitor for FilesystemCaptureStorage {
+    fn inventory_storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        Some(self.identity)
+    }
+
+    fn inventory(&self, maximum_objects: usize) -> Result<CaptureStorageInventory, CaptureError> {
+        if maximum_objects == 0 {
+            return Err(CaptureError::InvalidInventoryLimit);
+        }
+        let entries = fs::read_dir(&self.root).map_err(|source| {
+            CaptureError::io("inventory_capture_directory", &self.root, source)
+        })?;
+        let mut objects = Vec::with_capacity(maximum_objects.min(1_024));
+        for entry in entries {
+            let entry = entry.map_err(|source| {
+                CaptureError::io("inventory_capture_directory_entry", &self.root, source)
+            })?;
+            if objects.len() == maximum_objects {
+                return Err(CaptureError::StorageInventoryLimitExceeded {
+                    observed_at_least: maximum_objects.saturating_add(1),
+                    maximum: maximum_objects,
+                });
+            }
+            let name = entry.file_name().into_string().map_err(|_| {
+                CaptureError::UnexpectedStorageEntry {
+                    file_name: "<non-UTF-8>".to_owned(),
+                }
+            })?;
+            let file_type = entry.file_type().map_err(|source| {
+                CaptureError::io("inspect_capture_inventory_entry", entry.path(), source)
+            })?;
+            if !file_type.is_file() {
+                return Err(CaptureError::UnexpectedStorageEntry { file_name: name });
+            }
+            let size_bytes = entry
+                .metadata()
+                .map_err(|source| {
+                    CaptureError::io("measure_capture_inventory_entry", entry.path(), source)
+                })?
+                .len();
+            let kind = if is_temporary_file_name(&name) {
+                CaptureStorageInventoryObjectKind::Temporary
+            } else {
+                CaptureStorageInventoryObjectKind::Finalized
+            };
+            objects.push(CaptureStorageInventoryObject {
+                file_name: name,
+                size_bytes,
+                kind,
+            });
+        }
+        let available_bytes = fs4::available_space(&self.root).map_err(|source| {
+            CaptureError::io(
+                "query_capture_inventory_available_space",
+                &self.root,
+                source,
+            )
+        })?;
+        CaptureStorageInventory::from_objects(available_bytes, objects)
+    }
+}
+
 impl CaptureStorage for FilesystemCaptureStorage {
     fn storage_identity(&self) -> Option<CaptureStorageIdentity> {
         Some(self.identity)
@@ -245,8 +475,9 @@ impl CaptureStorage for FilesystemCaptureStorage {
 
     fn write_immutable(&self, file_name: &str, bytes: &[u8]) -> Result<(), CaptureError> {
         let final_path = self.object_path(file_name)?;
+        let temporary_prefix = capture_temporary_file_prefix(file_name)?;
         let mut temporary = Builder::new()
-            .prefix(".eew-capture-")
+            .prefix(&temporary_prefix)
             .suffix(".tmp")
             .tempfile_in(&self.root)
             .map_err(|source| CaptureError::io("create_temporary_capture", &self.root, source))?;
@@ -452,6 +683,36 @@ fn validate_file_name(file_name: &str) -> Result<(), CaptureError> {
     Ok(())
 }
 
+/// Returns the target-bound prefix for one format-1 temporary object.
+pub fn capture_temporary_file_prefix(final_file_name: &str) -> Result<String, CaptureError> {
+    validate_file_name(final_file_name)?;
+    let digest = ContentHash::from_bytes(Sha256::digest(final_file_name.as_bytes()).into());
+    Ok(format!(".eew-capture-{}-", digest.to_hex()))
+}
+
+/// Checks whether a recognized temporary filename is bound to one final object.
+pub fn capture_temporary_file_belongs_to(
+    temporary_file_name: &str,
+    final_file_name: &str,
+) -> Result<bool, CaptureError> {
+    validate_file_name(temporary_file_name)?;
+    let prefix = capture_temporary_file_prefix(final_file_name)?;
+    let Some(random_and_suffix) = temporary_file_name.strip_prefix(&prefix) else {
+        return Ok(false);
+    };
+    let Some(random) = random_and_suffix.strip_suffix(".tmp") else {
+        return Ok(false);
+    };
+    Ok(!random.is_empty())
+}
+
+const fn inventory_kind_name(kind: CaptureStorageInventoryObjectKind) -> &'static str {
+    match kind {
+        CaptureStorageInventoryObjectKind::Finalized => "finalized",
+        CaptureStorageInventoryObjectKind::Temporary => "temporary",
+    }
+}
+
 fn is_temporary_file_name(file_name: &str) -> bool {
     file_name.ends_with(".tmp")
         && (file_name.starts_with(".eew-capture-") || file_name.starts_with(".eew-object-"))
@@ -479,7 +740,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CaptureStorage, CaptureStorageMonitor, FilesystemCaptureStorage, ImmutableObjectWriter,
+        CaptureStorage, CaptureStorageInventory, CaptureStorageInventoryMonitor,
+        CaptureStorageInventoryObject, CaptureStorageInventoryObjectKind, CaptureStorageMonitor,
+        FilesystemCaptureStorage, ImmutableObjectWriter, capture_temporary_file_belongs_to,
+        capture_temporary_file_prefix,
     };
 
     #[test]
@@ -594,6 +858,138 @@ mod tests {
         assert_eq!(snapshot.temporary_bytes(), 4);
         assert_eq!(snapshot.finalized_file_count(), 1);
         assert_eq!(snapshot.temporary_file_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn detailed_inventory_is_bounded_sorted_and_exact() -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(temporary.path())?;
+        let final_name = "planned.eewc";
+        let temporary_name = format!("{}fixture.tmp", capture_temporary_file_prefix(final_name)?);
+        fs::write(temporary.path().join(final_name), b"final")?;
+        fs::write(temporary.path().join(&temporary_name), b"temp")?;
+
+        let inventory = storage.inventory(2)?;
+        assert_eq!(inventory.objects().len(), 2);
+        assert!(
+            inventory
+                .objects()
+                .windows(2)
+                .all(|pair| pair[0].file_name() < pair[1].file_name())
+        );
+        assert_eq!(inventory.snapshot().finalized_bytes(), 5);
+        assert_eq!(inventory.snapshot().temporary_bytes(), 4);
+        assert_eq!(inventory.snapshot().finalized_file_count(), 1);
+        assert_eq!(inventory.snapshot().temporary_file_count(), 1);
+        assert!(inventory.available_bytes() > 0);
+        assert!(inventory.objects().iter().any(|object| {
+            object.file_name() == final_name
+                && object.size_bytes() == 5
+                && object.kind() == CaptureStorageInventoryObjectKind::Finalized
+        }));
+        assert!(inventory.objects().iter().any(|object| {
+            object.file_name() == temporary_name
+                && object.size_bytes() == 4
+                && object.kind() == CaptureStorageInventoryObjectKind::Temporary
+        }));
+        assert!(matches!(
+            storage.inventory(1),
+            Err(crate::CaptureError::StorageInventoryLimitExceeded {
+                observed_at_least: 2,
+                maximum: 1
+            })
+        ));
+        assert!(matches!(
+            storage.inventory(0),
+            Err(crate::CaptureError::InvalidInventoryLimit)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn injected_inventory_derives_sorted_exact_aggregates_and_rejects_ambiguity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary_name = format!(
+            "{}fixture.tmp",
+            capture_temporary_file_prefix("planned.eewc")?
+        );
+        let inventory = CaptureStorageInventory::from_objects(
+            123,
+            vec![
+                CaptureStorageInventoryObject::new(
+                    "z-final.eewc",
+                    3,
+                    CaptureStorageInventoryObjectKind::Finalized,
+                )?,
+                CaptureStorageInventoryObject::new(
+                    &temporary_name,
+                    4,
+                    CaptureStorageInventoryObjectKind::Temporary,
+                )?,
+                CaptureStorageInventoryObject::new(
+                    "a-final.json",
+                    2,
+                    CaptureStorageInventoryObjectKind::Finalized,
+                )?,
+            ],
+        )?;
+        assert!(
+            inventory
+                .objects()
+                .windows(2)
+                .all(|pair| pair[0].file_name() < pair[1].file_name())
+        );
+        assert_eq!(inventory.snapshot().available_bytes(), 123);
+        assert_eq!(inventory.snapshot().finalized_bytes(), 5);
+        assert_eq!(inventory.snapshot().temporary_bytes(), 4);
+        assert_eq!(inventory.snapshot().finalized_file_count(), 2);
+        assert_eq!(inventory.snapshot().temporary_file_count(), 1);
+        assert!(
+            CaptureStorageInventoryObject::new(
+                temporary_name,
+                4,
+                CaptureStorageInventoryObjectKind::Finalized,
+            )
+            .is_err()
+        );
+        assert!(
+            CaptureStorageInventory::from_objects(
+                123,
+                vec![
+                    CaptureStorageInventoryObject::new(
+                        "duplicate.eewc",
+                        1,
+                        CaptureStorageInventoryObjectKind::Finalized,
+                    )?,
+                    CaptureStorageInventoryObject::new(
+                        "duplicate.eewc",
+                        1,
+                        CaptureStorageInventoryObjectKind::Finalized,
+                    )?,
+                ],
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn capture_temporary_identity_is_bound_to_its_final_target()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chunk = "00.eewc";
+        let manifest = "11.manifest.json";
+        let name = format!("{}random.tmp", capture_temporary_file_prefix(chunk)?);
+        assert!(capture_temporary_file_belongs_to(&name, chunk)?);
+        assert!(!capture_temporary_file_belongs_to(&name, manifest)?);
+        assert!(!capture_temporary_file_belongs_to(
+            ".eew-capture-legacy.tmp",
+            chunk
+        )?);
+        assert!(!capture_temporary_file_belongs_to(
+            &capture_temporary_file_prefix(chunk)?,
+            chunk
+        )?);
         Ok(())
     }
 
