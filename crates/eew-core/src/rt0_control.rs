@@ -23,7 +23,8 @@ use crate::{
     ACQUISITION_APPLICATION_DIAGNOSTIC_SCHEMA, ActivationBackupRule,
     ActivationEncryptionDisposition, ActivationEvidenceReference, ActivationGate,
     ActivationReadinessLevel, ActivationReleaseStage, ActivationRetentionTier,
-    ActivationSeedLinkProtocol, ActivationTransportSecurity, ValidatedRawCaptureActivation,
+    ActivationSeedLinkProtocol, ActivationTransportSecurity, PreparedRt0ReferenceHostBoundary,
+    Rt0ReferenceStorageRoot, ValidatedRawCaptureActivation,
 };
 
 /// Exact control-registration schema.
@@ -371,6 +372,7 @@ pub struct PreparedRt0PrecontactAuthority {
     control: ValidatedRt0ControlRegistration,
     runtime: Rt0RuntimeBinding,
     storage_roots: Rt0StorageRootIdentities,
+    reference_host: PreparedRt0ReferenceHostBoundary,
 }
 
 impl PreparedRt0PrecontactAuthority {
@@ -397,6 +399,11 @@ impl PreparedRt0PrecontactAuthority {
     #[must_use]
     pub const fn storage_roots(&self) -> Rt0StorageRootIdentities {
         self.storage_roots
+    }
+
+    #[must_use]
+    pub const fn reference_host(&self) -> &PreparedRt0ReferenceHostBoundary {
+        &self.reference_host
     }
 }
 
@@ -436,16 +443,274 @@ pub fn prepare_rt0_precontact_authority(
     control: ValidatedRt0ControlRegistration,
     runtime: Rt0RuntimeBinding,
     storage_roots: Rt0StorageRootIdentities,
+    reference_host: PreparedRt0ReferenceHostBoundary,
 ) -> Result<PreparedRt0PrecontactAuthority, Rt0ControlError> {
     validate_control_registration(control.record(), &activation)?;
     validate_runtime_binding(&runtime, &activation, &control)?;
     validate_storage_root_bindings(storage_roots, &runtime)?;
+    validate_reference_host_binding(
+        &reference_host,
+        &activation,
+        &control,
+        &runtime,
+        storage_roots,
+    )?;
     Ok(PreparedRt0PrecontactAuthority {
         activation,
         control,
         runtime,
         storage_roots,
+        reference_host,
     })
+}
+
+fn validate_reference_host_binding(
+    reference_host: &PreparedRt0ReferenceHostBoundary,
+    activation: &ValidatedRawCaptureActivation,
+    control: &ValidatedRt0ControlRegistration,
+    runtime: &Rt0RuntimeBinding,
+    storage_roots: Rt0StorageRootIdentities,
+) -> Result<(), Rt0ControlError> {
+    let activation_record = activation.record();
+    let host_profile = reference_host.host_profile();
+    let host = host_profile.record();
+    let clock_profile = reference_host.clock_profile();
+    let clock = clock_profile.record();
+    let latest = reference_host.latest_observation().record();
+    let host_hash = host_profile.canonical_sha256().to_hex();
+    let clock_hash = clock_profile.canonical_sha256().to_hex();
+
+    for (field, expected, observed) in [
+        (
+            "reference_host.host_profile_sha256",
+            &activation_record.host.profile.sha256,
+            &host_hash,
+        ),
+        (
+            "reference_host.runtime_host_profile_sha256",
+            &runtime.host_profile_sha256,
+            &host_hash,
+        ),
+        (
+            "reference_host.clock_profile_sha256",
+            &activation_record.clock.profile.sha256,
+            &clock_hash,
+        ),
+        (
+            "reference_host.runtime_clock_profile_sha256",
+            &runtime.clock_profile_sha256,
+            &clock_hash,
+        ),
+        (
+            "reference_host.operating_system",
+            &activation_record.host.operating_system,
+            &host.operating_system,
+        ),
+        (
+            "reference_host.architecture",
+            &activation_record.host.architecture,
+            &host.architecture,
+        ),
+        (
+            "reference_host.filesystem",
+            &activation_record.host.filesystem,
+            &host.filesystem,
+        ),
+        (
+            "reference_host.mount_options_sha256",
+            &activation_record.host.mount_options_sha256,
+            &host.mount_options_sha256,
+        ),
+        (
+            "reference_host.storage_device_identity_sha256",
+            &activation_record.host.storage_device_identity_sha256,
+            &host.storage_device_identity_sha256,
+        ),
+        (
+            "reference_host.runtime_role_id",
+            &activation_record.host.runtime_identity,
+            &host.runtime_role_id,
+        ),
+        (
+            "reference_host.utc_source",
+            &activation_record.clock.utc_source,
+            &clock.utc_source,
+        ),
+        (
+            "reference_host.monotonic_source",
+            &activation_record.clock.monotonic_source,
+            &clock.monotonic_source,
+        ),
+    ] {
+        require_exact(field, expected, observed)?;
+    }
+
+    for (field, expected, observed) in [
+        (
+            "reference_host.logical_cpu_count",
+            activation_record.host.logical_cpu_count,
+            host.logical_cpu_count,
+        ),
+        (
+            "reference_host.ram_bytes",
+            activation_record.host.ram_bytes,
+            host.ram_bytes,
+        ),
+        (
+            "reference_host.available_bytes",
+            activation_record.host.available_bytes,
+            latest.available_bytes,
+        ),
+        (
+            "reference_host.maximum_finalized_bytes",
+            activation_record.limits.maximum_finalized_bytes,
+            host.maximum_finalized_bytes,
+        ),
+        (
+            "reference_host.maximum_staging_bytes",
+            activation_record.limits.maximum_staging_bytes,
+            host.maximum_staging_bytes,
+        ),
+        (
+            "reference_host.reserved_operator_bytes",
+            activation_record.limits.reserved_operator_bytes,
+            host.reserved_operator_bytes,
+        ),
+        (
+            "reference_host.warning_free_bytes",
+            activation_record.limits.warning_free_bytes,
+            host.warning_free_bytes,
+        ),
+        (
+            "reference_host.stop_free_bytes",
+            activation_record.limits.stop_free_bytes,
+            host.stop_free_bytes,
+        ),
+        (
+            "reference_host.required_available_bytes",
+            activation_record.limits.available_bytes,
+            host.required_available_bytes,
+        ),
+        (
+            "reference_host.valid_offset_max_micros",
+            activation_record.clock.valid_offset_max_micros,
+            clock.valid_offset_max_micros,
+        ),
+        (
+            "reference_host.degraded_offset_max_micros",
+            activation_record.clock.degraded_offset_max_micros,
+            clock.degraded_offset_max_micros,
+        ),
+        (
+            "reference_host.stop_offset_micros",
+            activation_record.clock.stop_offset_micros,
+            clock.stop_offset_micros,
+        ),
+        (
+            "reference_host.uncertainty_max_micros",
+            activation_record.clock.uncertainty_max_micros,
+            clock.uncertainty_max_micros,
+        ),
+        (
+            "reference_host.monitor_interval_millis",
+            activation_record.clock.monitor_interval_millis,
+            clock.monitor_interval_millis,
+        ),
+        (
+            "reference_host.holdover_max_millis",
+            activation_record.clock.holdover_max_millis,
+            clock.holdover_max_millis,
+        ),
+    ] {
+        compare_u64(field, expected, observed)?;
+    }
+
+    if host.frozen_utc_unix_nanos > activation_record.identity.frozen_utc_unix_nanos
+        || clock.frozen_utc_unix_nanos > activation_record.identity.frozen_utc_unix_nanos
+        || latest.observed_utc_unix_nanos > activation_record.identity.frozen_utc_unix_nanos
+    {
+        return invalid(
+            "reference_host.time",
+            "profiles and latest observation must precede the activation freeze",
+        );
+    }
+    let latest_age_nanos = activation_record
+        .identity
+        .frozen_utc_unix_nanos
+        .checked_sub(latest.observed_utc_unix_nanos)
+        .ok_or_else(|| Rt0ControlError::InvalidField {
+            field: "reference_host.latest_observation_age".to_owned(),
+            reason: "activation/latest-observation subtraction overflowed".to_owned(),
+        })?;
+    let maximum_age_nanos = clock
+        .maximum_observation_gap_millis
+        .checked_mul(1_000_000)
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or_else(|| Rt0ControlError::InvalidField {
+            field: "reference_host.latest_observation_age".to_owned(),
+            reason: "registered observation age overflowed i64 nanoseconds".to_owned(),
+        })?;
+    if latest_age_nanos > maximum_age_nanos {
+        return invalid(
+            "reference_host.latest_observation_age",
+            "latest ready observation is stale at activation freeze",
+        );
+    }
+    if !activation_record.clock.stop_on_monitor_loss
+        || !activation_record.clock.stop_on_sleep_resume
+        || !clock.stop_on_monitor_loss
+        || !clock.stop_on_sleep_resume
+    {
+        return invalid(
+            "reference_host.clock_stop_rules",
+            "monitor loss and sleep/resume must remain fail-closed",
+        );
+    }
+
+    let roots = [
+        (
+            Rt0ReferenceStorageRoot::Raw,
+            storage_roots.raw,
+            &activation_record.host.capture_root_identity_sha256,
+        ),
+        (
+            Rt0ReferenceStorageRoot::Ledger,
+            storage_roots.ledger,
+            &activation_record.host.ledger_root_identity_sha256,
+        ),
+        (
+            Rt0ReferenceStorageRoot::Output,
+            storage_roots.output,
+            &activation_record.operations.output_root_identity_sha256,
+        ),
+        (
+            Rt0ReferenceStorageRoot::Retention,
+            storage_roots.retention,
+            &control.record.retention_root_identity_sha256,
+        ),
+    ];
+    for (root, opaque, registered) in roots {
+        let profiled = host
+            .roots
+            .iter()
+            .find(|value| value.root == root)
+            .ok_or_else(|| Rt0ControlError::InvalidField {
+                field: "reference_host.roots".to_owned(),
+                reason: "required root profile is absent".to_owned(),
+            })?;
+        require_exact(
+            "reference_host.root_identity_sha256",
+            registered,
+            &profiled.root_identity_sha256,
+        )?;
+        if !opaque.matches_registered_sha256(&profiled.root_identity_sha256) {
+            return invalid(
+                "reference_host.root_identity_sha256",
+                "opaque storage handle differs from the exact host profile",
+            );
+        }
+    }
+    Ok(())
 }
 
 fn validate_storage_root_bindings(

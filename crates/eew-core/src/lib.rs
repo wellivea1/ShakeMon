@@ -58,6 +58,7 @@ mod response_correction;
 mod rt0_control;
 mod rt0_deletion;
 mod rt0_format_v2_owner;
+mod rt0_reference_host;
 mod runtime;
 mod sample_grid;
 mod stationxml_refresh;
@@ -404,6 +405,21 @@ pub use rt0_deletion::{
 };
 pub use rt0_format_v2_owner::{
     PreparedRt0FormatV2Owner, Rt0FormatV2OwnerError, prepare_rt0_format_v2_owner,
+};
+pub use rt0_reference_host::{
+    MAX_RT0_REFERENCE_HOST_ARTIFACT_BYTES, MAX_RT0_REFERENCE_HOST_OBSERVATIONS,
+    PreparedRt0ReferenceHostBoundary, RT0_REFERENCE_CLOCK_PROFILE_SCHEMA,
+    RT0_REFERENCE_HOST_OBSERVATION_SCHEMA, RT0_REFERENCE_HOST_PROFILE_SCHEMA,
+    RT0_REFERENCE_HOST_ROLE_IDS, Rt0ClockMonitorStatus, Rt0ReferenceClockObservation,
+    Rt0ReferenceClockProfile, Rt0ReferenceHostAssessment, Rt0ReferenceHostError,
+    Rt0ReferenceHostNoGoReason, Rt0ReferenceHostObservation, Rt0ReferenceHostProbeFailure,
+    Rt0ReferenceHostProfile, Rt0ReferenceHostVerdict, Rt0ReferenceRootObservation,
+    Rt0ReferenceRootProfile, Rt0ReferenceStorageRoot, ValidatedRt0ReferenceClockProfile,
+    ValidatedRt0ReferenceHostObservation, ValidatedRt0ReferenceHostProfile,
+    assess_rt0_reference_host, prepare_rt0_reference_clock_profile,
+    prepare_rt0_reference_host_boundary, prepare_rt0_reference_host_observation,
+    prepare_rt0_reference_host_profile, verify_rt0_reference_clock_profile_bytes,
+    verify_rt0_reference_host_observation_bytes, verify_rt0_reference_host_profile_bytes,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 pub use sample_grid::{
