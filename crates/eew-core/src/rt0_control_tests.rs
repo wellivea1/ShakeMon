@@ -11,8 +11,16 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::{
-    RT0_DELETION_EXECUTOR_IDENTITY, RawCaptureActivation, Rt0DeletionExecutor,
-    Rt0DeletionExecutorError, prepare_rt0_format_v2_owner, verify_raw_capture_activation_bytes,
+    RT0_DELETION_EXECUTOR_IDENTITY, RT0_REFERENCE_CLOCK_PROFILE_SCHEMA,
+    RT0_REFERENCE_HOST_OBSERVATION_SCHEMA, RT0_REFERENCE_HOST_PROFILE_SCHEMA,
+    RT0_REFERENCE_HOST_ROLE_IDS, RawCaptureActivation, Rt0ClockMonitorStatus, Rt0DeletionExecutor,
+    Rt0DeletionExecutorError, Rt0ReferenceClockObservation, Rt0ReferenceClockProfile,
+    Rt0ReferenceHostError, Rt0ReferenceHostObservation, Rt0ReferenceHostProfile,
+    Rt0ReferenceRootObservation, Rt0ReferenceRootProfile, Rt0ReferenceStorageRoot,
+    ValidatedRt0ReferenceClockProfile, ValidatedRt0ReferenceHostProfile,
+    prepare_rt0_format_v2_owner, prepare_rt0_reference_clock_profile,
+    prepare_rt0_reference_host_boundary, prepare_rt0_reference_host_observation,
+    prepare_rt0_reference_host_profile, verify_raw_capture_activation_bytes,
 };
 
 fn hash(byte: char) -> String {
@@ -33,6 +41,7 @@ fn activation_record() -> Result<RawCaptureActivation, Box<dyn std::error::Error
     value.limits.maximum_file_count = POLICY_FILE_COUNT;
     value.limits.available_bytes = POLICY_REQUIRED_AVAILABLE_BYTES;
     value.host.available_bytes = POLICY_REQUIRED_AVAILABLE_BYTES;
+    value.host.runtime_identity = RT0_REFERENCE_HOST_ROLE_IDS[0].to_owned();
     value.host.capture_root_identity_sha256 = test_storage_identity(b"raw").1;
     value.host.ledger_root_identity_sha256 = test_storage_identity(b"ledger").1;
     value.operations.output_root_identity_sha256 = test_storage_identity(b"output").1;
@@ -49,6 +58,7 @@ fn activation_record() -> Result<RawCaptureActivation, Box<dyn std::error::Error
                 sha256: hash('9'),
             },
         );
+    bind_reference_profiles(&mut value, &test_storage_identity(b"retention").1)?;
     Ok(value)
 }
 
@@ -136,6 +146,197 @@ fn roots() -> Result<Rt0StorageRootIdentities, Rt0ControlError> {
         test_storage_identity(b"output").0,
         test_storage_identity(b"retention").0,
     )
+}
+
+fn reference_profiles(
+    activation: &RawCaptureActivation,
+    retention_root_identity_sha256: &str,
+) -> Result<
+    (
+        ValidatedRt0ReferenceHostProfile,
+        ValidatedRt0ReferenceClockProfile,
+    ),
+    Rt0ReferenceHostError,
+> {
+    let root_identities = [
+        activation.host.capture_root_identity_sha256.clone(),
+        activation.host.ledger_root_identity_sha256.clone(),
+        activation.operations.output_root_identity_sha256.clone(),
+        retention_root_identity_sha256.to_owned(),
+    ];
+    let roots = [
+        Rt0ReferenceStorageRoot::Raw,
+        Rt0ReferenceStorageRoot::Ledger,
+        Rt0ReferenceStorageRoot::Output,
+        Rt0ReferenceStorageRoot::Retention,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, root)| Rt0ReferenceRootProfile {
+        root,
+        root_identity_sha256: root_identities[index].clone(),
+        acl_descriptor_sha256: format!("{:064x}", 0x100 + index),
+        acl_owner_identity_sha256: format!("{:064x}", 0x200 + index),
+        inheritance_protected: true,
+        least_privilege_verified: true,
+        required_access_verified: true,
+        authorized_readers_verified: true,
+        unexpected_read_principal_count: 0,
+        unexpected_write_principal_count: 0,
+    })
+    .collect();
+    let host = prepare_rt0_reference_host_profile(Rt0ReferenceHostProfile {
+        schema_version: RT0_REFERENCE_HOST_PROFILE_SCHEMA.to_owned(),
+        profile_id: "rt0-test-reference-host".to_owned(),
+        frozen_utc_unix_nanos: activation.identity.frozen_utc_unix_nanos - 4_000_000_000,
+        probe_implementation_sha256: hash('4'),
+        operating_system: activation.host.operating_system.clone(),
+        architecture: activation.host.architecture.clone(),
+        filesystem: activation.host.filesystem.clone(),
+        mount_options_sha256: activation.host.mount_options_sha256.clone(),
+        storage_device_identity_sha256: activation.host.storage_device_identity_sha256.clone(),
+        runtime_role_id: activation.host.runtime_identity.clone(),
+        runtime_identity_sha256: hash('5'),
+        logical_cpu_count: activation.host.logical_cpu_count,
+        ram_bytes: activation.host.ram_bytes,
+        volume_total_bytes: activation.host.available_bytes.saturating_mul(8),
+        allocation_unit_bytes: 4_096,
+        roots,
+        authorized_reader_role_ids: RT0_REFERENCE_HOST_ROLE_IDS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        maximum_finalized_bytes: activation.limits.maximum_finalized_bytes,
+        maximum_staging_bytes: activation.limits.maximum_staging_bytes,
+        reserved_operator_bytes: activation.limits.reserved_operator_bytes,
+        warning_free_bytes: activation.limits.warning_free_bytes,
+        stop_free_bytes: activation.limits.stop_free_bytes,
+        required_available_bytes: activation.limits.available_bytes,
+        local_fixed_storage: true,
+        root_paths_are_non_repository: true,
+        root_paths_are_non_sync: true,
+        root_paths_are_pairwise_distinct: true,
+        reparse_points_absent: true,
+        directory_sync_supported: true,
+        hard_link_count_supported: true,
+        no_clobber_supported: true,
+        backup_disabled: true,
+        indexing_disabled: true,
+        claims: Rt0ClaimLimits::conservative(),
+    })?;
+    let clock = prepare_rt0_reference_clock_profile(Rt0ReferenceClockProfile {
+        schema_version: RT0_REFERENCE_CLOCK_PROFILE_SCHEMA.to_owned(),
+        profile_id: "rt0-test-reference-clock".to_owned(),
+        frozen_utc_unix_nanos: activation.identity.frozen_utc_unix_nanos - 4_000_000_000,
+        probe_implementation_sha256: hash('4'),
+        utc_source: activation.clock.utc_source.clone(),
+        monotonic_source: activation.clock.monotonic_source.clone(),
+        monitor_backend: "injected-test-clock".to_owned(),
+        valid_offset_max_micros: activation.clock.valid_offset_max_micros,
+        degraded_offset_max_micros: activation.clock.degraded_offset_max_micros,
+        stop_offset_micros: activation.clock.stop_offset_micros,
+        uncertainty_max_micros: activation.clock.uncertainty_max_micros,
+        monitor_interval_millis: activation.clock.monitor_interval_millis,
+        holdover_max_millis: activation.clock.holdover_max_millis,
+        maximum_observation_gap_millis: activation
+            .clock
+            .monitor_interval_millis
+            .saturating_mul(2)
+            .min(activation.clock.holdover_max_millis),
+        maximum_cross_domain_delta_micros: 100,
+        stop_on_monitor_loss: activation.clock.stop_on_monitor_loss,
+        stop_on_sleep_resume: activation.clock.stop_on_sleep_resume,
+        claims: Rt0ClaimLimits::conservative(),
+    })?;
+    Ok((host, clock))
+}
+
+fn bind_reference_profiles(
+    activation: &mut RawCaptureActivation,
+    retention_root_identity_sha256: &str,
+) -> Result<(), Rt0ReferenceHostError> {
+    let (host, clock) = reference_profiles(activation, retention_root_identity_sha256)?;
+    activation.host.profile.sha256 = host.canonical_sha256().to_hex();
+    activation.clock.profile.sha256 = clock.canonical_sha256().to_hex();
+    Ok(())
+}
+
+fn reference_host_boundary(
+    activation: &ValidatedRawCaptureActivation,
+    control: &ValidatedRt0ControlRegistration,
+) -> Result<PreparedRt0ReferenceHostBoundary, Rt0ReferenceHostError> {
+    let (host, clock) = reference_profiles(
+        activation.record(),
+        &control.record().retention_root_identity_sha256,
+    )?;
+    let observation = |sequence: u64| {
+        let host_record = host.record();
+        Rt0ReferenceHostObservation {
+            schema_version: RT0_REFERENCE_HOST_OBSERVATION_SCHEMA.to_owned(),
+            observation_id: format!("rt0-test-host-observation-{sequence}"),
+            host_profile_sha256: host.canonical_sha256().to_hex(),
+            clock_profile_sha256: clock.canonical_sha256().to_hex(),
+            probe_implementation_sha256: host_record.probe_implementation_sha256.clone(),
+            probe_evidence_sha256: format!("{:064x}", 0x300 + sequence),
+            sequence,
+            observed_utc_unix_nanos: activation.record().identity.frozen_utc_unix_nanos
+                - i64::try_from(3_u64.saturating_sub(sequence)).unwrap_or(0) * 1_000_000_000,
+            observed_monotonic_nanos: sequence * 1_000_000_000,
+            operating_system: host_record.operating_system.clone(),
+            architecture: host_record.architecture.clone(),
+            filesystem: host_record.filesystem.clone(),
+            mount_options_sha256: host_record.mount_options_sha256.clone(),
+            storage_device_identity_sha256: host_record.storage_device_identity_sha256.clone(),
+            runtime_identity_sha256: host_record.runtime_identity_sha256.clone(),
+            logical_cpu_count: host_record.logical_cpu_count,
+            ram_bytes: host_record.ram_bytes,
+            volume_total_bytes: host_record.volume_total_bytes,
+            allocation_unit_bytes: host_record.allocation_unit_bytes,
+            available_bytes: activation.record().host.available_bytes,
+            roots: host_record
+                .roots
+                .iter()
+                .map(|value| Rt0ReferenceRootObservation {
+                    root: value.root,
+                    root_identity_sha256: value.root_identity_sha256.clone(),
+                    acl_descriptor_sha256: value.acl_descriptor_sha256.clone(),
+                    acl_owner_identity_sha256: value.acl_owner_identity_sha256.clone(),
+                    inheritance_protected: value.inheritance_protected,
+                    least_privilege_verified: value.least_privilege_verified,
+                    required_access_verified: value.required_access_verified,
+                    authorized_readers_verified: value.authorized_readers_verified,
+                    unexpected_read_principal_count: value.unexpected_read_principal_count,
+                    unexpected_write_principal_count: value.unexpected_write_principal_count,
+                })
+                .collect(),
+            local_fixed_storage: true,
+            root_paths_are_non_repository: true,
+            root_paths_are_non_sync: true,
+            root_paths_are_pairwise_distinct: true,
+            reparse_points_absent: true,
+            directory_sync_supported: true,
+            hard_link_count_supported: true,
+            no_clobber_supported: true,
+            backup_disabled: true,
+            indexing_disabled: true,
+            filesystem_quiescent: true,
+            probe_failure: None,
+            clock: Rt0ReferenceClockObservation {
+                status: Rt0ClockMonitorStatus::Synchronized,
+                utc_source: clock.record().utc_source.clone(),
+                monotonic_source: clock.record().monotonic_source.clone(),
+                offset_micros: Some(1),
+                uncertainty_micros: Some(1),
+                last_success_age_millis: Some(1),
+                sleep_resume_generation: 1,
+                sleep_resume_observed: false,
+            },
+            claims: Rt0ClaimLimits::conservative(),
+        }
+    };
+    let first = prepare_rt0_reference_host_observation(observation(1), &host, &clock)?;
+    let second = prepare_rt0_reference_host_observation(observation(2), &host, &clock)?;
+    prepare_rt0_reference_host_boundary(host, clock, vec![first, second])
 }
 
 fn raw_objects() -> Vec<Rt0RawObjectReference> {
@@ -478,13 +679,15 @@ fn deletion_fixture() -> Result<DeletionFixture, Box<dyn std::error::Error>> {
         .ok_or("output identity absent")?
         .registration_sha256()
         .to_hex();
-    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
-    let mut control_record = control_record(&activation);
-    control_record.retention_root_identity_sha256 = retention
+    let retention_identity = retention
         .storage_identity()
         .ok_or("retention identity absent")?
         .registration_sha256()
         .to_hex();
+    bind_reference_profiles(&mut activation_record, &retention_identity)?;
+    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
+    let mut control_record = control_record(&activation);
+    control_record.retention_root_identity_sha256 = retention_identity;
     let control = prepare_rt0_control_registration(control_record, &activation)?;
     let storage_roots = Rt0StorageRootIdentities::new(
         raw.storage_identity().ok_or("raw identity absent")?,
@@ -499,6 +702,7 @@ fn deletion_fixture() -> Result<DeletionFixture, Box<dyn std::error::Error>> {
         control.clone(),
         runtime_binding(&activation, &control),
         storage_roots,
+        reference_host_boundary(&activation, &control)?,
     )?;
 
     let mut objects_and_bytes = vec![
@@ -1291,12 +1495,14 @@ fn complete_control_chain_round_trips_without_contact_or_mutation()
         test_storage_identity(b"output").0,
         test_storage_identity(b"different-retention").0,
     )?;
+    let reference_host = reference_host_boundary(&activation, &control)?;
     assert!(
         prepare_rt0_precontact_authority(
             activation.clone(),
             control.clone(),
             runtime_binding(&activation, &control),
             mismatched_roots,
+            reference_host.clone(),
         )
         .is_err()
     );
@@ -1305,8 +1511,10 @@ fn complete_control_chain_round_trips_without_contact_or_mutation()
         control.clone(),
         runtime_binding(&activation, &control),
         roots()?,
+        reference_host,
     )?;
     assert!(!authority.provider_contacted());
+    assert!(!authority.reference_host().provider_contacted());
 
     let result = prepare_rt0_result(
         result_record(&activation, &control),
@@ -1405,33 +1613,47 @@ fn complete_control_chain_round_trips_without_contact_or_mutation()
         Some(&revocation),
         Some(&tombstone),
     )?;
-    assert_eq!(
+    let observed_hashes = [
         control.canonical_sha256().to_hex(),
-        "6e3a60e81c29b860fe027195ac6063d8965af1c12bccbbc4e1f51c0398258721"
-    );
-    assert_eq!(
         result.canonical_sha256().to_hex(),
-        "ff2bf3fff50de3d73d3b0fdba9987eed6e1bc353d26d001491836ddd13b18f61"
-    );
-    assert_eq!(
         revocation.canonical_sha256().to_hex(),
-        "ce9606bbcfec822cd416cc7b8c92862b22f3174ecd2d93e4517fb401f2252b1c"
-    );
-    assert_eq!(
         deletion.canonical_sha256().to_hex(),
-        "795be45d25a8564445583fd4209e928501aa8d60e999687db7d8fb114ef7df72"
-    );
-    assert_eq!(
         intent.canonical_sha256().to_hex(),
-        "88dd482a652dcf9ca7f37ee1fc6f543539f13d7d7be6b19d419b096676e5568e"
-    );
-    assert_eq!(
         tombstone.canonical_sha256().to_hex(),
-        "70892acf30f741a2e1251c4656a9da08317e245a79e36a9ca1e575436b89c4d5"
-    );
-    assert_eq!(
         successor.canonical_sha256().to_hex(),
-        "4f02ae631f4a3cb2aee1031ac2bab66e9569e41f1cc2465abb574be7dd7a461b"
+    ];
+    assert_eq!(
+        observed_hashes,
+        [
+            "aa57fa5f4b8f3e6239d84f2746763263f5fd3e67d430191f8a615aac363d74f3",
+            "f5ac7a37c4a9429040814777ae68ea3382641a76818b1ce9f47d9a8488432ce2",
+            "655d444b7fef92841e50195f048a456738a55408d816d83a68dba9b2e3e5e704",
+            "f92c8ceb2b5af61e6000be9d4935f85b4df19e16ef530baed22af8562998998e",
+            "0703746467d3864c76da549e769285d6407b0d760ee3d058d54b168f3a9f956f",
+            "2da37a46ea5a77892615986f53234babe2f341e74a27788c91cf35db8f1ac268",
+            "c6f9ec9585381134aeaf88b0678efa1af1a7b1d4f76c45dbdb4f8c3730a7b305",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn precontact_authority_rejects_host_fact_drift_behind_a_stale_profile_hash()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut record = activation_record()?;
+    record.host.operating_system.push_str(" changed");
+    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&record)?)?;
+    let control = control(&activation)?;
+    let reference_host = reference_host_boundary(&activation, &control)?;
+    assert!(
+        prepare_rt0_precontact_authority(
+            activation.clone(),
+            control.clone(),
+            runtime_binding(&activation, &control),
+            roots()?,
+            reference_host,
+        )
+        .is_err()
     );
     Ok(())
 }
@@ -1846,13 +2068,15 @@ fn immutable_writer_uses_registered_roots_no_clobber_and_readback()
         .ok_or("output identity absent")?
         .registration_sha256()
         .to_hex();
-    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
-    let mut control_record = control_record(&activation);
-    control_record.retention_root_identity_sha256 = retention
+    let retention_identity = retention
         .storage_identity()
         .ok_or("retention identity absent")?
         .registration_sha256()
         .to_hex();
+    bind_reference_profiles(&mut activation_record, &retention_identity)?;
+    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
+    let mut control_record = control_record(&activation);
+    control_record.retention_root_identity_sha256 = retention_identity;
     let control = prepare_rt0_control_registration(control_record, &activation)?;
     let storage_roots = Rt0StorageRootIdentities::new(
         raw.storage_identity().ok_or("raw identity absent")?,
@@ -1867,6 +2091,7 @@ fn immutable_writer_uses_registered_roots_no_clobber_and_readback()
         control.clone(),
         runtime_binding(&activation, &control),
         storage_roots,
+        reference_host_boundary(&activation, &control)?,
     )?;
     assert!(
         Rt0ControlArtifactWriter::new(authority.clone(), retention.clone(), output.clone(),)
@@ -1997,13 +2222,15 @@ fn rt0_format2_owner_consumes_exact_authority_without_constructing_a_provider()
         .ok_or("output identity absent")?
         .registration_sha256()
         .to_hex();
-    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
-    let mut control_record = control_record(&activation);
-    control_record.retention_root_identity_sha256 = retention
+    let retention_identity = retention
         .storage_identity()
         .ok_or("retention identity absent")?
         .registration_sha256()
         .to_hex();
+    bind_reference_profiles(&mut activation_record, &retention_identity)?;
+    let activation = verify_raw_capture_activation_bytes(&serde_json::to_vec(&activation_record)?)?;
+    let mut control_record = control_record(&activation);
+    control_record.retention_root_identity_sha256 = retention_identity;
     let control = prepare_rt0_control_registration(control_record, &activation)?;
     let storage_roots = Rt0StorageRootIdentities::new(
         raw.storage_identity().ok_or("raw identity absent")?,
@@ -2013,17 +2240,20 @@ fn rt0_format2_owner_consumes_exact_authority_without_constructing_a_provider()
             .storage_identity()
             .ok_or("retention identity absent")?,
     )?;
+    let reference_host = reference_host_boundary(&activation, &control)?;
     let authority = prepare_rt0_precontact_authority(
         activation.clone(),
         control.clone(),
         runtime_binding(&activation, &control),
         storage_roots,
+        reference_host.clone(),
     )?;
     let duplicate_authority = prepare_rt0_precontact_authority(
         activation,
         control,
         runtime_binding(authority.activation(), authority.control()),
         storage_roots,
+        reference_host,
     )?;
 
     let prepared = prepare_rt0_format_v2_owner(

@@ -341,16 +341,34 @@ configuration selection, transport, or provider interface. Secure erasure,
 Windows hard-link detection, crash durability, filesystem qualification, and
 operational retention compliance are explicitly not claimed.
 
+A separately constructible durable format-2 owner persists exact record frames
+to one synchronized/read-back provisional object, verifies the released
+compressed chunk and manifest, removes only the exact staging object, and reads
+back a chained owner commit before returning ordered acquisition commits.
+Failure preserves classifiable provisional or unreferenced-final state and
+poisons the lifetime; inspection is read-only. No application or provider path
+constructs this owner.
+
+The precontact authority now also requires a ready-only reference-host token
+derived from canonical `eew.rt0-reference-host-profile/1`,
+`eew.rt0-reference-clock-profile/1`, and
+`eew.rt0-reference-host-observation/1` artifacts. The strict readers bind
+path-free host, runtime-role, four-root identity/ACL, capacity, filesystem, UTC
+source, uncertainty/holdover, monotonic, and sleep/resume facts. At least two
+contiguous observations are assessed deterministically; drift, inadequate
+space, unsafe ACL/filesystem state, monitor loss, degraded or invalid clock,
+observation gaps, and cross-domain discontinuity remain typed `no_go` evidence.
+Project-authored passing fixtures prove only the component contract, not that a
+real host is qualified.
+
 The current Package-E disposition is `no_go`. No accountable activation-bound
-provider-rights approval, immutable live activation registration,
-registered-live incremental format-2 owner, reference host/filesystem/clock
-profile, host abrupt-exit or long-run drill, named incident/operations
-authority, accepted stop/revocation/deletion approval, owned sanitizer
-campaign, or independent security/operations review exists. The reader,
-policy-shaped byte contracts, and local deletion component are structural
-safeguards only; they create no authority. An RT0 raw acquisition shadow is not
-yet gate-authorized, and neither application can contact a provider through
-this path.
+provider-rights approval, immutable live activation registration, actual
+reference-host profile/observation campaign, host abrupt-exit or long-run drill,
+named incident/operations authority, accepted stop/revocation/deletion approval,
+owned sanitizer campaign, or independent security/operations review exists.
+The readers and synthetic component tokens are structural safeguards only; they
+create no authority. An RT0 raw acquisition shadow is not yet gate-authorized,
+and neither application can contact a provider through this path.
 
 Historical format-1 captures remain independently verifiable:
 

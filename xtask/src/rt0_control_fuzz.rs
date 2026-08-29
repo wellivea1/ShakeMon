@@ -5,20 +5,28 @@ use eew_core::{
     ActivationEvidenceReference, ActivationGate, RT0_CONTROL_READER_SCHEMA,
     RT0_CONTROL_REGISTRATION_SCHEMA, RT0_DELETION_INTENT_FILE_SUFFIX, RT0_DELETION_INTENT_SCHEMA,
     RT0_DELETION_REGISTRATION_FILE_SUFFIX, RT0_DELETION_REGISTRATION_SCHEMA, RT0_METRICS_SCHEMA,
+    RT0_REFERENCE_CLOCK_PROFILE_SCHEMA, RT0_REFERENCE_HOST_OBSERVATION_SCHEMA,
+    RT0_REFERENCE_HOST_PROFILE_SCHEMA, RT0_REFERENCE_HOST_ROLE_IDS,
     RT0_RESULT_REVISION_FILE_SUFFIX, RT0_RESULT_SCHEMA, RT0_RETENTION_TOMBSTONE_FILE_SUFFIX,
     RT0_RETENTION_TOMBSTONE_SCHEMA, RT0_REVOCATION_SCHEMA, RawCaptureActivation, Rt0ClaimLimits,
-    Rt0ContactAccounting, Rt0ControlRegistration, Rt0DeletionDeadlineState, Rt0DeletionIntent,
-    Rt0DeletionOutcome, Rt0DeletionOutcomeDisposition, Rt0DeletionReason, Rt0DeletionRegistration,
-    Rt0RawObjectKind, Rt0RawObjectReference, Rt0Result, Rt0ResultStatus, Rt0RetentionTombstone,
-    Rt0Revocation, Rt0RevocationActorRole, Rt0StopReason, ValidatedRawCaptureActivation,
-    ValidatedRt0ControlRegistration, ValidatedRt0DeletionIntent, ValidatedRt0DeletionRegistration,
-    ValidatedRt0Result, ValidatedRt0RetentionTombstone, ValidatedRt0Revocation,
-    prepare_rt0_control_registration, prepare_rt0_deletion_intent,
-    prepare_rt0_deletion_registration, prepare_rt0_result, prepare_rt0_retention_tombstone,
+    Rt0ClockMonitorStatus, Rt0ContactAccounting, Rt0ControlRegistration, Rt0DeletionDeadlineState,
+    Rt0DeletionIntent, Rt0DeletionOutcome, Rt0DeletionOutcomeDisposition, Rt0DeletionReason,
+    Rt0DeletionRegistration, Rt0RawObjectKind, Rt0RawObjectReference, Rt0ReferenceClockObservation,
+    Rt0ReferenceClockProfile, Rt0ReferenceHostObservation, Rt0ReferenceHostProfile,
+    Rt0ReferenceRootObservation, Rt0ReferenceRootProfile, Rt0ReferenceStorageRoot, Rt0Result,
+    Rt0ResultStatus, Rt0RetentionTombstone, Rt0Revocation, Rt0RevocationActorRole, Rt0StopReason,
+    ValidatedRawCaptureActivation, ValidatedRt0ControlRegistration, ValidatedRt0DeletionIntent,
+    ValidatedRt0DeletionRegistration, ValidatedRt0ReferenceClockProfile,
+    ValidatedRt0ReferenceHostObservation, ValidatedRt0ReferenceHostProfile, ValidatedRt0Result,
+    ValidatedRt0RetentionTombstone, ValidatedRt0Revocation, prepare_rt0_control_registration,
+    prepare_rt0_deletion_intent, prepare_rt0_deletion_registration,
+    prepare_rt0_reference_clock_profile, prepare_rt0_reference_host_observation,
+    prepare_rt0_reference_host_profile, prepare_rt0_result, prepare_rt0_retention_tombstone,
     prepare_rt0_revocation, rt0_raw_inventory_sha256, verify_raw_capture_activation_bytes,
     verify_rt0_control_registration_bytes, verify_rt0_deletion_intent_bytes,
-    verify_rt0_deletion_registration_bytes, verify_rt0_result_bytes,
-    verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
+    verify_rt0_deletion_registration_bytes, verify_rt0_reference_clock_profile_bytes,
+    verify_rt0_reference_host_observation_bytes, verify_rt0_reference_host_profile_bytes,
+    verify_rt0_result_bytes, verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
 };
 
 const MAX_DECODED_SEED_BYTES: usize = 256 * 1024 + 1;
@@ -34,6 +42,9 @@ struct FuzzContext {
     intent: ValidatedRt0DeletionIntent,
     tombstone: ValidatedRt0RetentionTombstone,
     successor: ValidatedRt0Result,
+    host_profile: ValidatedRt0ReferenceHostProfile,
+    clock_profile: ValidatedRt0ReferenceClockProfile,
+    host_observation: ValidatedRt0ReferenceHostObservation,
 }
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
@@ -51,7 +62,7 @@ fn exercise_case(data: &[u8]) {
     let Some(context) = fuzz_context() else {
         return;
     };
-    match mode % 7 {
+    match mode % 10 {
         0 => {
             let _result = verify_rt0_control_registration_bytes(bytes, &context.activation);
         }
@@ -101,7 +112,7 @@ fn exercise_case(data: &[u8]) {
                 &context.result,
             );
         }
-        _ => {
+        6 => {
             let _result = verify_rt0_result_bytes(
                 bytes,
                 &context.activation,
@@ -109,6 +120,19 @@ fn exercise_case(data: &[u8]) {
                 Some(&context.result),
                 Some(&context.revocation),
                 Some(&context.tombstone),
+            );
+        }
+        7 => {
+            let _result = verify_rt0_reference_host_profile_bytes(bytes);
+        }
+        8 => {
+            let _result = verify_rt0_reference_clock_profile_bytes(bytes);
+        }
+        _ => {
+            let _result = verify_rt0_reference_host_observation_bytes(
+                bytes,
+                &context.host_profile,
+                &context.clock_profile,
             );
         }
     }
@@ -124,6 +148,9 @@ fn decode_compact_seed(data: &[u8]) -> Option<Vec<u8>> {
         b"valid-deletion-intent" => (4, context.intent.canonical_bytes()),
         b"valid-tombstone" => (5, context.tombstone.canonical_bytes()),
         b"valid-successor" => (6, context.successor.canonical_bytes()),
+        b"valid-reference-host-profile" => (7, context.host_profile.canonical_bytes()),
+        b"valid-reference-clock-profile" => (8, context.clock_profile.canonical_bytes()),
+        b"valid-reference-host-observation" => (9, context.host_observation.canonical_bytes()),
         _ => return decode_repeat_seed(data),
     };
     let mut decoded = Vec::with_capacity(bytes.len() + 1);
@@ -459,6 +486,184 @@ fn build_context() -> Option<FuzzContext> {
         Some(&tombstone),
     )
     .ok()?;
+    let root_profiles: Vec<_> = [
+        (
+            Rt0ReferenceStorageRoot::Raw,
+            activation
+                .record()
+                .host
+                .capture_root_identity_sha256
+                .clone(),
+        ),
+        (
+            Rt0ReferenceStorageRoot::Ledger,
+            activation.record().host.ledger_root_identity_sha256.clone(),
+        ),
+        (
+            Rt0ReferenceStorageRoot::Output,
+            activation
+                .record()
+                .operations
+                .output_root_identity_sha256
+                .clone(),
+        ),
+        (
+            Rt0ReferenceStorageRoot::Retention,
+            control.record().retention_root_identity_sha256.clone(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(index, (root, root_identity_sha256))| Rt0ReferenceRootProfile {
+            root,
+            root_identity_sha256,
+            acl_descriptor_sha256: format!("{:064x}", 0x100 + index),
+            acl_owner_identity_sha256: format!("{:064x}", 0x200 + index),
+            inheritance_protected: true,
+            least_privilege_verified: true,
+            required_access_verified: true,
+            authorized_readers_verified: true,
+            unexpected_read_principal_count: 0,
+            unexpected_write_principal_count: 0,
+        },
+    )
+    .collect();
+    let host_profile = prepare_rt0_reference_host_profile(Rt0ReferenceHostProfile {
+        schema_version: RT0_REFERENCE_HOST_PROFILE_SCHEMA.to_owned(),
+        profile_id: "fuzz-reference-host".to_owned(),
+        frozen_utc_unix_nanos: activation.record().identity.frozen_utc_unix_nanos - 2,
+        probe_implementation_sha256: repeated_hash('4'),
+        operating_system: activation.record().host.operating_system.clone(),
+        architecture: activation.record().host.architecture.clone(),
+        filesystem: activation.record().host.filesystem.clone(),
+        mount_options_sha256: activation.record().host.mount_options_sha256.clone(),
+        storage_device_identity_sha256: activation
+            .record()
+            .host
+            .storage_device_identity_sha256
+            .clone(),
+        runtime_role_id: RT0_REFERENCE_HOST_ROLE_IDS[0].to_owned(),
+        runtime_identity_sha256: repeated_hash('5'),
+        logical_cpu_count: activation.record().host.logical_cpu_count,
+        ram_bytes: activation.record().host.ram_bytes,
+        volume_total_bytes: 1024 * 1024 * 1024,
+        allocation_unit_bytes: 4_096,
+        roots: root_profiles,
+        authorized_reader_role_ids: RT0_REFERENCE_HOST_ROLE_IDS
+            .iter()
+            .map(|value| (*value).to_owned())
+            .collect(),
+        maximum_finalized_bytes: 96 * 1024 * 1024,
+        maximum_staging_bytes: 32 * 1024 * 1024,
+        reserved_operator_bytes: 64 * 1024 * 1024,
+        warning_free_bytes: 192 * 1024 * 1024,
+        stop_free_bytes: 96 * 1024 * 1024,
+        required_available_bytes: 192 * 1024 * 1024,
+        local_fixed_storage: true,
+        root_paths_are_non_repository: true,
+        root_paths_are_non_sync: true,
+        root_paths_are_pairwise_distinct: true,
+        reparse_points_absent: true,
+        directory_sync_supported: true,
+        hard_link_count_supported: true,
+        no_clobber_supported: true,
+        backup_disabled: true,
+        indexing_disabled: true,
+        claims: Rt0ClaimLimits::conservative(),
+    })
+    .ok()?;
+    let clock_profile = prepare_rt0_reference_clock_profile(Rt0ReferenceClockProfile {
+        schema_version: RT0_REFERENCE_CLOCK_PROFILE_SCHEMA.to_owned(),
+        profile_id: "fuzz-reference-clock".to_owned(),
+        frozen_utc_unix_nanos: activation.record().identity.frozen_utc_unix_nanos - 2,
+        probe_implementation_sha256: repeated_hash('4'),
+        utc_source: activation.record().clock.utc_source.clone(),
+        monotonic_source: activation.record().clock.monotonic_source.clone(),
+        monitor_backend: "injected-fuzz-clock".to_owned(),
+        valid_offset_max_micros: activation.record().clock.valid_offset_max_micros,
+        degraded_offset_max_micros: activation.record().clock.degraded_offset_max_micros,
+        stop_offset_micros: activation.record().clock.stop_offset_micros,
+        uncertainty_max_micros: activation.record().clock.uncertainty_max_micros,
+        monitor_interval_millis: activation.record().clock.monitor_interval_millis,
+        holdover_max_millis: activation.record().clock.holdover_max_millis,
+        maximum_observation_gap_millis: 2_000,
+        maximum_cross_domain_delta_micros: 100,
+        stop_on_monitor_loss: true,
+        stop_on_sleep_resume: true,
+        claims: Rt0ClaimLimits::conservative(),
+    })
+    .ok()?;
+    let host_observation = prepare_rt0_reference_host_observation(
+        Rt0ReferenceHostObservation {
+            schema_version: RT0_REFERENCE_HOST_OBSERVATION_SCHEMA.to_owned(),
+            observation_id: "fuzz-reference-host-observation".to_owned(),
+            host_profile_sha256: host_profile.canonical_sha256().to_hex(),
+            clock_profile_sha256: clock_profile.canonical_sha256().to_hex(),
+            probe_implementation_sha256: repeated_hash('4'),
+            probe_evidence_sha256: repeated_hash('6'),
+            sequence: 1,
+            observed_utc_unix_nanos: activation.record().identity.frozen_utc_unix_nanos - 1,
+            observed_monotonic_nanos: 1,
+            operating_system: host_profile.record().operating_system.clone(),
+            architecture: host_profile.record().architecture.clone(),
+            filesystem: host_profile.record().filesystem.clone(),
+            mount_options_sha256: host_profile.record().mount_options_sha256.clone(),
+            storage_device_identity_sha256: host_profile
+                .record()
+                .storage_device_identity_sha256
+                .clone(),
+            runtime_identity_sha256: host_profile.record().runtime_identity_sha256.clone(),
+            logical_cpu_count: host_profile.record().logical_cpu_count,
+            ram_bytes: host_profile.record().ram_bytes,
+            volume_total_bytes: host_profile.record().volume_total_bytes,
+            allocation_unit_bytes: host_profile.record().allocation_unit_bytes,
+            available_bytes: host_profile.record().required_available_bytes,
+            roots: host_profile
+                .record()
+                .roots
+                .iter()
+                .map(|value| Rt0ReferenceRootObservation {
+                    root: value.root,
+                    root_identity_sha256: value.root_identity_sha256.clone(),
+                    acl_descriptor_sha256: value.acl_descriptor_sha256.clone(),
+                    acl_owner_identity_sha256: value.acl_owner_identity_sha256.clone(),
+                    inheritance_protected: value.inheritance_protected,
+                    least_privilege_verified: value.least_privilege_verified,
+                    required_access_verified: value.required_access_verified,
+                    authorized_readers_verified: value.authorized_readers_verified,
+                    unexpected_read_principal_count: value.unexpected_read_principal_count,
+                    unexpected_write_principal_count: value.unexpected_write_principal_count,
+                })
+                .collect(),
+            local_fixed_storage: true,
+            root_paths_are_non_repository: true,
+            root_paths_are_non_sync: true,
+            root_paths_are_pairwise_distinct: true,
+            reparse_points_absent: true,
+            directory_sync_supported: true,
+            hard_link_count_supported: true,
+            no_clobber_supported: true,
+            backup_disabled: true,
+            indexing_disabled: true,
+            filesystem_quiescent: true,
+            probe_failure: None,
+            clock: Rt0ReferenceClockObservation {
+                status: Rt0ClockMonitorStatus::Synchronized,
+                utc_source: clock_profile.record().utc_source.clone(),
+                monotonic_source: clock_profile.record().monotonic_source.clone(),
+                offset_micros: Some(1),
+                uncertainty_micros: Some(1),
+                last_success_age_millis: Some(1),
+                sleep_resume_generation: 1,
+                sleep_resume_observed: false,
+            },
+            claims: Rt0ClaimLimits::conservative(),
+        },
+        &host_profile,
+        &clock_profile,
+    )
+    .ok()?;
     Some(FuzzContext {
         activation,
         control,
@@ -468,6 +673,9 @@ fn build_context() -> Option<FuzzContext> {
         intent,
         tombstone,
         successor,
+        host_profile,
+        clock_profile,
+        host_observation,
     })
 }
 
@@ -500,4 +708,32 @@ fn trim_one_line_ending(mut data: &[u8]) -> &[u8] {
         data = stripped;
     }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reviewed_reference_host_seeds_reach_all_three_reader_success_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let context = fuzz_context().ok_or("RT0 fuzz context is unavailable")?;
+        let host = decode_compact_seed(b"valid-reference-host-profile")
+            .ok_or("host-profile seed did not decode")?;
+        let clock = decode_compact_seed(b"valid-reference-clock-profile")
+            .ok_or("clock-profile seed did not decode")?;
+        let observation = decode_compact_seed(b"valid-reference-host-observation")
+            .ok_or("host-observation seed did not decode")?;
+        assert_eq!(host.first(), Some(&7));
+        assert_eq!(clock.first(), Some(&8));
+        assert_eq!(observation.first(), Some(&9));
+        verify_rt0_reference_host_profile_bytes(&host[1..])?;
+        verify_rt0_reference_clock_profile_bytes(&clock[1..])?;
+        verify_rt0_reference_host_observation_bytes(
+            &observation[1..],
+            &context.host_profile,
+            &context.clock_profile,
+        )?;
+        Ok(())
+    }
 }
