@@ -59,6 +59,7 @@ mod rt0_control;
 mod rt0_deletion;
 mod rt0_format_v2_owner;
 mod rt0_reference_host;
+mod rt0_windows_host_verification;
 mod runtime;
 mod sample_grid;
 mod stationxml_refresh;
@@ -424,6 +425,27 @@ pub use rt0_reference_host::{
     prepare_rt0_reference_host_profile, verify_rt0_reference_clock_profile_bytes,
     verify_rt0_reference_host_observation_bytes, verify_rt0_reference_host_probe_result_bytes,
     verify_rt0_reference_host_profile_bytes,
+};
+pub use rt0_windows_host_verification::{
+    MAX_RT0_WINDOWS_HOST_VERIFICATION_REGISTRATION_BYTES,
+    MAX_RT0_WINDOWS_HOST_VERIFICATION_RESULT_BYTES,
+    RT0_WINDOWS_HOST_VERIFICATION_OBSERVATION_SCHEMA,
+    RT0_WINDOWS_HOST_VERIFICATION_REGISTRATION_SCHEMA, RT0_WINDOWS_HOST_VERIFICATION_RESULT_SCHEMA,
+    Rt0WindowsAclVerificationBackend, Rt0WindowsBackupInventoryBackend,
+    Rt0WindowsClockMonitorBackend, Rt0WindowsDirectoryFlushBackend,
+    Rt0WindowsHostVerificationAssessment, Rt0WindowsHostVerificationDisposition,
+    Rt0WindowsHostVerificationError, Rt0WindowsHostVerificationNoGoReason,
+    Rt0WindowsHostVerificationObservation, Rt0WindowsHostVerificationProbeFailure,
+    Rt0WindowsHostVerificationRegistration, Rt0WindowsHostVerificationResult,
+    Rt0WindowsHostVerificationVerdict, Rt0WindowsIndexingBackend, Rt0WindowsSyncInventoryBackend,
+    ValidatedRt0WindowsHostVerificationObservation,
+    ValidatedRt0WindowsHostVerificationRegistration, ValidatedRt0WindowsHostVerificationResult,
+    assess_rt0_windows_host_verification, prepare_rt0_windows_host_verification_observation,
+    prepare_rt0_windows_host_verification_registration,
+    prepare_rt0_windows_host_verification_result,
+    verify_rt0_windows_host_verification_observation_bytes,
+    verify_rt0_windows_host_verification_registration_bytes,
+    verify_rt0_windows_host_verification_result_bytes,
 };
 pub use runtime::{GROUNDWORK_ASYNC_WORKER_THREADS, build_groundwork_runtime};
 pub use sample_grid::{

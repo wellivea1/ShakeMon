@@ -9,6 +9,8 @@ use eew_core::{
     RT0_REFERENCE_HOST_PROBE_RESULT_SCHEMA, RT0_REFERENCE_HOST_PROFILE_SCHEMA,
     RT0_REFERENCE_HOST_ROLE_IDS, RT0_RESULT_REVISION_FILE_SUFFIX, RT0_RESULT_SCHEMA,
     RT0_RETENTION_TOMBSTONE_FILE_SUFFIX, RT0_RETENTION_TOMBSTONE_SCHEMA, RT0_REVOCATION_SCHEMA,
+    RT0_WINDOWS_HOST_VERIFICATION_OBSERVATION_SCHEMA,
+    RT0_WINDOWS_HOST_VERIFICATION_REGISTRATION_SCHEMA, RT0_WINDOWS_HOST_VERIFICATION_RESULT_SCHEMA,
     RawCaptureActivation, Rt0ClaimLimits, Rt0ClockMonitorStatus, Rt0ContactAccounting,
     Rt0ControlRegistration, Rt0DeletionDeadlineState, Rt0DeletionIntent, Rt0DeletionOutcome,
     Rt0DeletionOutcomeDisposition, Rt0DeletionReason, Rt0DeletionRegistration, Rt0RawObjectKind,
@@ -16,21 +18,34 @@ use eew_core::{
     Rt0ReferenceHostObservation, Rt0ReferenceHostProbeDisposition, Rt0ReferenceHostProbeResult,
     Rt0ReferenceHostProfile, Rt0ReferenceRootObservation, Rt0ReferenceRootProfile,
     Rt0ReferenceStorageRoot, Rt0Result, Rt0ResultStatus, Rt0RetentionTombstone, Rt0Revocation,
-    Rt0RevocationActorRole, Rt0StopReason, ValidatedRawCaptureActivation,
-    ValidatedRt0ControlRegistration, ValidatedRt0DeletionIntent, ValidatedRt0DeletionRegistration,
+    Rt0RevocationActorRole, Rt0StopReason, Rt0WindowsAclVerificationBackend,
+    Rt0WindowsBackupInventoryBackend, Rt0WindowsClockMonitorBackend,
+    Rt0WindowsDirectoryFlushBackend, Rt0WindowsHostVerificationDisposition,
+    Rt0WindowsHostVerificationObservation, Rt0WindowsHostVerificationRegistration,
+    Rt0WindowsHostVerificationResult, Rt0WindowsHostVerificationVerdict, Rt0WindowsIndexingBackend,
+    Rt0WindowsSyncInventoryBackend, ValidatedRawCaptureActivation, ValidatedRt0ControlRegistration,
+    ValidatedRt0DeletionIntent, ValidatedRt0DeletionRegistration,
     ValidatedRt0ReferenceClockProfile, ValidatedRt0ReferenceHostObservation,
     ValidatedRt0ReferenceHostProbeResult, ValidatedRt0ReferenceHostProfile, ValidatedRt0Result,
-    ValidatedRt0RetentionTombstone, ValidatedRt0Revocation, assess_rt0_reference_host,
+    ValidatedRt0RetentionTombstone, ValidatedRt0Revocation,
+    ValidatedRt0WindowsHostVerificationObservation,
+    ValidatedRt0WindowsHostVerificationRegistration, ValidatedRt0WindowsHostVerificationResult,
+    assess_rt0_reference_host, assess_rt0_windows_host_verification,
     prepare_rt0_control_registration, prepare_rt0_deletion_intent,
     prepare_rt0_deletion_registration, prepare_rt0_reference_clock_profile,
     prepare_rt0_reference_host_observation, prepare_rt0_reference_host_probe_result,
     prepare_rt0_reference_host_profile, prepare_rt0_result, prepare_rt0_retention_tombstone,
-    prepare_rt0_revocation, rt0_raw_inventory_sha256, verify_raw_capture_activation_bytes,
-    verify_rt0_control_registration_bytes, verify_rt0_deletion_intent_bytes,
-    verify_rt0_deletion_registration_bytes, verify_rt0_reference_clock_profile_bytes,
-    verify_rt0_reference_host_observation_bytes, verify_rt0_reference_host_probe_result_bytes,
-    verify_rt0_reference_host_profile_bytes, verify_rt0_result_bytes,
-    verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
+    prepare_rt0_revocation, prepare_rt0_windows_host_verification_observation,
+    prepare_rt0_windows_host_verification_registration,
+    prepare_rt0_windows_host_verification_result, rt0_raw_inventory_sha256,
+    verify_raw_capture_activation_bytes, verify_rt0_control_registration_bytes,
+    verify_rt0_deletion_intent_bytes, verify_rt0_deletion_registration_bytes,
+    verify_rt0_reference_clock_profile_bytes, verify_rt0_reference_host_observation_bytes,
+    verify_rt0_reference_host_probe_result_bytes, verify_rt0_reference_host_profile_bytes,
+    verify_rt0_result_bytes, verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
+    verify_rt0_windows_host_verification_observation_bytes,
+    verify_rt0_windows_host_verification_registration_bytes,
+    verify_rt0_windows_host_verification_result_bytes,
 };
 
 const MAX_DECODED_SEED_BYTES: usize = 256 * 1024 + 1;
@@ -50,6 +65,9 @@ struct FuzzContext {
     clock_profile: ValidatedRt0ReferenceClockProfile,
     host_observation: ValidatedRt0ReferenceHostObservation,
     host_probe_result: ValidatedRt0ReferenceHostProbeResult,
+    host_verification_registration: ValidatedRt0WindowsHostVerificationRegistration,
+    host_verification_observation: ValidatedRt0WindowsHostVerificationObservation,
+    host_verification_result: ValidatedRt0WindowsHostVerificationResult,
 }
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
@@ -67,7 +85,7 @@ fn exercise_case(data: &[u8]) {
     let Some(context) = fuzz_context() else {
         return;
     };
-    match mode % 11 {
+    match mode % 14 {
         0 => {
             let _result = verify_rt0_control_registration_bytes(bytes, &context.activation);
         }
@@ -140,8 +158,26 @@ fn exercise_case(data: &[u8]) {
                 &context.clock_profile,
             );
         }
-        _ => {
+        10 => {
             let _result = verify_rt0_reference_host_probe_result_bytes(bytes);
+        }
+        11 => {
+            let _result = verify_rt0_windows_host_verification_registration_bytes(
+                bytes,
+                &context.host_probe_result,
+            );
+        }
+        12 => {
+            let _result = verify_rt0_windows_host_verification_observation_bytes(
+                bytes,
+                &context.host_verification_registration,
+            );
+        }
+        _ => {
+            let _result = verify_rt0_windows_host_verification_result_bytes(
+                bytes,
+                &context.host_verification_registration,
+            );
         }
     }
 }
@@ -160,6 +196,15 @@ fn decode_compact_seed(data: &[u8]) -> Option<Vec<u8>> {
         b"valid-reference-clock-profile" => (8, context.clock_profile.canonical_bytes()),
         b"valid-reference-host-observation" => (9, context.host_observation.canonical_bytes()),
         b"valid-reference-host-probe-result" => (10, context.host_probe_result.canonical_bytes()),
+        b"valid-windows-host-verification-registration" => {
+            (11, context.host_verification_registration.canonical_bytes())
+        }
+        b"valid-windows-host-verification-observation" => {
+            (12, context.host_verification_observation.canonical_bytes())
+        }
+        b"valid-windows-host-verification-result" => {
+            (13, context.host_verification_result.canonical_bytes())
+        }
         _ => return decode_repeat_seed(data),
     };
     let mut decoded = Vec::with_capacity(bytes.len() + 1);
@@ -532,12 +577,12 @@ fn build_context() -> Option<FuzzContext> {
             root_identity_sha256,
             acl_descriptor_sha256: format!("{:064x}", 0x100 + index),
             acl_owner_identity_sha256: format!("{:064x}", 0x200 + index),
-            inheritance_protected: true,
-            least_privilege_verified: true,
+            inheritance_protected: false,
+            least_privilege_verified: false,
             required_access_verified: true,
-            authorized_readers_verified: true,
-            unexpected_read_principal_count: 0,
-            unexpected_write_principal_count: 0,
+            authorized_readers_verified: false,
+            unexpected_read_principal_count: 1,
+            unexpected_write_principal_count: 1,
         },
     )
     .collect();
@@ -574,14 +619,14 @@ fn build_context() -> Option<FuzzContext> {
         required_available_bytes: 192 * 1024 * 1024,
         local_fixed_storage: true,
         root_paths_are_non_repository: true,
-        root_paths_are_non_sync: true,
+        root_paths_are_non_sync: false,
         root_paths_are_pairwise_distinct: true,
         reparse_points_absent: true,
-        directory_sync_supported: true,
+        directory_sync_supported: false,
         hard_link_count_supported: true,
         no_clobber_supported: true,
-        backup_disabled: true,
-        indexing_disabled: true,
+        backup_disabled: false,
+        indexing_disabled: false,
         claims: Rt0ClaimLimits::conservative(),
     })
     .ok()?;
@@ -650,23 +695,23 @@ fn build_context() -> Option<FuzzContext> {
                 .collect(),
             local_fixed_storage: true,
             root_paths_are_non_repository: true,
-            root_paths_are_non_sync: true,
+            root_paths_are_non_sync: false,
             root_paths_are_pairwise_distinct: true,
             reparse_points_absent: true,
-            directory_sync_supported: true,
+            directory_sync_supported: false,
             hard_link_count_supported: true,
             no_clobber_supported: true,
-            backup_disabled: true,
-            indexing_disabled: true,
+            backup_disabled: false,
+            indexing_disabled: false,
             filesystem_quiescent: true,
-            probe_failure: None,
+            probe_failure: Some(eew_core::Rt0ReferenceHostProbeFailure::ClockFactsUnavailable),
             clock: Rt0ReferenceClockObservation {
-                status: Rt0ClockMonitorStatus::Synchronized,
+                status: Rt0ClockMonitorStatus::Unavailable,
                 utc_source: clock_profile.record().utc_source.clone(),
                 monotonic_source: clock_profile.record().monotonic_source.clone(),
-                offset_micros: Some(1),
-                uncertainty_micros: Some(1),
-                last_success_age_millis: Some(1),
+                offset_micros: None,
+                uncertainty_micros: None,
+                last_success_age_millis: None,
                 sleep_resume_generation: 1,
                 sleep_resume_observed: false,
             },
@@ -722,12 +767,233 @@ fn build_context() -> Option<FuzzContext> {
             second_host_observation.record().clone(),
         ],
         assessment: host_probe_assessment,
-        disposition: Rt0ReferenceHostProbeDisposition::CompleteReady,
-        reference_host_boundary_prepared: true,
+        disposition: Rt0ReferenceHostProbeDisposition::CompleteNoGo,
+        reference_host_boundary_prepared: false,
         provider_contacted: false,
         actual_reference_host_qualified: false,
         claims: Rt0ClaimLimits::conservative(),
     })
+    .ok()?;
+    let verification_frozen_utc_unix_nanos = host_probe_result
+        .record()
+        .ended_utc_unix_nanos
+        .checked_add(1)?;
+    let host_verification_registration = prepare_rt0_windows_host_verification_registration(
+        Rt0WindowsHostVerificationRegistration {
+            schema_version: RT0_WINDOWS_HOST_VERIFICATION_REGISTRATION_SCHEMA.to_owned(),
+            registration_id: "rt0-windows-host-verification-fuzz-0001".to_owned(),
+            frozen_utc_unix_nanos: verification_frozen_utc_unix_nanos,
+            baseline_probe_result_sha256: host_probe_result.canonical_sha256().to_hex(),
+            baseline_run_id: host_probe_result.record().run_id.clone(),
+            baseline_source_commit: host_probe_result.record().source_commit.clone(),
+            baseline_source_tree: host_probe_result.record().source_tree.clone(),
+            baseline_private_evidence_sha256: host_probe_result
+                .record()
+                .private_evidence_sha256
+                .clone(),
+            baseline_host_profile_sha256: host_probe_result.record().host_profile_sha256.clone(),
+            baseline_clock_profile_sha256: host_probe_result.record().clock_profile_sha256.clone(),
+            baseline_observation_chain_sha256: host_probe_result
+                .record()
+                .assessment
+                .observation_chain_sha256
+                .clone(),
+            baseline_reasons: host_probe_result.record().assessment.reasons.clone(),
+            target_source_commit: "3".repeat(40),
+            target_source_tree: "4".repeat(40),
+            verifier_implementation_sha256: repeated_hash('9'),
+            remediation_plan_sha256: repeated_hash('1'),
+            rollback_plan_sha256: repeated_hash('2'),
+            directory_flush_backend:
+                Rt0WindowsDirectoryFlushBackend::Win32GenericWriteFlushFileBuffersV1,
+            sync_inventory_backend: Rt0WindowsSyncInventoryBackend::CloudFilesAndProtectedPolicyV1,
+            sync_policy_sha256: repeated_hash('a'),
+            backup_inventory_backend:
+                Rt0WindowsBackupInventoryBackend::ProtectedOwnedBackupInventoryV1,
+            backup_policy_sha256: repeated_hash('b'),
+            indexing_backend: Rt0WindowsIndexingBackend::NotContentIndexedAttributeV1,
+            acl_verification_backend:
+                Rt0WindowsAclVerificationBackend::ProtectedExplicitAllowlistV1,
+            acl_policy_sha256: repeated_hash('c'),
+            clock_monitor_backend: Rt0WindowsClockMonitorBackend::StructuredExternalMonitorV1,
+            clock_monitor_backend_id: "eew.windows-structured-clock-monitor/1".to_owned(),
+            clock_monitor_policy_sha256: repeated_hash('d'),
+            utc_source: host_probe_result.record().clock_profile.utc_source.clone(),
+            monotonic_source: host_probe_result
+                .record()
+                .clock_profile
+                .monotonic_source
+                .clone(),
+            valid_offset_max_micros: host_probe_result
+                .record()
+                .clock_profile
+                .valid_offset_max_micros,
+            uncertainty_max_micros: host_probe_result
+                .record()
+                .clock_profile
+                .uncertainty_max_micros,
+            holdover_max_millis: host_probe_result.record().clock_profile.holdover_max_millis,
+            maximum_observation_gap_millis: host_probe_result
+                .record()
+                .clock_profile
+                .maximum_observation_gap_millis,
+            maximum_cross_domain_delta_micros: host_probe_result
+                .record()
+                .clock_profile
+                .maximum_cross_domain_delta_micros,
+            required_observations: 2,
+            automatic_mutation_authorized: false,
+            network_contact_authorized: false,
+            provider_contact_authorized: false,
+            claims: Rt0ClaimLimits::conservative(),
+        },
+        &host_probe_result,
+    )
+    .ok()?;
+    let host_verification_observation = prepare_rt0_windows_host_verification_observation(
+        Rt0WindowsHostVerificationObservation {
+            schema_version: RT0_WINDOWS_HOST_VERIFICATION_OBSERVATION_SCHEMA.to_owned(),
+            observation_id: "rt0-windows-host-verification-fuzz-observation-1".to_owned(),
+            registration_sha256: host_verification_registration.canonical_sha256().to_hex(),
+            verifier_implementation_sha256: host_verification_registration
+                .record()
+                .verifier_implementation_sha256
+                .clone(),
+            protected_observation_sha256: repeated_hash('e'),
+            change_record_sha256: repeated_hash('3'),
+            sequence: 1,
+            observed_utc_unix_nanos: verification_frozen_utc_unix_nanos.checked_add(1)?,
+            observed_monotonic_nanos: 1,
+            directory_flush_supported: true,
+            sync_policy_sha256: host_verification_registration
+                .record()
+                .sync_policy_sha256
+                .clone(),
+            sync_inventory_complete: true,
+            roots_outside_sync_roots: true,
+            backup_policy_sha256: host_verification_registration
+                .record()
+                .backup_policy_sha256
+                .clone(),
+            backup_inventory_complete: true,
+            roots_excluded_from_owned_backup_sets: true,
+            indexing_disabled: true,
+            acl_policy_sha256: host_verification_registration
+                .record()
+                .acl_policy_sha256
+                .clone(),
+            acl_inheritance_protected: true,
+            acl_required_access_verified: true,
+            acl_least_privilege_verified: true,
+            acl_authorized_readers_verified: true,
+            unexpected_read_principal_count: 0,
+            unexpected_write_principal_count: 0,
+            clock_monitor_policy_sha256: host_verification_registration
+                .record()
+                .clock_monitor_policy_sha256
+                .clone(),
+            clock_monitor_backend_id: host_verification_registration
+                .record()
+                .clock_monitor_backend_id
+                .clone(),
+            clock: Rt0ReferenceClockObservation {
+                status: Rt0ClockMonitorStatus::Synchronized,
+                utc_source: host_verification_registration.record().utc_source.clone(),
+                monotonic_source: host_verification_registration
+                    .record()
+                    .monotonic_source
+                    .clone(),
+                offset_micros: Some(1),
+                uncertainty_micros: Some(1),
+                last_success_age_millis: Some(1),
+                sleep_resume_generation: 0,
+                sleep_resume_observed: false,
+            },
+            probe_failure: None,
+            verifier_mutation_performed: false,
+            network_contacted: false,
+            provider_contacted: false,
+            claims: Rt0ClaimLimits::conservative(),
+        },
+        &host_verification_registration,
+    )
+    .ok()?;
+    let mut second_host_verification_record = host_verification_observation.record().clone();
+    second_host_verification_record.observation_id =
+        "rt0-windows-host-verification-fuzz-observation-2".to_owned();
+    second_host_verification_record.protected_observation_sha256 = repeated_hash('f');
+    second_host_verification_record.sequence = 2;
+    second_host_verification_record.observed_utc_unix_nanos = second_host_verification_record
+        .observed_utc_unix_nanos
+        .checked_add(1)?;
+    second_host_verification_record.observed_monotonic_nanos = second_host_verification_record
+        .observed_monotonic_nanos
+        .checked_add(1)?;
+    let second_host_verification_observation = prepare_rt0_windows_host_verification_observation(
+        second_host_verification_record,
+        &host_verification_registration,
+    )
+    .ok()?;
+    let host_verification_assessment = assess_rt0_windows_host_verification(
+        &host_verification_registration,
+        &[
+            host_verification_observation.clone(),
+            second_host_verification_observation.clone(),
+        ],
+    )
+    .ok()?;
+    if host_verification_assessment.verdict != Rt0WindowsHostVerificationVerdict::ReadyForReprobe {
+        return None;
+    }
+    let host_verification_result = prepare_rt0_windows_host_verification_result(
+        Rt0WindowsHostVerificationResult {
+            schema_version: RT0_WINDOWS_HOST_VERIFICATION_RESULT_SCHEMA.to_owned(),
+            verification_id: "rt0-windows-host-verification-fuzz-result-0001".to_owned(),
+            registration_sha256: host_verification_registration.canonical_sha256().to_hex(),
+            source_commit: host_verification_registration
+                .record()
+                .target_source_commit
+                .clone(),
+            source_tree: host_verification_registration
+                .record()
+                .target_source_tree
+                .clone(),
+            verifier_implementation_sha256: host_verification_registration
+                .record()
+                .verifier_implementation_sha256
+                .clone(),
+            started_utc_unix_nanos: verification_frozen_utc_unix_nanos,
+            ended_utc_unix_nanos: second_host_verification_observation
+                .record()
+                .observed_utc_unix_nanos
+                .checked_add(1)?,
+            private_evidence_sha256: repeated_hash('a'),
+            private_evidence_bytes: 1,
+            private_evidence_retained_outside_repository: true,
+            change_record_sha256: repeated_hash('3'),
+            observation_sha256: vec![
+                host_verification_observation.canonical_sha256().to_hex(),
+                second_host_verification_observation
+                    .canonical_sha256()
+                    .to_hex(),
+            ],
+            observations: vec![
+                host_verification_observation.record().clone(),
+                second_host_verification_observation.record().clone(),
+            ],
+            assessment: host_verification_assessment,
+            disposition: Rt0WindowsHostVerificationDisposition::CompleteReadyForReprobe,
+            immutable_no_go_baseline_retained: true,
+            ready_for_reprobe: true,
+            reference_host_boundary_prepared: false,
+            verifier_mutation_performed: false,
+            network_contacted: false,
+            provider_contacted: false,
+            actual_reference_host_qualified: false,
+            claims: Rt0ClaimLimits::conservative(),
+        },
+        &host_verification_registration,
+    )
     .ok()?;
     Some(FuzzContext {
         activation,
@@ -742,6 +1008,9 @@ fn build_context() -> Option<FuzzContext> {
         clock_profile,
         host_observation,
         host_probe_result,
+        host_verification_registration,
+        host_verification_observation,
+        host_verification_result,
     })
 }
 
@@ -804,6 +1073,34 @@ mod tests {
             &context.clock_profile,
         )?;
         verify_rt0_reference_host_probe_result_bytes(&probe_result[1..])?;
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_windows_verification_seeds_reach_all_three_reader_success_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let context = fuzz_context().ok_or("RT0 fuzz context is unavailable")?;
+        let registration = decode_compact_seed(b"valid-windows-host-verification-registration")
+            .ok_or("verification-registration seed did not decode")?;
+        let observation = decode_compact_seed(b"valid-windows-host-verification-observation")
+            .ok_or("verification-observation seed did not decode")?;
+        let result = decode_compact_seed(b"valid-windows-host-verification-result")
+            .ok_or("verification-result seed did not decode")?;
+        assert_eq!(registration.first(), Some(&11));
+        assert_eq!(observation.first(), Some(&12));
+        assert_eq!(result.first(), Some(&13));
+        verify_rt0_windows_host_verification_registration_bytes(
+            &registration[1..],
+            &context.host_probe_result,
+        )?;
+        verify_rt0_windows_host_verification_observation_bytes(
+            &observation[1..],
+            &context.host_verification_registration,
+        )?;
+        verify_rt0_windows_host_verification_result_bytes(
+            &result[1..],
+            &context.host_verification_registration,
+        )?;
         Ok(())
     }
 }

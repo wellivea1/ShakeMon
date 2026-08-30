@@ -155,7 +155,7 @@ public static class EewRt0Native
 
     public static bool DirectoryFlushSupported(string path)
     {
-        const UInt32 GenericRead = 0x80000000;
+        const UInt32 GenericWrite = 0x40000000;
         const UInt32 ShareRead = 0x00000001;
         const UInt32 ShareWrite = 0x00000002;
         const UInt32 ShareDelete = 0x00000004;
@@ -164,7 +164,7 @@ public static class EewRt0Native
 
         using (var handle = CreateFileW(
             path,
-            GenericRead,
+            GenericWrite,
             ShareRead | ShareWrite | ShareDelete,
             IntPtr.Zero,
             OpenExisting,
