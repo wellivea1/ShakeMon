@@ -18,6 +18,7 @@ mod config_fuzz;
 mod context_manifest_fuzz;
 mod context_package_fuzz;
 mod context_source_fuzz;
+mod exact_repeat_fuzz;
 mod fuzz_smoke;
 mod gates;
 mod map_context_package;

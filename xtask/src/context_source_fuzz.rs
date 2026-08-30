@@ -4,7 +4,11 @@ use eew_map_context::{
 };
 use serde_json::{Value, json};
 
+use crate::exact_repeat_fuzz;
+
 const INVENTORY_SHA256: &str = "199d40d3069bf053709f859ed21fb54ab400284e18cad5c7117d3e46b203e1f2";
+const PINNED_MAX_INVENTORY_BYTES: usize = 16 * 1024;
+const REGISTERED_CONTEXT_SOURCE_MAX_LEN: usize = PINNED_MAX_INVENTORY_BYTES + 1;
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     let Some(policy) = policy() else {
@@ -31,13 +35,21 @@ fn policy() -> Option<ContextSourceAdmissionPolicy> {
     else {
         return None;
     };
-    let Ok(limits) = ContextSourceLimits::new(16 * 1024, 4, 16 * 1024, 32 * 1024) else {
+    let Ok(limits) = ContextSourceLimits::new(PINNED_MAX_INVENTORY_BYTES, 4, 16 * 1024, 32 * 1024)
+    else {
         return None;
     };
     Some(ContextSourceAdmissionPolicy::new(source, build, limits))
 }
 
 fn expand_directive(data: &[u8]) -> Option<Vec<u8>> {
+    if let Some(decoded) = exact_repeat_fuzz::decode_exact_repeat_seed(
+        data,
+        b"context-source-repeat:",
+        REGISTERED_CONTEXT_SOURCE_MAX_LEN,
+    ) {
+        return Some(decoded);
+    }
     const VALID: &[u8] =
         include_bytes!("../../fuzz/corpus/context_source_inventory/valid-inventory");
     let directive = data
@@ -87,6 +99,46 @@ mod tests {
 
     const VALID: &[u8] =
         include_bytes!("../../fuzz/corpus/context_source_inventory/valid-inventory");
+
+    #[test]
+    fn arbitrary_inputs_require_no_harness_preconditions() {
+        for input in [&[][..], b"{", b"\0\xff", b"context-source-repeat:"] {
+            exercise_fuzz_input(input);
+        }
+    }
+
+    #[test]
+    fn compact_seed_reaches_the_pinned_inventory_maximum_plus_one_refusal() {
+        let decoded = expand_directive(include_bytes!(
+            "../../fuzz/corpus/context_source_inventory/inventory-over-limit"
+        ))
+        .expect("reviewed maximum-plus-one directive must decode");
+        assert_eq!(decoded.len(), REGISTERED_CONTEXT_SOURCE_MAX_LEN);
+
+        let policy = policy().expect("compiled synthetic source policy");
+        assert_eq!(
+            policy.limits().max_inventory_bytes(),
+            PINNED_MAX_INVENTORY_BYTES
+        );
+        assert!(matches!(
+            admit_context_source_inventory(&decoded, &policy),
+            Err(ContextAdmissionError::SourceInventoryTooLarge { actual, maximum })
+                if actual == REGISTERED_CONTEXT_SOURCE_MAX_LEN
+                    && maximum == PINNED_MAX_INVENTORY_BYTES
+        ));
+    }
+
+    #[test]
+    fn compact_directive_decodes_only_the_registered_overbound_case() {
+        for input in [
+            b"context-source-repeat:20:16384".as_slice(),
+            b"context-source-repeat:20:16386".as_slice(),
+            b"context-source-repeat:2g:16385".as_slice(),
+            b"context-source-repeat:20:16385:extra".as_slice(),
+        ] {
+            assert!(expand_directive(input).is_none());
+        }
+    }
 
     #[test]
     fn valid_seed_reaches_success_and_every_directive_reaches_its_reviewed_refusal() {

@@ -201,10 +201,11 @@ const RT0_CONTROL_CORPUS_FILES: [&str; 17] = [
 ];
 const RT0_WINDOWS_HOST_VERIFIER_CORPUS_FILES: [&str; 3] =
     ["empty-input", "malformed-json", "valid-private-input"];
-const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 9] = [
+const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 10] = [
     "duplicate-layer",
     "empty-input",
     "malformed-json",
+    "manifest-over-limit",
     "path-traversal",
     "resource-over-limit",
     "rights-unknown",
@@ -212,9 +213,10 @@ const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 9] = [
     "unsupported-schema",
     "valid-manifest",
 ];
-const CONTEXT_SOURCE_CORPUS_FILES: [&str; 11] = [
+const CONTEXT_SOURCE_CORPUS_FILES: [&str; 12] = [
     "duplicate-artifact",
     "empty-input",
+    "inventory-over-limit",
     "malformed-json",
     "path-traversal",
     "resource-over-limit",
@@ -225,12 +227,13 @@ const CONTEXT_SOURCE_CORPUS_FILES: [&str; 11] = [
     "wrong-commit-url",
     "wrong-snapshot",
 ];
-const CONTEXT_PACKAGE_CORPUS_FILES: [&str; 10] = [
+const CONTEXT_PACKAGE_CORPUS_FILES: [&str; 11] = [
     "count-drift",
     "empty-input",
     "malformed-json",
     "open-ring",
     "out-of-bounds",
+    "package-over-limit",
     "skipped-index",
     "third-coordinate",
     "unknown-field",
