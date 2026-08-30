@@ -27,6 +27,7 @@ mod provenance;
 mod provider_audit;
 mod raw_capture_activation_fuzz;
 mod rt0_control_fuzz;
+mod rt0_reference_host_probe;
 mod stationxml_fuzz;
 mod workload;
 
@@ -61,6 +62,7 @@ fn run() -> Result<(), TaskError> {
         }
         "alpha" => alpha::run(&root, arguments),
         "provider-audit" => provider_audit::run(&root, arguments),
+        "rt0-reference-host" => rt0_reference_host_probe::run(&root, arguments),
         "completion-status" => completion_status::run(&root, arguments),
         "fuzz" => fuzz_smoke::run(&root, arguments),
         "provenance" => provenance::run(&root, arguments),
@@ -348,6 +350,7 @@ enum TaskError {
     Differential(String),
     Perf(String),
     MapContext(String),
+    ReferenceHostProbe(String),
 }
 
 impl TaskError {
@@ -364,6 +367,7 @@ impl TaskError {
             | Self::Differential(_)
             | Self::Perf(_)
             | Self::MapContext(_)
+            | Self::ReferenceHostProbe(_)
             | Self::CompletionIncomplete => 1,
         }
     }
@@ -375,6 +379,7 @@ impl fmt::Display for TaskError {
             Self::Usage => {
                 formatter
                     .write_str("completion status: cargo xtask completion-status [--json]\n")?;
+                formatter.write_str("RT0 host probe: cargo xtask rt0-reference-host probe --run-id ID --raw-root DIR --ledger-root DIR --output-root DIR --retention-root DIR --private-output ABSOLUTE.json --redacted-output internal/evidence/reports/FILE.json\n")?;
                 formatter.write_str("usage: cargo xtask <fmt|lint|test|docs|deny|check|python|ci> | cargo xtask fuzz smoke | cargo xtask map-context <verify-natural-earth --source-dir DIR|build-natural-earth --source-dir DIR --output-dir DIR|verify-bundled-natural-earth> | cargo xtask miniseed-differential <generate --output DIR|observe --oracle FILE --libmseed-source DIR --output FILE|verify [--oracle FILE --libmseed-source DIR]> | cargo xtask provider-audit <earthscope-preflight|earthscope-inventory> --output <path> | cargo xtask provider-audit <compare-inventory|compare-inventory-fixture> --registration <internal/audits/registration.json> --output <internal/evidence/reports/file.json> | cargo xtask provider-audit france-doc-clarification-v2 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-doc-clarification-v2-fixture --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-fdsn-station-metadata-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provider-audit france-seedlink-identity-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-identity-v1-fixture --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1 --registration <internal/audits/registration.json> --temporary-output <target/path> | cargo xtask provider-audit france-seedlink-streams-info-v1-fixture --temporary-output <target/path> --result-output <target/file.json> | cargo xtask provenance --output <internal/evidence/reports/file.json> | cargo xtask workload --input <internal/workloads/file.toml> --output <internal/evidence/reports/file.json> | cargo xtask gates --input <internal/gates/file.toml> --output <internal/evidence/reports/file.json>")
             }
             Self::WorkspaceRoot => formatter.write_str("could not resolve workspace root"),
@@ -398,6 +403,7 @@ impl fmt::Display for TaskError {
             Self::Differential(message) => formatter.write_str(message),
             Self::Perf(message) => formatter.write_str(message),
             Self::MapContext(message) => formatter.write_str(message),
+            Self::ReferenceHostProbe(message) => formatter.write_str(message),
             Self::CompletionIncomplete => {
                 formatter.write_str("software completion contract is not satisfied")
             }
