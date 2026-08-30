@@ -24,6 +24,7 @@ mod gates;
 mod map_context_package;
 mod map_context_source;
 mod miniseed_differential;
+mod parser_limit_dispositions;
 mod perf;
 mod provenance;
 mod provider_audit;
@@ -69,6 +70,7 @@ fn run() -> Result<(), TaskError> {
         "workload" => workload::run(&root, arguments),
         "gates" => gates::run(&root, arguments),
         "map-context" => map_context_source::run(&root, arguments),
+        "parser-limit-dispositions" => parser_limit_dispositions::run(&root, arguments),
         "perf" => perf::run(&root, arguments),
         "miniseed-differential" => miniseed_differential::run(&root, arguments),
         _ => Err(TaskError::Usage),
@@ -179,6 +181,7 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
     run_lint(root)?;
     run_test(root)?;
     miniseed_differential::verify_committed(root)?;
+    parser_limit_dispositions::verify_committed(root)?;
     map_context_package::verify_bundled_natural_earth(root)?;
     run_docs(root)?;
     run_deny(root)?;

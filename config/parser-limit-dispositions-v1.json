@@ -1,0 +1,75 @@
+{
+  "schema_version": "eew.parser-limit-dispositions/1",
+  "scope": "Active-policy sanitizer verdicts apply only to the registered active-policy maximum plus one and never transfer to a larger dormant compiled maximum. Each entry identifies whether the selected repository path is an application, offline build, or verifier boundary. This registry is an engineering invariant, not a sanitizer result or production-activation authorization.",
+  "entries": [
+    {
+      "boundary_id": "stationxml_document_bytes",
+      "fuzz_target": "stationxml",
+      "active_policy_scope": "repository_application_default",
+      "repository_entry_point": "repository StationXML application callers -> admit_stationxml(..., StationXmlLimits::default())",
+      "active_policy_source": "eew_ingest::StationXmlLimitConfig::default().max_document_bytes",
+      "active_policy_max_bytes": 16777216,
+      "sanitizer_max_len_source": "xtask::stationxml_fuzz::REGISTERED_STATIONXML_MAX_LEN",
+      "sanitizer_max_len_bytes": 16777217,
+      "current_campaign_scope": "exact_current_active_policy_maximum_plus_one",
+      "compiled_hard_max_source": "eew_ingest::HARD_MAX_STATIONXML_DOCUMENT_BYTES",
+      "compiled_hard_max_bytes": 67108864,
+      "compiled_hard_maximum_campaign_verdict": "not_run_no_inherited_verdict",
+      "compiled_hard_maximum_selected_by_current_repository_path": false,
+      "active_policy_verdict_applies_to_compiled_hard_maximum": false,
+      "disposition": "dormant_not_selected_by_current_repository_path",
+      "selection_requirements": [
+        "register_policy_change_before_protected_outcome_inspection",
+        "update_shared_harness_hosted_matrix_windows_runner_and_boundary_documentation",
+        "run_exact_source_owned_sanitizer_campaign_and_full_local_gate",
+        "record_noninheritance_and_named_independent_security_review"
+      ]
+    },
+    {
+      "boundary_id": "context_source_inventory_bytes",
+      "fuzz_target": "context_source_inventory",
+      "active_policy_scope": "pinned_offline_build",
+      "repository_entry_point": "cargo xtask map-context -> admit_context_source_inventory(..., pinned_policy())",
+      "active_policy_source": "xtask::map_context_source::PINNED_SOURCE_INVENTORY_BYTES",
+      "active_policy_max_bytes": 16384,
+      "sanitizer_max_len_source": "xtask::context_source_fuzz::REGISTERED_CONTEXT_SOURCE_MAX_LEN",
+      "sanitizer_max_len_bytes": 16385,
+      "current_campaign_scope": "exact_current_active_policy_maximum_plus_one",
+      "compiled_hard_max_source": "eew_map_context::HARD_MAX_SOURCE_INVENTORY_BYTES",
+      "compiled_hard_max_bytes": 131072,
+      "compiled_hard_maximum_campaign_verdict": "not_run_no_inherited_verdict",
+      "compiled_hard_maximum_selected_by_current_repository_path": false,
+      "active_policy_verdict_applies_to_compiled_hard_maximum": false,
+      "disposition": "dormant_not_selected_by_current_repository_path",
+      "selection_requirements": [
+        "register_policy_change_before_protected_outcome_inspection",
+        "update_shared_harness_hosted_matrix_windows_runner_and_boundary_documentation",
+        "run_exact_source_owned_sanitizer_campaign_and_full_local_gate",
+        "record_noninheritance_and_named_independent_security_review"
+      ]
+    },
+    {
+      "boundary_id": "quantized_context_package_bytes",
+      "fuzz_target": "context_package",
+      "active_policy_scope": "bundled_offline_verification",
+      "repository_entry_point": "cargo xtask map-context verify-bundled-natural-earth -> bundled_policy() -> decode_quantized_context_package(...)",
+      "active_policy_source": "xtask::map_context_package::MAX_BUNDLED_PACKAGE_BYTES",
+      "active_policy_max_bytes": 2097152,
+      "sanitizer_max_len_source": "xtask::context_package_fuzz::REGISTERED_CONTEXT_PACKAGE_MAX_LEN",
+      "sanitizer_max_len_bytes": 2097153,
+      "current_campaign_scope": "exact_current_active_policy_maximum_plus_one",
+      "compiled_hard_max_source": "eew_map_context::HARD_MAX_QUANTIZED_CONTEXT_BYTES",
+      "compiled_hard_max_bytes": 16777216,
+      "compiled_hard_maximum_campaign_verdict": "not_run_no_inherited_verdict",
+      "compiled_hard_maximum_selected_by_current_repository_path": false,
+      "active_policy_verdict_applies_to_compiled_hard_maximum": false,
+      "disposition": "dormant_not_selected_by_current_repository_path",
+      "selection_requirements": [
+        "register_policy_change_before_protected_outcome_inspection",
+        "update_shared_harness_hosted_matrix_windows_runner_and_boundary_documentation",
+        "run_exact_source_owned_sanitizer_campaign_and_full_local_gate",
+        "record_noninheritance_and_named_independent_security_review"
+      ]
+    }
+  ]
+}

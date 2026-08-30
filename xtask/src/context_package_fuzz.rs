@@ -11,8 +11,8 @@ const MANIFEST: &[u8] =
     include_bytes!("../../assets/map-context/natural-earth-v5.1.2/manifest-v1.json");
 const PACKAGE: &[u8] =
     include_bytes!("../../assets/map-context/natural-earth-v5.1.2/context-v1.json");
-const BUNDLED_MAX_PACKAGE_BYTES: usize = 2 * 1024 * 1024;
-const REGISTERED_CONTEXT_PACKAGE_MAX_LEN: usize = BUNDLED_MAX_PACKAGE_BYTES + 1;
+pub(crate) const BUNDLED_MAX_PACKAGE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const REGISTERED_CONTEXT_PACKAGE_MAX_LEN: usize = BUNDLED_MAX_PACKAGE_BYTES + 1;
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     let Some(policy) = policy() else {

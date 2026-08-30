@@ -24,12 +24,12 @@ use sha2::{Digest, Sha256};
 
 use crate::TaskError;
 
-const ASSET_DIRECTORY: &str = "assets/map-context/natural-earth-v5.1.2";
+pub(crate) const ASSET_DIRECTORY: &str = "assets/map-context/natural-earth-v5.1.2";
 const INVENTORY_FILE: &str = "source-inventory.json";
 const RECIPE_FILE: &str = "build-recipe-v1.json";
 const STYLE_FILE: &str = "style-v1.json";
 const MANIFEST_FILE: &str = "manifest-v1.json";
-const PACKAGE_FILE: &str = "context-v1.json";
+pub(crate) const PACKAGE_FILE: &str = "context-v1.json";
 const RECIPE_SCHEMA: &str = "eew.context.natural-earth-build/1";
 const STYLE_SCHEMA: &str = "eew.context.style/1";
 const BUILD_RECEIPT_SCHEMA: &str = "eew.context.natural-earth-build-receipt/1";
@@ -45,7 +45,7 @@ const PACKAGE_BYTES: u64 = 417_285;
 const EXPECTED_FEATURES: u64 = 859;
 const EXPECTED_POINTS: u64 = 14_087;
 const EXPECTED_LABELS: u64 = 243;
-const MAX_BUNDLED_PACKAGE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_BUNDLED_PACKAGE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1030,6 +1030,28 @@ blocked, superseded, and invalid/stale matrix row. It exits nonzero until all
 required software rows are implemented; operational qualification remains a
 separate prospective and independent-review gate.
 
+Verify the canonical active-policy versus compiled-hard-maximum dispositions
+with:
+
+```text
+cargo xtask parser-limit-dispositions
+```
+
+The command strictly parses and canonically reproduces
+`config/parser-limit-dispositions-v1.json`, compares it with repository-policy,
+sanitizer-harness, and library hard-maximum constants, and verifies that the
+selected map assets fit their active policies. `cargo xtask check` and
+`cargo xtask ci` run the same invariant automatically. Current repository paths
+select 16 MiB for StationXML application documents, 16 KiB for the pinned
+offline source inventory, and 2 MiB for bundled-package build verification and
+the matching sanitizer harness. The console runtime is tighter at the exact
+417,285-byte compiled package. The separately compiled 64 MiB, 128 KiB, and
+16 MiB maxima are dormant, were not run by those active-policy sanitizer
+campaigns, and inherit no verdict. Selecting one first requires a registered
+policy change, matching harness/runner/documentation updates, an exact-source
+campaign and complete local gate, and a recorded named independent security
+review.
+
 Verify a separately downloaded copy of the six files named by
 `assets/map-context/natural-earth-v5.1.2/source-inventory.json` with:
 
@@ -1076,6 +1098,7 @@ cargo test --workspace --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 cargo deny check
 cargo deny --manifest-path fuzz/Cargo.toml check
+cargo xtask parser-limit-dispositions
 cargo xtask miniseed-differential verify
 cargo xtask fuzz smoke
 ```

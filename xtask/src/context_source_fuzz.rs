@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::exact_repeat_fuzz;
 
 const INVENTORY_SHA256: &str = "199d40d3069bf053709f859ed21fb54ab400284e18cad5c7117d3e46b203e1f2";
-const PINNED_MAX_INVENTORY_BYTES: usize = 16 * 1024;
-const REGISTERED_CONTEXT_SOURCE_MAX_LEN: usize = PINNED_MAX_INVENTORY_BYTES + 1;
+pub(crate) const PINNED_MAX_INVENTORY_BYTES: usize = 16 * 1024;
+pub(crate) const REGISTERED_CONTEXT_SOURCE_MAX_LEN: usize = PINNED_MAX_INVENTORY_BYTES + 1;
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     let Some(policy) = policy() else {

@@ -5,8 +5,8 @@ use eew_ingest::{
     StationXmlLimitConfig, StationXmlLimits, StationXmlSnapshotProvenance, admit_stationxml,
 };
 
-const DEFAULT_MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
-const REGISTERED_STATIONXML_MAX_LEN: usize = DEFAULT_MAX_DOCUMENT_BYTES + 1;
+pub(crate) const DEFAULT_MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const REGISTERED_STATIONXML_MAX_LEN: usize = DEFAULT_MAX_DOCUMENT_BYTES + 1;
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     exercise_case(data);
