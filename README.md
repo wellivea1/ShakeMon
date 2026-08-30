@@ -1131,6 +1131,7 @@ cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -t
 cargo +nightly-2026-08-11 fuzz run raw_capture_activation -- -runs=100000 -max_len=262656 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_v2 -- -runs=100000 -max_len=524288 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run rt0_control -- -runs=100000 -max_len=262146 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run rt0_windows_host_verifier -- -runs=100000 -max_len=1048577 -timeout=5 -rss_limit_mb=1024
 ```
 
 These exercise only the bounded audit framing/INFO parser, FDSN channel-text
@@ -1138,10 +1139,15 @@ metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
 envelope/manifest readers, version-dispatching capture-run-ledger object reader,
 strict acquisition-exposure object reader, exact StationXML admission boundary,
 raw-activation reader, compressed format-2 readers, and RT0 control/reference-
-host/remediation/ordinary-log readers. They do not connect to a provider or
-authorize production ingestion. Live provider tests are separate, explicit
+host/remediation/ordinary-log readers, plus the protected Windows-verifier
+private-input reader. They do not connect to a provider or authorize production
+ingestion. Live provider tests are separate, explicit
 operator actions; the deterministic default suite uses only local mock sessions
 and synthetic waveforms.
+
+The Windows-verifier sanitizer ceiling is 1,048,577 bytes: one byte beyond the
+strict 1-MiB private-input limit so the same target can exercise both the exact
+maximum and the pre-deserialization overbound refusal.
 
 On x64 Windows with Visual Studio C++ Build Tools and its AddressSanitizer
 component, the bounded RT0 campaigns can be run without changing the reviewed

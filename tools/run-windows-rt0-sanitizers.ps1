@@ -1,7 +1,17 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('raw_capture_activation', 'capture_v2', 'rt0_control')]
-    [string[]] $Target = @('raw_capture_activation', 'capture_v2', 'rt0_control'),
+    [ValidateSet(
+        'raw_capture_activation',
+        'capture_v2',
+        'rt0_control',
+        'rt0_windows_host_verifier'
+    )]
+    [string[]] $Target = @(
+        'raw_capture_activation',
+        'capture_v2',
+        'rt0_control',
+        'rt0_windows_host_verifier'
+    ),
 
     [ValidateRange(1, 100000000)]
     [int] $Runs = 100000
@@ -24,6 +34,10 @@ $targetPolicy = @{
     rt0_control = [pscustomobject]@{
         Corpus = 'fuzz\corpus\rt0_control'
         MaxLength = 262146
+    }
+    rt0_windows_host_verifier = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\rt0_windows_host_verifier'
+        MaxLength = 1048577
     }
 }
 
