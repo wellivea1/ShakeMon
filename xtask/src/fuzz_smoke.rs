@@ -181,12 +181,13 @@ const RAW_CAPTURE_ACTIVATION_CORPUS_FILES: [&str; 6] = [
     "unknown-schema",
     "valid-activation",
 ];
-const RT0_CONTROL_CORPUS_FILES: [&str; 16] = [
+const RT0_CONTROL_CORPUS_FILES: [&str; 17] = [
     "empty-input",
     "oversized-control",
     "valid-control",
     "valid-deletion-intent",
     "valid-deletion-registration",
+    "valid-ordinary-log",
     "valid-reference-clock-profile",
     "valid-reference-host-observation",
     "valid-reference-host-probe-result",

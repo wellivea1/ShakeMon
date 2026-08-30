@@ -58,6 +58,7 @@ mod response_correction;
 mod rt0_control;
 mod rt0_deletion;
 mod rt0_format_v2_owner;
+mod rt0_logging;
 mod rt0_reference_host;
 mod rt0_windows_host_verification;
 mod runtime;
@@ -406,6 +407,17 @@ pub use rt0_deletion::{
 };
 pub use rt0_format_v2_owner::{
     PreparedRt0FormatV2Owner, Rt0FormatV2OwnerError, prepare_rt0_format_v2_owner,
+};
+pub use rt0_logging::{
+    MAX_RT0_ORDINARY_LOG_EVENT_BYTES, MAX_RT0_ORDINARY_LOG_EVENTS,
+    MAX_RT0_ORDINARY_LOG_RETENTION_SECONDS, MAX_RT0_ORDINARY_LOG_TOTAL_BYTES,
+    RT0_ORDINARY_LOG_ALLOWED_FIELDS, Rt0OrdinaryLogClockHealth, Rt0OrdinaryLogEmitter,
+    Rt0OrdinaryLogError, Rt0OrdinaryLogFailureCategory, Rt0OrdinaryLogMeasure,
+    Rt0OrdinaryLogObservation, Rt0OrdinaryLogSchemaId, Rt0OrdinaryLogSink,
+    Rt0OrdinaryLogSinkFailure, Rt0OrdinaryLogState, Rt0OrdinaryLogStatus,
+    ValidatedRt0OrdinaryLogContext, ValidatedRt0OrdinaryLogEvent,
+    ValidatedRt0OrdinaryLogSinkRegistration, prepare_rt0_ordinary_log_context,
+    prepare_rt0_ordinary_log_sink_registration, verify_rt0_ordinary_log_event_bytes,
 };
 pub use rt0_reference_host::{
     MAX_RT0_REFERENCE_HOST_ARTIFACT_BYTES, MAX_RT0_REFERENCE_HOST_OBSERVATIONS,
