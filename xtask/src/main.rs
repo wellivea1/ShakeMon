@@ -25,6 +25,7 @@ mod map_context_package;
 mod map_context_source;
 mod miniseed_differential;
 mod parser_limit_dispositions;
+mod parser_security_review_scope;
 mod perf;
 mod provenance;
 mod provider_audit;
@@ -71,6 +72,7 @@ fn run() -> Result<(), TaskError> {
         "gates" => gates::run(&root, arguments),
         "map-context" => map_context_source::run(&root, arguments),
         "parser-limit-dispositions" => parser_limit_dispositions::run(&root, arguments),
+        "parser-security-review-scope" => parser_security_review_scope::run(&root, arguments),
         "perf" => perf::run(&root, arguments),
         "miniseed-differential" => miniseed_differential::run(&root, arguments),
         _ => Err(TaskError::Usage),
@@ -182,14 +184,12 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
     run_test(root)?;
     miniseed_differential::verify_committed(root)?;
     parser_limit_dispositions::verify_committed(root)?;
+    let fuzz_report = fuzz_smoke::verify_committed(root)?;
+    parser_security_review_scope::verify_committed(root, &fuzz_report)?;
     map_context_package::verify_bundled_natural_earth(root)?;
     run_docs(root)?;
     run_deny(root)?;
-    run_fuzz_smoke(root)
-}
-
-fn run_fuzz_smoke(root: &Path) -> Result<(), TaskError> {
-    fuzz_smoke::run(root, [OsString::from("smoke")].into_iter())
+    fuzz_smoke::write_report(&fuzz_report)
 }
 
 fn run_python_quality(root: &Path) -> Result<(), TaskError> {

@@ -2,6 +2,9 @@
 param(
     [ValidateSet(
         'configuration',
+        'provider_audit',
+        'inventory_text',
+        'http_response',
         'capture_envelope',
         'capture_manifest',
         'capture_run_ledger',
@@ -17,6 +20,9 @@ param(
     )]
     [string[]] $Target = @(
         'configuration',
+        'provider_audit',
+        'inventory_text',
+        'http_response',
         'capture_envelope',
         'capture_manifest',
         'capture_run_ledger',
@@ -44,6 +50,18 @@ $targetPolicy = @{
     configuration = [pscustomobject]@{
         Corpus = 'fuzz\corpus\configuration'
         MaxLength = 65537
+    }
+    provider_audit = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\provider_audit'
+        MaxLength = 524292
+    }
+    inventory_text = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\inventory_text'
+        MaxLength = 262144
+    }
+    http_response = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\http_response'
+        MaxLength = 262144
     }
     capture_envelope = [pscustomobject]@{
         Corpus = 'fuzz\corpus\capture_envelope'
