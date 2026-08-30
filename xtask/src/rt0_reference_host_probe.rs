@@ -1831,6 +1831,14 @@ mod tests {
             collect_private_snapshot(&arguments, &resolved, 1, started, Instant::now()).unwrap();
         assert_eq!(snapshot.powershell.schema_version, PRIVATE_SNAPSHOT_SCHEMA);
         assert_eq!(snapshot.powershell.roots.len(), 4);
+        assert!(
+            snapshot
+                .powershell
+                .roots
+                .iter()
+                .all(|facts| facts.directory_flush_supported),
+            "the Windows directory-flush probe must use a write-capable handle"
+        );
         for evidence in snapshot.roots {
             assert!(evidence.exact_removal_observed);
             assert!(!Path::new(&evidence.probe_file_path).exists());

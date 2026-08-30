@@ -180,7 +180,7 @@ const RAW_CAPTURE_ACTIVATION_CORPUS_FILES: [&str; 6] = [
     "unknown-schema",
     "valid-activation",
 ];
-const RT0_CONTROL_CORPUS_FILES: [&str; 13] = [
+const RT0_CONTROL_CORPUS_FILES: [&str; 16] = [
     "empty-input",
     "oversized-control",
     "valid-control",
@@ -194,6 +194,9 @@ const RT0_CONTROL_CORPUS_FILES: [&str; 13] = [
     "valid-revocation",
     "valid-successor",
     "valid-tombstone",
+    "valid-windows-host-verification-observation",
+    "valid-windows-host-verification-registration",
+    "valid-windows-host-verification-result",
 ];
 const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 9] = [
     "duplicate-layer",
