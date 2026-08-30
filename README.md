@@ -1124,7 +1124,7 @@ cargo +nightly-2026-08-11 fuzz run configuration -- -runs=100000 -max_len=65537 
 cargo +nightly-2026-08-11 fuzz run provider_audit -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run inventory_text -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run http_response -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
-cargo +nightly-2026-08-11 fuzz run capture_envelope -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run capture_envelope -- -runs=100000 -max_len=16842775 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_run_ledger -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run acquisition_exposure -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
@@ -1154,6 +1154,15 @@ and synthetic waveforms.
 The configuration sanitizer ceiling is 65,537 bytes: one byte beyond the strict
 64-KiB application-configuration limit so the same target can exercise both the
 exact maximum and the pre-deserialization overbound refusal.
+
+The format-1 capture-envelope sanitizer ceiling is 16,842,775 bytes: the
+22-byte fixed prefix, 64-KiB header maximum, 16-MiB payload maximum, and one
+refusal byte. An exact-only compact seed constructs a complete 16-MiB-plus-one
+declared-payload input through fallible allocation, while the reviewed compact
+header seed independently reaches the 64-KiB-plus-one header refusal. The
+format-1 manifest target retains its 262,144-byte harness ceiling; its compact
+seed reaches the production 64-KiB manifest maximum plus one, and the separate
+envelope target owns the referenced chunk decoder's payload boundary.
 
 The capture-run-ledger and acquisition-exposure sanitizer ceilings are 66,048
 bytes, matching their bounded harness limits: the strict 64-KiB production
