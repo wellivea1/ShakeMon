@@ -172,6 +172,7 @@ jobs:
           - target: capture_v2
             max_len: 524288
           - target: raw_capture_activation
+            max_len: 262656
           - target: rt0_control
             max_len: 262146
     steps:
