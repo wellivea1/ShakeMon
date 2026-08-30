@@ -237,7 +237,8 @@ const CONTEXT_PACKAGE_CORPUS_FILES: [&str; 10] = [
     "unsupported-schema",
     "valid-package",
 ];
-const STATIONXML_CORPUS_FILES: [&str; 6] = [
+const STATIONXML_CORPUS_FILES: [&str; 7] = [
+    "default-document-over-limit",
     "doctype",
     "malformed-root",
     "overlapping-epochs",

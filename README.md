@@ -1128,7 +1128,7 @@ cargo +nightly-2026-08-11 fuzz run capture_envelope -- -runs=100000 -max_len=262
 cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262144 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_run_ledger -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run acquisition_exposure -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
-cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=16777217 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run raw_capture_activation -- -runs=100000 -max_len=262656 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_v2 -- -runs=100000 -max_len=524288 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run rt0_control -- -runs=100000 -max_len=262146 -timeout=5 -rss_limit_mb=1024
@@ -1156,6 +1156,12 @@ bytes, matching their bounded harness limits: the strict 64-KiB production
 object ceiling plus 512 bytes of filename/directive framing. Their compact
 repeat seeds deterministically expand to a 65,537-byte object and exercise the
 production maximum-plus-one refusal without storing an overbound corpus file.
+
+The StationXML sanitizer ceiling is 16,777,217 bytes: one byte beyond the
+16-MiB `StationXmlLimits::default()` document ceiling used by the target and
+production application paths. An exact-only compact repeat seed expands to that
+maximum-plus-one input without storing a 16-MiB corpus file. This campaign does
+not claim coverage of the separately configurable 64-MiB compiled hard maximum.
 
 The Windows-verifier sanitizer ceiling is 1,048,577 bytes: one byte beyond the
 strict 1-MiB private-input limit so the same target can exercise both the exact

@@ -175,6 +175,8 @@ jobs:
             max_len: 66048
           - target: acquisition_exposure
             max_len: 66048
+          - target: stationxml
+            max_len: 16777217
           - target: capture_v2
             max_len: 524288
           - target: raw_capture_activation
