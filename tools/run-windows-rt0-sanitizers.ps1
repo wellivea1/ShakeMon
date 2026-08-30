@@ -186,9 +186,13 @@ try {
 finally {
     $env:PATH = $previousPath
     if ($null -ne $campaignParent -and
-        (Test-Path -LiteralPath $campaignParent -PathType Container) -and
-        (Get-ChildItem -LiteralPath $campaignParent -Force).Count -eq 0) {
-        Remove-Item -LiteralPath $campaignParent -Force
+        (Test-Path -LiteralPath $campaignParent -PathType Container)) {
+        $remainingCampaignEntries = @(
+            Get-ChildItem -LiteralPath $campaignParent -Force
+        )
+        if ($remainingCampaignEntries.Count -eq 0) {
+            Remove-Item -LiteralPath $campaignParent -Force
+        }
     }
     Pop-Location
 }
