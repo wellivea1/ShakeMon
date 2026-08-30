@@ -5,6 +5,9 @@ param(
         'capture_run_ledger',
         'acquisition_exposure',
         'stationxml',
+        'context_manifest',
+        'context_source_inventory',
+        'context_package',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
@@ -15,6 +18,9 @@ param(
         'capture_run_ledger',
         'acquisition_exposure',
         'stationxml',
+        'context_manifest',
+        'context_source_inventory',
+        'context_package',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
@@ -46,6 +52,18 @@ $targetPolicy = @{
     stationxml = [pscustomobject]@{
         Corpus = 'fuzz\corpus\stationxml'
         MaxLength = 16777217
+    }
+    context_manifest = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\context_manifest'
+        MaxLength = 65537
+    }
+    context_source_inventory = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\context_source_inventory'
+        MaxLength = 16385
+    }
+    context_package = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\context_package'
+        MaxLength = 2097153
     }
     raw_capture_activation = [pscustomobject]@{
         Corpus = 'fuzz\corpus\raw_capture_activation'

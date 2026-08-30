@@ -177,6 +177,12 @@ jobs:
             max_len: 66048
           - target: stationxml
             max_len: 16777217
+          - target: context_manifest
+            max_len: 65537
+          - target: context_source_inventory
+            max_len: 16385
+          - target: context_package
+            max_len: 2097153
           - target: capture_v2
             max_len: 524288
           - target: raw_capture_activation

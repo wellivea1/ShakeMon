@@ -1129,6 +1129,9 @@ cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262
 cargo +nightly-2026-08-11 fuzz run capture_run_ledger -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run acquisition_exposure -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=16777217 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run context_manifest -- -runs=100000 -max_len=65537 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run context_source_inventory -- -runs=100000 -max_len=16385 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run context_package -- -runs=100000 -max_len=2097153 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run raw_capture_activation -- -runs=100000 -max_len=262656 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run capture_v2 -- -runs=100000 -max_len=524288 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run rt0_control -- -runs=100000 -max_len=262146 -timeout=5 -rss_limit_mb=1024
@@ -1139,9 +1142,10 @@ These exercise only the strict application-configuration reader, bounded audit
 framing/INFO parser, FDSN channel-text metadata parser, narrow HTTP/1.1 response
 framing parser, format-1 capture envelope/manifest readers, version-dispatching
 capture-run-ledger object reader, strict acquisition-exposure object reader,
-exact StationXML admission boundary, raw-activation reader, compressed format-2
-readers, and RT0 control/reference-host/remediation/ordinary-log readers, plus
-the protected Windows-verifier private-input reader. They do not connect to a
+exact StationXML admission boundary, bounded context manifest/source-inventory/
+quantized-package readers, raw-activation reader, compressed format-2 readers,
+and RT0 control/reference-host/remediation/ordinary-log readers, plus the
+protected Windows-verifier private-input reader. They do not connect to a
 provider or authorize production ingestion. Live provider tests are separate,
 explicit
 operator actions; the deterministic default suite uses only local mock sessions
@@ -1162,6 +1166,15 @@ The StationXML sanitizer ceiling is 16,777,217 bytes: one byte beyond the
 production application paths. An exact-only compact repeat seed expands to that
 maximum-plus-one input without storing a 16-MiB corpus file. This campaign does
 not claim coverage of the separately configurable 64-MiB compiled hard maximum.
+
+The context-manifest sanitizer ceiling is 65,537 bytes: one byte beyond the
+64-KiB bundled-build and crate hard ceiling. The context-source-inventory
+ceiling is 16,385 bytes: one byte beyond the pinned Natural Earth inventory
+policy; it does not claim the separately configurable 128-KiB crate hard
+maximum. The context-package ceiling is 2,097,153 bytes: one byte beyond the
+bundled package policy used by the target; it does not claim the separately
+configurable 16-MiB quantized-package hard maximum. Exact-only compact repeat
+seeds reach each overbound refusal without storing large corpus files.
 
 The Windows-verifier sanitizer ceiling is 1,048,577 bytes: one byte beyond the
 strict 1-MiB private-input limit so the same target can exercise both the exact

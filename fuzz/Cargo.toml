@@ -14,6 +14,7 @@ eew-core = { version = "=0.1.0", path = "../crates/eew-core" }
 eew-domain = { version = "=0.1.0", path = "../crates/eew-domain" }
 eew-ingest = { version = "=0.1.0", path = "../crates/eew-ingest" }
 eew-map-context = { version = "=0.1.0", path = "../crates/eew-map-context" }
+hex = "0.4"
 httparse = "=1.10.1"
 libfuzzer-sys = "=0.4.13"
 quick-xml = { version = "=0.41.0", default-features = false }
@@ -96,6 +97,13 @@ bench = false
 [[bin]]
 name = "context_source_inventory"
 path = "fuzz_targets/context_source_inventory.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "context_package"
+path = "fuzz_targets/context_package.rs"
 test = false
 doc = false
 bench = false

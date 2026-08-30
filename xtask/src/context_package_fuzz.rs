@@ -5,10 +5,14 @@ use eew_map_context::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::exact_repeat_fuzz;
+
 const MANIFEST: &[u8] =
     include_bytes!("../../assets/map-context/natural-earth-v5.1.2/manifest-v1.json");
 const PACKAGE: &[u8] =
     include_bytes!("../../assets/map-context/natural-earth-v5.1.2/context-v1.json");
+const BUNDLED_MAX_PACKAGE_BYTES: usize = 2 * 1024 * 1024;
+const REGISTERED_CONTEXT_PACKAGE_MAX_LEN: usize = BUNDLED_MAX_PACKAGE_BYTES + 1;
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     let Some(policy) = policy() else {
@@ -24,12 +28,12 @@ pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     };
     manifest["package"]["bytes"] = json!(candidate_len);
     manifest["package"]["sha256"] = json!(hex::encode(Sha256::digest(candidate)));
-    manifest["resources"]["max_package_bytes"] = json!(2 * 1024 * 1024);
-    manifest["resources"]["max_decompressed_bytes"] = json!(2 * 1024 * 1024);
+    manifest["resources"]["max_package_bytes"] = json!(BUNDLED_MAX_PACKAGE_BYTES);
+    manifest["resources"]["max_decompressed_bytes"] = json!(BUNDLED_MAX_PACKAGE_BYTES);
     manifest["resources"]["max_features"] = json!(2_000);
     manifest["resources"]["max_points"] = json!(50_000);
     manifest["resources"]["max_label_candidates"] = json!(1_000);
-    manifest["resources"]["max_storage_bytes"] = json!(2 * 1024 * 1024);
+    manifest["resources"]["max_storage_bytes"] = json!(BUNDLED_MAX_PACKAGE_BYTES);
     let Ok(manifest_bytes) = serde_json::to_vec(&manifest) else {
         return;
     };
@@ -45,12 +49,12 @@ pub(crate) fn exercise_fuzz_input(data: &[u8]) {
 fn policy() -> Option<ContextAdmissionPolicy> {
     let Ok(limits) = ContextAdmissionLimits::new(
         64 * 1024,
-        2 * 1024 * 1024,
-        2 * 1024 * 1024,
+        BUNDLED_MAX_PACKAGE_BYTES as u64,
+        BUNDLED_MAX_PACKAGE_BYTES as u64,
         2_000,
         50_000,
         1_000,
-        2 * 1024 * 1024,
+        BUNDLED_MAX_PACKAGE_BYTES as u64,
     ) else {
         return None;
     };
@@ -65,6 +69,13 @@ fn policy() -> Option<ContextAdmissionPolicy> {
 }
 
 fn expand_directive(data: &[u8]) -> Option<Vec<u8>> {
+    if let Some(decoded) = exact_repeat_fuzz::decode_exact_repeat_seed(
+        data,
+        b"context-package-repeat:",
+        REGISTERED_CONTEXT_PACKAGE_MAX_LEN,
+    ) {
+        return Some(decoded);
+    }
     let directive = data
         .strip_suffix(b"\r\n")
         .or_else(|| data.strip_suffix(b"\n"))
@@ -108,6 +119,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arbitrary_inputs_require_no_harness_preconditions() {
+        for input in [&[][..], b"{", b"\0\xff", b"context-package-repeat:"] {
+            exercise_fuzz_input(input);
+        }
+    }
+
+    #[test]
+    fn compact_seed_reaches_the_bundled_package_maximum_plus_one_refusal() {
+        let candidate = expand_directive(include_bytes!(
+            "../../fuzz/corpus/context_package/package-over-limit"
+        ))
+        .expect("reviewed maximum-plus-one directive must decode");
+        assert_eq!(candidate.len(), REGISTERED_CONTEXT_PACKAGE_MAX_LEN);
+
+        let error =
+            decode_with_rehashed_manifest(&candidate, &policy().expect("compiled package policy"))
+                .expect_err("maximum-plus-one package must fail");
+        let admission = error
+            .downcast_ref::<eew_map_context::ContextAdmissionError>()
+            .expect("failure must retain the typed admission error");
+        assert!(matches!(
+            admission,
+            eew_map_context::ContextAdmissionError::ResourceLimit {
+                resource: "package.bytes",
+                declared,
+                maximum,
+            } if *declared == REGISTERED_CONTEXT_PACKAGE_MAX_LEN as u64
+                && *maximum == BUNDLED_MAX_PACKAGE_BYTES as u64
+        ));
+    }
+
+    #[test]
+    fn compact_directive_decodes_only_the_registered_overbound_case() {
+        for input in [
+            b"context-package-repeat:20:2097152".as_slice(),
+            b"context-package-repeat:20:2097154".as_slice(),
+            b"context-package-repeat:2g:2097153".as_slice(),
+            b"context-package-repeat:20:2097153:extra".as_slice(),
+        ] {
+            assert!(expand_directive(input).is_none());
+        }
+    }
+
+    #[test]
     fn valid_directive_decodes_and_registered_corruptions_are_refused() {
         let policy = policy().expect("compiled package policy");
         let valid = expand_directive(b"valid-package").expect("valid package directive");
@@ -137,12 +192,12 @@ mod tests {
         let candidate_len = u64::try_from(candidate.len())?;
         manifest["package"]["bytes"] = json!(candidate_len);
         manifest["package"]["sha256"] = json!(hex::encode(Sha256::digest(candidate)));
-        manifest["resources"]["max_package_bytes"] = json!(2 * 1024 * 1024);
-        manifest["resources"]["max_decompressed_bytes"] = json!(2 * 1024 * 1024);
+        manifest["resources"]["max_package_bytes"] = json!(BUNDLED_MAX_PACKAGE_BYTES);
+        manifest["resources"]["max_decompressed_bytes"] = json!(BUNDLED_MAX_PACKAGE_BYTES);
         manifest["resources"]["max_features"] = json!(2_000);
         manifest["resources"]["max_points"] = json!(50_000);
         manifest["resources"]["max_label_candidates"] = json!(1_000);
-        manifest["resources"]["max_storage_bytes"] = json!(2 * 1024 * 1024);
+        manifest["resources"]["max_storage_bytes"] = json!(BUNDLED_MAX_PACKAGE_BYTES);
         let manifest_bytes = serde_json::to_vec(&manifest)?;
         let admitted = admit_context_manifest(&manifest_bytes, policy)?;
         let verified = verify_context_package_bytes(&admitted, candidate)?;
