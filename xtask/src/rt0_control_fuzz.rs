@@ -13,26 +13,29 @@ use eew_core::{
     RT0_WINDOWS_HOST_VERIFICATION_REGISTRATION_SCHEMA, RT0_WINDOWS_HOST_VERIFICATION_RESULT_SCHEMA,
     RawCaptureActivation, Rt0ClaimLimits, Rt0ClockMonitorStatus, Rt0ContactAccounting,
     Rt0ControlRegistration, Rt0DeletionDeadlineState, Rt0DeletionIntent, Rt0DeletionOutcome,
-    Rt0DeletionOutcomeDisposition, Rt0DeletionReason, Rt0DeletionRegistration, Rt0RawObjectKind,
-    Rt0RawObjectReference, Rt0ReferenceClockObservation, Rt0ReferenceClockProfile,
-    Rt0ReferenceHostObservation, Rt0ReferenceHostProbeDisposition, Rt0ReferenceHostProbeResult,
-    Rt0ReferenceHostProfile, Rt0ReferenceRootObservation, Rt0ReferenceRootProfile,
-    Rt0ReferenceStorageRoot, Rt0Result, Rt0ResultStatus, Rt0RetentionTombstone, Rt0Revocation,
-    Rt0RevocationActorRole, Rt0StopReason, Rt0WindowsAclVerificationBackend,
-    Rt0WindowsBackupInventoryBackend, Rt0WindowsClockMonitorBackend,
-    Rt0WindowsDirectoryFlushBackend, Rt0WindowsHostVerificationDisposition,
-    Rt0WindowsHostVerificationObservation, Rt0WindowsHostVerificationRegistration,
-    Rt0WindowsHostVerificationResult, Rt0WindowsHostVerificationVerdict, Rt0WindowsIndexingBackend,
-    Rt0WindowsSyncInventoryBackend, ValidatedRawCaptureActivation, ValidatedRt0ControlRegistration,
-    ValidatedRt0DeletionIntent, ValidatedRt0DeletionRegistration,
-    ValidatedRt0ReferenceClockProfile, ValidatedRt0ReferenceHostObservation,
-    ValidatedRt0ReferenceHostProbeResult, ValidatedRt0ReferenceHostProfile, ValidatedRt0Result,
-    ValidatedRt0RetentionTombstone, ValidatedRt0Revocation,
-    ValidatedRt0WindowsHostVerificationObservation,
+    Rt0DeletionOutcomeDisposition, Rt0DeletionReason, Rt0DeletionRegistration,
+    Rt0OrdinaryLogEmitter, Rt0OrdinaryLogObservation, Rt0OrdinaryLogSink,
+    Rt0OrdinaryLogSinkFailure, Rt0RawObjectKind, Rt0RawObjectReference,
+    Rt0ReferenceClockObservation, Rt0ReferenceClockProfile, Rt0ReferenceHostObservation,
+    Rt0ReferenceHostProbeDisposition, Rt0ReferenceHostProbeResult, Rt0ReferenceHostProfile,
+    Rt0ReferenceRootObservation, Rt0ReferenceRootProfile, Rt0ReferenceStorageRoot, Rt0Result,
+    Rt0ResultStatus, Rt0RetentionTombstone, Rt0Revocation, Rt0RevocationActorRole, Rt0StopReason,
+    Rt0WindowsAclVerificationBackend, Rt0WindowsBackupInventoryBackend,
+    Rt0WindowsClockMonitorBackend, Rt0WindowsDirectoryFlushBackend,
+    Rt0WindowsHostVerificationDisposition, Rt0WindowsHostVerificationObservation,
+    Rt0WindowsHostVerificationRegistration, Rt0WindowsHostVerificationResult,
+    Rt0WindowsHostVerificationVerdict, Rt0WindowsIndexingBackend, Rt0WindowsSyncInventoryBackend,
+    ValidatedRawCaptureActivation, ValidatedRt0ControlRegistration, ValidatedRt0DeletionIntent,
+    ValidatedRt0DeletionRegistration, ValidatedRt0OrdinaryLogContext, ValidatedRt0OrdinaryLogEvent,
+    ValidatedRt0OrdinaryLogSinkRegistration, ValidatedRt0ReferenceClockProfile,
+    ValidatedRt0ReferenceHostObservation, ValidatedRt0ReferenceHostProbeResult,
+    ValidatedRt0ReferenceHostProfile, ValidatedRt0Result, ValidatedRt0RetentionTombstone,
+    ValidatedRt0Revocation, ValidatedRt0WindowsHostVerificationObservation,
     ValidatedRt0WindowsHostVerificationRegistration, ValidatedRt0WindowsHostVerificationResult,
     assess_rt0_reference_host, assess_rt0_windows_host_verification,
     prepare_rt0_control_registration, prepare_rt0_deletion_intent,
-    prepare_rt0_deletion_registration, prepare_rt0_reference_clock_profile,
+    prepare_rt0_deletion_registration, prepare_rt0_ordinary_log_context,
+    prepare_rt0_ordinary_log_sink_registration, prepare_rt0_reference_clock_profile,
     prepare_rt0_reference_host_observation, prepare_rt0_reference_host_probe_result,
     prepare_rt0_reference_host_profile, prepare_rt0_result, prepare_rt0_retention_tombstone,
     prepare_rt0_revocation, prepare_rt0_windows_host_verification_observation,
@@ -40,9 +43,10 @@ use eew_core::{
     prepare_rt0_windows_host_verification_result, rt0_raw_inventory_sha256,
     verify_raw_capture_activation_bytes, verify_rt0_control_registration_bytes,
     verify_rt0_deletion_intent_bytes, verify_rt0_deletion_registration_bytes,
-    verify_rt0_reference_clock_profile_bytes, verify_rt0_reference_host_observation_bytes,
-    verify_rt0_reference_host_probe_result_bytes, verify_rt0_reference_host_profile_bytes,
-    verify_rt0_result_bytes, verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
+    verify_rt0_ordinary_log_event_bytes, verify_rt0_reference_clock_profile_bytes,
+    verify_rt0_reference_host_observation_bytes, verify_rt0_reference_host_probe_result_bytes,
+    verify_rt0_reference_host_profile_bytes, verify_rt0_result_bytes,
+    verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
     verify_rt0_windows_host_verification_observation_bytes,
     verify_rt0_windows_host_verification_registration_bytes,
     verify_rt0_windows_host_verification_result_bytes,
@@ -68,6 +72,25 @@ struct FuzzContext {
     host_verification_registration: ValidatedRt0WindowsHostVerificationRegistration,
     host_verification_observation: ValidatedRt0WindowsHostVerificationObservation,
     host_verification_result: ValidatedRt0WindowsHostVerificationResult,
+    ordinary_log_context: ValidatedRt0OrdinaryLogContext,
+    ordinary_log_event: ValidatedRt0OrdinaryLogEvent,
+}
+
+struct NullOrdinaryLogSink {
+    registration: ValidatedRt0OrdinaryLogSinkRegistration,
+}
+
+impl Rt0OrdinaryLogSink for NullOrdinaryLogSink {
+    fn registration(&self) -> &ValidatedRt0OrdinaryLogSinkRegistration {
+        &self.registration
+    }
+
+    fn emit(
+        &mut self,
+        _event: &ValidatedRt0OrdinaryLogEvent,
+    ) -> Result<(), Rt0OrdinaryLogSinkFailure> {
+        Ok(())
+    }
 }
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
@@ -85,7 +108,7 @@ fn exercise_case(data: &[u8]) {
     let Some(context) = fuzz_context() else {
         return;
     };
-    match mode % 14 {
+    match mode % 15 {
         0 => {
             let _result = verify_rt0_control_registration_bytes(bytes, &context.activation);
         }
@@ -173,11 +196,14 @@ fn exercise_case(data: &[u8]) {
                 &context.host_verification_registration,
             );
         }
-        _ => {
+        13 => {
             let _result = verify_rt0_windows_host_verification_result_bytes(
                 bytes,
                 &context.host_verification_registration,
             );
+        }
+        _ => {
+            let _result = verify_rt0_ordinary_log_event_bytes(bytes, &context.ordinary_log_context);
         }
     }
 }
@@ -205,6 +231,7 @@ fn decode_compact_seed(data: &[u8]) -> Option<Vec<u8>> {
         b"valid-windows-host-verification-result" => {
             (13, context.host_verification_result.canonical_bytes())
         }
+        b"valid-ordinary-log" => (14, context.ordinary_log_event.canonical_bytes()),
         _ => return decode_repeat_seed(data),
     };
     let mut decoded = Vec::with_capacity(bytes.len() + 1);
@@ -1000,6 +1027,22 @@ fn build_context() -> Option<FuzzContext> {
         &host_verification_registration,
     )
     .ok()?;
+    let ordinary_log_context = prepare_rt0_ordinary_log_context(&activation, &control, 1).ok()?;
+    let ordinary_log_registration = prepare_rt0_ordinary_log_sink_registration(
+        &ordinary_log_context,
+        ordinary_log_context.maximum_local_retention_seconds(),
+    )
+    .ok()?;
+    let mut ordinary_log_emitter = Rt0OrdinaryLogEmitter::new(
+        ordinary_log_context.clone(),
+        NullOrdinaryLogSink {
+            registration: ordinary_log_registration,
+        },
+    )
+    .ok()?;
+    let ordinary_log_event = ordinary_log_emitter
+        .emit(Rt0OrdinaryLogObservation::RunStarted)
+        .ok()?;
     Some(FuzzContext {
         activation,
         control,
@@ -1016,6 +1059,8 @@ fn build_context() -> Option<FuzzContext> {
         host_verification_registration,
         host_verification_observation,
         host_verification_result,
+        ordinary_log_context,
+        ordinary_log_event,
     })
 }
 
@@ -1106,6 +1151,17 @@ mod tests {
             &result[1..],
             &context.host_verification_registration,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_ordinary_log_seed_reaches_reader_success_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let context = fuzz_context().ok_or("RT0 fuzz context is unavailable")?;
+        let event =
+            decode_compact_seed(b"valid-ordinary-log").ok_or("ordinary-log seed did not decode")?;
+        assert_eq!(event.first(), Some(&14));
+        verify_rt0_ordinary_log_event_bytes(&event[1..], &context.ordinary_log_context)?;
         Ok(())
     }
 }

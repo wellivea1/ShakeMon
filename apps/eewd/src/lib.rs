@@ -5,3 +5,4 @@
 //! bounded pin-before-normalization path compiled into `eewd`.
 
 pub mod live_stationxml;
+pub mod rt0_logging;

@@ -328,6 +328,20 @@ exact prior result and tombstone. The immutable writer uses only the registered
 result and retention storage handles, creates without overwrite, reads every
 artifact back, and returns redacted receipts.
 
+The core now also exposes a bounded RT0 ordinary-log boundary. A prepared
+context accepts only one validated activation/control pair and derives a fixed
+run ID from a nonzero ordinal. Its emitter owns strictly increasing event
+ordinals, permits only the nine fields frozen by the logging contract, maps
+measure semantics and failures to closed enums, enforces activation count/size
+ceilings, reserves a terminal record, and caps one run at 4 MiB. Sink failure
+consumes the attempted ordinal and permanently disables retry. The `eewd`
+library supplies a JSON-lines adapter that accepts only a preopened empty
+regular file and maps metadata/write/flush failures to content-free categories;
+it accepts and retains no path and has no network or upload interface. This is
+an application emission seam, not proof that an external file is on the
+registered host or deleted within 24 hours. It is not wired to a provider,
+creates no activation authority, and performs no provider contact.
+
 A separately constructible `eew.rt0-deletion-executor/1` component now owns a
 narrow exact-object raw deletion capability. Before mutation it revalidates the
 immediate result/revocation/deletion/intent chain, the exact intent receipt and
@@ -436,10 +450,13 @@ The current Package-E disposition is `no_go`. No accountable activation-bound
 provider-rights approval, immutable live activation registration, actual
 reference-host profile/observation campaign, host abrupt-exit or long-run drill,
 named incident/operations authority, accepted stop/revocation/deletion approval,
-owned sanitizer campaign, or independent security/operations review exists.
-The readers and synthetic component tokens are structural safeguards only; they
-create no authority. An RT0 raw acquisition shadow is not yet gate-authorized,
-and neither application can contact a provider through this path.
+complete sanitizer coverage, or independent security/operations review exists.
+The bounded owned Windows sanitizer result covers only three registered targets;
+the remaining parser targets and independent review still prevent G04. The
+readers, emitter, file adapter, and synthetic component tokens are structural
+safeguards only; they create no authority. An RT0 raw acquisition shadow is not
+yet gate-authorized, and neither application can contact a provider through this
+path.
 
 Historical format-1 captures remain independently verifiable:
 
@@ -1121,10 +1138,10 @@ metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
 envelope/manifest readers, version-dispatching capture-run-ledger object reader,
 strict acquisition-exposure object reader, exact StationXML admission boundary,
 raw-activation reader, compressed format-2 readers, and RT0 control/reference-
-host/remediation readers. They do not
-connect to a provider or authorize production ingestion. Live provider tests
-are separate, explicit operator actions; the deterministic default suite uses
-only local mock sessions and synthetic waveforms.
+host/remediation/ordinary-log readers. They do not connect to a provider or
+authorize production ingestion. Live provider tests are separate, explicit
+operator actions; the deterministic default suite uses only local mock sessions
+and synthetic waveforms.
 
 On x64 Windows with Visual Studio C++ Build Tools and its AddressSanitizer
 component, the bounded RT0 campaigns can be run without changing the reviewed
