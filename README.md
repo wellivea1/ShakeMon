@@ -1111,16 +1111,38 @@ cargo +nightly-2026-08-11 fuzz run capture_manifest -- -runs=100000 -max_len=262
 cargo +nightly-2026-08-11 fuzz run capture_run_ledger -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run acquisition_exposure -- -runs=100000 -max_len=66048 -timeout=5 -rss_limit_mb=1024
 cargo +nightly-2026-08-11 fuzz run stationxml -- -runs=100000 -max_len=524292 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run raw_capture_activation -- -runs=100000 -max_len=262656 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run capture_v2 -- -runs=100000 -max_len=524288 -timeout=5 -rss_limit_mb=1024
+cargo +nightly-2026-08-11 fuzz run rt0_control -- -runs=100000 -max_len=262146 -timeout=5 -rss_limit_mb=1024
 ```
 
 These exercise only the bounded audit framing/INFO parser, FDSN channel-text
 metadata parser, narrow HTTP/1.1 response framing parser, format-1 capture
 envelope/manifest readers, version-dispatching capture-run-ledger object reader,
-strict acquisition-exposure object reader, and exact StationXML admission
-boundary. They do not
+strict acquisition-exposure object reader, exact StationXML admission boundary,
+raw-activation reader, compressed format-2 readers, and RT0 control/reference-
+host/remediation readers. They do not
 connect to a provider or authorize production ingestion. Live provider tests
 are separate, explicit operator actions; the deterministic default suite uses
 only local mock sessions and synthetic waveforms.
+
+On x64 Windows with Visual Studio C++ Build Tools and its AddressSanitizer
+component, the bounded RT0 campaigns can be run without changing the reviewed
+corpora or the system `PATH`:
+
+```text
+pwsh -NoProfile -File .\tools\run-windows-rt0-sanitizers.ps1
+```
+
+The documented command uses PowerShell 7; Windows PowerShell may be substituted
+when its existing execution policy permits local scripts. The runner does not
+change that policy. It requires a clean committed tree, the pinned nightly and
+cargo-fuzz versions above, and an installed
+`clang_rt.asan_dynamic-x86_64.dll`. It discovers that runtime through `vswhere`,
+prepends it only to the runner process environment, copies the reviewed seeds
+under ignored `target/`, and removes the generated campaign corpora after each
+target. `-Target` selects a subset and `-Runs` changes the bounded execution
+count; evidence reports must record any nondefault value.
 
 ## License, contributions, and publication state
 
