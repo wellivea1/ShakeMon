@@ -6,27 +6,31 @@ use eew_core::{
     RT0_CONTROL_REGISTRATION_SCHEMA, RT0_DELETION_INTENT_FILE_SUFFIX, RT0_DELETION_INTENT_SCHEMA,
     RT0_DELETION_REGISTRATION_FILE_SUFFIX, RT0_DELETION_REGISTRATION_SCHEMA, RT0_METRICS_SCHEMA,
     RT0_REFERENCE_CLOCK_PROFILE_SCHEMA, RT0_REFERENCE_HOST_OBSERVATION_SCHEMA,
-    RT0_REFERENCE_HOST_PROFILE_SCHEMA, RT0_REFERENCE_HOST_ROLE_IDS,
-    RT0_RESULT_REVISION_FILE_SUFFIX, RT0_RESULT_SCHEMA, RT0_RETENTION_TOMBSTONE_FILE_SUFFIX,
-    RT0_RETENTION_TOMBSTONE_SCHEMA, RT0_REVOCATION_SCHEMA, RawCaptureActivation, Rt0ClaimLimits,
-    Rt0ClockMonitorStatus, Rt0ContactAccounting, Rt0ControlRegistration, Rt0DeletionDeadlineState,
-    Rt0DeletionIntent, Rt0DeletionOutcome, Rt0DeletionOutcomeDisposition, Rt0DeletionReason,
-    Rt0DeletionRegistration, Rt0RawObjectKind, Rt0RawObjectReference, Rt0ReferenceClockObservation,
-    Rt0ReferenceClockProfile, Rt0ReferenceHostObservation, Rt0ReferenceHostProfile,
-    Rt0ReferenceRootObservation, Rt0ReferenceRootProfile, Rt0ReferenceStorageRoot, Rt0Result,
-    Rt0ResultStatus, Rt0RetentionTombstone, Rt0Revocation, Rt0RevocationActorRole, Rt0StopReason,
-    ValidatedRawCaptureActivation, ValidatedRt0ControlRegistration, ValidatedRt0DeletionIntent,
-    ValidatedRt0DeletionRegistration, ValidatedRt0ReferenceClockProfile,
-    ValidatedRt0ReferenceHostObservation, ValidatedRt0ReferenceHostProfile, ValidatedRt0Result,
-    ValidatedRt0RetentionTombstone, ValidatedRt0Revocation, prepare_rt0_control_registration,
-    prepare_rt0_deletion_intent, prepare_rt0_deletion_registration,
-    prepare_rt0_reference_clock_profile, prepare_rt0_reference_host_observation,
+    RT0_REFERENCE_HOST_PROBE_RESULT_SCHEMA, RT0_REFERENCE_HOST_PROFILE_SCHEMA,
+    RT0_REFERENCE_HOST_ROLE_IDS, RT0_RESULT_REVISION_FILE_SUFFIX, RT0_RESULT_SCHEMA,
+    RT0_RETENTION_TOMBSTONE_FILE_SUFFIX, RT0_RETENTION_TOMBSTONE_SCHEMA, RT0_REVOCATION_SCHEMA,
+    RawCaptureActivation, Rt0ClaimLimits, Rt0ClockMonitorStatus, Rt0ContactAccounting,
+    Rt0ControlRegistration, Rt0DeletionDeadlineState, Rt0DeletionIntent, Rt0DeletionOutcome,
+    Rt0DeletionOutcomeDisposition, Rt0DeletionReason, Rt0DeletionRegistration, Rt0RawObjectKind,
+    Rt0RawObjectReference, Rt0ReferenceClockObservation, Rt0ReferenceClockProfile,
+    Rt0ReferenceHostObservation, Rt0ReferenceHostProbeDisposition, Rt0ReferenceHostProbeResult,
+    Rt0ReferenceHostProfile, Rt0ReferenceRootObservation, Rt0ReferenceRootProfile,
+    Rt0ReferenceStorageRoot, Rt0Result, Rt0ResultStatus, Rt0RetentionTombstone, Rt0Revocation,
+    Rt0RevocationActorRole, Rt0StopReason, ValidatedRawCaptureActivation,
+    ValidatedRt0ControlRegistration, ValidatedRt0DeletionIntent, ValidatedRt0DeletionRegistration,
+    ValidatedRt0ReferenceClockProfile, ValidatedRt0ReferenceHostObservation,
+    ValidatedRt0ReferenceHostProbeResult, ValidatedRt0ReferenceHostProfile, ValidatedRt0Result,
+    ValidatedRt0RetentionTombstone, ValidatedRt0Revocation, assess_rt0_reference_host,
+    prepare_rt0_control_registration, prepare_rt0_deletion_intent,
+    prepare_rt0_deletion_registration, prepare_rt0_reference_clock_profile,
+    prepare_rt0_reference_host_observation, prepare_rt0_reference_host_probe_result,
     prepare_rt0_reference_host_profile, prepare_rt0_result, prepare_rt0_retention_tombstone,
     prepare_rt0_revocation, rt0_raw_inventory_sha256, verify_raw_capture_activation_bytes,
     verify_rt0_control_registration_bytes, verify_rt0_deletion_intent_bytes,
     verify_rt0_deletion_registration_bytes, verify_rt0_reference_clock_profile_bytes,
-    verify_rt0_reference_host_observation_bytes, verify_rt0_reference_host_profile_bytes,
-    verify_rt0_result_bytes, verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
+    verify_rt0_reference_host_observation_bytes, verify_rt0_reference_host_probe_result_bytes,
+    verify_rt0_reference_host_profile_bytes, verify_rt0_result_bytes,
+    verify_rt0_retention_tombstone_bytes, verify_rt0_revocation_bytes,
 };
 
 const MAX_DECODED_SEED_BYTES: usize = 256 * 1024 + 1;
@@ -45,6 +49,7 @@ struct FuzzContext {
     host_profile: ValidatedRt0ReferenceHostProfile,
     clock_profile: ValidatedRt0ReferenceClockProfile,
     host_observation: ValidatedRt0ReferenceHostObservation,
+    host_probe_result: ValidatedRt0ReferenceHostProbeResult,
 }
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
@@ -62,7 +67,7 @@ fn exercise_case(data: &[u8]) {
     let Some(context) = fuzz_context() else {
         return;
     };
-    match mode % 10 {
+    match mode % 11 {
         0 => {
             let _result = verify_rt0_control_registration_bytes(bytes, &context.activation);
         }
@@ -128,12 +133,15 @@ fn exercise_case(data: &[u8]) {
         8 => {
             let _result = verify_rt0_reference_clock_profile_bytes(bytes);
         }
-        _ => {
+        9 => {
             let _result = verify_rt0_reference_host_observation_bytes(
                 bytes,
                 &context.host_profile,
                 &context.clock_profile,
             );
+        }
+        _ => {
+            let _result = verify_rt0_reference_host_probe_result_bytes(bytes);
         }
     }
 }
@@ -151,6 +159,7 @@ fn decode_compact_seed(data: &[u8]) -> Option<Vec<u8>> {
         b"valid-reference-host-profile" => (7, context.host_profile.canonical_bytes()),
         b"valid-reference-clock-profile" => (8, context.clock_profile.canonical_bytes()),
         b"valid-reference-host-observation" => (9, context.host_observation.canonical_bytes()),
+        b"valid-reference-host-probe-result" => (10, context.host_probe_result.canonical_bytes()),
         _ => return decode_repeat_seed(data),
     };
     let mut decoded = Vec::with_capacity(bytes.len() + 1);
@@ -486,6 +495,9 @@ fn build_context() -> Option<FuzzContext> {
         Some(&tombstone),
     )
     .ok()?;
+    let host_probe_run_id = "rt0-fuzz-probe-0001";
+    let host_probe_started_utc_unix_nanos = activation.record().identity.frozen_utc_unix_nanos - 2;
+    let host_probe_first_utc_unix_nanos = activation.record().identity.frozen_utc_unix_nanos - 1;
     let root_profiles: Vec<_> = [
         (
             Rt0ReferenceStorageRoot::Raw,
@@ -531,8 +543,8 @@ fn build_context() -> Option<FuzzContext> {
     .collect();
     let host_profile = prepare_rt0_reference_host_profile(Rt0ReferenceHostProfile {
         schema_version: RT0_REFERENCE_HOST_PROFILE_SCHEMA.to_owned(),
-        profile_id: "fuzz-reference-host".to_owned(),
-        frozen_utc_unix_nanos: activation.record().identity.frozen_utc_unix_nanos - 2,
+        profile_id: format!("{host_probe_run_id}-host"),
+        frozen_utc_unix_nanos: host_probe_first_utc_unix_nanos,
         probe_implementation_sha256: repeated_hash('4'),
         operating_system: activation.record().host.operating_system.clone(),
         architecture: activation.record().host.architecture.clone(),
@@ -575,8 +587,8 @@ fn build_context() -> Option<FuzzContext> {
     .ok()?;
     let clock_profile = prepare_rt0_reference_clock_profile(Rt0ReferenceClockProfile {
         schema_version: RT0_REFERENCE_CLOCK_PROFILE_SCHEMA.to_owned(),
-        profile_id: "fuzz-reference-clock".to_owned(),
-        frozen_utc_unix_nanos: activation.record().identity.frozen_utc_unix_nanos - 2,
+        profile_id: format!("{host_probe_run_id}-clock"),
+        frozen_utc_unix_nanos: host_probe_started_utc_unix_nanos,
         probe_implementation_sha256: repeated_hash('4'),
         utc_source: activation.record().clock.utc_source.clone(),
         monotonic_source: activation.record().clock.monotonic_source.clone(),
@@ -597,13 +609,13 @@ fn build_context() -> Option<FuzzContext> {
     let host_observation = prepare_rt0_reference_host_observation(
         Rt0ReferenceHostObservation {
             schema_version: RT0_REFERENCE_HOST_OBSERVATION_SCHEMA.to_owned(),
-            observation_id: "fuzz-reference-host-observation".to_owned(),
+            observation_id: format!("{host_probe_run_id}-observation-1"),
             host_profile_sha256: host_profile.canonical_sha256().to_hex(),
             clock_profile_sha256: clock_profile.canonical_sha256().to_hex(),
             probe_implementation_sha256: repeated_hash('4'),
             probe_evidence_sha256: repeated_hash('6'),
             sequence: 1,
-            observed_utc_unix_nanos: activation.record().identity.frozen_utc_unix_nanos - 1,
+            observed_utc_unix_nanos: host_probe_first_utc_unix_nanos,
             observed_monotonic_nanos: 1,
             operating_system: host_profile.record().operating_system.clone(),
             architecture: host_profile.record().architecture.clone(),
@@ -664,6 +676,59 @@ fn build_context() -> Option<FuzzContext> {
         &clock_profile,
     )
     .ok()?;
+    let mut second_host_observation_record = host_observation.record().clone();
+    second_host_observation_record.observation_id = format!("{host_probe_run_id}-observation-2");
+    second_host_observation_record.sequence = 2;
+    second_host_observation_record.observed_utc_unix_nanos = second_host_observation_record
+        .observed_utc_unix_nanos
+        .checked_add(1)?;
+    second_host_observation_record.observed_monotonic_nanos = second_host_observation_record
+        .observed_monotonic_nanos
+        .checked_add(1)?;
+    let second_host_observation = prepare_rt0_reference_host_observation(
+        second_host_observation_record,
+        &host_profile,
+        &clock_profile,
+    )
+    .ok()?;
+    let host_probe_assessment = assess_rt0_reference_host(
+        &host_profile,
+        &clock_profile,
+        &[host_observation.clone(), second_host_observation.clone()],
+    )
+    .ok()?;
+    let host_probe_result = prepare_rt0_reference_host_probe_result(Rt0ReferenceHostProbeResult {
+        schema_version: RT0_REFERENCE_HOST_PROBE_RESULT_SCHEMA.to_owned(),
+        run_id: host_probe_run_id.to_owned(),
+        source_commit: "1".repeat(40),
+        source_tree: "2".repeat(40),
+        executable_sha256: repeated_hash('4'),
+        script_sha256: repeated_hash('7'),
+        started_utc_unix_nanos: host_probe_started_utc_unix_nanos,
+        ended_utc_unix_nanos: second_host_observation.record().observed_utc_unix_nanos,
+        private_evidence_sha256: repeated_hash('8'),
+        private_evidence_bytes: 1,
+        private_evidence_retained_outside_repository: true,
+        host_profile_sha256: host_profile.canonical_sha256().to_hex(),
+        clock_profile_sha256: clock_profile.canonical_sha256().to_hex(),
+        observation_sha256: vec![
+            host_observation.canonical_sha256().to_hex(),
+            second_host_observation.canonical_sha256().to_hex(),
+        ],
+        host_profile: host_profile.record().clone(),
+        clock_profile: clock_profile.record().clone(),
+        observations: vec![
+            host_observation.record().clone(),
+            second_host_observation.record().clone(),
+        ],
+        assessment: host_probe_assessment,
+        disposition: Rt0ReferenceHostProbeDisposition::CompleteReady,
+        reference_host_boundary_prepared: true,
+        provider_contacted: false,
+        actual_reference_host_qualified: false,
+        claims: Rt0ClaimLimits::conservative(),
+    })
+    .ok()?;
     Some(FuzzContext {
         activation,
         control,
@@ -676,6 +741,7 @@ fn build_context() -> Option<FuzzContext> {
         host_profile,
         clock_profile,
         host_observation,
+        host_probe_result,
     })
 }
 
@@ -715,7 +781,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reviewed_reference_host_seeds_reach_all_three_reader_success_paths()
+    fn reviewed_reference_host_seeds_reach_all_four_reader_success_paths()
     -> Result<(), Box<dyn std::error::Error>> {
         let context = fuzz_context().ok_or("RT0 fuzz context is unavailable")?;
         let host = decode_compact_seed(b"valid-reference-host-profile")
@@ -724,9 +790,12 @@ mod tests {
             .ok_or("clock-profile seed did not decode")?;
         let observation = decode_compact_seed(b"valid-reference-host-observation")
             .ok_or("host-observation seed did not decode")?;
+        let probe_result = decode_compact_seed(b"valid-reference-host-probe-result")
+            .ok_or("host-probe-result seed did not decode")?;
         assert_eq!(host.first(), Some(&7));
         assert_eq!(clock.first(), Some(&8));
         assert_eq!(observation.first(), Some(&9));
+        assert_eq!(probe_result.first(), Some(&10));
         verify_rt0_reference_host_profile_bytes(&host[1..])?;
         verify_rt0_reference_clock_profile_bytes(&clock[1..])?;
         verify_rt0_reference_host_observation_bytes(
@@ -734,6 +803,7 @@ mod tests {
             &context.host_profile,
             &context.clock_profile,
         )?;
+        verify_rt0_reference_host_probe_result_bytes(&probe_result[1..])?;
         Ok(())
     }
 }

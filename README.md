@@ -361,6 +361,31 @@ observation gaps, and cross-domain discontinuity remain typed `no_go` evidence.
 Project-authored passing fixtures prove only the component contract, not that a
 real host is qualified.
 
+The Windows-only `xtask` collector can now produce the first protected,
+negative-first host observation without constructing a provider:
+
+```text
+cargo xtask rt0-reference-host probe \
+  --run-id rt0-windows-host-probe-01 \
+  --raw-root ABSOLUTE_EXISTING_RAW_DIRECTORY \
+  --ledger-root ABSOLUTE_EXISTING_LEDGER_DIRECTORY \
+  --output-root ABSOLUTE_EXISTING_OUTPUT_DIRECTORY \
+  --retention-root ABSOLUTE_EXISTING_RETENTION_DIRECTORY \
+  --private-output ABSOLUTE_OUTSIDE_WORKSPACE_PRIVATE_EVIDENCE.json \
+  --redacted-output internal/evidence/reports/REDACTED_RESULT.json
+```
+
+It refuses a dirty source tree, repository/aliased/nested roots, replacement of
+either output, unbounded subprocess output, and collection beyond a fixed
+deadline. Two observations exercise exact create-new/write/sync/read-back/
+remove probes and collect Windows volume, allocation, link-count, directory-
+flush, ACL, runtime, resource, and local clock-service facts. Paths, SIDs, ACL
+text, and raw clock output are written only to the create-new private artifact;
+the internal result carries hashes and typed facts. The current collector
+deliberately withholds sync/backup/authorized-reader and clock-offset claims, so
+an ordinary run is expected to be `complete_no_go`. It is evidence about the
+candidate host, not host qualification or activation authority.
+
 The current Package-E disposition is `no_go`. No accountable activation-bound
 provider-rights approval, immutable live activation registration, actual
 reference-host profile/observation campaign, host abrupt-exit or long-run drill,

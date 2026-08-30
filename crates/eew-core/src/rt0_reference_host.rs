@@ -19,8 +19,12 @@ pub const RT0_REFERENCE_HOST_PROFILE_SCHEMA: &str = "eew.rt0-reference-host-prof
 pub const RT0_REFERENCE_CLOCK_PROFILE_SCHEMA: &str = "eew.rt0-reference-clock-profile/1";
 /// Exact redacted point-observation schema.
 pub const RT0_REFERENCE_HOST_OBSERVATION_SCHEMA: &str = "eew.rt0-reference-host-observation/1";
+/// Exact redacted Windows probe-result schema.
+pub const RT0_REFERENCE_HOST_PROBE_RESULT_SCHEMA: &str = "eew.rt0-reference-host-probe-result/1";
 /// Maximum bytes accepted for any profile or observation artifact.
 pub const MAX_RT0_REFERENCE_HOST_ARTIFACT_BYTES: usize = 64 * 1024;
+/// Maximum bytes accepted for a two-observation redacted probe result.
+pub const MAX_RT0_REFERENCE_HOST_PROBE_RESULT_BYTES: usize = 512 * 1024;
 /// Maximum observations admitted to one bounded precontact assessment.
 pub const MAX_RT0_REFERENCE_HOST_OBSERVATIONS: usize = 4_096;
 
@@ -278,6 +282,43 @@ pub struct Rt0ReferenceHostAssessment {
     pub claims: Rt0ClaimLimits,
 }
 
+/// Final disposition of one bounded reference-host probe.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rt0ReferenceHostProbeDisposition {
+    CompleteReady,
+    CompleteNoGo,
+}
+
+/// Redacted, path-free result from one exact probe implementation and source tree.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rt0ReferenceHostProbeResult {
+    pub schema_version: String,
+    pub run_id: String,
+    pub source_commit: String,
+    pub source_tree: String,
+    pub executable_sha256: String,
+    pub script_sha256: String,
+    pub started_utc_unix_nanos: i64,
+    pub ended_utc_unix_nanos: i64,
+    pub private_evidence_sha256: String,
+    pub private_evidence_bytes: u64,
+    pub private_evidence_retained_outside_repository: bool,
+    pub host_profile_sha256: String,
+    pub clock_profile_sha256: String,
+    pub observation_sha256: Vec<String>,
+    pub host_profile: Rt0ReferenceHostProfile,
+    pub clock_profile: Rt0ReferenceClockProfile,
+    pub observations: Vec<Rt0ReferenceHostObservation>,
+    pub assessment: Rt0ReferenceHostAssessment,
+    pub disposition: Rt0ReferenceHostProbeDisposition,
+    pub reference_host_boundary_prepared: bool,
+    pub provider_contacted: bool,
+    pub actual_reference_host_qualified: bool,
+    pub claims: Rt0ClaimLimits,
+}
+
 /// Canonical validated host profile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidatedRt0ReferenceHostProfile {
@@ -334,6 +375,31 @@ pub struct ValidatedRt0ReferenceHostObservation {
     record: Rt0ReferenceHostObservation,
     canonical_bytes: Vec<u8>,
     canonical_sha256: ContentHash,
+}
+
+/// Canonical validated redacted probe result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedRt0ReferenceHostProbeResult {
+    record: Rt0ReferenceHostProbeResult,
+    canonical_bytes: Vec<u8>,
+    canonical_sha256: ContentHash,
+}
+
+impl ValidatedRt0ReferenceHostProbeResult {
+    #[must_use]
+    pub const fn record(&self) -> &Rt0ReferenceHostProbeResult {
+        &self.record
+    }
+
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
+    }
+
+    #[must_use]
+    pub const fn canonical_sha256(&self) -> ContentHash {
+        self.canonical_sha256
+    }
 }
 
 impl ValidatedRt0ReferenceHostObservation {
@@ -513,6 +579,43 @@ pub fn verify_rt0_reference_host_observation_bytes(
     })
 }
 
+/// Validates and canonically encodes one redacted reference-host probe result.
+pub fn prepare_rt0_reference_host_probe_result(
+    record: Rt0ReferenceHostProbeResult,
+) -> Result<ValidatedRt0ReferenceHostProbeResult, Rt0ReferenceHostError> {
+    validate_probe_result(&record)?;
+    let canonical_bytes = canonical_json(&record, "reference-host probe result")?;
+    if canonical_bytes.len() > MAX_RT0_REFERENCE_HOST_PROBE_RESULT_BYTES {
+        return Err(Rt0ReferenceHostError::TooLarge {
+            artifact: "reference-host probe result",
+            observed: canonical_bytes.len(),
+            maximum: MAX_RT0_REFERENCE_HOST_PROBE_RESULT_BYTES,
+        });
+    }
+    Ok(ValidatedRt0ReferenceHostProbeResult {
+        canonical_sha256: sha256(&canonical_bytes),
+        canonical_bytes,
+        record,
+    })
+}
+
+/// Reads one untrusted canonical redacted reference-host probe result.
+pub fn verify_rt0_reference_host_probe_result_bytes(
+    bytes: &[u8],
+) -> Result<ValidatedRt0ReferenceHostProbeResult, Rt0ReferenceHostError> {
+    let record: Rt0ReferenceHostProbeResult = parse_canonical_with_limit(
+        bytes,
+        "reference-host probe result",
+        MAX_RT0_REFERENCE_HOST_PROBE_RESULT_BYTES,
+    )?;
+    validate_probe_result(&record)?;
+    Ok(ValidatedRt0ReferenceHostProbeResult {
+        record,
+        canonical_bytes: bytes.to_vec(),
+        canonical_sha256: sha256(bytes),
+    })
+}
+
 /// Assesses a bounded sequence without hiding a no-go result.
 pub fn assess_rt0_reference_host(
     host_profile: &ValidatedRt0ReferenceHostProfile,
@@ -626,6 +729,189 @@ pub fn prepare_rt0_reference_host_boundary(
         latest_observation,
         assessment,
     })
+}
+
+fn validate_probe_result(value: &Rt0ReferenceHostProbeResult) -> Result<(), Rt0ReferenceHostError> {
+    require_exact(
+        "probe_result.schema_version",
+        RT0_REFERENCE_HOST_PROBE_RESULT_SCHEMA,
+        &value.schema_version,
+    )?;
+    validate_identifier("probe_result.run_id", &value.run_id)?;
+    validate_lower_hex("probe_result.source_commit", &value.source_commit, 40)?;
+    validate_lower_hex("probe_result.source_tree", &value.source_tree, 40)?;
+    for (field, hash) in [
+        ("probe_result.executable_sha256", &value.executable_sha256),
+        ("probe_result.script_sha256", &value.script_sha256),
+        (
+            "probe_result.private_evidence_sha256",
+            &value.private_evidence_sha256,
+        ),
+        (
+            "probe_result.host_profile_sha256",
+            &value.host_profile_sha256,
+        ),
+        (
+            "probe_result.clock_profile_sha256",
+            &value.clock_profile_sha256,
+        ),
+    ] {
+        validate_hash(field, hash)?;
+    }
+    validate_utc(
+        "probe_result.started_utc_unix_nanos",
+        value.started_utc_unix_nanos,
+    )?;
+    validate_utc(
+        "probe_result.ended_utc_unix_nanos",
+        value.ended_utc_unix_nanos,
+    )?;
+    if value.ended_utc_unix_nanos < value.started_utc_unix_nanos {
+        return invalid(
+            "probe_result.ended_utc_unix_nanos",
+            "must not precede the probe start",
+        );
+    }
+    if value.private_evidence_bytes == 0 || !value.private_evidence_retained_outside_repository {
+        return invalid(
+            "probe_result.private_evidence",
+            "nonempty private evidence retained outside the repository is required",
+        );
+    }
+    if value.provider_contacted || value.actual_reference_host_qualified {
+        return invalid(
+            "probe_result.claim_boundary",
+            "the precontact probe cannot contact a provider or qualify an actual host",
+        );
+    }
+    require_conservative_claims("probe_result.claims", value.claims)?;
+    if value.observations.len() != 2 || value.observation_sha256.len() != 2 {
+        return invalid(
+            "probe_result.observations",
+            "exactly two observations and two matching hashes are required",
+        );
+    }
+    for (index, hash) in value.observation_sha256.iter().enumerate() {
+        validate_hash(&format!("probe_result.observation_sha256[{index}]"), hash)?;
+    }
+
+    let host = prepare_rt0_reference_host_profile(value.host_profile.clone())?;
+    let clock = prepare_rt0_reference_clock_profile(value.clock_profile.clone())?;
+    require_exact(
+        "probe_result.host_profile_sha256",
+        &host.canonical_sha256().to_hex(),
+        &value.host_profile_sha256,
+    )?;
+    require_exact(
+        "probe_result.clock_profile_sha256",
+        &clock.canonical_sha256().to_hex(),
+        &value.clock_profile_sha256,
+    )?;
+    require_exact(
+        "probe_result.host_profile.profile_id",
+        &format!("{}-host", value.run_id),
+        &host.record().profile_id,
+    )?;
+    require_exact(
+        "probe_result.clock_profile.profile_id",
+        &format!("{}-clock", value.run_id),
+        &clock.record().profile_id,
+    )?;
+    for (field, observed) in [
+        (
+            "probe_result.host_profile.probe_implementation_sha256",
+            &host.record().probe_implementation_sha256,
+        ),
+        (
+            "probe_result.clock_profile.probe_implementation_sha256",
+            &clock.record().probe_implementation_sha256,
+        ),
+    ] {
+        require_exact(field, &value.executable_sha256, observed)?;
+    }
+    if clock.record().frozen_utc_unix_nanos != value.started_utc_unix_nanos {
+        return invalid(
+            "probe_result.clock_profile.frozen_utc_unix_nanos",
+            "must equal the bounded probe start",
+        );
+    }
+
+    let mut observations = Vec::with_capacity(value.observations.len());
+    for (index, record) in value.observations.iter().enumerate() {
+        let expected_sequence = u64::try_from(index + 1)
+            .map_err(|_| field_error("probe_result.observations", "index does not fit u64"))?;
+        if record.sequence != expected_sequence {
+            return invalid(
+                format!("probe_result.observations[{index}].sequence"),
+                "must be the exact contiguous sequence 1, 2",
+            );
+        }
+        require_exact(
+            &format!("probe_result.observations[{index}].observation_id"),
+            &format!("{}-observation-{expected_sequence}", value.run_id),
+            &record.observation_id,
+        )?;
+        require_exact(
+            &format!("probe_result.observations[{index}].probe_implementation_sha256"),
+            &value.executable_sha256,
+            &record.probe_implementation_sha256,
+        )?;
+        if record.observed_utc_unix_nanos < value.started_utc_unix_nanos
+            || record.observed_utc_unix_nanos > value.ended_utc_unix_nanos
+            || record.observed_monotonic_nanos == 0
+        {
+            return invalid(
+                format!("probe_result.observations[{index}].time"),
+                "must be nonzero and inside the bounded probe interval",
+            );
+        }
+        let observation = prepare_rt0_reference_host_observation(record.clone(), &host, &clock)?;
+        require_exact(
+            &format!("probe_result.observation_sha256[{index}]"),
+            &observation.canonical_sha256().to_hex(),
+            &value.observation_sha256[index],
+        )?;
+        observations.push(observation);
+    }
+    if host.record().frozen_utc_unix_nanos != observations[0].record().observed_utc_unix_nanos {
+        return invalid(
+            "probe_result.host_profile.frozen_utc_unix_nanos",
+            "must equal the first point-observation time",
+        );
+    }
+
+    let assessment = assess_rt0_reference_host(&host, &clock, &observations)?;
+    if assessment != value.assessment {
+        return invalid(
+            "probe_result.assessment",
+            "must equal the deterministic assessment of the exact nested artifacts",
+        );
+    }
+    let boundary_prepared = match prepare_rt0_reference_host_boundary(
+        host.clone(),
+        clock.clone(),
+        observations.clone(),
+    ) {
+        Ok(_) => true,
+        Err(Rt0ReferenceHostError::QualificationNoGo { .. }) => false,
+        Err(error) => return Err(error),
+    };
+    let expected_disposition = if assessment.verdict == Rt0ReferenceHostVerdict::Ready {
+        Rt0ReferenceHostProbeDisposition::CompleteReady
+    } else {
+        Rt0ReferenceHostProbeDisposition::CompleteNoGo
+    };
+    if boundary_prepared != value.reference_host_boundary_prepared
+        || value.reference_host_boundary_prepared
+            != (assessment.verdict == Rt0ReferenceHostVerdict::Ready)
+        || value.disposition != expected_disposition
+    {
+        return invalid(
+            "probe_result.disposition",
+            "must match the rederived assessment and ready-only boundary constructor",
+        );
+    }
+    Ok(())
 }
 
 fn validate_host_profile(value: &Rt0ReferenceHostProfile) -> Result<(), Rt0ReferenceHostError> {
@@ -1205,14 +1491,22 @@ fn parse_canonical<T: DeserializeOwned + Serialize>(
     bytes: &[u8],
     artifact: &'static str,
 ) -> Result<T, Rt0ReferenceHostError> {
+    parse_canonical_with_limit(bytes, artifact, MAX_RT0_REFERENCE_HOST_ARTIFACT_BYTES)
+}
+
+fn parse_canonical_with_limit<T: DeserializeOwned + Serialize>(
+    bytes: &[u8],
+    artifact: &'static str,
+    maximum: usize,
+) -> Result<T, Rt0ReferenceHostError> {
     if bytes.is_empty() {
         return Err(Rt0ReferenceHostError::Empty { artifact });
     }
-    if bytes.len() > MAX_RT0_REFERENCE_HOST_ARTIFACT_BYTES {
+    if bytes.len() > maximum {
         return Err(Rt0ReferenceHostError::TooLarge {
             artifact,
             observed: bytes.len(),
-            maximum: MAX_RT0_REFERENCE_HOST_ARTIFACT_BYTES,
+            maximum,
         });
     }
     let value = serde_json::from_slice(bytes)
@@ -1247,6 +1541,24 @@ fn canonical_hash(field: &str, value: &str) -> Result<String, Rt0ReferenceHostEr
 
 fn validate_hash(field: &str, value: &str) -> Result<(), Rt0ReferenceHostError> {
     canonical_hash(field, value).map(|_| ())
+}
+
+fn validate_lower_hex(
+    field: &str,
+    value: &str,
+    exact_bytes: usize,
+) -> Result<(), Rt0ReferenceHostError> {
+    if value.len() != exact_bytes
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return invalid(
+            field,
+            format!("must be exactly {exact_bytes} lower-case hexadecimal bytes"),
+        );
+    }
+    Ok(())
 }
 
 fn validate_identifier(field: &str, value: &str) -> Result<(), Rt0ReferenceHostError> {
@@ -1491,6 +1803,53 @@ mod tests {
         ))
     }
 
+    fn probe_result_record() -> Result<Rt0ReferenceHostProbeResult, Rt0ReferenceHostError> {
+        let run_id = "rt0-reference-probe-0001";
+        let mut host_record = host_profile_record();
+        host_record.profile_id = format!("{run_id}-host");
+        host_record.frozen_utc_unix_nanos = FREEZE + 1_000_000_000;
+        let mut clock_record = clock_profile_record();
+        clock_record.profile_id = format!("{run_id}-clock");
+        let host = prepare_rt0_reference_host_profile(host_record)?;
+        let clock = prepare_rt0_reference_clock_profile(clock_record)?;
+        let mut first_record = observation(1, &host, &clock);
+        first_record.observation_id = format!("{run_id}-observation-1");
+        let first = prepare_rt0_reference_host_observation(first_record, &host, &clock)?;
+        let mut second_record = observation(2, &host, &clock);
+        second_record.observation_id = format!("{run_id}-observation-2");
+        let second = prepare_rt0_reference_host_observation(second_record, &host, &clock)?;
+        let assessment =
+            assess_rt0_reference_host(&host, &clock, &[first.clone(), second.clone()])?;
+        Ok(Rt0ReferenceHostProbeResult {
+            schema_version: RT0_REFERENCE_HOST_PROBE_RESULT_SCHEMA.to_owned(),
+            run_id: run_id.to_owned(),
+            source_commit: "a".repeat(40),
+            source_tree: "2".repeat(40),
+            executable_sha256: hash('9'),
+            script_sha256: hash('a'),
+            started_utc_unix_nanos: FREEZE,
+            ended_utc_unix_nanos: second.record().observed_utc_unix_nanos,
+            private_evidence_sha256: hash('b'),
+            private_evidence_bytes: 1_024,
+            private_evidence_retained_outside_repository: true,
+            host_profile_sha256: host.canonical_sha256().to_hex(),
+            clock_profile_sha256: clock.canonical_sha256().to_hex(),
+            observation_sha256: vec![
+                first.canonical_sha256().to_hex(),
+                second.canonical_sha256().to_hex(),
+            ],
+            host_profile: host.record().clone(),
+            clock_profile: clock.record().clone(),
+            observations: vec![first.record().clone(), second.record().clone()],
+            assessment,
+            disposition: Rt0ReferenceHostProbeDisposition::CompleteReady,
+            reference_host_boundary_prepared: true,
+            provider_contacted: false,
+            actual_reference_host_qualified: false,
+            claims: Rt0ClaimLimits::conservative(),
+        })
+    }
+
     #[test]
     fn canonical_profiles_and_observation_round_trip() -> Result<(), Box<dyn std::error::Error>> {
         let (host, clock) = profiles()?;
@@ -1529,6 +1888,49 @@ mod tests {
         let overbound = vec![b' '; MAX_RT0_REFERENCE_HOST_ARTIFACT_BYTES + 1];
         assert!(matches!(
             verify_rt0_reference_host_profile_bytes(&overbound),
+            Err(Rt0ReferenceHostError::TooLarge { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_probe_result_round_trips_through_the_shared_reader()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let result = prepare_rt0_reference_host_probe_result(probe_result_record()?)?;
+        assert_eq!(
+            verify_rt0_reference_host_probe_result_bytes(result.canonical_bytes())?,
+            result
+        );
+        assert_eq!(
+            result.record().disposition,
+            Rt0ReferenceHostProbeDisposition::CompleteReady
+        );
+        assert!(result.record().reference_host_boundary_prepared);
+        assert!(!result.record().provider_contacted);
+        assert!(!result.record().actual_reference_host_qualified);
+        Ok(())
+    }
+
+    #[test]
+    fn probe_result_reader_rejects_tamper_aliases_and_overbound_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut tampered = probe_result_record()?;
+        tampered.observations[1].available_bytes -= 1;
+        assert!(
+            verify_rt0_reference_host_probe_result_bytes(&serde_json::to_vec(&tampered)?).is_err()
+        );
+
+        let mut aliased = probe_result_record()?;
+        aliased.source_commit.make_ascii_uppercase();
+        assert!(prepare_rt0_reference_host_probe_result(aliased).is_err());
+
+        let mut overclaimed = probe_result_record()?;
+        overclaimed.actual_reference_host_qualified = true;
+        assert!(prepare_rt0_reference_host_probe_result(overclaimed).is_err());
+
+        let overbound = vec![b' '; MAX_RT0_REFERENCE_HOST_PROBE_RESULT_BYTES + 1];
+        assert!(matches!(
+            verify_rt0_reference_host_probe_result_bytes(&overbound),
             Err(Rt0ReferenceHostError::TooLarge { .. })
         ));
         Ok(())
