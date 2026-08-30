@@ -1,0 +1,396 @@
+{
+  "schema_version": "eew.parser-security-review-scope/1",
+  "scope": "Exact public source, parser-boundary, active campaign-limit, reviewed-corpus, and execution-policy inventory for commissioning an independent parser-security review. Campaign lineage, named people, findings, and verdicts belong in the canonical internal commissioning record; this public scope neither performs nor passes that review.",
+  "source_binding": "A commissioning record must bind this canonical file to an exact public commit and tree and must separately hash every cited internal campaign report. A later source, corpus, limit, dependency, CI, or runner change makes that commissioning record stale until explicitly refreshed and reviewed.",
+  "campaign_policy": {
+    "rustup_toolchain": "nightly-2026-08-11",
+    "cargo_fuzz_version": "0.13.2",
+    "runs_per_target": 100000,
+    "timeout_seconds": 5,
+    "rss_limit_mib": 1024,
+    "hosted_matrix_path": ".github/workflows/ci.yml",
+    "clean_tree_windows_runner_path": "tools/run-windows-rt0-sanitizers.ps1",
+    "sanitizer": "address"
+  },
+  "review_requirements": {
+    "named_triage_owner_required_before_commission": true,
+    "named_independent_reviewer_required_before_commission": true,
+    "reviewer_independence_attestation_required": true,
+    "exact_public_commit_and_tree_required": true,
+    "exact_campaign_report_hashes_required": true,
+    "findings_and_negative_results_must_be_retained": true,
+    "review_questions": [
+      "Does every target invoke the same byte-entry point and policy used by its listed repository caller without a sanitizing test-only fork?",
+      "Are all allocation, decompression, recursion, count, length, and text-copy bounds enforced before attacker-controlled resource growth?",
+      "Do compact corpus directives reach the claimed exact maximum and maximum-plus-one refusals without hiding a larger untested selected policy?",
+      "Are accepted, rejected, truncated, duplicate, reordered, stale, and ambiguous inputs covered with deterministic provenance and minimized regressions?",
+      "Can any error, diagnostic, log, path, identity, or provider field copy unbounded or unsafe attacker-controlled bytes?",
+      "Do parser dependencies, unsafe-code boundaries, platform differences, and panic or timeout behavior match the recorded threat model?",
+      "Are crash, hang, sanitizer, and differential findings assigned, minimized, retained, fixed, and regression-tested without deleting unfavorable evidence?",
+      "Do dormant larger limits, future parsers, remote campaigns, transport authentication, and production activation remain explicitly outside inherited verdicts?"
+    ]
+  },
+  "review_context_paths": [
+    ".github/workflows/ci.yml",
+    "Cargo.lock",
+    "README.md",
+    "config/parser-limit-dispositions-v1.json",
+    "fuzz/Cargo.lock",
+    "fuzz/Cargo.toml",
+    "tools/run-windows-rt0-sanitizers.ps1"
+  ],
+  "corpus_set": {
+    "schema_version": "eew.fuzz-smoke/15",
+    "target_count": 16,
+    "total_corpus_files": 193,
+    "total_corpus_bytes": 74706,
+    "total_deterministic_cases": 42463,
+    "corpus_set_sha256": "41705308484d113586a6c6470bd258579a32e5447c8d109a47a2097e65d97854",
+    "network_access": false,
+    "raw_provider_data": false,
+    "external_capture_data": false,
+    "external_context_data": true,
+    "sanitizer_instrumented": false
+  },
+  "targets": [
+    {
+      "target": "configuration",
+      "fuzz_target_path": "fuzz/fuzz_targets/configuration.rs",
+      "corpus_directory": "fuzz/corpus/configuration",
+      "corpus_files": 7,
+      "corpus_bytes": 3432,
+      "deterministic_cases": 1793,
+      "corpus_sha256": "1a840544cd332b165a3d0f611393f5d9d0cc54f9c886704a7d3ca7bd77af52bf",
+      "sanitizer_max_len_bytes": 65537,
+      "campaign_boundary_relationship": "exact_selected_application_configuration_maximum_plus_one",
+      "production_limit_sources": [
+        "crates/eew-core/src/config.rs::MAX_CONFIGURATION_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/config_fuzz.rs",
+        "crates/eew-core/src/config.rs"
+      ]
+    },
+    {
+      "target": "provider_audit",
+      "fuzz_target_path": "fuzz/fuzz_targets/provider_audit.rs",
+      "corpus_directory": "fuzz/corpus/provider_audit",
+      "corpus_files": 44,
+      "corpus_bytes": 19856,
+      "deterministic_cases": 10764,
+      "corpus_sha256": "a2744aedff3a16c6bcd80dabf67c470990aea78b06ebf3108fe5b277b376e9ab",
+      "sanitizer_max_len_bytes": 524292,
+      "campaign_boundary_relationship": "exact_largest_registered_seedlink3_wire_maximum_plus_one_with_additional_bounded_subparsers",
+      "production_limit_sources": [
+        "xtask/src/provider_audit/parser.rs::SEEDLINK3_INFO_MAX_WIRE_BYTES",
+        "xtask/src/provider_audit/parser.rs::INFO_MAX_PAYLOAD_BYTES",
+        "xtask/src/provider_audit/streams_xml.rs::registered_limits"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/provider_audit/parser.rs",
+        "xtask/src/provider_audit/streams_xml.rs"
+      ]
+    },
+    {
+      "target": "inventory_text",
+      "fuzz_target_path": "fuzz/fuzz_targets/inventory_text.rs",
+      "corpus_directory": "fuzz/corpus/inventory_text",
+      "corpus_files": 19,
+      "corpus_bytes": 3531,
+      "deterministic_cases": 4741,
+      "corpus_sha256": "9a056ea1571a1f1e0bca71eb639182d6dd35cbd0fadf7b67dc8a1b2ed3f684eb",
+      "sanitizer_max_len_bytes": 262144,
+      "campaign_boundary_relationship": "bounded_harness_campaign_below_some_selected_application_response_ceilings_no_global_maximum_verdict",
+      "production_limit_sources": [
+        "xtask/src/provider_audit/inventory_compare.rs::MAXIMUM_RESPONSE_BYTES",
+        "xtask/src/provider_audit/france_fdsn_metadata.rs::MAXIMUM_BODY_BYTES_PER_RESPONSE",
+        "xtask/src/provider_audit/inventory_compare/parser.rs::InventoryLimits"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/provider_audit/inventory_compare/parser.rs",
+        "xtask/src/provider_audit/inventory_compare.rs",
+        "xtask/src/provider_audit/france_fdsn_metadata.rs"
+      ]
+    },
+    {
+      "target": "http_response",
+      "fuzz_target_path": "fuzz/fuzz_targets/http_response.rs",
+      "corpus_directory": "fuzz/corpus/http_response",
+      "corpus_files": 10,
+      "corpus_bytes": 651,
+      "deterministic_cases": 2462,
+      "corpus_sha256": "0f921b019d2676072527846b385292fb09cd1a81c6ba516bdf941992c2840534",
+      "sanitizer_max_len_bytes": 262144,
+      "campaign_boundary_relationship": "bounded_harness_campaign_exercising_fixed_test_limits_not_every_selected_caller_ceiling",
+      "production_limit_sources": [
+        "xtask/src/provider_audit/http1.rs::ResponseLimits",
+        "xtask/src/provider_audit/france_fdsn_metadata.rs::MAXIMUM_HEADER_BYTES",
+        "xtask/src/provider_audit/france_fdsn_metadata.rs::MAXIMUM_BODY_BYTES_PER_RESPONSE"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/provider_audit/http1.rs",
+        "xtask/src/provider_audit/https.rs",
+        "xtask/src/provider_audit/documentation.rs",
+        "xtask/src/provider_audit/france_fdsn_metadata.rs",
+        "xtask/src/provider_audit/inventory_compare/live/successor.rs"
+      ]
+    },
+    {
+      "target": "capture_envelope",
+      "fuzz_target_path": "fuzz/fuzz_targets/capture_envelope.rs",
+      "corpus_directory": "fuzz/corpus/capture_envelope",
+      "corpus_files": 9,
+      "corpus_bytes": 1851,
+      "deterministic_cases": 2279,
+      "corpus_sha256": "33907b3a2b8ca8585540597aca93c931c5dfb0124ef38828c7f7054e6088bec5",
+      "sanitizer_max_len_bytes": 16842775,
+      "campaign_boundary_relationship": "exact_header_and_payload_maximum_plus_one_refusals_via_compact_seeds",
+      "production_limit_sources": [
+        "crates/eew-capture/src/envelope.rs::MAX_CAPTURE_HEADER_BYTES",
+        "crates/eew-capture/src/envelope.rs::MAX_CAPTURE_PAYLOAD_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/capture_fuzz.rs",
+        "crates/eew-capture/src/envelope.rs"
+      ]
+    },
+    {
+      "target": "capture_manifest",
+      "fuzz_target_path": "fuzz/fuzz_targets/capture_manifest.rs",
+      "corpus_directory": "fuzz/corpus/capture_manifest",
+      "corpus_files": 8,
+      "corpus_bytes": 5771,
+      "deterministic_cases": 1944,
+      "corpus_sha256": "d344d0ce6960040a0e1d29741258f12a93d6833356d3ccc690c8bc705fe5d115",
+      "sanitizer_max_len_bytes": 262144,
+      "campaign_boundary_relationship": "bounded_harness_with_exact_manifest_maximum_plus_one_refusal_via_compact_seed",
+      "production_limit_sources": [
+        "crates/eew-capture/src/manifest.rs::MAX_CAPTURE_MANIFEST_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/capture_fuzz.rs",
+        "crates/eew-capture/src/manifest.rs"
+      ]
+    },
+    {
+      "target": "capture_v2",
+      "fuzz_target_path": "fuzz/fuzz_targets/capture_v2.rs",
+      "corpus_directory": "fuzz/corpus/capture_v2",
+      "corpus_files": 10,
+      "corpus_bytes": 221,
+      "deterministic_cases": 1878,
+      "corpus_sha256": "4702394ace196c73d50b74b27683d8c51b2ad5d3515e68d810cc2bba0f463b7f",
+      "sanitizer_max_len_bytes": 524288,
+      "campaign_boundary_relationship": "bounded_multi_reader_harness_with_compact_declared_limit_cases_no_global_maximum_verdict",
+      "production_limit_sources": [
+        "crates/eew-capture/src/format_v2.rs::MAX_CAPTURE_FORMAT_V2_MANIFEST_BYTES",
+        "crates/eew-capture/src/format_v2.rs::MAX_CAPTURE_FORMAT_V2_UNCOMPRESSED_BODY_BYTES",
+        "crates/eew-capture/src/format_v2.rs::MAX_CAPTURE_FORMAT_V2_CHUNK_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/capture_v2_fuzz.rs",
+        "crates/eew-capture/src/format_v2.rs",
+        "crates/eew-capture/src/format_v2_owner.rs"
+      ]
+    },
+    {
+      "target": "capture_run_ledger",
+      "fuzz_target_path": "fuzz/fuzz_targets/capture_run_ledger.rs",
+      "corpus_directory": "fuzz/corpus/capture_run_ledger",
+      "corpus_files": 12,
+      "corpus_bytes": 7150,
+      "deterministic_cases": 2932,
+      "corpus_sha256": "1abcfad24dace25c9c0adc5939c5952af8d88d2e59ac5d74af9cabfaaac24a5a",
+      "sanitizer_max_len_bytes": 66048,
+      "campaign_boundary_relationship": "bounded_filename_harness_with_exact_object_maximum_plus_one_refusal",
+      "production_limit_sources": [
+        "crates/eew-capture/src/run_ledger.rs::MAX_CAPTURE_RUN_LEDGER_OBJECT_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/capture_run_ledger_fuzz.rs",
+        "crates/eew-capture/src/run_ledger.rs",
+        "crates/eew-capture/src/run_ledger_v2.rs"
+      ]
+    },
+    {
+      "target": "acquisition_exposure",
+      "fuzz_target_path": "fuzz/fuzz_targets/acquisition_exposure.rs",
+      "corpus_directory": "fuzz/corpus/acquisition_exposure",
+      "corpus_files": 8,
+      "corpus_bytes": 3070,
+      "deterministic_cases": 1864,
+      "corpus_sha256": "557c950cb2f695a37d6d5b9841fae5673edeb8b1e9789a73e360fb67e3761753",
+      "sanitizer_max_len_bytes": 66048,
+      "campaign_boundary_relationship": "bounded_filename_harness_with_exact_object_maximum_plus_one_refusal",
+      "production_limit_sources": [
+        "crates/eew-capture/src/acquisition_exposure.rs::MAX_ACQUISITION_EXPOSURE_OBJECT_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/acquisition_exposure_fuzz.rs",
+        "crates/eew-capture/src/acquisition_exposure.rs"
+      ]
+    },
+    {
+      "target": "raw_capture_activation",
+      "fuzz_target_path": "fuzz/fuzz_targets/raw_capture_activation.rs",
+      "corpus_directory": "fuzz/corpus/raw_capture_activation",
+      "corpus_files": 6,
+      "corpus_bytes": 12299,
+      "deterministic_cases": 1098,
+      "corpus_sha256": "34226bd224ae703df4b1016cf1fdedf5e8aeee15697d53896b8cfe95cd7af988",
+      "sanitizer_max_len_bytes": 262656,
+      "campaign_boundary_relationship": "bounded_harness_with_exact_activation_object_maximum_plus_one_refusal",
+      "production_limit_sources": [
+        "crates/eew-core/src/raw_capture_activation.rs::MAX_RAW_CAPTURE_ACTIVATION_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/raw_capture_activation_fuzz.rs",
+        "crates/eew-core/src/raw_capture_activation.rs"
+      ]
+    },
+    {
+      "target": "rt0_control",
+      "fuzz_target_path": "fuzz/fuzz_targets/rt0_control.rs",
+      "corpus_directory": "fuzz/corpus/rt0_control",
+      "corpus_files": 17,
+      "corpus_bytes": 419,
+      "deterministic_cases": 3327,
+      "corpus_sha256": "53930b5673d8c11f0fcf022be1b7543b48ec552fc8669c9b86264f515e158526",
+      "sanitizer_max_len_bytes": 262146,
+      "campaign_boundary_relationship": "bounded_multi_schema_harness_with_compact_per_reader_cases_no_single_global_maximum_verdict",
+      "production_limit_sources": [
+        "xtask/src/rt0_control_fuzz.rs::MAX_DECODED_SEED_BYTES",
+        "crates/eew-core/src/rt0_control.rs::reader_limits",
+        "crates/eew-core/src/rt0_logging.rs::ordinary_log_reader_limit"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/rt0_control_fuzz.rs",
+        "crates/eew-core/src/rt0_control.rs",
+        "crates/eew-core/src/rt0_deletion.rs",
+        "crates/eew-core/src/rt0_format_v2_owner.rs",
+        "crates/eew-core/src/rt0_logging.rs",
+        "crates/eew-core/src/rt0_reference_host.rs",
+        "crates/eew-core/src/rt0_windows_host_verification.rs"
+      ]
+    },
+    {
+      "target": "rt0_windows_host_verifier",
+      "fuzz_target_path": "fuzz/fuzz_targets/rt0_windows_host_verifier.rs",
+      "corpus_directory": "fuzz/corpus/rt0_windows_host_verifier",
+      "corpus_files": 3,
+      "corpus_bytes": 11,
+      "deterministic_cases": 133,
+      "corpus_sha256": "91486d41c24d8aaa13929046b4702a298defe35a5659a2fd6964d072006d5070",
+      "sanitizer_max_len_bytes": 1048577,
+      "campaign_boundary_relationship": "exact_private_input_maximum_plus_one_refusal",
+      "production_limit_sources": [
+        "xtask/src/rt0_windows_host_verifier.rs::MAX_PRIVATE_INPUT_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/rt0_windows_host_verifier.rs"
+      ]
+    },
+    {
+      "target": "context_manifest",
+      "fuzz_target_path": "fuzz/fuzz_targets/context_manifest.rs",
+      "corpus_directory": "fuzz/corpus/context_manifest",
+      "corpus_files": 10,
+      "corpus_bytes": 12044,
+      "deterministic_cases": 2358,
+      "corpus_sha256": "f7c1884b64a039d05c68e6e30658412bc2cc78974d4c36fdee76cbe7104adcb1",
+      "sanitizer_max_len_bytes": 65537,
+      "campaign_boundary_relationship": "exact_selected_and_compiled_hard_manifest_maximum_plus_one_refusal",
+      "production_limit_sources": [
+        "crates/eew-map-context/src/manifest.rs::HARD_MAX_CONTEXT_MANIFEST_BYTES"
+      ],
+      "larger_limit_disposition_reference": null,
+      "review_source_paths": [
+        "xtask/src/context_manifest_fuzz.rs",
+        "crates/eew-map-context/src/manifest.rs"
+      ]
+    },
+    {
+      "target": "context_package",
+      "fuzz_target_path": "fuzz/fuzz_targets/context_package.rs",
+      "corpus_directory": "fuzz/corpus/context_package",
+      "corpus_files": 11,
+      "corpus_bytes": 151,
+      "deterministic_cases": 1357,
+      "corpus_sha256": "897c527b4e93d749f1546b0226a67b52ea6b253085245377f633d923e2312a26",
+      "sanitizer_max_len_bytes": 2097153,
+      "campaign_boundary_relationship": "exact_selected_bundled_policy_maximum_plus_one_larger_compiled_limit_dormant",
+      "production_limit_sources": [
+        "xtask/src/map_context_package.rs::MAX_BUNDLED_PACKAGE_BYTES",
+        "crates/eew-map-context/src/package.rs::HARD_MAX_QUANTIZED_CONTEXT_BYTES"
+      ],
+      "larger_limit_disposition_reference": "config/parser-limit-dispositions-v1.json#quantized_context_package_bytes",
+      "review_source_paths": [
+        "xtask/src/context_package_fuzz.rs",
+        "xtask/src/map_context_package.rs",
+        "crates/eew-map-context/src/package.rs"
+      ]
+    },
+    {
+      "target": "context_source_inventory",
+      "fuzz_target_path": "fuzz/fuzz_targets/context_source_inventory.rs",
+      "corpus_directory": "fuzz/corpus/context_source_inventory",
+      "corpus_files": 12,
+      "corpus_bytes": 2307,
+      "deterministic_cases": 1780,
+      "corpus_sha256": "c63c20c5204bb8208fd0264313927ca55c12ee87bf224c58f818f1b6d68b2d18",
+      "sanitizer_max_len_bytes": 16385,
+      "campaign_boundary_relationship": "exact_selected_pinned_policy_maximum_plus_one_larger_compiled_limit_dormant",
+      "production_limit_sources": [
+        "xtask/src/map_context_source.rs::PINNED_SOURCE_INVENTORY_BYTES",
+        "crates/eew-map-context/src/source.rs::HARD_MAX_SOURCE_INVENTORY_BYTES"
+      ],
+      "larger_limit_disposition_reference": "config/parser-limit-dispositions-v1.json#context_source_inventory_bytes",
+      "review_source_paths": [
+        "xtask/src/context_source_fuzz.rs",
+        "xtask/src/map_context_source.rs",
+        "crates/eew-map-context/src/source.rs"
+      ]
+    },
+    {
+      "target": "stationxml",
+      "fuzz_target_path": "fuzz/fuzz_targets/stationxml.rs",
+      "corpus_directory": "fuzz/corpus/stationxml",
+      "corpus_files": 7,
+      "corpus_bytes": 1942,
+      "deterministic_cases": 1753,
+      "corpus_sha256": "0e036f2fe00e9678b32f96d737fb8fc3e59e4687d51cc451e119e0f72988c978",
+      "sanitizer_max_len_bytes": 16777217,
+      "campaign_boundary_relationship": "exact_selected_application_default_maximum_plus_one_larger_compiled_limit_dormant",
+      "production_limit_sources": [
+        "crates/eew-ingest/src/stationxml.rs::StationXmlLimitConfig::default",
+        "crates/eew-ingest/src/stationxml.rs::HARD_MAX_STATIONXML_DOCUMENT_BYTES"
+      ],
+      "larger_limit_disposition_reference": "config/parser-limit-dispositions-v1.json#stationxml_document_bytes",
+      "review_source_paths": [
+        "xtask/src/stationxml_fuzz.rs",
+        "crates/eew-ingest/src/stationxml.rs"
+      ]
+    }
+  ],
+  "non_claims": [
+    "independent_review_performed_or_passed",
+    "named_triage_owner_assigned",
+    "sec_001_closed",
+    "remote_or_longer_campaign_observed",
+    "production_transport_authenticated_or_authorized",
+    "absence_of_parser_or_memory_safety_defects",
+    "production_or_operational_activation_authorized"
+  ]
+}

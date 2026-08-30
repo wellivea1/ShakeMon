@@ -1052,6 +1052,26 @@ policy change, matching harness/runner/documentation updates, an exact-source
 campaign and complete local gate, and a recorded named independent security
 review.
 
+Inspect the canonical independent parser-security review scope with:
+
+```text
+cargo xtask parser-security-review-scope
+```
+
+The strict `config/parser-security-review-scope-v1.json` inventory binds all 16
+registered cargo-fuzz targets to their public byte-entry sources, selected
+campaign ceilings, production-limit sources, reviewed corpus identities, pinned
+hosted and clean-tree Windows execution policy, and the separate dormant-limit
+registry. `cargo xtask check` and `cargo xtask ci` verify the same inventory,
+including exact target parity across `fuzz/Cargo.toml`, the hosted matrix, and
+the Windows runner. The inventory deliberately distinguishes exact maximum-plus-
+one campaigns from bounded harness campaigns that do not cover every selected
+caller ceiling. It is review input only: an internal commissioning record must
+still bind an exact commit/tree and campaign-report hashes, name both a triage
+owner and an independent reviewer, retain findings and negative results, and
+record the actual verdict. The command does not close SEC-001 or authorize
+production ingestion.
+
 Verify a separately downloaded copy of the six files named by
 `assets/map-context/natural-earth-v5.1.2/source-inventory.json` with:
 

@@ -376,11 +376,19 @@ pub(crate) fn run(
         return Err(TaskError::Usage);
     }
     let report = run_all_corpora(root)?;
+    write_report(&report)
+}
+
+pub(crate) fn write_report(report: &FuzzSmokeReport) -> Result<(), TaskError> {
     let stdout = io::stdout();
     let mut output = stdout.lock();
     serde_json::to_writer_pretty(&mut output, &report)
         .map_err(|source| TaskError::Fuzz(format!("serialize fuzz-smoke report: {source}")))?;
     writeln!(output).map_err(|source| TaskError::Io("write fuzz-smoke report", source))
+}
+
+pub(crate) fn verify_committed(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
+    run_all_corpora(root)
 }
 
 fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
@@ -562,29 +570,29 @@ fn exercise_case(bytes: &[u8], exercise: fn(&[u8]), case_count: &mut u64) -> Res
 }
 
 #[derive(Debug, Serialize)]
-struct FuzzSmokeReport {
-    schema_version: &'static str,
-    targets: Vec<FuzzTargetReport>,
-    total_corpus_files: usize,
-    total_corpus_bytes: u64,
-    total_executed_cases: u64,
-    corpus_set_sha256: String,
-    network_access: bool,
-    raw_provider_data: bool,
-    external_capture_data: bool,
-    external_context_data: bool,
-    sanitizer_instrumented: bool,
-    interpretation: &'static str,
+pub(crate) struct FuzzSmokeReport {
+    pub(crate) schema_version: &'static str,
+    pub(crate) targets: Vec<FuzzTargetReport>,
+    pub(crate) total_corpus_files: usize,
+    pub(crate) total_corpus_bytes: u64,
+    pub(crate) total_executed_cases: u64,
+    pub(crate) corpus_set_sha256: String,
+    pub(crate) network_access: bool,
+    pub(crate) raw_provider_data: bool,
+    pub(crate) external_capture_data: bool,
+    pub(crate) external_context_data: bool,
+    pub(crate) sanitizer_instrumented: bool,
+    pub(crate) interpretation: &'static str,
 }
 
 #[derive(Debug, Serialize)]
-struct FuzzTargetReport {
-    target: &'static str,
-    corpus_directory: &'static str,
-    corpus_files: usize,
-    corpus_bytes: u64,
-    executed_cases: u64,
-    corpus_sha256: String,
+pub(crate) struct FuzzTargetReport {
+    pub(crate) target: &'static str,
+    pub(crate) corpus_directory: &'static str,
+    pub(crate) corpus_files: usize,
+    pub(crate) corpus_bytes: u64,
+    pub(crate) executed_cases: u64,
+    pub(crate) corpus_sha256: String,
 }
 
 #[cfg(test)]
