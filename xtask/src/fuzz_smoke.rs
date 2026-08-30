@@ -23,6 +23,7 @@ use crate::{
     provider_audit::parser::exercise_fuzz_input as exercise_provider_audit_fuzz_input,
     raw_capture_activation_fuzz::exercise_fuzz_input as exercise_raw_capture_activation_fuzz_input,
     rt0_control_fuzz::exercise_fuzz_input as exercise_rt0_control_fuzz_input,
+    rt0_windows_host_verifier::exercise_fuzz_input as exercise_rt0_windows_host_verifier_fuzz_input,
     stationxml_fuzz::exercise_fuzz_input as exercise_stationxml_fuzz_input,
 };
 
@@ -198,6 +199,8 @@ const RT0_CONTROL_CORPUS_FILES: [&str; 16] = [
     "valid-windows-host-verification-registration",
     "valid-windows-host-verification-result",
 ];
+const RT0_WINDOWS_HOST_VERIFIER_CORPUS_FILES: [&str; 3] =
+    ["empty-input", "malformed-json", "valid-private-input"];
 const CONTEXT_MANIFEST_CORPUS_FILES: [&str; 9] = [
     "duplicate-layer",
     "empty-input",
@@ -260,7 +263,7 @@ struct TargetSpec {
     exercise: fn(&[u8]),
 }
 
-const TARGETS: [TargetSpec; 15] = [
+const TARGETS: [TargetSpec; 16] = [
     TargetSpec {
         name: "configuration",
         corpus_directory: "fuzz/corpus/configuration",
@@ -328,6 +331,12 @@ const TARGETS: [TargetSpec; 15] = [
         exercise: exercise_rt0_control_fuzz_input,
     },
     TargetSpec {
+        name: "rt0_windows_host_verifier",
+        corpus_directory: "fuzz/corpus/rt0_windows_host_verifier",
+        expected_files: &RT0_WINDOWS_HOST_VERIFIER_CORPUS_FILES,
+        exercise: exercise_rt0_windows_host_verifier_fuzz_input,
+    },
+    TargetSpec {
         name: "context_manifest",
         corpus_directory: "fuzz/corpus/context_manifest",
         expected_files: &CONTEXT_MANIFEST_CORPUS_FILES,
@@ -392,7 +401,7 @@ fn run_all_corpora(root: &Path) -> Result<FuzzSmokeReport, TaskError> {
     }
 
     Ok(FuzzSmokeReport {
-        schema_version: "eew.fuzz-smoke/14",
+        schema_version: "eew.fuzz-smoke/15",
         targets: reports,
         total_corpus_files,
         total_corpus_bytes,
@@ -610,7 +619,7 @@ mod tests {
                     .expect("committed corpora must repeat"),
             )
         });
-        assert_eq!(first.schema_version, "eew.fuzz-smoke/14");
+        assert_eq!(first.schema_version, "eew.fuzz-smoke/15");
         assert_eq!(first.targets.len(), TARGETS.len());
         assert_eq!(first.corpus_set_sha256, second.corpus_set_sha256);
         assert_eq!(first.total_executed_cases, second.total_executed_cases);

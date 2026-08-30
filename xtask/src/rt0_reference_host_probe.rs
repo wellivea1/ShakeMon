@@ -72,6 +72,12 @@ pub(super) fn run(
     mut arguments: impl Iterator<Item = OsString>,
 ) -> Result<(), TaskError> {
     let subcommand = arguments.next().ok_or(TaskError::Usage)?;
+    if subcommand == OsStr::new("verifier-identity") {
+        return super::rt0_windows_host_verifier::run_identity(workspace_root, arguments);
+    }
+    if subcommand == OsStr::new("verify") {
+        return super::rt0_windows_host_verifier::run_verify(workspace_root, arguments);
+    }
     if subcommand != OsStr::new("probe") {
         return Err(TaskError::Usage);
     }
@@ -237,15 +243,15 @@ impl ProbeArguments {
 }
 
 #[derive(Clone, Copy)]
-enum OutputScope {
+pub(super) enum OutputScope {
     PrivateOutsideWorkspace,
     InternalRedacted,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct SourceLineage {
-    source_commit: String,
-    source_tree: String,
+pub(super) struct SourceLineage {
+    pub(super) source_commit: String,
+    pub(super) source_tree: String,
 }
 
 #[derive(Serialize)]
@@ -383,10 +389,10 @@ struct PreparedProbeFile {
 }
 
 #[derive(Debug)]
-struct BoundedProcessOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(super) struct BoundedProcessOutput {
+    pub(super) status: ExitStatus,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
 }
 
 fn resolve_roots(
@@ -462,7 +468,7 @@ fn resolve_roots(
     Ok(resolved)
 }
 
-fn validate_output_path(
+pub(super) fn validate_output_path(
     canonical_workspace: &Path,
     output: &Path,
     scope: OutputScope,
@@ -690,7 +696,7 @@ fn run_windows_powershell(request_json: &str) -> Result<PowerShellSnapshot, Task
     }
 }
 
-fn run_bounded_process(
+pub(super) fn run_bounded_process(
     mut command: Command,
     timeout: Duration,
 ) -> Result<BoundedProcessOutput, TaskError> {
@@ -1267,7 +1273,7 @@ fn hash_device_facts(roots: &[PowerShellRootFacts]) -> Result<String, TaskError>
     Ok(sha256_hex(&canonical_json(&facts, "storage-device facts")?))
 }
 
-fn read_source_lineage(workspace_root: &Path) -> Result<SourceLineage, TaskError> {
+pub(super) fn read_source_lineage(workspace_root: &Path) -> Result<SourceLineage, TaskError> {
     let status = git_stdout(
         workspace_root,
         ["status", "--porcelain=v1", "--untracked-files=all"],
@@ -1302,7 +1308,7 @@ fn git_stdout<const N: usize>(
     Ok(value.trim().to_owned())
 }
 
-fn write_create_new_read_back(
+pub(super) fn write_create_new_read_back(
     path: &Path,
     bytes: &[u8],
     artifact: &'static str,
@@ -1328,7 +1334,7 @@ fn write_create_new_read_back(
     Ok(())
 }
 
-fn hash_file(path: &Path, maximum_bytes: u64) -> Result<String, TaskError> {
+pub(super) fn hash_file(path: &Path, maximum_bytes: u64) -> Result<String, TaskError> {
     let metadata = fs::metadata(path)
         .map_err(|_| probe_task_error("probe implementation metadata is unavailable"))?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > maximum_bytes {
@@ -1350,7 +1356,10 @@ fn hash_file(path: &Path, maximum_bytes: u64) -> Result<String, TaskError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn canonical_json<T: Serialize>(value: &T, artifact: &'static str) -> Result<Vec<u8>, TaskError> {
+pub(super) fn canonical_json<T: Serialize>(
+    value: &T,
+    artifact: &'static str,
+) -> Result<Vec<u8>, TaskError> {
     serde_json::to_vec(value).map_err(|_| {
         probe_task_error(match artifact {
             "private probe evidence" => "private probe evidence could not be serialized",
@@ -1360,7 +1369,7 @@ fn canonical_json<T: Serialize>(value: &T, artifact: &'static str) -> Result<Vec
     })
 }
 
-fn utc_now_nanos() -> Result<i64, TaskError> {
+pub(super) fn utc_now_nanos() -> Result<i64, TaskError> {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| probe_task_error("system UTC precedes the Unix epoch"))?;
@@ -1420,7 +1429,7 @@ fn validate_private_text(_field: &'static str, value: &str) -> Result<(), TaskEr
     Ok(())
 }
 
-fn validate_hex(value: &str, length: usize) -> Result<(), TaskError> {
+pub(super) fn validate_hex(value: &str, length: usize) -> Result<(), TaskError> {
     if value.len() != length
         || !value
             .bytes()
@@ -1431,11 +1440,11 @@ fn validate_hex(value: &str, length: usize) -> Result<(), TaskError> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn path_comparison_key(path: &Path) -> String {
+pub(super) fn path_comparison_key(path: &Path) -> String {
     path.as_os_str()
         .to_string_lossy()
         .replace('/', "\\")
@@ -1443,7 +1452,7 @@ fn path_comparison_key(path: &Path) -> String {
         .to_lowercase()
 }
 
-fn paths_overlap(left: &Path, right: &Path) -> bool {
+pub(super) fn paths_overlap(left: &Path, right: &Path) -> bool {
     let left = path_comparison_key(left);
     let right = path_comparison_key(right);
     left == right
@@ -1451,7 +1460,7 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
         || right.starts_with(&format!("{left}\\"))
 }
 
-fn repository_markers_absent(path: &Path) -> Result<bool, TaskError> {
+pub(super) fn repository_markers_absent(path: &Path) -> Result<bool, TaskError> {
     for ancestor in path.ancestors() {
         if optional_metadata(&ancestor.join(".git"))?.is_some() {
             return Ok(false);
@@ -1477,7 +1486,7 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, TaskError> {
     }
 }
 
-fn windows_shell_path(path: &Path) -> Result<String, TaskError> {
+pub(super) fn windows_shell_path(path: &Path) -> Result<String, TaskError> {
     let value = path
         .as_os_str()
         .to_str()
@@ -1516,11 +1525,11 @@ fn reparse_points_absent(_path: &Path) -> Result<bool, TaskError> {
     Ok(false)
 }
 
-fn probe_task_error(message: &'static str) -> TaskError {
+pub(super) fn probe_task_error(message: &'static str) -> TaskError {
     TaskError::ReferenceHostProbe(message.to_owned())
 }
 
-fn probe_error<T>(message: &'static str) -> Result<T, TaskError> {
+pub(super) fn probe_error<T>(message: &'static str) -> Result<T, TaskError> {
     Err(probe_task_error(message))
 }
 

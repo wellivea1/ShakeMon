@@ -29,6 +29,9 @@ time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
 toml.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Storage_Provider"] }
+
 [dev-dependencies]
 proptest.workspace = true
 rcgen.workspace = true

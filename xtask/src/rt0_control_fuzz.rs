@@ -232,6 +232,11 @@ fn fuzz_context() -> Option<&'static FuzzContext> {
     CONTEXT.get_or_init(build_context).as_ref()
 }
 
+#[cfg(test)]
+pub(crate) fn windows_host_baseline_fixture() -> Option<ValidatedRt0ReferenceHostProbeResult> {
+    fuzz_context().map(|context| context.host_probe_result.clone())
+}
+
 fn build_context() -> Option<FuzzContext> {
     let mut activation_record: RawCaptureActivation = serde_json::from_slice(include_bytes!(
         "../../fuzz/corpus/raw_capture_activation/valid-activation"
