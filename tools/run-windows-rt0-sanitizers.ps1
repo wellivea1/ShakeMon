@@ -2,6 +2,8 @@
 param(
     [ValidateSet(
         'configuration',
+        'capture_run_ledger',
+        'acquisition_exposure',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
@@ -9,6 +11,8 @@ param(
     )]
     [string[]] $Target = @(
         'configuration',
+        'capture_run_ledger',
+        'acquisition_exposure',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
@@ -28,6 +32,14 @@ $targetPolicy = @{
     configuration = [pscustomobject]@{
         Corpus = 'fuzz\corpus\configuration'
         MaxLength = 65537
+    }
+    capture_run_ledger = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\capture_run_ledger'
+        MaxLength = 66048
+    }
+    acquisition_exposure = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\acquisition_exposure'
+        MaxLength = 66048
     }
     raw_capture_activation = [pscustomobject]@{
         Corpus = 'fuzz\corpus\raw_capture_activation'

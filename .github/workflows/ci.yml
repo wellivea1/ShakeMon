@@ -171,6 +171,10 @@ jobs:
             max_len: 262144
           - target: capture_manifest
             max_len: 262144
+          - target: capture_run_ledger
+            max_len: 66048
+          - target: acquisition_exposure
+            max_len: 66048
           - target: capture_v2
             max_len: 524288
           - target: raw_capture_activation

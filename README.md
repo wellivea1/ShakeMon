@@ -1151,6 +1151,12 @@ The configuration sanitizer ceiling is 65,537 bytes: one byte beyond the strict
 64-KiB application-configuration limit so the same target can exercise both the
 exact maximum and the pre-deserialization overbound refusal.
 
+The capture-run-ledger and acquisition-exposure sanitizer ceilings are 66,048
+bytes, matching their bounded harness limits: the strict 64-KiB production
+object ceiling plus 512 bytes of filename/directive framing. Their compact
+repeat seeds deterministically expand to a 65,537-byte object and exercise the
+production maximum-plus-one refusal without storing an overbound corpus file.
+
 The Windows-verifier sanitizer ceiling is 1,048,577 bytes: one byte beyond the
 strict 1-MiB private-input limit so the same target can exercise both the exact
 maximum and the pre-deserialization overbound refusal.
