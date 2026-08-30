@@ -4,6 +4,7 @@ param(
         'configuration',
         'capture_run_ledger',
         'acquisition_exposure',
+        'stationxml',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
@@ -13,6 +14,7 @@ param(
         'configuration',
         'capture_run_ledger',
         'acquisition_exposure',
+        'stationxml',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
@@ -40,6 +42,10 @@ $targetPolicy = @{
     acquisition_exposure = [pscustomobject]@{
         Corpus = 'fuzz\corpus\acquisition_exposure'
         MaxLength = 66048
+    }
+    stationxml = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\stationxml'
+        MaxLength = 16777217
     }
     raw_capture_activation = [pscustomobject]@{
         Corpus = 'fuzz\corpus\raw_capture_activation'
