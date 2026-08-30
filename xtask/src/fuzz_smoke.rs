@@ -116,13 +116,14 @@ const HTTP_RESPONSE_CORPUS_FILES: [&str; 10] = [
     "valid-close",
     "valid-length",
 ];
-const CAPTURE_ENVELOPE_CORPUS_FILES: [&str; 8] = [
+const CAPTURE_ENVELOPE_CORPUS_FILES: [&str; 9] = [
     "empty-input",
     "fixed-prefix-only",
     "header-length-over-limit",
     "invalid-json-header",
     "invalid-magic",
     "payload-length-over-limit",
+    "payload-maximum-plus-one",
     "unsupported-version",
     "valid-envelope",
 ];

@@ -168,7 +168,7 @@ jobs:
           - target: http_response
             max_len: 262144
           - target: capture_envelope
-            max_len: 262144
+            max_len: 16842775
           - target: capture_manifest
             max_len: 262144
           - target: capture_run_ledger

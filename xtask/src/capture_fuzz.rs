@@ -1,9 +1,14 @@
 use std::str;
 
-use eew_capture::{MAX_CAPTURE_MANIFEST_BYTES, decode_envelope, verify_manifest_bytes};
+use eew_capture::{
+    CAPTURE_ENVELOPE_PREFIX_BYTES, CAPTURE_FORMAT_VERSION, MAX_CAPTURE_HEADER_BYTES,
+    MAX_CAPTURE_MANIFEST_BYTES, MAX_CAPTURE_PAYLOAD_BYTES, decode_envelope, verify_manifest_bytes,
+};
 
 const MANIFEST_HARNESS_PREFIX_BYTES: usize = 1 + 4;
 const MAX_DECODED_SEED_BYTES: usize = 256 * 1024;
+const REGISTERED_CAPTURE_ENVELOPE_MAX_LEN: usize =
+    CAPTURE_ENVELOPE_PREFIX_BYTES + MAX_CAPTURE_HEADER_BYTES + MAX_CAPTURE_PAYLOAD_BYTES + 1;
 const DEFAULT_MANIFEST_FILE: &str =
     "0000000000000000000000000000000000000000000000000000000000000000.manifest.json";
 
@@ -16,7 +21,9 @@ pub(crate) fn exercise_fuzz_input(data: &[u8], manifest_boundary: bool) {
         }
     } else {
         exercise_envelope_case(data);
-        if let Some(decoded) = decode_basic_seed(data) {
+        if let Some(decoded) =
+            decode_basic_seed(data).or_else(|| decode_envelope_payload_repeat_seed(data))
+        {
             exercise_envelope_case(&decoded);
         }
     }
@@ -73,6 +80,26 @@ fn decode_repeat_seed(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(vec![repeated; count])
+}
+
+fn decode_envelope_payload_repeat_seed(data: &[u8]) -> Option<Vec<u8>> {
+    let (repeated, count) = parse_repeat_fields(data.strip_prefix(b"envelope-payload-repeat:")?)?;
+    if count != MAX_CAPTURE_PAYLOAD_BYTES + 1 {
+        return None;
+    }
+    let payload_length = u64::try_from(count).ok()?;
+    let capacity = CAPTURE_ENVELOPE_PREFIX_BYTES.checked_add(count)?;
+    if capacity > REGISTERED_CAPTURE_ENVELOPE_MAX_LEN {
+        return None;
+    }
+    let mut decoded = Vec::new();
+    decoded.try_reserve_exact(capacity).ok()?;
+    decoded.extend_from_slice(b"EEWCAP01");
+    decoded.extend_from_slice(&CAPTURE_FORMAT_VERSION.to_be_bytes());
+    decoded.extend_from_slice(&0_u32.to_be_bytes());
+    decoded.extend_from_slice(&payload_length.to_be_bytes());
+    decoded.resize(capacity, repeated);
+    Some(decoded)
 }
 
 fn decode_manifest_repeat_seed(data: &[u8]) -> Option<Vec<u8>> {
@@ -146,12 +173,14 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use eew_capture::{
-        CaptureError, MAX_CAPTURE_MANIFEST_BYTES, decode_envelope, verify_manifest_bytes,
+        CAPTURE_ENVELOPE_PREFIX_BYTES, CaptureError, MAX_CAPTURE_MANIFEST_BYTES,
+        MAX_CAPTURE_PAYLOAD_BYTES, decode_envelope, verify_manifest_bytes,
     };
 
     use super::{
-        MAX_DECODED_SEED_BYTES, decode_basic_seed, decode_manifest_repeat_seed,
-        exercise_fuzz_input, split_manifest_input,
+        MAX_DECODED_SEED_BYTES, REGISTERED_CAPTURE_ENVELOPE_MAX_LEN, decode_basic_seed,
+        decode_envelope_payload_repeat_seed, decode_manifest_repeat_seed, exercise_fuzz_input,
+        split_manifest_input,
     };
 
     #[test]
@@ -184,8 +213,43 @@ mod tests {
     }
 
     #[test]
+    fn envelope_repeat_reaches_exact_payload_maximum_plus_one_refusal() {
+        let decoded = decode_envelope_payload_repeat_seed(include_bytes!(
+            "../../fuzz/corpus/capture_envelope/payload-maximum-plus-one"
+        ))
+        .expect("registered payload maximum-plus-one directive must decode");
+        assert_eq!(
+            decoded.len(),
+            CAPTURE_ENVELOPE_PREFIX_BYTES + MAX_CAPTURE_PAYLOAD_BYTES + 1
+        );
+        assert!(decoded.len() < REGISTERED_CAPTURE_ENVELOPE_MAX_LEN);
+        assert!(matches!(
+            decode_envelope(&decoded),
+            Err(CaptureError::MalformedLength { .. })
+        ));
+    }
+
+    #[test]
+    fn envelope_repeat_decodes_only_the_registered_overbound_case() {
+        for input in [
+            b"envelope-payload-repeat:00:16777216".as_slice(),
+            b"envelope-payload-repeat:00:16777218".as_slice(),
+            b"envelope-payload-repeat:0g:16777217".as_slice(),
+            b"envelope-payload-repeat:00:16777217:extra".as_slice(),
+        ] {
+            assert!(decode_envelope_payload_repeat_seed(input).is_none());
+        }
+    }
+
+    #[test]
     fn arbitrary_inputs_require_no_harness_preconditions() {
-        for input in [&[][..], b"hex:", b"\0\xff\r\n", &[u8::MAX; 22]] {
+        for input in [
+            &[][..],
+            b"hex:",
+            b"\0\xff\r\n",
+            &[u8::MAX; 22],
+            b"envelope-payload-repeat:",
+        ] {
             exercise_fuzz_input(input, false);
             exercise_fuzz_input(input, true);
         }
