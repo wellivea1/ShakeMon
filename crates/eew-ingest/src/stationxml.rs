@@ -45,7 +45,13 @@ const MAX_ATTRIBUTE_VALUE_BYTES: usize = 4096;
 const MAX_ELEMENT_NAME_BYTES: usize = 128;
 const MAX_TEXT_NODE_BYTES: usize = 65_536;
 
-const HARD_MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+/// Largest StationXML document ceiling accepted by [`StationXmlLimits::new`].
+///
+/// Repository application paths currently select the smaller
+/// [`StationXmlLimitConfig::default`] ceiling. This constant exposes the
+/// separately configurable compiled maximum so policy and evidence tooling can
+/// prevent a smaller-limit verdict from being inherited by it.
+pub const HARD_MAX_STATIONXML_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 const HARD_MAX_NETWORKS: usize = 65_536;
 const HARD_MAX_STATIONS: usize = 1_000_000;
 const HARD_MAX_CHANNELS: usize = 4_000_000;
@@ -90,7 +96,10 @@ pub struct StationXmlLimits(StationXmlLimitConfig);
 impl StationXmlLimits {
     pub fn new(config: StationXmlLimitConfig) -> Result<Self, StationXmlError> {
         let values = [
-            (config.max_document_bytes, HARD_MAX_DOCUMENT_BYTES),
+            (
+                config.max_document_bytes,
+                HARD_MAX_STATIONXML_DOCUMENT_BYTES,
+            ),
             (config.max_networks, HARD_MAX_NETWORKS),
             (config.max_stations, HARD_MAX_STATIONS),
             (config.max_channels, HARD_MAX_CHANNELS),

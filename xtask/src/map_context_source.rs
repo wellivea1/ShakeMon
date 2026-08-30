@@ -14,7 +14,9 @@ use eew_map_context::{
 
 use crate::TaskError;
 
-const INVENTORY_PATH: &str = "assets/map-context/natural-earth-v5.1.2/source-inventory.json";
+pub(crate) const INVENTORY_PATH: &str =
+    "assets/map-context/natural-earth-v5.1.2/source-inventory.json";
+pub(crate) const PINNED_SOURCE_INVENTORY_BYTES: usize = 16 * 1024;
 const SOURCE_SNAPSHOT_SHA256: &str =
     "5df79026a0156aa7fbef76eeaa920eb9f04d509d3b2b417499e5dc6de0d4e2ee";
 const INVENTORY_SHA256: &str = "85fbf5ab8e96ddb2f49c9acce1dad8d35b7c9b1a59a52709ae22ce8042b67cf0";
@@ -100,8 +102,13 @@ fn pinned_policy() -> Result<ContextSourceAdmissionPolicy, TaskError> {
             .map_err(|error| {
                 TaskError::MapContext(format!("invalid pinned build identity: {error}"))
             })?;
-    let limits = ContextSourceLimits::new(16 * 1024, 8, 1024 * 1024, 2 * 1024 * 1024)
-        .map_err(|error| TaskError::MapContext(format!("invalid source limits: {error}")))?;
+    let limits = ContextSourceLimits::new(
+        PINNED_SOURCE_INVENTORY_BYTES,
+        8,
+        1024 * 1024,
+        2 * 1024 * 1024,
+    )
+    .map_err(|error| TaskError::MapContext(format!("invalid source limits: {error}")))?;
     Ok(ContextSourceAdmissionPolicy::new(source, build, limits))
 }
 

@@ -41,10 +41,10 @@ pub use stationxml::{
     AdmittedInstrumentSensitivity, AdmittedPoleZero, AdmittedResponseDecimation,
     AdmittedResponseStage, AdmittedResponseStageGain, AdmittedResponseTransferFunction,
     AdmittedStationXmlSnapshot, CalibrationSupport, ChannelEpochCatalog, ChannelExclusionReason,
-    ExcludedChannel, ResponseCoefficientTransferFunction, ResponseFirSymmetry,
-    ResponsePoleZeroTransferFunction, ResponseTransferFunctionKind, StationXmlCounts,
-    StationXmlLimitConfig, StationXmlLimits, StationXmlSnapshotProvenance, StationXmlSupportIssue,
-    admit_stationxml,
+    ExcludedChannel, HARD_MAX_STATIONXML_DOCUMENT_BYTES, ResponseCoefficientTransferFunction,
+    ResponseFirSymmetry, ResponsePoleZeroTransferFunction, ResponseTransferFunctionKind,
+    StationXmlCounts, StationXmlLimitConfig, StationXmlLimits, StationXmlSnapshotProvenance,
+    StationXmlSupportIssue, admit_stationxml,
 };
 pub use transport::{
     BoxedSeedLinkIo, ReconnectDecision, ReconnectPolicy, ReconnectSchedule, ResumeState,
