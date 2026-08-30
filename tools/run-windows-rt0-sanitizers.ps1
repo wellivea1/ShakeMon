@@ -1,12 +1,14 @@
 [CmdletBinding()]
 param(
     [ValidateSet(
+        'configuration',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
         'rt0_windows_host_verifier'
     )]
     [string[]] $Target = @(
+        'configuration',
         'raw_capture_activation',
         'capture_v2',
         'rt0_control',
@@ -23,6 +25,10 @@ $ErrorActionPreference = 'Stop'
 $pinnedNightly = 'nightly-2026-08-11'
 $pinnedCargoFuzz = 'cargo-fuzz 0.13.2'
 $targetPolicy = @{
+    configuration = [pscustomobject]@{
+        Corpus = 'fuzz\corpus\configuration'
+        MaxLength = 65537
+    }
     raw_capture_activation = [pscustomobject]@{
         Corpus = 'fuzz\corpus\raw_capture_activation'
         MaxLength = 262656

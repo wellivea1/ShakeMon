@@ -159,6 +159,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - target: configuration
+            max_len: 65537
           - target: provider_audit
             max_len: 524292
           - target: inventory_text
