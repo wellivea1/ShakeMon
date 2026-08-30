@@ -386,6 +386,52 @@ deliberately withholds sync/backup/authorized-reader and clock-offset claims, so
 an ordinary run is expected to be `complete_no_go`. It is evidence about the
 candidate host, not host qualification or activation authority.
 
+ADR-0072's separate Windows verifier is also available, but remains unusable
+without an exact path-free registration and one protected policy bundle. First
+record the clean committed verifier identity:
+
+```text
+cargo xtask rt0-reference-host verifier-identity
+```
+
+The protected bundle is canonical
+`eew.rt0-windows-host-verifier-private-input/1`, bounded to 1 MiB and retained
+outside every repository. It contains separately hashable remediation and
+rollback plans; exact four-root sync, owned-backup, and ACL policies; a local-
+output-only structured clock policy; one rollback-linked external change
+record; and exactly two pre-existing clock samples. Those nested hashes must
+match `eew.rt0-windows-host-verification-registration/1`. Unknown fields,
+noncanonical JSON, weakened source/clock bindings, incomplete plan families,
+unbounded inventories, automatic mutation, and new network/provider authority
+are refused.
+
+After a separately controlled external change has produced those protected
+inputs, run the read-only verifier on the exact registered clean tree:
+
+```text
+cargo xtask rt0-reference-host verify \
+  --baseline-result internal/evidence/reports/BASELINE_PROBE_RESULT.json \
+  --registration internal/evidence/reports/VERIFICATION_REGISTRATION.json \
+  --private-input ABSOLUTE_OUTSIDE_ALL_REPOSITORIES_PRIVATE_INPUT.json \
+  --private-output ABSOLUTE_OUTSIDE_ALL_REPOSITORIES_PRIVATE_EVIDENCE.json \
+  --redacted-output internal/evidence/reports/REDACTED_VERIFICATION_RESULT.json
+```
+
+The verifier reads registered Cloud Files roots through
+`StorageProviderSyncRootManager`, combines them with the protected non-Cloud
+inventory, checks the protected owned-backup inventory, reads indexing and exact
+ACL facts, performs only the registered write-capable directory-flush point
+check, and consumes the two pre-existing structured-clock samples. It does not
+apply ACL/indexing/sync/backup changes, start a time query, or construct/contact
+a provider. The directory-flush point check does not establish crash or power-
+loss durability. Paths, SIDs, ACL rules, inventories, plans, and clock samples
+remain only in a create-new private evidence artifact bounded to 4 MiB. The
+path-free result is revalidated by the core reader and can be only
+`complete_no_go` or `complete_ready_for_reprobe`; even the latter qualifies no
+host and authorizes only a fresh exact-source reference-host probe. No real
+policy bundle, verification registration/result, remediation, or fresh probe is
+included in the repository.
+
 The current Package-E disposition is `no_go`. No accountable activation-bound
 provider-rights approval, immutable live activation registration, actual
 reference-host profile/observation campaign, host abrupt-exit or long-run drill,
