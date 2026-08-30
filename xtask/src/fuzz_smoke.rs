@@ -7,6 +7,7 @@ use std::{
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use xtask::{exercise_rt0_control_fuzz_input, exercise_rt0_windows_host_verifier_fuzz_input};
 
 use crate::{
     TaskError,
@@ -22,8 +23,6 @@ use crate::{
     provider_audit::inventory_compare::parser::exercise_fuzz_input as exercise_inventory_text_fuzz_input,
     provider_audit::parser::exercise_fuzz_input as exercise_provider_audit_fuzz_input,
     raw_capture_activation_fuzz::exercise_fuzz_input as exercise_raw_capture_activation_fuzz_input,
-    rt0_control_fuzz::exercise_fuzz_input as exercise_rt0_control_fuzz_input,
-    rt0_windows_host_verifier::exercise_fuzz_input as exercise_rt0_windows_host_verifier_fuzz_input,
     stationxml_fuzz::exercise_fuzz_input as exercise_stationxml_fuzz_input,
 };
 
