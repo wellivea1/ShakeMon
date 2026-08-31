@@ -131,6 +131,96 @@ EXP0013_REGISTERED_UNITS: Final = {
     "CI.GSC.--.HNZ": "M/S**2",
     "CI.PASC.00.HHZ": "M/S",
 }
+_COMPONENT_QUALITY_REASON_FIELDS: Final[dict[str, dict[str, str]]] = {
+    "incomplete_sample_coverage": {
+        "canonical_source": "string",
+        "covered": "integer",
+        "required": "integer",
+    },
+    "incomplete_component_count": {"observed": "integer", "required": "integer"},
+    "missing_vertical": {"observed": "integer"},
+    "unexpected_horizontal_count": {
+        "observed": "integer",
+        "required": "integer",
+    },
+    "oblique_orientation": {
+        "canonical_source": "string",
+        "azimuth_degrees": "number",
+        "dip_degrees": "number",
+    },
+    "channel_orientation_mismatch": {
+        "canonical_source": "string",
+        "channel": "string",
+        "azimuth_degrees": "number",
+        "dip_degrees": "number",
+    },
+    "unsupported_orientation_code": {
+        "canonical_source": "string",
+        "channel": "string",
+    },
+    "non_orthogonal_axes": {
+        "first_source": "string",
+        "second_source": "string",
+        "deviation_degrees": "number",
+    },
+    "component_position_mismatch": {"canonical_source": "string"},
+    "sample_rate_mismatch": {
+        "canonical_source": "string",
+        "reference_hz": "number",
+        "observed_hz": "number",
+        "maximum_relative_error": "number",
+    },
+    "physical_unavailable": {
+        "canonical_source": "string",
+        "detail": "reason_object",
+    },
+    "physical_unit_mismatch": {
+        "canonical_source": "string",
+        "reference": "physical_unit",
+        "observed": "physical_unit",
+    },
+    "gap_before_record": {
+        "canonical_source": "string",
+        "duration_nanos": "integer",
+    },
+    "overlap_before_record": {
+        "canonical_source": "string",
+        "duration_nanos": "integer",
+    },
+    "gap_inside_window": {
+        "canonical_source": "string",
+        "previous_capture_record_id": "string",
+        "current_capture_record_id": "string",
+        "duration_nanos": "integer",
+    },
+    "overlap_inside_window": {
+        "canonical_source": "string",
+        "previous_capture_record_id": "string",
+        "current_capture_record_id": "string",
+        "duration_nanos": "integer",
+    },
+    "metadata_transition": {"canonical_source": "string"},
+    "response_transition": {"canonical_source": "string"},
+    "sample_rate_transition": {
+        "canonical_source": "string",
+        "previous_hz": "number",
+        "current_hz": "number",
+    },
+    "transport_session_transition": {
+        "canonical_source": "string",
+        "previous": "string",
+        "current": "string",
+    },
+    "continuous_processing_unavailable": {
+        "canonical_source": "string",
+        "reset_count": "integer",
+    },
+}
+_PHYSICAL_UNIT_TAGS: Final = {
+    "metres_per_second_squared",
+    "metres_per_second",
+    "metres",
+}
 
 
 @dataclass(frozen=True)
@@ -1086,6 +1176,36 @@ def _number_array(value: object, label: str) -> FloatArray:
     return result
 
 
+def _component_quality_reason_tag(value: object) -> str:
+    reason = legacy._object(value, "component quality reason")
+    tag = legacy._string(reason.get("reason"), "component quality reason tag")
+    fields = _COMPONENT_QUALITY_REASON_FIELDS.get(tag)
+    if fields is None:
+        raise NativePassbandError("component quality reason tag is unsupported")
+    legacy._require_exact_fields(
+        reason, {"reason", *fields}, "component quality reason"
+    )
+    for field, field_type in fields.items():
+        field_value = reason.get(field)
+        label = f"component quality reason {field}"
+        if field_type == "string":
+            legacy._string(field_value, label)
+        elif field_type == "integer":
+            if legacy._integer(field_value, label) < 0:
+                raise NativePassbandError(f"{label} must be nonnegative")
+        elif field_type == "number":
+            legacy._number(field_value, label)
+        elif field_type == "physical_unit":
+            if legacy._string(field_value, label) not in _PHYSICAL_UNIT_TAGS:
+                raise NativePassbandError(f"{label} is unsupported")
+        elif field_type == "reason_object":
+            detail = legacy._object(field_value, label)
+            legacy._string(detail.get("reason"), f"{label} tag")
+        else:
+            raise AssertionError(f"unsupported quality-reason field type: {field_type}")
+    return tag
+
+
 def _expand_owner_runs(frame: JsonObject, sample_count: int) -> list[JsonObject]:
     owners: list[JsonObject] = []
     allowed_bases = {
@@ -1464,7 +1584,7 @@ def _compare_stream(
             "channel health",
         )
         quality_reasons = [
-            legacy._string(reason, "component quality reason")
+            _component_quality_reason_tag(reason)
             for reason in legacy._array(
                 frame.get("component_quality_reasons"), "component quality reasons"
             )
