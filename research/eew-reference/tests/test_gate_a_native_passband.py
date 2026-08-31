@@ -6,10 +6,12 @@ import copy
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -56,6 +58,42 @@ def adr0077_public_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
         text=True,
     )
     return root
+
+
+@pytest.fixture(scope="session")
+def exp0014_profile_preflight(
+    adr0077_public_fixture: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Run the Rust header-only profile gate over the composed public inputs."""
+    parent = tmp_path_factory.mktemp("exp0014-profile-preflight")
+    output = parent / "profile-preflight.json"
+    configuration = adr0077_public_fixture / "configuration.json"
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0014_PROFILE_PREFLIGHT_PATH"] = str(output)
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-p",
+            "eew-core",
+            "--example",
+            "gate_a_coverage",
+            "--",
+            "event-rich-exp0014-profile-preflight",
+            str(adr0077_public_fixture / "inputs"),
+            str(adr0077_public_fixture / "receipt.json"),
+            str(configuration),
+            hashlib.sha256(configuration.read_bytes()).hexdigest(),
+            native.EXP0014_REGISTRATION_SHA256,
+        ],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return output
 
 
 def _copy_adr0077_fixture(source: Path, destination: Path) -> Path:
@@ -255,6 +293,161 @@ def _exp0013_registration() -> native.JsonObject:
             "cross_unit_amplitude_comparison": False,
             "warning_capability": False,
         },
+    }
+
+
+def _exp0014_registration_profile(
+    profile_id: str, encoding_name: str
+) -> native.JsonObject:
+    return {
+        "profile_id": profile_id,
+        "miniSEED_version": 2,
+        "encoding_name": encoding_name,
+        "byte_order": "big",
+        "record_length_bytes": 512,
+        "data_offset_bytes": 64,
+        "blockette_chain": [1000, 1001],
+        "sample_rate_factor": 100,
+        "sample_rate_multiplier": 1,
+        "effective_sample_rate_hz": 100.0,
+        "timing_correction_field": 0,
+        "io_clock_locked": True,
+        "blockette_1001_required": True,
+        "timing_precision_basis": "mini_seed2_blockette1001",
+        "timing_quantum_nanos": 1_000,
+    }
+
+
+def _exp0014_registration() -> native.JsonObject:
+    return {
+        "schema_version": native.EXP0014_REGISTRATION_SCHEMA,
+        "experiment_id": "EXP-0014",
+        "status": native.EXP0014_REGISTRATION_STATUS,
+        "durable_decision": {
+            "id": "ADR-0077",
+            "sha256": native.EXP0014_ADR_SHA256,
+            "selected_reference_identity": (
+                "qualified-decoder-admitted-sample-typed-reference/1"
+            ),
+        },
+        "predecessor": {
+            "experiment_id": "EXP-0013",
+            "disposition": "terminal_complete_fail",
+            "attempt_report_sha256": native.EXP0014_PREDECESSOR_REPORT_SHA256,
+            "same_lineage_retry_authorized": False,
+            (
+                "plan_production_result_diagnostic_plot_or_outcome_reuse_authorized"
+            ): False,
+        },
+        "new_strategy": {
+            "identity": "qualified-decoder-admitted-sample-typed-reference/1",
+            "production_decoder_is_unchecked_or_universal_oracle": False,
+            (
+                "production_scalar_coefficient_filtered_residual_or_prior_"
+                "outcome_used_as_reference_input"
+            ): False,
+            "both_registered_streams_must_pass": True,
+            "single_stream_or_single_instrument_pass_is_sufficient": False,
+        },
+        "public_pre_access_contract": {
+            "satisfied_before_registration": True,
+            "provider_data": False,
+            "private_or_predecessor_artifact_used": False,
+            "merged_main_commit": native.EXP0014_PUBLIC_MAIN,
+            "merged_main_tree": native.EXP0014_PUBLIC_TREE,
+            "manifest_sha256": native.EXP0014_PUBLIC_MANIFEST_SHA256,
+            "result_file_sha256": native.EXP0014_PUBLIC_RESULT_SHA256,
+            "all_registered_public_invariants_pass": True,
+            "claims_natural_waveform_suitability": False,
+            "claims_gate_a_or_C1_pass": False,
+        },
+        "qualified_raw_profiles": {
+            "classification_occurs_before_full_decode_or_amplitude_access": True,
+            "unknown_ambiguous_or_unqualified_profile_verdict": (
+                "insufficient_evidence"
+            ),
+            "post_access_profile_addition_or_substitution_authorized": False,
+            "profiles": [
+                _exp0014_registration_profile(native.EXP0014_STEIM2_PROFILE, "Steim_2"),
+                _exp0014_registration_profile(native.EXP0014_INT16_PROFILE, "INT16"),
+            ],
+        },
+        "data_and_splits": {
+            "receipt_sha256": native.RECEIPT_SHA256,
+            "run_configuration_sha256": native.CONFIGURATION_SHA256,
+            "days": list(native.REGISTERED_DAYS),
+            "protected_holdout": None,
+            "new_provider_listing_request_download_substitution_or_expansion": False,
+            (
+                "prior_EXP_0012_or_EXP_0013_plan_production_result_diagnostic_"
+                "plot_review_aid_or_outcome_may_be_opened_or_reused"
+            ): False,
+        },
+        "schemas_and_commands_to_implement": {
+            "plan_schema": native.EXP0014_PLAN_SCHEMA,
+            "planner_identity": native.EXP0014_PLAN_IDENTITY,
+            "production_schema": native.EXP0014_PRODUCTION_SCHEMA,
+            "exporter_identity": native.EXP0014_PRODUCTION_IDENTITY,
+            "evaluation_schema": native.EXP0014_RESULT_SCHEMA,
+            "evaluator_identity": native.EXP0014_EVALUATOR_IDENTITY,
+            "profile_preflight_schema": native.EXP0014_PROFILE_PREFLIGHT_SCHEMA,
+            (
+                "legacy_EXP_0008_through_EXP_0013_readers_and_terminal_"
+                "evidence_preserved"
+            ): True,
+            "EXP_0013_schema_or_artifact_accepted_by_EXP_0014_reader": False,
+        },
+        "production_artifact_contract": {
+            "one_full_private_decode_per_bound_attempt": True,
+            "sample_rate_hz": 100.0,
+            "warmup_samples": 150,
+            "lookahead_samples": 0,
+            "response_removed": False,
+            "full_response_inverse": False,
+            "integration": False,
+            "differentiation": False,
+            "unit_coercion": False,
+            "resampling": False,
+            "interpolation": False,
+            "orientation": False,
+            "fitted_shift": False,
+            "timestamp_relabeling": False,
+            "hidden_delay": False,
+            "value_selected_exclusion": False,
+        },
+        "independent_reference": {
+            "identity": "qualified-decoder-admitted-sample-typed-reference/1",
+            "raw_decode": "not_repeated_for_private_natural_records",
+            (
+                "reference_topology_frozen_and_hashed_before_production_values_are_read"
+            ): True,
+            (
+                "production_coefficient_scalar_filtered_residual_plot_or_prior_"
+                "result_used_by_reference"
+            ): False,
+        },
+        "frozen_metrics_and_tolerances": {
+            "natural_output_per_stream_same_unit_only": {
+                "reference_rms_floor": 1.0e-20,
+                "normalized_rmse_maximum": 1.0e-9,
+                "rms_ratio": [0.999999999, 1.000000001],
+                "absolute_peak_ratio": [0.999999999, 1.000000001],
+                "zero_lag_pearson_minimum": 0.999999999999,
+                "cross_correlation_lags": [-2, -1, 0, 1, 2],
+                "best_lag": 0,
+                "all_limits_required_for_both_streams": True,
+            }
+        },
+        "resource_and_execution_boundary": {
+            "maximum_total_private_artifact_bytes": 134_217_728,
+            "maximum_value_free_preflight_and_plan_bytes": 16_777_216,
+            "network_access_during_execution": False,
+            "profile_preflight_invocations_per_bound_attempt": 1,
+            "value_free_planner_invocations_per_bound_attempt": 1,
+            "production_export_invocations_per_bound_attempt": 1,
+            "offline_evaluator_invocations_per_bound_attempt": 1,
+        },
+        "claim_limits": {"warning_capability": False},
     }
 
 
@@ -594,6 +787,221 @@ def test_exp0013_registration_and_independent_unit_mutations_fail_closed() -> No
             0,
             native.EXP0013_SPEC,
         )
+
+
+def test_exp0014_registration_profiles_and_nonreuse_are_frozen() -> None:
+    registration = _exp0014_registration()
+    native.validate_registration(registration, native.EXP0014_SPEC)
+
+    wrong_framing = copy.deepcopy(registration)
+    wrong_framing["qualified_raw_profiles"]["profiles"][1]["record_length_bytes"] = 1024
+    with pytest.raises(native.NativePassbandError, match="profile predicate"):
+        native.validate_registration(wrong_framing, native.EXP0014_SPEC)
+
+    reused = copy.deepcopy(registration)
+    reused["predecessor"][
+        "plan_production_result_diagnostic_plot_or_outcome_reuse_authorized"
+    ] = True
+    with pytest.raises(native.NativePassbandError, match="decision or strategy"):
+        native.validate_registration(reused, native.EXP0014_SPEC)
+
+    wrong_tree = copy.deepcopy(registration)
+    wrong_tree["public_pre_access_contract"]["merged_main_tree"] = "0" * 40
+    with pytest.raises(native.NativePassbandError, match="public prerequisite"):
+        native.validate_registration(wrong_tree, native.EXP0014_SPEC)
+
+
+def test_exp0014_profile_predicate_uses_registered_flag_semantics(
+    adr0077_public_fixture: Path,
+) -> None:
+    for source in sorted((adr0077_public_fixture / "inputs").rglob("*.mseed")):
+        candidate = bytearray(source.read_bytes()[:512])
+        try:
+            expected_profile, timing_quality = native._exp0014_profile_id(
+                bytes(candidate)
+            )
+        except native.NativePassbandError:
+            continue
+        raw = candidate
+        break
+    else:
+        raise AssertionError("public fixture contains no EXP-0014-qualified record")
+
+    other_semantic_flags = bytearray(raw)
+    other_semantic_flags[36] |= 0x01
+    other_semantic_flags[37] |= 0x10
+    assert native._exp0014_profile_id(bytes(other_semantic_flags)) == (
+        expected_profile,
+        timing_quality,
+    )
+
+    correction_applied = bytearray(raw)
+    correction_applied[36] |= 0x02
+    with pytest.raises(native.NativePassbandError, match="exact profile fields"):
+        native._exp0014_profile_id(bytes(correction_applied))
+
+    unlocked = bytearray(raw)
+    unlocked[37] &= ~0x20
+    with pytest.raises(native.NativePassbandError, match="exact profile fields"):
+        native._exp0014_profile_id(bytes(unlocked))
+
+    zero_samples = bytearray(raw)
+    zero_samples[30:32] = b"\x00\x00"
+    with pytest.raises(native.NativePassbandError, match="exact profile fields"):
+        native._exp0014_profile_id(bytes(zero_samples))
+
+
+def test_exp0014_profile_preflight_and_value_free_plan_agree(
+    exp0014_profile_preflight: Path,
+    adr0077_public_fixture: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preflight_bytes = exp0014_profile_preflight.read_bytes()
+    preflight = json.loads(preflight_bytes)
+    configuration_path = adr0077_public_fixture / "configuration.json"
+    receipt_path = adr0077_public_fixture / "receipt.json"
+    configuration_bytes = configuration_path.read_bytes()
+    receipt_bytes = receipt_path.read_bytes()
+    configuration = json.loads(configuration_bytes)
+    receipt = json.loads(receipt_bytes)
+    configuration_sha256 = hashlib.sha256(configuration_bytes).hexdigest()
+    receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+    preflight_sha256 = hashlib.sha256(preflight_bytes).hexdigest()
+
+    native._validate_exp0014_profile_preflight(
+        preflight,
+        preflight_sha256=preflight_sha256,
+        configuration_sha256=configuration_sha256,
+        receipt_sha256=receipt_sha256,
+    )
+    assert preflight["records_inspected"] == 16
+    assert preflight["qualified_records"] == 16
+    assert preflight["observed_profile_counts"] == {
+        native.EXP0014_INT16_PROFILE: 8,
+        native.EXP0014_STEIM2_PROFILE: 8,
+    }
+
+    changed = copy.deepcopy(preflight)
+    changed["qualified_profiles"][1]["record_length_bytes"] = 1024
+    with pytest.raises(native.NativePassbandError, match="qualified profile"):
+        native._validate_exp0014_profile_preflight(
+            changed,
+            preflight_sha256=preflight_sha256,
+            configuration_sha256=configuration_sha256,
+            receipt_sha256=receipt_sha256,
+        )
+
+    public_spec = replace(
+        native.EXP0014_SPEC,
+        registered_units={
+            "CI.AAA.--.HNZ": "M/S**2",
+            "CI.BBB.00.HHZ": "M/S",
+        },
+    )
+    monkeypatch.setattr(native, "EXP0014_SPEC", public_spec)
+    monkeypatch.setattr(
+        native,
+        "REGISTERED_STREAMS",
+        {"AAA": "CI.AAA.--.HNZ", "BBB": "CI.BBB.00.HHZ"},
+    )
+    monkeypatch.setattr(native, "REGISTERED_DAYS", ("window_01", "window_02"))
+    registration = {
+        "data_and_splits": {
+            "receipt_sha256": configuration["corpus"]["acquisition_receipt_sha256"]
+        }
+    }
+    plan, _ = native._build_plan(
+        adr0077_public_fixture / "inputs",
+        receipt,
+        configuration,
+        configuration_sha256,
+        registration,
+        public_spec,
+        preflight,
+        preflight_sha256,
+    )
+    second, _ = native._build_plan(
+        adr0077_public_fixture / "inputs",
+        receipt,
+        configuration,
+        configuration_sha256,
+        registration,
+        public_spec,
+        preflight,
+        preflight_sha256,
+    )
+    assert plan == second
+    assert plan["schema_version"] == native.EXP0014_PLAN_SCHEMA
+    assert plan["profile_preflight_sha256"] == preflight_sha256
+    assert plan["profile_rows_sha256"] == preflight["profile_rows_sha256"]
+    assert plan["profile_classification_before_amplitudes"] is True
+    assert plan["full_sample_decode_used"] is False
+    assert {
+        row["profile_id"] for row in cast(list[native.JsonObject], plan["record_rows"])
+    } == {native.EXP0014_STEIM2_PROFILE, native.EXP0014_INT16_PROFILE}
+
+    changed_preflight = copy.deepcopy(preflight)
+    changed_preflight["profile_rows_sha256"] = "0" * 64
+    with pytest.raises(native.NativePassbandError, match="disagrees"):
+        native._build_plan(
+            adr0077_public_fixture / "inputs",
+            receipt,
+            configuration,
+            configuration_sha256,
+            registration,
+            public_spec,
+            changed_preflight,
+            preflight_sha256,
+        )
+
+
+def test_exp0014_profile_preflight_is_deterministic_and_no_clobber(
+    exp0014_profile_preflight: Path,
+    adr0077_public_fixture: Path,
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "second-preflight"
+    parent.mkdir()
+    output = parent / "profile-preflight.json"
+    configuration = adr0077_public_fixture / "configuration.json"
+    command = [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "eew-core",
+        "--example",
+        "gate_a_coverage",
+        "--",
+        "event-rich-exp0014-profile-preflight",
+        str(adr0077_public_fixture / "inputs"),
+        str(adr0077_public_fixture / "receipt.json"),
+        str(configuration),
+        hashlib.sha256(configuration.read_bytes()).hexdigest(),
+        native.EXP0014_REGISTRATION_SHA256,
+    ]
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0014_PROFILE_PREFLIGHT_PATH"] = str(output)
+    subprocess.run(
+        command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert output.read_bytes() == exp0014_profile_preflight.read_bytes()
+    before = output.read_bytes()
+    refused = subprocess.run(
+        command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert output.read_bytes() == before
 
 
 def test_compact_owner_and_comparison_ranges_are_exact() -> None:

@@ -9,6 +9,8 @@
 mod native_passband;
 #[path = "event_rich/public_typed_fixture.rs"]
 mod public_typed_fixture;
+#[path = "event_rich/qualified_admitted_reference.rs"]
+mod qualified_admitted_reference;
 #[path = "event_rich/stage_two.rs"]
 mod stage_two;
 
@@ -112,6 +114,12 @@ pub(super) fn export_exp0013_typed_native_passband(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     native_passband::export_exp0013(arguments)
+}
+
+pub(super) fn export_exp0014_profile_preflight(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    qualified_admitted_reference::export_profile_preflight(arguments)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
