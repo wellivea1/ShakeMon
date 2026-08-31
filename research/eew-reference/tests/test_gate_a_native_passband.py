@@ -568,6 +568,39 @@ def test_plan_hash_candidate_boundary_and_natural_metrics_are_frozen() -> None:
     )
 
 
+def test_structured_component_quality_reasons_are_counted_by_stable_tag() -> None:
+    reason: native.JsonObject = {
+        "reason": "incomplete_sample_coverage",
+        "canonical_source": "CI.GSC.--.HNZ",
+        "covered": 40,
+        "required": 100,
+    }
+    tag = native._component_quality_reason_tag(reason)
+    assert tag == "incomplete_sample_coverage"
+
+    comparison = _comparison("GSC", "CI.GSC.--.HNZ")
+    comparison.review_frames[0]["component_quality_reasons"] = [tag]
+    context = native._frame_context_summary(
+        comparison, "quiet-a", 0, native.REVIEW_WINDOW_NANOS
+    )
+    assert context["component_quality_reason_counts"] == {
+        "incomplete_sample_coverage": 1
+    }
+
+    changed = copy.deepcopy(reason)
+    changed["unexpected"] = True
+    with pytest.raises(RuntimeError, match="fields changed"):
+        native._component_quality_reason_tag(changed)
+    changed = copy.deepcopy(reason)
+    changed["reason"] = "unknown"
+    with pytest.raises(native.NativePassbandError, match="unsupported"):
+        native._component_quality_reason_tag(changed)
+    changed = copy.deepcopy(reason)
+    changed["covered"] = -1
+    with pytest.raises(native.NativePassbandError, match="nonnegative"):
+        native._component_quality_reason_tag(changed)
+
+
 def test_frozen_review_selection_covers_both_instruments_and_every_class() -> None:
     review, configuration = _review_inputs()
     comparisons = {
