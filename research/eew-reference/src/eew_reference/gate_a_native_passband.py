@@ -1703,6 +1703,7 @@ def _adr0077_validate_admitted(
                 "format_version",
                 "encoding",
                 "byte_order",
+                "record_length_bytes",
                 "record_count",
                 "maximum_samples_in_one_record",
                 "multi_frame_record_present",
@@ -1721,6 +1722,7 @@ def _adr0077_validate_admitted(
         profiles["v2_steim2_big"].get("format_version") != "v2"
         or profiles["v2_steim2_big"].get("encoding") != "steim2"
         or profiles["v2_steim2_big"].get("byte_order") != "big"
+        or profiles["v2_steim2_big"].get("record_length_bytes") != 512
         or profiles["v2_steim2_big"].get("multi_frame_record_present") is not True
         or profiles["v2_steim2_big"].get("official_libmseed_public_case")
         != "v2-steim2-big-multiframe"
@@ -1728,6 +1730,7 @@ def _adr0077_validate_admitted(
         or profiles["v2_int16_big"].get("format_version") != "v2"
         or profiles["v2_int16_big"].get("encoding") != "int16"
         or profiles["v2_int16_big"].get("byte_order") != "big"
+        or profiles["v2_int16_big"].get("record_length_bytes") != 512
         or profiles["v2_int16_big"].get("official_libmseed_public_case")
         != "v2-int16-big"
         or profiles["v2_int16_big"].get("secondary_decoder_required") != "ObsPy 1.5.0"
@@ -1897,6 +1900,8 @@ def _adr0077_validate_admitted(
             raise NativePassbandError("ObsPy and production record timing disagree")
         if profile_id not in profiles:
             raise NativePassbandError("ADR-0077 record uses an unqualified profile")
+        if record_bytes_count != profiles[profile_id].get("record_length_bytes"):
+            raise NativePassbandError("ADR-0077 record framing disagrees with profile")
         expected_profile = (
             ("v2", "steim2", "big", "mini_seed2_blockette1001", 1_000)
             if profile_id == "v2_steim2_big"
@@ -2295,6 +2300,7 @@ def evaluate_adr0077_public_fixture(fixture_root: Path) -> JsonObject:
         },
         "profiles": {
             profile_id: {
+                "record_length_bytes": profile.get("record_length_bytes"),
                 "record_count": profile.get("record_count"),
                 "maximum_samples_in_one_record": profile.get(
                     "maximum_samples_in_one_record"

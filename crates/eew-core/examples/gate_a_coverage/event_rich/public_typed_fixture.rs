@@ -110,6 +110,7 @@ struct QualifiedProfile {
     format_version: &'static str,
     encoding: &'static str,
     byte_order: &'static str,
+    record_length_bytes: usize,
     record_count: usize,
     maximum_samples_in_one_record: usize,
     multi_frame_record_present: bool,
@@ -634,7 +635,7 @@ fn waveform(
                     .with_sample_rate(100.0)
                     .with_encoding(EncodingFormat::Int16)
                     .with_samples(Samples::Int(samples))
-                    .with_record_length(1_024)
+                    .with_record_length(512)
                     .with_clock_locked(true)
                     .with_timing_quality(95);
                 record.byte_order = ByteOrder::Big;
@@ -790,6 +791,7 @@ fn build_admitted_artifact(source: &SourceFixture) -> Result<Vec<u8>, Box<dyn Er
                 format_version: "v2",
                 encoding: "steim2",
                 byte_order: "big",
+                record_length_bytes: 512,
                 record_count: v2.0,
                 maximum_samples_in_one_record: v2.1,
                 multi_frame_record_present: v2.2,
@@ -801,6 +803,7 @@ fn build_admitted_artifact(source: &SourceFixture) -> Result<Vec<u8>, Box<dyn Er
                 format_version: "v2",
                 encoding: "int16",
                 byte_order: "big",
+                record_length_bytes: 512,
                 record_count: v2_int16.0,
                 maximum_samples_in_one_record: v2_int16.1,
                 multi_frame_record_present: false,
