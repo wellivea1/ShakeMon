@@ -1014,7 +1014,21 @@ fn process_prepared(
         let mut valid_samples = 0_u64;
         for prepared_interval in intervals {
             validate_sha256(&prepared_interval.object_content_sha256)?;
+            let mut previous_record: Option<&NormalizedWaveformRecord> = None;
             for record in &prepared_interval.records {
+                if let Some(previous) = previous_record
+                    && !records_are_continuous(previous, record)?
+                {
+                    finish_and_reset_segment(
+                        &mut assembler,
+                        &prepared_interval,
+                        &mut health,
+                        &mut passband,
+                        &mut frames,
+                        &mut valid_samples,
+                        spec,
+                    )?;
+                }
                 let emitted = assembler
                     .ingest(record, MonotonicTimestamp::from_nanos(clock_nanos))?
                     .into_emitted();
@@ -1030,10 +1044,13 @@ fn process_prepared(
                     &mut valid_samples,
                     spec,
                 )?;
+                previous_record = Some(record);
             }
-            let emitted = assembler.finish()?;
-            append_processed_windows(
-                emitted,
+            // The value-free plan restarts `segment_sample_offset` for every
+            // configured object. Mirror that exact boundary even when two
+            // objects happen to be adjacent in event time.
+            finish_and_reset_segment(
+                &mut assembler,
                 &prepared_interval,
                 &mut health,
                 &mut passband,
@@ -1074,6 +1091,35 @@ fn process_prepared(
         return Err("EXP-0012 production export requires both exact station streams".into());
     }
     Ok(streams)
+}
+
+fn finish_and_reset_segment(
+    assembler: &mut ComponentAssembler,
+    prepared: &PreparedInterval,
+    health: &mut WaveformHealthAnalyzer,
+    passband: &mut CausalPassbandAnalyzer,
+    destination: &mut Vec<NativePassbandFrame>,
+    valid_samples: &mut u64,
+    spec: NativePassbandSpec,
+) -> Result<(), Box<dyn Error>> {
+    let emitted = assembler.finish()?;
+    append_processed_windows(
+        emitted,
+        prepared,
+        health,
+        passband,
+        destination,
+        valid_samples,
+        spec,
+    )?;
+    // A real gap or encoding boundary can occur inside a one-second component
+    // window. Combining the two sides makes the channel correctly ineligible
+    // for continuous DSP, but the registered native-passband plan instead
+    // evaluates each uninterrupted segment with an independent warmup. Finish
+    // the preceding partial edge and clear assembly continuity before the next
+    // segment, so neither side is silently bridged or discarded.
+    assembler.reset_state()?;
+    Ok(())
 }
 
 fn append_processed_windows(
