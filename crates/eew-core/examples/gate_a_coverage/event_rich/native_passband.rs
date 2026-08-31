@@ -10,6 +10,7 @@
 use std::{
     collections::BTreeMap,
     error::Error,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -35,8 +36,8 @@ use super::{
 
 pub(super) const PLAN_SCHEMA: &str = "eew.exp0012-native-passband-plan/1";
 pub(super) const PLAN_IDENTITY: &str = "eew-reference/exp0012-native-passband-plan/1";
-pub(super) const EXPORT_SCHEMA: &str = "eew.exp0012-native-passband-production/1";
-pub(super) const EXPORTER_IDENTITY: &str = "eew-core/exp0012-native-passband-production-export/1";
+pub(super) const EXPORT_SCHEMA: &str = "eew.exp0012-native-passband-production/2";
+pub(super) const EXPORTER_IDENTITY: &str = "eew-core/exp0012-native-passband-production-export/2";
 pub(super) const REGISTRATION_SHA256: &str =
     "1b9540bfeebc9e95e2ceae7e6fbd3a15dd6f901378a6579034884585df42caf5";
 const EVIDENCE_CLASS: &str = "historical_scientific_replay_without_latency_claim";
@@ -47,7 +48,7 @@ const MAX_PLAN_BYTES: u64 = 16 * 1_048_576;
 pub(super) const MAX_EXPORT_BYTES: usize = 128 * 1_048_576;
 const RECORD_ROWS_HASH_DOMAIN: &[u8] = b"eew-exp0012-native-passband-record-rows-v1\0";
 const PLAN_SUMMARY_HASH_DOMAIN: &[u8] = b"eew-exp0012-native-passband-plan-summary-v1\0";
-const EXPORT_SUMMARY_HASH_DOMAIN: &[u8] = b"eew-exp0012-native-passband-production-v1\0";
+const EXPORT_SUMMARY_HASH_DOMAIN: &[u8] = b"eew-exp0012-native-passband-production-v2\0";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -128,9 +129,29 @@ struct SampleOwner {
 }
 
 #[derive(Debug, Serialize)]
+struct SampleOwnerRun {
+    frame_first_index: u32,
+    count: u32,
+    record_sha256: String,
+    archive_record_ordinal: u64,
+    source_first_sample_index: u32,
+    source_first_timestamp_utc: UtcTimestamp,
+    component_grid_first_timestamp_utc: UtcTimestamp,
+    signed_component_grid_residual_nanos: i64,
+    timing_precision_basis: TimingPrecisionBasis,
+    timing_quantum_nanos: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SampleIndexRange {
+    first_index: u32,
+    count: u32,
+}
+
+#[derive(Debug, Serialize)]
 struct NativeHealthSummary {
     station_health: eew_core::StationWaveformHealthSummary,
-    channel: eew_core::ChannelWaveformHealthSummary,
+    channel: serde_json::Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,12 +163,11 @@ struct NativePassbandFrame {
     emission_reason: eew_core::ComponentEmissionReason,
     component_eligibility: eew_core::ComponentEligibility,
     component_quality_reasons: Vec<eew_core::ComponentQualityReason>,
-    component_processing: eew_core::ComponentChannelProcessingSummary,
     health: NativeHealthSummary,
     passband: serde_json::Value,
     passband_basis: serde_json::Value,
-    owners: Vec<SampleOwner>,
-    comparison_sample_indices: Vec<u32>,
+    owner_runs: Vec<SampleOwnerRun>,
+    comparison_ranges: Vec<SampleIndexRange>,
     scalar_values: Vec<f64>,
     filtered_values: Vec<f64>,
 }
@@ -208,11 +228,29 @@ struct ProductionExport {
 }
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
-    let json = build_export(arguments)?;
     let configured_path = std::env::var_os("EEW_GATE_A_EXP0012_PRODUCTION_PATH")
         .map(PathBuf::from)
         .ok_or("EEW_GATE_A_EXP0012_PRODUCTION_PATH is required")?;
+    require_fresh_output_path(&configured_path)?;
+    let json = build_export(arguments)?;
     write_result_to_path(&configured_path, &json)
+}
+
+fn require_fresh_output_path(path: &Path) -> Result<(), Box<dyn Error>> {
+    if !path.is_absolute() || path.exists() {
+        return Err("EXP-0012 production output must be a new absolute path".into());
+    }
+    let parent = path
+        .parent()
+        .ok_or("EXP-0012 production output has no parent")?
+        .canonicalize()?;
+    if !parent.is_dir() || find_repository_root(&parent).is_some() {
+        return Err("EXP-0012 production parent must be an outside-Git directory".into());
+    }
+    if fs::read_dir(&parent)?.next().transpose()?.is_some() {
+        return Err("EXP-0012 production parent must be freshly empty".into());
+    }
+    Ok(())
 }
 
 pub(super) fn build_export(
@@ -300,7 +338,7 @@ pub(super) fn build_export(
         },
     };
     let deterministic_summary_sha256 = domain_hash(EXPORT_SUMMARY_HASH_DOMAIN, &core)?;
-    let mut json = serde_json::to_vec_pretty(&ProductionExport {
+    let mut json = serde_json::to_vec(&ProductionExport {
         core,
         deterministic_summary_sha256,
     })?;
@@ -794,18 +832,26 @@ fn append_processed_windows(
             })
             .map(|(index, _)| u32::try_from(index))
             .collect::<Result<Vec<_>, _>>()?;
-        if comparison_sample_indices.is_empty() {
-            continue;
-        }
         *valid_samples = valid_samples
             .checked_add(u64::try_from(comparison_sample_indices.len())?)
             .ok_or("EXP-0012 valid sample count overflow")?;
-        let passband_basis = canonical_hash_value(serde_json::to_value(output.basis())?)?;
+        let owner_runs = compact_owner_runs(&owners)?;
+        let comparison_ranges =
+            compact_sample_index_ranges(&comparison_sample_indices, owners.len())?;
+        let passband_basis = narrow_passband_basis(output.basis())?;
         if health_summary.channels.len() != 1 {
             return Err("EXP-0012 health output did not contain exactly one channel".into());
         }
-        let passband_summary =
-            canonical_hash_value(serde_json::to_value(filtered.channels()[0].summary())?)?;
+        let passband_summary = narrow_passband_summary(filtered.channels()[0].summary())?;
+        let channel_health = &health_summary.channels[0];
+        let channel_health = canonical_hash_value(serde_json::json!({
+            "continuity": channel_health.continuity,
+            "availability": channel_health.availability,
+            "level": channel_health.level,
+            "detection_recommendation": channel_health.detection_recommendation,
+            "amplitude_recommendation": channel_health.amplitude_recommendation,
+            "reasons": channel_health.reasons,
+        }))?;
         destination.push(NativePassbandFrame {
             interval_id: prepared.interval.interval_id.clone(),
             window_index: component_summary.window_timing_basis.window_index,
@@ -816,15 +862,14 @@ fn append_processed_windows(
             emission_reason: component_summary.emission_reason,
             component_eligibility: component_summary.eligibility,
             component_quality_reasons: component_summary.quality_reasons.clone(),
-            component_processing: input.processing().clone(),
             health: NativeHealthSummary {
                 station_health: health_summary.station_health,
-                channel: health_summary.channels[0].clone(),
+                channel: channel_health,
             },
             passband: passband_summary,
             passband_basis,
-            owners,
-            comparison_sample_indices,
+            owner_runs,
+            comparison_ranges,
             scalar_values,
             filtered_values: output.values().to_vec(),
         });
@@ -886,6 +931,99 @@ fn sample_owners(
         .collect()
 }
 
+fn compact_owner_runs(owners: &[SampleOwner]) -> Result<Vec<SampleOwnerRun>, Box<dyn Error>> {
+    if owners.is_empty() {
+        return Err("EXP-0012 component window has no sample owners".into());
+    }
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < owners.len() {
+        let first = &owners[start];
+        let mut end = start + 1;
+        while end < owners.len() {
+            let offset = u32::try_from(end - start)?;
+            let timestamp_offset = i64::from(offset)
+                .checked_mul(NATIVE_PERIOD_NANOS)
+                .ok_or("EXP-0012 owner timestamp offset overflow")?;
+            let candidate = &owners[end];
+            let contiguous = candidate.record_sha256 == first.record_sha256
+                && candidate.archive_record_ordinal == first.archive_record_ordinal
+                && candidate.source_sample_index
+                    == first
+                        .source_sample_index
+                        .checked_add(offset)
+                        .ok_or("EXP-0012 source sample index overflow")?
+                && candidate.source_timestamp_utc.unix_nanos()
+                    == first
+                        .source_timestamp_utc
+                        .unix_nanos()
+                        .checked_add(timestamp_offset)
+                        .ok_or("EXP-0012 source timestamp overflow")?
+                && candidate.component_grid_timestamp_utc.unix_nanos()
+                    == first
+                        .component_grid_timestamp_utc
+                        .unix_nanos()
+                        .checked_add(timestamp_offset)
+                        .ok_or("EXP-0012 component timestamp overflow")?
+                && candidate.signed_component_grid_residual_nanos
+                    == first.signed_component_grid_residual_nanos
+                && candidate.timing_precision_basis == first.timing_precision_basis
+                && candidate.timing_quantum_nanos == first.timing_quantum_nanos;
+            if !contiguous {
+                break;
+            }
+            end += 1;
+        }
+        runs.push(SampleOwnerRun {
+            frame_first_index: u32::try_from(start)?,
+            count: u32::try_from(end - start)?,
+            record_sha256: first.record_sha256.clone(),
+            archive_record_ordinal: first.archive_record_ordinal,
+            source_first_sample_index: first.source_sample_index,
+            source_first_timestamp_utc: first.source_timestamp_utc,
+            component_grid_first_timestamp_utc: first.component_grid_timestamp_utc,
+            signed_component_grid_residual_nanos: first.signed_component_grid_residual_nanos,
+            timing_precision_basis: first.timing_precision_basis,
+            timing_quantum_nanos: first.timing_quantum_nanos,
+        });
+        start = end;
+    }
+    Ok(runs)
+}
+
+fn compact_sample_index_ranges(
+    indices: &[u32],
+    sample_count: usize,
+) -> Result<Vec<SampleIndexRange>, Box<dyn Error>> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < indices.len() {
+        let first = indices[cursor];
+        if usize::try_from(first)? >= sample_count {
+            return Err("EXP-0012 comparison index exceeds its frame".into());
+        }
+        let mut end = cursor + 1;
+        while end < indices.len() {
+            let expected = first
+                .checked_add(u32::try_from(end - cursor)?)
+                .ok_or("EXP-0012 comparison index overflow")?;
+            if indices[end] != expected {
+                if indices[end] <= indices[end - 1] {
+                    return Err("EXP-0012 comparison indices repeat or are unsorted".into());
+                }
+                break;
+            }
+            end += 1;
+        }
+        ranges.push(SampleIndexRange {
+            first_index: first,
+            count: u32::try_from(end - cursor)?,
+        });
+        cursor = end;
+    }
+    Ok(ranges)
+}
+
 fn record_rows_hash(rows: &[RecordPlanRow]) -> Result<String, Box<dyn Error>> {
     let hash_rows = rows.iter().map(RecordPlanRow::hash_row).collect::<Vec<_>>();
     domain_hash(RECORD_ROWS_HASH_DOMAIN, &hash_rows)
@@ -937,6 +1075,51 @@ fn registered_fdsn(canonical_source: &str) -> Result<String, Box<dyn Error>> {
 fn canonical_hash_value(mut value: serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
     canonicalize_hashes(&mut value)?;
     Ok(value)
+}
+
+fn required_json_field(
+    value: &serde_json::Value,
+    name: &str,
+    label: &str,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    value
+        .get(name)
+        .cloned()
+        .ok_or_else(|| format!("EXP-0012 {label} omits {name}").into())
+}
+
+fn narrow_passband_basis<T: Serialize>(value: &T) -> Result<serde_json::Value, Box<dyn Error>> {
+    let value = canonical_hash_value(serde_json::to_value(value)?)?;
+    Ok(serde_json::json!({
+        "config": required_json_field(&value, "config", "passband basis")?,
+        "design": required_json_field(&value, "design", "passband basis")?,
+        "input_basis": required_json_field(&value, "input_basis", "passband basis")?,
+        "response_removed": required_json_field(&value, "response_removed", "passband basis")?,
+        "causal": required_json_field(&value, "causal", "passband basis")?,
+        "lookahead_samples": required_json_field(
+            &value,
+            "lookahead_samples",
+            "passband basis",
+        )?,
+        "constant_group_delay_samples": required_json_field(
+            &value,
+            "constant_group_delay_samples",
+            "passband basis",
+        )?,
+    }))
+}
+
+fn narrow_passband_summary<T: Serialize>(value: &T) -> Result<serde_json::Value, Box<dyn Error>> {
+    let value = canonical_hash_value(serde_json::to_value(value)?)?;
+    Ok(serde_json::json!({
+        "response_removed": required_json_field(
+            &value,
+            "response_removed",
+            "passband summary",
+        )?,
+        "continuity": required_json_field(&value, "continuity", "passband summary")?,
+        "validity": required_json_field(&value, "validity", "passband summary")?,
+    }))
 }
 
 fn canonicalize_hashes(value: &mut serde_json::Value) -> Result<(), Box<dyn Error>> {
@@ -1042,6 +1225,16 @@ mod tests {
     }
 
     #[test]
+    fn production_parent_must_be_outside_git_fresh_and_empty() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("production.json");
+        require_fresh_output_path(&output)?;
+        fs::write(directory.path().join("unexpected"), b"occupied")?;
+        assert!(require_fresh_output_path(&output).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn continuity_rule_accepts_only_registered_precision_and_encoding() {
         assert_eq!(
             timing_basis_name(TimingPrecisionBasis::MiniSeed2FixedHeader),
@@ -1055,5 +1248,45 @@ mod tests {
             timing_basis_name(TimingPrecisionBasis::MiniSeed3Nanosecond),
             "mini_seed3_nanosecond"
         );
+    }
+
+    #[test]
+    fn owner_and_comparison_runs_are_compact_exact_and_ordered() -> Result<(), Box<dyn Error>> {
+        let owner = |record: &str, source_index: u32, timestamp: i64| -> SampleOwner {
+            SampleOwner {
+                record_sha256: record.repeat(64),
+                archive_record_ordinal: u64::from(source_index / 3),
+                source_sample_index: source_index,
+                source_timestamp_utc: UtcTimestamp::from_unix_nanos(timestamp)
+                    .expect("valid source time"),
+                component_grid_timestamp_utc: UtcTimestamp::from_unix_nanos(timestamp - 1)
+                    .expect("valid grid time"),
+                signed_component_grid_residual_nanos: 1,
+                timing_precision_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
+                timing_quantum_nanos: 1_000,
+            }
+        };
+        let owners = vec![
+            owner("1", 0, 1_000_000_000),
+            owner("1", 1, 1_010_000_000),
+            owner("1", 2, 1_020_000_000),
+            owner("2", 3, 1_030_000_000),
+        ];
+        let runs = compact_owner_runs(&owners)?;
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].frame_first_index, 0);
+        assert_eq!(runs[0].count, 3);
+        assert_eq!(runs[1].frame_first_index, 3);
+        assert_eq!(runs[1].count, 1);
+
+        let ranges = compact_sample_index_ranges(&[1, 2, 3, 7, 8], owners.len() + 5)?;
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].first_index, 1);
+        assert_eq!(ranges[0].count, 3);
+        assert_eq!(ranges[1].first_index, 7);
+        assert_eq!(ranges[1].count, 2);
+        assert!(compact_sample_index_ranges(&[2, 2], 3).is_err());
+        assert!(compact_sample_index_ranges(&[3], 3).is_err());
+        Ok(())
     }
 }
