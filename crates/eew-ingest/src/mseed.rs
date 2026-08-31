@@ -18,6 +18,9 @@ const MAX_CONFIGURED_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIGURED_SAMPLES: usize = 16 * 1024 * 1024;
 const MAX_EXTRA_HEADERS_BYTES: usize = 65_535;
 const PARSER_IDENTITY: &str = "miniseed-rs/0.2.1+eew-preflight/1";
+/// Header-only inspection identity used by exact-profile gates.
+pub const MINISEED_PROFILE_INSPECTION_IDENTITY: &str =
+    "eew-ingest/strict-miniseed-profile-inspection/1";
 
 /// Conservative ceiling for one real-time miniSEED record (1 MiB).
 pub const DEFAULT_MAX_MINISEED_RECORD_BYTES: usize = 1024 * 1024;
@@ -283,6 +286,58 @@ pub struct MiniSeedTimingQuality {
     pub v3_flags: u8,
 }
 
+/// Exact miniSEED 2 header fields needed to classify a bounded decoder profile.
+///
+/// This contains no waveform sample value. Variable record identity and time
+/// fields remain on [`MiniSeedProfileInspection`]; these fields describe the
+/// framing, rate, timing-correction, and extension topology of the record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MiniSeed2ProfileFields {
+    pub fixed_header_bytes: usize,
+    pub data_offset_bytes: usize,
+    pub first_blockette_offset_bytes: usize,
+    pub blockette_count: usize,
+    pub blockette_types: Vec<u16>,
+    pub sample_rate_factor: i16,
+    pub sample_rate_multiplier: i16,
+    pub time_correction_units_100_microseconds: i32,
+    pub blockette_1000_word_order: u8,
+    pub blockette_1000_record_length_exponent: u8,
+    pub blockette_1000_reserved: u8,
+    pub blockette_1001_microsecond_correction: Option<i8>,
+    pub blockette_1001_reserved: Option<u8>,
+}
+
+/// Strict header-only profile inspection for one complete miniSEED record.
+///
+/// The same bounded preflight used before production decode validates the
+/// complete record and every downstream header field, but the reviewed sample
+/// decoder is never invoked. The raw digest is an immutable identity, not a
+/// decoded amplitude observation.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MiniSeedProfileInspection {
+    pub inspection_identity: &'static str,
+    pub parser_identity: &'static str,
+    pub version: MiniSeedVersion,
+    pub raw_sha256: ContentHash,
+    pub record_length_bytes: usize,
+    pub source: WaveformSourceIdentity,
+    pub start_time_utc: UtcTimestamp,
+    pub expected_next_sample_time_utc: UtcTimestamp,
+    pub applied_time_correction_nanos: i64,
+    pub wire_sample_rate: f64,
+    pub effective_sample_rate_hz: f64,
+    pub sample_count: usize,
+    pub encoding: MiniSeedEncoding,
+    pub byte_order: MiniSeedByteOrder,
+    pub timing_quality: MiniSeedTimingQuality,
+    pub sequence_number: Option<String>,
+    pub data_quality_indicator: Option<char>,
+    pub publication_version: Option<u8>,
+    pub extra_headers_sha256: Option<ContentHash>,
+    pub mini_seed_2: Option<MiniSeed2ProfileFields>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "sample_type", content = "values", rename_all = "snake_case")]
 pub enum MiniSeedSamples {
@@ -467,6 +522,7 @@ struct Preflight {
     data_quality_indicator: Option<char>,
     publication_version: Option<u8>,
     extra_headers: Option<String>,
+    mini_seed_2: Option<MiniSeed2ProfileFields>,
 }
 
 /// Reads the record length that a candidate record declares for itself.
@@ -516,6 +572,64 @@ pub fn declared_record_length(bytes: &[u8]) -> Result<usize, MiniSeedError> {
         ));
     }
     Ok(walk_v2_blockettes(bytes, first_blockette, blockette_count, data_offset)?.record_length)
+}
+
+/// Strictly inspects one complete record without decoding waveform samples.
+///
+/// This executes the same bounded header preflight that guards
+/// [`admit_miniseed`], including complete-record length, identity, rate, time,
+/// blockette, sample-capacity, CRC, and resource checks. It deliberately stops
+/// before `miniseed-rs::decode` and returns no amplitude value.
+pub fn inspect_miniseed_profile(
+    bytes: &[u8],
+    limits: MiniSeedLimits,
+) -> Result<MiniSeedProfileInspection, MiniSeedError> {
+    if bytes.is_empty() {
+        return Err(MiniSeedError::Empty);
+    }
+    if bytes.len() > limits.max_record_bytes {
+        return Err(MiniSeedError::RecordTooLarge {
+            actual: bytes.len(),
+            maximum: limits.max_record_bytes,
+        });
+    }
+    let preflight = if bytes.get(..3) == Some(b"MS\x03") {
+        preflight_v3(bytes, limits)?
+    } else {
+        preflight_v2(bytes, limits)?
+    };
+    let expected_next_sample_time_utc = expected_next_sample_time(
+        preflight.start_time_utc,
+        preflight.sample_count,
+        preflight.effective_sample_rate_hz,
+    )?;
+    let raw_sha256 = ContentHash::from_bytes(Sha256::digest(bytes).into());
+    let extra_headers_sha256 = preflight
+        .extra_headers
+        .as_deref()
+        .map(|value| ContentHash::from_bytes(Sha256::digest(value.as_bytes()).into()));
+    Ok(MiniSeedProfileInspection {
+        inspection_identity: MINISEED_PROFILE_INSPECTION_IDENTITY,
+        parser_identity: PARSER_IDENTITY,
+        version: preflight.version,
+        raw_sha256,
+        record_length_bytes: preflight.record_length,
+        source: preflight.source,
+        start_time_utc: preflight.start_time_utc,
+        expected_next_sample_time_utc,
+        applied_time_correction_nanos: preflight.applied_time_correction_nanos,
+        wire_sample_rate: preflight.wire_sample_rate,
+        effective_sample_rate_hz: preflight.effective_sample_rate_hz,
+        sample_count: preflight.sample_count,
+        encoding: preflight.encoding,
+        byte_order: preflight.byte_order,
+        timing_quality: preflight.timing_quality,
+        sequence_number: preflight.sequence_number,
+        data_quality_indicator: preflight.data_quality_indicator,
+        publication_version: preflight.publication_version,
+        extra_headers_sha256,
+        mini_seed_2: preflight.mini_seed_2,
+    })
 }
 
 /// Strictly preflights one complete waveform record, guards the reviewed
@@ -719,6 +833,7 @@ fn preflight_v3(bytes: &[u8], limits: MiniSeedLimits) -> Result<Preflight, MiniS
         data_quality_indicator: None,
         publication_version: Some(bytes[32]),
         extra_headers,
+        mini_seed_2: None,
     })
 }
 
@@ -744,9 +859,14 @@ struct V2Blockettes {
     encoding_code: u8,
     byte_order: MiniSeedByteOrder,
     record_length: usize,
+    record_length_exponent: u8,
+    word_order: u8,
+    blockette_1000_reserved: u8,
+    blockette_types: Vec<u16>,
     sample_rate_override: Option<f64>,
     timing_quality_percent: Option<u8>,
     microsecond_correction: i8,
+    blockette_1001_reserved: Option<u8>,
     frame_count: Option<u8>,
 }
 
@@ -874,6 +994,23 @@ fn preflight_v2(bytes: &[u8], limits: MiniSeedLimits) -> Result<Preflight, MiniS
         data_quality_indicator: Some(char::from(bytes[6])),
         publication_version: None,
         extra_headers: None,
+        mini_seed_2: Some(MiniSeed2ProfileFields {
+            fixed_header_bytes: V2_HEADER_BYTES,
+            data_offset_bytes: data_offset,
+            first_blockette_offset_bytes: first_blockette,
+            blockette_count,
+            blockette_types: blockettes.blockette_types,
+            sample_rate_factor,
+            sample_rate_multiplier,
+            time_correction_units_100_microseconds: time_correction,
+            blockette_1000_word_order: blockettes.word_order,
+            blockette_1000_record_length_exponent: blockettes.record_length_exponent,
+            blockette_1000_reserved: blockettes.blockette_1000_reserved,
+            blockette_1001_microsecond_correction: blockettes
+                .timing_quality_percent
+                .map(|_| blockettes.microsecond_correction),
+            blockette_1001_reserved: blockettes.blockette_1001_reserved,
+        }),
     })
 }
 
@@ -896,14 +1033,20 @@ fn walk_v2_blockettes(
 
     let mut offset = first_offset;
     let mut b1000: Option<(u8, MiniSeedByteOrder, usize)> = None;
+    let mut record_length_exponent = None;
+    let mut word_order = None;
+    let mut blockette_1000_reserved = None;
+    let mut blockette_types = Vec::with_capacity(declared_count);
     let mut sample_rate_override = None;
     let mut timing_quality_percent = None;
     let mut microsecond_correction = 0_i8;
+    let mut blockette_1001_reserved = None;
     let mut frame_count = None;
     for index in 0..declared_count {
         require_blockette_bytes(bytes, offset, 4, data_offset)?;
         let blockette_type = read_u16_be(bytes, offset)?;
         let next_offset = usize::from(read_u16_be(bytes, offset + 2)?);
+        blockette_types.push(blockette_type);
         match blockette_type {
             1000 => {
                 if b1000.is_some() {
@@ -927,6 +1070,9 @@ fn walk_v2_blockettes(
                     .checked_shl(power)
                     .ok_or_else(|| invalid_field("record_length", "power is not representable"))?;
                 b1000 = Some((bytes[offset + 4], byte_order, record_length));
+                record_length_exponent = Some(bytes[offset + 6]);
+                word_order = Some(bytes[offset + 5]);
+                blockette_1000_reserved = Some(bytes[offset + 7]);
             }
             100 => {
                 if sample_rate_override.is_some() {
@@ -958,6 +1104,7 @@ fn walk_v2_blockettes(
                 }
                 timing_quality_percent = Some(quality);
                 microsecond_correction = bytes[offset + 5].cast_signed();
+                blockette_1001_reserved = Some(bytes[offset + 6]);
                 frame_count = Some(bytes[offset + 7]);
             }
             _ => {}
@@ -987,9 +1134,16 @@ fn walk_v2_blockettes(
         encoding_code,
         byte_order,
         record_length,
+        record_length_exponent: record_length_exponent
+            .ok_or(MiniSeedError::MissingBlockette1000)?,
+        word_order: word_order.ok_or(MiniSeedError::MissingBlockette1000)?,
+        blockette_1000_reserved: blockette_1000_reserved
+            .ok_or(MiniSeedError::MissingBlockette1000)?,
+        blockette_types,
         sample_rate_override,
         timing_quality_percent,
         microsecond_correction,
+        blockette_1001_reserved,
         frame_count,
     })
 }
@@ -1471,6 +1625,7 @@ mod tests {
     use super::{
         MAX_EXTRA_HEADERS_BYTES, MiniSeedEncoding, MiniSeedError, MiniSeedLimits, MiniSeedSamples,
         MiniSeedVersion, admit_miniseed, admit_seedlink_waveform, guarded_decode,
+        inspect_miniseed_profile,
     };
 
     fn start_time() -> NanoTime {
@@ -1564,6 +1719,39 @@ mod tests {
             admitted.samples(),
             &MiniSeedSamples::Integer(vec![1, -2, 3, -4])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn header_only_profile_inspection_retains_exact_framing_without_samples()
+    -> Result<(), Box<dyn Error>> {
+        let bytes = valid_v2()?;
+        let inspected = inspect_miniseed_profile(&bytes, MiniSeedLimits::default())?;
+        assert_eq!(inspected.version, MiniSeedVersion::V2);
+        assert_eq!(inspected.record_length_bytes, bytes.len());
+        assert_eq!(inspected.sample_count, 4);
+        assert_eq!(inspected.effective_sample_rate_hz, 100.0);
+        assert_eq!(inspected.data_quality_indicator, Some('D'));
+        assert_eq!(inspected.timing_quality.timing_quality_percent, Some(95));
+        let profile = inspected
+            .mini_seed_2
+            .as_ref()
+            .ok_or("miniSEED 2 profile fields are missing")?;
+        assert_eq!(profile.fixed_header_bytes, 48);
+        assert_eq!(profile.data_offset_bytes, 64);
+        assert_eq!(profile.first_blockette_offset_bytes, 48);
+        assert_eq!(profile.blockette_count, 2);
+        assert_eq!(profile.blockette_types, [1000, 1001]);
+        assert_eq!(profile.sample_rate_factor, 100);
+        assert_eq!(profile.sample_rate_multiplier, 1);
+        assert_eq!(profile.time_correction_units_100_microseconds, 0);
+        assert_eq!(profile.blockette_1000_word_order, 1);
+        assert_eq!(profile.blockette_1000_reserved, 0);
+        assert_eq!(profile.blockette_1001_microsecond_correction, Some(0));
+        assert_eq!(profile.blockette_1001_reserved, Some(0));
+        let serialized = serde_json::to_value(&inspected)?;
+        assert!(serialized.get("samples").is_none());
+        assert!(serialized.get("raw_record").is_none());
         Ok(())
     }
 

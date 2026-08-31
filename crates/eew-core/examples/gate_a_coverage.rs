@@ -113,6 +113,20 @@
 //! deterministic Rust artifact for the locked Python reference evaluator.
 //! It contains no provider or private data and proves no natural-waveform,
 //! detector, latency, warning, or operational property.
+//!
+//! EXP-0014 first runs its separately registered exact-profile header preflight:
+//!
+//! ```text
+//! EEW_GATE_A_EXP0014_PROFILE_PREFLIGHT_PATH=/absolute/new/preflight.json \
+//! cargo run --locked --offline --release -p eew-core --example gate_a_coverage -- \
+//!   event-rich-exp0014-profile-preflight <private-object-root> \
+//!   <private-acquisition-receipt> <run-configuration-json> \
+//!   <run-configuration-sha256> <exp0014-registration-sha256>
+//! ```
+//!
+//! This command inspects only immutable identities and strictly bounded
+//! miniSEED headers. It emits no sample amplitude and records
+//! `insufficient_evidence` for an unknown or unqualified profile.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -368,6 +382,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0013-typed-native-passband-export") => {
             event_rich::export_exp0013_typed_native_passband(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0014-profile-preflight") => {
+            event_rich::export_exp0014_profile_preflight(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

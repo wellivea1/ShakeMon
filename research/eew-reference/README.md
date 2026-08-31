@@ -69,6 +69,7 @@ uv run --offline --locked --extra gate-a-stage-two eew-exp0012-native-passband-p
 uv run --offline --locked --extra gate-a-stage-two eew-exp0012-native-passband-evaluate --help
 uv run --offline --locked --extra gate-a-stage-two eew-exp0013-typed-native-passband-plan --help
 uv run --offline --locked --extra gate-a-stage-two eew-exp0013-typed-native-passband-evaluate --help
+uv run --offline --locked --extra gate-a-stage-two eew-exp0014-qualified-admitted-sample-plan --help
 ```
 
 These commands accept only absolute, hash-bound inputs. Provider objects, the
@@ -207,8 +208,9 @@ uv run --offline --locked --all-extras \
 The Rust generator exercises the actual typed production planner/exporter over
 project-authored StationXML plus 512-byte miniSEED 2 Steim-2 big-endian
 multi-frame and INT16 big-endian records. The exact framing now matches the
-cited EarthScope libmseed 3.5.4 differential cases. Its manifest binds every input, the admitted integer
-sample/time boundary, and the production artifact. The Python evaluator reads
+cited EarthScope libmseed 3.5.4 differential cases. Its manifest binds every
+input, the admitted integer sample/time boundary, and the production artifact.
+The Python evaluator reads
 those exact raw records with locked ObsPy, fails on decoder warnings,
 independently parses StationXML sensitivity and units, recomputes the typed
 scalar and causal SciPy filter with reset lineage, and requires an identity
@@ -217,6 +219,17 @@ deterministic, and no-clobber. The fixture contains no provider or private data
 and cannot establish natural-waveform suitability, universal miniSEED
 equivalence, response removal, detector selection, latency, warning capability,
 or operational qualification.
+
+EXP-0014 begins with a separate value-free gate. The Rust
+`event-rich-exp0014-profile-preflight` subcommand inspects immutable object
+identities and bounded miniSEED headers only; it does not call the waveform
+sample decoder or emit amplitudes. Unknown or unqualified records produce a
+complete `insufficient_evidence` artifact. The EXP-0014 planner then requires
+that exact passing artifact in the same fresh outside-Git parent, independently
+recomputes the qualified header topology with locked ObsPy in header-only mode,
+and binds both views into its plan. This milestone does not yet implement or
+authorize the one-shot private production/evaluation commands, and neither
+artifact is natural-waveform or warning evidence.
 
 ## Gates
 
