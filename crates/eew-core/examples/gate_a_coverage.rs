@@ -82,6 +82,21 @@
 //! `EEW_GATE_A_EXP0012_PRODUCTION_PATH` must name a new absolute file outside
 //! every Git worktree. The command retains derived scalar/passband values and
 //! exact raw-record/source-sample owners, but no provider raw sample values.
+//!
+//! EXP-0013 preserves GSC acceleration and PASC velocity as distinct typed
+//! native quantities under a new plan and registration:
+//!
+//! ```text
+//! cargo run --locked --offline --release -p eew-core --example gate_a_coverage -- \
+//!   event-rich-exp0013-typed-native-passband-export <private-object-root> \
+//!   <private-acquisition-receipt> <run-configuration-json> \
+//!   <run-configuration-sha256> <value-free-plan-json> \
+//!   <value-free-plan-sha256> <exp0013-registration-sha256>
+//! ```
+//!
+//! `EEW_GATE_A_EXP0013_PRODUCTION_PATH` has the same fresh, outside-Git,
+//! no-clobber boundary. The new export carries the exact per-stream physical
+//! unit and never converts or pools acceleration and velocity.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -331,6 +346,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0012-native-passband-export") => {
             event_rich::export_exp0012_native_passband(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0013-typed-native-passband-export") => {
+            event_rich::export_exp0013_typed_native_passband(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

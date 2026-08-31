@@ -38,7 +38,7 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `gate_a_contract_audit` | ADR-0050 public-only production/finalized-reference stage-contract audit |
 | `gate_a_target_reference` | EXP-0011 hash-bound raw-record comparator with one bounded combined-transfer oracle |
 | `gate_a_target_reference_audit` | EXP-0011 public synthetic and Rust-lineage contract audit |
-| `gate_a_native_passband` | EXP-0012 value-free planner and native sensitivity/passband comparator |
+| `gate_a_native_passband` | Preserved EXP-0012 and typed EXP-0013 value-free planners, native sensitivity/passband comparators, and review aids |
 
 ## Usage
 
@@ -67,9 +67,11 @@ uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-target-refe
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-target-reference-audit --help
 uv run --offline --locked --extra gate-a-stage-two eew-exp0012-native-passband-plan --help
 uv run --offline --locked --extra gate-a-stage-two eew-exp0012-native-passband-evaluate --help
+uv run --offline --locked --extra gate-a-stage-two eew-exp0013-typed-native-passband-plan --help
+uv run --offline --locked --extra gate-a-stage-two eew-exp0013-typed-native-passband-evaluate --help
 ```
 
-Both commands accept only absolute, hash-bound inputs. Provider objects, the
+These commands accept only absolute, hash-bound inputs. Provider objects, the
 Stage-1 authorization, the derived production export, each private result, and
 review plots must remain outside every Git worktree. The registered
 configuration, criteria, and EXP-0009 registration may be versioned, but no
@@ -175,6 +177,20 @@ impulsive/emergent morphology review. Nothing here claims full response
 removal, broadband physical velocity, detector accuracy, latency, warning
 capability, protected comparison, or operational qualification.
 
+EXP-0012 closed without a production artifact because its preregistered
+same-velocity unit contract contradicted the already versioned GSC acceleration
+metadata. EXP-0013 is a separately registered successor; it neither repairs nor
+reuses that attempt. Its public project-authored fixture exercises two isolated
+100 Hz paths: acceleration (`M/S**2` to `COUNTS`) for the GSC-like strong-motion
+stream and velocity (`M/S` to `COUNTS`) for the PASC-like broadband stream. The
+planner binds that per-stream unit map into its value-free plan hash, the Rust
+exporter preserves it on every stream, and the independent evaluator refuses
+unit swaps, implicit integration or differentiation, shared cross-unit state,
+and cross-unit amplitude comparison. Passing this public contract is only
+synthetic/component evidence; it does not establish natural-waveform
+suitability, acceleration/velocity equivalence, detector or picker accuracy,
+latency, warning capability, or operational qualification.
+
 ## Gates
 
 The automated reference-quality environment pins CPython 3.14.7 in
@@ -197,10 +213,10 @@ uv run --offline --locked --all-extras pytest -m "not requires_fdsn_stationxml_x
 ```
 
 From the repository root, `cargo xtask python` runs that same network-free gate,
-and `cargo xtask ci` includes it. The self-contained suite has 251 tests and
+and `cargo xtask ci` includes it. The self-contained suite has 257 tests and
 zero skipped tests. To run the separate exact-schema gate, set
 `EEW_FDSN_STATIONXML_1_2_XSD` to the absolute path of the exact FDSN
-StationXML 1.2 XSD and run all 252 tests:
+StationXML 1.2 XSD and run all 258 tests:
 
 ```bash
 uv run --offline --locked --all-extras pytest

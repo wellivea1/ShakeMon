@@ -1357,6 +1357,9 @@ mod tests {
         include_str!("../../../tests/fixtures/scipy-causal-passband/v1/reference.json");
     const SCIPY_END_TO_END_REFERENCE: &str =
         include_str!("../../../tests/fixtures/scipy-causal-passband/v1/end_to_end_reference.json");
+    const SCIPY_TYPED_END_TO_END_REFERENCE: &str = include_str!(
+        "../../../tests/fixtures/scipy-typed-native-passband/v1/end_to_end_reference.json"
+    );
 
     #[derive(Debug, Deserialize)]
     struct ReferenceCorpus {
@@ -1483,6 +1486,50 @@ mod tests {
         warning_capability: bool,
     }
 
+    #[derive(Debug, Deserialize)]
+    struct TypedEndToEndReference {
+        schema: String,
+        reference: EndToEndReferenceIdentity,
+        configuration: EndToEndConfiguration,
+        sos: Vec<[f64; 6]>,
+        stations: Vec<TypedEndToEndStation>,
+        unit_contract: TypedUnitContract,
+        claim_boundary: TypedClaimBoundary,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct TypedEndToEndStation {
+        station_id: String,
+        fdsn: String,
+        instrument_role: String,
+        representation: EndToEndRepresentation,
+        continuous: EndToEndContinuous,
+        after_gap: EndToEndAfterGap,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct TypedUnitContract {
+        #[serde(rename = "GSC_like")]
+        gsc_like: String,
+        #[serde(rename = "PASC_like")]
+        pasc_like: String,
+        implicit_integration_or_differentiation: bool,
+        cross_unit_amplitude_pooling: bool,
+        shared_cross_unit_state: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct TypedClaimBoundary {
+        natural_waveform_suitability: bool,
+        acceleration_velocity_equivalence: bool,
+        cross_unit_amplitude_comparison: bool,
+        response_removal: bool,
+        detector_accuracy: bool,
+        phase_pick_accuracy: bool,
+        latency: bool,
+        warning_capability: bool,
+    }
+
     enum TestSamples {
         Integer(Vec<i32>),
         Float64(Vec<f64>),
@@ -1503,22 +1550,23 @@ mod tests {
         CausalPassbandConfig::new(0.5, 20.0, warmup_nanos, maximum_streams, maximum_samples)
     }
 
-    fn channel_xml_with_sensitivity(
+    fn channel_xml_with_sensitivity_and_unit(
         channel: &str,
         sample_rate_hz: f64,
         calibrated: bool,
         sensitivity_counts_per_unit: f64,
+        input_unit: &str,
     ) -> String {
-        let (azimuth, dip) = match channel {
-            "HHZ" => (0.0, -90.0),
-            "HHN" => (0.0, 0.0),
-            "HHE" => (90.0, 0.0),
+        let (azimuth, dip) = match channel.chars().last() {
+            Some('Z') => (0.0, -90.0),
+            Some('N') => (0.0, 0.0),
+            Some('E') => (90.0, 0.0),
             _ => (0.0, 0.0),
         };
         let response = if calibrated {
             format!(
                 r#"<Response><InstrumentSensitivity><Value>{sensitivity_counts_per_unit}</Value><Frequency>1</Frequency>
-    <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+    <InputUnits><Name>{input_unit}</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
   </InstrumentSensitivity></Response>"#
             )
         } else {
@@ -1547,14 +1595,31 @@ mod tests {
         calibrated: bool,
         sensitivity_counts_per_unit: f64,
     ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        snapshot_with_sensitivity_and_unit(
+            station,
+            channels,
+            calibrated,
+            sensitivity_counts_per_unit,
+            "M/S",
+        )
+    }
+
+    fn snapshot_with_sensitivity_and_unit(
+        station: &str,
+        channels: &[(&str, f64)],
+        calibrated: bool,
+        sensitivity_counts_per_unit: f64,
+        input_unit: &str,
+    ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
         let channels = channels
             .iter()
             .map(|(channel, rate)| {
-                channel_xml_with_sensitivity(
+                channel_xml_with_sensitivity_and_unit(
                     channel,
                     *rate,
                     calibrated,
                     sensitivity_counts_per_unit,
+                    input_unit,
                 )
             })
             .collect::<Vec<_>>()
@@ -2121,6 +2186,259 @@ mod tests {
         }
         assert_eq!(filter.statistics().filtered_samples, 300);
         assert_eq!(filter.statistics().state_resets, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn typed_acceleration_and_velocity_paths_match_the_dual_unit_scipy_contract()
+    -> Result<(), Box<dyn Error>> {
+        let reference: TypedEndToEndReference =
+            serde_json::from_str(SCIPY_TYPED_END_TO_END_REFERENCE)?;
+        assert_eq!(
+            reference.schema,
+            "eew.scipy-typed-native-passband-contract/1"
+        );
+        assert_eq!(
+            reference.reference.implementation,
+            "numpy-int32-to-typed-float64-division+scipy.signal.butter+sosfilt"
+        );
+        assert_eq!(reference.reference.numpy_version, "2.5.2");
+        assert_eq!(reference.reference.scipy_version, "1.18.0");
+        assert_eq!(
+            reference.reference.generator,
+            "generate_end_to_end_reference.py/1"
+        );
+        assert_eq!(
+            reference.reference.input_definition,
+            "two-station-project-authored-int32-mixed-band-impulse-step/1"
+        );
+        assert_eq!(
+            reference.reference.initial_state,
+            "zeros_after_first_observation_or_visible-reset"
+        );
+        assert_eq!(
+            reference.reference.section_order.as_slice(),
+            ["highpass", "lowpass"]
+        );
+        assert_eq!(reference.configuration.sample_rate_hz, 100.0);
+        assert_eq!(reference.configuration.high_pass_hz, 0.5);
+        assert_eq!(reference.configuration.low_pass_hz, 20.0);
+        assert_eq!(reference.configuration.order_per_section, 2);
+        assert_eq!(reference.configuration.warmup_samples, 150);
+        assert_eq!(reference.configuration.window_samples, 100);
+        assert_eq!(reference.configuration.contiguous_windows, 2);
+        assert_eq!(
+            reference.configuration.skipped_windows_before_reset_segment,
+            1
+        );
+        assert_eq!(reference.stations.len(), 2);
+        assert_eq!(
+            reference.unit_contract.gsc_like,
+            "M/S**2_to_COUNTS_acceleration"
+        );
+        assert_eq!(reference.unit_contract.pasc_like, "M/S_to_COUNTS_velocity");
+        assert!(
+            !reference
+                .unit_contract
+                .implicit_integration_or_differentiation
+        );
+        assert!(!reference.unit_contract.cross_unit_amplitude_pooling);
+        assert!(!reference.unit_contract.shared_cross_unit_state);
+        assert!(!reference.claim_boundary.natural_waveform_suitability);
+        assert!(!reference.claim_boundary.acceleration_velocity_equivalence);
+        assert!(!reference.claim_boundary.cross_unit_amplitude_comparison);
+        assert!(!reference.claim_boundary.response_removal);
+        assert!(!reference.claim_boundary.detector_accuracy);
+        assert!(!reference.claim_boundary.phase_pick_accuracy);
+        assert!(!reference.claim_boundary.latency);
+        assert!(!reference.claim_boundary.warning_capability);
+
+        let warmup_nanos = u64::try_from(reference.configuration.warmup_samples)?
+            .checked_mul(10_000_000)
+            .ok_or("typed warmup conversion overflow")?;
+        let config = CausalPassbandConfig::new(
+            reference.configuration.high_pass_hz,
+            reference.configuration.low_pass_hz,
+            warmup_nanos,
+            8,
+            reference.configuration.window_samples,
+        )?;
+        let design = design_for_test(config, reference.configuration.sample_rate_hz)?;
+        assert_eq!(reference.sos.len(), 2);
+        for (actual, expected) in [design.high_pass, design.low_pass]
+            .into_iter()
+            .zip(&reference.sos)
+        {
+            for (actual, expected) in actual.as_sos_row().into_iter().zip(expected) {
+                assert_close(actual, *expected, 5.0e-15);
+            }
+        }
+
+        let mut observed_units = BTreeMap::new();
+        for (ordinal, station) in reference.stations.iter().enumerate() {
+            let (channel, expected_unit, expected_role) =
+                match station.representation.stationxml_input_unit.as_str() {
+                    "M/S**2" => (
+                        "HNZ",
+                        PhysicalUnit::MetresPerSecondSquared,
+                        "strong_motion_vertical",
+                    ),
+                    "M/S" => ("HHZ", PhysicalUnit::MetresPerSecond, "broadband_vertical"),
+                    other => return Err(format!("unexpected typed unit {other}").into()),
+                };
+            assert_eq!(station.instrument_role, expected_role);
+            assert!(station.fdsn.ends_with(channel));
+            assert_eq!(station.representation.raw_encoding, "int32");
+            assert_eq!(station.representation.stationxml_output_unit, "COUNTS");
+            assert_eq!(station.representation.sensitivity_frequency_hz, 1.0);
+            assert!(!station.representation.response_removed);
+            assert!(!station.representation.resampled);
+            assert!(!station.representation.orientation_applied);
+            assert!(station.representation.causal);
+            assert_eq!(station.representation.lookahead_samples, 0);
+            assert_eq!(station.continuous.raw_counts.len(), 200);
+            assert_eq!(station.continuous.scalar_values.len(), 200);
+            assert_eq!(station.continuous.output.len(), 200);
+            assert_eq!(station.after_gap.raw_counts.len(), 100);
+            assert_eq!(station.after_gap.scalar_values.len(), 100);
+            assert_eq!(station.after_gap.output_from_zero_state.len(), 100);
+            assert_eq!(station.after_gap.valid_sample_index, None);
+
+            let metadata = snapshot_with_sensitivity_and_unit(
+                &station.station_id,
+                &[(channel, reference.configuration.sample_rate_hz)],
+                true,
+                station.representation.instrument_sensitivity_value,
+                &station.representation.stationxml_input_unit,
+            )?;
+            let sequence = u64::try_from(ordinal)? * 10;
+            let first = normalized_record_in_second(
+                &metadata,
+                &station.station_id,
+                channel,
+                3,
+                0,
+                reference.configuration.sample_rate_hz,
+                TestSamples::Integer(
+                    station.continuous.raw_counts[..reference.configuration.window_samples]
+                        .to_vec(),
+                ),
+                sequence + 1,
+                &format!("typed-{}", station.station_id),
+            )?;
+            let second = normalized_record_in_second(
+                &metadata,
+                &station.station_id,
+                channel,
+                4,
+                0,
+                reference.configuration.sample_rate_hz,
+                TestSamples::Integer(
+                    station.continuous.raw_counts[reference.configuration.window_samples..]
+                        .to_vec(),
+                ),
+                sequence + 2,
+                &format!("typed-{}", station.station_id),
+            )?;
+            let after_gap = normalized_record_in_second(
+                &metadata,
+                &station.station_id,
+                channel,
+                6,
+                0,
+                reference.configuration.sample_rate_hz,
+                TestSamples::Integer(station.after_gap.raw_counts.clone()),
+                sequence + 3,
+                &format!("typed-{}", station.station_id),
+            )?;
+
+            let first_physical = match first.physical() {
+                PhysicalSampleState::Available(samples) => samples,
+                PhysicalSampleState::Unavailable { .. } => {
+                    return Err("typed first record is not physically available".into());
+                }
+            };
+            assert_eq!(first_physical.unit(), expected_unit);
+            assert_eq!(
+                first_physical.unit().stationxml_symbol(),
+                station.representation.stationxml_input_unit
+            );
+            observed_units.insert(station.station_id.clone(), first_physical.unit());
+            let actual_scalar = first_physical
+                .values()
+                .iter()
+                .chain(physical_values(&second)?)
+                .copied()
+                .collect::<Vec<_>>();
+            for (actual, expected) in actual_scalar.iter().zip(&station.continuous.scalar_values) {
+                assert_close(*actual, *expected, 0.0);
+            }
+
+            let mut components = assembler(0)?;
+            let mut health = WaveformHealthAnalyzer::new(Default::default());
+            let mut filter = CausalPassbandAnalyzer::new(config);
+            let first_window = emit_one(&mut components, &first, sequence + 1)?;
+            let first_health = health_for(&mut health, &first_window)?;
+            let first_filtered = filter.process_window(&first_window, &first_health)?;
+            let second_window = emit_one(&mut components, &second, sequence + 2)?;
+            let second_health = health_for(&mut health, &second_window)?;
+            let second_filtered = filter.process_window(&second_window, &second_health)?;
+            let first_samples = first_filtered.channels()[0]
+                .filtered()
+                .ok_or("missing typed first output")?;
+            let second_samples = second_filtered.channels()[0]
+                .filtered()
+                .ok_or("missing typed second output")?;
+            assert_eq!(first_samples.unit(), expected_unit);
+            let actual_output = first_samples
+                .values()
+                .iter()
+                .chain(second_samples.values())
+                .copied()
+                .collect::<Vec<_>>();
+            for (actual, expected) in actual_output.iter().zip(&station.continuous.output) {
+                assert_close(*actual, *expected, 5.0e-13);
+            }
+            let gap_window = emit_one(&mut components, &after_gap, sequence + 3)?;
+            let gap_health = health_for(&mut health, &gap_window)?;
+            let gap_filtered = filter.process_window(&gap_window, &gap_health)?;
+            let gap_channel = &gap_filtered.channels()[0];
+            assert!(matches!(
+                gap_channel.summary().continuity,
+                PassbandContinuity::Reset { .. }
+            ));
+            let gap_samples = gap_channel.filtered().ok_or("missing typed gap output")?;
+            assert_eq!(gap_samples.unit(), expected_unit);
+            for (actual, expected) in gap_samples
+                .values()
+                .iter()
+                .zip(&station.after_gap.output_from_zero_state)
+            {
+                assert_close(*actual, *expected, 5.0e-13);
+            }
+            assert_eq!(filter.statistics().filtered_samples, 300);
+            assert_eq!(filter.statistics().state_resets, 1);
+            assert_eq!(
+                station.continuous.first_valid_sample_index_in_second_window,
+                50
+            );
+            assert_eq!(
+                station.representation.scalar_physical_unit,
+                match expected_unit {
+                    PhysicalUnit::MetresPerSecondSquared => "metres_per_second_squared",
+                    PhysicalUnit::MetresPerSecond => "metres_per_second",
+                    PhysicalUnit::Metres => "metres",
+                }
+            );
+        }
+        assert_eq!(
+            observed_units.get("AAA"),
+            Some(&PhysicalUnit::MetresPerSecondSquared)
+        );
+        assert_eq!(
+            observed_units.get("BBB"),
+            Some(&PhysicalUnit::MetresPerSecond)
+        );
         Ok(())
     }
 

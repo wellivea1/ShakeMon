@@ -100,6 +100,12 @@ pub(super) fn export_exp0012_native_passband(
     native_passband::export(arguments)
 }
 
+pub(super) fn export_exp0013_typed_native_passband(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export_exp0013(arguments)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfiguredRole {
@@ -1966,7 +1972,7 @@ mod tests {
         }
     }
 
-    fn synthetic_stationxml(station: &ConfiguredStation) -> String {
+    fn synthetic_stationxml_with_unit(station: &ConfiguredStation, input_unit: &str) -> String {
         let channel_xml = station
             .streams
             .iter()
@@ -1988,10 +1994,10 @@ mod tests {
   <Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip><SampleRate>100</SampleRate>
   <Response>
     <InstrumentSensitivity><Value>2000</Value><Frequency>10</Frequency>
-      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+      <InputUnits><Name>{input_unit}</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
     </InstrumentSensitivity>
     <Stage number="1"><PolesZeros>
-      <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
+      <InputUnits><Name>{input_unit}</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits>
       <PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType>
       <NormalizationFactor>1.0007860909905932</NormalizationFactor>
       <NormalizationFrequency>10</NormalizationFrequency>
@@ -2291,6 +2297,16 @@ mod tests {
     }
 
     fn synthetic_run_fixture() -> Result<SyntheticRunFixture, Box<dyn Error>> {
+        synthetic_run_fixture_with_units(false)
+    }
+
+    fn synthetic_typed_run_fixture() -> Result<SyntheticRunFixture, Box<dyn Error>> {
+        synthetic_run_fixture_with_units(true)
+    }
+
+    fn synthetic_run_fixture_with_units(
+        typed_units: bool,
+    ) -> Result<SyntheticRunFixture, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
         let object_root = directory.path().join("objects");
         fs::create_dir(&object_root)?;
@@ -2310,7 +2326,12 @@ mod tests {
         let synthetic_intervals = configuration.intervals.clone();
         let mut receipt_objects = Vec::new();
         for station in &mut configuration.stations {
-            let stationxml = synthetic_stationxml(station).into_bytes();
+            let input_unit = if typed_units && station.station_id == "AAA" {
+                "M/S**2"
+            } else {
+                "M/S"
+            };
+            let stationxml = synthetic_stationxml_with_unit(station, input_unit).into_bytes();
             station.stationxml_sha256 = sha256_hex(&stationxml);
             receipt_objects.push(write_synthetic_object(
                 &object_root,
@@ -2964,6 +2985,14 @@ mod tests {
         let plan =
             native_passband::build_project_authored_test_plan(plan_arguments.clone().into_iter())?;
         validate_value_free_json(&plan)?;
+        let plan_value: serde_json::Value = serde_json::from_slice(&plan)?;
+        assert_eq!(plan_value["schema_version"], native_passband::PLAN_SCHEMA);
+        assert_eq!(
+            plan_value["exp0012_registration_sha256"],
+            native_passband::REGISTRATION_SHA256
+        );
+        assert!(plan_value.get("exp0013_registration_sha256").is_none());
+        assert!(plan_value.get("physical_unit_by_stream").is_none());
         let plan_sha256 = sha256_hex(&plan);
         let plan_path = fixture._directory.path().join("exp0012-plan.json");
         fs::write(&plan_path, &plan)?;
@@ -3065,6 +3094,149 @@ mod tests {
             native_passband::build_project_authored_test_plan(wrong_registration.into_iter())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exp0013_export_preserves_acceleration_and_velocity_and_refuses_same_unit_fixture()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = synthetic_typed_run_fixture()?;
+        let plan_arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            fixture.configuration_sha256.clone(),
+        ];
+        let plan =
+            native_passband::build_exp0013_project_authored_test_plan(plan_arguments.into_iter())?;
+        validate_value_free_json(&plan)?;
+        let plan_value: serde_json::Value = serde_json::from_slice(&plan)?;
+        assert_eq!(
+            plan_value["schema_version"],
+            native_passband::EXP0013_PLAN_SCHEMA
+        );
+        assert_eq!(
+            plan_value["exp0013_registration_sha256"],
+            native_passband::EXP0013_REGISTRATION_SHA256
+        );
+        assert!(plan_value.get("exp0012_registration_sha256").is_none());
+        assert_eq!(
+            plan_value["physical_unit_by_stream"]["CI.AAA.--.HNZ"],
+            "M/S**2"
+        );
+        assert_eq!(
+            plan_value["physical_unit_by_stream"]["CI.BBB.00.HHZ"],
+            "M/S"
+        );
+        let plan_sha256 = sha256_hex(&plan);
+        let plan_path = fixture._directory.path().join("exp0013-plan.json");
+        fs::write(&plan_path, &plan)?;
+        let arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            fixture.configuration_sha256.clone(),
+            plan_path.display().to_string(),
+            plan_sha256.clone(),
+            native_passband::EXP0013_REGISTRATION_SHA256.to_owned(),
+        ];
+        let export = native_passband::build_exp0013_export(arguments.into_iter())?;
+        let value: serde_json::Value = serde_json::from_slice(&export)?;
+        assert_eq!(
+            value["schema_version"],
+            native_passband::EXP0013_EXPORT_SCHEMA
+        );
+        assert_eq!(
+            value["exporter_identity"],
+            native_passband::EXP0013_EXPORTER_IDENTITY
+        );
+        assert_eq!(
+            value["exp0013_registration_sha256"],
+            native_passband::EXP0013_REGISTRATION_SHA256
+        );
+        assert!(value.get("exp0012_registration_sha256").is_none());
+        assert_eq!(value["plan_sha256"], plan_sha256);
+        let streams = value["streams"]
+            .as_array()
+            .ok_or("EXP-0013 streams are not an array")?;
+        assert_eq!(streams.len(), 2);
+        let units = streams
+            .iter()
+            .map(|stream| {
+                Ok((
+                    stream["fdsn"]
+                        .as_str()
+                        .ok_or("EXP-0013 stream FDSN is not text")?,
+                    stream["physical_unit"]
+                        .as_str()
+                        .ok_or("EXP-0013 physical unit is not text")?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+        assert_eq!(units.get("CI.AAA.--.HNZ"), Some(&"M/S**2"));
+        assert_eq!(units.get("CI.BBB.00.HHZ"), Some(&"M/S"));
+        assert_eq!(
+            value["claim_limits"]["acceleration_velocity_equivalence"],
+            false
+        );
+        assert_eq!(
+            value["claim_limits"]["cross_unit_amplitude_comparison"],
+            false
+        );
+        assert!(streams.iter().all(|stream| {
+            stream["frames"].as_array().is_some_and(|frames| {
+                !frames.is_empty()
+                    && frames.iter().all(|frame| {
+                        frame["passband_basis"]["response_removed"] == false
+                            && frame["passband_basis"]["lookahead_samples"] == 0
+                    })
+            })
+        }));
+        assert_stage_two_hash_contract(&value)?;
+        assert_stage_two_utc_contract(&value)?;
+
+        let mut changed_plan = plan_value;
+        changed_plan["physical_unit_by_stream"]["CI.AAA.--.HNZ"] = serde_json::json!("M/S");
+        let mut changed_plan_bytes = serde_json::to_vec_pretty(&changed_plan)?;
+        changed_plan_bytes.push(b'\n');
+        let changed_plan_path = fixture
+            ._directory
+            .path()
+            .join("exp0013-changed-unit-plan.json");
+        fs::write(&changed_plan_path, &changed_plan_bytes)?;
+        let changed_arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            fixture.configuration_sha256,
+            changed_plan_path.display().to_string(),
+            sha256_hex(&changed_plan_bytes),
+            native_passband::EXP0013_REGISTRATION_SHA256.to_owned(),
+        ];
+        assert!(native_passband::build_exp0013_export(changed_arguments.into_iter()).is_err());
+
+        let wrong = synthetic_run_fixture()?;
+        let wrong_plan_arguments = vec![
+            wrong.object_root.display().to_string(),
+            wrong.receipt_path.display().to_string(),
+            wrong.configuration_path.display().to_string(),
+            wrong.configuration_sha256.clone(),
+        ];
+        let wrong_plan = native_passband::build_exp0013_project_authored_test_plan(
+            wrong_plan_arguments.into_iter(),
+        )?;
+        let wrong_plan_path = wrong._directory.path().join("exp0013-wrong-plan.json");
+        fs::write(&wrong_plan_path, &wrong_plan)?;
+        let wrong_arguments = vec![
+            wrong.object_root.display().to_string(),
+            wrong.receipt_path.display().to_string(),
+            wrong.configuration_path.display().to_string(),
+            wrong.configuration_sha256,
+            wrong_plan_path.display().to_string(),
+            sha256_hex(&wrong_plan),
+            native_passband::EXP0013_REGISTRATION_SHA256.to_owned(),
+        ];
+        assert!(native_passband::build_exp0013_export(wrong_arguments.into_iter()).is_err());
         Ok(())
     }
 }
