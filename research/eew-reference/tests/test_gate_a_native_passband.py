@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
+import shutil
+import subprocess
+import sys
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import numpy as np
+import obspy  # type: ignore[import-untyped]
 import pytest
 from scipy import signal  # type: ignore[import-untyped]
 
 from eew_reference import gate_a_native_passband as native
+from eew_reference.gate_a_stage_two import StageTwoError
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 TYPED_FIXTURE = (
@@ -23,6 +31,78 @@ TYPED_FIXTURE = (
     / "v1"
     / "end_to_end_reference.json"
 )
+
+
+@pytest.fixture(scope="session")
+def adr0077_public_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Generate the composed fixture through the actual Rust example once."""
+    root = tmp_path_factory.mktemp("adr0077-public") / "bundle"
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-p",
+            "eew-core",
+            "--example",
+            "gate_a_coverage",
+            "--",
+            "event-rich-adr0077-public-fixture",
+            str(root),
+        ],
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return root
+
+
+def _copy_adr0077_fixture(source: Path, destination: Path) -> Path:
+    shutil.copytree(source, destination)
+    return destination
+
+
+def _write_json(path: Path, value: native.JsonObject) -> None:
+    path.write_text(
+        json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _refresh_adr0077_manifest_file(root: Path, relative_path: str) -> None:
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    encoded = (root / relative_path).read_bytes()
+    matches = [
+        item for item in manifest["files"] if item["relative_path"] == relative_path
+    ]
+    assert len(matches) == 1
+    matches[0]["bytes"] = len(encoded)
+    matches[0]["sha256"] = hashlib.sha256(encoded).hexdigest()
+    _write_json(manifest_path, manifest)
+
+
+def _write_bound_adr0077_json(
+    root: Path, relative_path: str, value: native.JsonObject
+) -> None:
+    _write_json(root / relative_path, value)
+    _refresh_adr0077_manifest_file(root, relative_path)
+
+
+def _write_bound_adr0077_admitted(root: Path, admitted: native.JsonObject) -> None:
+    core = {
+        key: value
+        for key, value in admitted.items()
+        if key != "deterministic_summary_sha256"
+    }
+    admitted["deterministic_summary_sha256"] = native._adr0077_admitted_summary(core)
+    _write_bound_adr0077_json(root, "admitted-samples.json", admitted)
+
+
+def _first_adr0077_frame(production: native.JsonObject) -> native.JsonObject:
+    return cast(native.JsonObject, production["streams"][0]["frames"][0])
 
 
 def _exp0013_registration() -> native.JsonObject:
@@ -718,3 +798,292 @@ def test_review_artifacts_are_no_clobber_atomic_and_budgeted(tmp_path: Path) -> 
         native._require_evaluator_output_parent(
             production, parent / "diagnostics", parent / "result.json"
         )
+
+
+def test_adr0077_composed_fixture_passes_and_is_byte_deterministic(
+    adr0077_public_fixture: Path, tmp_path: Path
+) -> None:
+    result = native.evaluate_adr0077_public_fixture(adr0077_public_fixture)
+    assert result["all_registered_public_invariants_pass"] is True
+    assert result["invariants"] == {
+        "manifest_and_every_file_hash": "pass",
+        "production_decoder_and_ObsPy_exact_samples": "pass",
+        "independent_StationXML_unit_and_sensitivity": "pass",
+        "typed_scalar_exact": "pass",
+        "causal_filter_and_reset_tolerance": "pass",
+        "metric_identity_and_perturbation": "pass",
+        "actual_Rust_production_artifact_consumed": True,
+        "private_or_provider_data": False,
+    }
+    assert set(result["profiles"]) == {"v2_steim2_big", "v2_int16_big"}
+    assert result["profiles"]["v2_steim2_big"] == {
+        "record_count": 8,
+        "maximum_samples_in_one_record": 200,
+        "multi_frame_record_present": True,
+        "official_libmseed_public_case": "v2-steim2-big-multiframe",
+        "secondary_decoder_exact_samples": True,
+    }
+    assert result["profiles"]["v2_int16_big"] == {
+        "record_count": 8,
+        "maximum_samples_in_one_record": 200,
+        "multi_frame_record_present": False,
+        "official_libmseed_public_case": "v2-int16-big",
+        "secondary_decoder_exact_samples": True,
+    }
+    assert {
+        fdsn: (
+            stream["physical_unit"],
+            stream["frames"],
+            stream["comparison_samples"],
+            stream["state_initializations_or_resets"],
+            stream["identity_metric_verdict"],
+            stream["perturbed_metric_verdict"],
+        )
+        for fdsn, stream in result["streams"].items()
+    } == {
+        "CI.AAA.--.HNZ": ("M/S**2", 14, 138, 6, "pass", "fail"),
+        "CI.BBB.00.HHZ": ("M/S", 14, 138, 6, "pass", "fail"),
+    }
+
+    second = tmp_path / "second-bundle"
+    command = [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "eew-core",
+        "--example",
+        "gate_a_coverage",
+        "--",
+        "event-rich-adr0077-public-fixture",
+        str(second),
+    ]
+    subprocess.run(
+        command,
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    first_files = {
+        path.relative_to(adr0077_public_fixture).as_posix(): path.read_bytes()
+        for path in adr0077_public_fixture.rglob("*")
+        if path.is_file()
+    }
+    second_files = {
+        path.relative_to(second).as_posix(): path.read_bytes()
+        for path in second.rglob("*")
+        if path.is_file()
+    }
+    assert second_files == first_files
+    refused = subprocess.run(
+        command,
+        cwd=REPOSITORY_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert second_files == {
+        path.relative_to(second).as_posix(): path.read_bytes()
+        for path in second.rglob("*")
+        if path.is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "manifest_hash",
+        "unbound_file",
+        "bound_extra_file",
+        "raw_bytes",
+        "admitted_sample",
+        "record_owner",
+        "record_timestamp",
+        "profile_identity",
+        "profile_decoder",
+        "owner_sample",
+        "production_field",
+        "coefficient",
+        "scalar",
+        "filtered",
+        "reset_lineage",
+        "stationxml_epoch",
+        "stationxml_unit",
+        "stationxml_sensitivity",
+    ],
+)
+def test_adr0077_composed_fixture_rejects_cross_boundary_mutations(
+    mutation: str,
+    adr0077_public_fixture: Path,
+    tmp_path: Path,
+) -> None:
+    root = _copy_adr0077_fixture(
+        adr0077_public_fixture, tmp_path / f"mutated-{mutation}"
+    )
+    if mutation == "manifest_hash":
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        manifest["files"][0]["sha256"] = "0" * 64
+        _write_json(root / "manifest.json", manifest)
+    elif mutation == "unbound_file":
+        (root / "unexpected.bin").write_bytes(b"unbound")
+    elif mutation == "bound_extra_file":
+        extra = root / "unexpected.bin"
+        extra.write_bytes(b"bound-but-unsupported")
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        manifest["files"].append(
+            {
+                "relative_path": "unexpected.bin",
+                "kind": "unsupported",
+                "bytes": extra.stat().st_size,
+                "sha256": hashlib.sha256(extra.read_bytes()).hexdigest(),
+            }
+        )
+        manifest["files"].sort(key=lambda item: item["relative_path"])
+        manifest["file_count"] = len(manifest["files"])
+        _write_json(root / "manifest.json", manifest)
+    elif mutation == "raw_bytes":
+        relative = "inputs/continuous/AAA/HNZ-window_01.mseed"
+        waveform = bytearray((root / relative).read_bytes())
+        waveform[-1] ^= 1
+        (root / relative).write_bytes(waveform)
+        _refresh_adr0077_manifest_file(root, relative)
+    elif mutation in {
+        "admitted_sample",
+        "record_owner",
+        "record_timestamp",
+        "profile_identity",
+        "profile_decoder",
+    }:
+        admitted = json.loads(
+            (root / "admitted-samples.json").read_text(encoding="utf-8")
+        )
+        record = admitted["records"][0]
+        if mutation == "admitted_sample":
+            record["samples"][0] += 1
+        elif mutation == "record_owner":
+            record["station_id"] = "BBB"
+        elif mutation == "record_timestamp":
+            record["start_time_unix_nanos"] += 1
+            record["expected_next_sample_time_unix_nanos"] += 1
+        elif mutation == "profile_identity":
+            record["profile_id"] = "unregistered"
+        else:
+            admitted["qualified_profiles"][0]["secondary_decoder_required"] = "unlocked"
+        _write_bound_adr0077_admitted(root, admitted)
+    elif mutation in {
+        "owner_sample",
+        "production_field",
+        "coefficient",
+        "scalar",
+        "filtered",
+        "reset_lineage",
+    }:
+        production = json.loads((root / "production.json").read_text(encoding="utf-8"))
+        frame = _first_adr0077_frame(production)
+        if mutation == "owner_sample":
+            frame["owner_runs"][0]["source_first_sample_index"] += 1
+        elif mutation == "production_field":
+            production["high_pass_hz"] = 0.6
+        elif mutation == "coefficient":
+            frame["passband_basis"]["design"]["high_pass"]["b0"] += 1.0e-4
+        elif mutation == "scalar":
+            frame["scalar_values"][0] += 1.0e-4
+        elif mutation == "filtered":
+            frame["filtered_values"][0] += 1.0e-4
+        else:
+            reset_frame = next(
+                candidate
+                for stream in production["streams"]
+                for index, candidate in enumerate(stream["frames"])
+                if index > 0
+                and candidate["passband"]["continuity"]["state"] == "first_observed"
+            )
+            reset_frame["passband"]["continuity"] = {"state": "continuous"}
+        _write_bound_adr0077_json(root, "production.json", production)
+    else:
+        relative = "inputs/stationxml/AAA.xml"
+        stationxml_path = root / relative
+        stationxml = stationxml_path.read_text(encoding="utf-8")
+        if mutation == "stationxml_epoch":
+            changed = stationxml.replace(
+                'startDate="2017-01-01T00:00:00Z"',
+                'startDate="2018-01-01T00:00:00Z"',
+            )
+        elif mutation == "stationxml_unit":
+            changed = stationxml.replace("<Name>M/S**2</Name>", "<Name>M/S</Name>")
+        else:
+            changed = stationxml.replace("<Value>2000</Value>", "<Value>2001</Value>")
+        assert changed != stationxml
+        stationxml_path.write_text(changed, encoding="utf-8", newline="\n")
+        _refresh_adr0077_manifest_file(root, relative)
+        stationxml_sha256 = hashlib.sha256(stationxml_path.read_bytes()).hexdigest()
+        admitted = json.loads(
+            (root / "admitted-samples.json").read_text(encoding="utf-8")
+        )
+        binding = next(
+            value
+            for value in admitted["stationxml"]
+            if value["relative_path"] == relative
+        )
+        binding["sha256"] = stationxml_sha256
+        _write_bound_adr0077_admitted(root, admitted)
+
+    with pytest.raises((native.NativePassbandError, StageTwoError)):
+        native.evaluate_adr0077_public_fixture(root)
+
+
+def test_adr0077_composed_fixture_rejects_decoder_warnings(
+    adr0077_public_fixture: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_read = obspy.read
+
+    def warning_read(*args: object, **kwargs: object) -> object:
+        warnings.warn("synthetic decoder warning", UserWarning, stacklevel=2)
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(obspy, "read", warning_read)
+    with pytest.raises(native.NativePassbandError, match="warned"):
+        native.evaluate_adr0077_public_fixture(adr0077_public_fixture)
+
+
+def test_adr0077_composed_fixture_rejects_a_broken_metric_control(
+    adr0077_public_fixture: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_metric = native._metric
+
+    def broken_metric(
+        production: native.FloatArray, reference: native.FloatArray
+    ) -> native.JsonObject:
+        result = original_metric(production, reference)
+        if not np.array_equal(production, reference):
+            result["verdict"] = "pass"
+        return result
+
+    monkeypatch.setattr(native, "_metric", broken_metric)
+    with pytest.raises(native.NativePassbandError, match="metric boundary"):
+        native.evaluate_adr0077_public_fixture(adr0077_public_fixture)
+
+
+def test_adr0077_cli_is_atomic_and_no_clobber(
+    adr0077_public_fixture: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = tmp_path / "result.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "eew-adr0077-typed-reference-fixture",
+            "--fixture-root",
+            str(adr0077_public_fixture),
+            "--output",
+            str(output),
+        ],
+    )
+    assert native.adr0077_public_fixture_main() == 0
+    first = output.read_bytes()
+    assert native.adr0077_public_fixture_main() == 1
+    assert output.read_bytes() == first

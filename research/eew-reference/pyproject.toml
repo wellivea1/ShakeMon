@@ -27,6 +27,7 @@ eew-exp0012-native-passband-plan = "eew_reference.gate_a_native_passband:plan_ma
 eew-exp0012-native-passband-evaluate = "eew_reference.gate_a_native_passband:main"
 eew-exp0013-typed-native-passband-plan = "eew_reference.gate_a_native_passband:plan_exp0013_main"
 eew-exp0013-typed-native-passband-evaluate = "eew_reference.gate_a_native_passband:exp0013_main"
+eew-adr0077-typed-reference-fixture = "eew_reference.gate_a_native_passband:adr0077_public_fixture_main"
 eew-stationxml-xsd-reference = "eew_reference.stationxml_xsd_reference:main"
 
 [build-system]

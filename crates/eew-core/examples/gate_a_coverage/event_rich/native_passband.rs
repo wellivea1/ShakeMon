@@ -464,6 +464,12 @@ pub(super) fn build_export(
 pub(super) fn build_exp0013_export(
     arguments: impl Iterator<Item = String>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_exp0013_public_fixture_export(arguments)
+}
+
+pub(super) fn build_exp0013_public_fixture_export(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     build_export_with_spec(arguments, EXP0013_SPEC)
 }
 
@@ -591,10 +597,15 @@ pub(super) fn build_project_authored_test_plan(
 pub(super) fn build_exp0013_project_authored_test_plan(
     arguments: impl Iterator<Item = String>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_exp0013_public_fixture_plan(arguments)
+}
+
+pub(super) fn build_exp0013_public_fixture_plan(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     build_project_authored_test_plan_with_spec(arguments, EXP0013_SPEC)
 }
 
-#[cfg(test)]
 fn build_project_authored_test_plan_with_spec(
     arguments: impl Iterator<Item = String>,
     spec: NativePassbandSpec,
