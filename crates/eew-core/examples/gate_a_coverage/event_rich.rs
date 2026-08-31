@@ -7,6 +7,8 @@
 
 #[path = "event_rich/native_passband.rs"]
 mod native_passband;
+#[path = "event_rich/public_typed_fixture.rs"]
+mod public_typed_fixture;
 #[path = "event_rich/stage_two.rs"]
 mod stage_two;
 
@@ -92,6 +94,12 @@ pub(super) fn export_exp0010_public_fixture(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     stage_two::export_public_record_fixture(arguments)
+}
+
+pub(super) fn export_adr0077_public_fixture(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    public_typed_fixture::export(arguments)
 }
 
 pub(super) fn export_exp0012_native_passband(

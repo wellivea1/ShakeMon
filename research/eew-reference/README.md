@@ -38,7 +38,7 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `gate_a_contract_audit` | ADR-0050 public-only production/finalized-reference stage-contract audit |
 | `gate_a_target_reference` | EXP-0011 hash-bound raw-record comparator with one bounded combined-transfer oracle |
 | `gate_a_target_reference_audit` | EXP-0011 public synthetic and Rust-lineage contract audit |
-| `gate_a_native_passband` | Preserved EXP-0012 and typed EXP-0013 value-free planners, native sensitivity/passband comparators, and review aids |
+| `gate_a_native_passband` | Preserved EXP-0012/0013 planners and evaluators plus the ADR-0077 composed typed Rust-to-Python public contract |
 
 ## Usage
 
@@ -191,6 +191,32 @@ synthetic/component evidence; it does not establish natural-waveform
 suitability, acceleration/velocity equivalence, detector or picker accuracy,
 latency, warning capability, or operational qualification.
 
+ADR-0077 closes the public composition gap before any distinct successor may
+be registered. Generate a fresh, self-contained fixture outside every Git
+worktree, then evaluate it into a new result file:
+
+```bash
+cargo run --locked -p eew-core --example gate_a_coverage -- \
+  event-rich-adr0077-public-fixture /absolute/new/bundle
+uv run --offline --locked --all-extras \
+  eew-adr0077-typed-reference-fixture \
+  --fixture-root /absolute/new/bundle \
+  --output /absolute/new/result.json
+```
+
+The Rust generator exercises the actual typed production planner/exporter over
+project-authored StationXML plus miniSEED 2 Steim-2 big-endian multi-frame and
+INT16 big-endian records. Its manifest binds every input, the admitted integer
+sample/time boundary, and the production artifact. The Python evaluator reads
+those exact raw records with locked ObsPy, fails on decoder warnings,
+independently parses StationXML sensitivity and units, recomputes the typed
+scalar and causal SciPy filter with reset lineage, and requires an identity
+metric to pass and a frozen perturbation to fail. Both commands are bounded,
+deterministic, and no-clobber. The fixture contains no provider or private data
+and cannot establish natural-waveform suitability, universal miniSEED
+equivalence, response removal, detector selection, latency, warning capability,
+or operational qualification.
+
 ## Gates
 
 The automated reference-quality environment pins CPython 3.14.7 in
@@ -213,10 +239,10 @@ uv run --offline --locked --all-extras pytest -m "not requires_fdsn_stationxml_x
 ```
 
 From the repository root, `cargo xtask python` runs that same network-free gate,
-and `cargo xtask ci` includes it. The self-contained suite has 257 tests and
+and `cargo xtask ci` includes it. The self-contained suite has 281 tests and
 zero skipped tests. To run the separate exact-schema gate, set
 `EEW_FDSN_STATIONXML_1_2_XSD` to the absolute path of the exact FDSN
-StationXML 1.2 XSD and run all 258 tests:
+StationXML 1.2 XSD and run all 282 tests:
 
 ```bash
 uv run --offline --locked --all-extras pytest

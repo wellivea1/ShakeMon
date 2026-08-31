@@ -97,6 +97,22 @@
 //! `EEW_GATE_A_EXP0013_PRODUCTION_PATH` has the same fresh, outside-Git,
 //! no-clobber boundary. The new export carries the exact per-stream physical
 //! unit and never converts or pools acceleration and velocity.
+//!
+//! ADR-0077 adds a project-authored composed public contract through the same
+//! EXP-0013 production planner/exporter without authorizing another private
+//! attempt:
+//!
+//! ```text
+//! cargo run --locked -p eew-core --example gate_a_coverage -- \
+//!   event-rich-adr0077-public-fixture <new-absolute-output-directory>
+//! ```
+//!
+//! The output must be outside every Git worktree and is no-clobber. It binds
+//! miniSEED 2 Steim-2 big-endian multi-frame and INT16 big-endian records,
+//! authored StationXML, production-admitted integer samples, and the exact
+//! deterministic Rust artifact for the locked Python reference evaluator.
+//! It contains no provider or private data and proves no natural-waveform,
+//! detector, latency, warning, or operational property.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -343,6 +359,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0010-public-fixture") => {
             event_rich::export_exp0010_public_fixture(std::env::args().skip(2))
+        }
+        Some("event-rich-adr0077-public-fixture") => {
+            event_rich::export_adr0077_public_fixture(std::env::args().skip(2))
         }
         Some("event-rich-exp0012-native-passband-export") => {
             event_rich::export_exp0012_native_passband(std::env::args().skip(2))

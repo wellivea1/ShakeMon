@@ -14,14 +14,17 @@ latency, warning capability, or operational qualification.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import platform
 import shutil
 import sys
 import tempfile
+import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Final
 
@@ -130,6 +133,69 @@ EXP0013_ATTEMPT_REPORT_SHA256: Final = (
 EXP0013_REGISTERED_UNITS: Final = {
     "CI.GSC.--.HNZ": "M/S**2",
     "CI.PASC.00.HHZ": "M/S",
+}
+ADR0077_PUBLIC_MANIFEST_SCHEMA: Final = "eew.adr0077-typed-reference-manifest/1"
+ADR0077_ADMITTED_SCHEMA: Final = "eew.adr0077-admitted-digital-samples/1"
+ADR0077_EVALUATION_SCHEMA: Final = "eew.adr0077-typed-reference-evaluation/1"
+ADR0077_GENERATOR_IDENTITY: Final = (
+    "eew-core/adr0077-composed-typed-reference-fixture/1"
+)
+ADR0077_REFERENCE_IDENTITY: Final = (
+    "qualified-decoder-admitted-sample-typed-reference/1"
+)
+ADR0077_ADMITTED_HASH_DOMAIN: Final = b"eew-adr0077-admitted-digital-samples-v1\0"
+ADR0077_RESULT_HASH_DOMAIN: Final = b"eew-adr0077-typed-reference-evaluation-v1\0"
+ADR0077_MAX_BUNDLE_BYTES: Final = 16 * 1_048_576
+ADR0077_PUBLIC_UNITS: Final = {
+    "CI.AAA.--.HNZ": "M/S**2",
+    "CI.BBB.00.HHZ": "M/S",
+}
+ADR0077_EXPECTED_FILE_KINDS: Final = {
+    "admitted-samples.json": "rust_admitted_sample_boundary",
+    "configuration.json": "event_rich_configuration",
+    "inputs/continuous/AAA/HNE-window_01.mseed": "miniseed3_int32",
+    "inputs/continuous/AAA/HNE-window_02.mseed": "miniseed3_int32",
+    "inputs/continuous/AAA/HNN-window_01.mseed": "miniseed3_int32",
+    "inputs/continuous/AAA/HNN-window_02.mseed": "miniseed3_int32",
+    "inputs/continuous/AAA/HNZ-window_01.mseed": "miniseed2_steim2_big",
+    "inputs/continuous/AAA/HNZ-window_02.mseed": "miniseed2_steim2_big",
+    "inputs/continuous/BBB/HHE-window_01.mseed": "miniseed3_int32",
+    "inputs/continuous/BBB/HHE-window_02.mseed": "miniseed3_int32",
+    "inputs/continuous/BBB/HHN-window_01.mseed": "miniseed3_int32",
+    "inputs/continuous/BBB/HHN-window_02.mseed": "miniseed3_int32",
+    "inputs/continuous/BBB/HHZ-window_01.mseed": "miniseed2_int16_big",
+    "inputs/continuous/BBB/HHZ-window_02.mseed": "miniseed2_int16_big",
+    "inputs/stationxml/AAA.xml": "stationxml",
+    "inputs/stationxml/BBB.xml": "stationxml",
+    "plan.json": "value_free_plan",
+    "production.json": "rust_production_artifact",
+    "receipt.json": "project_authored_receipt",
+}
+ADR0077_VERTICAL_OBJECTS: Final = {
+    "inputs/continuous/AAA/HNZ-window_01.mseed": (
+        "AAA",
+        "window_01",
+        "CI.AAA.--.HNZ",
+        "v2_steim2_big",
+    ),
+    "inputs/continuous/AAA/HNZ-window_02.mseed": (
+        "AAA",
+        "window_02",
+        "CI.AAA.--.HNZ",
+        "v2_steim2_big",
+    ),
+    "inputs/continuous/BBB/HHZ-window_01.mseed": (
+        "BBB",
+        "window_01",
+        "CI.BBB.00.HHZ",
+        "v2_int16_big",
+    ),
+    "inputs/continuous/BBB/HHZ-window_02.mseed": (
+        "BBB",
+        "window_02",
+        "CI.BBB.00.HHZ",
+        "v2_int16_big",
+    ),
 }
 _COMPONENT_QUALITY_REASON_FIELDS: Final[dict[str, dict[str, str]]] = {
     "incomplete_sample_coverage": {
@@ -1435,6 +1501,843 @@ def _metric(production: FloatArray, reference_values: FloatArray) -> JsonObject:
     }
 
 
+def _adr0077_relative_path(root: Path, value: object, label: str) -> Path:
+    text = legacy._string(value, label)
+    relative = Path(text)
+    if (
+        relative.is_absolute()
+        or relative.as_posix() != text
+        or not relative.parts
+        or any(part in {"", ".", ".."} for part in relative.parts)
+    ):
+        raise NativePassbandError(f"{label} is not a canonical relative path")
+    resolved = (root / relative).resolve()
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise NativePassbandError(f"{label} escapes or is not a regular file")
+    return resolved
+
+
+def _adr0077_bundle(
+    fixture_root: Path,
+) -> tuple[str, JsonObject, dict[str, tuple[Path, bytes, JsonObject]]]:
+    root = fixture_root.resolve()
+    if not root.is_dir():
+        raise NativePassbandError("ADR-0077 fixture root is not a directory")
+    manifest_path = root / "manifest.json"
+    if (
+        not manifest_path.is_file()
+        or not manifest_path.resolve().is_relative_to(root)
+        or manifest_path.stat().st_size > ADR0077_MAX_BUNDLE_BYTES
+    ):
+        raise NativePassbandError("ADR-0077 fixture manifest is missing")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha256 = legacy._sha256_bytes(manifest_bytes)
+    manifest = legacy._read_bound_json(
+        manifest_path, manifest_sha256, "ADR-0077 fixture manifest"
+    )
+    legacy._require_exact_fields(
+        manifest,
+        {
+            "schema_version",
+            "generator_identity",
+            "evidence_class",
+            "object_root",
+            "configuration_file",
+            "receipt_file",
+            "plan_file",
+            "production_file",
+            "admitted_samples_file",
+            "file_count",
+            "files",
+            "required_profiles",
+            "claim_limits",
+        },
+        "ADR-0077 fixture manifest",
+    )
+    if (
+        manifest.get("schema_version") != ADR0077_PUBLIC_MANIFEST_SCHEMA
+        or manifest.get("generator_identity") != ADR0077_GENERATOR_IDENTITY
+        or manifest.get("evidence_class")
+        != "registered_project_authored_synthetic_fault_injection"
+        or manifest.get("object_root") != "inputs"
+        or legacy._array(manifest.get("required_profiles"), "required profiles")
+        != ["v2_steim2_big", "v2_int16_big"]
+    ):
+        raise NativePassbandError("ADR-0077 fixture identity or profile set changed")
+    claims = legacy._object(manifest.get("claim_limits"), "fixture claim limits")
+    legacy._require_exact_fields(
+        claims,
+        {
+            "provider_data",
+            "private_data",
+            "natural_waveform_suitability",
+            "universal_miniseed_equivalence",
+            "response_removal",
+            "detector_or_picker_selection",
+            "captured_or_modeled_latency",
+            "warning_capability",
+            "operational_qualification",
+        },
+        "fixture claim limits",
+    )
+    if not claims or any(value is not False for value in claims.values()):
+        raise NativePassbandError("ADR-0077 fixture enables a prohibited claim")
+
+    files: dict[str, tuple[Path, bytes, JsonObject]] = {}
+    casefolded_paths: set[str] = set()
+    total_bytes = len(manifest_bytes)
+    previous = ""
+    for value in legacy._array(manifest.get("files"), "fixture files"):
+        item = legacy._object(value, "fixture file")
+        legacy._require_exact_fields(
+            item, {"relative_path", "kind", "bytes", "sha256"}, "fixture file"
+        )
+        relative = legacy._string(item.get("relative_path"), "fixture file path")
+        if (
+            relative <= previous
+            or relative == "manifest.json"
+            or relative.casefold() in casefolded_paths
+        ):
+            raise NativePassbandError("ADR-0077 fixture files are not strictly ordered")
+        previous = relative
+        casefolded_paths.add(relative.casefold())
+        if relative in files:
+            raise NativePassbandError("ADR-0077 fixture repeats a file")
+        if ADR0077_EXPECTED_FILE_KINDS.get(relative) != item.get("kind"):
+            raise NativePassbandError("ADR-0077 fixture path or kind changed")
+        path = _adr0077_relative_path(root, relative, "fixture file path")
+        expected_bytes = legacy._integer(item.get("bytes"), "fixture file bytes")
+        expected_sha256 = legacy._sha256(item.get("sha256"), "fixture file SHA-256")
+        if expected_bytes <= 0 or path.stat().st_size != expected_bytes:
+            raise NativePassbandError("ADR-0077 fixture file length changed")
+        encoded = legacy._read_bound_file(
+            path, expected_sha256, "ADR-0077 fixture file"
+        )
+        total_bytes += len(encoded)
+        if total_bytes > ADR0077_MAX_BUNDLE_BYTES:
+            raise NativePassbandError("ADR-0077 fixture exceeds its byte budget")
+        files[relative] = (path, encoded, item)
+    if manifest.get("file_count") != len(files) or set(files) != set(
+        ADR0077_EXPECTED_FILE_KINDS
+    ):
+        raise NativePassbandError("ADR-0077 fixture file count changed")
+    actual = sorted(
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and path.name != "manifest.json"
+    )
+    if actual != list(files):
+        raise NativePassbandError("ADR-0077 fixture contains an unbound file")
+    for field in (
+        "configuration_file",
+        "receipt_file",
+        "plan_file",
+        "production_file",
+        "admitted_samples_file",
+    ):
+        if legacy._string(manifest.get(field), field) not in files:
+            raise NativePassbandError(f"ADR-0077 manifest {field} is unbound")
+    return manifest_sha256, manifest, files
+
+
+def _adr0077_json(
+    files: dict[str, tuple[Path, bytes, JsonObject]], relative: str, label: str
+) -> JsonObject:
+    path, _, item = files[relative]
+    return legacy._read_bound_json(
+        path, legacy._sha256(item.get("sha256"), f"{label} hash"), label
+    )
+
+
+def _adr0077_admitted_summary(core: JsonObject) -> str:
+    encoded = json.dumps(
+        core, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode()
+    return hashlib.sha256(ADR0077_ADMITTED_HASH_DOMAIN + encoded).hexdigest()
+
+
+def _adr0077_validate_admitted(
+    admitted: JsonObject,
+    files: dict[str, tuple[Path, bytes, JsonObject]],
+) -> tuple[dict[str, JsonObject], dict[str, JsonObject], JsonObject]:
+    legacy._require_exact_fields(
+        admitted,
+        {
+            "schema_version",
+            "generator_identity",
+            "decoder_identity",
+            "native_sample_rate_hz",
+            "qualified_profiles",
+            "stationxml",
+            "records",
+            "provider_data",
+            "private_data",
+            "deterministic_summary_sha256",
+        },
+        "ADR-0077 admitted artifact",
+    )
+    if (
+        admitted.get("schema_version") != ADR0077_ADMITTED_SCHEMA
+        or admitted.get("generator_identity") != ADR0077_GENERATOR_IDENTITY
+        or admitted.get("decoder_identity") != "eew-ingest/strict-miniseed-admission/1"
+        or admitted.get("native_sample_rate_hz") != 100
+        or admitted.get("provider_data") is not False
+        or admitted.get("private_data") is not False
+    ):
+        raise NativePassbandError("ADR-0077 admitted artifact identity changed")
+    core = {
+        key: value
+        for key, value in admitted.items()
+        if key != "deterministic_summary_sha256"
+    }
+    if admitted.get("deterministic_summary_sha256") != _adr0077_admitted_summary(core):
+        raise NativePassbandError("ADR-0077 admitted artifact summary changed")
+
+    profiles: dict[str, JsonObject] = {}
+    for value in legacy._array(admitted.get("qualified_profiles"), "profiles"):
+        profile = legacy._object(value, "profile")
+        legacy._require_exact_fields(
+            profile,
+            {
+                "profile_id",
+                "format_version",
+                "encoding",
+                "byte_order",
+                "record_count",
+                "maximum_samples_in_one_record",
+                "multi_frame_record_present",
+                "official_libmseed_public_case",
+                "secondary_decoder_required",
+            },
+            "profile",
+        )
+        profile_id = legacy._string(profile.get("profile_id"), "profile id")
+        if profile_id in profiles:
+            raise NativePassbandError("ADR-0077 profile identity is duplicated")
+        profiles[profile_id] = profile
+    if set(profiles) != {"v2_steim2_big", "v2_int16_big"}:
+        raise NativePassbandError("ADR-0077 qualified profile set changed")
+    if (
+        profiles["v2_steim2_big"].get("format_version") != "v2"
+        or profiles["v2_steim2_big"].get("encoding") != "steim2"
+        or profiles["v2_steim2_big"].get("byte_order") != "big"
+        or profiles["v2_steim2_big"].get("multi_frame_record_present") is not True
+        or profiles["v2_steim2_big"].get("official_libmseed_public_case")
+        != "v2-steim2-big-multiframe"
+        or profiles["v2_steim2_big"].get("secondary_decoder_required") != "ObsPy 1.5.0"
+        or profiles["v2_int16_big"].get("format_version") != "v2"
+        or profiles["v2_int16_big"].get("encoding") != "int16"
+        or profiles["v2_int16_big"].get("byte_order") != "big"
+        or profiles["v2_int16_big"].get("official_libmseed_public_case")
+        != "v2-int16-big"
+        or profiles["v2_int16_big"].get("secondary_decoder_required") != "ObsPy 1.5.0"
+        or obspy.__version__ != "1.5.0"
+    ):
+        raise NativePassbandError("ADR-0077 profile contract changed")
+
+    stationxml: dict[str, JsonObject] = {}
+    for value in legacy._array(admitted.get("stationxml"), "StationXML bindings"):
+        binding = legacy._object(value, "StationXML binding")
+        legacy._require_exact_fields(
+            binding,
+            {
+                "station_id",
+                "fdsn",
+                "relative_path",
+                "sha256",
+                "expected_input_unit",
+                "expected_output_unit",
+                "expected_sensitivity_value",
+                "expected_sensitivity_frequency_hz",
+            },
+            "StationXML binding",
+        )
+        fdsn = legacy._string(binding.get("fdsn"), "StationXML FDSN")
+        if fdsn in stationxml or ADR0077_PUBLIC_UNITS.get(fdsn) != binding.get(
+            "expected_input_unit"
+        ):
+            raise NativePassbandError("ADR-0077 StationXML unit binding changed")
+        relative = legacy._string(
+            binding.get("relative_path"), "StationXML relative path"
+        )
+        if relative not in files or legacy._sha256(
+            binding.get("sha256"), "StationXML SHA-256"
+        ) != legacy._sha256(files[relative][2].get("sha256"), "manifest SHA-256"):
+            raise NativePassbandError("ADR-0077 StationXML file binding changed")
+        if (
+            binding.get("expected_output_unit") != "COUNTS"
+            or binding.get("expected_sensitivity_value") != 2000.0
+            or binding.get("expected_sensitivity_frequency_hz") != 10.0
+        ):
+            raise NativePassbandError("ADR-0077 StationXML sensitivity binding changed")
+        stationxml[fdsn] = binding
+    if set(stationxml) != set(ADR0077_PUBLIC_UNITS):
+        raise NativePassbandError("ADR-0077 StationXML stream set changed")
+
+    records: dict[str, JsonObject] = {}
+    counts: Counter[str] = Counter()
+    maxima: dict[str, int] = defaultdict(int)
+    multi_frame: dict[str, bool] = defaultdict(bool)
+    object_slices: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+    previous_record_order: tuple[str, str, str, int] | None = None
+    for value in legacy._array(admitted.get("records"), "admitted records"):
+        record_value = legacy._object(value, "admitted record")
+        legacy._require_exact_fields(
+            record_value,
+            {
+                "station_id",
+                "interval_id",
+                "fdsn",
+                "object_relative_path",
+                "object_sha256",
+                "archive_record_ordinal",
+                "record_offset_bytes",
+                "record_bytes",
+                "record_sha256",
+                "profile_id",
+                "format_version",
+                "encoding",
+                "byte_order",
+                "start_time_unix_nanos",
+                "expected_next_sample_time_unix_nanos",
+                "effective_sample_rate_hz",
+                "timing_precision_basis",
+                "timing_quantum_nanos",
+                "samples",
+            },
+            "admitted record",
+        )
+        record_sha256 = legacy._sha256(
+            record_value.get("record_sha256"), "admitted record SHA-256"
+        )
+        if record_sha256 in records:
+            raise NativePassbandError("ADR-0077 record identity is duplicated")
+        relative = legacy._string(
+            record_value.get("object_relative_path"), "record object path"
+        )
+        if relative not in files or legacy._sha256(
+            record_value.get("object_sha256"), "record object SHA-256"
+        ) != legacy._sha256(files[relative][2].get("sha256"), "manifest object hash"):
+            raise NativePassbandError("ADR-0077 record object binding changed")
+        offset = legacy._integer(
+            record_value.get("record_offset_bytes"), "record offset"
+        )
+        record_bytes_count = legacy._integer(
+            record_value.get("record_bytes"), "record byte count"
+        )
+        ordinal = legacy._integer(
+            record_value.get("archive_record_ordinal"), "record ordinal"
+        )
+        profile_id = legacy._string(record_value.get("profile_id"), "record profile")
+        expected_owner = ADR0077_VERTICAL_OBJECTS.get(relative)
+        if (
+            expected_owner is None
+            or (
+                legacy._string(record_value.get("station_id"), "record station"),
+                legacy._string(record_value.get("interval_id"), "record interval"),
+                legacy._string(record_value.get("fdsn"), "record FDSN"),
+                profile_id,
+            )
+            != expected_owner
+        ):
+            raise NativePassbandError("ADR-0077 record ownership changed")
+        record_order = (expected_owner[2], expected_owner[1], relative, ordinal)
+        if previous_record_order is not None and record_order <= previous_record_order:
+            raise NativePassbandError("ADR-0077 record order changed")
+        previous_record_order = record_order
+        object_bytes = files[relative][1]
+        if (
+            offset < 0
+            or record_bytes_count <= 0
+            or offset + record_bytes_count > len(object_bytes)
+        ):
+            raise NativePassbandError("ADR-0077 record slice is out of bounds")
+        record_bytes = object_bytes[offset : offset + record_bytes_count]
+        if legacy._sha256_bytes(record_bytes) != record_sha256:
+            raise NativePassbandError("ADR-0077 record bytes changed")
+        object_slices[relative].append((ordinal, offset, record_bytes_count))
+        samples = legacy._array(record_value.get("samples"), "record samples")
+        integers = np.asarray(
+            [legacy._integer(sample, "record sample") for sample in samples],
+            dtype=np.int64,
+        )
+        if (
+            integers.size == 0
+            or np.any(integers < -(2**31))
+            or np.any(integers > 2**31 - 1)
+        ):
+            raise NativePassbandError("ADR-0077 record samples are outside int32")
+        try:
+            with warnings.catch_warnings(record=True) as decoder_warnings:
+                warnings.simplefilter("always")
+                decoded = obspy.read(BytesIO(record_bytes), format="MSEED")
+        except Exception as error:
+            raise NativePassbandError("ObsPy refused an ADR-0077 record") from error
+        if decoder_warnings:
+            raise NativePassbandError("ObsPy warned while decoding an ADR-0077 record")
+        if len(decoded) != 1:
+            raise NativePassbandError("ObsPy did not return one ADR-0077 record trace")
+        trace = decoded[0]
+        if not np.array_equal(np.asarray(trace.data, dtype=np.int64), integers):
+            raise NativePassbandError("ObsPy and production admitted samples disagree")
+        fdsn = legacy._string(record_value.get("fdsn"), "record FDSN")
+        if trace.id not in {fdsn, _obspy_id(fdsn)}:
+            raise NativePassbandError("ObsPy and production record identities disagree")
+        start = legacy._integer(
+            record_value.get("start_time_unix_nanos"), "record start"
+        )
+        end = legacy._integer(
+            record_value.get("expected_next_sample_time_unix_nanos"), "record end"
+        )
+        if (
+            trace.stats.starttime.ns != start
+            or record_value.get("effective_sample_rate_hz") != 100.0
+            or end != start + len(samples) * SAMPLE_PERIOD_NANOS
+        ):
+            raise NativePassbandError("ObsPy and production record timing disagree")
+        if profile_id not in profiles:
+            raise NativePassbandError("ADR-0077 record uses an unqualified profile")
+        expected_profile = (
+            ("v2", "steim2", "big", "mini_seed2_blockette1001", 1_000)
+            if profile_id == "v2_steim2_big"
+            else ("v2", "int16", "big", "mini_seed2_blockette1001", 1_000)
+        )
+        if (
+            record_value.get("format_version"),
+            record_value.get("encoding"),
+            record_value.get("byte_order"),
+            record_value.get("timing_precision_basis"),
+            record_value.get("timing_quantum_nanos"),
+        ) != expected_profile:
+            raise NativePassbandError("ADR-0077 record profile fields disagree")
+        counts[profile_id] += 1
+        maxima[profile_id] = max(maxima[profile_id], len(samples))
+        multi_frame[profile_id] |= profile_id == "v2_steim2_big" and len(samples) >= 150
+        record_value["_samples_array"] = integers
+        records[record_sha256] = record_value
+    if set(object_slices) != set(ADR0077_VERTICAL_OBJECTS):
+        raise NativePassbandError("ADR-0077 vertical object coverage changed")
+    for relative, slices in object_slices.items():
+        next_offset = 0
+        for expected_ordinal, (ordinal, offset, byte_count) in enumerate(slices):
+            if ordinal != expected_ordinal or offset != next_offset:
+                raise NativePassbandError("ADR-0077 record slices are not contiguous")
+            next_offset += byte_count
+        if next_offset != len(files[relative][1]):
+            raise NativePassbandError(
+                "ADR-0077 record slices do not cover their object"
+            )
+    for profile_id, profile in profiles.items():
+        if (
+            profile.get("record_count") != counts[profile_id]
+            or profile.get("maximum_samples_in_one_record") != maxima[profile_id]
+            or profile.get("multi_frame_record_present") is not multi_frame[profile_id]
+        ):
+            raise NativePassbandError("ADR-0077 profile summary disagrees with records")
+    return records, stationxml, {"profiles": profiles}
+
+
+def _adr0077_validate_production(
+    production: JsonObject,
+    plan: JsonObject,
+    configuration: JsonObject,
+    receipt: JsonObject,
+    files: dict[str, tuple[Path, bytes, JsonObject]],
+    manifest: JsonObject,
+    records: dict[str, JsonObject],
+    stationxml: dict[str, JsonObject],
+) -> JsonObject:
+    legacy._require_exact_fields(
+        production,
+        {
+            "schema_version",
+            "exporter_identity",
+            "evidence_class",
+            "qualification",
+            "exp0013_registration_sha256",
+            "configuration_sha256",
+            "plan_sha256",
+            "plan_record_rows_sha256",
+            "corpus",
+            "native_sample_rate_hz",
+            "high_pass_hz",
+            "low_pass_hz",
+            "order_per_section",
+            "warmup_samples",
+            "lookahead_samples",
+            "response_removed",
+            "resampled",
+            "orientation_applied",
+            "streams",
+            "claim_limits",
+            "deterministic_summary_sha256",
+        },
+        "ADR-0077 Rust production artifact",
+    )
+    configuration_name = legacy._string(
+        manifest.get("configuration_file"), "configuration file"
+    )
+    receipt_name = legacy._string(manifest.get("receipt_file"), "receipt file")
+    plan_name = legacy._string(manifest.get("plan_file"), "plan file")
+    if (
+        production.get("schema_version") != EXP0013_PRODUCTION_SCHEMA
+        or production.get("exporter_identity") != EXP0013_PRODUCTION_IDENTITY
+        or production.get("evidence_class") != EVIDENCE_CLASS
+        or production.get("exp0013_registration_sha256") != EXP0013_REGISTRATION_SHA256
+        or production.get("configuration_sha256")
+        != legacy._sha256(
+            files[configuration_name][2].get("sha256"), "configuration hash"
+        )
+        or production.get("plan_sha256")
+        != legacy._sha256(files[plan_name][2].get("sha256"), "plan hash")
+        or production.get("plan_record_rows_sha256") != plan.get("record_rows_sha256")
+        or production.get("native_sample_rate_hz") != 100
+        or production.get("high_pass_hz") != HIGH_PASS_HZ
+        or production.get("low_pass_hz") != LOW_PASS_HZ
+        or production.get("order_per_section") != FILTER_ORDER
+        or production.get("warmup_samples") != WARMUP_SAMPLES
+        or production.get("lookahead_samples") != 0
+        or production.get("response_removed") is not False
+        or production.get("resampled") is not False
+        or production.get("orientation_applied") is not False
+    ):
+        raise NativePassbandError("ADR-0077 production representation changed")
+    claims = legacy._object(production.get("claim_limits"), "production claims")
+    if claims.get("derived_scalar_and_passband_values_retained") is not True or any(
+        value is not False
+        for key, value in claims.items()
+        if key != "derived_scalar_and_passband_values_retained"
+    ):
+        raise NativePassbandError("ADR-0077 production claim boundary expanded")
+    corpus = legacy._object(production.get("corpus"), "production corpus")
+    config_corpus = legacy._object(configuration.get("corpus"), "configuration corpus")
+    if (
+        corpus.get("acquisition_receipt_sha256")
+        != legacy._sha256(files[receipt_name][2].get("sha256"), "receipt hash")
+        or corpus.get("acquisition_receipt_sha256")
+        != config_corpus.get("acquisition_receipt_sha256")
+        or corpus.get("manifest_sha256") != config_corpus.get("manifest_sha256")
+        or corpus.get("plan_id") != config_corpus.get("plan_id")
+        or receipt.get("object_payloads_retained") is not True
+        or receipt.get("payloads_public_redistribution_authorized") is not False
+    ):
+        raise NativePassbandError("ADR-0077 production corpus binding changed")
+    legacy._sha256(
+        production.get("deterministic_summary_sha256"), "production summary SHA-256"
+    )
+
+    inventories: dict[str, Inventory] = {}
+    for fdsn, binding in stationxml.items():
+        relative = legacy._string(binding.get("relative_path"), "StationXML path")
+        try:
+            inventories[fdsn] = read_inventory(files[relative][0], format="STATIONXML")
+        except Exception as error:
+            raise NativePassbandError("ObsPy refused ADR-0077 StationXML") from error
+
+    sections = _sections()
+    stream_results: dict[str, JsonObject] = {}
+    observed_streams: set[str] = set()
+    for value in legacy._array(production.get("streams"), "production streams"):
+        stream = legacy._object(value, "production stream")
+        legacy._require_exact_fields(
+            stream,
+            {"station_id", "fdsn", "physical_unit", "frames", "valid_samples"},
+            "production stream",
+        )
+        fdsn = legacy._string(stream.get("fdsn"), "production FDSN")
+        expected_station = "AAA" if fdsn == "CI.AAA.--.HNZ" else "BBB"
+        if (
+            fdsn in observed_streams
+            or stream.get("physical_unit") != ADR0077_PUBLIC_UNITS.get(fdsn)
+            or stream.get("station_id") != expected_station
+        ):
+            raise NativePassbandError("ADR-0077 production stream unit changed")
+        observed_streams.add(fdsn)
+        stream_binding = stationxml.get(fdsn)
+        inventory = inventories.get(fdsn)
+        if stream_binding is None or inventory is None:
+            raise NativePassbandError("ADR-0077 production stream lacks StationXML")
+        state = np.zeros((2, 2), dtype=np.float64)
+        resets = 0
+        comparison_production: list[float] = []
+        comparison_reference: list[float] = []
+        maximum_scalar_error = 0.0
+        maximum_filtered_error = 0.0
+        maximum_coefficient_error = 0.0
+        frames = legacy._array(stream.get("frames"), "production frames")
+        for frame_value in frames:
+            frame = legacy._object(frame_value, "production frame")
+            legacy._require_exact_fields(
+                frame,
+                {
+                    "interval_id",
+                    "window_index",
+                    "window_start_utc",
+                    "window_end_exclusive_utc",
+                    "emission_reason",
+                    "component_eligibility",
+                    "component_quality_reasons",
+                    "health",
+                    "passband",
+                    "passband_basis",
+                    "owner_runs",
+                    "comparison_ranges",
+                    "scalar_values",
+                    "filtered_values",
+                },
+                "production frame",
+            )
+            scalar = _number_array(frame.get("scalar_values"), "frame scalar values")
+            filtered = _number_array(
+                frame.get("filtered_values"), "frame filtered values"
+            )
+            if scalar.shape != filtered.shape or scalar.size == 0:
+                raise NativePassbandError(
+                    "ADR-0077 frame arrays are empty or misaligned"
+                )
+            owners = _expand_owner_runs(frame, int(scalar.size))
+            raw_counts: list[int] = []
+            for owner in owners:
+                record_sha256 = legacy._sha256(
+                    owner.get("record_sha256"), "owner record SHA-256"
+                )
+                record_value = records.get(record_sha256)
+                if record_value is None:
+                    raise NativePassbandError("ADR-0077 owner uses an unbound record")
+                if (
+                    record_value.get("station_id") != stream.get("station_id")
+                    or record_value.get("interval_id") != frame.get("interval_id")
+                    or record_value.get("fdsn") != fdsn
+                    or record_value.get("archive_record_ordinal")
+                    != owner.get("archive_record_ordinal")
+                ):
+                    raise NativePassbandError("ADR-0077 owner identity disagrees")
+                source_index = legacy._integer(
+                    owner.get("source_sample_index"), "owner source index"
+                )
+                samples = record_value["_samples_array"]
+                if (
+                    not isinstance(samples, np.ndarray)
+                    or not 0 <= source_index < samples.size
+                ):
+                    raise NativePassbandError("ADR-0077 owner sample index is invalid")
+                expected_timestamp = (
+                    legacy._integer(
+                        record_value.get("start_time_unix_nanos"), "record start"
+                    )
+                    + source_index * SAMPLE_PERIOD_NANOS
+                )
+                if owner.get("source_timestamp_utc") != expected_timestamp:
+                    raise NativePassbandError("ADR-0077 owner timestamp disagrees")
+                raw_counts.append(int(samples[source_index]))
+            at_nanos = legacy._integer(frame.get("window_start_utc"), "frame start")
+            try:
+                response = inventory.get_response(
+                    _obspy_id(fdsn), UTCDateTime(ns=at_nanos)
+                )
+            except Exception as error:
+                raise NativePassbandError(
+                    "ADR-0077 StationXML response lookup failed"
+                ) from error
+            sensitivity = response.instrument_sensitivity
+            if sensitivity is None:
+                raise NativePassbandError("ADR-0077 StationXML has no sensitivity")
+            sensitivity_value = float(sensitivity.value)
+            sensitivity_frequency = float(sensitivity.frequency)
+            if (
+                not math.isfinite(sensitivity_value)
+                or sensitivity_value <= 0
+                or sensitivity_value != stream_binding.get("expected_sensitivity_value")
+                or sensitivity_frequency
+                != stream_binding.get("expected_sensitivity_frequency_hz")
+                or str(sensitivity.input_units).upper() != ADR0077_PUBLIC_UNITS[fdsn]
+                or str(sensitivity.output_units).upper() != "COUNTS"
+            ):
+                raise NativePassbandError("ADR-0077 StationXML sensitivity changed")
+            maximum_coefficient_error = max(
+                maximum_coefficient_error,
+                _validate_basis(
+                    frame.get("passband_basis"),
+                    (sensitivity_value, sensitivity_frequency),
+                ),
+            )
+            passband = legacy._object(frame.get("passband"), "passband summary")
+            legacy._require_exact_fields(
+                passband,
+                {"response_removed", "continuity", "validity"},
+                "passband summary",
+            )
+            continuity = legacy._object(
+                passband.get("continuity"), "passband continuity"
+            )
+            continuity_state = legacy._string(
+                continuity.get("state"), "passband continuity state"
+            )
+            if continuity_state == "reset":
+                legacy._require_exact_fields(
+                    continuity, {"state", "reasons"}, "passband reset"
+                )
+                if not legacy._array(continuity.get("reasons"), "reset reasons"):
+                    raise NativePassbandError("ADR-0077 reset has no reason")
+            elif continuity_state in {"first_observed", "continuous"}:
+                legacy._require_exact_fields(
+                    continuity, {"state"}, "passband continuity"
+                )
+            else:
+                raise NativePassbandError("ADR-0077 continuity state is unsupported")
+            if continuity_state != "continuous":
+                state = np.zeros((2, 2), dtype=np.float64)
+                resets += 1
+            scalar_reference = (
+                np.asarray(raw_counts, dtype=np.float64) / sensitivity_value
+            )
+            filtered_reference, state = signal.sosfilt(
+                sections, scalar_reference, zi=state
+            )
+            scalar_error = float(np.max(np.abs(scalar - scalar_reference)))
+            filtered_error = float(np.max(np.abs(filtered - filtered_reference)))
+            maximum_scalar_error = max(maximum_scalar_error, scalar_error)
+            maximum_filtered_error = max(maximum_filtered_error, filtered_error)
+            if not np.array_equal(scalar, scalar_reference):
+                raise NativePassbandError("ADR-0077 scalar normalization disagrees")
+            tolerance = OUTPUT_ABSOLUTE_TOLERANCE + OUTPUT_RELATIVE_TOLERANCE * np.abs(
+                filtered_reference
+            )
+            if np.any(np.abs(filtered - filtered_reference) > tolerance):
+                raise NativePassbandError("ADR-0077 causal filter output disagrees")
+            indices = _expand_comparison_ranges(frame, int(filtered.size))
+            comparison_production.extend(float(filtered[index]) for index in indices)
+            comparison_reference.extend(
+                float(filtered_reference[index]) for index in indices
+            )
+        if stream.get("valid_samples") != len(comparison_production):
+            raise NativePassbandError("ADR-0077 valid sample count changed")
+        if not comparison_reference:
+            raise NativePassbandError("ADR-0077 stream has no comparison samples")
+        production_array = np.asarray(comparison_production, dtype=np.float64)
+        reference_array = np.asarray(comparison_reference, dtype=np.float64)
+        repeats = math.ceil(SAMPLE_FLOOR / reference_array.size)
+        metric_production = np.tile(production_array, repeats)[:SAMPLE_FLOOR]
+        metric_reference = np.tile(reference_array, repeats)[:SAMPLE_FLOOR]
+        identity_metric = _metric(metric_production, metric_reference)
+        changed = metric_production.copy()
+        changed[100] += 1.0e-5
+        mutation_metric = _metric(changed, metric_reference)
+        if (
+            identity_metric.get("verdict") != "pass"
+            or mutation_metric.get("verdict") != "fail"
+        ):
+            raise NativePassbandError("ADR-0077 metric boundary changed")
+        final_state = json.dumps(
+            state.tolist(), separators=(",", ":"), allow_nan=False
+        ).encode()
+        stream_results[fdsn] = {
+            "physical_unit": ADR0077_PUBLIC_UNITS[fdsn],
+            "frames": len(frames),
+            "comparison_samples": len(comparison_reference),
+            "state_initializations_or_resets": resets,
+            "maximum_scalar_absolute_error": maximum_scalar_error,
+            "maximum_filtered_absolute_error": maximum_filtered_error,
+            "maximum_coefficient_absolute_error": maximum_coefficient_error,
+            "final_reference_state_sha256": legacy._sha256_bytes(final_state),
+            "identity_metric_verdict": identity_metric["verdict"],
+            "perturbed_metric_verdict": mutation_metric["verdict"],
+            "verdict": "pass",
+        }
+    if observed_streams != set(ADR0077_PUBLIC_UNITS):
+        raise NativePassbandError("ADR-0077 production stream set changed")
+    return {
+        "streams": stream_results,
+        "all_streams_pass": all(
+            stream.get("verdict") == "pass" for stream in stream_results.values()
+        ),
+    }
+
+
+def evaluate_adr0077_public_fixture(fixture_root: Path) -> JsonObject:
+    """Evaluate the composed Rust-to-Python ADR-0077 public fixture."""
+    manifest_sha256, manifest, files = _adr0077_bundle(fixture_root)
+    configuration_name = legacy._string(
+        manifest.get("configuration_file"), "configuration file"
+    )
+    receipt_name = legacy._string(manifest.get("receipt_file"), "receipt file")
+    plan_name = legacy._string(manifest.get("plan_file"), "plan file")
+    production_name = legacy._string(manifest.get("production_file"), "production file")
+    admitted_name = legacy._string(
+        manifest.get("admitted_samples_file"), "admitted samples file"
+    )
+    configuration = _adr0077_json(files, configuration_name, "configuration")
+    receipt = _adr0077_json(files, receipt_name, "receipt")
+    plan = _adr0077_json(files, plan_name, "plan")
+    production = _adr0077_json(files, production_name, "production")
+    admitted = _adr0077_json(files, admitted_name, "admitted samples")
+    records, stationxml, profile_summary = _adr0077_validate_admitted(admitted, files)
+    production_result = _adr0077_validate_production(
+        production,
+        plan,
+        configuration,
+        receipt,
+        files,
+        manifest,
+        records,
+        stationxml,
+    )
+    result: JsonObject = {
+        "schema_version": ADR0077_EVALUATION_SCHEMA,
+        "reference_identity": ADR0077_REFERENCE_IDENTITY,
+        "generator_identity": ADR0077_GENERATOR_IDENTITY,
+        "manifest_sha256": manifest_sha256,
+        "runtime": {
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "obspy": obspy.__version__,
+        },
+        "profiles": {
+            profile_id: {
+                "record_count": profile.get("record_count"),
+                "maximum_samples_in_one_record": profile.get(
+                    "maximum_samples_in_one_record"
+                ),
+                "multi_frame_record_present": profile.get("multi_frame_record_present"),
+                "official_libmseed_public_case": profile.get(
+                    "official_libmseed_public_case"
+                ),
+                "secondary_decoder_exact_samples": True,
+            }
+            for profile_id, profile in profile_summary["profiles"].items()
+        },
+        "streams": production_result["streams"],
+        "invariants": {
+            "manifest_and_every_file_hash": "pass",
+            "production_decoder_and_ObsPy_exact_samples": "pass",
+            "independent_StationXML_unit_and_sensitivity": "pass",
+            "typed_scalar_exact": "pass",
+            "causal_filter_and_reset_tolerance": "pass",
+            "metric_identity_and_perturbation": "pass",
+            "actual_Rust_production_artifact_consumed": True,
+            "private_or_provider_data": False,
+        },
+        "claim_limits": {
+            "natural_waveform_suitability": False,
+            "universal_miniseed_equivalence": False,
+            "response_removal": False,
+            "detector_or_picker_selection": False,
+            "captured_or_modeled_latency": False,
+            "warning_capability": False,
+            "operational_qualification": False,
+        },
+        "all_registered_public_invariants_pass": production_result["all_streams_pass"],
+    }
+    canonical = json.dumps(
+        result, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
+    result["deterministic_summary_sha256"] = hashlib.sha256(
+        ADR0077_RESULT_HASH_DOMAIN + canonical
+    ).hexdigest()
+    return result
+
+
 def _compare_stream(
     production_stream: JsonObject,
     references: dict[tuple[str, str], dict[tuple[str, int], ReferenceSample]],
@@ -2689,6 +3592,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--diagnostic-directory", required=True)
     parser.add_argument("--output", required=True)
     return parser
+
+
+def build_adr0077_public_fixture_parser() -> argparse.ArgumentParser:
+    """Build the no-clobber composed public-fixture command line."""
+    parser = argparse.ArgumentParser(
+        description="Evaluate the Rust-generated ADR-0077 typed reference fixture."
+    )
+    parser.add_argument("--fixture-root", required=True)
+    parser.add_argument("--output", required=True)
+    return parser
+
+
+def adr0077_public_fixture_main() -> int:
+    """Evaluate one public fixture and atomically retain its bounded result."""
+    args = build_adr0077_public_fixture_parser().parse_args()
+    try:
+        fixture_root = Path(args.fixture_root)
+        output = Path(args.output)
+        if not fixture_root.is_absolute() or not output.is_absolute():
+            raise NativePassbandError("ADR-0077 public fixture paths must be absolute")
+        if output.exists():
+            raise NativePassbandError("ADR-0077 public fixture result must be new")
+        result = evaluate_adr0077_public_fixture(fixture_root)
+        encoded = (
+            json.dumps(result, indent=2, sort_keys=True, allow_nan=False).encode()
+            + b"\n"
+        )
+        legacy._atomic_write_new(output, encoded)
+    except (OSError, ValueError, NativePassbandError, legacy.StageTwoError) as error:
+        print(f"ADR-0077 public fixture evaluation failed: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _plan_main(spec: NativePassbandSpec) -> int:
