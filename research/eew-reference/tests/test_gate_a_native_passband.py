@@ -817,6 +817,7 @@ def test_adr0077_composed_fixture_passes_and_is_byte_deterministic(
     }
     assert set(result["profiles"]) == {"v2_steim2_big", "v2_int16_big"}
     assert result["profiles"]["v2_steim2_big"] == {
+        "record_length_bytes": 512,
         "record_count": 8,
         "maximum_samples_in_one_record": 200,
         "multi_frame_record_present": True,
@@ -824,6 +825,7 @@ def test_adr0077_composed_fixture_passes_and_is_byte_deterministic(
         "secondary_decoder_exact_samples": True,
     }
     assert result["profiles"]["v2_int16_big"] == {
+        "record_length_bytes": 512,
         "record_count": 8,
         "maximum_samples_in_one_record": 200,
         "multi_frame_record_present": False,
@@ -902,6 +904,7 @@ def test_adr0077_composed_fixture_passes_and_is_byte_deterministic(
         "record_owner",
         "record_timestamp",
         "profile_identity",
+        "profile_record_length",
         "profile_decoder",
         "owner_sample",
         "production_field",
@@ -954,6 +957,7 @@ def test_adr0077_composed_fixture_rejects_cross_boundary_mutations(
         "record_owner",
         "record_timestamp",
         "profile_identity",
+        "profile_record_length",
         "profile_decoder",
     }:
         admitted = json.loads(
@@ -969,6 +973,8 @@ def test_adr0077_composed_fixture_rejects_cross_boundary_mutations(
             record["expected_next_sample_time_unix_nanos"] += 1
         elif mutation == "profile_identity":
             record["profile_id"] = "unregistered"
+        elif mutation == "profile_record_length":
+            admitted["qualified_profiles"][0]["record_length_bytes"] = 1024
         else:
             admitted["qualified_profiles"][0]["secondary_decoder_required"] = "unlocked"
         _write_bound_adr0077_admitted(root, admitted)

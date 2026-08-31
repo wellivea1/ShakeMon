@@ -205,8 +205,9 @@ uv run --offline --locked --all-extras \
 ```
 
 The Rust generator exercises the actual typed production planner/exporter over
-project-authored StationXML plus miniSEED 2 Steim-2 big-endian multi-frame and
-INT16 big-endian records. Its manifest binds every input, the admitted integer
+project-authored StationXML plus 512-byte miniSEED 2 Steim-2 big-endian
+multi-frame and INT16 big-endian records. The exact framing now matches the
+cited EarthScope libmseed 3.5.4 differential cases. Its manifest binds every input, the admitted integer
 sample/time boundary, and the production artifact. The Python evaluator reads
 those exact raw records with locked ObsPy, fails on decoder warnings,
 independently parses StationXML sensitivity and units, recomputes the typed
