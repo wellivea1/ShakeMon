@@ -153,6 +153,12 @@ EXP0014_RESULT_SCHEMA: Final = (
 EXP0014_EVALUATOR_IDENTITY: Final = (
     "eew-reference/exp0014-qualified-admitted-sample-typed-evaluation/1"
 )
+EXP0014_DIAGNOSTIC_SCHEMA: Final = (
+    "eew.exp0014-qualified-admitted-sample-typed-diagnostic/1"
+)
+EXP0014_DIAGNOSTIC_IDENTITY: Final = (
+    "eew-reference/exp0014-qualified-admitted-sample-typed-diagnostic/1"
+)
 EXP0014_REGISTRATION_SCHEMA: Final = (
     "eew.exp0014-qualified-admitted-sample-typed-reference-registration/1"
 )
@@ -1016,6 +1022,8 @@ def _validate_exp0014_registration(registration: JsonObject) -> None:
         or schemas.get("exporter_identity") != EXP0014_PRODUCTION_IDENTITY
         or schemas.get("evaluation_schema") != EXP0014_RESULT_SCHEMA
         or schemas.get("evaluator_identity") != EXP0014_EVALUATOR_IDENTITY
+        or schemas.get("diagnostic_schema") != EXP0014_DIAGNOSTIC_SCHEMA
+        or schemas.get("review_aid_schema") != EXP0014_SPEC.review_aid_schema
         or schemas.get("profile_preflight_schema") != EXP0014_PROFILE_PREFLIGHT_SCHEMA
         or schemas.get(
             "legacy_EXP_0008_through_EXP_0013_readers_and_terminal_evidence_preserved"
@@ -5908,7 +5916,7 @@ def _write_review_aids(
             legacy._integer(item["bytes"], "artifact bytes") for item in artifacts
         )
         temporary.rename(directory)
-        return {
+        result: JsonObject = {
             **selections,
             "artifact_schema_version": spec.review_aid_schema,
             "artifacts": artifacts,
@@ -5917,6 +5925,10 @@ def _write_review_aids(
             "all_artifacts_private": True,
             "partial_output_inspected": False,
         }
+        if spec is EXP0014_SPEC:
+            result["diagnostic_schema_version"] = EXP0014_DIAGNOSTIC_SCHEMA
+            result["diagnostic_identity"] = EXP0014_DIAGNOSTIC_IDENTITY
+        return result
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
