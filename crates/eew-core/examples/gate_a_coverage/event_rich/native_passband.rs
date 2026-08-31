@@ -1,4 +1,4 @@
-//! Frozen EXP-0012 native sensitivity/passband production exporter.
+//! Frozen native sensitivity/passband production exporters.
 //!
 //! The separately invoked Python planner fixes raw-record topology without
 //! waveform amplitudes. This exporter independently rebuilds that topology,
@@ -17,8 +17,8 @@ use std::{
 
 use eew_core::{
     AssembledComponentWindow, CausalPassbandAnalyzer, CausalPassbandConfig, ComponentAssembler,
-    ComponentAssemblyConfig, NormalizedWaveformRecord, PhysicalSampleState, WaveformHealthAnalyzer,
-    WaveformHealthConfig,
+    ComponentAssemblyConfig, NormalizedWaveformRecord, PhysicalSampleState, PhysicalUnit,
+    WaveformHealthAnalyzer, WaveformHealthConfig,
 };
 use eew_domain::{ContentHash, MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::TimingPrecisionBasis;
@@ -40,6 +40,13 @@ pub(super) const EXPORT_SCHEMA: &str = "eew.exp0012-native-passband-production/2
 pub(super) const EXPORTER_IDENTITY: &str = "eew-core/exp0012-native-passband-production-export/2";
 pub(super) const REGISTRATION_SHA256: &str =
     "1b9540bfeebc9e95e2ceae7e6fbd3a15dd6f901378a6579034884585df42caf5";
+pub(super) const EXP0013_PLAN_SCHEMA: &str = "eew.exp0013-typed-native-passband-plan/1";
+pub(super) const EXP0013_PLAN_IDENTITY: &str = "eew-reference/exp0013-typed-native-passband-plan/1";
+pub(super) const EXP0013_EXPORT_SCHEMA: &str = "eew.exp0013-typed-native-passband-production/1";
+pub(super) const EXP0013_EXPORTER_IDENTITY: &str =
+    "eew-core/exp0013-typed-native-passband-production-export/1";
+pub(super) const EXP0013_REGISTRATION_SHA256: &str =
+    "32af6644bf1484ffdd186118d63f03d3d80457bd67fbdf6225a0a800219e0d11";
 const EVIDENCE_CLASS: &str = "historical_scientific_replay_without_latency_claim";
 const NATIVE_SAMPLE_RATE_HZ: u32 = 100;
 const NATIVE_PERIOD_NANOS: i64 = 10_000_000;
@@ -49,6 +56,160 @@ pub(super) const MAX_EXPORT_BYTES: usize = 128 * 1_048_576;
 const RECORD_ROWS_HASH_DOMAIN: &[u8] = b"eew-exp0012-native-passband-record-rows-v1\0";
 const PLAN_SUMMARY_HASH_DOMAIN: &[u8] = b"eew-exp0012-native-passband-plan-summary-v1\0";
 const EXPORT_SUMMARY_HASH_DOMAIN: &[u8] = b"eew-exp0012-native-passband-production-v2\0";
+const EXP0013_RECORD_ROWS_HASH_DOMAIN: &[u8] =
+    b"eew-exp0013-typed-native-passband-record-rows-v1\0";
+const EXP0013_PLAN_SUMMARY_HASH_DOMAIN: &[u8] =
+    b"eew-exp0013-typed-native-passband-plan-summary-v1\0";
+const EXP0013_EXPORT_SUMMARY_HASH_DOMAIN: &[u8] =
+    b"eew-exp0013-typed-native-passband-production-v1\0";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RegistrationField {
+    Exp0012,
+    Exp0013,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NativePassbandSpec {
+    experiment_id: &'static str,
+    output_environment: &'static str,
+    plan_schema: &'static str,
+    planner_identity: &'static str,
+    export_schema: &'static str,
+    exporter_identity: &'static str,
+    registration_sha256: &'static str,
+    registration_field: RegistrationField,
+    record_rows_hash_domain: &'static [u8],
+    plan_summary_hash_domain: &'static [u8],
+    export_summary_hash_domain: &'static [u8],
+    qualification: &'static str,
+}
+
+const EXP0012_SPEC: NativePassbandSpec = NativePassbandSpec {
+    experiment_id: "EXP-0012",
+    output_environment: "EEW_GATE_A_EXP0012_PRODUCTION_PATH",
+    plan_schema: PLAN_SCHEMA,
+    planner_identity: PLAN_IDENTITY,
+    export_schema: EXPORT_SCHEMA,
+    exporter_identity: EXPORTER_IDENTITY,
+    registration_sha256: REGISTRATION_SHA256,
+    registration_field: RegistrationField::Exp0012,
+    record_rows_hash_domain: RECORD_ROWS_HASH_DOMAIN,
+    plan_summary_hash_domain: PLAN_SUMMARY_HASH_DOMAIN,
+    export_summary_hash_domain: EXPORT_SUMMARY_HASH_DOMAIN,
+    qualification: concat!(
+        "private EXP-0012 native sensitivity/passband production values for one ",
+        "registered offline comparison; not response removal, detector accuracy, ",
+        "latency, warning, or qualification"
+    ),
+};
+
+const EXP0013_SPEC: NativePassbandSpec = NativePassbandSpec {
+    experiment_id: "EXP-0013",
+    output_environment: "EEW_GATE_A_EXP0013_PRODUCTION_PATH",
+    plan_schema: EXP0013_PLAN_SCHEMA,
+    planner_identity: EXP0013_PLAN_IDENTITY,
+    export_schema: EXP0013_EXPORT_SCHEMA,
+    exporter_identity: EXP0013_EXPORTER_IDENTITY,
+    registration_sha256: EXP0013_REGISTRATION_SHA256,
+    registration_field: RegistrationField::Exp0013,
+    record_rows_hash_domain: EXP0013_RECORD_ROWS_HASH_DOMAIN,
+    plan_summary_hash_domain: EXP0013_PLAN_SUMMARY_HASH_DOMAIN,
+    export_summary_hash_domain: EXP0013_EXPORT_SUMMARY_HASH_DOMAIN,
+    qualification: concat!(
+        "private EXP-0013 typed native sensitivity/passband production values for one ",
+        "registered offline comparison; not acceleration/velocity equivalence, response ",
+        "removal, detector accuracy, latency, warning, or qualification"
+    ),
+};
+
+impl NativePassbandSpec {
+    fn expected_unit(self, fdsn: &str) -> Option<PhysicalUnit> {
+        match (self.registration_field, fdsn) {
+            (
+                RegistrationField::Exp0012,
+                "CI.GSC.--.HNZ" | "CI.PASC.00.HHZ" | "CI.AAA.--.HNZ" | "CI.BBB.00.HHZ",
+            ) => Some(PhysicalUnit::MetresPerSecond),
+            (RegistrationField::Exp0013, "CI.GSC.--.HNZ" | "CI.AAA.--.HNZ") => {
+                Some(PhysicalUnit::MetresPerSecondSquared)
+            }
+            (RegistrationField::Exp0013, "CI.PASC.00.HHZ" | "CI.BBB.00.HHZ") => {
+                Some(PhysicalUnit::MetresPerSecond)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn registration_fields(spec: NativePassbandSpec, value: &str) -> (Option<String>, Option<String>) {
+    match spec.registration_field {
+        RegistrationField::Exp0012 => (Some(value.to_owned()), None),
+        RegistrationField::Exp0013 => (None, Some(value.to_owned())),
+    }
+}
+
+fn physical_unit_contract(
+    spec: NativePassbandSpec,
+    streams: impl Iterator<Item = String>,
+) -> Result<Option<BTreeMap<String, String>>, Box<dyn Error>> {
+    if spec.registration_field == RegistrationField::Exp0012 {
+        return Ok(None);
+    }
+    let mut units = BTreeMap::new();
+    for fdsn in streams {
+        let unit = spec.expected_unit(&fdsn).ok_or_else(|| {
+            format!(
+                "{} plan contains an unregistered physical-unit stream {fdsn}",
+                spec.experiment_id
+            )
+        })?;
+        units.insert(fdsn, unit.stationxml_symbol().to_owned());
+    }
+    Ok(Some(units))
+}
+
+fn plan_summary_hash(
+    spec: NativePassbandSpec,
+    registration_sha256: &str,
+    configuration_sha256: &str,
+    receipt_sha256: &str,
+    record_rows_sha256: &str,
+    candidate_valid_samples_by_stream: &BTreeMap<String, u64>,
+    physical_unit_by_stream: &Option<BTreeMap<String, String>>,
+) -> Result<String, Box<dyn Error>> {
+    match spec.registration_field {
+        RegistrationField::Exp0012 => domain_hash(
+            spec.plan_summary_hash_domain,
+            &(
+                registration_sha256,
+                configuration_sha256,
+                receipt_sha256,
+                record_rows_sha256,
+                candidate_valid_samples_by_stream,
+            ),
+        ),
+        RegistrationField::Exp0013 => domain_hash(
+            spec.plan_summary_hash_domain,
+            &(
+                registration_sha256,
+                configuration_sha256,
+                receipt_sha256,
+                record_rows_sha256,
+                candidate_valid_samples_by_stream,
+                physical_unit_by_stream
+                    .as_ref()
+                    .ok_or("EXP-0013 plan is missing its physical-unit contract")?,
+            ),
+        ),
+    }
+}
+
+fn plan_registration_sha256(plan: &ComparablePlan, spec: NativePassbandSpec) -> Option<&str> {
+    match spec.registration_field {
+        RegistrationField::Exp0012 => plan.exp0012_registration_sha256.as_deref(),
+        RegistrationField::Exp0013 => plan.exp0013_registration_sha256.as_deref(),
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -92,12 +253,17 @@ struct ComparablePlan {
     schema_version: String,
     planner_identity: String,
     evidence_class: String,
-    exp0012_registration_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exp0012_registration_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exp0013_registration_sha256: Option<String>,
     configuration_sha256: String,
     receipt_sha256: String,
     record_rows: Vec<RecordPlanRow>,
     record_rows_sha256: String,
     candidate_valid_samples_by_stream: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    physical_unit_by_stream: Option<BTreeMap<String, String>>,
     waveform_amplitudes_used: bool,
     coalesced_trace_identity_used: bool,
     interpolation_used: bool,
@@ -176,6 +342,8 @@ struct NativePassbandFrame {
 struct NativePassbandStream {
     station_id: String,
     fdsn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    physical_unit: Option<&'static str>,
     frames: Vec<NativePassbandFrame>,
     valid_samples: u64,
 }
@@ -194,6 +362,10 @@ struct ClaimLimits {
     warning_time: bool,
     warning_capability: bool,
     operational_qualification: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acceleration_velocity_equivalence: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cross_unit_amplitude_comparison: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -202,7 +374,10 @@ struct ProductionCore {
     exporter_identity: &'static str,
     evidence_class: &'static str,
     qualification: &'static str,
-    exp0012_registration_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exp0012_registration_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exp0013_registration_sha256: Option<String>,
     configuration_sha256: String,
     plan_sha256: String,
     plan_record_rows_sha256: String,
@@ -228,41 +403,85 @@ struct ProductionExport {
 }
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
-    let configured_path = std::env::var_os("EEW_GATE_A_EXP0012_PRODUCTION_PATH")
+    export_with_spec(arguments, EXP0012_SPEC)
+}
+
+pub(super) fn export_exp0013(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    export_with_spec(arguments, EXP0013_SPEC)
+}
+
+fn export_with_spec(
+    arguments: impl Iterator<Item = String>,
+    spec: NativePassbandSpec,
+) -> Result<(), Box<dyn Error>> {
+    let configured_path = std::env::var_os(spec.output_environment)
         .map(PathBuf::from)
-        .ok_or("EEW_GATE_A_EXP0012_PRODUCTION_PATH is required")?;
-    require_fresh_output_path(&configured_path)?;
-    let json = build_export(arguments)?;
+        .ok_or_else(|| format!("{} is required", spec.output_environment))?;
+    require_fresh_output_path(&configured_path, spec)?;
+    let json = build_export_with_spec(arguments, spec)?;
     write_result_to_path(&configured_path, &json)
 }
 
-fn require_fresh_output_path(path: &Path) -> Result<(), Box<dyn Error>> {
+fn require_fresh_output_path(path: &Path, spec: NativePassbandSpec) -> Result<(), Box<dyn Error>> {
     if !path.is_absolute() || path.exists() {
-        return Err("EXP-0012 production output must be a new absolute path".into());
+        return Err(format!(
+            "{} production output must be a new absolute path",
+            spec.experiment_id
+        )
+        .into());
     }
     let parent = path
         .parent()
-        .ok_or("EXP-0012 production output has no parent")?
+        .ok_or_else(|| format!("{} production output has no parent", spec.experiment_id))?
         .canonicalize()?;
     if !parent.is_dir() || find_repository_root(&parent).is_some() {
-        return Err("EXP-0012 production parent must be an outside-Git directory".into());
+        return Err(format!(
+            "{} production parent must be an outside-Git directory",
+            spec.experiment_id
+        )
+        .into());
     }
     if fs::read_dir(&parent)?.next().transpose()?.is_some() {
-        return Err("EXP-0012 production parent must be freshly empty".into());
+        return Err(format!(
+            "{} production parent must be freshly empty",
+            spec.experiment_id
+        )
+        .into());
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn build_export(
     arguments: impl Iterator<Item = String>,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_export_with_spec(arguments, EXP0012_SPEC)
+}
+
+#[cfg(test)]
+pub(super) fn build_exp0013_export(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_export_with_spec(arguments, EXP0013_SPEC)
+}
+
+fn build_export_with_spec(
+    arguments: impl Iterator<Item = String>,
+    spec: NativePassbandSpec,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
     if fields.len() != 7 {
-        return Err(usage().into());
+        return Err(usage(spec).into());
     }
     let root = PathBuf::from(&fields[0]).canonicalize()?;
     if !root.is_dir() || find_repository_root(&root).is_some() {
-        return Err("EXP-0012 object root must be an outside-Git directory".into());
+        return Err(format!(
+            "{} object root must be an outside-Git directory",
+            spec.experiment_id
+        )
+        .into());
     }
     let receipt_path = PathBuf::from(&fields[1]);
     let configuration_path = PathBuf::from(&fields[2]);
@@ -270,7 +489,7 @@ pub(super) fn build_export(
     let plan_path = PathBuf::from(&fields[4]);
     let expected_plan_sha256 = &fields[5];
     let registration_sha256 = &fields[6];
-    require_registration_hash(registration_sha256)?;
+    require_registration_hash(registration_sha256, spec)?;
 
     let (configuration, configuration_sha256) =
         load_configuration(&configuration_path, expected_configuration_sha256)?;
@@ -284,20 +503,21 @@ pub(super) fn build_export(
         registration_sha256,
         &configuration,
         &configuration_sha256,
+        spec,
     )?;
-    validate_plan_observations(&plan, &rows, &candidate_valid_samples_by_stream)?;
-    let streams = process_prepared(prepared, &candidate_valid_samples_by_stream)?;
+    validate_plan_observations(&plan, &rows, &candidate_valid_samples_by_stream, spec)?;
+    let streams = process_prepared(prepared, &candidate_valid_samples_by_stream, spec)?;
+
+    let (exp0012_registration_sha256, exp0013_registration_sha256) =
+        registration_fields(spec, registration_sha256);
 
     let core = ProductionCore {
-        schema_version: EXPORT_SCHEMA,
-        exporter_identity: EXPORTER_IDENTITY,
+        schema_version: spec.export_schema,
+        exporter_identity: spec.exporter_identity,
         evidence_class: EVIDENCE_CLASS,
-        qualification: concat!(
-            "private EXP-0012 native sensitivity/passband production values for one ",
-            "registered offline comparison; not response removal, detector accuracy, ",
-            "latency, warning, or qualification"
-        ),
-        exp0012_registration_sha256: registration_sha256.clone(),
+        qualification: spec.qualification,
+        exp0012_registration_sha256,
+        exp0013_registration_sha256,
         configuration_sha256,
         plan_sha256: expected_plan_sha256.clone(),
         plan_record_rows_sha256: plan.record_rows_sha256,
@@ -335,9 +555,15 @@ pub(super) fn build_export(
             warning_time: false,
             warning_capability: false,
             operational_qualification: false,
+            acceleration_velocity_equivalence: (spec.registration_field
+                == RegistrationField::Exp0013)
+                .then_some(false),
+            cross_unit_amplitude_comparison: (spec.registration_field
+                == RegistrationField::Exp0013)
+                .then_some(false),
         },
     };
-    let deterministic_summary_sha256 = domain_hash(EXPORT_SUMMARY_HASH_DOMAIN, &core)?;
+    let deterministic_summary_sha256 = domain_hash(spec.export_summary_hash_domain, &core)?;
     let mut json = serde_json::to_vec(&ProductionExport {
         core,
         deterministic_summary_sha256,
@@ -345,7 +571,8 @@ pub(super) fn build_export(
     json.push(b'\n');
     if json.len() > MAX_EXPORT_BYTES {
         return Err(format!(
-            "EXP-0012 production export is {} bytes; maximum is {MAX_EXPORT_BYTES}",
+            "{} production export is {} bytes; maximum is {MAX_EXPORT_BYTES}",
+            spec.experiment_id,
             json.len()
         )
         .into());
@@ -356,6 +583,21 @@ pub(super) fn build_export(
 #[cfg(test)]
 pub(super) fn build_project_authored_test_plan(
     arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_project_authored_test_plan_with_spec(arguments, EXP0012_SPEC)
+}
+
+#[cfg(test)]
+pub(super) fn build_exp0013_project_authored_test_plan(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    build_project_authored_test_plan_with_spec(arguments, EXP0013_SPEC)
+}
+
+#[cfg(test)]
+fn build_project_authored_test_plan_with_spec(
+    arguments: impl Iterator<Item = String>,
+    spec: NativePassbandSpec,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
     if fields.len() != 4 {
@@ -370,27 +612,32 @@ pub(super) fn build_project_authored_test_plan(
     let (_, rows) = prepare_inputs(&root, &receipt, &configuration)?;
     let candidate_valid_samples_by_stream =
         candidate_counts_from_rows(&rows, &configuration.intervals)?;
-    let record_rows_sha256 = record_rows_hash(&rows)?;
-    let deterministic_summary_sha256 = domain_hash(
-        PLAN_SUMMARY_HASH_DOMAIN,
-        &(
-            REGISTRATION_SHA256,
-            &configuration_sha256,
-            &configuration.corpus.acquisition_receipt_sha256,
-            &record_rows_sha256,
-            &candidate_valid_samples_by_stream,
-        ),
+    let record_rows_sha256 = record_rows_hash(&rows, spec)?;
+    let physical_unit_by_stream =
+        physical_unit_contract(spec, candidate_valid_samples_by_stream.keys().cloned())?;
+    let deterministic_summary_sha256 = plan_summary_hash(
+        spec,
+        spec.registration_sha256,
+        &configuration_sha256,
+        &configuration.corpus.acquisition_receipt_sha256,
+        &record_rows_sha256,
+        &candidate_valid_samples_by_stream,
+        &physical_unit_by_stream,
     )?;
+    let (exp0012_registration_sha256, exp0013_registration_sha256) =
+        registration_fields(spec, spec.registration_sha256);
     let plan = ComparablePlan {
-        schema_version: PLAN_SCHEMA.to_owned(),
-        planner_identity: PLAN_IDENTITY.to_owned(),
+        schema_version: spec.plan_schema.to_owned(),
+        planner_identity: spec.planner_identity.to_owned(),
         evidence_class: EVIDENCE_CLASS.to_owned(),
-        exp0012_registration_sha256: REGISTRATION_SHA256.to_owned(),
+        exp0012_registration_sha256,
+        exp0013_registration_sha256,
         configuration_sha256,
         receipt_sha256: configuration.corpus.acquisition_receipt_sha256,
         record_rows: rows,
         record_rows_sha256,
         candidate_valid_samples_by_stream,
+        physical_unit_by_stream,
         waveform_amplitudes_used: false,
         coalesced_trace_identity_used: false,
         interpolation_used: false,
@@ -623,20 +870,30 @@ fn read_plan(
     registration_sha256: &str,
     configuration: &EventRichConfiguration,
     configuration_sha256: &str,
+    spec: NativePassbandSpec,
 ) -> Result<ComparablePlan, Box<dyn Error>> {
     validate_sha256(expected_sha256)?;
     let canonical = path.canonicalize()?;
-    refuse_file_in_git_worktree(&canonical, "EXP-0012 value-free plan")?;
-    let bytes = read_bounded_file(&canonical, MAX_PLAN_BYTES, "EXP-0012 value-free plan")?;
+    let label = format!("{} value-free plan", spec.experiment_id);
+    refuse_file_in_git_worktree(&canonical, &label)?;
+    let bytes = read_bounded_file(&canonical, MAX_PLAN_BYTES, &label)?;
     validate_value_free_json(&bytes)?;
     if sha256_hex(&bytes) != expected_sha256 {
-        return Err("EXP-0012 plan hash disagrees with the bound hash".into());
+        return Err(format!(
+            "{} plan hash disagrees with the bound hash",
+            spec.experiment_id
+        )
+        .into());
     }
     let plan: ComparablePlan = serde_json::from_slice(&bytes)?;
-    if plan.schema_version != PLAN_SCHEMA
-        || plan.planner_identity != PLAN_IDENTITY
+    if plan.schema_version != spec.plan_schema
+        || plan.planner_identity != spec.planner_identity
         || plan.evidence_class != EVIDENCE_CLASS
-        || plan.exp0012_registration_sha256 != registration_sha256
+        || plan_registration_sha256(&plan, spec) != Some(registration_sha256)
+        || (spec.registration_field == RegistrationField::Exp0012
+            && plan.exp0013_registration_sha256.is_some())
+        || (spec.registration_field == RegistrationField::Exp0013
+            && plan.exp0012_registration_sha256.is_some())
         || plan.configuration_sha256 != configuration_sha256
         || plan.receipt_sha256 != configuration.corpus.acquisition_receipt_sha256
         || plan.waveform_amplitudes_used
@@ -646,22 +903,38 @@ fn read_plan(
         || plan.timestamp_relabeling_used
         || plan.outcome_selected_exclusion_used
     {
-        return Err("EXP-0012 value-free plan lineage or claim boundary disagrees".into());
+        return Err(format!(
+            "{} value-free plan lineage or claim boundary disagrees",
+            spec.experiment_id
+        )
+        .into());
     }
     validate_sha256(&plan.record_rows_sha256)?;
     validate_sha256(&plan.deterministic_summary_sha256)?;
-    let expected_summary = domain_hash(
-        PLAN_SUMMARY_HASH_DOMAIN,
-        &(
-            registration_sha256,
-            configuration_sha256,
-            &plan.receipt_sha256,
-            &plan.record_rows_sha256,
-            &plan.candidate_valid_samples_by_stream,
-        ),
+    let expected_units =
+        physical_unit_contract(spec, plan.candidate_valid_samples_by_stream.keys().cloned())?;
+    if plan.physical_unit_by_stream != expected_units {
+        return Err(format!(
+            "{} plan physical-unit contract disagrees",
+            spec.experiment_id
+        )
+        .into());
+    }
+    let expected_summary = plan_summary_hash(
+        spec,
+        registration_sha256,
+        configuration_sha256,
+        &plan.receipt_sha256,
+        &plan.record_rows_sha256,
+        &plan.candidate_valid_samples_by_stream,
+        &plan.physical_unit_by_stream,
     )?;
     if plan.deterministic_summary_sha256 != expected_summary {
-        return Err("EXP-0012 plan deterministic summary disagrees".into());
+        return Err(format!(
+            "{} plan deterministic summary disagrees",
+            spec.experiment_id
+        )
+        .into());
     }
     Ok(plan)
 }
@@ -670,15 +943,24 @@ fn validate_plan_observations(
     plan: &ComparablePlan,
     observed_rows: &[RecordPlanRow],
     observed_counts: &BTreeMap<String, u64>,
+    spec: NativePassbandSpec,
 ) -> Result<(), Box<dyn Error>> {
     if plan.record_rows != observed_rows
         || plan.candidate_valid_samples_by_stream != *observed_counts
     {
-        return Err("EXP-0012 plan disagrees with independently observed record topology".into());
+        return Err(format!(
+            "{} plan disagrees with independently observed record topology",
+            spec.experiment_id
+        )
+        .into());
     }
-    let observed_hash = record_rows_hash(observed_rows)?;
+    let observed_hash = record_rows_hash(observed_rows, spec)?;
     if plan.record_rows_sha256 != observed_hash {
-        return Err("EXP-0012 record-row hash disagrees with observed topology".into());
+        return Err(format!(
+            "{} record-row hash disagrees with observed topology",
+            spec.experiment_id
+        )
+        .into());
     }
     Ok(())
 }
@@ -686,6 +968,7 @@ fn validate_plan_observations(
 fn process_prepared(
     prepared: Vec<PreparedInterval>,
     expected_counts: &BTreeMap<String, u64>,
+    spec: NativePassbandSpec,
 ) -> Result<Vec<NativePassbandStream>, Box<dyn Error>> {
     let mut by_station = BTreeMap::<String, Vec<PreparedInterval>>::new();
     for item in prepared {
@@ -704,6 +987,9 @@ fn process_prepared(
         if intervals.iter().any(|item| item.fdsn != fdsn) {
             return Err("EXP-0012 station changed vertical stream identity".into());
         }
+        let expected_unit = spec
+            .expected_unit(&fdsn)
+            .ok_or_else(|| format!("{} has no unit contract for {fdsn}", spec.experiment_id))?;
         let mut assembler = ComponentAssembler::new(ComponentAssemblyConfig::new(
             0, 8_192, 8_192, 64, 8, 8, 16_384,
         )?);
@@ -734,6 +1020,7 @@ fn process_prepared(
                     &mut passband,
                     &mut frames,
                     &mut valid_samples,
+                    spec,
                 )?;
             }
             let emitted = assembler.finish()?;
@@ -744,6 +1031,7 @@ fn process_prepared(
                 &mut passband,
                 &mut frames,
                 &mut valid_samples,
+                spec,
             )?;
         }
         let expected = expected_counts
@@ -759,6 +1047,8 @@ fn process_prepared(
         streams.push(NativePassbandStream {
             station_id,
             fdsn,
+            physical_unit: (spec.registration_field == RegistrationField::Exp0013)
+                .then(|| expected_unit.stationxml_symbol()),
             frames,
             valid_samples,
         });
@@ -777,6 +1067,7 @@ fn append_processed_windows(
     passband: &mut CausalPassbandAnalyzer,
     destination: &mut Vec<NativePassbandFrame>,
     valid_samples: &mut u64,
+    spec: NativePassbandSpec,
 ) -> Result<(), Box<dyn Error>> {
     for window in windows {
         let component_summary = window.summary();
@@ -795,13 +1086,23 @@ fn append_processed_windows(
         let output = filtered.channels()[0]
             .filtered()
             .ok_or("EXP-0012 passband output is unavailable")?;
-        if output.unit() != eew_core::PhysicalUnit::MetresPerSecond
+        let expected_unit = spec.expected_unit(&prepared.fdsn).ok_or_else(|| {
+            format!(
+                "{} has no unit contract for {}",
+                spec.experiment_id, prepared.fdsn
+            )
+        })?;
+        if output.unit() != expected_unit
             || output.basis().response_removed
             || output.basis().lookahead_samples != 0
             || output.basis().config.high_pass_hz() != 0.5
             || output.basis().config.low_pass_hz() != 20.0
         {
-            return Err("EXP-0012 passband basis changed from the registration".into());
+            return Err(format!(
+                "{} passband basis changed from the registration",
+                spec.experiment_id
+            )
+            .into());
         }
         let owners = sample_owners(input, component_summary)?;
         if owners.len() != scalar_values.len() || owners.len() != output.values().len() {
@@ -1024,15 +1325,22 @@ fn compact_sample_index_ranges(
     Ok(ranges)
 }
 
-fn record_rows_hash(rows: &[RecordPlanRow]) -> Result<String, Box<dyn Error>> {
+fn record_rows_hash(
+    rows: &[RecordPlanRow],
+    spec: NativePassbandSpec,
+) -> Result<String, Box<dyn Error>> {
     let hash_rows = rows.iter().map(RecordPlanRow::hash_row).collect::<Vec<_>>();
-    domain_hash(RECORD_ROWS_HASH_DOMAIN, &hash_rows)
+    domain_hash(spec.record_rows_hash_domain, &hash_rows)
 }
 
-fn require_registration_hash(value: &str) -> Result<(), Box<dyn Error>> {
+fn require_registration_hash(value: &str, spec: NativePassbandSpec) -> Result<(), Box<dyn Error>> {
     validate_sha256(value)?;
-    if value != REGISTRATION_SHA256 {
-        return Err("EXP-0012 registration hash is not the frozen identity".into());
+    if value != spec.registration_sha256 {
+        return Err(format!(
+            "{} registration hash is not the frozen identity",
+            spec.experiment_id
+        )
+        .into());
     }
     Ok(())
 }
@@ -1163,13 +1471,16 @@ fn canonicalize_hashes(value: &mut serde_json::Value) -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-fn usage() -> &'static str {
-    concat!(
-        "usage: gate_a_coverage event-rich-exp0012-native-passband-export ",
-        "<private-object-root> <private-acquisition-receipt> ",
-        "<run-configuration-json> <run-configuration-sha256> ",
-        "<value-free-plan-json> <value-free-plan-sha256> ",
-        "<exp0012-registration-sha256>"
+fn usage(spec: NativePassbandSpec) -> String {
+    let subcommand = match spec.registration_field {
+        RegistrationField::Exp0012 => "event-rich-exp0012-native-passband-export",
+        RegistrationField::Exp0013 => "event-rich-exp0013-typed-native-passband-export",
+    };
+    format!(
+        "usage: gate_a_coverage {subcommand} <private-object-root> \
+         <private-acquisition-receipt> <run-configuration-json> \
+         <run-configuration-sha256> <value-free-plan-json> \
+         <value-free-plan-sha256> <registration-sha256>"
     )
 }
 
@@ -1193,18 +1504,30 @@ mod tests {
             segment_index: 0,
             segment_sample_offset: 0,
         };
-        let first = record_rows_hash(std::slice::from_ref(&row))?;
-        assert_eq!(first, record_rows_hash(std::slice::from_ref(&row))?);
-        let mut changed = row;
+        let first = record_rows_hash(std::slice::from_ref(&row), EXP0012_SPEC)?;
+        assert_eq!(
+            first,
+            record_rows_hash(std::slice::from_ref(&row), EXP0012_SPEC)?
+        );
+        let mut changed = row.clone();
         changed.segment_sample_offset = 1;
-        assert_ne!(first, record_rows_hash(&[changed])?);
+        assert_ne!(
+            first,
+            record_rows_hash(std::slice::from_ref(&changed), EXP0012_SPEC)?
+        );
+        assert_ne!(
+            first,
+            record_rows_hash(std::slice::from_ref(&row), EXP0013_SPEC)?
+        );
         Ok(())
     }
 
     #[test]
     fn claim_and_registration_boundaries_are_closed() {
-        assert!(require_registration_hash(REGISTRATION_SHA256).is_ok());
-        assert!(require_registration_hash(&"0".repeat(64)).is_err());
+        assert!(require_registration_hash(REGISTRATION_SHA256, EXP0012_SPEC).is_ok());
+        assert!(require_registration_hash(EXP0013_REGISTRATION_SHA256, EXP0013_SPEC).is_ok());
+        assert!(require_registration_hash(&"0".repeat(64), EXP0012_SPEC).is_err());
+        assert!(require_registration_hash(REGISTRATION_SHA256, EXP0013_SPEC).is_err());
         let claims = ClaimLimits {
             raw_provider_values_retained: false,
             derived_scalar_and_passband_values_retained: true,
@@ -1218,6 +1541,8 @@ mod tests {
             warning_time: false,
             warning_capability: false,
             operational_qualification: false,
+            acceleration_velocity_equivalence: None,
+            cross_unit_amplitude_comparison: None,
         };
         let value = serde_json::to_value(claims).expect("claim serialization");
         assert_eq!(value["response_removed"], false);
@@ -1228,9 +1553,9 @@ mod tests {
     fn production_parent_must_be_outside_git_fresh_and_empty() -> Result<(), Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
         let output = directory.path().join("production.json");
-        require_fresh_output_path(&output)?;
+        require_fresh_output_path(&output, EXP0012_SPEC)?;
         fs::write(directory.path().join("unexpected"), b"occupied")?;
-        assert!(require_fresh_output_path(&output).is_err());
+        assert!(require_fresh_output_path(&output, EXP0012_SPEC).is_err());
         Ok(())
     }
 

@@ -1,14 +1,168 @@
-"""Synthetic and mutation tests for the public EXP-0012 reference harness."""
+"""Synthetic and mutation tests for the public typed native-passband harness."""
 
 from __future__ import annotations
 
 import copy
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from eew_reference import gate_a_native_passband as native
+
+
+def _exp0013_registration() -> native.JsonObject:
+    return {
+        "schema_version": native.EXP0013_REGISTRATION_SCHEMA,
+        "experiment_id": "EXP-0013",
+        "status": native.EXP0013_REGISTRATION_STATUS,
+        "durable_decision": {
+            "id": "ADR-0076",
+            "sha256": native.EXP0013_ADR_SHA256,
+        },
+        "predecessor": {
+            "experiment_id": "EXP-0012",
+            "disposition": "terminal_insufficient_evidence_unit_contract_unsatisfied",
+            "attempt_report_sha256": native.EXP0013_ATTEMPT_REPORT_SHA256,
+            "production_artifact_created": False,
+            "natural_metrics_reached": False,
+            "same_experiment_retry_authorized": False,
+            "registration_correction_authorized": False,
+            "single_stream_narrowing_authorized": False,
+            "value_free_plan_or_partial_artifact_reuse_authorized": False,
+        },
+        "new_strategy": {
+            "identity": (
+                "typed-native-100hz-vertical-scalar-sensitivity-causal-passband/1"
+            ),
+            "stream_unit_contract": [
+                {
+                    "fdsn": "CI.GSC.--.HNZ",
+                    "stationxml_input_unit": "M/S**2",
+                    "stationxml_output_unit": "COUNTS",
+                    "typed_quantity": "acceleration",
+                },
+                {
+                    "fdsn": "CI.PASC.00.HHZ",
+                    "stationxml_input_unit": "M/S",
+                    "stationxml_output_unit": "COUNTS",
+                    "typed_quantity": "velocity",
+                },
+            ],
+            "same_unit_required_across_streams": False,
+            "implicit_unit_conversion": False,
+            "cross_unit_amplitude_pooling": False,
+            "shared_cross_unit_filter_or_normalization_state": False,
+            "both_registered_streams_must_pass": True,
+            "single_stream_or_single_instrument_pass_is_sufficient": False,
+        },
+        "public_pre_access_contract": {
+            "must_merge_and_pass_before_new_private_access": True,
+            "provider_data": False,
+            "fixture_path": (
+                "tests/fixtures/scipy-typed-native-passband/v1/"
+                "end_to_end_reference.json"
+            ),
+            "schema_version": "eew.scipy-typed-native-passband-contract/1",
+            "required_station_classes": [
+                "M/S**2_to_COUNTS_strong_motion_vertical",
+                "M/S_to_COUNTS_broadband_vertical",
+            ],
+            "claims_natural_waveform_suitability": False,
+            "claims_gate_a_or_c1_pass": False,
+        },
+        "data_and_splits": {
+            "receipt_sha256": native.RECEIPT_SHA256,
+            "run_configuration_sha256": native.CONFIGURATION_SHA256,
+            "days": list(native.REGISTERED_DAYS),
+            "streams": [
+                {"fdsn": "CI.GSC.--.HNZ", "typed_quantity": "acceleration"},
+                {"fdsn": "CI.PASC.00.HHZ", "typed_quantity": "velocity"},
+            ],
+            "new_provider_listing_request_download_substitution_or_expansion": False,
+            (
+                "prior_EXP_0012_plan_export_result_plot_or_partial_artifact_may_"
+                "be_opened_or_reused"
+            ): False,
+        },
+        "schemas_and_commands_to_implement": {
+            "plan_schema": native.EXP0013_PLAN_SCHEMA,
+            "planner_identity": native.EXP0013_PLAN_IDENTITY,
+            "production_schema": native.EXP0013_PRODUCTION_SCHEMA,
+            "exporter_identity": native.EXP0013_PRODUCTION_IDENTITY,
+            "evaluation_schema": native.EXP0013_RESULT_SCHEMA,
+            "evaluator_identity": native.EXP0013_EVALUATOR_IDENTITY,
+            "review_aid_schema": "eew.exp0013-typed-native-passband-review-aid/1",
+            "legacy_EXP_0012_reader_and_failure_evidence_preserved": True,
+        },
+        "production_representation": {
+            "sample_rate_hz": 100.0,
+            "high_pass": {"order": 2, "cutoff_hz": 0.5},
+            "low_pass": {"order": 2, "cutoff_hz": 20.0},
+            "warmup_samples": 150,
+            "lookahead_samples": 0,
+            "state_partition": (
+                "exact_stream_and_metadata_epoch_never_shared_between_units"
+            ),
+            "response_removed": False,
+            "mean_removal": False,
+            "time_or_frequency_taper": False,
+            "full_response_inverse": False,
+            "integration": False,
+            "differentiation": False,
+            "unit_coercion": False,
+            "resampling": False,
+            "interpolation": False,
+            "orientation": False,
+            "fitted_shift": False,
+            "timestamp_relabeling": False,
+            "component_fallback": False,
+        },
+        "frozen_metrics_and_tolerances": {
+            "natural_output_per_stream_same_unit_only": {
+                "reference_rms_floor": 1.0e-20,
+                "normalized_rmse_maximum": 1.0e-9,
+                "rms_ratio": [0.999999999, 1.000000001],
+                "absolute_peak_ratio": [0.999999999, 1.000000001],
+                "zero_lag_pearson_minimum": 0.999999999999,
+                "cross_correlation_lags": [-2, -1, 0, 1, 2],
+                "best_lag": 0,
+                "all_limits_required_for_both_streams": True,
+                "cross_unit_numerical_comparison": False,
+            }
+        },
+        "real_record_review": {
+            "selection_must_not_use_production_reference_disagreement": True,
+            "catalog_context": (
+                "all_three_predeclared_EXP_0008_event_intervals_at_both_stations"
+            ),
+            "instrument_and_unit_classes": (
+                "GSC_strong_motion_acceleration_and_PASC_broadband_velocity_"
+                "both_required"
+            ),
+            "continuity": (
+                "every_vertical_stream_reset_plus_its_first_post_warmup_"
+                "recovery_interval"
+            ),
+            "reviewer_blind_to_candidate_name": True,
+        },
+        "resource_and_execution_boundary": {
+            "maximum_total_private_artifact_bytes": 134_217_728,
+            "maximum_value_free_plan_bytes": 16_777_216,
+            "network_access_during_execution": False,
+            "fresh_verified_empty_no_clobber_parent_required": True,
+            "partial_output_inspection": False,
+            "value_free_planner_invocations_per_bound_attempt": 1,
+            "production_export_invocations_per_bound_attempt": 1,
+            "offline_evaluator_invocations_per_bound_attempt": 1,
+        },
+        "claim_limits": {
+            "acceleration_velocity_equivalence": False,
+            "cross_unit_amplitude_comparison": False,
+            "warning_capability": False,
+        },
+    }
 
 
 def _registration() -> native.JsonObject:
@@ -146,7 +300,9 @@ def _review_inputs() -> tuple[native.JsonObject, native.JsonObject]:
     )
 
 
-def _comparison(station_id: str, fdsn: str) -> native.StreamComparison:
+def _comparison(
+    station_id: str, fdsn: str, physical_unit: str = "M/S"
+) -> native.StreamComparison:
     values: list[np.ndarray[tuple[int], np.dtype[np.float64]]] = []
     timestamps: list[np.ndarray[tuple[int], np.dtype[np.int64]]] = []
     interval_ids: list[str] = []
@@ -187,6 +343,7 @@ def _comparison(station_id: str, fdsn: str) -> native.StreamComparison:
     return native.StreamComparison(
         station_id=station_id,
         fdsn=fdsn,
+        physical_unit=physical_unit,
         production=reference,
         reference=reference,
         scalar_production=scalar,
@@ -215,7 +372,7 @@ def test_registration_and_production_mutations_fail_closed() -> None:
     with pytest.raises(native.NativePassbandError, match="representation"):
         native.validate_registration(changed)
     plan = {"record_rows_sha256": "a" * 64}
-    production = {
+    production: native.JsonObject = {
         "schema_version": native.PRODUCTION_SCHEMA,
         "exporter_identity": native.PRODUCTION_IDENTITY,
         "evidence_class": native.EVIDENCE_CLASS,
@@ -266,6 +423,85 @@ def test_registration_and_production_mutations_fail_closed() -> None:
     with pytest.raises(native.NativePassbandError, match="representation"):
         native._validate_production(production, "b" * 64, "c" * 64, plan)
 
+    typed_production = copy.deepcopy(production)
+    typed_production["response_removed"] = False
+    typed_production["schema_version"] = native.EXP0013_PRODUCTION_SCHEMA
+    typed_production["exporter_identity"] = native.EXP0013_PRODUCTION_IDENTITY
+    typed_production.pop("exp0012_registration_sha256")
+    typed_production["exp0013_registration_sha256"] = native.EXP0013_REGISTRATION_SHA256
+    typed_production["claim_limits"]["acceleration_velocity_equivalence"] = False
+    typed_production["claim_limits"]["cross_unit_amplitude_comparison"] = False
+    native._validate_production(
+        typed_production, "b" * 64, "c" * 64, plan, native.EXP0013_SPEC
+    )
+    typed_production["claim_limits"].pop("cross_unit_amplitude_comparison")
+    with pytest.raises(RuntimeError, match="fields changed"):
+        native._validate_production(
+            typed_production, "b" * 64, "c" * 64, plan, native.EXP0013_SPEC
+        )
+
+
+def test_exp0013_registration_and_independent_unit_mutations_fail_closed() -> None:
+    registration = _exp0013_registration()
+    native.validate_registration(registration, native.EXP0013_SPEC)
+    wrong_unit = copy.deepcopy(registration)
+    wrong_unit["new_strategy"]["stream_unit_contract"][0]["stationxml_input_unit"] = (
+        "M/S"
+    )
+    with pytest.raises(native.NativePassbandError, match="unit boundary"):
+        native.validate_registration(wrong_unit, native.EXP0013_SPEC)
+    pooling = copy.deepcopy(registration)
+    pooling["new_strategy"]["cross_unit_amplitude_pooling"] = True
+    with pytest.raises(native.NativePassbandError, match="unit boundary"):
+        native.validate_registration(pooling, native.EXP0013_SPEC)
+
+    def inventory(input_unit: str, output_unit: str = "COUNTS") -> SimpleNamespace:
+        sensitivity = SimpleNamespace(
+            value=2000.0,
+            frequency=1.0,
+            input_units=input_unit,
+            output_units=output_unit,
+        )
+        return SimpleNamespace(
+            get_response=lambda _fdsn, _at: SimpleNamespace(
+                instrument_sensitivity=sensitivity
+            )
+        )
+
+    assert native._sensitivity(
+        inventory("M/S**2"),
+        "CI.GSC.--.HNZ",
+        0,
+        native.EXP0013_SPEC,
+    ) == (2000.0, 1.0, "M/S**2")
+    assert native._sensitivity(
+        inventory("M/S"),
+        "CI.PASC.00.HHZ",
+        0,
+        native.EXP0013_SPEC,
+    ) == (2000.0, 1.0, "M/S")
+    with pytest.raises(native.NativePassbandError, match="unsupported"):
+        native._sensitivity(
+            inventory("M/S"),
+            "CI.GSC.--.HNZ",
+            0,
+            native.EXP0013_SPEC,
+        )
+    with pytest.raises(native.NativePassbandError, match="unsupported"):
+        native._sensitivity(
+            inventory("M/S**2"),
+            "CI.PASC.00.HHZ",
+            0,
+            native.EXP0013_SPEC,
+        )
+    with pytest.raises(native.NativePassbandError, match="unsupported"):
+        native._sensitivity(
+            inventory("M/S**2", "V"),
+            "CI.GSC.--.HNZ",
+            0,
+            native.EXP0013_SPEC,
+        )
+
 
 def test_compact_owner_and_comparison_ranges_are_exact() -> None:
     frame: native.JsonObject = {
@@ -311,6 +547,7 @@ def test_plan_hash_candidate_boundary_and_natural_metrics_are_frozen() -> None:
     first = native._hash_rows([row])
     changed = {**row, "segment_sample_offset": 1}
     assert native._hash_rows([changed]) != first
+    assert native._hash_rows([row], native.EXP0013_SPEC) != first
     configuration = {
         "intervals": [
             {
@@ -344,6 +581,18 @@ def test_frozen_review_selection_covers_both_instruments_and_every_class() -> No
         assert station["noisy"]["interval_id"] == "quiet-b"
         assert len(station["all_predeclared_catalog_contexts"]) == 3
         assert len(station["continuity_resets"]) == 5
+    typed = {
+        "CI.GSC.--.HNZ": _comparison("GSC", "CI.GSC.--.HNZ", "M/S**2"),
+        "CI.PASC.00.HHZ": _comparison("PASC", "CI.PASC.00.HHZ", "M/S"),
+    }
+    typed_result = native._select_review_slices(
+        review, configuration, typed, native.EXP0013_SPEC
+    )
+    assert typed_result["selection_identity"] == (
+        "EXP-0013-frozen-typed-review-selection/1"
+    )
+    assert typed_result["by_station"]["GSC"]["physical_unit"] == "M/S**2"
+    assert typed_result["by_station"]["PASC"]["physical_unit"] == "M/S"
 
 
 def test_review_artifacts_are_no_clobber_atomic_and_budgeted(tmp_path: Path) -> None:
@@ -368,6 +617,19 @@ def test_review_artifacts_are_no_clobber_atomic_and_budgeted(tmp_path: Path) -> 
         and (complete / item["relative_file"]).is_file()
         for item in result["artifacts"]
     )
+    typed_complete = tmp_path / "typed-complete"
+    typed_result = native._write_review_aids(
+        typed_complete,
+        {"CI.GSC.--.HNZ": _comparison("GSC", "CI.GSC.--.HNZ", "M/S**2")},
+        review,
+        configuration,
+        64 * 1_048_576,
+        native.EXP0013_SPEC,
+    )
+    assert typed_result["artifact_schema_version"] == (
+        "eew.exp0013-typed-native-passband-review-aid/1"
+    )
+    assert {item["input_unit"] for item in typed_result["artifacts"]} == {"M/S**2"}
     parent = tmp_path / "fresh-parent"
     parent.mkdir()
     production = parent / "production.json"
