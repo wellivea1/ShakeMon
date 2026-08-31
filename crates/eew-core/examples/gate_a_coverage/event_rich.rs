@@ -5,6 +5,8 @@
 //! acquisition receipt. Neither the run result nor the evaluation result
 //! serializes a local path, StationXML body, miniSEED body, or sample value.
 
+#[path = "event_rich/native_passband.rs"]
+mod native_passband;
 #[path = "event_rich/stage_two.rs"]
 mod stage_two;
 
@@ -90,6 +92,12 @@ pub(super) fn export_exp0010_public_fixture(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     stage_two::export_public_record_fixture(arguments)
+}
+
+pub(super) fn export_exp0012_native_passband(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export(arguments)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -1809,7 +1817,11 @@ mod tests {
                 for (name, value) in fields {
                     if name.ends_with("_sha256") {
                         match value {
-                            serde_json::Value::String(text) => validate_sha256(text)?,
+                            serde_json::Value::String(text) => {
+                                validate_sha256(text).map_err(|error| {
+                                    format!("Stage-2 field {name} is invalid: {error}")
+                                })?
+                            }
                             serde_json::Value::Null => {}
                             _ => {
                                 return Err(format!(
@@ -2935,6 +2947,108 @@ mod tests {
                     .map(|(index, value)| if index == 5 { "0".repeat(64) } else { value })
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exp0012_native_passband_export_matches_its_value_free_plan_and_stays_narrow()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = synthetic_run_fixture()?;
+        let plan_arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            fixture.configuration_sha256.clone(),
+        ];
+        let plan =
+            native_passband::build_project_authored_test_plan(plan_arguments.clone().into_iter())?;
+        validate_value_free_json(&plan)?;
+        let plan_sha256 = sha256_hex(&plan);
+        let plan_path = fixture._directory.path().join("exp0012-plan.json");
+        fs::write(&plan_path, &plan)?;
+        let arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            fixture.configuration_sha256.clone(),
+            plan_path.display().to_string(),
+            plan_sha256.clone(),
+            native_passband::REGISTRATION_SHA256.to_owned(),
+        ];
+        let export = native_passband::build_export(arguments.clone().into_iter())?;
+        assert!(export.len() < native_passband::MAX_EXPORT_BYTES);
+        let value: serde_json::Value = serde_json::from_slice(&export)?;
+        assert_eq!(value["schema_version"], native_passband::EXPORT_SCHEMA);
+        assert_eq!(
+            value["exporter_identity"],
+            native_passband::EXPORTER_IDENTITY
+        );
+        assert_eq!(value["plan_sha256"], plan_sha256);
+        assert_eq!(value["response_removed"], false);
+        assert_eq!(value["resampled"], false);
+        assert_eq!(value["orientation_applied"], false);
+        assert_eq!(value["warmup_samples"], 150);
+        assert_eq!(value["lookahead_samples"], 0);
+        assert_eq!(value["claim_limits"]["raw_provider_values_retained"], false);
+        assert_eq!(value["claim_limits"]["detector_threshold_tuning"], false);
+        assert_eq!(value["claim_limits"]["warning_capability"], false);
+        let streams = value["streams"]
+            .as_array()
+            .ok_or("EXP-0012 streams are not an array")?;
+        assert_eq!(streams.len(), 2);
+        for stream in streams {
+            assert!(
+                stream["valid_samples"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
+            let frames = stream["frames"]
+                .as_array()
+                .ok_or("EXP-0012 frames are not an array")?;
+            assert!(!frames.is_empty());
+            for frame in frames {
+                let owners = frame["owners"]
+                    .as_array()
+                    .ok_or("EXP-0012 owners are not an array")?;
+                let scalar = frame["scalar_values"]
+                    .as_array()
+                    .ok_or("EXP-0012 scalar values are not an array")?;
+                let filtered = frame["filtered_values"]
+                    .as_array()
+                    .ok_or("EXP-0012 filtered values are not an array")?;
+                assert_eq!(owners.len(), scalar.len());
+                assert_eq!(owners.len(), filtered.len());
+                assert!(owners.iter().all(|owner| {
+                    owner["record_sha256"]
+                        .as_str()
+                        .is_some_and(|hash| hash.len() == 64)
+                        && owner["source_timestamp_utc"].as_i64().is_some()
+                }));
+                assert_eq!(frame["passband_basis"]["response_removed"], false);
+                assert_eq!(frame["passband_basis"]["causal"], true);
+                assert_eq!(frame["passband_basis"]["lookahead_samples"], 0);
+            }
+        }
+        assert_stage_two_hash_contract(&value)?;
+        assert_stage_two_utc_contract(&value)?;
+
+        let mut changed: serde_json::Value = serde_json::from_slice(&plan)?;
+        changed["record_rows"][0]["sample_count"] = serde_json::json!(1);
+        let mut changed_bytes = serde_json::to_vec_pretty(&changed)?;
+        changed_bytes.push(b'\n');
+        let changed_path = fixture._directory.path().join("changed-plan.json");
+        fs::write(&changed_path, &changed_bytes)?;
+        let mut changed_arguments = arguments;
+        changed_arguments[4] = changed_path.display().to_string();
+        changed_arguments[5] = sha256_hex(&changed_bytes);
+        assert!(native_passband::build_export(changed_arguments.into_iter()).is_err());
+
+        let mut wrong_registration = plan_arguments;
+        wrong_registration.push("unused".to_owned());
+        assert!(
+            native_passband::build_project_authored_test_plan(wrong_registration.into_iter())
+                .is_err()
         );
         Ok(())
     }

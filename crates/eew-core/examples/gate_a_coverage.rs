@@ -67,6 +67,21 @@
 //! `EEW_GATE_A_STAGE_2_PRODUCTION_PATH` must name a new absolute file outside
 //! every Git worktree. Unlike Stage 1, this private artifact contains derived
 //! production values. It is capped at 256 MiB and is never publishable.
+//!
+//! EXP-0012 uses its separately frozen value-free record plan and the native
+//! sensitivity/passband production seam:
+//!
+//! ```text
+//! cargo run --locked --release -p eew-core --example gate_a_coverage -- \
+//!   event-rich-exp0012-native-passband-export <private-object-root> \
+//!   <private-acquisition-receipt> <run-configuration-json> \
+//!   <run-configuration-sha256> <value-free-plan-json> \
+//!   <value-free-plan-sha256> <exp0012-registration-sha256>
+//! ```
+//!
+//! `EEW_GATE_A_EXP0012_PRODUCTION_PATH` must name a new absolute file outside
+//! every Git worktree. The command retains derived scalar/passband values and
+//! exact raw-record/source-sample owners, but no provider raw sample values.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -313,6 +328,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0010-public-fixture") => {
             event_rich::export_exp0010_public_fixture(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0012-native-passband-export") => {
+            event_rich::export_exp0012_native_passband(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }
