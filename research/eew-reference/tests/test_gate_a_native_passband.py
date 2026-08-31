@@ -393,6 +393,8 @@ def _exp0014_registration() -> native.JsonObject:
             "exporter_identity": native.EXP0014_PRODUCTION_IDENTITY,
             "evaluation_schema": native.EXP0014_RESULT_SCHEMA,
             "evaluator_identity": native.EXP0014_EVALUATOR_IDENTITY,
+            "diagnostic_schema": native.EXP0014_DIAGNOSTIC_SCHEMA,
+            "review_aid_schema": native.EXP0014_SPEC.review_aid_schema,
             "profile_preflight_schema": native.EXP0014_PROFILE_PREFLIGHT_SCHEMA,
             (
                 "legacy_EXP_0008_through_EXP_0013_readers_and_terminal_"
@@ -1369,6 +1371,14 @@ def test_exp0014_production_separates_reference_input_and_candidate_values(
         "full_private_raw_decode_count": 1,
     }
     assert result["stage_two_numerical_verdict"] == "insufficient_evidence"
+    assert (
+        result["review_selection"]["diagnostic_schema_version"]
+        == native.EXP0014_DIAGNOSTIC_SCHEMA
+    )
+    assert (
+        result["review_selection"]["diagnostic_identity"]
+        == native.EXP0014_DIAGNOSTIC_IDENTITY
+    )
     assert evaluation_order == [
         "admitted-integers.json",
         "reference-frozen",
