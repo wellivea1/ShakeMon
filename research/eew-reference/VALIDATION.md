@@ -484,6 +484,35 @@ returned its required nonzero continuation status with exactly 20 implemented,
 These are local Windows maintainer results; hosted and independent-platform
 execution remain separate evidence.
 
+### 3.10 EXP-0012 native sensitivity/passband public harness
+
+The EXP-0012 harness is public-only implementation evidence created before any
+new private waveform access. The value-free planner freezes exact record,
+segment, source-sample, timing-precision, and candidate-count topology from
+bounded headers. Production schema 2 replaces repeated per-sample owner objects
+with exact contiguous owner and comparison runs, retains zero-valid warmup and
+reset frames, and continues to omit raw provider values. The independent
+evaluator expands and verifies every run, decodes the same records with ObsPy,
+uses the exact StationXML sensitivity, and applies SciPy's registered
+second-order 0.5 Hz high-pass followed by second-order 20 Hz low-pass at native
+100 Hz with 150-sample warmup and zero lookahead.
+
+Project-authored tests cover registration and production mutation refusal,
+compact run ordering and coverage, value-free row hashing, exact warmup and
+interval boundaries, pass/fail/insufficient numerical outcomes, both required
+instrument classes, lowest/highest reference-only RMS selection, all three
+catalog contexts, every reset/recovery selection, candidate-name-blinded plot
+metadata, no-clobber behavior, artifact-budget refusal, and atomic diagnostic
+cleanup. The accepted EXP-0012 registration and inherited three-context review
+criteria validate against the implemented schemas without reading provider
+waveform values.
+
+Review artifacts and every derived value remain private outside Git. The
+implementation supplies registered synthetic/fault-injection and component
+evidence only. It does not establish a natural-record result, full response
+removal, broadband physical accuracy, detector or picker performance, latency,
+warning capability, protected comparison, or operational qualification.
+
 ## 4. Known limitations and what was not verified
 
 * **The viewer was not executed in a browser during this validation.** The

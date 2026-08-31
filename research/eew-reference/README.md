@@ -38,6 +38,7 @@ DO NOT USE FOR PROTECTIVE ACTION
 | `gate_a_contract_audit` | ADR-0050 public-only production/finalized-reference stage-contract audit |
 | `gate_a_target_reference` | EXP-0011 hash-bound raw-record comparator with one bounded combined-transfer oracle |
 | `gate_a_target_reference_audit` | EXP-0011 public synthetic and Rust-lineage contract audit |
+| `gate_a_native_passband` | EXP-0012 value-free planner and native sensitivity/passband comparator |
 
 ## Usage
 
@@ -64,6 +65,8 @@ uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-reference-f
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-contract-audit --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-target-reference --help
 uv run --offline --locked --extra gate-a-stage-two eew-gate-a-record-target-reference-audit --help
+uv run --offline --locked --extra gate-a-stage-two eew-exp0012-native-passband-plan --help
+uv run --offline --locked --extra gate-a-stage-two eew-exp0012-native-passband-evaluate --help
 ```
 
 Both commands accept only absolute, hash-bound inputs. Provider objects, the
@@ -150,6 +153,27 @@ or operational claim.
 
 Numerical success still leaves physical review pending and does not authorize
 detector selection, latency, warning-time, or operational claims.
+
+EXP-0012 is a new, narrower detector-input strategy rather than another
+interpretation of the failed full-response lineages. Its planner reads bounded
+miniSEED headers and hashes but no amplitudes, then freezes exact record,
+segment, and candidate-sample topology. The Rust exporter independently runs
+the production miniSEED, StationXML scalar-sensitivity, component, health, and
+causal 0.5-20 Hz passband seams. Production schema 2 compactly retains exact
+owner and comparison runs, including zero-valid warmup/reset frames, while
+omitting raw provider values. The evaluator independently decodes each raw
+record with ObsPy, applies the exact StationXML sensitivity and SciPy causal
+sections, and checks both registered 100 Hz vertical streams.
+
+The evaluator also creates the frozen private review selection atomically:
+lowest/highest five-percent-trimmed reference-output RMS minutes outside the
+three catalog contexts, all three predeclared contexts at both stations, and
+every reset through its first post-warmup recovery. Review plots are blinded to
+the candidate name and remain private, hash-bound, no-clobber, and inside the
+combined 128 MiB cap. Even numerical success remains insufficient pending human
+impulsive/emergent morphology review. Nothing here claims full response
+removal, broadband physical velocity, detector accuracy, latency, warning
+capability, protected comparison, or operational qualification.
 
 ## Gates
 

@@ -1,0 +1,2198 @@
+"""Frozen EXP-0012 native sensitivity/passband planner and evaluator.
+
+The planner reads only bounded object bytes, exact miniSEED headers, hashes, and
+StationXML/configuration identity. It emits a value-free record/segment plan
+before the Rust exporter may run. The evaluator later re-verifies that plan,
+decodes the same exact raw records independently with ObsPy/libmseed, applies
+the registered scalar sensitivity and SciPy causal passband, and compares only
+the exact source-owned samples selected before production values are opened.
+
+Neither command is a production runtime or evidence of detector accuracy,
+latency, warning capability, or operational qualification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import platform
+import shutil
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+import numpy as np
+import numpy.typing as npt
+import obspy  # type: ignore[import-untyped]
+import scipy  # type: ignore[import-untyped]
+from obspy import UTCDateTime, read_inventory
+from obspy.core.inventory import Inventory  # type: ignore[import-untyped]
+from scipy import signal
+
+from . import gate_a_record_reference as record
+from . import gate_a_stage_two as legacy
+
+JsonObject = dict[str, Any]
+FloatArray = npt.NDArray[np.float64]
+
+PLAN_SCHEMA: Final = "eew.exp0012-native-passband-plan/1"
+PLAN_IDENTITY: Final = "eew-reference/exp0012-native-passband-plan/1"
+PRODUCTION_SCHEMA: Final = "eew.exp0012-native-passband-production/2"
+PRODUCTION_IDENTITY: Final = "eew-core/exp0012-native-passband-production-export/2"
+RESULT_SCHEMA: Final = "eew.exp0012-native-passband-evaluation/1"
+EVALUATOR_IDENTITY: Final = "eew-reference/exp0012-native-passband-evaluation/1"
+REGISTRATION_SCHEMA: Final = "eew.exp0012-native-sensitivity-passband-registration/1"
+REGISTRATION_STATUS: Final = (
+    "registered_after_public_contract_before_private_access_or_"
+    "natural_harness_implementation"
+)
+REGISTRATION_SHA256: Final = (
+    "1b9540bfeebc9e95e2ceae7e6fbd3a15dd6f901378a6579034884585df42caf5"
+)
+REVIEW_CRITERIA_SHA256: Final = (
+    "3bf06360566b723ab6a5c6c57451b25338c02c68b4c7887cdac7ad7708908a59"
+)
+RECEIPT_SHA256: Final = (
+    "8322683c85aacc2711308d1e5b23e0e3cfa9ab43148f0264b0276bbdede89185"
+)
+CONFIGURATION_SHA256: Final = (
+    "6edd782110e7a11f3ea6b54f84838f897eb4cd6ce3f91bf61399824d886687cd"
+)
+ADR_SHA256: Final = "d46bd9bac022d408b7bc0d99ac24c1b0c2e74158065a5432219e48b9a2dbc186"
+EVIDENCE_CLASS: Final = "historical_scientific_replay_without_latency_claim"
+RECORD_ROWS_HASH_DOMAIN: Final = b"eew-exp0012-native-passband-record-rows-v1\0"
+PLAN_SUMMARY_HASH_DOMAIN: Final = b"eew-exp0012-native-passband-plan-summary-v1\0"
+RESULT_HASH_DOMAIN: Final = b"eew-exp0012-native-passband-evaluation-v1\0"
+SAMPLE_RATE_HZ: Final = 100.0
+SAMPLE_PERIOD_NANOS: Final = 10_000_000
+REVIEW_WINDOW_NANOS: Final = 60_000_000_000
+REVIEW_WINDOW_SAMPLES: Final = 6_000
+WARMUP_SAMPLES: Final = 150
+HIGH_PASS_HZ: Final = 0.5
+LOW_PASS_HZ: Final = 20.0
+FILTER_ORDER: Final = 2
+MAX_PLAN_BYTES: Final = 16 * 1_048_576
+MAX_PRIVATE_ARTIFACT_BYTES: Final = 128 * 1_048_576
+SAMPLE_FLOOR: Final = 30_000
+SCALAR_ABSOLUTE_TOLERANCE: Final = 1.0e-15
+SCALAR_RELATIVE_TOLERANCE: Final = 1.0e-12
+COEFFICIENT_ABSOLUTE_TOLERANCE: Final = 5.0e-15
+OUTPUT_ABSOLUTE_TOLERANCE: Final = 5.0e-13
+OUTPUT_RELATIVE_TOLERANCE: Final = 5.0e-12
+NRMSE_MAXIMUM: Final = 1.0e-9
+RATIO_MINIMUM: Final = 0.999999999
+RATIO_MAXIMUM: Final = 1.000000001
+PEARSON_MINIMUM: Final = 0.999999999999
+REFERENCE_RMS_FLOOR: Final = 1.0e-20
+REGISTERED_DAYS: Final = (
+    "2017-010",
+    "2017-011",
+    "2017-041",
+    "2017-046",
+    "2017-073",
+)
+REGISTERED_STREAMS: Final = {
+    "GSC": "CI.GSC.--.HNZ",
+    "PASC": "CI.PASC.00.HHZ",
+}
+
+
+class NativePassbandError(RuntimeError):
+    """Typed fail-closed EXP-0012 boundary."""
+
+
+@dataclass(frozen=True)
+class PlanBinding:
+    """One exact value-free object topology retained for later verification."""
+
+    station_id: str
+    interval_id: str
+    fdsn: str
+    object_sha256: str
+    path: Path
+    topology: record.RecordTopology
+
+
+@dataclass(frozen=True)
+class ReferenceSample:
+    """One independently decoded source-owned reference sample."""
+
+    raw_value: float
+    scalar_value: float
+    filtered_value: float
+    source_timestamp: int
+    archive_record_ordinal: int
+    timing_precision_basis: str
+    timing_quantum_nanos: int
+    segment_index: int
+    segment_sample_offset: int
+    valid: bool
+    sensitivity_value: float
+    sensitivity_frequency_hz: float
+
+
+@dataclass(frozen=True)
+class StreamComparison:
+    """Aggregated exact production/reference vectors for one stream."""
+
+    station_id: str
+    fdsn: str
+    production: FloatArray
+    reference: FloatArray
+    scalar_production: FloatArray
+    scalar_reference: FloatArray
+    timestamps: npt.NDArray[np.int64]
+    raw_values: FloatArray
+    all_production: FloatArray
+    all_reference: FloatArray
+    all_scalar_production: FloatArray
+    all_scalar_reference: FloatArray
+    all_timestamps: npt.NDArray[np.int64]
+    all_raw_values: FloatArray
+    all_valid: npt.NDArray[np.bool_]
+    all_sensitivity_values: FloatArray
+    all_sensitivity_frequencies_hz: FloatArray
+    all_interval_ids: tuple[str, ...]
+    review_frames: tuple[JsonObject, ...]
+
+
+def _exact_false_claims(value: object, label: str) -> JsonObject:
+    claims = legacy._object(value, label)
+    if not claims or any(item is not False for item in claims.values()):
+        raise NativePassbandError(f"{label} must contain only explicit false claims")
+    return claims
+
+
+def validate_registration(registration: JsonObject) -> None:
+    """Validate the frozen internal registration without copying it publicly."""
+    if (
+        registration.get("schema_version") != REGISTRATION_SCHEMA
+        or registration.get("experiment_id") != "EXP-0012"
+        or registration.get("status") != REGISTRATION_STATUS
+    ):
+        raise NativePassbandError("EXP-0012 registration identity is unsupported")
+    decision = legacy._object(registration.get("durable_decision"), "durable decision")
+    if decision.get("id") != "ADR-0075" or decision.get("sha256") != ADR_SHA256:
+        raise NativePassbandError("EXP-0012 durable decision binding changed")
+    strategy = legacy._object(registration.get("new_strategy"), "new strategy")
+    if (
+        strategy.get("identity")
+        != "native-100hz-vertical-scalar-sensitivity-causal-passband/1"
+        or strategy.get("both_registered_streams_must_pass") is not True
+        or strategy.get("single_stream_or_single_instrument_pass_is_sufficient")
+        is not False
+    ):
+        raise NativePassbandError("EXP-0012 strategy boundary changed")
+    public = legacy._object(
+        registration.get("public_cross_language_contract"), "public contract"
+    )
+    if (
+        public.get("schema_version") != "eew.scipy-sensitivity-passband-contract/1"
+        or public.get("fixture_sha256")
+        != "81fa86db65c7681192ccd8b1ea5e06a322e46ed58e43bb0e6f2af940cadd2927"
+        or public.get("implementation_commit")
+        != "c5e8e12d471db11502c5e8c480abab2d3c63a1be"
+        or public.get("tree") != "d64ab9ef48fc16d9f77065313fd3c6406a1f29ff"
+        or public.get("claims_natural_waveform_suitability") is not False
+        or public.get("claims_gate_a_or_c1_pass") is not False
+    ):
+        raise NativePassbandError("EXP-0012 public contract binding changed")
+    data = legacy._object(registration.get("data_and_splits"), "data and splits")
+    streams = legacy._array(data.get("streams"), "registered streams")
+    observed_streams = {
+        legacy._string(legacy._object(item, "stream").get("fdsn"), "stream FDSN")
+        for item in streams
+    }
+    if (
+        data.get("receipt_sha256") != RECEIPT_SHA256
+        or data.get("run_configuration_sha256") != CONFIGURATION_SHA256
+        or tuple(data.get("days", ())) != REGISTERED_DAYS
+        or observed_streams != set(REGISTERED_STREAMS.values())
+        or data.get(
+            "prior_derived_export_aggregate_plot_or_sealed_artifact_may_be_opened_or_reused"
+        )
+        is not False
+    ):
+        raise NativePassbandError("EXP-0012 corpus or non-reuse boundary changed")
+    production = legacy._object(
+        registration.get("production_representation"), "production representation"
+    )
+    if (
+        production.get("sample_rate_hz") != SAMPLE_RATE_HZ
+        or legacy._object(production.get("high_pass"), "high pass").get("order")
+        != FILTER_ORDER
+        or legacy._object(production.get("high_pass"), "high pass").get("cutoff_hz")
+        != HIGH_PASS_HZ
+        or legacy._object(production.get("low_pass"), "low pass").get("order")
+        != FILTER_ORDER
+        or legacy._object(production.get("low_pass"), "low pass").get("cutoff_hz")
+        != LOW_PASS_HZ
+        or production.get("warmup_samples") != WARMUP_SAMPLES
+        or production.get("lookahead_samples") != 0
+        or any(
+            production.get(name) is not False
+            for name in (
+                "response_removed",
+                "mean_removal",
+                "time_taper",
+                "frequency_taper",
+                "full_response_inverse",
+                "resampling",
+                "interpolation",
+                "orientation",
+                "fitted_shift",
+                "timestamp_relabeling",
+                "component_fallback",
+            )
+        )
+    ):
+        raise NativePassbandError("EXP-0012 production representation changed")
+    limits = legacy._object(
+        legacy._object(
+            registration.get("frozen_metrics_and_tolerances"), "frozen metrics"
+        ).get("natural_output"),
+        "natural output limits",
+    )
+    if (
+        limits.get("reference_rms_floor") != REFERENCE_RMS_FLOOR
+        or limits.get("normalized_rmse_maximum") != NRMSE_MAXIMUM
+        or tuple(limits.get("rms_ratio", ())) != (RATIO_MINIMUM, RATIO_MAXIMUM)
+        or tuple(limits.get("absolute_peak_ratio", ()))
+        != (RATIO_MINIMUM, RATIO_MAXIMUM)
+        or limits.get("zero_lag_pearson_minimum") != PEARSON_MINIMUM
+        or tuple(limits.get("cross_correlation_lags", ())) != (-2, -1, 0, 1, 2)
+        or limits.get("best_lag") != 0
+        or limits.get("all_limits_required_for_both_streams") is not True
+    ):
+        raise NativePassbandError("EXP-0012 natural numerical limits changed")
+    review = legacy._object(registration.get("real_record_review"), "real review")
+    if (
+        review.get("selection_must_not_use_production_reference_disagreement")
+        is not True
+        or review.get("quiet_noisy")
+        != (
+            "lowest_and_highest_five_percent_trimmed_reference_output_RMS_"
+            "eligible_60_second_interval_per_station_outside_all_registered_"
+            "catalog_contexts"
+        )
+        or review.get("catalog_context")
+        != "all_three_predeclared_EXP_0008_event_intervals_at_both_stations"
+        or review.get("instrument_classes")
+        != "GSC_strong_motion_vertical_and_PASC_broadband_vertical_both_required"
+        or review.get("continuity")
+        != "every_vertical_stream_reset_plus_its_first_post_warmup_recovery_interval"
+        or review.get("reviewer_blind_to_candidate_name") is not True
+    ):
+        raise NativePassbandError("EXP-0012 real-record review boundary changed")
+    resource = legacy._object(
+        registration.get("resource_and_execution_boundary"), "resource boundary"
+    )
+    if (
+        resource.get("maximum_total_private_artifact_bytes")
+        != MAX_PRIVATE_ARTIFACT_BYTES
+        or resource.get("network_access_during_execution") is not False
+        or resource.get("fresh_verified_empty_no_clobber_parent_required") is not True
+        or resource.get("partial_output_inspection") is not False
+        or resource.get("production_export_invocations_per_bound_attempt") != 1
+        or resource.get("offline_evaluator_invocations_per_bound_attempt") != 1
+    ):
+        raise NativePassbandError("EXP-0012 resource or invocation boundary changed")
+    _exact_false_claims(registration.get("claim_limits"), "claim limits")
+
+
+def _validate_review_criteria(criteria: JsonObject) -> JsonObject:
+    legacy.validate_criteria(criteria)
+    review = legacy._object(criteria.get("review_plan"), "review plan")
+    if (
+        review.get("review_all_predeclared_catalog_contexts") is not True
+        or review.get("required_morphologies") != ["impulsive", "emergent"]
+        or review.get("continuity_identity") != "every-reset-plus-first-recovery/1"
+        or review.get("catalog_supplies_phase_truth") is not False
+    ):
+        raise NativePassbandError("EXP-0012 inherited review plan changed")
+    return review
+
+
+def _require_registered_corpus_hashes(
+    receipt_sha256: str, configuration_sha256: str
+) -> None:
+    if receipt_sha256 != RECEIPT_SHA256 or configuration_sha256 != CONFIGURATION_SHA256:
+        raise NativePassbandError("EXP-0012 receipt or configuration hash changed")
+
+
+def _validate_configuration(
+    configuration: JsonObject, registration: JsonObject
+) -> None:
+    data = legacy._object(registration.get("data_and_splits"), "registration data")
+    if (
+        configuration.get("schema_version") != legacy.CONFIGURATION_SCHEMA
+        or configuration.get("native_sample_rate_hz") != 100
+        or configuration.get("candidate_valid_sample_floor_per_station") != SAMPLE_FLOOR
+    ):
+        raise NativePassbandError("EXP-0012 run configuration identity changed")
+    intervals = legacy._array(configuration.get("intervals"), "configuration intervals")
+    if len(intervals) != len(REGISTERED_DAYS):
+        raise NativePassbandError("EXP-0012 configuration interval count changed")
+    stations = legacy._array(configuration.get("stations"), "configuration stations")
+    station_ids = {
+        legacy._string(legacy._object(item, "station").get("station_id"), "station id")
+        for item in stations
+    }
+    if station_ids != set(REGISTERED_STREAMS):
+        raise NativePassbandError("EXP-0012 configuration station set changed")
+    for station_value in stations:
+        station = legacy._object(station_value, "station")
+        station_id = legacy._string(station.get("station_id"), "station id")
+        verticals = [
+            legacy._object(stream, "stream")
+            for stream in legacy._array(station.get("streams"), "station streams")
+            if legacy._object(stream, "stream").get("role") == "vertical"
+        ]
+        if (
+            len(verticals) != 1
+            or verticals[0].get("fdsn") != REGISTERED_STREAMS[station_id]
+        ):
+            raise NativePassbandError("EXP-0012 exact vertical stream changed")
+        if len(legacy._array(verticals[0].get("objects"), "vertical objects")) != len(
+            intervals
+        ):
+            raise NativePassbandError("EXP-0012 vertical object coverage changed")
+    corpus = legacy._object(configuration.get("corpus"), "configuration corpus")
+    if corpus.get("acquisition_receipt_sha256") != data.get("receipt_sha256"):
+        raise NativePassbandError("EXP-0012 receipt binding changed")
+
+
+def _hash_rows(rows: list[JsonObject]) -> str:
+    values = [
+        [
+            row["station_id"],
+            row["interval_id"],
+            row["fdsn"],
+            row["object_content_sha256"],
+            row["archive_record_ordinal"],
+            row["record_sha256"],
+            row["record_start_unix_nanos"],
+            row["sample_count"],
+            row["timing_precision_basis"],
+            row["timing_quantum_nanos"],
+            row["segment_index"],
+            row["segment_sample_offset"],
+        ]
+        for row in rows
+    ]
+    return record._domain_hash(RECORD_ROWS_HASH_DOMAIN, values)
+
+
+def _candidate_counts(
+    rows: list[JsonObject], configuration: JsonObject
+) -> dict[str, int]:
+    bounds = {
+        legacy._string(item.get("interval_id"), "interval id"): (
+            legacy._integer(item.get("start_unix_nanos"), "interval start"),
+            legacy._integer(item.get("end_exclusive_unix_nanos"), "interval end"),
+        )
+        for item in (
+            legacy._object(value, "interval")
+            for value in legacy._array(configuration.get("intervals"), "intervals")
+        )
+    }
+    counts: Counter[str] = Counter()
+    for row in rows:
+        start, end = bounds[legacy._string(row["interval_id"], "row interval")]
+        record_start = legacy._integer(row["record_start_unix_nanos"], "record start")
+        sample_count = legacy._integer(row["sample_count"], "sample count")
+        segment_offset = legacy._integer(
+            row["segment_sample_offset"], "segment sample offset"
+        )
+        fdsn = legacy._string(row["fdsn"], "row FDSN")
+        for source_index in range(sample_count):
+            timestamp = record_start + source_index * SAMPLE_PERIOD_NANOS
+            if (
+                start <= timestamp < end
+                and segment_offset + source_index >= WARMUP_SAMPLES
+            ):
+                counts[fdsn] += 1
+    return dict(sorted(counts.items()))
+
+
+def _build_plan(
+    object_root: Path,
+    receipt: JsonObject,
+    configuration: JsonObject,
+    configuration_sha256: str,
+    registration: JsonObject,
+) -> tuple[JsonObject, list[PlanBinding]]:
+    _validate_configuration(configuration, registration)
+    receipt_objects = legacy._receipt_objects(receipt)
+    verified: set[str] = set()
+    intervals = {
+        legacy._string(interval.get("interval_id"), "interval id"): interval
+        for interval in (
+            legacy._object(value, "interval")
+            for value in legacy._array(configuration.get("intervals"), "intervals")
+        )
+    }
+    rows: list[JsonObject] = []
+    bindings: list[PlanBinding] = []
+    for station_value in legacy._array(configuration.get("stations"), "stations"):
+        station = legacy._object(station_value, "station")
+        station_id = legacy._string(station.get("station_id"), "station id")
+        vertical = next(
+            legacy._object(value, "vertical stream")
+            for value in legacy._array(station.get("streams"), "streams")
+            if legacy._object(value, "stream").get("role") == "vertical"
+        )
+        fdsn = legacy._string(vertical.get("fdsn"), "vertical FDSN")
+        for object_value in legacy._array(vertical.get("objects"), "vertical objects"):
+            configured_object = legacy._object(object_value, "vertical object")
+            interval_id = legacy._string(
+                configured_object.get("interval_id"), "object interval"
+            )
+            interval = intervals.get(interval_id)
+            if interval is None:
+                raise NativePassbandError("vertical object names an unknown interval")
+            object_sha256 = legacy._sha256(
+                configured_object.get("content_sha256"), "object SHA-256"
+            )
+            path = legacy._verified_object_path(
+                object_root,
+                receipt_objects,
+                legacy._string(configured_object.get("key"), "object key"),
+                object_sha256,
+                verified,
+            )
+            topology = record._build_record_topology(
+                record._read_bounded_bytes(path, "EXP-0012 waveform object"),
+                interval_id=interval_id,
+                fdsn=fdsn,
+                object_identity=object_sha256,
+                selection_start_nanos=legacy._integer(
+                    interval.get("start_unix_nanos"), "interval start"
+                ),
+                selection_end_nanos=legacy._integer(
+                    interval.get("end_exclusive_unix_nanos"), "interval end"
+                ),
+            )
+            segment_indices = {
+                segment.segment_id: index
+                for index, segment in enumerate(topology.segments)
+            }
+            for item in topology.records:
+                rows.append(
+                    {
+                        "station_id": station_id,
+                        "interval_id": interval_id,
+                        "fdsn": fdsn,
+                        "object_content_sha256": object_sha256,
+                        "archive_record_ordinal": item.ordinal,
+                        "record_sha256": item.record_sha256,
+                        "record_start_unix_nanos": item.start_nanos,
+                        "sample_count": item.sample_count,
+                        "timing_precision_basis": item.timing_precision_basis,
+                        "timing_quantum_nanos": item.timing_quantum_nanos,
+                        "segment_index": segment_indices[item.segment_id],
+                        "segment_sample_offset": item.segment_sample_offset,
+                    }
+                )
+            bindings.append(
+                PlanBinding(
+                    station_id=station_id,
+                    interval_id=interval_id,
+                    fdsn=fdsn,
+                    object_sha256=object_sha256,
+                    path=path,
+                    topology=topology,
+                )
+            )
+    rows.sort(
+        key=lambda row: (
+            str(row["station_id"]),
+            str(row["interval_id"]),
+            str(row["fdsn"]),
+            int(row["archive_record_ordinal"]),
+        )
+    )
+    record_rows_sha256 = _hash_rows(rows)
+    counts = _candidate_counts(rows, configuration)
+    receipt_sha256 = legacy._string(
+        legacy._object(configuration.get("corpus"), "corpus").get(
+            "acquisition_receipt_sha256"
+        ),
+        "receipt SHA-256",
+    )
+    summary = record._domain_hash(
+        PLAN_SUMMARY_HASH_DOMAIN,
+        [
+            REGISTRATION_SHA256,
+            configuration_sha256,
+            receipt_sha256,
+            record_rows_sha256,
+            counts,
+        ],
+    )
+    plan: JsonObject = {
+        "schema_version": PLAN_SCHEMA,
+        "planner_identity": PLAN_IDENTITY,
+        "evidence_class": EVIDENCE_CLASS,
+        "exp0012_registration_sha256": REGISTRATION_SHA256,
+        "configuration_sha256": configuration_sha256,
+        "receipt_sha256": receipt_sha256,
+        "record_rows": rows,
+        "record_rows_sha256": record_rows_sha256,
+        "candidate_valid_samples_by_stream": counts,
+        "waveform_amplitudes_used": False,
+        "coalesced_trace_identity_used": False,
+        "interpolation_used": False,
+        "fitted_shift_used": False,
+        "timestamp_relabeling_used": False,
+        "outcome_selected_exclusion_used": False,
+        "deterministic_summary_sha256": summary,
+    }
+    return plan, bindings
+
+
+def _encoded_json(value: JsonObject) -> bytes:
+    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def plan_run(args: argparse.Namespace) -> JsonObject:
+    """Build one exact value-free plan before the Rust exporter runs."""
+    object_root = legacy._absolute_argument_path(args.object_root, "object root")
+    receipt_path = legacy._absolute_argument_path(args.receipt, "receipt")
+    configuration_path = legacy._absolute_argument_path(
+        args.configuration, "configuration"
+    )
+    registration_path = legacy._absolute_argument_path(
+        args.registration, "EXP-0012 registration"
+    )
+    output_path = legacy._absolute_argument_path(args.output, "EXP-0012 plan output")
+    legacy._require_private_path(object_root, "object root", existing=True)
+    legacy._require_private_path(receipt_path, "receipt", existing=True)
+    legacy._require_private_path(output_path, "EXP-0012 plan output", existing=False)
+    if output_path.exists():
+        raise NativePassbandError("EXP-0012 plan output must be new and no-clobber")
+    if args.registration_sha256 != REGISTRATION_SHA256:
+        raise NativePassbandError("EXP-0012 registration hash is not frozen")
+    _require_registered_corpus_hashes(args.receipt_sha256, args.configuration_sha256)
+    receipt = legacy._read_bound_json(receipt_path, args.receipt_sha256, "receipt")
+    configuration = legacy._read_bound_json(
+        configuration_path, args.configuration_sha256, "configuration"
+    )
+    registration = legacy._read_bound_json(
+        registration_path, args.registration_sha256, "EXP-0012 registration"
+    )
+    validate_registration(registration)
+    plan, _ = _build_plan(
+        object_root,
+        receipt,
+        configuration,
+        args.configuration_sha256,
+        registration,
+    )
+    encoded = _encoded_json(plan)
+    if len(encoded) > MAX_PLAN_BYTES:
+        raise NativePassbandError("EXP-0012 value-free plan exceeds its bound")
+    legacy._atomic_write_new(output_path, encoded)
+    return plan
+
+
+def _obspy_id(fdsn: str) -> str:
+    fields = fdsn.split(".")
+    if len(fields) != 4:
+        raise NativePassbandError("registered FDSN identity is malformed")
+    if fields[2] == "--":
+        fields[2] = ""
+    return ".".join(fields)
+
+
+def _sensitivity(inventory: Inventory, fdsn: str, at_nanos: int) -> tuple[float, float]:
+    response = inventory.get_response(_obspy_id(fdsn), UTCDateTime(ns=at_nanos))
+    sensitivity = response.instrument_sensitivity
+    if sensitivity is None:
+        raise NativePassbandError(f"StationXML has no sensitivity for {fdsn}")
+    value = float(sensitivity.value)
+    frequency = float(sensitivity.frequency)
+    if (
+        not math.isfinite(value)
+        or value <= 0
+        or not math.isfinite(frequency)
+        or frequency <= 0
+        or str(sensitivity.input_units).upper() != "M/S"
+        or str(sensitivity.output_units).upper() != "COUNTS"
+    ):
+        raise NativePassbandError(f"StationXML sensitivity is unsupported for {fdsn}")
+    return value, frequency
+
+
+def _sections() -> FloatArray:
+    high = signal.butter(
+        FILTER_ORDER, HIGH_PASS_HZ, btype="highpass", fs=SAMPLE_RATE_HZ, output="sos"
+    )
+    low = signal.butter(
+        FILTER_ORDER, LOW_PASS_HZ, btype="lowpass", fs=SAMPLE_RATE_HZ, output="sos"
+    )
+    return np.asarray(np.concatenate((high, low), axis=0), dtype=np.float64)
+
+
+def _decode_reference(
+    binding: PlanBinding, inventory: Inventory
+) -> tuple[dict[tuple[str, int], ReferenceSample], tuple[str, ...]]:
+    data = record._read_bounded_bytes(binding.path, "EXP-0012 waveform object")
+    grouped: dict[str, list[record.ReferenceRecord]] = defaultdict(list)
+    for item in binding.topology.records:
+        grouped[item.segment_id].append(item)
+    result: dict[tuple[str, int], ReferenceSample] = {}
+    observed_warnings: list[str] = []
+    sections = _sections()
+    segment_order = {
+        segment.segment_id: index
+        for index, segment in enumerate(binding.topology.segments)
+    }
+    for segment in binding.topology.segments:
+        records = grouped[segment.segment_id]
+        raw_arrays: list[FloatArray] = []
+        sensitivities: list[tuple[float, float]] = []
+        decoded: list[tuple[record.ReferenceRecord, FloatArray]] = []
+        for item in records:
+            raw = data[item.raw_offset : item.raw_offset + item.record_length]
+            if record._sha256_bytes(raw) != item.record_sha256:
+                raise NativePassbandError(
+                    "full decode record hash changed after planning"
+                )
+            trace, start, count, warnings = record._decode_record_header(
+                raw,
+                binding.fdsn,
+                item.timing_precision_basis,
+                item.timing_quantum_nanos,
+                headonly=False,
+            )
+            values = np.asarray(trace.data, dtype=np.float64)
+            if (
+                start != item.start_nanos
+                or count != item.sample_count
+                or values.size != count
+            ):
+                raise NativePassbandError(
+                    "full decode topology disagrees with the value-free plan"
+                )
+            if not np.isfinite(values).all():
+                raise NativePassbandError(
+                    "independent raw decode contains non-finite values"
+                )
+            sensitivity = _sensitivity(inventory, binding.fdsn, item.start_nanos)
+            sensitivities.append(sensitivity)
+            raw_arrays.append(values)
+            decoded.append((item, values))
+            observed_warnings.extend(warnings)
+        if len(set(sensitivities)) != 1:
+            raise NativePassbandError(
+                "sensitivity changed inside one registered segment"
+            )
+        sensitivity_value, sensitivity_frequency = sensitivities[0]
+        scalar = np.concatenate(raw_arrays) / sensitivity_value
+        filtered = np.asarray(signal.sosfilt(sections, scalar), dtype=np.float64)
+        if scalar.size != segment.sample_count or not np.isfinite(filtered).all():
+            raise NativePassbandError("independent segment processing is incomplete")
+        for item, values in decoded:
+            for source_index in range(item.sample_count):
+                segment_offset = item.segment_sample_offset + source_index
+                key = (item.record_sha256, source_index)
+                if key in result:
+                    raise NativePassbandError(
+                        "reference repeats a record/source-sample owner"
+                    )
+                result[key] = ReferenceSample(
+                    raw_value=float(values[source_index]),
+                    scalar_value=float(scalar[segment_offset]),
+                    filtered_value=float(filtered[segment_offset]),
+                    source_timestamp=item.start_nanos
+                    + source_index * SAMPLE_PERIOD_NANOS,
+                    archive_record_ordinal=item.ordinal,
+                    timing_precision_basis=item.timing_precision_basis,
+                    timing_quantum_nanos=item.timing_quantum_nanos,
+                    segment_index=segment_order[item.segment_id],
+                    segment_sample_offset=segment_offset,
+                    valid=segment_offset >= WARMUP_SAMPLES,
+                    sensitivity_value=sensitivity_value,
+                    sensitivity_frequency_hz=sensitivity_frequency,
+                )
+    return result, tuple(observed_warnings)
+
+
+def _number_array(value: object, label: str) -> FloatArray:
+    result = np.asarray(
+        [legacy._number(item, label) for item in legacy._array(value, label)],
+        dtype=np.float64,
+    )
+    if result.ndim != 1 or not np.isfinite(result).all():
+        raise NativePassbandError(f"{label} must be one-dimensional and finite")
+    return result
+
+
+def _expand_owner_runs(frame: JsonObject, sample_count: int) -> list[JsonObject]:
+    owners: list[JsonObject] = []
+    allowed_bases = {
+        "mini_seed2_fixed_header",
+        "mini_seed2_blockette1001",
+        "mini_seed3_nanosecond",
+    }
+    for value in legacy._array(frame.get("owner_runs"), "owner runs"):
+        run = legacy._object(value, "owner run")
+        legacy._require_exact_fields(
+            run,
+            {
+                "frame_first_index",
+                "count",
+                "record_sha256",
+                "archive_record_ordinal",
+                "source_first_sample_index",
+                "source_first_timestamp_utc",
+                "component_grid_first_timestamp_utc",
+                "signed_component_grid_residual_nanos",
+                "timing_precision_basis",
+                "timing_quantum_nanos",
+            },
+            "owner run",
+        )
+        first = legacy._integer(run.get("frame_first_index"), "owner first index")
+        count = legacy._integer(run.get("count"), "owner count")
+        if first != len(owners) or count <= 0 or first + count > sample_count:
+            raise NativePassbandError("owner runs do not exactly cover the frame")
+        record_sha256 = legacy._sha256(run.get("record_sha256"), "owner record SHA-256")
+        ordinal = legacy._integer(run.get("archive_record_ordinal"), "owner ordinal")
+        source_first = legacy._integer(
+            run.get("source_first_sample_index"), "owner source first index"
+        )
+        source_time = legacy._utc_nanos(
+            run.get("source_first_timestamp_utc"), "owner source first timestamp"
+        )
+        component_time = legacy._utc_nanos(
+            run.get("component_grid_first_timestamp_utc"),
+            "owner component first timestamp",
+        )
+        residual = legacy._integer(
+            run.get("signed_component_grid_residual_nanos"), "owner grid residual"
+        )
+        basis = legacy._string(run.get("timing_precision_basis"), "timing basis")
+        quantum = legacy._integer(run.get("timing_quantum_nanos"), "timing quantum")
+        if (
+            basis not in allowed_bases
+            or quantum <= 0
+            or source_time - component_time != residual
+        ):
+            raise NativePassbandError("owner run timing basis is inconsistent")
+        for offset in range(count):
+            owners.append(
+                {
+                    "record_sha256": record_sha256,
+                    "archive_record_ordinal": ordinal,
+                    "source_sample_index": source_first + offset,
+                    "source_timestamp_utc": source_time + offset * SAMPLE_PERIOD_NANOS,
+                    "component_grid_timestamp_utc": component_time
+                    + offset * SAMPLE_PERIOD_NANOS,
+                    "signed_component_grid_residual_nanos": residual,
+                    "timing_precision_basis": basis,
+                    "timing_quantum_nanos": quantum,
+                }
+            )
+    if len(owners) != sample_count:
+        raise NativePassbandError("owner runs omit one or more frame samples")
+    return owners
+
+
+def _expand_comparison_ranges(frame: JsonObject, sample_count: int) -> list[int]:
+    indices: list[int] = []
+    for value in legacy._array(frame.get("comparison_ranges"), "comparison ranges"):
+        item = legacy._object(value, "comparison range")
+        legacy._require_exact_fields(item, {"first_index", "count"}, "comparison range")
+        first = legacy._integer(item.get("first_index"), "comparison first index")
+        count = legacy._integer(item.get("count"), "comparison count")
+        if count <= 0 or first < 0 or first + count > sample_count:
+            raise NativePassbandError("comparison range lies outside its frame")
+        if indices and first <= indices[-1]:
+            raise NativePassbandError("comparison ranges repeat or are unsorted")
+        indices.extend(range(first, first + count))
+    return indices
+
+
+def _validate_basis(value: object, expected_sensitivity: tuple[float, float]) -> float:
+    basis = legacy._object(value, "passband basis")
+    legacy._require_exact_fields(
+        basis,
+        {
+            "config",
+            "design",
+            "input_basis",
+            "response_removed",
+            "causal",
+            "lookahead_samples",
+            "constant_group_delay_samples",
+        },
+        "passband basis",
+    )
+    config = legacy._object(basis.get("config"), "passband config")
+    design = legacy._object(basis.get("design"), "passband design")
+    input_basis = legacy._object(basis.get("input_basis"), "sensitivity basis")
+    if (
+        config.get("high_pass_hz") != HIGH_PASS_HZ
+        or config.get("low_pass_hz") != LOW_PASS_HZ
+        or config.get("warmup_duration_nanos") != 1_500_000_000
+        or design.get("sample_rate_hz") != SAMPLE_RATE_HZ
+        or basis.get("response_removed") is not False
+        or basis.get("causal") is not True
+        or basis.get("lookahead_samples") != 0
+        or basis.get("constant_group_delay_samples") is not None
+        or input_basis.get("response_removed") is not False
+        or input_basis.get("sensitivity_counts_per_unit") != expected_sensitivity[0]
+        or input_basis.get("sensitivity_frequency_hz") != expected_sensitivity[1]
+    ):
+        raise NativePassbandError("production passband basis changed")
+    observed = np.asarray(
+        [
+            [
+                legacy._number(section.get(name), f"{label} {name}")
+                for name in ("b0", "b1", "b2", "a0", "a1", "a2")
+            ]
+            for label, section in (
+                ("high-pass", legacy._object(design.get("high_pass"), "high-pass")),
+                ("low-pass", legacy._object(design.get("low_pass"), "low-pass")),
+            )
+        ],
+        dtype=np.float64,
+    )
+    error = float(np.max(np.abs(observed - _sections())))
+    if error > COEFFICIENT_ABSOLUTE_TOLERANCE:
+        raise NativePassbandError("production/SciPy filter coefficients disagree")
+    return error
+
+
+def _metric(production: FloatArray, reference_values: FloatArray) -> JsonObject:
+    if production.shape != reference_values.shape or production.size == 0:
+        raise NativePassbandError("natural comparison arrays are empty or misaligned")
+    reference_rms = float(np.sqrt(np.mean(reference_values * reference_values)))
+    production_rms = float(np.sqrt(np.mean(production * production)))
+    reference_peak = float(np.max(np.abs(reference_values)))
+    production_peak = float(np.max(np.abs(production)))
+    failures: list[str] = []
+    if production.size < SAMPLE_FLOOR:
+        failures.append("candidate_sample_floor")
+    if reference_rms <= REFERENCE_RMS_FLOOR:
+        return {
+            "compared_samples": int(production.size),
+            "reference_rms": reference_rms,
+            "production_rms": production_rms,
+            "normalized_rmse": None,
+            "rms_ratio": None,
+            "reference_absolute_peak": reference_peak,
+            "production_absolute_peak": production_peak,
+            "absolute_peak_ratio": None,
+            "zero_lag_pearson": None,
+            "normalized_cross_correlation_by_lag": {},
+            "best_lag": None,
+            "failures": [*failures, "reference_rms_floor"],
+            "verdict": "insufficient_evidence",
+        }
+    normalized_rmse = float(
+        np.sqrt(np.mean((production - reference_values) ** 2)) / reference_rms
+    )
+    rms_ratio = production_rms / reference_rms
+    peak_ratio = production_peak / reference_peak if reference_peak > 0 else math.inf
+    centered_production = production - float(np.mean(production))
+    centered_reference = reference_values - float(np.mean(reference_values))
+
+    def correlation(left: FloatArray, right: FloatArray) -> float | None:
+        denominator = float(np.linalg.norm(left) * np.linalg.norm(right))
+        return None if denominator <= 0 else float(np.dot(left, right) / denominator)
+
+    correlations: dict[str, float] = {}
+    for lag in range(-2, 3):
+        if lag < 0:
+            left, right = centered_production[-lag:], centered_reference[:lag]
+        elif lag > 0:
+            left, right = centered_production[:-lag], centered_reference[lag:]
+        else:
+            left, right = centered_production, centered_reference
+        observed = correlation(left, right)
+        if observed is None:
+            failures.append("correlation_variance_floor")
+            break
+        correlations[str(lag)] = observed
+    zero_lag = correlations.get("0")
+    best_lag = (
+        max(range(-2, 3), key=lambda lag: (correlations[str(lag)], -abs(lag), -lag))
+        if len(correlations) == 5
+        else None
+    )
+    if normalized_rmse > NRMSE_MAXIMUM:
+        failures.append("normalized_rmse")
+    if not RATIO_MINIMUM <= rms_ratio <= RATIO_MAXIMUM:
+        failures.append("rms_ratio")
+    if not RATIO_MINIMUM <= peak_ratio <= RATIO_MAXIMUM:
+        failures.append("absolute_peak_ratio")
+    if zero_lag is None or zero_lag < PEARSON_MINIMUM:
+        failures.append("zero_lag_pearson")
+    if best_lag != 0:
+        failures.append("best_lag")
+    verdict = (
+        "insufficient_evidence"
+        if "candidate_sample_floor" in failures
+        or "correlation_variance_floor" in failures
+        else "fail"
+        if failures
+        else "pass"
+    )
+    return {
+        "compared_samples": int(production.size),
+        "reference_rms": reference_rms,
+        "production_rms": production_rms,
+        "normalized_rmse": normalized_rmse,
+        "rms_ratio": rms_ratio,
+        "reference_absolute_peak": reference_peak,
+        "production_absolute_peak": production_peak,
+        "absolute_peak_ratio": peak_ratio,
+        "zero_lag_pearson": zero_lag,
+        "normalized_cross_correlation_by_lag": correlations,
+        "best_lag": best_lag,
+        "failures": failures,
+        "verdict": verdict,
+    }
+
+
+def _compare_stream(
+    production_stream: JsonObject,
+    references: dict[tuple[str, str], dict[tuple[str, int], ReferenceSample]],
+    interval_bounds: dict[str, tuple[int, int]],
+) -> tuple[JsonObject, StreamComparison]:
+    legacy._require_exact_fields(
+        production_stream,
+        {"station_id", "fdsn", "frames", "valid_samples"},
+        "production stream",
+    )
+    fdsn = legacy._string(production_stream.get("fdsn"), "production stream FDSN")
+    station_id = legacy._string(
+        production_stream.get("station_id"), "production station id"
+    )
+    if REGISTERED_STREAMS.get(station_id) != fdsn:
+        raise NativePassbandError("production stream is outside the registration")
+    production_values: list[float] = []
+    reference_values: list[float] = []
+    scalar_production: list[float] = []
+    scalar_reference: list[float] = []
+    timestamps: list[int] = []
+    raw_values: list[float] = []
+    used_owners: set[tuple[str, str, int]] = set()
+    observed_records: set[tuple[str, str]] = set()
+    all_production_values: list[float] = []
+    all_reference_values: list[float] = []
+    all_scalar_production: list[float] = []
+    all_scalar_reference: list[float] = []
+    all_timestamps: list[int] = []
+    all_raw_values: list[float] = []
+    all_valid: list[bool] = []
+    all_sensitivity_values: list[float] = []
+    all_sensitivity_frequencies: list[float] = []
+    all_interval_ids: list[str] = []
+    review_frames: list[JsonObject] = []
+    coefficient_errors: list[float] = []
+    samplewise_failures = 0
+    scalar_failures = 0
+    maximum_output_error = 0.0
+    maximum_scalar_error = 0.0
+    for frame_value in legacy._array(production_stream.get("frames"), "frames"):
+        frame = legacy._object(frame_value, "production frame")
+        legacy._require_exact_fields(
+            frame,
+            {
+                "interval_id",
+                "window_index",
+                "window_start_utc",
+                "window_end_exclusive_utc",
+                "emission_reason",
+                "component_eligibility",
+                "component_quality_reasons",
+                "health",
+                "passband",
+                "passband_basis",
+                "owner_runs",
+                "comparison_ranges",
+                "scalar_values",
+                "filtered_values",
+            },
+            "production frame",
+        )
+        interval_id = legacy._string(frame.get("interval_id"), "frame interval")
+        if interval_id not in interval_bounds:
+            raise NativePassbandError("production frame names an unknown interval")
+        scalar = _number_array(frame.get("scalar_values"), "scalar values")
+        filtered = _number_array(frame.get("filtered_values"), "filtered values")
+        if scalar.size == 0 or scalar.size != filtered.size:
+            raise NativePassbandError("production owner/scalar/filter lengths disagree")
+        owners = _expand_owner_runs(frame, int(scalar.size))
+        comparison_indices = _expand_comparison_ranges(frame, int(scalar.size))
+        reference = references.get((interval_id, fdsn))
+        if reference is None:
+            raise NativePassbandError("reference omits one production interval/stream")
+        first_owner = legacy._object(owners[0], "first owner")
+        first_sample = reference.get(
+            (
+                legacy._sha256(first_owner.get("record_sha256"), "record SHA-256"),
+                legacy._integer(first_owner.get("source_sample_index"), "source index"),
+            )
+        )
+        if first_sample is None:
+            raise NativePassbandError("first production owner has no reference sample")
+        coefficient_errors.append(
+            _validate_basis(
+                frame.get("passband_basis"),
+                (first_sample.sensitivity_value, first_sample.sensitivity_frequency_hz),
+            )
+        )
+        passband = legacy._object(frame.get("passband"), "passband summary")
+        legacy._require_exact_fields(
+            passband,
+            {"response_removed", "continuity", "validity"},
+            "passband summary",
+        )
+        if passband.get("response_removed") is not False:
+            raise NativePassbandError(
+                "production passband summary claims response removal"
+            )
+        continuity = legacy._object(passband.get("continuity"), "passband continuity")
+        window_start = legacy._utc_nanos(
+            frame.get("window_start_utc"), "frame window start"
+        )
+        window_end = legacy._utc_nanos(
+            frame.get("window_end_exclusive_utc"), "frame window end"
+        )
+        if window_end - window_start != 1_000_000_000:
+            raise NativePassbandError("production frame is not one native second")
+        health = legacy._object(frame.get("health"), "frame health")
+        legacy._require_exact_fields(
+            health, {"station_health", "channel"}, "frame health"
+        )
+        station_health = legacy._object(health.get("station_health"), "station health")
+        legacy._require_exact_fields(
+            station_health,
+            {
+                "level",
+                "detection_recommendation",
+                "amplitude_recommendation",
+                "healthy_channels",
+                "unknown_channels",
+                "degraded_channels",
+                "ineligible_channels",
+            },
+            "station health",
+        )
+        channel_health = legacy._object(health.get("channel"), "channel health")
+        legacy._require_exact_fields(
+            channel_health,
+            {
+                "continuity",
+                "availability",
+                "level",
+                "detection_recommendation",
+                "amplitude_recommendation",
+                "reasons",
+            },
+            "channel health",
+        )
+        quality_reasons = [
+            legacy._string(reason, "component quality reason")
+            for reason in legacy._array(
+                frame.get("component_quality_reasons"), "component quality reasons"
+            )
+        ]
+        review_frames.append(
+            {
+                "interval_id": interval_id,
+                "window_start_unix_nanos": window_start,
+                "window_end_exclusive_unix_nanos": window_end,
+                "emission_reason": legacy._string(
+                    frame.get("emission_reason"), "emission reason"
+                ),
+                "component_eligibility": legacy._string(
+                    frame.get("component_eligibility"), "component eligibility"
+                ),
+                "component_quality_reasons": quality_reasons,
+                "health": health,
+                "continuity": continuity,
+                "validity": legacy._object(passband.get("validity"), "validity"),
+            }
+        )
+        comparison_index_set = set(comparison_indices)
+        for index, owner_value in enumerate(owners):
+            owner = legacy._object(owner_value, "sample owner")
+            record_sha256 = legacy._sha256(
+                owner.get("record_sha256"), "owner record SHA-256"
+            )
+            source_index = legacy._integer(
+                owner.get("source_sample_index"), "owner source index"
+            )
+            source_timestamp = legacy._utc_nanos(
+                owner.get("source_timestamp_utc"), "owner source timestamp"
+            )
+            archive_record_ordinal = legacy._integer(
+                owner.get("archive_record_ordinal"), "owner record ordinal"
+            )
+            timing_precision_basis = legacy._string(
+                owner.get("timing_precision_basis"), "owner timing basis"
+            )
+            timing_quantum_nanos = legacy._integer(
+                owner.get("timing_quantum_nanos"), "owner timing quantum"
+            )
+            expected = reference.get((record_sha256, source_index))
+            if (
+                expected is None
+                or expected.source_timestamp != source_timestamp
+                or expected.archive_record_ordinal != archive_record_ordinal
+                or expected.timing_precision_basis != timing_precision_basis
+                or expected.timing_quantum_nanos != timing_quantum_nanos
+            ):
+                raise NativePassbandError(
+                    "production owner disagrees with raw reference"
+                )
+            scalar_error = abs(float(scalar[index]) - expected.scalar_value)
+            output_error = abs(float(filtered[index]) - expected.filtered_value)
+            maximum_scalar_error = max(maximum_scalar_error, scalar_error)
+            maximum_output_error = max(maximum_output_error, output_error)
+            if scalar_error > max(
+                SCALAR_ABSOLUTE_TOLERANCE,
+                SCALAR_RELATIVE_TOLERANCE * abs(expected.scalar_value),
+            ):
+                scalar_failures += 1
+            if (
+                output_error
+                > OUTPUT_ABSOLUTE_TOLERANCE
+                + OUTPUT_RELATIVE_TOLERANCE * abs(expected.filtered_value)
+            ):
+                samplewise_failures += 1
+            start, end = interval_bounds[interval_id]
+            should_compare = expected.valid and start <= source_timestamp < end
+            if (index in comparison_index_set) != should_compare:
+                raise NativePassbandError(
+                    "comparison ranges disagree with frozen validity"
+                )
+            identity = (interval_id, record_sha256, source_index)
+            observed_records.add((interval_id, record_sha256))
+            all_production_values.append(float(filtered[index]))
+            all_reference_values.append(expected.filtered_value)
+            all_scalar_production.append(float(scalar[index]))
+            all_scalar_reference.append(expected.scalar_value)
+            all_timestamps.append(source_timestamp)
+            all_raw_values.append(expected.raw_value)
+            all_valid.append(should_compare)
+            all_sensitivity_values.append(expected.sensitivity_value)
+            all_sensitivity_frequencies.append(expected.sensitivity_frequency_hz)
+            all_interval_ids.append(interval_id)
+            if should_compare:
+                if identity in used_owners:
+                    raise NativePassbandError("comparison reuses a raw source sample")
+                used_owners.add(identity)
+                production_values.append(float(filtered[index]))
+                reference_values.append(expected.filtered_value)
+                scalar_production.append(float(scalar[index]))
+                scalar_reference.append(expected.scalar_value)
+                timestamps.append(source_timestamp)
+                raw_values.append(expected.raw_value)
+    expected_records = {
+        (interval_id, record_sha256)
+        for (interval_id, reference_fdsn), samples in references.items()
+        if reference_fdsn == fdsn
+        for record_sha256, _ in samples
+    }
+    if observed_records != expected_records:
+        raise NativePassbandError(
+            "production omits or adds an admitted vertical record"
+        )
+    observed_count = len(production_values)
+    if production_stream.get("valid_samples") != observed_count:
+        raise NativePassbandError("production valid-sample count disagrees with owners")
+    production_array = np.asarray(production_values, dtype=np.float64)
+    reference_array = np.asarray(reference_values, dtype=np.float64)
+    metric = _metric(production_array, reference_array)
+    failures = list(legacy._array(metric.get("failures"), "metric failures"))
+    if scalar_failures:
+        failures.append("scalar_samplewise_tolerance")
+    if samplewise_failures:
+        failures.append("filtered_samplewise_tolerance")
+    metric["scalar_samplewise_failures"] = scalar_failures
+    metric["filtered_samplewise_failures"] = samplewise_failures
+    metric["maximum_scalar_absolute_error"] = maximum_scalar_error
+    metric["maximum_filtered_absolute_error"] = maximum_output_error
+    metric["coefficient_maximum_absolute_error"] = max(coefficient_errors, default=0.0)
+    metric["failures"] = failures
+    if scalar_failures or samplewise_failures:
+        metric["verdict"] = "fail"
+    stream_comparison = StreamComparison(
+        station_id=station_id,
+        fdsn=fdsn,
+        production=production_array,
+        reference=reference_array,
+        scalar_production=np.asarray(scalar_production, dtype=np.float64),
+        scalar_reference=np.asarray(scalar_reference, dtype=np.float64),
+        timestamps=np.asarray(timestamps, dtype=np.int64),
+        raw_values=np.asarray(raw_values, dtype=np.float64),
+        all_production=np.asarray(all_production_values, dtype=np.float64),
+        all_reference=np.asarray(all_reference_values, dtype=np.float64),
+        all_scalar_production=np.asarray(all_scalar_production, dtype=np.float64),
+        all_scalar_reference=np.asarray(all_scalar_reference, dtype=np.float64),
+        all_timestamps=np.asarray(all_timestamps, dtype=np.int64),
+        all_raw_values=np.asarray(all_raw_values, dtype=np.float64),
+        all_valid=np.asarray(all_valid, dtype=np.bool_),
+        all_sensitivity_values=np.asarray(all_sensitivity_values, dtype=np.float64),
+        all_sensitivity_frequencies_hz=np.asarray(
+            all_sensitivity_frequencies, dtype=np.float64
+        ),
+        all_interval_ids=tuple(all_interval_ids),
+        review_frames=tuple(review_frames),
+    )
+    return metric, stream_comparison
+
+
+def _read_inventories(
+    object_root: Path,
+    receipt: JsonObject,
+    configuration: JsonObject,
+) -> dict[str, Inventory]:
+    receipt_objects = legacy._receipt_objects(receipt)
+    verified: set[str] = set()
+    inventories: dict[str, Inventory] = {}
+    for station_value in legacy._array(configuration.get("stations"), "stations"):
+        station = legacy._object(station_value, "station")
+        station_id = legacy._string(station.get("station_id"), "station id")
+        path = legacy._verified_object_path(
+            object_root,
+            receipt_objects,
+            legacy._string(station.get("stationxml_key"), "StationXML key"),
+            legacy._sha256(station.get("stationxml_sha256"), "StationXML SHA-256"),
+            verified,
+        )
+        inventories[station_id] = read_inventory(path, format="STATIONXML")
+    return inventories
+
+
+def _validate_production(
+    production: JsonObject,
+    configuration_sha256: str,
+    plan_sha256: str,
+    plan: JsonObject,
+) -> None:
+    legacy._require_exact_fields(
+        production,
+        {
+            "schema_version",
+            "exporter_identity",
+            "evidence_class",
+            "qualification",
+            "exp0012_registration_sha256",
+            "configuration_sha256",
+            "plan_sha256",
+            "plan_record_rows_sha256",
+            "corpus",
+            "native_sample_rate_hz",
+            "high_pass_hz",
+            "low_pass_hz",
+            "order_per_section",
+            "warmup_samples",
+            "lookahead_samples",
+            "response_removed",
+            "resampled",
+            "orientation_applied",
+            "streams",
+            "claim_limits",
+            "deterministic_summary_sha256",
+        },
+        "EXP-0012 production export",
+    )
+    if (
+        production.get("schema_version") != PRODUCTION_SCHEMA
+        or production.get("exporter_identity") != PRODUCTION_IDENTITY
+        or production.get("evidence_class") != EVIDENCE_CLASS
+        or production.get("exp0012_registration_sha256") != REGISTRATION_SHA256
+        or production.get("configuration_sha256") != configuration_sha256
+        or production.get("plan_sha256") != plan_sha256
+        or production.get("plan_record_rows_sha256") != plan.get("record_rows_sha256")
+        or production.get("native_sample_rate_hz") != 100
+        or production.get("high_pass_hz") != HIGH_PASS_HZ
+        or production.get("low_pass_hz") != LOW_PASS_HZ
+        or production.get("order_per_section") != FILTER_ORDER
+        or production.get("warmup_samples") != WARMUP_SAMPLES
+        or production.get("lookahead_samples") != 0
+        or production.get("response_removed") is not False
+        or production.get("resampled") is not False
+        or production.get("orientation_applied") is not False
+    ):
+        raise NativePassbandError(
+            "EXP-0012 production lineage or representation changed"
+        )
+    claims = legacy._object(production.get("claim_limits"), "production claims")
+    legacy._require_exact_fields(
+        claims,
+        {
+            "raw_provider_values_retained",
+            "derived_scalar_and_passband_values_retained",
+            "public_redistribution_authorized",
+            "response_removed",
+            "broadband_physical_accuracy",
+            "detector_threshold_tuning",
+            "detector_or_picker_selection",
+            "protected_comparison",
+            "captured_or_modeled_latency",
+            "warning_time",
+            "warning_capability",
+            "operational_qualification",
+        },
+        "production claims",
+    )
+    if claims.get("derived_scalar_and_passband_values_retained") is not True or any(
+        claims.get(name) is not False
+        for name in claims
+        if name != "derived_scalar_and_passband_values_retained"
+    ):
+        raise NativePassbandError("EXP-0012 production claim boundary expanded")
+    corpus = legacy._object(production.get("corpus"), "production corpus")
+    legacy._require_exact_fields(
+        corpus,
+        {
+            "provider_id",
+            "archive_endpoint_id",
+            "source_terms_id",
+            "acquisition_receipt_schema",
+            "acquisition_receipt_sha256",
+            "manifest_sha256",
+            "plan_id",
+            "object_payloads_retained",
+            "payloads_public_redistribution_authorized",
+        },
+        "production corpus",
+    )
+    if (
+        corpus.get("provider_id") != "scedc-pds"
+        or corpus.get("archive_endpoint_id") != "scedc-pds"
+        or corpus.get("source_terms_id") != "scedc-aws-direct-grant/2026-08-16"
+        or corpus.get("acquisition_receipt_sha256") != RECEIPT_SHA256
+        or corpus.get("object_payloads_retained") is not True
+        or corpus.get("payloads_public_redistribution_authorized") is not False
+    ):
+        raise NativePassbandError("EXP-0012 production corpus lineage changed")
+    legacy._sha256(corpus.get("manifest_sha256"), "production manifest SHA-256")
+    legacy._string(corpus.get("plan_id"), "production corpus plan id")
+    legacy._sha256(
+        production.get("deterministic_summary_sha256"), "production summary SHA-256"
+    )
+
+
+def _numerical_verdict(metrics: dict[str, JsonObject]) -> str:
+    verdicts = {
+        legacy._string(metric.get("verdict"), "stream verdict")
+        for metric in metrics.values()
+    }
+    if "fail" in verdicts:
+        return "fail"
+    if verdicts == {"pass"} and len(metrics) == 2:
+        return "pass"
+    return "insufficient_evidence"
+
+
+def _require_evaluator_output_parent(
+    production_path: Path, diagnostic_directory: Path, output_path: Path
+) -> None:
+    parent = production_path.parent
+    if diagnostic_directory.parent != parent or output_path.parent != parent:
+        raise NativePassbandError("EXP-0012 outputs must share one fresh parent")
+    if not production_path.is_file():
+        raise NativePassbandError("EXP-0012 production export is not a regular file")
+    entries = list(parent.iterdir())
+    if entries != [production_path]:
+        raise NativePassbandError(
+            "EXP-0012 evaluator parent must contain only the production export"
+        )
+
+
+def evaluate_run(args: argparse.Namespace) -> JsonObject:
+    """Run one exact-bound fresh EXP-0012 comparison."""
+    object_root = legacy._absolute_argument_path(args.object_root, "object root")
+    receipt_path = legacy._absolute_argument_path(args.receipt, "receipt")
+    configuration_path = legacy._absolute_argument_path(
+        args.configuration, "configuration"
+    )
+    registration_path = legacy._absolute_argument_path(
+        args.registration, "EXP-0012 registration"
+    )
+    review_criteria_path = legacy._absolute_argument_path(
+        args.review_criteria, "EXP-0012 review criteria"
+    )
+    plan_path = legacy._absolute_argument_path(args.plan, "EXP-0012 plan")
+    production_path = legacy._absolute_argument_path(
+        args.production_export, "EXP-0012 production export"
+    )
+    output_path = legacy._absolute_argument_path(args.output, "EXP-0012 output")
+    diagnostic_directory = legacy._absolute_argument_path(
+        args.diagnostic_directory, "EXP-0012 diagnostics"
+    )
+    for path, label in (
+        (object_root, "object root"),
+        (receipt_path, "receipt"),
+        (plan_path, "EXP-0012 plan"),
+        (production_path, "EXP-0012 production export"),
+    ):
+        legacy._require_private_path(path, label, existing=True)
+    legacy._require_private_path(output_path, "EXP-0012 output", existing=False)
+    legacy._require_private_path(
+        diagnostic_directory, "EXP-0012 diagnostics", existing=False
+    )
+    if output_path.exists() or diagnostic_directory.exists():
+        raise NativePassbandError("EXP-0012 outputs must be new and no-clobber")
+    _require_evaluator_output_parent(production_path, diagnostic_directory, output_path)
+    if args.registration_sha256 != REGISTRATION_SHA256:
+        raise NativePassbandError("EXP-0012 registration hash is not frozen")
+    _require_registered_corpus_hashes(args.receipt_sha256, args.configuration_sha256)
+    if args.review_criteria_sha256 != REVIEW_CRITERIA_SHA256:
+        raise NativePassbandError("EXP-0012 review-criteria hash is not frozen")
+    receipt = legacy._read_bound_json(receipt_path, args.receipt_sha256, "receipt")
+    configuration = legacy._read_bound_json(
+        configuration_path, args.configuration_sha256, "configuration"
+    )
+    registration = legacy._read_bound_json(
+        registration_path, args.registration_sha256, "EXP-0012 registration"
+    )
+    review_criteria = legacy._read_bound_json(
+        review_criteria_path,
+        args.review_criteria_sha256,
+        "EXP-0012 review criteria",
+    )
+    plan = legacy._read_bound_json(plan_path, args.plan_sha256, "EXP-0012 plan")
+    production = legacy._read_bound_json(
+        production_path, args.production_export_sha256, "EXP-0012 production export"
+    )
+    validate_registration(registration)
+    review = _validate_review_criteria(review_criteria)
+    rebuilt_plan, bindings = _build_plan(
+        object_root,
+        receipt,
+        configuration,
+        args.configuration_sha256,
+        registration,
+    )
+    if plan != rebuilt_plan:
+        raise NativePassbandError(
+            "EXP-0012 plan changed between planning and evaluation"
+        )
+    _validate_production(production, args.configuration_sha256, args.plan_sha256, plan)
+    inventories = _read_inventories(object_root, receipt, configuration)
+    references: dict[tuple[str, str], dict[tuple[str, int], ReferenceSample]] = {}
+    warning_counts: Counter[str] = Counter()
+    for binding in bindings:
+        reference, warnings = _decode_reference(
+            binding, inventories[binding.station_id]
+        )
+        references[(binding.interval_id, binding.fdsn)] = reference
+        warning_counts.update(warnings)
+    interval_bounds = {
+        legacy._string(interval.get("interval_id"), "interval id"): (
+            legacy._integer(interval.get("start_unix_nanos"), "interval start"),
+            legacy._integer(interval.get("end_exclusive_unix_nanos"), "interval end"),
+        )
+        for interval in (
+            legacy._object(value, "interval")
+            for value in legacy._array(configuration.get("intervals"), "intervals")
+        )
+    }
+    metrics: dict[str, JsonObject] = {}
+    comparisons: dict[str, StreamComparison] = {}
+    for stream_value in legacy._array(production.get("streams"), "production streams"):
+        stream = legacy._object(stream_value, "production stream")
+        metric, comparison = _compare_stream(stream, references, interval_bounds)
+        if comparison.fdsn in metrics:
+            raise NativePassbandError("production repeats an EXP-0012 stream")
+        metrics[comparison.fdsn] = metric
+        comparisons[comparison.fdsn] = comparison
+    if set(metrics) != set(REGISTERED_STREAMS.values()):
+        raise NativePassbandError("production omits one registered EXP-0012 stream")
+    numerical_verdict = _numerical_verdict(metrics)
+    # Review aids are generated in the same sole evaluator invocation. Their
+    # human morphology/continuity disposition remains pending until inspected.
+    plan_bytes = plan_path.stat().st_size
+    production_bytes = production_path.stat().st_size
+    diagnostics = _write_review_aids(
+        diagnostic_directory,
+        comparisons,
+        review,
+        configuration,
+        MAX_PRIVATE_ARTIFACT_BYTES - plan_bytes - production_bytes,
+    )
+    required_review_selection = legacy._string(
+        diagnostics.get("required_selection_status"), "review selection status"
+    )
+    physical_review_status = (
+        "pending_human_review"
+        if required_review_selection == "available"
+        else "insufficient_evidence_missing_review_class"
+    )
+    scientific_gate_c1 = (
+        "fail_stage_two_numerical_threshold"
+        if numerical_verdict == "fail"
+        else "insufficient_evidence_stage_two_numerical_or_sample_floor"
+        if numerical_verdict == "insufficient_evidence"
+        else "insufficient_evidence_missing_review_class"
+        if required_review_selection != "available"
+        else "insufficient_evidence_pending_physical_review"
+    )
+    result: JsonObject = {
+        "schema_version": RESULT_SCHEMA,
+        "evaluator_identity": EVALUATOR_IDENTITY,
+        "evidence_class": EVIDENCE_CLASS,
+        "qualification": (
+            "registered native-rate scalar-sensitivity/passband comparison; not "
+            "response removal, detector accuracy, latency, warning, protected, "
+            "or operational qualification"
+        ),
+        "input_sha256": {
+            "receipt": args.receipt_sha256,
+            "configuration": args.configuration_sha256,
+            "exp0012_registration": args.registration_sha256,
+            "review_criteria": args.review_criteria_sha256,
+            "value_free_plan": args.plan_sha256,
+            "production_export": args.production_export_sha256,
+        },
+        "runtime": {
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "obspy": obspy.__version__,
+            "platform": platform.platform(),
+            "network_access_used": False,
+        },
+        "record_plan": {
+            "record_rows": len(legacy._array(plan.get("record_rows"), "record rows")),
+            "record_rows_sha256": plan["record_rows_sha256"],
+            "candidate_valid_samples_by_stream": plan[
+                "candidate_valid_samples_by_stream"
+            ],
+            "header_only_and_full_decode_topology_equal": True,
+            "waveform_amplitudes_used_to_build_plan": False,
+        },
+        "filter_contract": {
+            "identity": "scipy.signal.butter+sosfilt/1.18.0",
+            "sample_rate_hz": SAMPLE_RATE_HZ,
+            "high_pass_order": FILTER_ORDER,
+            "high_pass_hz": HIGH_PASS_HZ,
+            "low_pass_order": FILTER_ORDER,
+            "low_pass_hz": LOW_PASS_HZ,
+            "warmup_samples": WARMUP_SAMPLES,
+            "response_removed": False,
+            "resampled": False,
+            "orientation_applied": False,
+        },
+        "natural_record_comparisons": metrics,
+        "reference_warning_counts": dict(sorted(warning_counts.items())),
+        "review_selection": diagnostics,
+        "stage_two_numerical_verdict": numerical_verdict,
+        "physical_review_status": physical_review_status,
+        "scientific_gate_c1": scientific_gate_c1,
+        "detector_or_picker_selection_authorized": False,
+        "claim_limits": {
+            "response_removal": False,
+            "broadband_physical_accuracy": False,
+            "detector_threshold_tuning": False,
+            "detector_or_picker_selection": False,
+            "protected_comparison": False,
+            "captured_or_modeled_latency": False,
+            "warning_time": False,
+            "warning_capability": False,
+            "operational_qualification": False,
+            "official_alert_equivalence": False,
+        },
+    }
+    result["deterministic_summary_sha256"] = record._domain_hash(
+        RESULT_HASH_DOMAIN, result
+    )
+    encoded = _encoded_json(result)
+    total = (
+        plan_bytes
+        + production_bytes
+        + len(encoded)
+        + legacy._integer(diagnostics.get("total_bytes"), "diagnostic bytes")
+    )
+    if total > MAX_PRIVATE_ARTIFACT_BYTES:
+        shutil.rmtree(diagnostic_directory, ignore_errors=True)
+        raise NativePassbandError("EXP-0012 private artifact cap exceeded")
+    try:
+        legacy._atomic_write_new(output_path, encoded)
+    except BaseException:
+        shutil.rmtree(diagnostic_directory, ignore_errors=True)
+        raise
+    return result
+
+
+def _trimmed_reference_rms(values: FloatArray) -> float:
+    if values.size != REVIEW_WINDOW_SAMPLES or not np.isfinite(values).all():
+        raise NativePassbandError("robust-RMS input is not one complete minute")
+    ordered = np.sort(np.square(values))
+    trim = math.floor(ordered.size * 0.05)
+    retained = ordered[trim : ordered.size - trim]
+    if retained.size == 0:
+        raise NativePassbandError("robust-RMS trim removed every value")
+    return float(np.sqrt(np.mean(retained)))
+
+
+def _configured_interval_bounds(
+    configuration: JsonObject,
+) -> dict[str, tuple[int, int]]:
+    return {
+        legacy._string(interval.get("interval_id"), "interval id"): (
+            legacy._integer(interval.get("start_unix_nanos"), "interval start"),
+            legacy._integer(interval.get("end_exclusive_unix_nanos"), "interval end"),
+        )
+        for interval in (
+            legacy._object(value, "interval")
+            for value in legacy._array(configuration.get("intervals"), "intervals")
+        )
+    }
+
+
+def _slice_sample_indices(
+    comparison: StreamComparison, interval_id: str, start: int, end: int
+) -> npt.NDArray[np.int64]:
+    return np.asarray(
+        [
+            index
+            for index, (candidate_interval, timestamp) in enumerate(
+                zip(
+                    comparison.all_interval_ids,
+                    comparison.all_timestamps,
+                    strict=True,
+                )
+            )
+            if candidate_interval == interval_id and start <= int(timestamp) < end
+        ],
+        dtype=np.int64,
+    )
+
+
+def _select_review_slices(
+    review: JsonObject,
+    configuration: JsonObject,
+    comparisons: dict[str, StreamComparison],
+) -> JsonObject:
+    """Select every frozen review slice without using implementation disagreement."""
+    bounds = _configured_interval_bounds(configuration)
+    non_catalog = {
+        legacy._string(value, "non-catalog interval")
+        for value in legacy._array(
+            review.get("non_catalog_interval_ids"), "non-catalog intervals"
+        )
+    }
+    contexts = [
+        legacy._object(value, "catalog context")
+        for value in legacy._array(review.get("catalog_contexts"), "catalog contexts")
+    ]
+    by_station: JsonObject = {}
+    all_station_requirements_available = True
+    for comparison in sorted(comparisons.values(), key=lambda item: item.station_id):
+        buckets: dict[tuple[str, int], list[int]] = defaultdict(list)
+        for index, (interval_id, timestamp, valid) in enumerate(
+            zip(
+                comparison.all_interval_ids,
+                comparison.all_timestamps,
+                comparison.all_valid,
+                strict=True,
+            )
+        ):
+            if valid and interval_id in non_catalog:
+                minute = int(timestamp) - int(timestamp) % REVIEW_WINDOW_NANOS
+                buckets[(interval_id, minute)].append(index)
+        eligible_windows: list[JsonObject] = []
+        for (interval_id, start), indices in buckets.items():
+            indices.sort(key=lambda index: int(comparison.all_timestamps[index]))
+            timestamps = comparison.all_timestamps[indices]
+            expected = (
+                start
+                + np.arange(REVIEW_WINDOW_SAMPLES, dtype=np.int64) * SAMPLE_PERIOD_NANOS
+            )
+            if timestamps.size == REVIEW_WINDOW_SAMPLES and np.array_equal(
+                timestamps, expected
+            ):
+                eligible_windows.append(
+                    {
+                        "interval_id": interval_id,
+                        "start_unix_nanos": start,
+                        "end_exclusive_unix_nanos": start + REVIEW_WINDOW_NANOS,
+                        "trimmed_reference_output_rms": _trimmed_reference_rms(
+                            comparison.all_reference[indices]
+                        ),
+                        "eligible_samples": REVIEW_WINDOW_SAMPLES,
+                        "availability": "available",
+                    }
+                )
+        eligible_windows.sort(
+            key=lambda item: (
+                legacy._number(item["trimmed_reference_output_rms"], "trimmed RMS"),
+                legacy._integer(item["start_unix_nanos"], "window start"),
+            )
+        )
+        selections: list[JsonObject] = []
+        quiet: JsonObject | None = None
+        noisy: JsonObject | None = None
+        if eligible_windows:
+            quiet = {"kind": "quiet", **eligible_windows[0]}
+            noisy = {"kind": "noisy", **eligible_windows[-1]}
+            selections.extend((quiet, noisy))
+        catalog_selections: list[JsonObject] = []
+        for ordinal, context in enumerate(contexts, start=1):
+            interval_id = legacy._string(
+                context.get("interval_id"), "catalog interval id"
+            )
+            if interval_id not in bounds:
+                raise NativePassbandError("catalog context names an unknown interval")
+            start, end = bounds[interval_id]
+            sample_count = int(
+                _slice_sample_indices(comparison, interval_id, start, end).size
+            )
+            selection: JsonObject = {
+                "kind": "catalog_context",
+                "ordinal": ordinal,
+                "interval_id": interval_id,
+                "event_id": legacy._string(context.get("event_id"), "event id"),
+                "origin_utc": legacy._string(
+                    context.get("origin_utc"), "catalog origin"
+                ),
+                "magnitude": legacy._number(
+                    context.get("magnitude"), "catalog magnitude"
+                ),
+                "distance_km": legacy._number(
+                    legacy._object(
+                        context.get("distance_km_by_station"), "catalog distances"
+                    ).get(comparison.station_id),
+                    "catalog distance",
+                ),
+                "start_unix_nanos": start,
+                "end_exclusive_unix_nanos": end,
+                "observed_samples": sample_count,
+                "availability": "available" if sample_count else "unavailable",
+                "catalog_supplies_phase_truth": False,
+            }
+            catalog_selections.append(selection)
+            selections.append(selection)
+        continuity_selections: list[JsonObject] = []
+        reset_frames = [
+            frame
+            for frame in comparison.review_frames
+            if legacy._object(frame.get("continuity"), "continuity").get("state")
+            in {"first_observed", "reset"}
+        ]
+        reset_frames.sort(
+            key=lambda frame: legacy._integer(
+                frame.get("window_start_unix_nanos"), "reset start"
+            )
+        )
+        for ordinal, frame in enumerate(reset_frames, start=1):
+            interval_id = legacy._string(frame.get("interval_id"), "reset interval")
+            start = legacy._integer(frame.get("window_start_unix_nanos"), "reset start")
+            _, interval_end = bounds[interval_id]
+            recovery = min(
+                (
+                    int(timestamp)
+                    for candidate_interval, timestamp, valid in zip(
+                        comparison.all_interval_ids,
+                        comparison.all_timestamps,
+                        comparison.all_valid,
+                        strict=True,
+                    )
+                    if valid
+                    and candidate_interval == interval_id
+                    and timestamp >= start
+                ),
+                default=None,
+            )
+            review_end = min(
+                interval_end,
+                max(
+                    start + REVIEW_WINDOW_NANOS,
+                    recovery + REVIEW_WINDOW_NANOS if recovery is not None else start,
+                ),
+            )
+            selection = {
+                "kind": "continuity_reset",
+                "ordinal": ordinal,
+                "interval_id": interval_id,
+                "continuity": frame["continuity"],
+                "start_unix_nanos": start,
+                "end_exclusive_unix_nanos": review_end,
+                "first_post_warmup_recovery_unix_nanos": recovery,
+                "availability": "available" if recovery is not None else "unavailable",
+            }
+            continuity_selections.append(selection)
+            selections.append(selection)
+        quiet_noisy_available = quiet is not None and noisy is not None
+        catalog_available = len(catalog_selections) == 3 and all(
+            item.get("availability") == "available" for item in catalog_selections
+        )
+        continuity_available = bool(continuity_selections) and all(
+            item.get("availability") == "available" for item in continuity_selections
+        )
+        station_available = (
+            quiet_noisy_available and catalog_available and continuity_available
+        )
+        all_station_requirements_available &= station_available
+        by_station[comparison.station_id] = {
+            "fdsn": comparison.fdsn,
+            "quiet_noisy_selection_identity": (
+                "lowest-highest-five-percent-trimmed-reference-output-rms/1"
+            ),
+            "eligible_quiet_noisy_windows": len(eligible_windows),
+            "quiet": quiet,
+            "noisy": noisy,
+            "all_predeclared_catalog_contexts": catalog_selections,
+            "continuity_resets": continuity_selections,
+            "selections": selections,
+            "quiet_noisy_status": (
+                "available" if quiet_noisy_available else "insufficient_evidence"
+            ),
+            "catalog_context_status": (
+                "available" if catalog_available else "insufficient_evidence"
+            ),
+            "continuity_status": (
+                "available" if continuity_available else "insufficient_evidence"
+            ),
+        }
+    required_instruments = set(REGISTERED_STREAMS)
+    instruments_available = set(by_station) == required_instruments
+    required_status = (
+        "available"
+        if instruments_available and all_station_requirements_available
+        else "insufficient_evidence"
+    )
+    return {
+        "selection_identity": "EXP-0012-frozen-review-selection/1",
+        "selection_uses_production_reference_disagreement": False,
+        "by_station": by_station,
+        "instrument_classes_status": (
+            "available" if instruments_available else "insufficient_evidence"
+        ),
+        "required_selection_status": required_status,
+        "required_morphologies": ["impulsive", "emergent"],
+        "morphology_status": "pending_human_review",
+        "catalog_supplies_phase_truth": False,
+    }
+
+
+def _frame_context_summary(
+    comparison: StreamComparison, interval_id: str, start: int, end: int
+) -> JsonObject:
+    frames = [
+        frame
+        for frame in comparison.review_frames
+        if frame.get("interval_id") == interval_id
+        and legacy._integer(frame.get("window_start_unix_nanos"), "frame start") < end
+        and legacy._integer(frame.get("window_end_exclusive_unix_nanos"), "frame end")
+        > start
+    ]
+    eligibility: Counter[str] = Counter()
+    emission: Counter[str] = Counter()
+    quality: Counter[str] = Counter()
+    continuity: Counter[str] = Counter()
+    station_health: Counter[str] = Counter()
+    channel_health: Counter[str] = Counter()
+    for frame in frames:
+        eligibility[
+            legacy._string(frame.get("component_eligibility"), "eligibility")
+        ] += 1
+        emission[legacy._string(frame.get("emission_reason"), "emission")] += 1
+        quality.update(
+            legacy._string(value, "quality reason")
+            for value in legacy._array(
+                frame.get("component_quality_reasons"), "quality reasons"
+            )
+        )
+        continuity[
+            legacy._string(
+                legacy._object(frame.get("continuity"), "continuity").get("state"),
+                "continuity state",
+            )
+        ] += 1
+        health = legacy._object(frame.get("health"), "health")
+        station_health[
+            legacy._string(
+                legacy._object(health.get("station_health"), "station health").get(
+                    "level"
+                ),
+                "station health level",
+            )
+        ] += 1
+        channel_health[
+            legacy._string(
+                legacy._object(health.get("channel"), "channel health").get("level"),
+                "channel health level",
+            )
+        ] += 1
+    return {
+        "frames": len(frames),
+        "component_eligibility_counts": dict(sorted(eligibility.items())),
+        "emission_reason_counts": dict(sorted(emission.items())),
+        "component_quality_reason_counts": dict(sorted(quality.items())),
+        "continuity_state_counts": dict(sorted(continuity.items())),
+        "station_health_level_counts": dict(sorted(station_health.items())),
+        "channel_health_level_counts": dict(sorted(channel_health.items())),
+        "frame_context_sha256": record._domain_hash(
+            b"eew-exp0012-review-frame-context-v1\0", frames
+        ),
+    }
+
+
+def _write_review_plot(
+    directory: Path,
+    comparison: StreamComparison,
+    selection: JsonObject,
+    artifact_ordinal: int,
+) -> JsonObject | None:
+    import matplotlib.pyplot as plt
+
+    interval_id = legacy._string(selection.get("interval_id"), "plot interval")
+    start = legacy._integer(selection.get("start_unix_nanos"), "plot start")
+    end = legacy._integer(selection.get("end_exclusive_unix_nanos"), "plot end")
+    indices = _slice_sample_indices(comparison, interval_id, start, end)
+    if indices.size == 0:
+        return None
+    selected = indices
+    timestamps = comparison.all_timestamps[selected]
+    seconds = (timestamps - start).astype(np.float64) / 1.0e9
+
+    def broken(values: FloatArray) -> FloatArray:
+        result = np.asarray(values[selected], dtype=np.float64).copy()
+        if result.size > 1:
+            result[1:][np.diff(timestamps) > SAMPLE_PERIOD_NANOS] = np.nan
+        return result
+
+    raw = broken(comparison.all_raw_values)
+    scalar_a = broken(comparison.all_scalar_production)
+    scalar_b = broken(comparison.all_scalar_reference)
+    filtered_a = broken(comparison.all_production)
+    filtered_b = broken(comparison.all_reference)
+    residual = filtered_a - filtered_b
+    validity = comparison.all_valid[selected].astype(np.float64)
+    figure, axes = plt.subplots(5, 1, figsize=(12, 11), sharex=True)
+    axes[0].plot(seconds, raw, linewidth=0.55, color="#4c566a")
+    axes[0].set_ylabel("raw counts")
+    axes[1].plot(seconds, scalar_a, linewidth=0.7, label="series A")
+    axes[1].plot(seconds, scalar_b, linewidth=0.6, alpha=0.8, label="series B")
+    axes[1].set_ylabel("sensitivity scalar")
+    axes[1].legend(loc="upper right")
+    axes[2].plot(seconds, filtered_a, linewidth=0.7, label="series A")
+    axes[2].plot(seconds, filtered_b, linewidth=0.6, alpha=0.8, label="series B")
+    axes[2].set_ylabel("causal passband")
+    axes[2].legend(loc="upper right")
+    axes[3].plot(seconds, residual, linewidth=0.65, color="#bf616a")
+    axes[3].set_ylabel("A minus B")
+    axes[4].step(seconds, validity, linewidth=0.65, where="post")
+    axes[4].set_ylabel("eligible")
+    axes[4].set_ylim(-0.05, 1.05)
+    axes[4].set_xlabel("seconds from selected native timestamp")
+    kind = legacy._string(selection.get("kind"), "plot kind")
+    valid_samples = int(np.count_nonzero(comparison.all_valid[indices]))
+    sensitivity_values = sorted(
+        {float(value) for value in comparison.all_sensitivity_values[indices]}
+    )
+    sensitivity_frequencies = sorted(
+        {float(value) for value in comparison.all_sensitivity_frequencies_hz[indices]}
+    )
+    context = _frame_context_summary(comparison, interval_id, start, end)
+    figure.suptitle(f"Native-passband blinded review — {comparison.fdsn} — {kind}")
+    figure.text(
+        0.01,
+        0.005,
+        (
+            f"response_removed=false; native timestamps; valid={valid_samples}/"
+            f"{indices.size}; sensitivity={sensitivity_values}; "
+            f"anchor_hz={sensitivity_frequencies}; health="
+            f"{context['station_health_level_counts']}"
+        ),
+        fontsize=7,
+    )
+    figure.tight_layout(rect=(0.0, 0.025, 1.0, 0.97))
+    safe_fdsn = comparison.fdsn.replace(".", "_").replace("--", "empty")
+    name = f"{artifact_ordinal:03d}-{safe_fdsn}-{kind}.png"
+    path = directory / name
+    figure.savefig(path, dpi=120)
+    plt.close(figure)
+    payload = path.read_bytes()
+    return {
+        "kind": kind,
+        "station_id": comparison.station_id,
+        "fdsn": comparison.fdsn,
+        "interval_id": interval_id,
+        "start_unix_nanos": start,
+        "end_exclusive_unix_nanos": end,
+        "source_samples": int(indices.size),
+        "valid_samples": valid_samples,
+        "sensitivity_values": sensitivity_values,
+        "sensitivity_frequencies_hz": sensitivity_frequencies,
+        "input_unit": "M/S",
+        "output_unit": "COUNTS",
+        "response_removed": False,
+        "native_timestamps": True,
+        "series_mapping_for_evidence_owner": {
+            "A": "Rust production",
+            "B": "independent ObsPy/SciPy reference",
+        },
+        "reviewer_plot_is_candidate_name_blinded": True,
+        "health_and_eligibility": context,
+        "relative_file": name,
+        "bytes": len(payload),
+        "sha256": record._sha256_bytes(payload),
+        "contains_provider_derived_values": True,
+        "public_redistribution_authorized": False,
+    }
+
+
+def _write_review_aids(
+    directory: Path,
+    comparisons: dict[str, StreamComparison],
+    review: JsonObject,
+    configuration: JsonObject,
+    maximum_bytes: int,
+) -> JsonObject:
+    """Atomically write the complete frozen private diagnostic selection."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    matplotlib.rcParams["path.simplify"] = False
+    if directory.exists():
+        raise NativePassbandError("diagnostic directory must be new and no-clobber")
+    if maximum_bytes <= 0 or not directory.parent.is_dir():
+        raise NativePassbandError("diagnostic artifact budget or parent is unavailable")
+    selections = _select_review_slices(review, configuration, comparisons)
+    temporary = Path(
+        tempfile.mkdtemp(prefix=f".{directory.name}-", dir=directory.parent)
+    )
+    artifacts: list[JsonObject] = []
+    try:
+        by_station = legacy._object(selections.get("by_station"), "review stations")
+        artifact_ordinal = 0
+        for station_id, station_value in sorted(by_station.items()):
+            station = legacy._object(station_value, "review station")
+            fdsn = legacy._string(station.get("fdsn"), "review FDSN")
+            comparison = comparisons.get(fdsn)
+            if comparison is None or comparison.station_id != station_id:
+                raise NativePassbandError("review selection names an absent instrument")
+            for selection_value in legacy._array(
+                station.get("selections"), "station review selections"
+            ):
+                artifact_ordinal += 1
+                artifact = _write_review_plot(
+                    temporary,
+                    comparison,
+                    legacy._object(selection_value, "review selection"),
+                    artifact_ordinal,
+                )
+                if artifact is not None:
+                    artifacts.append(artifact)
+                    if (
+                        sum(
+                            legacy._integer(item["bytes"], "artifact bytes")
+                            for item in artifacts
+                        )
+                        > maximum_bytes
+                    ):
+                        raise NativePassbandError(
+                            "EXP-0012 diagnostics exceed their artifact budget"
+                        )
+        total = sum(
+            legacy._integer(item["bytes"], "artifact bytes") for item in artifacts
+        )
+        temporary.rename(directory)
+        return {
+            **selections,
+            "artifact_schema_version": "eew.exp0012-native-passband-review-aid/1",
+            "artifacts": artifacts,
+            "artifact_count": len(artifacts),
+            "total_bytes": total,
+            "all_artifacts_private": True,
+            "partial_output_inspected": False,
+        }
+    except BaseException:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
+
+def build_plan_parser() -> argparse.ArgumentParser:
+    """Build the value-free planning command-line parser."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--object-root", required=True)
+    parser.add_argument("--receipt", required=True)
+    parser.add_argument("--receipt-sha256", required=True)
+    parser.add_argument("--configuration", required=True)
+    parser.add_argument("--configuration-sha256", required=True)
+    parser.add_argument("--registration", required=True)
+    parser.add_argument("--registration-sha256", required=True)
+    parser.add_argument("--output", required=True)
+    return parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the independent comparison command-line parser."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--object-root", required=True)
+    parser.add_argument("--receipt", required=True)
+    parser.add_argument("--receipt-sha256", required=True)
+    parser.add_argument("--configuration", required=True)
+    parser.add_argument("--configuration-sha256", required=True)
+    parser.add_argument("--registration", required=True)
+    parser.add_argument("--registration-sha256", required=True)
+    parser.add_argument("--review-criteria", required=True)
+    parser.add_argument("--review-criteria-sha256", required=True)
+    parser.add_argument("--plan", required=True)
+    parser.add_argument("--plan-sha256", required=True)
+    parser.add_argument("--production-export", required=True)
+    parser.add_argument("--production-export-sha256", required=True)
+    parser.add_argument("--diagnostic-directory", required=True)
+    parser.add_argument("--output", required=True)
+    return parser
+
+
+def plan_main() -> int:
+    """Run the value-free planning command."""
+    try:
+        result = plan_run(build_plan_parser().parse_args())
+    except (OSError, NativePassbandError, ValueError, legacy.StageTwoError) as error:
+        print(f"EXP-0012 planning failed: {error}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "schema_version": result["schema_version"],
+                "planner_identity": result["planner_identity"],
+                "record_rows_sha256": result["record_rows_sha256"],
+                "deterministic_summary_sha256": result["deterministic_summary_sha256"],
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def main() -> int:
+    """Run the independent EXP-0012 comparison command."""
+    try:
+        result = evaluate_run(build_parser().parse_args())
+    except (OSError, NativePassbandError, ValueError, legacy.StageTwoError) as error:
+        print(f"EXP-0012 comparison failed: {error}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "schema_version": result["schema_version"],
+                "evaluator_identity": result["evaluator_identity"],
+                "stage_two_numerical_verdict": result["stage_two_numerical_verdict"],
+                "scientific_gate_c1": result["scientific_gate_c1"],
+                "deterministic_summary_sha256": result["deterministic_summary_sha256"],
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
