@@ -386,6 +386,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("event-rich-exp0014-profile-preflight") => {
             event_rich::export_exp0014_profile_preflight(std::env::args().skip(2))
         }
+        Some("event-rich-exp0014-qualified-admitted-sample-export") => {
+            event_rich::export_exp0014_qualified_admitted_samples(std::env::args().skip(2))
+        }
         _ => run_legacy(),
     }
 }

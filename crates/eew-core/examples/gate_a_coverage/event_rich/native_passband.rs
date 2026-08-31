@@ -8,7 +8,7 @@
 //! provider sample values.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fs,
     path::{Path, PathBuf},
@@ -21,10 +21,23 @@ use eew_core::{
     PhysicalUnit, WaveformHealthAnalyzer, WaveformHealthConfig,
 };
 use eew_domain::{ContentHash, MonotonicTimestamp, UtcTimestamp};
-use eew_ingest::TimingPrecisionBasis;
+use eew_ingest::{MiniSeedSamples, TimingPrecisionBasis};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::qualified_admitted_reference::{
+    EXP0014_REGISTRATION_SHA256, PLAN_IDENTITY as EXP0014_PLAN_IDENTITY,
+    PLAN_SCHEMA as EXP0014_PLAN_SCHEMA,
+    PLAN_SUMMARY_HASH_DOMAIN as EXP0014_PLAN_SUMMARY_HASH_DOMAIN,
+    PRODUCTION_IDENTITY as EXP0014_PRODUCTION_IDENTITY,
+    PRODUCTION_SCHEMA as EXP0014_PRODUCTION_SCHEMA,
+    PROFILE_OBJECTS_HASH_DOMAIN as EXP0014_PROFILE_OBJECTS_HASH_DOMAIN,
+    PROFILE_PREFLIGHT_IDENTITY as EXP0014_PROFILE_PREFLIGHT_IDENTITY,
+    PROFILE_PREFLIGHT_SCHEMA as EXP0014_PROFILE_PREFLIGHT_SCHEMA,
+    PROFILE_PREFLIGHT_SUMMARY_HASH_DOMAIN as EXP0014_PROFILE_PREFLIGHT_SUMMARY_HASH_DOMAIN,
+    RECORD_ROWS_HASH_DOMAIN as EXP0014_RECORD_ROWS_HASH_DOMAIN, inspect_qualified_records,
+    qualified_profiles_json,
+};
 use super::{
     ARCHIVE_ENDPOINT_ID, ConfiguredInterval, ConfiguredRole, EventRichConfiguration,
     ObjectNormalizationContext, PROVIDER_ID, ResultCorpusIdentity, SOURCE_TERMS_ID,
@@ -62,11 +75,14 @@ const EXP0013_PLAN_SUMMARY_HASH_DOMAIN: &[u8] =
     b"eew-exp0013-typed-native-passband-plan-summary-v1\0";
 const EXP0013_EXPORT_SUMMARY_HASH_DOMAIN: &[u8] =
     b"eew-exp0013-typed-native-passband-production-v1\0";
+const EXP0014_EXPORT_SUMMARY_HASH_DOMAIN: &[u8] =
+    b"eew-exp0014-qualified-admitted-sample-typed-production-v1\0";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RegistrationField {
     Exp0012,
     Exp0013,
+    Exp0014,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +139,26 @@ const EXP0013_SPEC: NativePassbandSpec = NativePassbandSpec {
     ),
 };
 
+const EXP0014_SPEC: NativePassbandSpec = NativePassbandSpec {
+    experiment_id: "EXP-0014",
+    output_environment: "EEW_GATE_A_EXP0014_PRODUCTION_DIRECTORY",
+    plan_schema: EXP0014_PLAN_SCHEMA,
+    planner_identity: EXP0014_PLAN_IDENTITY,
+    export_schema: EXP0014_PRODUCTION_SCHEMA,
+    exporter_identity: EXP0014_PRODUCTION_IDENTITY,
+    registration_sha256: EXP0014_REGISTRATION_SHA256,
+    registration_field: RegistrationField::Exp0014,
+    record_rows_hash_domain: EXP0014_RECORD_ROWS_HASH_DOMAIN,
+    plan_summary_hash_domain: EXP0014_PLAN_SUMMARY_HASH_DOMAIN,
+    export_summary_hash_domain: EXP0014_EXPORT_SUMMARY_HASH_DOMAIN,
+    qualification: concat!(
+        "private EXP-0014 profile-qualified admitted-integer and typed candidate ",
+        "values for one registered offline comparison; not universal decode ",
+        "equivalence, response removal, detector accuracy, latency, warning, or ",
+        "qualification"
+    ),
+};
+
 impl NativePassbandSpec {
     fn expected_unit(self, fdsn: &str) -> Option<PhysicalUnit> {
         match (self.registration_field, fdsn) {
@@ -136,6 +172,12 @@ impl NativePassbandSpec {
             (RegistrationField::Exp0013, "CI.PASC.00.HHZ" | "CI.BBB.00.HHZ") => {
                 Some(PhysicalUnit::MetresPerSecond)
             }
+            (RegistrationField::Exp0014, "CI.GSC.--.HNZ" | "CI.AAA.--.HNZ") => {
+                Some(PhysicalUnit::MetresPerSecondSquared)
+            }
+            (RegistrationField::Exp0014, "CI.PASC.00.HHZ" | "CI.BBB.00.HHZ") => {
+                Some(PhysicalUnit::MetresPerSecond)
+            }
             _ => None,
         }
     }
@@ -145,6 +187,7 @@ fn registration_fields(spec: NativePassbandSpec, value: &str) -> (Option<String>
     match spec.registration_field {
         RegistrationField::Exp0012 => (Some(value.to_owned()), None),
         RegistrationField::Exp0013 => (None, Some(value.to_owned())),
+        RegistrationField::Exp0014 => (None, None),
     }
 }
 
@@ -168,15 +211,31 @@ fn physical_unit_contract(
     Ok(Some(units))
 }
 
+struct PlanSummaryBindings<'a> {
+    registration_sha256: &'a str,
+    configuration_sha256: &'a str,
+    receipt_sha256: &'a str,
+    record_rows_sha256: &'a str,
+    candidate_valid_samples_by_stream: &'a BTreeMap<String, u64>,
+    physical_unit_by_stream: &'a Option<BTreeMap<String, String>>,
+    profile_preflight_sha256: Option<&'a str>,
+    profile_rows_sha256: Option<&'a str>,
+}
+
 fn plan_summary_hash(
     spec: NativePassbandSpec,
-    registration_sha256: &str,
-    configuration_sha256: &str,
-    receipt_sha256: &str,
-    record_rows_sha256: &str,
-    candidate_valid_samples_by_stream: &BTreeMap<String, u64>,
-    physical_unit_by_stream: &Option<BTreeMap<String, String>>,
+    bindings: PlanSummaryBindings<'_>,
 ) -> Result<String, Box<dyn Error>> {
+    let PlanSummaryBindings {
+        registration_sha256,
+        configuration_sha256,
+        receipt_sha256,
+        record_rows_sha256,
+        candidate_valid_samples_by_stream,
+        physical_unit_by_stream,
+        profile_preflight_sha256,
+        profile_rows_sha256,
+    } = bindings;
     match spec.registration_field {
         RegistrationField::Exp0012 => domain_hash(
             spec.plan_summary_hash_domain,
@@ -201,6 +260,22 @@ fn plan_summary_hash(
                     .ok_or("EXP-0013 plan is missing its physical-unit contract")?,
             ),
         ),
+        RegistrationField::Exp0014 => domain_hash(
+            spec.plan_summary_hash_domain,
+            &(
+                registration_sha256,
+                configuration_sha256,
+                receipt_sha256,
+                record_rows_sha256,
+                candidate_valid_samples_by_stream,
+                physical_unit_by_stream
+                    .as_ref()
+                    .ok_or("EXP-0014 plan is missing its physical-unit contract")?,
+                profile_preflight_sha256
+                    .ok_or("EXP-0014 plan is missing its profile-preflight hash")?,
+                profile_rows_sha256.ok_or("EXP-0014 plan is missing its profile-row hash")?,
+            ),
+        ),
     }
 }
 
@@ -208,6 +283,7 @@ fn plan_registration_sha256(plan: &ComparablePlan, spec: NativePassbandSpec) -> 
     match spec.registration_field {
         RegistrationField::Exp0012 => plan.exp0012_registration_sha256.as_deref(),
         RegistrationField::Exp0013 => plan.exp0013_registration_sha256.as_deref(),
+        RegistrationField::Exp0014 => plan.exp0014_registration_sha256.as_deref(),
     }
 }
 
@@ -219,7 +295,11 @@ pub(super) struct RecordPlanRow {
     fdsn: String,
     object_content_sha256: String,
     archive_record_ordinal: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_offset_bytes: Option<usize>,
     record_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_id: Option<String>,
     record_start_unix_nanos: i64,
     sample_count: u32,
     timing_precision_basis: String,
@@ -245,6 +325,28 @@ impl RecordPlanRow {
             self.segment_sample_offset,
         ])
     }
+
+    fn exp0014_hash_row(&self) -> Result<serde_json::Value, Box<dyn Error>> {
+        Ok(serde_json::json!([
+            self.station_id,
+            self.interval_id,
+            self.fdsn,
+            self.object_content_sha256,
+            self.archive_record_ordinal,
+            self.record_sha256,
+            self.record_start_unix_nanos,
+            self.sample_count,
+            self.timing_precision_basis,
+            self.timing_quantum_nanos,
+            self.segment_index,
+            self.segment_sample_offset,
+            self.record_offset_bytes
+                .ok_or("EXP-0014 record row omits its object offset")?,
+            self.profile_id
+                .as_deref()
+                .ok_or("EXP-0014 record row omits its qualified profile")?,
+        ]))
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -257,6 +359,8 @@ struct ComparablePlan {
     exp0012_registration_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     exp0013_registration_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exp0014_registration_sha256: Option<String>,
     configuration_sha256: String,
     receipt_sha256: String,
     record_rows: Vec<RecordPlanRow>,
@@ -264,6 +368,14 @@ struct ComparablePlan {
     candidate_valid_samples_by_stream: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     physical_unit_by_stream: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_preflight_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_rows_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_classification_before_amplitudes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_sample_decode_used: Option<bool>,
     waveform_amplitudes_used: bool,
     coalesced_trace_identity_used: bool,
     interpolation_used: bool,
@@ -280,6 +392,7 @@ struct PreparedInterval {
     fdsn: String,
     object_content_sha256: String,
     records: Vec<Arc<NormalizedWaveformRecord>>,
+    record_rows: Vec<RecordPlanRow>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -292,6 +405,11 @@ struct SampleOwner {
     signed_component_grid_residual_nanos: i64,
     timing_precision_basis: TimingPrecisionBasis,
     timing_quantum_nanos: u64,
+    record_offset_bytes: Option<usize>,
+    profile_id: Option<String>,
+    segment_index: u32,
+    segment_sample_offset: u64,
+    metadata_epoch_sha256: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +424,16 @@ struct SampleOwnerRun {
     signed_component_grid_residual_nanos: i64,
     timing_precision_basis: TimingPrecisionBasis,
     timing_quantum_nanos: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_offset_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment_index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment_first_sample_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata_epoch_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -336,6 +464,8 @@ struct NativePassbandFrame {
     comparison_ranges: Vec<SampleIndexRange>,
     scalar_values: Vec<f64>,
     filtered_values: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admitted_integer_values: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -400,6 +530,809 @@ struct ProductionExport {
     #[serde(flatten)]
     core: ProductionCore,
     deterministic_summary_sha256: String,
+}
+
+const EXP0014_ADMITTED_FILE: &str = "admitted-integers.json";
+const EXP0014_CANDIDATE_FILE: &str = "candidate-values.json";
+const EXP0014_MANIFEST_FILE: &str = "manifest.json";
+const EXP0014_ADMITTED_KIND: &str = "exp0014_admitted_integer_reference_input";
+const EXP0014_CANDIDATE_KIND: &str = "exp0014_production_candidate_values";
+const EXP0014_ADMITTED_HASH_DOMAIN: &[u8] =
+    b"eew-exp0014-qualified-admitted-integer-reference-input-v1\0";
+const EXP0014_CANDIDATE_HASH_DOMAIN: &[u8] =
+    b"eew-exp0014-qualified-admitted-sample-candidate-values-v1\0";
+const EXP0014_FRAME_TOPOLOGY_HASH_DOMAIN: &[u8] =
+    b"eew-exp0014-qualified-admitted-sample-frame-topology-v1\0";
+
+#[derive(Debug, Serialize)]
+struct Exp0014AdmittedFrame {
+    frame_ordinal: u64,
+    frame_topology_sha256: String,
+    interval_id: String,
+    window_index: i64,
+    window_start_utc: UtcTimestamp,
+    window_end_exclusive_utc: UtcTimestamp,
+    owner_runs: Vec<SampleOwnerRun>,
+    comparison_ranges: Vec<SampleIndexRange>,
+    admitted_integer_values: Vec<i32>,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014CandidateFrame {
+    frame_ordinal: u64,
+    frame_topology_sha256: String,
+    emission_reason: eew_core::ComponentEmissionReason,
+    component_eligibility: eew_core::ComponentEligibility,
+    component_quality_reasons: Vec<eew_core::ComponentQualityReason>,
+    health: NativeHealthSummary,
+    passband: serde_json::Value,
+    passband_basis: serde_json::Value,
+    scalar_values: Vec<f64>,
+    filtered_values: Vec<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014AdmittedStream {
+    station_id: String,
+    fdsn: String,
+    physical_unit: String,
+    frames: Vec<Exp0014AdmittedFrame>,
+    valid_samples: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014CandidateStream {
+    station_id: String,
+    fdsn: String,
+    physical_unit: String,
+    frames: Vec<Exp0014CandidateFrame>,
+    valid_samples: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014AdmittedCore {
+    artifact_kind: &'static str,
+    reference_input_identity: &'static str,
+    exp0014_registration_sha256: &'static str,
+    configuration_sha256: String,
+    profile_preflight_sha256: String,
+    plan_sha256: String,
+    plan_record_rows_sha256: String,
+    profile_rows_sha256: String,
+    streams: Vec<Exp0014AdmittedStream>,
+    full_private_raw_decode_count: u8,
+    production_scalar_or_filter_values_present: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014AdmittedArtifact {
+    #[serde(flatten)]
+    core: Exp0014AdmittedCore,
+    deterministic_summary_sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014CandidateCore {
+    artifact_kind: &'static str,
+    candidate_identity: &'static str,
+    exp0014_registration_sha256: &'static str,
+    configuration_sha256: String,
+    profile_preflight_sha256: String,
+    plan_sha256: String,
+    plan_record_rows_sha256: String,
+    profile_rows_sha256: String,
+    streams: Vec<Exp0014CandidateStream>,
+    reference_input_present: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014CandidateArtifact {
+    #[serde(flatten)]
+    core: Exp0014CandidateCore,
+    deterministic_summary_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Exp0014ArtifactFile {
+    relative_path: &'static str,
+    artifact_kind: &'static str,
+    sha256: String,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Exp0014ReferenceOrderContract {
+    admitted_integers_must_be_read_first: bool,
+    stationxml_reference_must_be_frozen_before_candidate_open: bool,
+    candidate_file_contains_no_reference_input: bool,
+    independent_private_raw_decode_authorized: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Exp0014ProductionClaims {
+    admitted_integer_samples_retained: bool,
+    original_transport_payloads_retained: bool,
+    derived_scalar_and_passband_values_retained: bool,
+    public_redistribution_authorized: bool,
+    response_removed: bool,
+    broadband_physical_accuracy: bool,
+    acceleration_velocity_equivalence: bool,
+    cross_unit_amplitude_comparison: bool,
+    detector_or_picker_selection: bool,
+    protected_comparison: bool,
+    captured_or_modeled_latency: bool,
+    warning_capability: bool,
+    operational_qualification: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014ManifestCore {
+    schema_version: &'static str,
+    exporter_identity: &'static str,
+    evidence_class: &'static str,
+    qualification: &'static str,
+    exp0014_registration_sha256: &'static str,
+    configuration_sha256: String,
+    receipt_sha256: String,
+    profile_preflight_sha256: String,
+    plan_sha256: String,
+    plan_record_rows_sha256: String,
+    profile_rows_sha256: String,
+    corpus: ResultCorpusIdentity,
+    native_sample_rate_hz: u32,
+    high_pass_hz: f64,
+    low_pass_hz: f64,
+    order_per_section: u32,
+    warmup_samples: usize,
+    lookahead_samples: usize,
+    response_removed: bool,
+    resampled: bool,
+    orientation_applied: bool,
+    files: [Exp0014ArtifactFile; 2],
+    reference_order: Exp0014ReferenceOrderContract,
+    claim_limits: Exp0014ProductionClaims,
+}
+
+#[derive(Debug, Serialize)]
+struct Exp0014Manifest {
+    #[serde(flatten)]
+    core: Exp0014ManifestCore,
+    deterministic_summary_sha256: String,
+}
+
+pub(super) struct Exp0014ProductionBundle {
+    pub(super) manifest: Vec<u8>,
+    pub(super) admitted: Vec<u8>,
+    pub(super) candidate: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct Exp0014ProfilePreflightBinding {
+    profile_rows_sha256: String,
+}
+
+fn json_object<'a>(
+    value: &'a serde_json::Value,
+    label: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, Box<dyn Error>> {
+    value
+        .as_object()
+        .ok_or_else(|| format!("{label} is not an object").into())
+}
+
+fn require_exact_json_fields(
+    value: &serde_json::Map<String, serde_json::Value>,
+    expected: &[&str],
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    let actual = value.keys().map(String::as_str).collect::<BTreeSet<_>>();
+    let expected = expected.iter().copied().collect::<BTreeSet<_>>();
+    if actual != expected {
+        return Err(format!("{label} fields changed").into());
+    }
+    Ok(())
+}
+
+fn read_exp0014_profile_preflight(
+    path: &Path,
+    expected_sha256: &str,
+    configuration_sha256: &str,
+    receipt_sha256: &str,
+) -> Result<Exp0014ProfilePreflightBinding, Box<dyn Error>> {
+    validate_sha256(expected_sha256)?;
+    let canonical = path.canonicalize()?;
+    refuse_file_in_git_worktree(&canonical, "EXP-0014 profile preflight")?;
+    let bytes = read_bounded_file(&canonical, MAX_PLAN_BYTES, "EXP-0014 profile preflight")?;
+    validate_value_free_json(&bytes)?;
+    if sha256_hex(&bytes) != expected_sha256 {
+        return Err("EXP-0014 profile-preflight hash disagrees with its binding".into());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let fields = json_object(&value, "EXP-0014 profile preflight")?;
+    require_exact_json_fields(
+        fields,
+        &[
+            "schema_version",
+            "inspector_identity",
+            "header_inspection_identity",
+            "evidence_class",
+            "experiment_id",
+            "exp0014_registration_sha256",
+            "configuration_sha256",
+            "receipt_sha256",
+            "provider_id",
+            "qualified_profiles",
+            "object_summaries",
+            "object_summaries_sha256",
+            "observed_profile_counts",
+            "records_inspected",
+            "qualified_records",
+            "profile_rows_sha256",
+            "retained_failures",
+            "unretained_failure_count",
+            "verdict",
+            "claim_limits",
+            "deterministic_summary_sha256",
+        ],
+        "EXP-0014 profile preflight",
+    )?;
+    if fields
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        != Some(EXP0014_PROFILE_PREFLIGHT_SCHEMA)
+        || fields
+            .get("inspector_identity")
+            .and_then(serde_json::Value::as_str)
+            != Some(EXP0014_PROFILE_PREFLIGHT_IDENTITY)
+        || fields
+            .get("evidence_class")
+            .and_then(serde_json::Value::as_str)
+            != Some(EVIDENCE_CLASS)
+        || fields
+            .get("experiment_id")
+            .and_then(serde_json::Value::as_str)
+            != Some("EXP-0014")
+        || fields
+            .get("exp0014_registration_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(EXP0014_REGISTRATION_SHA256)
+        || fields
+            .get("configuration_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(configuration_sha256)
+        || fields
+            .get("receipt_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(receipt_sha256)
+        || fields
+            .get("provider_id")
+            .and_then(serde_json::Value::as_str)
+            != Some(PROVIDER_ID)
+        || fields.get("qualified_profiles") != Some(&qualified_profiles_json()?)
+        || fields.get("verdict").and_then(serde_json::Value::as_str) != Some("pass")
+    {
+        return Err("EXP-0014 profile-preflight identity or verdict changed".into());
+    }
+    let retained_failures = fields
+        .get("retained_failures")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("EXP-0014 retained failures are not an array")?;
+    let unretained_failure_count = fields
+        .get("unretained_failure_count")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("EXP-0014 unretained failure count is invalid")?;
+    let records_inspected = fields
+        .get("records_inspected")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("EXP-0014 inspected record count is invalid")?;
+    let qualified_records = fields
+        .get("qualified_records")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("EXP-0014 qualified record count is invalid")?;
+    if !retained_failures.is_empty()
+        || unretained_failure_count != 0
+        || records_inspected == 0
+        || records_inspected != qualified_records
+    {
+        return Err("EXP-0014 profile preflight did not qualify every record".into());
+    }
+    let claims = json_object(
+        fields
+            .get("claim_limits")
+            .ok_or("EXP-0014 profile preflight omits claim limits")?,
+        "EXP-0014 profile-preflight claims",
+    )?;
+    if claims.len() != 9 || claims.values().any(|value| value.as_bool() != Some(false)) {
+        return Err("EXP-0014 profile-preflight claim boundary expanded".into());
+    }
+    let object_summaries = fields
+        .get("object_summaries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("EXP-0014 object summaries are not an array")?;
+    let mut object_rows = Vec::with_capacity(object_summaries.len());
+    for value in object_summaries {
+        let summary = json_object(value, "EXP-0014 object summary")?;
+        require_exact_json_fields(
+            summary,
+            &[
+                "station_id",
+                "interval_id",
+                "fdsn",
+                "object_sha256",
+                "object_bytes",
+                "records_inspected",
+                "qualified_records",
+                "profile_counts",
+                "first_record_start_unix_nanos",
+                "last_record_end_exclusive_unix_nanos",
+                "profile_rows_sha256",
+                "failures",
+            ],
+            "EXP-0014 object summary",
+        )?;
+        object_rows.push(serde_json::json!([
+            summary["station_id"],
+            summary["interval_id"],
+            summary["fdsn"],
+            summary["object_sha256"],
+            summary["object_bytes"],
+            summary["records_inspected"],
+            summary["qualified_records"],
+            summary["profile_counts"],
+            summary["first_record_start_unix_nanos"],
+            summary["last_record_end_exclusive_unix_nanos"],
+            summary["profile_rows_sha256"],
+            summary["failures"],
+        ]));
+    }
+    let object_summaries_sha256 = fields
+        .get("object_summaries_sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("EXP-0014 object-summary hash is invalid")?;
+    validate_sha256(object_summaries_sha256)?;
+    if domain_hash(EXP0014_PROFILE_OBJECTS_HASH_DOMAIN, &object_rows)? != object_summaries_sha256 {
+        return Err("EXP-0014 object-summary hash disagrees".into());
+    }
+    let observed_counts = fields
+        .get("observed_profile_counts")
+        .ok_or("EXP-0014 observed profile counts are absent")?;
+    let observed = json_object(observed_counts, "EXP-0014 observed profile counts")?;
+    let observed_total = observed.values().try_fold(0_u64, |total, value| {
+        let count = value
+            .as_u64()
+            .filter(|count| *count > 0)
+            .ok_or("EXP-0014 observed profile count is invalid")?;
+        total
+            .checked_add(count)
+            .ok_or("EXP-0014 observed profile count overflow")
+    })?;
+    if observed_total != records_inspected
+        || observed.keys().any(|profile| {
+            profile != super::qualified_admitted_reference::STEIM2_PROFILE_ID
+                && profile != super::qualified_admitted_reference::INT16_PROFILE_ID
+        })
+    {
+        return Err("EXP-0014 observed profile counts disagree".into());
+    }
+    let profile_rows_sha256 = fields
+        .get("profile_rows_sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("EXP-0014 profile-row hash is invalid")?
+        .to_owned();
+    validate_sha256(&profile_rows_sha256)?;
+    let summary = serde_json::json!([
+        fields["schema_version"],
+        fields["inspector_identity"],
+        fields["header_inspection_identity"],
+        fields["exp0014_registration_sha256"],
+        fields["configuration_sha256"],
+        fields["receipt_sha256"],
+        fields["object_summaries_sha256"],
+        observed_counts,
+        records_inspected,
+        qualified_records,
+        profile_rows_sha256,
+        serde_json::Value::Array(Vec::new()),
+        0,
+        "pass",
+        [
+            false, false, false, false, false, false, false, false, false
+        ],
+    ]);
+    let expected_summary = domain_hash(EXP0014_PROFILE_PREFLIGHT_SUMMARY_HASH_DOMAIN, &summary)?;
+    if fields
+        .get("deterministic_summary_sha256")
+        .and_then(serde_json::Value::as_str)
+        != Some(expected_summary.as_str())
+    {
+        return Err("EXP-0014 profile-preflight summary hash disagrees".into());
+    }
+    Ok(Exp0014ProfilePreflightBinding {
+        profile_rows_sha256,
+    })
+}
+
+pub(super) fn export_exp0014(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    let fields = arguments.collect::<Vec<_>>();
+    if fields.len() != 9 {
+        return Err(exp0014_usage().into());
+    }
+    let output = std::env::var_os(EXP0014_SPEC.output_environment)
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("{} is required", EXP0014_SPEC.output_environment))?;
+    require_exp0014_output_path(&output, Path::new(&fields[4]), Path::new(&fields[6]))?;
+    let bundle = build_exp0014_production_bundle_from_fields(&fields)?;
+    write_exp0014_bundle(&output, &bundle)
+}
+
+fn build_exp0014_production_bundle_from_fields(
+    fields: &[String],
+) -> Result<Exp0014ProductionBundle, Box<dyn Error>> {
+    let root = PathBuf::from(&fields[0]).canonicalize()?;
+    if !root.is_dir() || find_repository_root(&root).is_some() {
+        return Err("EXP-0014 object root must be an outside-Git directory".into());
+    }
+    let receipt_path = PathBuf::from(&fields[1]);
+    let configuration_path = PathBuf::from(&fields[2]);
+    let expected_configuration_sha256 = &fields[3];
+    let profile_preflight_path = PathBuf::from(&fields[4]);
+    let expected_profile_preflight_sha256 = &fields[5];
+    let plan_path = PathBuf::from(&fields[6]);
+    let expected_plan_sha256 = &fields[7];
+    let registration_sha256 = &fields[8];
+    require_registration_hash(registration_sha256, EXP0014_SPEC)?;
+
+    let (configuration, configuration_sha256) =
+        load_configuration(&configuration_path, expected_configuration_sha256)?;
+    let receipt = verify_event_rich_receipt(&receipt_path, &configuration)?;
+    let profile_preflight = read_exp0014_profile_preflight(
+        &profile_preflight_path,
+        expected_profile_preflight_sha256,
+        &configuration_sha256,
+        &configuration.corpus.acquisition_receipt_sha256,
+    )?;
+    let plan = read_plan(
+        &plan_path,
+        expected_plan_sha256,
+        registration_sha256,
+        &configuration,
+        &configuration_sha256,
+        EXP0014_SPEC,
+    )?;
+    if plan.profile_preflight_sha256.as_deref() != Some(expected_profile_preflight_sha256)
+        || plan.profile_rows_sha256.as_deref()
+            != Some(profile_preflight.profile_rows_sha256.as_str())
+    {
+        return Err("EXP-0014 plan and profile preflight bindings disagree".into());
+    }
+
+    // This is the first amplitude-bearing operation. The exact value-free
+    // profile preflight and plan have both passed and agree before it runs.
+    let (prepared, observed_rows) = prepare_inputs(&root, &receipt, &configuration, EXP0014_SPEC)?;
+    let observed_counts = candidate_counts_from_rows(&observed_rows, &configuration.intervals)?;
+    validate_plan_observations(&plan, &observed_rows, &observed_counts, EXP0014_SPEC)?;
+    let streams = process_prepared(prepared, &observed_counts, EXP0014_SPEC)?;
+    let (admitted_streams, candidate_streams) = split_exp0014_streams(streams)?;
+
+    let admitted_core = Exp0014AdmittedCore {
+        artifact_kind: EXP0014_ADMITTED_KIND,
+        reference_input_identity: "qualified-decoder-admitted-sample-typed-reference/1",
+        exp0014_registration_sha256: EXP0014_REGISTRATION_SHA256,
+        configuration_sha256: configuration_sha256.clone(),
+        profile_preflight_sha256: expected_profile_preflight_sha256.clone(),
+        plan_sha256: expected_plan_sha256.clone(),
+        plan_record_rows_sha256: plan.record_rows_sha256.clone(),
+        profile_rows_sha256: profile_preflight.profile_rows_sha256.clone(),
+        streams: admitted_streams,
+        full_private_raw_decode_count: 1,
+        production_scalar_or_filter_values_present: false,
+    };
+    let admitted_summary = domain_hash(EXP0014_ADMITTED_HASH_DOMAIN, &admitted_core)?;
+    let mut admitted = serde_json::to_vec(&Exp0014AdmittedArtifact {
+        core: admitted_core,
+        deterministic_summary_sha256: admitted_summary,
+    })?;
+    admitted.push(b'\n');
+
+    let candidate_core = Exp0014CandidateCore {
+        artifact_kind: EXP0014_CANDIDATE_KIND,
+        candidate_identity: "eew-core/exp0014-qualified-admitted-sample-candidate-values/1",
+        exp0014_registration_sha256: EXP0014_REGISTRATION_SHA256,
+        configuration_sha256: configuration_sha256.clone(),
+        profile_preflight_sha256: expected_profile_preflight_sha256.clone(),
+        plan_sha256: expected_plan_sha256.clone(),
+        plan_record_rows_sha256: plan.record_rows_sha256.clone(),
+        profile_rows_sha256: profile_preflight.profile_rows_sha256.clone(),
+        streams: candidate_streams,
+        reference_input_present: false,
+    };
+    let candidate_summary = domain_hash(EXP0014_CANDIDATE_HASH_DOMAIN, &candidate_core)?;
+    let mut candidate = serde_json::to_vec(&Exp0014CandidateArtifact {
+        core: candidate_core,
+        deterministic_summary_sha256: candidate_summary,
+    })?;
+    candidate.push(b'\n');
+
+    let admitted_file = Exp0014ArtifactFile {
+        relative_path: EXP0014_ADMITTED_FILE,
+        artifact_kind: EXP0014_ADMITTED_KIND,
+        sha256: sha256_hex(&admitted),
+        bytes: admitted.len(),
+    };
+    let candidate_file = Exp0014ArtifactFile {
+        relative_path: EXP0014_CANDIDATE_FILE,
+        artifact_kind: EXP0014_CANDIDATE_KIND,
+        sha256: sha256_hex(&candidate),
+        bytes: candidate.len(),
+    };
+    let manifest_core = Exp0014ManifestCore {
+        schema_version: EXP0014_SPEC.export_schema,
+        exporter_identity: EXP0014_SPEC.exporter_identity,
+        evidence_class: EVIDENCE_CLASS,
+        qualification: EXP0014_SPEC.qualification,
+        exp0014_registration_sha256: EXP0014_REGISTRATION_SHA256,
+        configuration_sha256,
+        receipt_sha256: configuration.corpus.acquisition_receipt_sha256.clone(),
+        profile_preflight_sha256: expected_profile_preflight_sha256.clone(),
+        plan_sha256: expected_plan_sha256.clone(),
+        plan_record_rows_sha256: plan.record_rows_sha256,
+        profile_rows_sha256: profile_preflight.profile_rows_sha256,
+        corpus: ResultCorpusIdentity {
+            provider_id: PROVIDER_ID,
+            archive_endpoint_id: ARCHIVE_ENDPOINT_ID,
+            source_terms_id: SOURCE_TERMS_ID,
+            acquisition_receipt_schema: configuration.corpus.acquisition_receipt_schema,
+            acquisition_receipt_sha256: configuration.corpus.acquisition_receipt_sha256,
+            manifest_sha256: configuration.corpus.manifest_sha256,
+            plan_id: configuration.corpus.plan_id,
+            object_payloads_retained: true,
+            payloads_public_redistribution_authorized: false,
+        },
+        native_sample_rate_hz: NATIVE_SAMPLE_RATE_HZ,
+        high_pass_hz: 0.5,
+        low_pass_hz: 20.0,
+        order_per_section: 2,
+        warmup_samples: WARMUP_SAMPLES,
+        lookahead_samples: 0,
+        response_removed: false,
+        resampled: false,
+        orientation_applied: false,
+        files: [admitted_file, candidate_file],
+        reference_order: Exp0014ReferenceOrderContract {
+            admitted_integers_must_be_read_first: true,
+            stationxml_reference_must_be_frozen_before_candidate_open: true,
+            candidate_file_contains_no_reference_input: true,
+            independent_private_raw_decode_authorized: false,
+        },
+        claim_limits: Exp0014ProductionClaims {
+            admitted_integer_samples_retained: true,
+            original_transport_payloads_retained: false,
+            derived_scalar_and_passband_values_retained: true,
+            public_redistribution_authorized: false,
+            response_removed: false,
+            broadband_physical_accuracy: false,
+            acceleration_velocity_equivalence: false,
+            cross_unit_amplitude_comparison: false,
+            detector_or_picker_selection: false,
+            protected_comparison: false,
+            captured_or_modeled_latency: false,
+            warning_capability: false,
+            operational_qualification: false,
+        },
+    };
+    let manifest_summary = domain_hash(EXP0014_SPEC.export_summary_hash_domain, &manifest_core)?;
+    let mut manifest = serde_json::to_vec_pretty(&Exp0014Manifest {
+        core: manifest_core,
+        deterministic_summary_sha256: manifest_summary,
+    })?;
+    manifest.push(b'\n');
+    let total = manifest
+        .len()
+        .checked_add(admitted.len())
+        .and_then(|value| value.checked_add(candidate.len()))
+        .ok_or("EXP-0014 production artifact byte count overflow")?;
+    if total > MAX_EXPORT_BYTES {
+        return Err(format!(
+            "EXP-0014 production artifact is {total} bytes; maximum is {MAX_EXPORT_BYTES}"
+        )
+        .into());
+    }
+    Ok(Exp0014ProductionBundle {
+        manifest,
+        admitted,
+        candidate,
+    })
+}
+
+fn split_exp0014_streams(
+    streams: Vec<NativePassbandStream>,
+) -> Result<(Vec<Exp0014AdmittedStream>, Vec<Exp0014CandidateStream>), Box<dyn Error>> {
+    let mut admitted_streams = Vec::with_capacity(streams.len());
+    let mut candidate_streams = Vec::with_capacity(streams.len());
+    for stream in streams {
+        let physical_unit = stream
+            .physical_unit
+            .ok_or("EXP-0014 stream omits its typed physical unit")?
+            .to_owned();
+        let mut admitted_frames = Vec::with_capacity(stream.frames.len());
+        let mut candidate_frames = Vec::with_capacity(stream.frames.len());
+        for (frame_ordinal, frame) in stream.frames.into_iter().enumerate() {
+            let NativePassbandFrame {
+                interval_id,
+                window_index,
+                window_start_utc,
+                window_end_exclusive_utc,
+                emission_reason,
+                component_eligibility,
+                component_quality_reasons,
+                health,
+                passband,
+                passband_basis,
+                owner_runs,
+                comparison_ranges,
+                scalar_values,
+                filtered_values,
+                admitted_integer_values,
+            } = frame;
+            let admitted_integer_values =
+                admitted_integer_values.ok_or("EXP-0014 frame omits admitted integer values")?;
+            if admitted_integer_values.is_empty()
+                || admitted_integer_values.len() != scalar_values.len()
+                || scalar_values.len() != filtered_values.len()
+            {
+                return Err("EXP-0014 frame value arrays are empty or misaligned".into());
+            }
+            if owner_runs.iter().any(|run| {
+                run.record_offset_bytes.is_none()
+                    || run.profile_id.is_none()
+                    || run.segment_index.is_none()
+                    || run.segment_first_sample_offset.is_none()
+                    || run.metadata_epoch_sha256.is_none()
+            }) {
+                return Err("EXP-0014 frame owner provenance is incomplete".into());
+            }
+            let frame_ordinal = u64::try_from(frame_ordinal)?;
+            let topology = serde_json::json!([
+                stream.station_id,
+                stream.fdsn,
+                physical_unit,
+                frame_ordinal,
+                interval_id,
+                window_index,
+                window_start_utc,
+                window_end_exclusive_utc,
+                owner_runs,
+                comparison_ranges,
+                admitted_integer_values.len(),
+            ]);
+            let frame_topology_sha256 = domain_hash(EXP0014_FRAME_TOPOLOGY_HASH_DOMAIN, &topology)?;
+            admitted_frames.push(Exp0014AdmittedFrame {
+                frame_ordinal,
+                frame_topology_sha256: frame_topology_sha256.clone(),
+                interval_id,
+                window_index,
+                window_start_utc,
+                window_end_exclusive_utc,
+                owner_runs,
+                comparison_ranges,
+                admitted_integer_values,
+            });
+            candidate_frames.push(Exp0014CandidateFrame {
+                frame_ordinal,
+                frame_topology_sha256,
+                emission_reason,
+                component_eligibility,
+                component_quality_reasons,
+                health,
+                passband,
+                passband_basis,
+                scalar_values,
+                filtered_values,
+            });
+        }
+        admitted_streams.push(Exp0014AdmittedStream {
+            station_id: stream.station_id.clone(),
+            fdsn: stream.fdsn.clone(),
+            physical_unit: physical_unit.clone(),
+            frames: admitted_frames,
+            valid_samples: stream.valid_samples,
+        });
+        candidate_streams.push(Exp0014CandidateStream {
+            station_id: stream.station_id,
+            fdsn: stream.fdsn,
+            physical_unit,
+            frames: candidate_frames,
+            valid_samples: stream.valid_samples,
+        });
+    }
+    Ok((admitted_streams, candidate_streams))
+}
+
+fn require_exp0014_output_path(
+    output: &Path,
+    profile_preflight: &Path,
+    plan: &Path,
+) -> Result<(), Box<dyn Error>> {
+    if !output.is_absolute() || output.exists() {
+        return Err("EXP-0014 production output must be a new absolute directory".into());
+    }
+    let parent = output
+        .parent()
+        .ok_or("EXP-0014 production output has no parent")?
+        .canonicalize()?;
+    if !parent.is_dir() || find_repository_root(&parent).is_some() {
+        return Err("EXP-0014 production parent must be outside Git".into());
+    }
+    let profile_preflight = profile_preflight.canonicalize()?;
+    let plan = plan.canonicalize()?;
+    if profile_preflight.parent() != Some(parent.as_path())
+        || plan.parent() != Some(parent.as_path())
+    {
+        return Err("EXP-0014 preflight, plan, and production must share one parent".into());
+    }
+    let actual = fs::read_dir(&parent)?
+        .map(|entry| entry.and_then(|entry| entry.path().canonicalize()))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let expected = BTreeSet::from([profile_preflight, plan]);
+    if actual != expected {
+        return Err("EXP-0014 production parent must contain only its preflight and plan".into());
+    }
+    Ok(())
+}
+
+fn write_exp0014_bundle(
+    output: &Path,
+    bundle: &Exp0014ProductionBundle,
+) -> Result<(), Box<dyn Error>> {
+    let parent = output
+        .parent()
+        .ok_or("EXP-0014 production output has no parent")?;
+    let name = output
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("EXP-0014 production directory name is not UTF-8")?;
+    let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
+    if temporary.exists() {
+        return Err("EXP-0014 production temporary directory already exists".into());
+    }
+    fs::create_dir(&temporary)?;
+    let result = (|| -> Result<(), Box<dyn Error>> {
+        for (name, bytes) in [
+            (EXP0014_ADMITTED_FILE, bundle.admitted.as_slice()),
+            (EXP0014_CANDIDATE_FILE, bundle.candidate.as_slice()),
+            (EXP0014_MANIFEST_FILE, bundle.manifest.as_slice()),
+        ] {
+            let path = temporary.join(name);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            use std::io::Write as _;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            if fs::read(&path)? != bytes {
+                return Err(format!("EXP-0014 production readback changed {name}").into());
+            }
+        }
+        fs::rename(&temporary, output)?;
+        Ok(())
+    })();
+    if result.is_err() && temporary.exists() {
+        fs::remove_dir_all(&temporary)?;
+    }
+    result
+}
+
+fn exp0014_usage() -> String {
+    concat!(
+        "usage: gate_a_coverage event-rich-exp0014-qualified-admitted-sample-export ",
+        "<private-object-root> <private-acquisition-receipt> <run-configuration-json> ",
+        "<run-configuration-sha256> <profile-preflight-json> <profile-preflight-sha256> ",
+        "<value-free-plan-json> <value-free-plan-sha256> <exp0014-registration-sha256>"
+    )
+    .to_owned()
 }
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -500,7 +1433,7 @@ fn build_export_with_spec(
     let (configuration, configuration_sha256) =
         load_configuration(&configuration_path, expected_configuration_sha256)?;
     let receipt = verify_event_rich_receipt(&receipt_path, &configuration)?;
-    let (prepared, rows) = prepare_inputs(&root, &receipt, &configuration)?;
+    let (prepared, rows) = prepare_inputs(&root, &receipt, &configuration, spec)?;
     let candidate_valid_samples_by_stream =
         candidate_counts_from_rows(&rows, &configuration.intervals)?;
     let plan = read_plan(
@@ -562,10 +1495,10 @@ fn build_export_with_spec(
             warning_capability: false,
             operational_qualification: false,
             acceleration_velocity_equivalence: (spec.registration_field
-                == RegistrationField::Exp0013)
+                != RegistrationField::Exp0012)
                 .then_some(false),
             cross_unit_amplitude_comparison: (spec.registration_field
-                == RegistrationField::Exp0013)
+                != RegistrationField::Exp0012)
                 .then_some(false),
         },
     };
@@ -620,7 +1553,7 @@ fn build_project_authored_test_plan_with_spec(
     let (configuration, configuration_sha256) =
         load_configuration(&configuration_path, &fields[3])?;
     let receipt = verify_event_rich_receipt(&receipt_path, &configuration)?;
-    let (_, rows) = prepare_inputs(&root, &receipt, &configuration)?;
+    let (_, rows) = prepare_inputs(&root, &receipt, &configuration, spec)?;
     let candidate_valid_samples_by_stream =
         candidate_counts_from_rows(&rows, &configuration.intervals)?;
     let record_rows_sha256 = record_rows_hash(&rows, spec)?;
@@ -628,12 +1561,16 @@ fn build_project_authored_test_plan_with_spec(
         physical_unit_contract(spec, candidate_valid_samples_by_stream.keys().cloned())?;
     let deterministic_summary_sha256 = plan_summary_hash(
         spec,
-        spec.registration_sha256,
-        &configuration_sha256,
-        &configuration.corpus.acquisition_receipt_sha256,
-        &record_rows_sha256,
-        &candidate_valid_samples_by_stream,
-        &physical_unit_by_stream,
+        PlanSummaryBindings {
+            registration_sha256: spec.registration_sha256,
+            configuration_sha256: &configuration_sha256,
+            receipt_sha256: &configuration.corpus.acquisition_receipt_sha256,
+            record_rows_sha256: &record_rows_sha256,
+            candidate_valid_samples_by_stream: &candidate_valid_samples_by_stream,
+            physical_unit_by_stream: &physical_unit_by_stream,
+            profile_preflight_sha256: None,
+            profile_rows_sha256: None,
+        },
     )?;
     let (exp0012_registration_sha256, exp0013_registration_sha256) =
         registration_fields(spec, spec.registration_sha256);
@@ -643,12 +1580,17 @@ fn build_project_authored_test_plan_with_spec(
         evidence_class: EVIDENCE_CLASS.to_owned(),
         exp0012_registration_sha256,
         exp0013_registration_sha256,
+        exp0014_registration_sha256: None,
         configuration_sha256,
         receipt_sha256: configuration.corpus.acquisition_receipt_sha256,
         record_rows: rows,
         record_rows_sha256,
         candidate_valid_samples_by_stream,
         physical_unit_by_stream,
+        profile_preflight_sha256: None,
+        profile_rows_sha256: None,
+        profile_classification_before_amplitudes: None,
+        full_sample_decode_used: None,
         waveform_amplitudes_used: false,
         coalesced_trace_identity_used: false,
         interpolation_used: false,
@@ -667,6 +1609,7 @@ fn prepare_inputs(
     root: &Path,
     receipt: &super::VerifiedEventRichReceipt,
     configuration: &EventRichConfiguration,
+    spec: NativePassbandSpec,
 ) -> Result<(Vec<PreparedInterval>, Vec<RecordPlanRow>), Box<dyn Error>> {
     if configuration.native_sample_rate_hz != NATIVE_SAMPLE_RATE_HZ {
         return Err("EXP-0012 configuration is not native 100 Hz".into());
@@ -698,6 +1641,11 @@ fn prepare_inputs(
                 .find(|object| object.interval_id == interval.interval_id)
                 .ok_or("EXP-0012 vertical stream has no object for an interval")?;
             let bytes = read_event_rich_object(root, receipt, &object.key, &object.content_sha256)?;
+            let qualified_profiles = if spec.registration_field == RegistrationField::Exp0014 {
+                Some(inspect_qualified_records(&bytes)?)
+            } else {
+                None
+            };
             let origin = eew_core::ArchiveOrigin {
                 provider: PROVIDER_ID.to_owned(),
                 endpoint: ARCHIVE_ENDPOINT_ID.to_owned(),
@@ -725,19 +1673,23 @@ fn prepare_inputs(
                 );
             }
             let records = records.into_iter().map(Arc::new).collect::<Vec<_>>();
-            rows.extend(record_rows(
+            let observed_rows = record_rows(
                 &station.station_id,
                 interval,
                 &stream.fdsn,
                 &object.content_sha256,
                 &records,
-            )?);
+                qualified_profiles.as_deref(),
+                spec,
+            )?;
+            rows.extend(observed_rows.iter().cloned());
             prepared.push(PreparedInterval {
                 station_id: station.station_id.clone(),
                 interval: interval.clone(),
                 fdsn: stream.fdsn.clone(),
                 object_content_sha256: object.content_sha256.clone(),
                 records,
+                record_rows: observed_rows,
             });
         }
     }
@@ -764,6 +1716,8 @@ fn record_rows(
     fdsn: &str,
     object_content_sha256: &str,
     records: &[Arc<NormalizedWaveformRecord>],
+    qualified_profiles: Option<&[super::qualified_admitted_reference::QualifiedRecordProfile]>,
+    spec: NativePassbandSpec,
 ) -> Result<Vec<RecordPlanRow>, Box<dyn Error>> {
     let mut rows = Vec::with_capacity(records.len());
     let mut previous: Option<&NormalizedWaveformRecord> = None;
@@ -787,13 +1741,42 @@ fn record_rows(
         }
         let sample_count = u32::try_from(admitted.samples().len())?;
         let timing = admitted.timing_precision();
+        let qualified = if spec.registration_field == RegistrationField::Exp0014 {
+            let observed = qualified_profiles
+                .ok_or("EXP-0014 record rows have no header-profile observations")?
+                .iter()
+                .find(|profile| {
+                    profile.archive_record_ordinal
+                        == record.raw_transport().identity().sequence().get()
+                        && profile.record_sha256 == admitted.raw_sha256().to_hex()
+                })
+                .ok_or("EXP-0014 decoded record has no qualified header observation")?;
+            let encoding_matches = matches!(
+                (observed.profile_id, admitted.encoding()),
+                (
+                    super::qualified_admitted_reference::STEIM2_PROFILE_ID,
+                    eew_ingest::MiniSeedEncoding::Steim2
+                ) | (
+                    super::qualified_admitted_reference::INT16_PROFILE_ID,
+                    eew_ingest::MiniSeedEncoding::Int16
+                )
+            );
+            if !encoding_matches {
+                return Err("EXP-0014 header profile and full decode encoding disagree".into());
+            }
+            Some(observed)
+        } else {
+            None
+        };
         rows.push(RecordPlanRow {
             station_id: station_id.to_owned(),
             interval_id: interval.interval_id.clone(),
             fdsn: fdsn.to_owned(),
             object_content_sha256: object_content_sha256.to_owned(),
             archive_record_ordinal: record.raw_transport().identity().sequence().get(),
+            record_offset_bytes: qualified.map(|value| value.record_offset_bytes),
             record_sha256: admitted.raw_sha256().to_hex(),
+            profile_id: qualified.map(|value| value.profile_id.to_owned()),
             record_start_unix_nanos: admitted.start_time_utc().unix_nanos(),
             sample_count,
             timing_precision_basis: timing_basis_name(timing.basis()).to_owned(),
@@ -897,14 +1880,34 @@ fn read_plan(
         .into());
     }
     let plan: ComparablePlan = serde_json::from_slice(&bytes)?;
+    let registration_fields_are_exact = match spec.registration_field {
+        RegistrationField::Exp0012 => {
+            plan.exp0013_registration_sha256.is_none() && plan.exp0014_registration_sha256.is_none()
+        }
+        RegistrationField::Exp0013 => {
+            plan.exp0012_registration_sha256.is_none() && plan.exp0014_registration_sha256.is_none()
+        }
+        RegistrationField::Exp0014 => {
+            plan.exp0012_registration_sha256.is_none() && plan.exp0013_registration_sha256.is_none()
+        }
+    };
+    let profile_fields_are_exact = if spec.registration_field == RegistrationField::Exp0014 {
+        plan.profile_preflight_sha256.is_some()
+            && plan.profile_rows_sha256.is_some()
+            && plan.profile_classification_before_amplitudes == Some(true)
+            && plan.full_sample_decode_used == Some(false)
+    } else {
+        plan.profile_preflight_sha256.is_none()
+            && plan.profile_rows_sha256.is_none()
+            && plan.profile_classification_before_amplitudes.is_none()
+            && plan.full_sample_decode_used.is_none()
+    };
     if plan.schema_version != spec.plan_schema
         || plan.planner_identity != spec.planner_identity
         || plan.evidence_class != EVIDENCE_CLASS
         || plan_registration_sha256(&plan, spec) != Some(registration_sha256)
-        || (spec.registration_field == RegistrationField::Exp0012
-            && plan.exp0013_registration_sha256.is_some())
-        || (spec.registration_field == RegistrationField::Exp0013
-            && plan.exp0012_registration_sha256.is_some())
+        || !registration_fields_are_exact
+        || !profile_fields_are_exact
         || plan.configuration_sha256 != configuration_sha256
         || plan.receipt_sha256 != configuration.corpus.acquisition_receipt_sha256
         || plan.waveform_amplitudes_used
@@ -922,6 +1925,15 @@ fn read_plan(
     }
     validate_sha256(&plan.record_rows_sha256)?;
     validate_sha256(&plan.deterministic_summary_sha256)?;
+    if let Some(value) = &plan.profile_preflight_sha256 {
+        validate_sha256(value)?;
+    }
+    if let Some(value) = &plan.profile_rows_sha256 {
+        validate_sha256(value)?;
+    }
+    if record_rows_hash(&plan.record_rows, spec)? != plan.record_rows_sha256 {
+        return Err(format!("{} plan record-row hash disagrees", spec.experiment_id).into());
+    }
     let expected_units =
         physical_unit_contract(spec, plan.candidate_valid_samples_by_stream.keys().cloned())?;
     if plan.physical_unit_by_stream != expected_units {
@@ -933,12 +1945,16 @@ fn read_plan(
     }
     let expected_summary = plan_summary_hash(
         spec,
-        registration_sha256,
-        configuration_sha256,
-        &plan.receipt_sha256,
-        &plan.record_rows_sha256,
-        &plan.candidate_valid_samples_by_stream,
-        &plan.physical_unit_by_stream,
+        PlanSummaryBindings {
+            registration_sha256,
+            configuration_sha256,
+            receipt_sha256: &plan.receipt_sha256,
+            record_rows_sha256: &plan.record_rows_sha256,
+            candidate_valid_samples_by_stream: &plan.candidate_valid_samples_by_stream,
+            physical_unit_by_stream: &plan.physical_unit_by_stream,
+            profile_preflight_sha256: plan.profile_preflight_sha256.as_deref(),
+            profile_rows_sha256: plan.profile_rows_sha256.as_deref(),
+        },
     )?;
     if plan.deterministic_summary_sha256 != expected_summary {
         return Err(format!(
@@ -1091,7 +2107,7 @@ fn process_prepared(
         streams.push(NativePassbandStream {
             station_id,
             fdsn,
-            physical_unit: (spec.registration_field == RegistrationField::Exp0013)
+            physical_unit: (spec.registration_field != RegistrationField::Exp0012)
                 .then(|| expected_unit.stationxml_symbol()),
             frames,
             valid_samples,
@@ -1177,7 +2193,7 @@ fn append_processed_windows(
             )
             .into());
         }
-        let owners = sample_owners(input, component_summary)?;
+        let owners = sample_owners(input, component_summary, prepared)?;
         if owners.len() != scalar_values.len() || owners.len() != output.values().len() {
             return Err("EXP-0012 owner, scalar, and output lengths disagree".into());
         }
@@ -1209,7 +2225,7 @@ fn append_processed_windows(
         *valid_samples = valid_samples
             .checked_add(u64::try_from(comparison_sample_indices.len())?)
             .ok_or("EXP-0012 valid sample count overflow")?;
-        let owner_runs = compact_owner_runs(&owners)?;
+        let owner_runs = compact_owner_runs(&owners, spec)?;
         let comparison_ranges =
             compact_sample_index_ranges(&comparison_sample_indices, owners.len())?;
         let passband_basis = narrow_passband_basis(output.basis())?;
@@ -1226,6 +2242,20 @@ fn append_processed_windows(
             "amplitude_recommendation": channel_health.amplitude_recommendation,
             "reasons": channel_health.reasons,
         }))?;
+        let admitted_integer_values = if spec.registration_field == RegistrationField::Exp0014 {
+            match input.original_values() {
+                Some(MiniSeedSamples::Integer(values)) if values.len() == owners.len() => {
+                    Some(values)
+                }
+                _ => {
+                    return Err(
+                        "EXP-0014 component does not retain exact aligned integer samples".into(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         destination.push(NativePassbandFrame {
             interval_id: prepared.interval.interval_id.clone(),
             window_index: component_summary.window_timing_basis.window_index,
@@ -1246,6 +2276,7 @@ fn append_processed_windows(
             comparison_ranges,
             scalar_values,
             filtered_values: output.values().to_vec(),
+            admitted_integer_values,
         });
     }
     Ok(())
@@ -1254,6 +2285,7 @@ fn append_processed_windows(
 fn sample_owners(
     channel: &eew_core::ComponentChannelWindow,
     summary: &eew_core::AssembledComponentWindowSummary,
+    prepared: &PreparedInterval,
 ) -> Result<Vec<SampleOwner>, Box<dyn Error>> {
     let expected = usize::try_from(channel.expected_samples())?;
     let mut owners = (0..expected).map(|_| None).collect::<Vec<_>>();
@@ -1261,6 +2293,15 @@ fn sample_owners(
     for slice in channel.slices() {
         let record = slice.record();
         let admitted = record.admitted_miniseed();
+        let row = prepared
+            .record_rows
+            .iter()
+            .find(|row| {
+                row.archive_record_ordinal == record.raw_transport().identity().sequence().get()
+                    && row.record_sha256 == admitted.raw_sha256().to_hex()
+            })
+            .ok_or("production sample owner has no observed record row")?;
+        let metadata_epoch_sha256 = record.metadata().epoch().epoch_sha256().to_hex();
         for offset in 0..slice.count() {
             let window_index = slice
                 .window_first_index()
@@ -1285,6 +2326,10 @@ fn sample_owners(
                 .checked_add(i64::from(window_index) * NATIVE_PERIOD_NANOS)
                 .ok_or("EXP-0012 component-grid timestamp overflow")?;
             let timing = admitted.timing_precision();
+            let segment_sample_offset = row
+                .segment_sample_offset
+                .checked_add(u64::from(source_index))
+                .ok_or("production segment sample offset overflow")?;
             *target = Some(SampleOwner {
                 record_sha256: admitted.raw_sha256().to_hex(),
                 archive_record_ordinal: record.raw_transport().identity().sequence().get(),
@@ -1296,6 +2341,11 @@ fn sample_owners(
                     .ok_or("EXP-0012 component-grid residual overflow")?,
                 timing_precision_basis: timing.basis(),
                 timing_quantum_nanos: timing.quantum_nanos(),
+                record_offset_bytes: row.record_offset_bytes,
+                profile_id: row.profile_id.clone(),
+                segment_index: row.segment_index,
+                segment_sample_offset,
+                metadata_epoch_sha256: metadata_epoch_sha256.clone(),
             });
         }
     }
@@ -1306,7 +2356,10 @@ fn sample_owners(
     Ok(owners)
 }
 
-fn compact_owner_runs(owners: &[SampleOwner]) -> Result<Vec<SampleOwnerRun>, Box<dyn Error>> {
+fn compact_owner_runs(
+    owners: &[SampleOwner],
+    spec: NativePassbandSpec,
+) -> Result<Vec<SampleOwnerRun>, Box<dyn Error>> {
     if owners.is_empty() {
         return Err("EXP-0012 component window has no sample owners".into());
     }
@@ -1343,7 +2396,16 @@ fn compact_owner_runs(owners: &[SampleOwner]) -> Result<Vec<SampleOwnerRun>, Box
                 && candidate.signed_component_grid_residual_nanos
                     == first.signed_component_grid_residual_nanos
                 && candidate.timing_precision_basis == first.timing_precision_basis
-                && candidate.timing_quantum_nanos == first.timing_quantum_nanos;
+                && candidate.timing_quantum_nanos == first.timing_quantum_nanos
+                && candidate.record_offset_bytes == first.record_offset_bytes
+                && candidate.profile_id == first.profile_id
+                && candidate.segment_index == first.segment_index
+                && candidate.segment_sample_offset
+                    == first
+                        .segment_sample_offset
+                        .checked_add(u64::from(offset))
+                        .ok_or("production segment sample offset overflow")?
+                && candidate.metadata_epoch_sha256 == first.metadata_epoch_sha256;
             if !contiguous {
                 break;
             }
@@ -1360,6 +2422,18 @@ fn compact_owner_runs(owners: &[SampleOwner]) -> Result<Vec<SampleOwnerRun>, Box
             signed_component_grid_residual_nanos: first.signed_component_grid_residual_nanos,
             timing_precision_basis: first.timing_precision_basis,
             timing_quantum_nanos: first.timing_quantum_nanos,
+            record_offset_bytes: (spec.registration_field == RegistrationField::Exp0014)
+                .then_some(first.record_offset_bytes)
+                .flatten(),
+            profile_id: (spec.registration_field == RegistrationField::Exp0014)
+                .then(|| first.profile_id.clone())
+                .flatten(),
+            segment_index: (spec.registration_field == RegistrationField::Exp0014)
+                .then_some(first.segment_index),
+            segment_first_sample_offset: (spec.registration_field == RegistrationField::Exp0014)
+                .then_some(first.segment_sample_offset),
+            metadata_epoch_sha256: (spec.registration_field == RegistrationField::Exp0014)
+                .then(|| first.metadata_epoch_sha256.clone()),
         });
         start = end;
     }
@@ -1403,7 +2477,13 @@ fn record_rows_hash(
     rows: &[RecordPlanRow],
     spec: NativePassbandSpec,
 ) -> Result<String, Box<dyn Error>> {
-    let hash_rows = rows.iter().map(RecordPlanRow::hash_row).collect::<Vec<_>>();
+    let hash_rows = if spec.registration_field == RegistrationField::Exp0014 {
+        rows.iter()
+            .map(RecordPlanRow::exp0014_hash_row)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        rows.iter().map(RecordPlanRow::hash_row).collect::<Vec<_>>()
+    };
     domain_hash(spec.record_rows_hash_domain, &hash_rows)
 }
 
@@ -1549,6 +2629,7 @@ fn usage(spec: NativePassbandSpec) -> String {
     let subcommand = match spec.registration_field {
         RegistrationField::Exp0012 => "event-rich-exp0012-native-passband-export",
         RegistrationField::Exp0013 => "event-rich-exp0013-typed-native-passband-export",
+        RegistrationField::Exp0014 => "event-rich-exp0014-qualified-admitted-sample-export",
     };
     format!(
         "usage: gate_a_coverage {subcommand} <private-object-root> \
@@ -1570,7 +2651,9 @@ mod tests {
             fdsn: "CI.GSC.--.HNZ".to_owned(),
             object_content_sha256: "1".repeat(64),
             archive_record_ordinal: 0,
+            record_offset_bytes: None,
             record_sha256: "2".repeat(64),
+            profile_id: None,
             record_start_unix_nanos: 1_000_000_000,
             sample_count: 100,
             timing_precision_basis: "mini_seed3_nanosecond".to_owned(),
@@ -1663,6 +2746,11 @@ mod tests {
                 signed_component_grid_residual_nanos: 1,
                 timing_precision_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
                 timing_quantum_nanos: 1_000,
+                record_offset_bytes: None,
+                profile_id: None,
+                segment_index: 0,
+                segment_sample_offset: u64::from(source_index),
+                metadata_epoch_sha256: "3".repeat(64),
             }
         };
         let owners = vec![
@@ -1671,7 +2759,7 @@ mod tests {
             owner("1", 2, 1_020_000_000),
             owner("2", 3, 1_030_000_000),
         ];
-        let runs = compact_owner_runs(&owners)?;
+        let runs = compact_owner_runs(&owners, EXP0012_SPEC)?;
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].frame_first_index, 0);
         assert_eq!(runs[0].count, 3);
