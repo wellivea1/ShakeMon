@@ -3007,28 +3007,43 @@ mod tests {
                 .as_array()
                 .ok_or("EXP-0012 frames are not an array")?;
             assert!(!frames.is_empty());
+            let mut retained_warmup_frame = false;
             for frame in frames {
-                let owners = frame["owners"]
+                let owner_runs = frame["owner_runs"]
                     .as_array()
-                    .ok_or("EXP-0012 owners are not an array")?;
+                    .ok_or("EXP-0012 owner runs are not an array")?;
                 let scalar = frame["scalar_values"]
                     .as_array()
                     .ok_or("EXP-0012 scalar values are not an array")?;
                 let filtered = frame["filtered_values"]
                     .as_array()
                     .ok_or("EXP-0012 filtered values are not an array")?;
-                assert_eq!(owners.len(), scalar.len());
-                assert_eq!(owners.len(), filtered.len());
-                assert!(owners.iter().all(|owner| {
-                    owner["record_sha256"]
+                let owned_samples = owner_runs.iter().try_fold(0_u64, |total, run| {
+                    total
+                        .checked_add(
+                            run["count"]
+                                .as_u64()
+                                .ok_or("EXP-0012 owner-run count is not an integer")?,
+                        )
+                        .ok_or("EXP-0012 owner-run count overflow")
+                })?;
+                assert_eq!(usize::try_from(owned_samples)?, scalar.len());
+                assert_eq!(scalar.len(), filtered.len());
+                assert!(owner_runs.iter().all(|run| {
+                    run["record_sha256"]
                         .as_str()
                         .is_some_and(|hash| hash.len() == 64)
-                        && owner["source_timestamp_utc"].as_i64().is_some()
+                        && run["source_first_timestamp_utc"].as_i64().is_some()
                 }));
+                let comparison_ranges = frame["comparison_ranges"]
+                    .as_array()
+                    .ok_or("EXP-0012 comparison ranges are not an array")?;
+                retained_warmup_frame |= comparison_ranges.is_empty();
                 assert_eq!(frame["passband_basis"]["response_removed"], false);
                 assert_eq!(frame["passband_basis"]["causal"], true);
                 assert_eq!(frame["passband_basis"]["lookahead_samples"], 0);
             }
+            assert!(retained_warmup_frame);
         }
         assert_stage_two_hash_contract(&value)?;
         assert_stage_two_utc_contract(&value)?;
