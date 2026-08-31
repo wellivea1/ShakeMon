@@ -3,6 +3,11 @@ use std::{
     io::{self, Cursor, Read},
 };
 
+use crate::parser_caller_limits::{
+    SELECTED_HTTP_MAXIMUM_HEADER_BYTES, SELECTED_HTTP_MAXIMUM_HEADER_FIELDS,
+    SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES, SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+};
+
 const READ_BUFFER_BYTES: usize = 4_096;
 const MAXIMUM_CHUNK_LINE_BYTES: usize = 1_024;
 
@@ -12,6 +17,18 @@ pub(crate) struct ResponseLimits {
     pub(crate) maximum_header_fields: usize,
     pub(crate) maximum_body_bytes: usize,
 }
+
+pub(crate) const SELECTED_STANDARD_RESPONSE_LIMITS: ResponseLimits = ResponseLimits {
+    maximum_header_bytes: SELECTED_HTTP_MAXIMUM_HEADER_BYTES,
+    maximum_header_fields: SELECTED_HTTP_MAXIMUM_HEADER_FIELDS,
+    maximum_body_bytes: SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+};
+
+pub(crate) const SELECTED_LARGE_RESPONSE_LIMITS: ResponseLimits = ResponseLimits {
+    maximum_header_bytes: SELECTED_HTTP_MAXIMUM_HEADER_BYTES,
+    maximum_header_fields: SELECTED_HTTP_MAXIMUM_HEADER_FIELDS,
+    maximum_body_bytes: SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BodyFraming {
@@ -662,17 +679,99 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 pub(crate) fn exercise_fuzz_input(data: &[u8]) {
+    if let Some((profile, decoded)) = decode_selected_limit_overbound(data) {
+        exercise_response_case(&decoded, profile.limits());
+        return;
+    }
     let decoded = decode_fuzz_seed(data);
-    let _classification = parse_response_bytes(
-        &decoded,
-        ResponseLimits {
-            maximum_header_bytes: 4_096,
-            maximum_header_fields: 32,
-            maximum_body_bytes: 16_384,
-        },
-    )
-    .map(|response| response.framing.name())
-    .map_err(|error| error.category());
+    for limits in [
+        SELECTED_STANDARD_RESPONSE_LIMITS,
+        SELECTED_LARGE_RESPONSE_LIMITS,
+    ] {
+        exercise_response_case(&decoded, limits);
+    }
+}
+
+fn exercise_response_case(data: &[u8], limits: ResponseLimits) {
+    let _classification = parse_response_bytes(data, limits)
+        .map(|response| response.framing.name())
+        .map_err(|error| error.category());
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HttpFuzzProfile {
+    Standard,
+    Large,
+}
+
+impl HttpFuzzProfile {
+    const fn limits(self) -> ResponseLimits {
+        match self {
+            Self::Standard => SELECTED_STANDARD_RESPONSE_LIMITS,
+            Self::Large => SELECTED_LARGE_RESPONSE_LIMITS,
+        }
+    }
+}
+
+fn decode_selected_limit_overbound(data: &[u8]) -> Option<(HttpFuzzProfile, Vec<u8>)> {
+    let data = data
+        .strip_suffix(b"\r\n")
+        .or_else(|| data.strip_suffix(b"\n"))
+        .unwrap_or(data);
+    match data {
+        b"http-header-bytes-over" => {
+            build_header_bytes_case(SELECTED_HTTP_MAXIMUM_HEADER_BYTES.checked_add(1)?)
+                .map(|bytes| (HttpFuzzProfile::Standard, bytes))
+        }
+        b"http-header-fields-over" => {
+            build_header_fields_case(SELECTED_HTTP_MAXIMUM_HEADER_FIELDS.checked_add(1)?)
+                .map(|bytes| (HttpFuzzProfile::Standard, bytes))
+        }
+        b"http-body-standard-over" => Some((
+            HttpFuzzProfile::Standard,
+            content_length_header(SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES.checked_add(1)?),
+        )),
+        b"http-body-large-over" => Some((
+            HttpFuzzProfile::Large,
+            content_length_header(SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES.checked_add(1)?),
+        )),
+        _ => None,
+    }
+}
+
+fn build_header_bytes_case(length: usize) -> Option<Vec<u8>> {
+    const PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\nX-Fill: ";
+    const SUFFIX: &[u8] = b"\r\n\r\n";
+    let fill = length.checked_sub(PREFIX.len().checked_add(SUFFIX.len())?)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length).ok()?;
+    bytes.extend_from_slice(PREFIX);
+    bytes.resize(PREFIX.len().checked_add(fill)?, b'a');
+    bytes.extend_from_slice(SUFFIX);
+    Some(bytes)
+}
+
+fn build_header_fields_case(fields: usize) -> Option<Vec<u8>> {
+    const PREFIX: &[u8] = b"HTTP/1.1 200 OK\r\n";
+    const FIELD: &[u8] = b"X-A: a\r\n";
+    const SUFFIX: &[u8] = b"\r\n";
+    let capacity = FIELD
+        .len()
+        .checked_mul(fields)?
+        .checked_add(PREFIX.len())?
+        .checked_add(SUFFIX.len())?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).ok()?;
+    bytes.extend_from_slice(PREFIX);
+    for _ in 0..fields {
+        bytes.extend_from_slice(FIELD);
+    }
+    bytes.extend_from_slice(SUFFIX);
+    Some(bytes)
+}
+
+fn content_length_header(length: usize) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").into_bytes()
 }
 
 fn decode_fuzz_seed(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
@@ -695,7 +794,16 @@ fn decode_fuzz_seed(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 mod tests {
     use std::io::{self, Read};
 
-    use super::{BodyFraming, ResponseLimits, parse_response_bytes, read_response};
+    use super::{
+        BodyFraming, HttpFuzzProfile, ResponseLimits, SELECTED_LARGE_RESPONSE_LIMITS,
+        SELECTED_STANDARD_RESPONSE_LIMITS, build_header_bytes_case, build_header_fields_case,
+        content_length_header, decode_selected_limit_overbound, parse_response_bytes,
+        read_response,
+    };
+    use crate::parser_caller_limits::{
+        SELECTED_HTTP_MAXIMUM_HEADER_BYTES, SELECTED_HTTP_MAXIMUM_HEADER_FIELDS,
+        SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES, SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+    };
 
     const LIMITS: ResponseLimits = ResponseLimits {
         maximum_header_bytes: 1_024,
@@ -825,6 +933,100 @@ mod tests {
                 .map(|index| u8::try_from(index % 251).expect("bounded test byte"))
                 .collect::<Vec<_>>();
             let _result = parse_response_bytes(&bytes, LIMITS);
+        }
+    }
+
+    #[test]
+    fn selected_header_byte_and_field_ceilings_are_exact() {
+        let exact_bytes = build_header_bytes_case(SELECTED_HTTP_MAXIMUM_HEADER_BYTES)
+            .expect("exact header-byte case must build");
+        let parsed = parse_response_bytes(&exact_bytes, SELECTED_STANDARD_RESPONSE_LIMITS)
+            .expect("exact selected header-byte ceiling must parse");
+        assert_eq!(parsed.header_bytes, SELECTED_HTTP_MAXIMUM_HEADER_BYTES);
+
+        let over_bytes = build_header_bytes_case(SELECTED_HTTP_MAXIMUM_HEADER_BYTES + 1)
+            .expect("overbound header-byte case must build");
+        assert_eq!(
+            parse_response_bytes(&over_bytes, SELECTED_STANDARD_RESPONSE_LIMITS)
+                .expect_err("selected header-byte maximum plus one must fail")
+                .category(),
+            "response_header_too_large"
+        );
+
+        let exact_fields = build_header_fields_case(SELECTED_HTTP_MAXIMUM_HEADER_FIELDS)
+            .expect("exact header-field case must build");
+        let parsed = parse_response_bytes(&exact_fields, SELECTED_STANDARD_RESPONSE_LIMITS)
+            .expect("exact selected header-field ceiling must parse");
+        assert_eq!(parsed.header_fields, SELECTED_HTTP_MAXIMUM_HEADER_FIELDS);
+
+        let over_fields = build_header_fields_case(SELECTED_HTTP_MAXIMUM_HEADER_FIELDS + 1)
+            .expect("overbound header-field case must build");
+        assert_eq!(
+            parse_response_bytes(&over_fields, SELECTED_STANDARD_RESPONSE_LIMITS)
+                .expect_err("selected header-field maximum plus one must fail")
+                .category(),
+            "malformed_response_header"
+        );
+    }
+
+    #[test]
+    fn selected_body_ceilings_admit_maximum_and_refuse_maximum_plus_one() {
+        for (limits, maximum) in [
+            (
+                SELECTED_STANDARD_RESPONSE_LIMITS,
+                SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+            ),
+            (
+                SELECTED_LARGE_RESPONSE_LIMITS,
+                SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES,
+            ),
+        ] {
+            assert_eq!(
+                parse_response_bytes(&content_length_header(maximum), limits)
+                    .expect_err("maximum-sized declared body is intentionally absent")
+                    .category(),
+                "truncated_response_body"
+            );
+            assert_eq!(
+                parse_response_bytes(&content_length_header(maximum + 1), limits)
+                    .expect_err("maximum-plus-one declared body must fail admission")
+                    .category(),
+                "response_too_large"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_limit_directives_are_exact_and_profiled() {
+        for (directive, profile) in [
+            (
+                include_bytes!("../../../fuzz/corpus/http_response/header-bytes-over").as_slice(),
+                HttpFuzzProfile::Standard,
+            ),
+            (
+                include_bytes!("../../../fuzz/corpus/http_response/header-fields-over").as_slice(),
+                HttpFuzzProfile::Standard,
+            ),
+            (
+                include_bytes!("../../../fuzz/corpus/http_response/standard-body-over").as_slice(),
+                HttpFuzzProfile::Standard,
+            ),
+            (
+                include_bytes!("../../../fuzz/corpus/http_response/large-body-over").as_slice(),
+                HttpFuzzProfile::Large,
+            ),
+        ] {
+            let (observed, _bytes) = decode_selected_limit_overbound(directive)
+                .expect("registered selected-limit directive must decode");
+            assert_eq!(observed, profile);
+        }
+        for input in [
+            b"http-header-bytes".as_slice(),
+            b"http-header-fields-over-extra".as_slice(),
+            b"http-body-standard".as_slice(),
+            b"http-body-large-over-extra".as_slice(),
+        ] {
+            assert!(decode_selected_limit_overbound(input).is_none());
         }
     }
 }

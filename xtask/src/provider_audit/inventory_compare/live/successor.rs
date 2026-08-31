@@ -19,7 +19,6 @@ use super::{
     MAXIMUM_HEADER_BYTES, MAXIMUM_HEADER_FIELDS, READ_WRITE_TIMEOUT_NS, SystemLiveClock, https,
     read_clock, request_target,
 };
-use crate::TaskError;
 use crate::provider_audit::inventory_compare::parser::{
     FdsnErrorDiagnostic, InventoryRow, ParseLimits, channel_family, normalize_fdsn_error,
     parse_channel_text, validate_inventory_row,
@@ -32,6 +31,13 @@ use crate::provider_audit::inventory_compare::{
     normalized_rows_sha256, read_bounded_file, read_git_state, require_json_bool,
     require_json_string, require_json_u64, sha256_hex, summarize_rows, validate_commit_identifier,
     validate_new_output,
+};
+use crate::{
+    TaskError,
+    parser_caller_limits::{
+        SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS as MAXIMUM_ROWS_PER_RESPONSE,
+        SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES as MAXIMUM_RESPONSE_BYTES_PER_REQUEST,
+    },
 };
 
 pub(super) const REGISTRATION_PATH: &str =
@@ -113,10 +119,8 @@ const DEPENDENCY_CONTRACT_FILES_V4: [DependencyContractFile<'static>; 3] = [
         expected_sha256: XTASK_MANIFEST_SHA256_V4,
     },
 ];
-const MAXIMUM_RESPONSE_BYTES_PER_REQUEST: usize = 2_097_152;
 const MAXIMUM_RESPONSE_BYTES_PER_CANDIDATE: u64 = 8_388_608;
 const MAXIMUM_TOTAL_RESPONSE_BYTES: u64 = 16_777_216;
-const MAXIMUM_ROWS_PER_RESPONSE: usize = 15_000;
 const MAXIMUM_ROWS_PER_CANDIDATE: usize = 50_000;
 const MAXIMUM_ERROR_INPUT_BYTES: usize = 16_384;
 const MAXIMUM_ERROR_REASON_BYTES: usize = 160;

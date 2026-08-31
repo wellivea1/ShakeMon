@@ -20,7 +20,14 @@ use self::parser::{
     InventoryRow, ParseLimits, REGISTERED_CHANNEL_FAMILIES, channel_family, parse_channel_text,
     validate_inventory_row,
 };
-use crate::TaskError;
+use crate::{
+    TaskError,
+    parser_caller_limits::{
+        SELECTED_INVENTORY_MAXIMUM_LINE_BYTES as MAXIMUM_LINE_BYTES,
+        SELECTED_LARGE_MAXIMUM_INVENTORY_ROWS as MAXIMUM_ROWS,
+        SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES as MAXIMUM_RESPONSE_BYTES,
+    },
+};
 
 pub(crate) use crate::provider_audit::http1;
 pub(crate) mod live;
@@ -46,10 +53,7 @@ const ACCEPT: &str = "text/plain";
 const ACCEPT_ENCODING: &str = "identity";
 const MAXIMUM_REGISTRATION_BYTES: u64 = 65_536;
 const MAXIMUM_OBSERVATION_BYTES: usize = 67_108_864;
-const MAXIMUM_RESPONSE_BYTES: usize = 8_388_608;
 const MAXIMUM_TOTAL_RESPONSE_BYTES: usize = 16_777_216;
-const MAXIMUM_LINE_BYTES: usize = 16_384;
-const MAXIMUM_ROWS: usize = 50_000;
 const CANDIDATE_DEADLINE_NS: u64 = 45_000_000_000;
 const TOTAL_DEADLINE_NS: u64 = 90_000_000_000;
 const CONNECT_TIMEOUT_SECONDS: u64 = 10;

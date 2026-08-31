@@ -18,7 +18,14 @@ use super::{
         RedactedTransportEvidence, Resolver, SystemLiveClock, TransportFailure, render_request,
     },
 };
-use crate::TaskError;
+use crate::{
+    TaskError,
+    parser_caller_limits::{
+        SELECTED_HTTP_MAXIMUM_HEADER_BYTES as MAXIMUM_HEADER_BYTES,
+        SELECTED_HTTP_MAXIMUM_HEADER_FIELDS as MAXIMUM_HEADER_FIELDS,
+        SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES as MAXIMUM_BODY_BYTES,
+    },
+};
 
 const TEMPORARY_SCHEMA_VERSION: &str = "eew.france-seedlink-documentation-temporary-observation/2";
 const PROTOCOL_VERSION: &str = "eew.france-seedlink-documentation-protocol/2";
@@ -50,9 +57,6 @@ const REQUEST_TARGET: &str = "/real-time-seedlink/";
 const USER_AGENT: &str = "eew-iteration0-france-seedlink-doc/2.0";
 const ACCEPT: &str = "text/html, text/plain;q=0.8";
 const ACCEPT_ENCODING: &str = "identity";
-const MAXIMUM_HEADER_BYTES: usize = 65_536;
-const MAXIMUM_HEADER_FIELDS: usize = 64;
-const MAXIMUM_BODY_BYTES: usize = 2_097_152;
 const MAXIMUM_TEMPORARY_JSON_BYTES: u64 = 262_144;
 const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
 const READ_WRITE_TIMEOUT_NS: u64 = 10_000_000_000;
