@@ -247,6 +247,15 @@ fn case_definitions() -> Result<Vec<CaseDefinition>, TaskError> {
             Samples::Int(steim_samples()),
         ))?,
     ));
+    cases.push(accepted(
+        "v2-steim2-big-multiframe",
+        "miniSEED 2 Steim-2 big-endian multi-frame signed differences",
+        encoded(v2_record(
+            EncodingFormat::Steim2,
+            ByteOrder::Big,
+            Samples::Int(steim_multiframe_samples()),
+        ))?,
+    ));
 
     cases.push(accepted(
         "v3-int16",
@@ -370,6 +379,19 @@ fn steim_samples() -> Vec<i32> {
     vec![
         1000, 1001, 999, 1004, 998, 1010, 1011, 1005, 1005, 1020, 1000, 995,
     ]
+}
+
+fn steim_multiframe_samples() -> Vec<i32> {
+    let deltas = [
+        1, -2, 7, -8, 15, -16, 31, -32, 127, -128, 511, -512, 16_383, -16_384, 100_000, -100_000,
+    ];
+    let mut value = 123_456_i32;
+    (0..200)
+        .map(|index| {
+            value += deltas[index % deltas.len()];
+            value
+        })
+        .collect()
 }
 
 fn encoded(record: MseedRecord) -> Result<Vec<u8>, TaskError> {
@@ -1450,7 +1472,7 @@ mod tests {
             .iter()
             .map(|case| sha256_hex(&case.bytes))
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(cases.len(), 22);
+        assert_eq!(cases.len(), 23);
         assert_eq!(ids.len(), cases.len());
         assert_eq!(hashes.len(), cases.len());
         assert_eq!(LIBMSEED_COMMIT.len(), 40);
@@ -1459,8 +1481,31 @@ mod tests {
                 .iter()
                 .filter(|case| case.relation == Relation::EquivalentAccept)
                 .count(),
-            12
+            13
         );
+        Ok(())
+    }
+
+    #[test]
+    fn big_endian_multiframe_steim2_matches_the_project_authored_samples()
+    -> Result<(), crate::TaskError> {
+        let expected = super::steim_multiframe_samples();
+        let record = super::encoded(super::v2_record(
+            miniseed_rs::EncodingFormat::Steim2,
+            miniseed_rs::ByteOrder::Big,
+            miniseed_rs::Samples::Int(expected.clone()),
+        ))?;
+        let admitted = eew_ingest::admit_miniseed(&record, eew_ingest::MiniSeedLimits::default())
+            .map_err(|error| crate::TaskError::Differential(error.to_string()))?;
+        let observed = match admitted.samples() {
+            eew_ingest::MiniSeedSamples::Integer(observed) => observed,
+            _ => {
+                return Err(crate::TaskError::Differential(
+                    "Steim-2 did not decode to integer samples".to_owned(),
+                ));
+            }
+        };
+        assert_eq!(observed, &expected);
         Ok(())
     }
 

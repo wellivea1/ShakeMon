@@ -65,6 +65,14 @@
       "relation": "equivalent_accept"
     },
     {
+      "id": "v2-steim2-big-multiframe",
+      "file": "records/v2-steim2-big-multiframe.mseed",
+      "description": "miniSEED 2 Steim-2 big-endian multi-frame signed differences",
+      "sha256": "0c76f2c02f6d4e14e80ad89545bbeb43df63199dc5dd9f6a65c8f2d180b9537a",
+      "length": 512,
+      "relation": "equivalent_accept"
+    },
+    {
       "id": "v3-int16",
       "file": "records/v3-int16.mseed",
       "description": "miniSEED 3 INT16 boundary values",
