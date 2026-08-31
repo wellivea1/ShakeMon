@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
 import json
@@ -19,9 +20,11 @@ from typing import cast
 import numpy as np
 import obspy  # type: ignore[import-untyped]
 import pytest
+from obspy.core.inventory import Inventory  # type: ignore[import-untyped]
 from scipy import signal  # type: ignore[import-untyped]
 
 from eew_reference import gate_a_native_passband as native
+from eew_reference import gate_a_stage_two as stage_two
 from eew_reference.gate_a_stage_two import StageTwoError
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
@@ -1004,6 +1007,377 @@ def test_exp0014_profile_preflight_is_deterministic_and_no_clobber(
     assert output.read_bytes() == before
 
 
+def test_exp0014_production_separates_reference_input_and_candidate_values(
+    exp0014_profile_preflight: Path,
+    adr0077_public_fixture: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configuration_path = adr0077_public_fixture / "configuration.json"
+    receipt_path = adr0077_public_fixture / "receipt.json"
+    configuration_bytes = configuration_path.read_bytes()
+    receipt_bytes = receipt_path.read_bytes()
+    configuration = json.loads(configuration_bytes)
+    receipt = json.loads(receipt_bytes)
+    configuration_sha256 = hashlib.sha256(configuration_bytes).hexdigest()
+    receipt_sha256 = hashlib.sha256(receipt_bytes).hexdigest()
+    preflight_bytes = exp0014_profile_preflight.read_bytes()
+    preflight = json.loads(preflight_bytes)
+    preflight_sha256 = hashlib.sha256(preflight_bytes).hexdigest()
+
+    public_spec = replace(
+        native.EXP0014_SPEC,
+        registered_units={
+            "CI.AAA.--.HNZ": "M/S**2",
+            "CI.BBB.00.HHZ": "M/S",
+        },
+    )
+    monkeypatch.setattr(native, "EXP0014_SPEC", public_spec)
+    monkeypatch.setattr(
+        native,
+        "REGISTERED_STREAMS",
+        {"AAA": "CI.AAA.--.HNZ", "BBB": "CI.BBB.00.HHZ"},
+    )
+    monkeypatch.setattr(native, "REGISTERED_DAYS", ("window_01", "window_02"))
+    registration = {
+        "data_and_splits": {
+            "receipt_sha256": configuration["corpus"]["acquisition_receipt_sha256"]
+        }
+    }
+    plan, _ = native._build_plan(
+        adr0077_public_fixture / "inputs",
+        receipt,
+        configuration,
+        configuration_sha256,
+        registration,
+        public_spec,
+        preflight,
+        preflight_sha256,
+    )
+
+    attempt = tmp_path / "exp0014-production-attempt"
+    attempt.mkdir()
+    preflight_path = attempt / "profile-preflight.json"
+    preflight_path.write_bytes(preflight_bytes)
+    plan_path = attempt / "plan.json"
+    plan_bytes = native._encoded_json(plan)
+    plan_path.write_bytes(plan_bytes)
+    plan_sha256 = hashlib.sha256(plan_bytes).hexdigest()
+    output = attempt / "production"
+    command = [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "eew-core",
+        "--example",
+        "gate_a_coverage",
+        "--",
+        "event-rich-exp0014-qualified-admitted-sample-export",
+        str(adr0077_public_fixture / "inputs"),
+        str(receipt_path),
+        str(configuration_path),
+        configuration_sha256,
+        str(preflight_path),
+        preflight_sha256,
+        str(plan_path),
+        plan_sha256,
+        native.EXP0014_REGISTRATION_SHA256,
+    ]
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0014_PRODUCTION_DIRECTORY"] = str(output)
+    subprocess.run(
+        command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    manifest_path = output / "manifest.json"
+    admitted_path = output / "admitted-integers.json"
+    candidate_path = output / "candidate-values.json"
+    manifest_bytes = manifest_path.read_bytes()
+    admitted_bytes = admitted_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    admitted = json.loads(admitted_bytes)
+    native._validate_exp0014_plan_document(
+        plan,
+        configuration,
+        configuration_sha256,
+        receipt_sha256,
+        preflight,
+        preflight_sha256,
+    )
+    files = native._validate_exp0014_manifest(
+        manifest,
+        configuration=configuration,
+        configuration_sha256=configuration_sha256,
+        receipt_sha256=receipt_sha256,
+        profile_preflight_sha256=preflight_sha256,
+        plan_sha256=plan_sha256,
+        plan=plan,
+    )
+    native._validate_exp0014_sidecar_core(
+        admitted,
+        admitted=True,
+        configuration_sha256=configuration_sha256,
+        profile_preflight_sha256=preflight_sha256,
+        plan_sha256=plan_sha256,
+        plan=plan,
+    )
+    inventories = native._read_inventories(
+        adr0077_public_fixture / "inputs", receipt, configuration
+    )
+    references, reference_freeze = native._build_exp0014_references(
+        admitted,
+        hashlib.sha256(admitted_bytes).hexdigest(),
+        plan,
+        configuration,
+        inventories,
+    )
+    assert reference_freeze["frozen_before_candidate_open"] is True
+    assert reference_freeze["candidate_file_opened_before_freeze"] is False
+    assert reference_freeze["independent_private_raw_decode_performed"] is False
+
+    # Candidate values are first opened only after the complete reference hash exists.
+    candidate_bytes = candidate_path.read_bytes()
+    candidate = json.loads(candidate_bytes)
+    native._validate_exp0014_sidecar_core(
+        candidate,
+        admitted=False,
+        configuration_sha256=configuration_sha256,
+        profile_preflight_sha256=preflight_sha256,
+        plan_sha256=plan_sha256,
+        plan=plan,
+    )
+    combined = native._combine_exp0014_streams(admitted, candidate)
+    for stream in combined:
+        metric, _ = native._compare_stream(
+            stream,
+            references,
+            native._configured_interval_bounds(configuration),
+            public_spec,
+        )
+        assert metric["scalar_samplewise_failures"] == 0
+        assert metric["filtered_samplewise_failures"] == 0
+    candidate_with_reference_input = copy.deepcopy(candidate)
+    candidate_with_reference_input["streams"][0]["frames"][0][
+        "admitted_integer_values"
+    ] = [1]
+    with pytest.raises(StageTwoError, match="fields changed"):
+        native._combine_exp0014_streams(admitted, candidate_with_reference_input)
+    admitted_with_wrong_epoch = copy.deepcopy(admitted)
+    admitted_with_wrong_epoch["streams"][0]["frames"][0]["owner_runs"][0][
+        "metadata_epoch_sha256"
+    ] = "0" * 64
+    mutated_stream = admitted_with_wrong_epoch["streams"][0]
+    mutated_frame = mutated_stream["frames"][0]
+    mutated_topology = [
+        mutated_stream["station_id"],
+        mutated_stream["fdsn"],
+        mutated_stream["physical_unit"],
+        mutated_frame["frame_ordinal"],
+        mutated_frame["interval_id"],
+        mutated_frame["window_index"],
+        mutated_frame["window_start_utc"],
+        mutated_frame["window_end_exclusive_utc"],
+        mutated_frame["owner_runs"],
+        mutated_frame["comparison_ranges"],
+        len(mutated_frame["admitted_integer_values"]),
+    ]
+    mutated_frame["frame_topology_sha256"] = hashlib.sha256(
+        native.EXP0014_FRAME_TOPOLOGY_HASH_DOMAIN
+        + json.dumps(
+            mutated_topology,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
+    with pytest.raises(native.NativePassbandError, match="metadata epoch disagrees"):
+        native._build_exp0014_references(
+            admitted_with_wrong_epoch,
+            hashlib.sha256(admitted_bytes).hexdigest(),
+            plan,
+            configuration,
+            inventories,
+        )
+    assert set(files) == {"admitted-integers.json", "candidate-values.json"}
+    assert (
+        files["admitted-integers.json"]["sha256"]
+        == hashlib.sha256(admitted_bytes).hexdigest()
+    )
+    assert (
+        files["candidate-values.json"]["sha256"]
+        == hashlib.sha256(candidate_bytes).hexdigest()
+    )
+    assert files["admitted-integers.json"]["bytes"] == len(admitted_bytes)
+    assert files["candidate-values.json"]["bytes"] == len(candidate_bytes)
+    assert admitted["full_private_raw_decode_count"] == 1
+    assert admitted["production_scalar_or_filter_values_present"] is False
+    assert candidate["reference_input_present"] is False
+    assert b"scalar_values" not in admitted_bytes
+    assert b"filtered_values" not in admitted_bytes
+    assert b"admitted_integer_values" not in candidate_bytes
+    admitted_frames = [
+        frame
+        for stream in cast(list[native.JsonObject], admitted["streams"])
+        for frame in cast(list[native.JsonObject], stream["frames"])
+    ]
+    candidate_frames = [
+        frame
+        for stream in cast(list[native.JsonObject], candidate["streams"])
+        for frame in cast(list[native.JsonObject], stream["frames"])
+    ]
+    assert admitted_frames
+    assert len(admitted_frames) == len(candidate_frames)
+    assert [frame["frame_topology_sha256"] for frame in admitted_frames] == [
+        frame["frame_topology_sha256"] for frame in candidate_frames
+    ]
+    assert all(
+        {
+            "record_offset_bytes",
+            "profile_id",
+            "segment_index",
+            "segment_first_sample_offset",
+            "metadata_epoch_sha256",
+        }
+        <= set(owner)
+        for frame in admitted_frames
+        for owner in cast(list[native.JsonObject], frame["owner_runs"])
+    )
+    assert (
+        len(manifest_bytes) + len(admitted_bytes) + len(candidate_bytes) <= 128 * 2**20
+    )
+
+    before = {
+        path.name: path.read_bytes()
+        for path in (manifest_path, admitted_path, candidate_path)
+    }
+    refused = subprocess.run(
+        command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert {
+        path.name: path.read_bytes()
+        for path in (manifest_path, admitted_path, candidate_path)
+    } == before
+
+    registration_path = tmp_path / "registration.json"
+    review_path = tmp_path / "review.json"
+    registration_path.write_text("{}\n", encoding="utf-8")
+    review_path.write_text("{}\n", encoding="utf-8")
+    original_read_bound_json = stage_two._read_bound_json
+
+    def read_bound_json_for_public_fixture(
+        path: Path, expected_sha256: str, label: str
+    ) -> native.JsonObject:
+        if path == registration_path:
+            return _exp0014_registration()
+        if path == review_path:
+            return {}
+        return original_read_bound_json(path, expected_sha256, label)
+
+    monkeypatch.setattr(
+        stage_two, "_read_bound_json", read_bound_json_for_public_fixture
+    )
+    monkeypatch.setattr(native, "_require_registered_corpus_hashes", lambda *_: None)
+    monkeypatch.setattr(native, "validate_registration", lambda *_: None)
+    interval_ids = [
+        interval["interval_id"]
+        for interval in cast(list[native.JsonObject], configuration["intervals"])
+    ]
+    monkeypatch.setattr(
+        native,
+        "_validate_review_criteria",
+        lambda _: {
+            "non_catalog_interval_ids": interval_ids,
+            "catalog_contexts": [],
+        },
+    )
+    evaluation_order: list[str] = []
+    original_read_sidecar = native._read_exp0014_sidecar
+    original_build_references = native._build_exp0014_references
+
+    def tracked_read_sidecar(
+        path: Path, descriptor: native.JsonObject, label: str
+    ) -> tuple[native.JsonObject, str, int]:
+        evaluation_order.append(path.name)
+        return original_read_sidecar(path, descriptor, label)
+
+    def tracked_build_references(
+        admitted_artifact: native.JsonObject,
+        admitted_artifact_sha256: str,
+        value_free_plan: native.JsonObject,
+        run_configuration: native.JsonObject,
+        station_inventories: dict[str, Inventory],
+    ) -> tuple[
+        dict[tuple[str, str], dict[tuple[str, int], native.ReferenceSample]],
+        native.JsonObject,
+    ]:
+        built = original_build_references(
+            admitted_artifact,
+            admitted_artifact_sha256,
+            value_free_plan,
+            run_configuration,
+            station_inventories,
+        )
+        evaluation_order.append("reference-frozen")
+        return built
+
+    monkeypatch.setattr(native, "_read_exp0014_sidecar", tracked_read_sidecar)
+    monkeypatch.setattr(native, "_build_exp0014_references", tracked_build_references)
+    diagnostic_directory = attempt / "diagnostics"
+    result_path = attempt / "result.json"
+    result = native.evaluate_run(
+        argparse.Namespace(
+            object_root=str(adr0077_public_fixture / "inputs"),
+            receipt=str(receipt_path),
+            receipt_sha256=receipt_sha256,
+            configuration=str(configuration_path),
+            configuration_sha256=configuration_sha256,
+            registration=str(registration_path),
+            registration_sha256=native.EXP0014_REGISTRATION_SHA256,
+            review_criteria=str(review_path),
+            review_criteria_sha256=native.REVIEW_CRITERIA_SHA256,
+            profile_preflight=str(preflight_path),
+            profile_preflight_sha256=preflight_sha256,
+            plan=str(plan_path),
+            plan_sha256=plan_sha256,
+            production_export=str(manifest_path),
+            production_export_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+            diagnostic_directory=str(diagnostic_directory),
+            output=str(result_path),
+        ),
+        public_spec,
+    )
+    assert result["schema_version"] == native.EXP0014_RESULT_SCHEMA
+    assert result["reference_order"] == {
+        "admitted_integers_opened_before_stationxml_reference": True,
+        (
+            "reference_topology_scalar_and_filter_outputs_hashed_before_candidate_open"
+        ): True,
+        "candidate_file_contains_no_reference_input": True,
+        "independent_private_raw_decode_performed": False,
+        "full_private_raw_decode_count": 1,
+    }
+    assert result["stage_two_numerical_verdict"] == "insufficient_evidence"
+    assert evaluation_order == [
+        "admitted-integers.json",
+        "reference-frozen",
+        "candidate-values.json",
+    ]
+    assert result_path.is_file()
+    assert diagnostic_directory.is_dir()
+
+
 def test_compact_owner_and_comparison_ranges_are_exact() -> None:
     frame: native.JsonObject = {
         "owner_runs": [
@@ -1028,6 +1402,43 @@ def test_compact_owner_and_comparison_ranges_are_exact() -> None:
     frame["owner_runs"][0]["frame_first_index"] = 1
     with pytest.raises(native.NativePassbandError, match="cover"):
         native._expand_owner_runs(frame, 3)
+
+
+def test_exp0014_owner_provenance_is_exact() -> None:
+    frame: native.JsonObject = {
+        "owner_runs": [
+            {
+                "frame_first_index": 0,
+                "count": 2,
+                "record_sha256": "a" * 64,
+                "archive_record_ordinal": 7,
+                "source_first_sample_index": 4,
+                "source_first_timestamp_utc": 1_000_000_000,
+                "component_grid_first_timestamp_utc": 999_999_999,
+                "signed_component_grid_residual_nanos": 1,
+                "timing_precision_basis": "mini_seed2_blockette1001",
+                "timing_quantum_nanos": 1_000,
+                "record_offset_bytes": 512,
+                "profile_id": native.EXP0014_STEIM2_PROFILE,
+                "segment_index": 3,
+                "segment_first_sample_offset": 20,
+                "metadata_epoch_sha256": "b" * 64,
+            }
+        ]
+    }
+    owners = native._expand_exp0014_owner_runs(frame, 2)
+    assert [owner["segment_sample_offset"] for owner in owners] == [20, 21]
+    assert [owner["source_sample_index"] for owner in owners] == [4, 5]
+
+    unsupported = copy.deepcopy(frame)
+    unsupported["owner_runs"][0]["profile_id"] = "unregistered"
+    with pytest.raises(native.NativePassbandError, match="provenance"):
+        native._expand_exp0014_owner_runs(unsupported, 2)
+
+    incomplete = copy.deepcopy(frame)
+    del incomplete["owner_runs"][0]["metadata_epoch_sha256"]
+    with pytest.raises(StageTwoError, match="fields changed"):
+        native._expand_exp0014_owner_runs(incomplete, 2)
 
 
 def test_plan_hash_candidate_boundary_and_natural_metrics_are_frozen() -> None:

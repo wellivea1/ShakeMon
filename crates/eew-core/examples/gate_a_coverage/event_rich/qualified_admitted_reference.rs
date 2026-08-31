@@ -33,11 +33,22 @@ pub(super) const PROFILE_PREFLIGHT_SCHEMA: &str =
     "eew.exp0014-qualified-admitted-sample-profile-preflight/1";
 pub(super) const PROFILE_PREFLIGHT_IDENTITY: &str =
     "eew-core/exp0014-qualified-admitted-sample-profile-preflight/1";
+pub(super) const PLAN_SCHEMA: &str = "eew.exp0014-qualified-admitted-sample-typed-reference-plan/1";
+pub(super) const PLAN_IDENTITY: &str =
+    "eew-reference/exp0014-qualified-admitted-sample-typed-reference-plan/1";
+pub(super) const PRODUCTION_SCHEMA: &str =
+    "eew.exp0014-qualified-admitted-sample-typed-production/1";
+pub(super) const PRODUCTION_IDENTITY: &str =
+    "eew-core/exp0014-qualified-admitted-sample-typed-production-export/1";
+pub(super) const RECORD_ROWS_HASH_DOMAIN: &[u8] =
+    b"eew-exp0014-qualified-admitted-sample-typed-reference-record-rows-v1\0";
+pub(super) const PLAN_SUMMARY_HASH_DOMAIN: &[u8] =
+    b"eew-exp0014-qualified-admitted-sample-typed-reference-plan-v1\0";
 pub(super) const PROFILE_ROWS_HASH_DOMAIN: &[u8] =
     b"eew-exp0014-qualified-admitted-sample-profile-rows-v1\0";
-const PROFILE_OBJECTS_HASH_DOMAIN: &[u8] =
+pub(super) const PROFILE_OBJECTS_HASH_DOMAIN: &[u8] =
     b"eew-exp0014-qualified-admitted-sample-profile-objects-v1\0";
-const PROFILE_PREFLIGHT_SUMMARY_HASH_DOMAIN: &[u8] =
+pub(super) const PROFILE_PREFLIGHT_SUMMARY_HASH_DOMAIN: &[u8] =
     b"eew-exp0014-qualified-admitted-sample-profile-preflight-v1\0";
 const OUTPUT_ENVIRONMENT: &str = "EEW_GATE_A_EXP0014_PROFILE_PREFLIGHT_PATH";
 const EVIDENCE_CLASS: &str = "historical_scientific_replay_without_latency_claim";
@@ -158,6 +169,10 @@ const QUALIFIED_PROFILES: [QualifiedProfile; 2] = [
     },
 ];
 
+pub(super) fn qualified_profiles_json() -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::to_value(QUALIFIED_PROFILES)
+}
+
 #[derive(Clone, Debug)]
 struct ProfileHashRow {
     station_id: String,
@@ -176,6 +191,14 @@ struct ProfileHashRow {
     activity_flags: u8,
     io_clock_flags: u8,
     data_quality_flags: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QualifiedRecordProfile {
+    pub(super) archive_record_ordinal: u64,
+    pub(super) record_offset_bytes: usize,
+    pub(super) record_sha256: String,
+    pub(super) profile_id: &'static str,
 }
 
 impl ProfileHashRow {
@@ -656,7 +679,9 @@ fn inspect_configuration(
     })
 }
 
-fn classify_profile(inspection: &MiniSeedProfileInspection) -> Result<&'static str, &'static str> {
+pub(super) fn classify_profile(
+    inspection: &MiniSeedProfileInspection,
+) -> Result<&'static str, &'static str> {
     let profile = inspection
         .mini_seed_2
         .as_ref()
@@ -698,6 +723,33 @@ fn classify_profile(inspection: &MiniSeedProfileInspection) -> Result<&'static s
         MiniSeedEncoding::Int16 => Ok(INT16_PROFILE_ID),
         _ => Err("unqualified_encoding"),
     }
+}
+
+pub(super) fn inspect_qualified_records(
+    bytes: &[u8],
+) -> Result<Vec<QualifiedRecordProfile>, Box<dyn Error>> {
+    let mut walker = ArchiveRecordWalker::new(bytes);
+    let mut offset = 0_usize;
+    let mut records = Vec::new();
+    while let Some(next) = walker.next_record() {
+        let (archive_record_ordinal, record_bytes) = next?;
+        let inspection = inspect_miniseed_profile(record_bytes, MiniSeedLimits::default())?;
+        let profile_id = classify_profile(&inspection)
+            .map_err(|reason| format!("EXP-0014 full-decode preflight observed {reason}"))?;
+        records.push(QualifiedRecordProfile {
+            archive_record_ordinal,
+            record_offset_bytes: offset,
+            record_sha256: inspection.raw_sha256.to_hex(),
+            profile_id,
+        });
+        offset = offset
+            .checked_add(record_bytes.len())
+            .ok_or("EXP-0014 record offset overflow")?;
+    }
+    if records.is_empty() || offset != bytes.len() {
+        return Err("EXP-0014 qualified record walk is incomplete".into());
+    }
+    Ok(records)
 }
 
 fn inspection_fdsn(value: &MiniSeedProfileInspection) -> String {

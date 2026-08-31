@@ -122,6 +122,12 @@ pub(super) fn export_exp0014_profile_preflight(
     qualified_admitted_reference::export_profile_preflight(arguments)
 }
 
+pub(super) fn export_exp0014_qualified_admitted_samples(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export_exp0014(arguments)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfiguredRole {

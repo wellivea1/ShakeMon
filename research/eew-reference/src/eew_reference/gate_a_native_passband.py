@@ -25,6 +25,7 @@ import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Final
 
@@ -193,6 +194,32 @@ EXP0014_PROFILE_OBJECTS_HASH_DOMAIN: Final = (
 )
 EXP0014_PROFILE_PREFLIGHT_HASH_DOMAIN: Final = (
     b"eew-exp0014-qualified-admitted-sample-profile-preflight-v1\0"
+)
+EXP0014_ADMITTED_KIND: Final = "exp0014_admitted_integer_reference_input"
+EXP0014_CANDIDATE_KIND: Final = "exp0014_production_candidate_values"
+EXP0014_ADMITTED_HASH_DOMAIN: Final = (
+    b"eew-exp0014-qualified-admitted-integer-reference-input-v1\0"
+)
+EXP0014_CANDIDATE_HASH_DOMAIN: Final = (
+    b"eew-exp0014-qualified-admitted-sample-candidate-values-v1\0"
+)
+EXP0014_FRAME_TOPOLOGY_HASH_DOMAIN: Final = (
+    b"eew-exp0014-qualified-admitted-sample-frame-topology-v1\0"
+)
+EXP0014_PRODUCTION_SUMMARY_HASH_DOMAIN: Final = (
+    b"eew-exp0014-qualified-admitted-sample-typed-production-v1\0"
+)
+EXP0014_REFERENCE_SEGMENT_HASH_DOMAIN: Final = (
+    b"eew-exp0014-qualified-admitted-sample-reference-segment-v1\0"
+)
+EXP0014_REFERENCE_FREEZE_HASH_DOMAIN: Final = (
+    b"eew-exp0014-qualified-admitted-sample-reference-freeze-v1\0"
+)
+EXP0014_PRODUCTION_QUALIFICATION: Final = (
+    "private EXP-0014 profile-qualified admitted-integer and typed candidate "
+    "values for one registered offline comparison; not universal decode "
+    "equivalence, response removal, detector accuracy, latency, warning, or "
+    "qualification"
 )
 EXP0014_STEIM2_PROFILE: Final = "v2_steim2_big_512_b1000_b1001"
 EXP0014_INT16_PROFILE: Final = "v2_int16_big_512_b1000_b1001"
@@ -1444,9 +1471,9 @@ def _exp0014_profile_rows_for_object(
     interval_id: str,
     fdsn: str,
     object_sha256: str,
-) -> tuple[list[list[object]], dict[int, str], list[object]]:
+) -> tuple[list[list[object]], dict[int, tuple[str, int]], list[object]]:
     rows: list[list[object]] = []
-    profile_by_ordinal: dict[int, str] = {}
+    profile_by_ordinal: dict[int, tuple[str, int]] = {}
     profile_counts: Counter[str] = Counter()
     offset = 0
     ordinal = 0
@@ -1484,7 +1511,7 @@ def _exp0014_profile_rows_for_object(
                 raw[38],
             ]
         )
-        profile_by_ordinal[ordinal] = profile_id
+        profile_by_ordinal[ordinal] = (profile_id, offset)
         profile_counts[profile_id] += 1
         if first_start is None:
             first_start = start
@@ -1529,7 +1556,7 @@ def _hash_rows(rows: list[JsonObject], spec: NativePassbandSpec = EXP0012_SPEC) 
             row["segment_sample_offset"],
         ]
         if spec is EXP0014_SPEC:
-            value.append(row["profile_id"])
+            value.extend([row["record_offset_bytes"], row["profile_id"]])
         values.append(value)
     return record._domain_hash(spec.record_rows_hash_domain, values)
 
@@ -1624,7 +1651,7 @@ def _build_plan(
             data = record._read_bounded_bytes(
                 path, f"{spec.experiment_id} waveform object"
             )
-            profile_by_ordinal: dict[int, str] = {}
+            profile_by_ordinal: dict[int, tuple[str, int]] = {}
             if spec is EXP0014_SPEC:
                 object_profile_rows, profile_by_ordinal, object_profile_summary = (
                     _exp0014_profile_rows_for_object(
@@ -1669,12 +1696,13 @@ def _build_plan(
                     "segment_sample_offset": item.segment_sample_offset,
                 }
                 if spec is EXP0014_SPEC:
-                    profile_id = profile_by_ordinal.get(item.ordinal)
-                    if profile_id is None:
+                    profile = profile_by_ordinal.get(item.ordinal)
+                    if profile is None:
                         raise NativePassbandError(
                             "EXP-0014 selected record has no qualified profile"
                         )
-                    row["profile_id"] = profile_id
+                    row["record_offset_bytes"] = profile[1]
+                    row["profile_id"] = profile[0]
                 rows.append(row)
             bindings.append(
                 PlanBinding(
@@ -1797,6 +1825,17 @@ def _build_plan(
 
 def _encoded_json(value: JsonObject) -> bytes:
     return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _rust_ordered_domain_hash(domain: bytes, value: object) -> str:
+    """Hash compact JSON in the declared Rust serde struct-field order."""
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(domain + encoded).hexdigest()
 
 
 def plan_run(
@@ -2142,6 +2181,106 @@ def _expand_owner_runs(frame: JsonObject, sample_count: int) -> list[JsonObject]
             )
     if len(owners) != sample_count:
         raise NativePassbandError("owner runs omit one or more frame samples")
+    return owners
+
+
+def _expand_exp0014_owner_runs(
+    frame: JsonObject, sample_count: int
+) -> list[JsonObject]:
+    """Expand the exact qualified owner provenance without accepting legacy rows."""
+    owners: list[JsonObject] = []
+    allowed_bases = {
+        "mini_seed2_fixed_header",
+        "mini_seed2_blockette1001",
+        "mini_seed3_nanosecond",
+    }
+    expected_fields = {
+        "frame_first_index",
+        "count",
+        "record_sha256",
+        "archive_record_ordinal",
+        "source_first_sample_index",
+        "source_first_timestamp_utc",
+        "component_grid_first_timestamp_utc",
+        "signed_component_grid_residual_nanos",
+        "timing_precision_basis",
+        "timing_quantum_nanos",
+        "record_offset_bytes",
+        "profile_id",
+        "segment_index",
+        "segment_first_sample_offset",
+        "metadata_epoch_sha256",
+    }
+    for value in legacy._array(frame.get("owner_runs"), "EXP-0014 owner runs"):
+        run = legacy._object(value, "EXP-0014 owner run")
+        legacy._require_exact_fields(run, expected_fields, "EXP-0014 owner run")
+        first = legacy._integer(run.get("frame_first_index"), "owner first index")
+        count = legacy._integer(run.get("count"), "owner count")
+        if first != len(owners) or count <= 0 or first + count > sample_count:
+            raise NativePassbandError(
+                "EXP-0014 owner runs do not exactly cover the frame"
+            )
+        record_sha256 = legacy._sha256(run.get("record_sha256"), "owner record SHA-256")
+        ordinal = legacy._integer(run.get("archive_record_ordinal"), "owner ordinal")
+        source_first = legacy._integer(
+            run.get("source_first_sample_index"), "owner source first index"
+        )
+        source_time = legacy._utc_nanos(
+            run.get("source_first_timestamp_utc"), "owner source first timestamp"
+        )
+        component_time = legacy._utc_nanos(
+            run.get("component_grid_first_timestamp_utc"),
+            "owner component first timestamp",
+        )
+        residual = legacy._integer(
+            run.get("signed_component_grid_residual_nanos"), "owner grid residual"
+        )
+        basis = legacy._string(run.get("timing_precision_basis"), "timing basis")
+        quantum = legacy._integer(run.get("timing_quantum_nanos"), "timing quantum")
+        record_offset = legacy._integer(
+            run.get("record_offset_bytes"), "owner record offset"
+        )
+        profile_id = legacy._string(run.get("profile_id"), "owner profile id")
+        segment_index = legacy._integer(run.get("segment_index"), "owner segment index")
+        segment_first = legacy._integer(
+            run.get("segment_first_sample_offset"), "owner segment first offset"
+        )
+        metadata_epoch_sha256 = legacy._sha256(
+            run.get("metadata_epoch_sha256"), "owner metadata epoch SHA-256"
+        )
+        if (
+            ordinal < 0
+            or source_first < 0
+            or record_offset < 0
+            or segment_index < 0
+            or segment_first < 0
+            or basis not in allowed_bases
+            or quantum <= 0
+            or source_time - component_time != residual
+            or profile_id not in {EXP0014_STEIM2_PROFILE, EXP0014_INT16_PROFILE}
+        ):
+            raise NativePassbandError("EXP-0014 owner provenance is inconsistent")
+        for offset in range(count):
+            owners.append(
+                {
+                    "record_sha256": record_sha256,
+                    "archive_record_ordinal": ordinal,
+                    "source_sample_index": source_first + offset,
+                    "source_timestamp_utc": source_time + offset * SAMPLE_PERIOD_NANOS,
+                    "component_grid_timestamp_utc": component_time
+                    + offset * SAMPLE_PERIOD_NANOS,
+                    "signed_component_grid_residual_nanos": residual,
+                    "timing_precision_basis": basis,
+                    "timing_quantum_nanos": quantum,
+                    "record_offset_bytes": record_offset,
+                    "profile_id": profile_id,
+                    "segment_index": segment_index,
+                    "segment_sample_offset": segment_first + offset,
+                    "metadata_epoch_sha256": metadata_epoch_sha256,
+                }
+            )
+    if len(owners) != sample_count:
+        raise NativePassbandError("EXP-0014 owner runs omit one or more frame samples")
     return owners
 
 
@@ -3153,7 +3292,7 @@ def _compare_stream(
     spec: NativePassbandSpec = EXP0012_SPEC,
 ) -> tuple[JsonObject, StreamComparison]:
     stream_fields = {"station_id", "fdsn", "frames", "valid_samples"}
-    if spec is EXP0013_SPEC:
+    if spec in (EXP0013_SPEC, EXP0014_SPEC):
         stream_fields.add("physical_unit")
     legacy._require_exact_fields(
         production_stream,
@@ -3168,7 +3307,8 @@ def _compare_stream(
         raise NativePassbandError("production stream is outside the registration")
     expected_unit = spec.registered_units.get(fdsn)
     if expected_unit is None or (
-        spec is EXP0013_SPEC and production_stream.get("physical_unit") != expected_unit
+        spec in (EXP0013_SPEC, EXP0014_SPEC)
+        and production_stream.get("physical_unit") != expected_unit
     ):
         raise NativePassbandError("production stream unit is outside the registration")
     production_values: list[float] = []
@@ -3224,7 +3364,11 @@ def _compare_stream(
         filtered = _number_array(frame.get("filtered_values"), "filtered values")
         if scalar.size == 0 or scalar.size != filtered.size:
             raise NativePassbandError("production owner/scalar/filter lengths disagree")
-        owners = _expand_owner_runs(frame, int(scalar.size))
+        owners = (
+            _expand_exp0014_owner_runs(frame, int(scalar.size))
+            if spec is EXP0014_SPEC
+            else _expand_owner_runs(frame, int(scalar.size))
+        )
         comparison_indices = _expand_comparison_ranges(frame, int(scalar.size))
         reference = references.get((interval_id, fdsn))
         if reference is None:
@@ -3419,7 +3563,7 @@ def _compare_stream(
     metric["maximum_scalar_absolute_error"] = maximum_scalar_error
     metric["maximum_filtered_absolute_error"] = maximum_output_error
     metric["coefficient_maximum_absolute_error"] = max(coefficient_errors, default=0.0)
-    if spec is EXP0013_SPEC:
+    if spec in (EXP0013_SPEC, EXP0014_SPEC):
         metric["physical_unit"] = expected_unit
         metric["cross_unit_numerical_comparison"] = False
     metric["failures"] = failures
@@ -3472,6 +3616,1107 @@ def _read_inventories(
         )
         inventories[station_id] = read_inventory(path, format="STATIONXML")
     return inventories
+
+
+def _validate_exp0014_plan_document(
+    plan: JsonObject,
+    configuration: JsonObject,
+    configuration_sha256: str,
+    receipt_sha256: str,
+    profile_preflight: JsonObject,
+    profile_preflight_sha256: str,
+) -> list[JsonObject]:
+    """Validate a bound EXP-0014 plan without reopening waveform payloads."""
+    legacy._require_exact_fields(
+        plan,
+        {
+            "schema_version",
+            "planner_identity",
+            "evidence_class",
+            "exp0014_registration_sha256",
+            "configuration_sha256",
+            "receipt_sha256",
+            "record_rows",
+            "record_rows_sha256",
+            "candidate_valid_samples_by_stream",
+            "physical_unit_by_stream",
+            "profile_preflight_sha256",
+            "profile_rows_sha256",
+            "profile_classification_before_amplitudes",
+            "full_sample_decode_used",
+            "waveform_amplitudes_used",
+            "coalesced_trace_identity_used",
+            "interpolation_used",
+            "fitted_shift_used",
+            "timestamp_relabeling_used",
+            "outcome_selected_exclusion_used",
+            "deterministic_summary_sha256",
+        },
+        "EXP-0014 value-free plan",
+    )
+    if (
+        plan.get("schema_version") != EXP0014_PLAN_SCHEMA
+        or plan.get("planner_identity") != EXP0014_PLAN_IDENTITY
+        or plan.get("evidence_class") != EVIDENCE_CLASS
+        or plan.get("exp0014_registration_sha256") != EXP0014_REGISTRATION_SHA256
+        or plan.get("configuration_sha256") != configuration_sha256
+        or plan.get("receipt_sha256") != receipt_sha256
+        or plan.get("profile_preflight_sha256") != profile_preflight_sha256
+        or plan.get("profile_rows_sha256")
+        != profile_preflight.get("profile_rows_sha256")
+        or plan.get("profile_classification_before_amplitudes") is not True
+        or plan.get("full_sample_decode_used") is not False
+        or any(
+            plan.get(field) is not False
+            for field in (
+                "waveform_amplitudes_used",
+                "coalesced_trace_identity_used",
+                "interpolation_used",
+                "fitted_shift_used",
+                "timestamp_relabeling_used",
+                "outcome_selected_exclusion_used",
+            )
+        )
+    ):
+        raise NativePassbandError(
+            "EXP-0014 plan lineage or value-free boundary changed"
+        )
+    units = legacy._object(plan.get("physical_unit_by_stream"), "plan units")
+    if units != dict(sorted(EXP0014_SPEC.registered_units.items())):
+        raise NativePassbandError("EXP-0014 plan unit contract changed")
+    rows = [
+        legacy._object(value, "EXP-0014 plan row")
+        for value in legacy._array(plan.get("record_rows"), "EXP-0014 plan rows")
+    ]
+    if not rows:
+        raise NativePassbandError("EXP-0014 plan has no record rows")
+    expected_row_fields = {
+        "station_id",
+        "interval_id",
+        "fdsn",
+        "object_content_sha256",
+        "archive_record_ordinal",
+        "record_sha256",
+        "record_start_unix_nanos",
+        "sample_count",
+        "timing_precision_basis",
+        "timing_quantum_nanos",
+        "segment_index",
+        "segment_sample_offset",
+        "record_offset_bytes",
+        "profile_id",
+    }
+    identities: set[tuple[str, str, str, int]] = set()
+    previous_sort_key: tuple[str, str, str, int] | None = None
+    for row in rows:
+        legacy._require_exact_fields(row, expected_row_fields, "EXP-0014 plan row")
+        station_id = legacy._string(row.get("station_id"), "plan station")
+        interval_id = legacy._string(row.get("interval_id"), "plan interval")
+        fdsn = legacy._string(row.get("fdsn"), "plan FDSN")
+        ordinal = legacy._integer(row.get("archive_record_ordinal"), "plan ordinal")
+        sort_key = (station_id, interval_id, fdsn, ordinal)
+        if (
+            REGISTERED_STREAMS.get(station_id) != fdsn
+            or ordinal < 0
+            or sort_key in identities
+            or (previous_sort_key is not None and sort_key <= previous_sort_key)
+            or legacy._integer(row.get("sample_count"), "plan sample count") <= 0
+            or legacy._integer(row.get("timing_quantum_nanos"), "plan quantum") <= 0
+            or legacy._integer(row.get("segment_index"), "plan segment") < 0
+            or legacy._integer(row.get("segment_sample_offset"), "plan segment offset")
+            < 0
+            or legacy._integer(row.get("record_offset_bytes"), "plan record offset") < 0
+            or legacy._string(row.get("profile_id"), "plan profile")
+            not in {EXP0014_STEIM2_PROFILE, EXP0014_INT16_PROFILE}
+        ):
+            raise NativePassbandError("EXP-0014 plan record identity is inconsistent")
+        legacy._sha256(row.get("object_content_sha256"), "plan object SHA-256")
+        legacy._sha256(row.get("record_sha256"), "plan record SHA-256")
+        legacy._utc_nanos(row.get("record_start_unix_nanos"), "plan record start")
+        legacy._string(row.get("timing_precision_basis"), "plan timing basis")
+        identities.add(sort_key)
+        previous_sort_key = sort_key
+    record_rows_sha256 = legacy._sha256(
+        plan.get("record_rows_sha256"), "plan record-row SHA-256"
+    )
+    if record_rows_sha256 != _hash_rows(rows, EXP0014_SPEC):
+        raise NativePassbandError("EXP-0014 plan record-row hash disagrees")
+    counts = legacy._object(
+        plan.get("candidate_valid_samples_by_stream"), "plan candidate counts"
+    )
+    expected_counts = _candidate_counts(rows, configuration)
+    if counts != expected_counts or set(counts) != set(REGISTERED_STREAMS.values()):
+        raise NativePassbandError("EXP-0014 plan candidate counts changed")
+    summary = record._domain_hash(
+        EXP0014_SPEC.plan_summary_hash_domain,
+        [
+            EXP0014_REGISTRATION_SHA256,
+            configuration_sha256,
+            receipt_sha256,
+            record_rows_sha256,
+            counts,
+            units,
+            profile_preflight_sha256,
+            plan["profile_rows_sha256"],
+        ],
+    )
+    if plan.get("deterministic_summary_sha256") != summary:
+        raise NativePassbandError("EXP-0014 plan summary hash disagrees")
+    return rows
+
+
+def _require_exp0014_evaluator_parent(
+    profile_preflight_path: Path,
+    plan_path: Path,
+    manifest_path: Path,
+    diagnostic_directory: Path,
+    output_path: Path,
+) -> None:
+    if manifest_path.name != "manifest.json" or not manifest_path.is_file():
+        raise NativePassbandError("EXP-0014 production manifest is not exact")
+    production_directory = manifest_path.parent
+    parent = production_directory.parent
+    if (
+        profile_preflight_path.parent != parent
+        or plan_path.parent != parent
+        or diagnostic_directory.parent != parent
+        or output_path.parent != parent
+    ):
+        raise NativePassbandError("EXP-0014 artifacts must share one attempt parent")
+    actual = {path.resolve() for path in parent.iterdir()}
+    expected = {
+        profile_preflight_path.resolve(),
+        plan_path.resolve(),
+        production_directory.resolve(),
+    }
+    if actual != expected:
+        raise NativePassbandError(
+            "EXP-0014 evaluator parent must contain only preflight, plan, "
+            "and production"
+        )
+    if {path.name for path in production_directory.iterdir()} != {
+        "manifest.json",
+        "admitted-integers.json",
+        "candidate-values.json",
+    }:
+        raise NativePassbandError("EXP-0014 production directory contents changed")
+
+
+def _validate_exp0014_manifest(
+    manifest: JsonObject,
+    *,
+    configuration: JsonObject,
+    configuration_sha256: str,
+    receipt_sha256: str,
+    profile_preflight_sha256: str,
+    plan_sha256: str,
+    plan: JsonObject,
+) -> dict[str, JsonObject]:
+    manifest_fields = {
+        "schema_version",
+        "exporter_identity",
+        "evidence_class",
+        "qualification",
+        "exp0014_registration_sha256",
+        "configuration_sha256",
+        "receipt_sha256",
+        "profile_preflight_sha256",
+        "plan_sha256",
+        "plan_record_rows_sha256",
+        "profile_rows_sha256",
+        "corpus",
+        "native_sample_rate_hz",
+        "high_pass_hz",
+        "low_pass_hz",
+        "order_per_section",
+        "warmup_samples",
+        "lookahead_samples",
+        "response_removed",
+        "resampled",
+        "orientation_applied",
+        "files",
+        "reference_order",
+        "claim_limits",
+        "deterministic_summary_sha256",
+    }
+    legacy._require_exact_fields(manifest, manifest_fields, "EXP-0014 manifest")
+    corpus_configuration = legacy._object(configuration.get("corpus"), "corpus")
+    configured_receipt = legacy._sha256(
+        corpus_configuration.get("acquisition_receipt_sha256"),
+        "configured receipt SHA-256",
+    )
+    if (
+        manifest.get("schema_version") != EXP0014_PRODUCTION_SCHEMA
+        or manifest.get("exporter_identity") != EXP0014_PRODUCTION_IDENTITY
+        or manifest.get("evidence_class") != EVIDENCE_CLASS
+        or manifest.get("qualification") != EXP0014_PRODUCTION_QUALIFICATION
+        or manifest.get("exp0014_registration_sha256") != EXP0014_REGISTRATION_SHA256
+        or manifest.get("configuration_sha256") != configuration_sha256
+        or manifest.get("receipt_sha256") != receipt_sha256
+        or configured_receipt != receipt_sha256
+        or manifest.get("profile_preflight_sha256") != profile_preflight_sha256
+        or manifest.get("plan_sha256") != plan_sha256
+        or manifest.get("plan_record_rows_sha256") != plan.get("record_rows_sha256")
+        or manifest.get("profile_rows_sha256") != plan.get("profile_rows_sha256")
+        or manifest.get("native_sample_rate_hz") != 100
+        or manifest.get("high_pass_hz") != HIGH_PASS_HZ
+        or manifest.get("low_pass_hz") != LOW_PASS_HZ
+        or manifest.get("order_per_section") != FILTER_ORDER
+        or manifest.get("warmup_samples") != WARMUP_SAMPLES
+        or manifest.get("lookahead_samples") != 0
+        or manifest.get("response_removed") is not False
+        or manifest.get("resampled") is not False
+        or manifest.get("orientation_applied") is not False
+    ):
+        raise NativePassbandError("EXP-0014 manifest lineage or contract changed")
+    corpus = legacy._object(manifest.get("corpus"), "EXP-0014 corpus")
+    legacy._require_exact_fields(
+        corpus,
+        {
+            "provider_id",
+            "archive_endpoint_id",
+            "source_terms_id",
+            "acquisition_receipt_schema",
+            "acquisition_receipt_sha256",
+            "manifest_sha256",
+            "plan_id",
+            "object_payloads_retained",
+            "payloads_public_redistribution_authorized",
+        },
+        "EXP-0014 corpus",
+    )
+    if (
+        corpus.get("provider_id") != "scedc-pds"
+        or corpus.get("archive_endpoint_id") != "scedc-pds"
+        or corpus.get("source_terms_id") != "scedc-aws-direct-grant/2026-08-16"
+        or corpus.get("acquisition_receipt_schema")
+        != corpus_configuration.get("acquisition_receipt_schema")
+        or corpus.get("acquisition_receipt_sha256") != receipt_sha256
+        or corpus.get("manifest_sha256") != corpus_configuration.get("manifest_sha256")
+        or corpus.get("plan_id") != corpus_configuration.get("plan_id")
+        or corpus.get("object_payloads_retained") is not True
+        or corpus.get("payloads_public_redistribution_authorized") is not False
+    ):
+        raise NativePassbandError("EXP-0014 corpus lineage changed")
+    reference_order = legacy._object(
+        manifest.get("reference_order"), "EXP-0014 reference order"
+    )
+    legacy._require_exact_fields(
+        reference_order,
+        {
+            "admitted_integers_must_be_read_first",
+            "stationxml_reference_must_be_frozen_before_candidate_open",
+            "candidate_file_contains_no_reference_input",
+            "independent_private_raw_decode_authorized",
+        },
+        "EXP-0014 reference order",
+    )
+    if reference_order != {
+        "admitted_integers_must_be_read_first": True,
+        "stationxml_reference_must_be_frozen_before_candidate_open": True,
+        "candidate_file_contains_no_reference_input": True,
+        "independent_private_raw_decode_authorized": False,
+    }:
+        raise NativePassbandError("EXP-0014 reference ordering contract changed")
+    claims = legacy._object(manifest.get("claim_limits"), "EXP-0014 claims")
+    claim_fields = {
+        "admitted_integer_samples_retained",
+        "original_transport_payloads_retained",
+        "derived_scalar_and_passband_values_retained",
+        "public_redistribution_authorized",
+        "response_removed",
+        "broadband_physical_accuracy",
+        "acceleration_velocity_equivalence",
+        "cross_unit_amplitude_comparison",
+        "detector_or_picker_selection",
+        "protected_comparison",
+        "captured_or_modeled_latency",
+        "warning_capability",
+        "operational_qualification",
+    }
+    legacy._require_exact_fields(claims, claim_fields, "EXP-0014 claims")
+    if (
+        claims.get("admitted_integer_samples_retained") is not True
+        or claims.get("derived_scalar_and_passband_values_retained") is not True
+        or any(
+            claims.get(field) is not False
+            for field in claim_fields
+            if field
+            not in {
+                "admitted_integer_samples_retained",
+                "derived_scalar_and_passband_values_retained",
+            }
+        )
+    ):
+        raise NativePassbandError("EXP-0014 manifest claim boundary expanded")
+    files: dict[str, JsonObject] = {}
+    expected_files = (
+        ("admitted-integers.json", EXP0014_ADMITTED_KIND),
+        ("candidate-values.json", EXP0014_CANDIDATE_KIND),
+    )
+    file_values = legacy._array(manifest.get("files"), "EXP-0014 files")
+    if len(file_values) != len(expected_files):
+        raise NativePassbandError("EXP-0014 manifest file count changed")
+    for value, (expected_path, expected_kind) in zip(
+        file_values, expected_files, strict=True
+    ):
+        item = legacy._object(value, "EXP-0014 file")
+        legacy._require_exact_fields(
+            item, {"relative_path", "artifact_kind", "sha256", "bytes"}, "EXP-0014 file"
+        )
+        if (
+            item.get("relative_path") != expected_path
+            or item.get("artifact_kind") != expected_kind
+            or legacy._integer(item.get("bytes"), "EXP-0014 file bytes") <= 0
+        ):
+            raise NativePassbandError("EXP-0014 manifest file identity changed")
+        legacy._sha256(item.get("sha256"), "EXP-0014 file SHA-256")
+        files[expected_path] = item
+    manifest_core_order = (
+        "schema_version",
+        "exporter_identity",
+        "evidence_class",
+        "qualification",
+        "exp0014_registration_sha256",
+        "configuration_sha256",
+        "receipt_sha256",
+        "profile_preflight_sha256",
+        "plan_sha256",
+        "plan_record_rows_sha256",
+        "profile_rows_sha256",
+        "corpus",
+        "native_sample_rate_hz",
+        "high_pass_hz",
+        "low_pass_hz",
+        "order_per_section",
+        "warmup_samples",
+        "lookahead_samples",
+        "response_removed",
+        "resampled",
+        "orientation_applied",
+        "files",
+        "reference_order",
+        "claim_limits",
+    )
+    core = {key: manifest[key] for key in manifest_core_order}
+    if manifest.get("deterministic_summary_sha256") != _rust_ordered_domain_hash(
+        EXP0014_PRODUCTION_SUMMARY_HASH_DOMAIN, core
+    ):
+        raise NativePassbandError("EXP-0014 manifest summary hash disagrees")
+    return files
+
+
+def _read_exp0014_sidecar(
+    path: Path, descriptor: JsonObject, label: str
+) -> tuple[JsonObject, str, int]:
+    expected_bytes = legacy._integer(descriptor.get("bytes"), f"{label} bytes")
+    expected_sha256 = legacy._sha256(descriptor.get("sha256"), f"{label} SHA-256")
+    if not path.is_file() or path.stat().st_size != expected_bytes:
+        raise NativePassbandError(f"{label} size disagrees with its manifest")
+    value = legacy._read_bound_json(path, expected_sha256, label)
+    return value, expected_sha256, expected_bytes
+
+
+def _validate_exp0014_sidecar_core(
+    artifact: JsonObject,
+    *,
+    admitted: bool,
+    configuration_sha256: str,
+    profile_preflight_sha256: str,
+    plan_sha256: str,
+    plan: JsonObject,
+) -> None:
+    common = {
+        "artifact_kind",
+        "exp0014_registration_sha256",
+        "configuration_sha256",
+        "profile_preflight_sha256",
+        "plan_sha256",
+        "plan_record_rows_sha256",
+        "profile_rows_sha256",
+        "streams",
+        "deterministic_summary_sha256",
+    }
+    fields = (
+        common
+        | {
+            "reference_input_identity",
+            "full_private_raw_decode_count",
+            "production_scalar_or_filter_values_present",
+        }
+        if admitted
+        else common | {"candidate_identity", "reference_input_present"}
+    )
+    label = "EXP-0014 admitted artifact" if admitted else "EXP-0014 candidate artifact"
+    legacy._require_exact_fields(artifact, fields, label)
+    expected_kind = EXP0014_ADMITTED_KIND if admitted else EXP0014_CANDIDATE_KIND
+    identity_ok = (
+        artifact.get("reference_input_identity")
+        == "qualified-decoder-admitted-sample-typed-reference/1"
+        and artifact.get("full_private_raw_decode_count") == 1
+        and artifact.get("production_scalar_or_filter_values_present") is False
+        if admitted
+        else artifact.get("candidate_identity")
+        == "eew-core/exp0014-qualified-admitted-sample-candidate-values/1"
+        and artifact.get("reference_input_present") is False
+    )
+    if (
+        artifact.get("artifact_kind") != expected_kind
+        or not identity_ok
+        or artifact.get("exp0014_registration_sha256") != EXP0014_REGISTRATION_SHA256
+        or artifact.get("configuration_sha256") != configuration_sha256
+        or artifact.get("profile_preflight_sha256") != profile_preflight_sha256
+        or artifact.get("plan_sha256") != plan_sha256
+        or artifact.get("plan_record_rows_sha256") != plan.get("record_rows_sha256")
+        or artifact.get("profile_rows_sha256") != plan.get("profile_rows_sha256")
+    ):
+        raise NativePassbandError(f"{label} lineage or separation boundary changed")
+    core_order = (
+        (
+            "artifact_kind",
+            "reference_input_identity",
+            "exp0014_registration_sha256",
+            "configuration_sha256",
+            "profile_preflight_sha256",
+            "plan_sha256",
+            "plan_record_rows_sha256",
+            "profile_rows_sha256",
+            "streams",
+            "full_private_raw_decode_count",
+            "production_scalar_or_filter_values_present",
+        )
+        if admitted
+        else (
+            "artifact_kind",
+            "candidate_identity",
+            "exp0014_registration_sha256",
+            "configuration_sha256",
+            "profile_preflight_sha256",
+            "plan_sha256",
+            "plan_record_rows_sha256",
+            "profile_rows_sha256",
+            "streams",
+            "reference_input_present",
+        )
+    )
+    core = {key: artifact[key] for key in core_order}
+    domain = EXP0014_ADMITTED_HASH_DOMAIN if admitted else EXP0014_CANDIDATE_HASH_DOMAIN
+    if artifact.get("deterministic_summary_sha256") != _rust_ordered_domain_hash(
+        domain, core
+    ):
+        raise NativePassbandError(f"{label} summary hash disagrees")
+
+
+def _exp0014_stationxml_epochs(
+    inventory: Inventory,
+    stationxml_sha256: str,
+    fdsn: str,
+) -> list[JsonObject]:
+    """Reconstruct Rust's exact snapshot-bound channel epoch identities."""
+    fields = fdsn.split(".")
+    if len(fields) != 4:
+        raise NativePassbandError("EXP-0014 FDSN identity is malformed")
+    network_code, station_code, location_code, channel_code = fields
+    if location_code == "--":
+        location_code = ""
+    matches: list[JsonObject] = []
+    for network in inventory:
+        if network.code != network_code:
+            continue
+        for station in network:
+            if station.code != station_code:
+                continue
+            for channel in station:
+                if (
+                    channel.location_code != location_code
+                    or channel.code != channel_code
+                ):
+                    continue
+                if channel.start_date is None:
+                    raise NativePassbandError("EXP-0014 StationXML epoch has no start")
+                start = int(channel.start_date.ns)
+                end = int(channel.end_date.ns) if channel.end_date is not None else None
+                if end is not None and end <= start:
+                    raise NativePassbandError("EXP-0014 StationXML epoch is empty")
+                canonical_source = (
+                    f"FDSN:{network_code}_{station_code}_{location_code}_"
+                    f"{channel_code[0]}_{channel_code[1]}_{channel_code[2]}"
+                )
+                digest = hashlib.sha256()
+                digest.update(b"stationxml-channel-epoch-v1\0")
+                digest.update(bytes.fromhex(stationxml_sha256))
+                digest.update(canonical_source.encode("ascii"))
+                digest.update(b"\0")
+                digest.update(start.to_bytes(8, byteorder="big", signed=True))
+                if end is None:
+                    digest.update(b"\0")
+                else:
+                    digest.update(b"\1")
+                    digest.update(end.to_bytes(8, byteorder="big", signed=True))
+                sensitivity_value, sensitivity_frequency, physical_unit = _sensitivity(
+                    inventory, fdsn, start, EXP0014_SPEC
+                )
+                matches.append(
+                    {
+                        "start_unix_nanos": start,
+                        "end_exclusive_unix_nanos": end,
+                        "metadata_epoch_sha256": digest.hexdigest(),
+                        "sensitivity_value": sensitivity_value,
+                        "sensitivity_frequency_hz": sensitivity_frequency,
+                        "physical_unit": physical_unit,
+                    }
+                )
+    matches.sort(key=lambda item: int(item["start_unix_nanos"]))
+    if not matches:
+        raise NativePassbandError(f"EXP-0014 StationXML omits {fdsn}")
+    for previous, current in pairwise(matches):
+        previous_end = previous["end_exclusive_unix_nanos"]
+        if previous_end is None or int(previous_end) > int(current["start_unix_nanos"]):
+            raise NativePassbandError("EXP-0014 StationXML epochs overlap")
+    return matches
+
+
+def _exp0014_epoch_at(epochs: list[JsonObject], at_nanos: int) -> JsonObject:
+    matches = [
+        epoch
+        for epoch in epochs
+        if int(epoch["start_unix_nanos"]) <= at_nanos
+        and (
+            epoch["end_exclusive_unix_nanos"] is None
+            or at_nanos < int(epoch["end_exclusive_unix_nanos"])
+        )
+    ]
+    if len(matches) != 1:
+        raise NativePassbandError("EXP-0014 StationXML epoch resolution is ambiguous")
+    return matches[0]
+
+
+def _build_exp0014_references(
+    admitted: JsonObject,
+    admitted_sha256: str,
+    plan: JsonObject,
+    configuration: JsonObject,
+    inventories: dict[str, Inventory],
+) -> tuple[dict[tuple[str, str], dict[tuple[str, int], ReferenceSample]], JsonObject]:
+    """Freeze independent scalar/filter references before candidate values open."""
+    plan_rows = [
+        legacy._object(value, "EXP-0014 plan row")
+        for value in legacy._array(plan.get("record_rows"), "EXP-0014 plan rows")
+    ]
+    plan_by_owner: dict[tuple[str, str, str, int, str], JsonObject] = {}
+    for row in plan_rows:
+        key = (
+            legacy._string(row.get("station_id"), "plan station"),
+            legacy._string(row.get("interval_id"), "plan interval"),
+            legacy._string(row.get("fdsn"), "plan FDSN"),
+            legacy._integer(row.get("archive_record_ordinal"), "plan ordinal"),
+            legacy._sha256(row.get("record_sha256"), "plan record SHA-256"),
+        )
+        if key in plan_by_owner:
+            raise NativePassbandError("EXP-0014 plan repeats a record owner")
+        plan_by_owner[key] = row
+    interval_bounds = _configured_interval_bounds(configuration)
+    stationxml_sha256: dict[str, str] = {}
+    stationxml_epochs: dict[tuple[str, str], list[JsonObject]] = {}
+    for station_value in legacy._array(configuration.get("stations"), "stations"):
+        station = legacy._object(station_value, "station")
+        station_id = legacy._string(station.get("station_id"), "station id")
+        stationxml_sha256[station_id] = legacy._sha256(
+            station.get("stationxml_sha256"), "StationXML SHA-256"
+        )
+    segment_samples: dict[
+        tuple[str, str, str, int], dict[int, tuple[JsonObject, int]]
+    ] = defaultdict(dict)
+    frame_topology_rows: list[list[object]] = []
+    observed_plan_records: set[tuple[str, str, str, int, str]] = set()
+    observed_source_samples: set[tuple[str, str, str, int]] = set()
+    observed_streams: set[str] = set()
+    valid_samples_by_stream: Counter[str] = Counter()
+    admitted_streams = legacy._array(admitted.get("streams"), "admitted streams")
+    for stream_value in admitted_streams:
+        stream = legacy._object(stream_value, "admitted stream")
+        legacy._require_exact_fields(
+            stream,
+            {"station_id", "fdsn", "physical_unit", "frames", "valid_samples"},
+            "admitted stream",
+        )
+        station_id = legacy._string(stream.get("station_id"), "admitted station")
+        fdsn = legacy._string(stream.get("fdsn"), "admitted FDSN")
+        physical_unit = legacy._string(stream.get("physical_unit"), "admitted unit")
+        if (
+            REGISTERED_STREAMS.get(station_id) != fdsn
+            or EXP0014_SPEC.registered_units.get(fdsn) != physical_unit
+            or fdsn in observed_streams
+            or station_id not in inventories
+            or station_id not in stationxml_sha256
+        ):
+            raise NativePassbandError("EXP-0014 admitted stream identity changed")
+        observed_streams.add(fdsn)
+        stationxml_epochs[(station_id, fdsn)] = _exp0014_stationxml_epochs(
+            inventories[station_id], stationxml_sha256[station_id], fdsn
+        )
+        frame_values = legacy._array(stream.get("frames"), "admitted frames")
+        if not frame_values:
+            raise NativePassbandError("EXP-0014 admitted stream has no frames")
+        stream_valid_samples = 0
+        for expected_ordinal, frame_value in enumerate(frame_values):
+            frame = legacy._object(frame_value, "admitted frame")
+            legacy._require_exact_fields(
+                frame,
+                {
+                    "frame_ordinal",
+                    "frame_topology_sha256",
+                    "interval_id",
+                    "window_index",
+                    "window_start_utc",
+                    "window_end_exclusive_utc",
+                    "owner_runs",
+                    "comparison_ranges",
+                    "admitted_integer_values",
+                },
+                "admitted frame",
+            )
+            frame_ordinal = legacy._integer(
+                frame.get("frame_ordinal"), "admitted frame ordinal"
+            )
+            interval_id = legacy._string(frame.get("interval_id"), "frame interval")
+            if frame_ordinal != expected_ordinal or interval_id not in interval_bounds:
+                raise NativePassbandError("EXP-0014 admitted frame ordering changed")
+            legacy._integer(frame.get("window_index"), "frame window index")
+            window_start = legacy._utc_nanos(
+                frame.get("window_start_utc"), "frame start"
+            )
+            window_end = legacy._utc_nanos(
+                frame.get("window_end_exclusive_utc"), "frame end"
+            )
+            if window_end - window_start != 1_000_000_000:
+                raise NativePassbandError("EXP-0014 admitted frame is not one second")
+            integers = [
+                legacy._integer(value, "admitted integer")
+                for value in legacy._array(
+                    frame.get("admitted_integer_values"), "admitted integers"
+                )
+            ]
+            if not integers or any(
+                value < -(2**31) or value >= 2**31 for value in integers
+            ):
+                raise NativePassbandError("EXP-0014 admitted integer is outside i32")
+            owners = _expand_exp0014_owner_runs(frame, len(integers))
+            comparison_indices = _expand_comparison_ranges(frame, len(integers))
+            topology = [
+                station_id,
+                fdsn,
+                physical_unit,
+                frame_ordinal,
+                interval_id,
+                frame["window_index"],
+                frame["window_start_utc"],
+                frame["window_end_exclusive_utc"],
+                frame["owner_runs"],
+                frame["comparison_ranges"],
+                len(integers),
+            ]
+            topology_sha256 = legacy._sha256(
+                frame.get("frame_topology_sha256"), "frame topology SHA-256"
+            )
+            # Rust builds this tuple through `serde_json::json!`, whose nested
+            # object maps are key-sorted before the domain hash is computed.
+            if topology_sha256 != record._domain_hash(
+                EXP0014_FRAME_TOPOLOGY_HASH_DOMAIN, topology
+            ):
+                raise NativePassbandError("EXP-0014 frame topology hash disagrees")
+            frame_topology_rows.append(
+                [station_id, fdsn, frame_ordinal, topology_sha256]
+            )
+            comparison_set = set(comparison_indices)
+            start_bound, end_bound = interval_bounds[interval_id]
+            for index, (owner, integer_value) in enumerate(
+                zip(owners, integers, strict=True)
+            ):
+                component_timestamp = legacy._utc_nanos(
+                    owner.get("component_grid_timestamp_utc"),
+                    "owner component-grid timestamp",
+                )
+                if not window_start <= component_timestamp < window_end:
+                    raise NativePassbandError(
+                        "EXP-0014 owner component-grid timestamp leaves its frame"
+                    )
+                owner_key = (
+                    station_id,
+                    interval_id,
+                    fdsn,
+                    legacy._integer(
+                        owner.get("archive_record_ordinal"), "owner ordinal"
+                    ),
+                    legacy._sha256(owner.get("record_sha256"), "owner record SHA-256"),
+                )
+                matched_plan_row = plan_by_owner.get(owner_key)
+                source_index = legacy._integer(
+                    owner.get("source_sample_index"), "owner source index"
+                )
+                source_timestamp = legacy._utc_nanos(
+                    owner.get("source_timestamp_utc"), "owner source timestamp"
+                )
+                segment_index = legacy._integer(
+                    owner.get("segment_index"), "owner segment index"
+                )
+                segment_offset = legacy._integer(
+                    owner.get("segment_sample_offset"), "owner segment offset"
+                )
+                if (
+                    matched_plan_row is None
+                    or source_index < 0
+                    or source_index
+                    >= legacy._integer(
+                        matched_plan_row.get("sample_count"), "plan sample count"
+                    )
+                    or source_timestamp
+                    != legacy._utc_nanos(
+                        matched_plan_row.get("record_start_unix_nanos"),
+                        "plan record start",
+                    )
+                    + source_index * SAMPLE_PERIOD_NANOS
+                    or owner.get("timing_precision_basis")
+                    != matched_plan_row.get("timing_precision_basis")
+                    or owner.get("timing_quantum_nanos")
+                    != matched_plan_row.get("timing_quantum_nanos")
+                    or owner.get("record_offset_bytes")
+                    != matched_plan_row.get("record_offset_bytes")
+                    or owner.get("profile_id") != matched_plan_row.get("profile_id")
+                    or segment_index != matched_plan_row.get("segment_index")
+                    or segment_offset
+                    != legacy._integer(
+                        matched_plan_row.get("segment_sample_offset"),
+                        "plan segment offset",
+                    )
+                    + source_index
+                ):
+                    raise NativePassbandError(
+                        "EXP-0014 admitted owner disagrees with the value-free plan"
+                    )
+                source_identity = (
+                    interval_id,
+                    fdsn,
+                    owner_key[4],
+                    source_index,
+                )
+                if source_identity in observed_source_samples:
+                    raise NativePassbandError("EXP-0014 admitted sample owner repeats")
+                observed_source_samples.add(source_identity)
+                observed_plan_records.add(owner_key)
+                segment_key = (station_id, interval_id, fdsn, segment_index)
+                if segment_offset in segment_samples[segment_key]:
+                    raise NativePassbandError("EXP-0014 segment sample repeats")
+                segment_samples[segment_key][segment_offset] = (owner, integer_value)
+                should_compare = (
+                    segment_offset >= WARMUP_SAMPLES
+                    and start_bound <= source_timestamp < end_bound
+                )
+                if (index in comparison_set) != should_compare:
+                    raise NativePassbandError(
+                        "EXP-0014 comparison ranges disagree with frozen validity"
+                    )
+                if should_compare:
+                    stream_valid_samples += 1
+        declared_valid = legacy._integer(
+            stream.get("valid_samples"), "admitted valid samples"
+        )
+        if declared_valid != stream_valid_samples:
+            raise NativePassbandError("EXP-0014 admitted valid-sample count disagrees")
+        valid_samples_by_stream[fdsn] = stream_valid_samples
+    if observed_streams != set(REGISTERED_STREAMS.values()):
+        raise NativePassbandError(
+            "EXP-0014 admitted artifact omits a registered stream"
+        )
+    if observed_plan_records != set(plan_by_owner):
+        raise NativePassbandError("EXP-0014 admitted artifact omits a planned record")
+    if dict(sorted(valid_samples_by_stream.items())) != plan.get(
+        "candidate_valid_samples_by_stream"
+    ):
+        raise NativePassbandError("EXP-0014 admitted counts disagree with the plan")
+
+    references: dict[tuple[str, str], dict[tuple[str, int], ReferenceSample]] = (
+        defaultdict(dict)
+    )
+    segment_summaries: list[JsonObject] = []
+    sections = _sections()
+    for segment_key in sorted(segment_samples):
+        station_id, interval_id, fdsn, segment_index = segment_key
+        samples = segment_samples[segment_key]
+        offsets = sorted(samples)
+        if offsets != list(range(len(offsets))):
+            raise NativePassbandError(
+                "EXP-0014 admitted segment is not complete from zero state"
+            )
+        ordered = [samples[offset] for offset in offsets]
+        epochs = stationxml_epochs[(station_id, fdsn)]
+        epoch_rows: list[JsonObject] = []
+        raw_values: list[int] = []
+        for owner, integer_value in ordered:
+            timestamp = legacy._utc_nanos(
+                owner.get("source_timestamp_utc"), "owner source timestamp"
+            )
+            epoch = _exp0014_epoch_at(epochs, timestamp)
+            if owner.get("metadata_epoch_sha256") != epoch.get("metadata_epoch_sha256"):
+                raise NativePassbandError(
+                    "EXP-0014 owner metadata epoch disagrees with StationXML"
+                )
+            epoch_rows.append(epoch)
+            raw_values.append(integer_value)
+        epoch_identities = {
+            (
+                str(epoch["metadata_epoch_sha256"]),
+                float(epoch["sensitivity_value"]),
+                float(epoch["sensitivity_frequency_hz"]),
+                str(epoch["physical_unit"]),
+            )
+            for epoch in epoch_rows
+        }
+        if len(epoch_identities) != 1:
+            raise NativePassbandError(
+                "EXP-0014 metadata changed inside one reset segment"
+            )
+        (
+            metadata_epoch_sha256,
+            sensitivity_value,
+            sensitivity_frequency,
+            physical_unit,
+        ) = next(iter(epoch_identities))
+        raw_array = np.asarray(raw_values, dtype=np.float64)
+        scalar = raw_array / sensitivity_value
+        filtered = np.asarray(signal.sosfilt(sections, scalar), dtype=np.float64)
+        if not np.isfinite(scalar).all() or not np.isfinite(filtered).all():
+            raise NativePassbandError("EXP-0014 independent reference is non-finite")
+        owner_hash_rows: list[list[object]] = []
+        for offset, ((owner, integer_value), scalar_value, filtered_value) in enumerate(
+            zip(ordered, scalar, filtered, strict=True)
+        ):
+            record_sha256 = legacy._sha256(
+                owner.get("record_sha256"), "owner record SHA-256"
+            )
+            source_index = legacy._integer(
+                owner.get("source_sample_index"), "owner source index"
+            )
+            reference_key = (record_sha256, source_index)
+            destination = references[(interval_id, fdsn)]
+            if reference_key in destination:
+                raise NativePassbandError("EXP-0014 reference sample repeats")
+            source_timestamp = legacy._utc_nanos(
+                owner.get("source_timestamp_utc"), "owner source timestamp"
+            )
+            destination[reference_key] = ReferenceSample(
+                raw_value=float(integer_value),
+                scalar_value=float(scalar_value),
+                filtered_value=float(filtered_value),
+                source_timestamp=source_timestamp,
+                archive_record_ordinal=legacy._integer(
+                    owner.get("archive_record_ordinal"), "owner ordinal"
+                ),
+                timing_precision_basis=legacy._string(
+                    owner.get("timing_precision_basis"), "owner timing basis"
+                ),
+                timing_quantum_nanos=legacy._integer(
+                    owner.get("timing_quantum_nanos"), "owner timing quantum"
+                ),
+                segment_index=segment_index,
+                segment_sample_offset=offset,
+                valid=(
+                    offset >= WARMUP_SAMPLES
+                    and interval_bounds[interval_id][0]
+                    <= source_timestamp
+                    < interval_bounds[interval_id][1]
+                ),
+                sensitivity_value=sensitivity_value,
+                sensitivity_frequency_hz=sensitivity_frequency,
+                physical_unit=physical_unit,
+            )
+            owner_hash_rows.append(
+                [
+                    record_sha256,
+                    source_index,
+                    source_timestamp,
+                    offset,
+                    integer_value,
+                ]
+            )
+        segment_sha256 = record._domain_hash(
+            EXP0014_REFERENCE_SEGMENT_HASH_DOMAIN,
+            [
+                station_id,
+                interval_id,
+                fdsn,
+                segment_index,
+                metadata_epoch_sha256,
+                sensitivity_value,
+                sensitivity_frequency,
+                physical_unit,
+                owner_hash_rows,
+                scalar.tolist(),
+                filtered.tolist(),
+            ],
+        )
+        segment_summaries.append(
+            {
+                "station_id": station_id,
+                "interval_id": interval_id,
+                "fdsn": fdsn,
+                "segment_index": segment_index,
+                "samples": len(ordered),
+                "metadata_epoch_sha256": metadata_epoch_sha256,
+                "sensitivity_value": sensitivity_value,
+                "sensitivity_frequency_hz": sensitivity_frequency,
+                "physical_unit": physical_unit,
+                "reference_segment_sha256": segment_sha256,
+            }
+        )
+    stationxml_rows = [
+        [station_id, stationxml_sha256[station_id]]
+        for station_id in sorted(stationxml_sha256)
+    ]
+    freeze_sha256 = record._domain_hash(
+        EXP0014_REFERENCE_FREEZE_HASH_DOMAIN,
+        [
+            admitted_sha256,
+            plan["record_rows_sha256"],
+            stationxml_rows,
+            frame_topology_rows,
+            segment_summaries,
+        ],
+    )
+    freeze: JsonObject = {
+        "identity": "eew-reference/exp0014-reference-freeze/1",
+        "sha256": freeze_sha256,
+        "admitted_integer_artifact_sha256": admitted_sha256,
+        "stationxml_snapshot_sha256_by_station": dict(
+            sorted(stationxml_sha256.items())
+        ),
+        "frame_topology_count": len(frame_topology_rows),
+        "reference_segments": segment_summaries,
+        "reference_topology_scalar_and_filter_outputs_frozen": True,
+        "frozen_before_candidate_open": True,
+        "candidate_file_opened_before_freeze": False,
+        "independent_private_raw_decode_performed": False,
+    }
+    return dict(references), freeze
+
+
+def _combine_exp0014_streams(
+    admitted: JsonObject, candidate: JsonObject
+) -> list[JsonObject]:
+    admitted_streams = legacy._array(admitted.get("streams"), "admitted streams")
+    candidate_streams = legacy._array(candidate.get("streams"), "candidate streams")
+    if len(admitted_streams) != len(candidate_streams):
+        raise NativePassbandError("EXP-0014 admitted/candidate stream counts disagree")
+    combined_streams: list[JsonObject] = []
+    candidate_by_fdsn: dict[str, JsonObject] = {}
+    for value in candidate_streams:
+        stream = legacy._object(value, "candidate stream")
+        legacy._require_exact_fields(
+            stream,
+            {"station_id", "fdsn", "physical_unit", "frames", "valid_samples"},
+            "candidate stream",
+        )
+        fdsn = legacy._string(stream.get("fdsn"), "candidate FDSN")
+        if fdsn in candidate_by_fdsn:
+            raise NativePassbandError("EXP-0014 candidate repeats a stream")
+        candidate_by_fdsn[fdsn] = stream
+    for admitted_value in admitted_streams:
+        admitted_stream = legacy._object(admitted_value, "admitted stream")
+        fdsn = legacy._string(admitted_stream.get("fdsn"), "admitted FDSN")
+        matched_candidate_stream = candidate_by_fdsn.pop(fdsn, None)
+        if matched_candidate_stream is None or any(
+            matched_candidate_stream.get(field) != admitted_stream.get(field)
+            for field in ("station_id", "fdsn", "physical_unit", "valid_samples")
+        ):
+            raise NativePassbandError(
+                "EXP-0014 admitted/candidate stream identity differs"
+            )
+        admitted_frames = legacy._array(
+            admitted_stream.get("frames"), "admitted frames"
+        )
+        candidate_frames = legacy._array(
+            matched_candidate_stream.get("frames"), "candidate frames"
+        )
+        if len(admitted_frames) != len(candidate_frames):
+            raise NativePassbandError(
+                "EXP-0014 admitted/candidate frame counts disagree"
+            )
+        frames: list[JsonObject] = []
+        for admitted_frame_value, candidate_frame_value in zip(
+            admitted_frames, candidate_frames, strict=True
+        ):
+            admitted_frame = legacy._object(admitted_frame_value, "admitted frame")
+            candidate_frame = legacy._object(candidate_frame_value, "candidate frame")
+            legacy._require_exact_fields(
+                candidate_frame,
+                {
+                    "frame_ordinal",
+                    "frame_topology_sha256",
+                    "emission_reason",
+                    "component_eligibility",
+                    "component_quality_reasons",
+                    "health",
+                    "passband",
+                    "passband_basis",
+                    "scalar_values",
+                    "filtered_values",
+                },
+                "candidate frame",
+            )
+            if any(
+                candidate_frame.get(field) != admitted_frame.get(field)
+                for field in ("frame_ordinal", "frame_topology_sha256")
+            ):
+                raise NativePassbandError("EXP-0014 candidate frame topology differs")
+            scalar = _number_array(
+                candidate_frame.get("scalar_values"), "scalar values"
+            )
+            filtered = _number_array(
+                candidate_frame.get("filtered_values"), "filtered values"
+            )
+            admitted_count = len(
+                legacy._array(
+                    admitted_frame.get("admitted_integer_values"), "admitted integers"
+                )
+            )
+            if scalar.size != admitted_count or filtered.size != admitted_count:
+                raise NativePassbandError(
+                    "EXP-0014 candidate frame values are misaligned"
+                )
+            frames.append(
+                {
+                    "interval_id": admitted_frame["interval_id"],
+                    "window_index": admitted_frame["window_index"],
+                    "window_start_utc": admitted_frame["window_start_utc"],
+                    "window_end_exclusive_utc": admitted_frame[
+                        "window_end_exclusive_utc"
+                    ],
+                    "emission_reason": candidate_frame["emission_reason"],
+                    "component_eligibility": candidate_frame["component_eligibility"],
+                    "component_quality_reasons": candidate_frame[
+                        "component_quality_reasons"
+                    ],
+                    "health": candidate_frame["health"],
+                    "passband": candidate_frame["passband"],
+                    "passband_basis": candidate_frame["passband_basis"],
+                    "owner_runs": admitted_frame["owner_runs"],
+                    "comparison_ranges": admitted_frame["comparison_ranges"],
+                    "scalar_values": candidate_frame["scalar_values"],
+                    "filtered_values": candidate_frame["filtered_values"],
+                }
+            )
+        combined_streams.append(
+            {
+                "station_id": admitted_stream["station_id"],
+                "fdsn": fdsn,
+                "physical_unit": admitted_stream["physical_unit"],
+                "frames": frames,
+                "valid_samples": admitted_stream["valid_samples"],
+            }
+        )
+    if candidate_by_fdsn:
+        raise NativePassbandError("EXP-0014 candidate adds an unregistered stream")
+    return combined_streams
 
 
 def _validate_production(
@@ -3619,10 +4864,320 @@ def _require_evaluator_output_parent(
         )
 
 
+def _evaluate_exp0014_run(args: argparse.Namespace) -> JsonObject:
+    """Evaluate the admitted boundary while never reopening private waveforms."""
+    object_root = legacy._absolute_argument_path(args.object_root, "object root")
+    receipt_path = legacy._absolute_argument_path(args.receipt, "receipt")
+    configuration_path = legacy._absolute_argument_path(
+        args.configuration, "configuration"
+    )
+    registration_path = legacy._absolute_argument_path(
+        args.registration, "EXP-0014 registration"
+    )
+    review_criteria_path = legacy._absolute_argument_path(
+        args.review_criteria, "EXP-0014 review criteria"
+    )
+    if not args.profile_preflight or not args.profile_preflight_sha256:
+        raise NativePassbandError(
+            "EXP-0014 evaluation requires its profile preflight and SHA-256"
+        )
+    profile_preflight_path = legacy._absolute_argument_path(
+        args.profile_preflight, "EXP-0014 profile preflight"
+    )
+    plan_path = legacy._absolute_argument_path(args.plan, "EXP-0014 plan")
+    manifest_path = legacy._absolute_argument_path(
+        args.production_export, "EXP-0014 production manifest"
+    )
+    diagnostic_directory = legacy._absolute_argument_path(
+        args.diagnostic_directory, "EXP-0014 diagnostics"
+    )
+    output_path = legacy._absolute_argument_path(args.output, "EXP-0014 output")
+    for path, label in (
+        (object_root, "object root"),
+        (receipt_path, "receipt"),
+        (profile_preflight_path, "EXP-0014 profile preflight"),
+        (plan_path, "EXP-0014 plan"),
+        (manifest_path, "EXP-0014 production manifest"),
+    ):
+        legacy._require_private_path(path, label, existing=True)
+    legacy._require_private_path(output_path, "EXP-0014 output", existing=False)
+    legacy._require_private_path(
+        diagnostic_directory, "EXP-0014 diagnostics", existing=False
+    )
+    if output_path.exists() or diagnostic_directory.exists():
+        raise NativePassbandError("EXP-0014 outputs must be new and no-clobber")
+    _require_exp0014_evaluator_parent(
+        profile_preflight_path,
+        plan_path,
+        manifest_path,
+        diagnostic_directory,
+        output_path,
+    )
+    if args.registration_sha256 != EXP0014_REGISTRATION_SHA256:
+        raise NativePassbandError("EXP-0014 registration hash is not frozen")
+    _require_registered_corpus_hashes(args.receipt_sha256, args.configuration_sha256)
+    if args.review_criteria_sha256 != REVIEW_CRITERIA_SHA256:
+        raise NativePassbandError("EXP-0014 review-criteria hash is not frozen")
+    profile_preflight_sha256 = legacy._sha256(
+        args.profile_preflight_sha256, "profile preflight SHA-256"
+    )
+
+    # Identity and value-free documents may be opened before the admitted
+    # reference input. Neither sidecar containing candidate values is touched.
+    receipt = legacy._read_bound_json(receipt_path, args.receipt_sha256, "receipt")
+    configuration = legacy._read_bound_json(
+        configuration_path, args.configuration_sha256, "configuration"
+    )
+    registration = legacy._read_bound_json(
+        registration_path, args.registration_sha256, "EXP-0014 registration"
+    )
+    review_criteria = legacy._read_bound_json(
+        review_criteria_path, args.review_criteria_sha256, "EXP-0014 review criteria"
+    )
+    profile_preflight = legacy._read_bound_json(
+        profile_preflight_path,
+        profile_preflight_sha256,
+        "EXP-0014 profile preflight",
+    )
+    plan = legacy._read_bound_json(plan_path, args.plan_sha256, "EXP-0014 plan")
+    manifest = legacy._read_bound_json(
+        manifest_path,
+        args.production_export_sha256,
+        "EXP-0014 production manifest",
+    )
+    validate_registration(registration, EXP0014_SPEC)
+    review = _validate_review_criteria(review_criteria)
+    _validate_exp0014_profile_preflight(
+        profile_preflight,
+        preflight_sha256=profile_preflight_sha256,
+        configuration_sha256=args.configuration_sha256,
+        receipt_sha256=args.receipt_sha256,
+    )
+    plan_rows = _validate_exp0014_plan_document(
+        plan,
+        configuration,
+        args.configuration_sha256,
+        args.receipt_sha256,
+        profile_preflight,
+        profile_preflight_sha256,
+    )
+    file_descriptors = _validate_exp0014_manifest(
+        manifest,
+        configuration=configuration,
+        configuration_sha256=args.configuration_sha256,
+        receipt_sha256=args.receipt_sha256,
+        profile_preflight_sha256=profile_preflight_sha256,
+        plan_sha256=args.plan_sha256,
+        plan=plan,
+    )
+
+    production_directory = manifest_path.parent
+    admitted_path = production_directory / "admitted-integers.json"
+    candidate_path = production_directory / "candidate-values.json"
+    admitted, admitted_sha256, admitted_bytes = _read_exp0014_sidecar(
+        admitted_path,
+        file_descriptors["admitted-integers.json"],
+        "EXP-0014 admitted integers",
+    )
+    _validate_exp0014_sidecar_core(
+        admitted,
+        admitted=True,
+        configuration_sha256=args.configuration_sha256,
+        profile_preflight_sha256=profile_preflight_sha256,
+        plan_sha256=args.plan_sha256,
+        plan=plan,
+    )
+
+    # This is the independent reference phase. Only admitted integer values,
+    # exact StationXML, and the value-free plan are in scope. The candidate
+    # path has not been opened or hashed at this point.
+    inventories = _read_inventories(object_root, receipt, configuration)
+    references, reference_freeze = _build_exp0014_references(
+        admitted, admitted_sha256, plan, configuration, inventories
+    )
+
+    # The reference topology, scalar values, and filter outputs are immutable
+    # and hash-bound before this first candidate-value read.
+    candidate, candidate_sha256, candidate_bytes = _read_exp0014_sidecar(
+        candidate_path,
+        file_descriptors["candidate-values.json"],
+        "EXP-0014 candidate values",
+    )
+    _validate_exp0014_sidecar_core(
+        candidate,
+        admitted=False,
+        configuration_sha256=args.configuration_sha256,
+        profile_preflight_sha256=profile_preflight_sha256,
+        plan_sha256=args.plan_sha256,
+        plan=plan,
+    )
+    combined_streams = _combine_exp0014_streams(admitted, candidate)
+    interval_bounds = _configured_interval_bounds(configuration)
+    metrics: dict[str, JsonObject] = {}
+    comparisons: dict[str, StreamComparison] = {}
+    for stream in combined_streams:
+        metric, comparison = _compare_stream(
+            stream, references, interval_bounds, EXP0014_SPEC
+        )
+        if comparison.fdsn in metrics:
+            raise NativePassbandError("EXP-0014 candidate repeats a stream")
+        metrics[comparison.fdsn] = metric
+        comparisons[comparison.fdsn] = comparison
+    if set(metrics) != set(REGISTERED_STREAMS.values()):
+        raise NativePassbandError("EXP-0014 candidate omits a registered stream")
+    numerical_verdict = _numerical_verdict(metrics)
+
+    preflight_bytes = profile_preflight_path.stat().st_size
+    plan_bytes = plan_path.stat().st_size
+    manifest_bytes = manifest_path.stat().st_size
+    production_bytes = manifest_bytes + admitted_bytes + candidate_bytes
+    committed_before_diagnostics = preflight_bytes + plan_bytes + production_bytes
+    diagnostics = _write_review_aids(
+        diagnostic_directory,
+        comparisons,
+        review,
+        configuration,
+        MAX_PRIVATE_ARTIFACT_BYTES - committed_before_diagnostics,
+        EXP0014_SPEC,
+    )
+    required_review_selection = legacy._string(
+        diagnostics.get("required_selection_status"), "review selection status"
+    )
+    physical_review_status = (
+        "pending_human_review"
+        if required_review_selection == "available"
+        else "insufficient_evidence_missing_review_class"
+    )
+    scientific_gate_c1 = (
+        "fail_stage_two_numerical_threshold"
+        if numerical_verdict == "fail"
+        else "insufficient_evidence_stage_two_numerical_or_sample_floor"
+        if numerical_verdict == "insufficient_evidence"
+        else "insufficient_evidence_missing_review_class"
+        if required_review_selection != "available"
+        else "insufficient_evidence_pending_physical_review"
+    )
+    claim_limits: JsonObject = {
+        "universal_miniseed_equivalence": False,
+        "response_removal": False,
+        "broadband_physical_accuracy": False,
+        "acceleration_velocity_equivalence": False,
+        "cross_unit_amplitude_comparison": False,
+        "detector_threshold_tuning": False,
+        "detector_or_picker_selection": False,
+        "protected_comparison": False,
+        "captured_or_modeled_latency": False,
+        "warning_time": False,
+        "warning_capability": False,
+        "operational_qualification": False,
+        "official_alert_equivalence": False,
+    }
+    result: JsonObject = {
+        "schema_version": EXP0014_RESULT_SCHEMA,
+        "evaluator_identity": EXP0014_EVALUATOR_IDENTITY,
+        "evidence_class": EVIDENCE_CLASS,
+        "qualification": (
+            "registered profile-qualified admitted-sample same-unit comparison; "
+            "not universal decode equivalence, response removal, detector accuracy, "
+            "latency, warning, protected, or operational qualification"
+        ),
+        "input_sha256": {
+            "receipt": args.receipt_sha256,
+            "configuration": args.configuration_sha256,
+            "exp0014_registration": args.registration_sha256,
+            "review_criteria": args.review_criteria_sha256,
+            "profile_preflight": profile_preflight_sha256,
+            "value_free_plan": args.plan_sha256,
+            "production_manifest": args.production_export_sha256,
+            "admitted_integer_reference_input": admitted_sha256,
+            "candidate_values": candidate_sha256,
+        },
+        "runtime": {
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "obspy": obspy.__version__,
+            "platform": platform.platform(),
+            "network_access_used": False,
+        },
+        "record_plan": {
+            "record_rows": len(plan_rows),
+            "record_rows_sha256": plan["record_rows_sha256"],
+            "candidate_valid_samples_by_stream": plan[
+                "candidate_valid_samples_by_stream"
+            ],
+            "profile_rows_sha256": plan["profile_rows_sha256"],
+            "profile_classification_before_amplitudes": True,
+            "qualified_header_preflight_and_full_decode_topology_equal": True,
+            "waveform_amplitudes_used_to_build_plan": False,
+            "evaluator_reopened_waveform_payloads": False,
+        },
+        "reference_freeze": reference_freeze,
+        "reference_order": {
+            "admitted_integers_opened_before_stationxml_reference": True,
+            (
+                "reference_topology_scalar_and_filter_outputs_hashed_before_"
+                "candidate_open"
+            ): True,
+            "candidate_file_contains_no_reference_input": True,
+            "independent_private_raw_decode_performed": False,
+            "full_private_raw_decode_count": 1,
+        },
+        "filter_contract": {
+            "identity": "scipy.signal.butter+sosfilt/1.18.0",
+            "sample_rate_hz": SAMPLE_RATE_HZ,
+            "high_pass_order": FILTER_ORDER,
+            "high_pass_hz": HIGH_PASS_HZ,
+            "low_pass_order": FILTER_ORDER,
+            "low_pass_hz": LOW_PASS_HZ,
+            "warmup_samples": WARMUP_SAMPLES,
+            "lookahead_samples": 0,
+            "response_removed": False,
+            "resampled": False,
+            "orientation_applied": False,
+        },
+        "typed_unit_contract": dict(sorted(EXP0014_SPEC.registered_units.items())),
+        "cross_unit_numerical_comparison": False,
+        "profile_coverage": {
+            "observed_profile_counts": profile_preflight["observed_profile_counts"],
+            "all_observed_records_qualified": True,
+            "unqualified_profile_count": 0,
+        },
+        "natural_record_comparisons": metrics,
+        "reference_warning_counts": {},
+        "review_selection": diagnostics,
+        "stage_two_numerical_verdict": numerical_verdict,
+        "physical_review_status": physical_review_status,
+        "scientific_gate_c1": scientific_gate_c1,
+        "detector_or_picker_selection_authorized": False,
+        "claim_limits": claim_limits,
+    }
+    result["deterministic_summary_sha256"] = record._domain_hash(
+        EXP0014_SPEC.result_hash_domain, result
+    )
+    encoded = _encoded_json(result)
+    total = (
+        committed_before_diagnostics
+        + len(encoded)
+        + legacy._integer(diagnostics.get("total_bytes"), "diagnostic bytes")
+    )
+    if total > MAX_PRIVATE_ARTIFACT_BYTES:
+        shutil.rmtree(diagnostic_directory, ignore_errors=True)
+        raise NativePassbandError("EXP-0014 private artifact cap exceeded")
+    try:
+        legacy._atomic_write_new(output_path, encoded)
+    except BaseException:
+        shutil.rmtree(diagnostic_directory, ignore_errors=True)
+        raise
+    return result
+
+
 def evaluate_run(
     args: argparse.Namespace, spec: NativePassbandSpec = EXP0012_SPEC
 ) -> JsonObject:
     """Run one exact-bound fresh native-passband comparison."""
+    if spec is EXP0014_SPEC:
+        return _evaluate_exp0014_run(args)
     object_root = legacy._absolute_argument_path(args.object_root, "object root")
     receipt_path = legacy._absolute_argument_path(args.receipt, "receipt")
     configuration_path = legacy._absolute_argument_path(
@@ -4092,7 +5647,7 @@ def _select_review_slices(
                 "available" if continuity_available else "insufficient_evidence"
             ),
         }
-        if spec is EXP0013_SPEC:
+        if spec in (EXP0013_SPEC, EXP0014_SPEC):
             station_selection["physical_unit"] = comparison.physical_unit
         by_station[comparison.station_id] = station_selection
     required_instruments = set(REGISTERED_STREAMS)
@@ -4243,7 +5798,7 @@ def _write_review_plot(
     context = _frame_context_summary(comparison, interval_id, start, end, spec)
     title = (
         "Typed native-passband blinded review"
-        if spec is EXP0013_SPEC
+        if spec in (EXP0013_SPEC, EXP0014_SPEC)
         else "Native-passband blinded review"
     )
     figure.suptitle(f"{title} — {comparison.fdsn} — {kind}")
@@ -4395,6 +5950,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--registration-sha256", required=True)
     parser.add_argument("--review-criteria", required=True)
     parser.add_argument("--review-criteria-sha256", required=True)
+    parser.add_argument("--profile-preflight")
+    parser.add_argument("--profile-preflight-sha256")
     parser.add_argument("--plan", required=True)
     parser.add_argument("--plan-sha256", required=True)
     parser.add_argument("--production-export", required=True)
@@ -4500,3 +6057,8 @@ def main() -> int:
 def exp0013_main() -> int:
     """Run the frozen EXP-0013 independent typed comparison command."""
     return _evaluation_main(EXP0013_SPEC)
+
+
+def exp0014_main() -> int:
+    """Run the frozen EXP-0014 qualified admitted-sample comparison command."""
+    return _evaluation_main(EXP0014_SPEC)
