@@ -2119,6 +2119,7 @@ mod tests {
         for record_index in 0_u8..3 {
             let sample_count = match record_index {
                 0 if partial_edge_window => 199,
+                1 if partial_edge_window => 150,
                 1 => 100,
                 _ => 200,
             };
@@ -2132,10 +2133,19 @@ mod tests {
                     index % 11 - 5 + pulse
                 })
                 .collect::<Vec<_>>();
-            let (day, hour, minute, second) = match record_index {
-                0 => (interval_day - 1, 23, 59, 59),
-                1 => (interval_day, 0, 0, 1),
-                _ => (interval_day, 0, 0, 2),
+            let (day, hour, minute, second, nanosecond) = match record_index {
+                0 => (interval_day - 1, 23, 59, 59, phase_nanos),
+                1 => (interval_day, 0, 0, 1, phase_nanos),
+                _ if partial_edge_window => (
+                    interval_day,
+                    0,
+                    0,
+                    2,
+                    phase_nanos
+                        .checked_add(500_000_000)
+                        .ok_or("synthetic typed record phase overflow")?,
+                ),
+                _ => (interval_day, 0, 0, 2, phase_nanos),
             };
             let record = MseedRecord::new_v3()
                 .with_nslc(
@@ -2150,7 +2160,7 @@ mod tests {
                     hour,
                     minute,
                     second,
-                    nanosecond: phase_nanos,
+                    nanosecond,
                 })
                 .with_sample_rate(100.0)
                 .with_encoding(EncodingFormat::Int32)
@@ -3204,6 +3214,7 @@ mod tests {
             })
         }));
         let mut partial_edge_frame_observed = false;
+        let mut multi_record_frame_observed = false;
         for stream in streams {
             let frames = stream["frames"]
                 .as_array()
@@ -3215,25 +3226,26 @@ mod tests {
                 let filtered = frame["filtered_values"]
                     .as_array()
                     .ok_or("EXP-0013 filtered values are not an array")?;
-                let owned_samples = frame["owner_runs"]
+                let owner_runs = frame["owner_runs"]
                     .as_array()
-                    .ok_or("EXP-0013 owner runs are not an array")?
-                    .iter()
-                    .try_fold(0_u64, |total, run| {
-                        total
-                            .checked_add(
-                                run["count"]
-                                    .as_u64()
-                                    .ok_or("EXP-0013 owner-run count is not an integer")?,
-                            )
-                            .ok_or("EXP-0013 owner-run count overflow")
-                    })?;
+                    .ok_or("EXP-0013 owner runs are not an array")?;
+                let owned_samples = owner_runs.iter().try_fold(0_u64, |total, run| {
+                    total
+                        .checked_add(
+                            run["count"]
+                                .as_u64()
+                                .ok_or("EXP-0013 owner-run count is not an integer")?,
+                        )
+                        .ok_or("EXP-0013 owner-run count overflow")
+                })?;
                 assert_eq!(usize::try_from(owned_samples)?, scalar.len());
                 assert_eq!(scalar.len(), filtered.len());
                 partial_edge_frame_observed |= scalar.len() < 100;
+                multi_record_frame_observed |= owner_runs.len() > 1;
             }
         }
         assert!(partial_edge_frame_observed);
+        assert!(multi_record_frame_observed);
         assert_stage_two_hash_contract(&value)?;
         assert_stage_two_utc_contract(&value)?;
 
