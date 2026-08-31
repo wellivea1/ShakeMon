@@ -2116,10 +2116,12 @@ mod tests {
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let identity = parse_fdsn(&stream.fdsn)?;
         let mut bytes = Vec::new();
-        for record_index in 0_u8..3 {
+        let record_count = if partial_edge_window { 4 } else { 3 };
+        for record_index in 0_u8..record_count {
             let sample_count = match record_index {
                 0 if partial_edge_window => 199,
                 1 if partial_edge_window => 150,
+                2 if partial_edge_window => 20,
                 1 => 100,
                 _ => 200,
             };
@@ -2136,13 +2138,22 @@ mod tests {
             let (day, hour, minute, second, nanosecond) = match record_index {
                 0 => (interval_day - 1, 23, 59, 59, phase_nanos),
                 1 => (interval_day, 0, 0, 1, phase_nanos),
-                _ if partial_edge_window => (
+                2 if partial_edge_window => (
                     interval_day,
                     0,
                     0,
                     2,
                     phase_nanos
                         .checked_add(500_000_000)
+                        .ok_or("synthetic typed record phase overflow")?,
+                ),
+                _ if partial_edge_window => (
+                    interval_day,
+                    0,
+                    0,
+                    2,
+                    phase_nanos
+                        .checked_add(800_000_000)
                         .ok_or("synthetic typed record phase overflow")?,
                 ),
                 _ => (interval_day, 0, 0, 2, phase_nanos),
@@ -3215,10 +3226,12 @@ mod tests {
         }));
         let mut partial_edge_frame_observed = false;
         let mut multi_record_frame_observed = false;
+        let mut within_window_gap_split_observed = false;
         for stream in streams {
             let frames = stream["frames"]
                 .as_array()
                 .ok_or("EXP-0013 frames are not an array")?;
+            let mut frame_counts = BTreeMap::<(String, i64), usize>::new();
             for frame in frames {
                 let scalar = frame["scalar_values"]
                     .as_array()
@@ -3242,10 +3255,21 @@ mod tests {
                 assert_eq!(scalar.len(), filtered.len());
                 partial_edge_frame_observed |= scalar.len() < 100;
                 multi_record_frame_observed |= owner_runs.len() > 1;
+                let interval_id = frame["interval_id"]
+                    .as_str()
+                    .ok_or("EXP-0013 frame interval is not text")?
+                    .to_owned();
+                let window_index = frame["window_index"]
+                    .as_i64()
+                    .ok_or("EXP-0013 window index is not an integer")?;
+                let count = frame_counts.entry((interval_id, window_index)).or_default();
+                *count += 1;
+                within_window_gap_split_observed |= *count > 1;
             }
         }
         assert!(partial_edge_frame_observed);
         assert!(multi_record_frame_observed);
+        assert!(within_window_gap_split_observed);
         assert_stage_two_hash_contract(&value)?;
         assert_stage_two_utc_contract(&value)?;
 
