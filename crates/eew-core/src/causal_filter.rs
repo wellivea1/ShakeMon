@@ -834,7 +834,7 @@ impl CausalPassbandAnalyzer {
         let key = stream_key(record);
         let sample_rate_hz = record.admitted_miniseed().effective_sample_rate_hz();
         let had_state = self.streams.contains_key(&key);
-        let (mut continuity, reset_existing) =
+        let (mut continuity, mut reset_existing) =
             filter_continuity(component, self.streams.get(&key), sample_rate_hz);
 
         if !channel.continuous_processing_eligible() {
@@ -863,6 +863,41 @@ impl CausalPassbandAnalyzer {
                 None,
                 None,
             ));
+        }
+
+        let first_owned_index = channel
+            .slices()
+            .iter()
+            .map(crate::ComponentSampleSlice::window_first_index)
+            .min()
+            .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
+        let last_owned_exclusive = channel
+            .slices()
+            .iter()
+            .map(|slice| {
+                slice
+                    .window_first_index()
+                    .checked_add(slice.count())
+                    .ok_or(CausalPassbandError::SampleArithmeticOverflow)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .max()
+            .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
+        if last_owned_exclusive > channel.expected_samples() {
+            return Err(CausalPassbandError::WindowSummaryMismatch);
+        }
+        // A missing edge is not an internal processing-basis fault: the owned
+        // samples can still be one causal interval. It is nevertheless a real
+        // discontinuity at the adjoining window boundary. A leading shortfall
+        // cannot inherit prior state, while a trailing shortfall may finish
+        // the current interval but must not leave state for the next window.
+        let leading_edge_missing = first_owned_index > 0;
+        let trailing_edge_missing = last_owned_exclusive < channel.expected_samples();
+        if leading_edge_missing && had_state {
+            continuity =
+                append_reset_reason(continuity, PassbandResetReason::PhysicalInputUnavailable);
+            reset_existing = true;
         }
 
         // The channel's samples for *this window*, concatenated across however
@@ -1075,6 +1110,9 @@ impl CausalPassbandAnalyzer {
             warning_capability: false,
             qualification: "causal Butterworth passband over scalar sensitivity samples; full response is not removed",
         };
+        if trailing_edge_missing && self.streams.remove(&key).is_some() {
+            bump(&mut self.counters.state_resets)?;
+        }
         Ok(CausalPassbandChannel {
             summary,
             filtered: Some(filtered),
@@ -2745,6 +2783,99 @@ mod tests {
     }
 
     #[test]
+    fn trailing_partial_window_filters_only_owned_samples_and_clears_state()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("EDGEF", &[("HHZ", 100.0)], true)?;
+        let records = [
+            normalized_record_in_second(
+                &metadata,
+                "EDGEF",
+                "HHZ",
+                3,
+                0,
+                100.0,
+                TestSamples::Integer(pattern(100, 0)),
+                30,
+                "session-a",
+            )?,
+            normalized_record_in_second(
+                &metadata,
+                "EDGEF",
+                "HHZ",
+                4,
+                0,
+                100.0,
+                TestSamples::Integer(pattern(99, 1)),
+                31,
+                "session-a",
+            )?,
+            normalized_record_in_second(
+                &metadata,
+                "EDGEF",
+                "HHZ",
+                5,
+                0,
+                100.0,
+                TestSamples::Integer(pattern(100, 2)),
+                32,
+                "session-a",
+            )?,
+        ];
+        let mut components = assembler(0)?;
+        let mut health = WaveformHealthAnalyzer::new(Default::default());
+        let mut filter = CausalPassbandAnalyzer::new(test_config(8, 128, 100_000_000)?);
+
+        let first_window = emit_one(&mut components, &records[0], 30)?;
+        let first_health = health_for(&mut health, &first_window)?;
+        let _ = filter.process_window(&first_window, &first_health)?;
+        assert_eq!(filter.statistics().tracked_streams, 1);
+
+        let partial_window = emit_one(&mut components, &records[1], 31)?;
+        assert!(!partial_window.channels()[0].is_complete());
+        assert_eq!(partial_window.channels()[0].covered_samples(), 99);
+        let partial_health = health_for(&mut health, &partial_window)?;
+        let partial = filter.process_window(&partial_window, &partial_health)?;
+        assert_eq!(
+            partial.channels()[0]
+                .filtered()
+                .ok_or("missing partial-edge output")?
+                .values()
+                .len(),
+            99
+        );
+        assert_eq!(filter.statistics().tracked_streams, 0);
+        assert_eq!(filter.statistics().state_resets, 1);
+
+        let recovered_window = emit_one(&mut components, &records[2], 32)?;
+        let recovered_health = health_for(&mut health, &recovered_window)?;
+        let recovered = filter.process_window(&recovered_window, &recovered_health)?;
+        assert_eq!(
+            recovered.channels()[0].summary().continuity,
+            PassbandContinuity::Reset {
+                reasons: vec![PassbandResetReason::FilterStateMissing],
+            }
+        );
+        let recovered_output = recovered.channels()[0]
+            .filtered()
+            .ok_or("missing recovered partial-edge output")?;
+        let (expected, _) = process_reference(
+            recovered_output.basis().design,
+            physical_values(&records[2])?,
+        );
+        assert_eq!(recovered_output.values(), expected);
+        assert_eq!(
+            recovered.channels()[0]
+                .summary()
+                .validity
+                .as_ref()
+                .ok_or("missing recovered partial-edge validity")?
+                .samples_before_record,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
     fn complete_window_is_value_free_and_capacity_failure_is_atomic() -> Result<(), Box<dyn Error>>
     {
         let metadata = snapshot(
@@ -2762,7 +2893,7 @@ mod tests {
                     channel,
                     0,
                     100.0,
-                    TestSamples::Integer(pattern(20, i32::try_from(index)?)),
+                    TestSamples::Integer(pattern(100, i32::try_from(index)?)),
                     30 + u64::try_from(index)?,
                     "session-a",
                 )

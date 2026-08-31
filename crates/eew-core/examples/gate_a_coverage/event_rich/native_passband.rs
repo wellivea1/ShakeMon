@@ -1226,10 +1226,11 @@ fn sample_owners(
             });
         }
     }
-    owners
-        .into_iter()
-        .map(|owner| owner.ok_or_else(|| "EXP-0012 component window has an unowned sample".into()))
-        .collect()
+    let owners = owners.into_iter().flatten().collect::<Vec<_>>();
+    if owners.is_empty() {
+        return Err("EXP-0012 component window has no sample owners".into());
+    }
+    Ok(owners)
 }
 
 fn compact_owner_runs(owners: &[SampleOwner]) -> Result<Vec<SampleOwnerRun>, Box<dyn Error>> {

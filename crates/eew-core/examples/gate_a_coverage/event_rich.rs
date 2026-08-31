@@ -2112,11 +2112,16 @@ mod tests {
         stream: &ConfiguredStream,
         interval_day: u16,
         phase_nanos: u32,
+        partial_edge_window: bool,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let identity = parse_fdsn(&stream.fdsn)?;
         let mut bytes = Vec::new();
         for record_index in 0_u8..3 {
-            let sample_count = if record_index == 1 { 100 } else { 200 };
+            let sample_count = match record_index {
+                0 if partial_edge_window => 199,
+                1 => 100,
+                _ => 200,
+            };
             let samples = (0_i32..sample_count)
                 .map(|index| {
                     let pulse = if record_index == 1 && index >= 35 {
@@ -2297,15 +2302,16 @@ mod tests {
     }
 
     fn synthetic_run_fixture() -> Result<SyntheticRunFixture, Box<dyn Error>> {
-        synthetic_run_fixture_with_units(false)
+        synthetic_run_fixture_with_units(false, false)
     }
 
     fn synthetic_typed_run_fixture() -> Result<SyntheticRunFixture, Box<dyn Error>> {
-        synthetic_run_fixture_with_units(true)
+        synthetic_run_fixture_with_units(true, true)
     }
 
     fn synthetic_run_fixture_with_units(
         typed_units: bool,
+        partial_edge_window: bool,
     ) -> Result<SyntheticRunFixture, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
         let object_root = directory.path().join("objects");
@@ -2347,7 +2353,12 @@ mod tests {
                 let mut objects = Vec::new();
                 for (index, interval) in synthetic_intervals.iter().enumerate() {
                     let interval_day = u16::try_from(10 + index)?;
-                    let waveform = synthetic_waveform(stream, interval_day, u32::try_from(index)?)?;
+                    let waveform = synthetic_waveform(
+                        stream,
+                        interval_day,
+                        u32::try_from(index)?,
+                        partial_edge_window,
+                    )?;
                     let key = format!("{base_key}-{}.ms", interval.interval_id);
                     let content_sha256 = sha256_hex(&waveform);
                     receipt_objects.push(write_synthetic_object(&object_root, &key, &waveform)?);
@@ -3192,6 +3203,37 @@ mod tests {
                     })
             })
         }));
+        let mut partial_edge_frame_observed = false;
+        for stream in streams {
+            let frames = stream["frames"]
+                .as_array()
+                .ok_or("EXP-0013 frames are not an array")?;
+            for frame in frames {
+                let scalar = frame["scalar_values"]
+                    .as_array()
+                    .ok_or("EXP-0013 scalar values are not an array")?;
+                let filtered = frame["filtered_values"]
+                    .as_array()
+                    .ok_or("EXP-0013 filtered values are not an array")?;
+                let owned_samples = frame["owner_runs"]
+                    .as_array()
+                    .ok_or("EXP-0013 owner runs are not an array")?
+                    .iter()
+                    .try_fold(0_u64, |total, run| {
+                        total
+                            .checked_add(
+                                run["count"]
+                                    .as_u64()
+                                    .ok_or("EXP-0013 owner-run count is not an integer")?,
+                            )
+                            .ok_or("EXP-0013 owner-run count overflow")
+                    })?;
+                assert_eq!(usize::try_from(owned_samples)?, scalar.len());
+                assert_eq!(scalar.len(), filtered.len());
+                partial_edge_frame_observed |= scalar.len() < 100;
+            }
+        }
+        assert!(partial_edge_frame_observed);
         assert_stage_two_hash_contract(&value)?;
         assert_stage_two_utc_contract(&value)?;
 
