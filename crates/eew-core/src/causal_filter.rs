@@ -1355,6 +1355,8 @@ mod tests {
 
     const SCIPY_REFERENCE: &str =
         include_str!("../../../tests/fixtures/scipy-causal-passband/v1/reference.json");
+    const SCIPY_END_TO_END_REFERENCE: &str =
+        include_str!("../../../tests/fixtures/scipy-causal-passband/v1/end_to_end_reference.json");
 
     #[derive(Debug, Deserialize)]
     struct ReferenceCorpus {
@@ -1402,6 +1404,85 @@ mod tests {
         phase_radians: f64,
     }
 
+    #[derive(Debug, Deserialize)]
+    struct EndToEndReference {
+        schema: String,
+        reference: EndToEndReferenceIdentity,
+        representation: EndToEndRepresentation,
+        configuration: EndToEndConfiguration,
+        sos: Vec<[f64; 6]>,
+        continuous: EndToEndContinuous,
+        after_gap: EndToEndAfterGap,
+        claim_boundary: EndToEndClaimBoundary,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct EndToEndReferenceIdentity {
+        implementation: String,
+        numpy_version: String,
+        scipy_version: String,
+        generator: String,
+        input_definition: String,
+        initial_state: String,
+        section_order: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct EndToEndRepresentation {
+        raw_encoding: String,
+        stationxml_input_unit: String,
+        stationxml_output_unit: String,
+        instrument_sensitivity_value: f64,
+        sensitivity_frequency_hz: f64,
+        scalar_physical_unit: String,
+        response_removed: bool,
+        resampled: bool,
+        orientation_applied: bool,
+        causal: bool,
+        lookahead_samples: usize,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct EndToEndConfiguration {
+        sample_rate_hz: f64,
+        high_pass_hz: f64,
+        low_pass_hz: f64,
+        order_per_section: usize,
+        warmup_samples: usize,
+        window_samples: usize,
+        contiguous_windows: usize,
+        skipped_windows_before_reset_segment: usize,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct EndToEndContinuous {
+        raw_counts: Vec<i32>,
+        scalar_values: Vec<f64>,
+        output: Vec<f64>,
+        first_final_state: Vec<[f64; 2]>,
+        second_final_state: Vec<[f64; 2]>,
+        first_valid_sample_index_in_second_window: usize,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct EndToEndAfterGap {
+        raw_counts: Vec<i32>,
+        scalar_values: Vec<f64>,
+        output_from_zero_state: Vec<f64>,
+        final_state: Vec<[f64; 2]>,
+        valid_sample_index: Option<usize>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct EndToEndClaimBoundary {
+        natural_waveform_suitability: bool,
+        response_removal: bool,
+        detector_accuracy: bool,
+        phase_pick_accuracy: bool,
+        latency: bool,
+        warning_capability: bool,
+    }
+
     enum TestSamples {
         Integer(Vec<i32>),
         Float64(Vec<f64>),
@@ -1422,7 +1503,12 @@ mod tests {
         CausalPassbandConfig::new(0.5, 20.0, warmup_nanos, maximum_streams, maximum_samples)
     }
 
-    fn channel_xml(channel: &str, sample_rate_hz: f64, calibrated: bool) -> String {
+    fn channel_xml_with_sensitivity(
+        channel: &str,
+        sample_rate_hz: f64,
+        calibrated: bool,
+        sensitivity_counts_per_unit: f64,
+    ) -> String {
         let (azimuth, dip) = match channel {
             "HHZ" => (0.0, -90.0),
             "HHN" => (0.0, 0.0),
@@ -1430,11 +1516,13 @@ mod tests {
             _ => (0.0, 0.0),
         };
         let response = if calibrated {
-            r#"<Response><InstrumentSensitivity><Value>1</Value><Frequency>1</Frequency>
+            format!(
+                r#"<Response><InstrumentSensitivity><Value>{sensitivity_counts_per_unit}</Value><Frequency>1</Frequency>
     <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
   </InstrumentSensitivity></Response>"#
+            )
         } else {
-            ""
+            String::new()
         };
         format!(
             r#"<Channel code="{channel}" locationCode="00" startDate="2026-08-14T01:02:03Z">
@@ -1450,9 +1538,25 @@ mod tests {
         channels: &[(&str, f64)],
         calibrated: bool,
     ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        snapshot_with_sensitivity(station, channels, calibrated, 1.0)
+    }
+
+    fn snapshot_with_sensitivity(
+        station: &str,
+        channels: &[(&str, f64)],
+        calibrated: bool,
+        sensitivity_counts_per_unit: f64,
+    ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
         let channels = channels
             .iter()
-            .map(|(channel, rate)| channel_xml(channel, *rate, calibrated))
+            .map(|(channel, rate)| {
+                channel_xml_with_sensitivity(
+                    channel,
+                    *rate,
+                    calibrated,
+                    sensitivity_counts_per_unit,
+                )
+            })
             .collect::<Vec<_>>()
             .join("");
         let document = format!(
@@ -1723,6 +1827,300 @@ mod tests {
         }
         assert_close(response_magnitude_max_abs_error, 0.0, 5.0e-13);
         assert_close(response_phase_max_abs_error, 0.0, 5.0e-13);
+        Ok(())
+    }
+
+    #[test]
+    fn sensitivity_scaled_native_rate_path_matches_end_to_end_scipy_contract()
+    -> Result<(), Box<dyn Error>> {
+        let reference: EndToEndReference = serde_json::from_str(SCIPY_END_TO_END_REFERENCE)?;
+        assert_eq!(
+            reference.schema,
+            "eew.scipy-sensitivity-passband-contract/1"
+        );
+        assert_eq!(
+            reference.reference.implementation,
+            "numpy-int32-to-float64-division+scipy.signal.butter+sosfilt"
+        );
+        assert_eq!(reference.reference.numpy_version, "2.5.2");
+        assert_eq!(reference.reference.scipy_version, "1.18.0");
+        assert_eq!(
+            reference.reference.generator,
+            "generate_end_to_end_reference.py/1"
+        );
+        assert_eq!(
+            reference.reference.input_definition,
+            "project-authored-int32-mixed-band-impulse-step/1"
+        );
+        assert_eq!(
+            reference.reference.initial_state,
+            "zeros_after_first_observation_or_visible-reset"
+        );
+        assert_eq!(
+            reference.reference.section_order.as_slice(),
+            ["highpass", "lowpass"]
+        );
+
+        assert_eq!(reference.representation.raw_encoding, "int32");
+        assert_eq!(reference.representation.stationxml_input_unit, "M/S");
+        assert_eq!(reference.representation.stationxml_output_unit, "COUNTS");
+        assert_eq!(
+            reference.representation.scalar_physical_unit,
+            "metres_per_second"
+        );
+        assert_close(reference.representation.sensitivity_frequency_hz, 1.0, 0.0);
+        assert!(!reference.representation.response_removed);
+        assert!(!reference.representation.resampled);
+        assert!(!reference.representation.orientation_applied);
+        assert!(reference.representation.causal);
+        assert_eq!(reference.representation.lookahead_samples, 0);
+        assert!(!reference.claim_boundary.natural_waveform_suitability);
+        assert!(!reference.claim_boundary.response_removal);
+        assert!(!reference.claim_boundary.detector_accuracy);
+        assert!(!reference.claim_boundary.phase_pick_accuracy);
+        assert!(!reference.claim_boundary.latency);
+        assert!(!reference.claim_boundary.warning_capability);
+
+        assert_eq!(reference.configuration.sample_rate_hz, 100.0);
+        assert_eq!(reference.configuration.order_per_section, 2);
+        assert_eq!(reference.configuration.window_samples, 100);
+        assert_eq!(reference.configuration.contiguous_windows, 2);
+        assert_eq!(
+            reference.configuration.skipped_windows_before_reset_segment,
+            1
+        );
+        assert_eq!(reference.continuous.raw_counts.len(), 200);
+        assert_eq!(reference.continuous.scalar_values.len(), 200);
+        assert_eq!(reference.continuous.output.len(), 200);
+        assert_eq!(reference.after_gap.raw_counts.len(), 100);
+        assert_eq!(reference.after_gap.scalar_values.len(), 100);
+        assert_eq!(reference.after_gap.output_from_zero_state.len(), 100);
+        assert_eq!(reference.after_gap.valid_sample_index, None);
+
+        let warmup_nanos = u64::try_from(reference.configuration.warmup_samples)?
+            .checked_mul(10_000_000)
+            .ok_or("warmup conversion overflow")?;
+        let config = CausalPassbandConfig::new(
+            reference.configuration.high_pass_hz,
+            reference.configuration.low_pass_hz,
+            warmup_nanos,
+            8,
+            reference.configuration.window_samples,
+        )?;
+        let design = design_for_test(config, reference.configuration.sample_rate_hz)?;
+        assert_eq!(reference.sos.len(), 2);
+        for (actual, expected) in [design.high_pass, design.low_pass]
+            .into_iter()
+            .zip(&reference.sos)
+        {
+            for (actual, expected) in actual.as_sos_row().into_iter().zip(expected) {
+                assert_close(actual, *expected, 5.0e-15);
+            }
+        }
+
+        let metadata = snapshot_with_sensitivity(
+            "E2E",
+            &[("HHZ", reference.configuration.sample_rate_hz)],
+            true,
+            reference.representation.instrument_sensitivity_value,
+        )?;
+        let first = normalized_record_in_second(
+            &metadata,
+            "E2E",
+            "HHZ",
+            3,
+            0,
+            reference.configuration.sample_rate_hz,
+            TestSamples::Integer(
+                reference.continuous.raw_counts[..reference.configuration.window_samples].to_vec(),
+            ),
+            1,
+            "session-e2e",
+        )?;
+        let second = normalized_record_in_second(
+            &metadata,
+            "E2E",
+            "HHZ",
+            4,
+            0,
+            reference.configuration.sample_rate_hz,
+            TestSamples::Integer(
+                reference.continuous.raw_counts[reference.configuration.window_samples..].to_vec(),
+            ),
+            2,
+            "session-e2e",
+        )?;
+        let after_gap = normalized_record_in_second(
+            &metadata,
+            "E2E",
+            "HHZ",
+            6,
+            0,
+            reference.configuration.sample_rate_hz,
+            TestSamples::Integer(reference.after_gap.raw_counts.clone()),
+            3,
+            "session-e2e",
+        )?;
+
+        let actual_scalar = physical_values(&first)?
+            .iter()
+            .chain(physical_values(&second)?)
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual_scalar.len(),
+            reference.continuous.scalar_values.len()
+        );
+        for (actual, expected) in actual_scalar
+            .iter()
+            .zip(&reference.continuous.scalar_values)
+        {
+            assert_close(*actual, *expected, 0.0);
+        }
+
+        let mut components = assembler(0)?;
+        let mut health = WaveformHealthAnalyzer::new(Default::default());
+        let mut filter = CausalPassbandAnalyzer::new(config);
+        let first_window = emit_one(&mut components, &first, 1)?;
+        let first_health = health_for(&mut health, &first_window)?;
+        let first_filtered = filter.process_window(&first_window, &first_health)?;
+        let second_window = emit_one(&mut components, &second, 2)?;
+        let second_health = health_for(&mut health, &second_window)?;
+        let second_filtered = filter.process_window(&second_window, &second_health)?;
+
+        let first_channel = &first_filtered.channels()[0];
+        let second_channel = &second_filtered.channels()[0];
+        assert_eq!(
+            first_channel.summary().continuity,
+            PassbandContinuity::FirstObserved
+        );
+        assert_eq!(
+            first_channel.summary().validity,
+            Some(PassbandValidity {
+                required_warmup_samples: reference.configuration.warmup_samples,
+                samples_before_record: 0,
+                samples_after_record: reference.configuration.window_samples,
+                valid_from_sample_index: None,
+            })
+        );
+        assert_eq!(
+            second_channel.summary().continuity,
+            PassbandContinuity::Continuous
+        );
+        assert_eq!(
+            second_channel.summary().validity,
+            Some(PassbandValidity {
+                required_warmup_samples: reference.configuration.warmup_samples,
+                samples_before_record: reference.configuration.window_samples,
+                samples_after_record: reference.configuration.window_samples * 2,
+                valid_from_sample_index: Some(
+                    reference
+                        .continuous
+                        .first_valid_sample_index_in_second_window,
+                ),
+            })
+        );
+
+        let first_samples = first_channel.filtered().ok_or("missing first output")?;
+        assert_eq!(first_samples.unit(), PhysicalUnit::MetresPerSecond);
+        assert_close(
+            first_samples
+                .basis()
+                .input_basis
+                .sensitivity_counts_per_unit(),
+            reference.representation.instrument_sensitivity_value,
+            0.0,
+        );
+        assert_close(
+            first_samples.basis().input_basis.sensitivity_frequency_hz(),
+            reference.representation.sensitivity_frequency_hz,
+            0.0,
+        );
+        assert!(!first_samples.basis().input_basis.response_removed());
+        assert!(!first_samples.basis().response_removed);
+        assert!(first_samples.basis().causal);
+        assert_eq!(first_samples.basis().lookahead_samples, 0);
+
+        let actual_output = first_samples
+            .values()
+            .iter()
+            .chain(
+                second_channel
+                    .filtered()
+                    .ok_or("missing second output")?
+                    .values(),
+            )
+            .copied()
+            .collect::<Vec<_>>();
+        for (actual, expected) in actual_output.iter().zip(&reference.continuous.output) {
+            assert_close(*actual, *expected, 5.0e-13);
+        }
+
+        let (_, first_state) = process_reference(
+            design,
+            &reference.continuous.scalar_values[..reference.configuration.window_samples],
+        );
+        let (_, second_state) = process_reference(design, &reference.continuous.scalar_values);
+        for (actual, expected) in first_state
+            .iter()
+            .zip(&reference.continuous.first_final_state)
+        {
+            assert_close(actual.s1, expected[0], 5.0e-13);
+            assert_close(actual.s2, expected[1], 5.0e-13);
+        }
+        for (actual, expected) in second_state
+            .iter()
+            .zip(&reference.continuous.second_final_state)
+        {
+            assert_close(actual.s1, expected[0], 5.0e-13);
+            assert_close(actual.s2, expected[1], 5.0e-13);
+        }
+
+        let actual_gap_scalar = physical_values(&after_gap)?;
+        for (actual, expected) in actual_gap_scalar
+            .iter()
+            .zip(&reference.after_gap.scalar_values)
+        {
+            assert_close(*actual, *expected, 0.0);
+        }
+        let gap_window = emit_one(&mut components, &after_gap, 3)?;
+        let gap_health = health_for(&mut health, &gap_window)?;
+        let gap_filtered = filter.process_window(&gap_window, &gap_health)?;
+        let gap_channel = &gap_filtered.channels()[0];
+        assert_eq!(
+            gap_channel.summary().continuity,
+            PassbandContinuity::Reset {
+                reasons: vec![PassbandResetReason::Gap {
+                    duration_nanos: 1_000_000_000,
+                }],
+            }
+        );
+        assert_eq!(
+            gap_channel.summary().validity,
+            Some(PassbandValidity {
+                required_warmup_samples: reference.configuration.warmup_samples,
+                samples_before_record: 0,
+                samples_after_record: reference.configuration.window_samples,
+                valid_from_sample_index: reference.after_gap.valid_sample_index,
+            })
+        );
+        let actual_gap_output = gap_channel
+            .filtered()
+            .ok_or("missing post-gap output")?
+            .values();
+        for (actual, expected) in actual_gap_output
+            .iter()
+            .zip(&reference.after_gap.output_from_zero_state)
+        {
+            assert_close(*actual, *expected, 5.0e-13);
+        }
+        let (_, gap_state) = process_reference(design, &reference.after_gap.scalar_values);
+        for (actual, expected) in gap_state.iter().zip(&reference.after_gap.final_state) {
+            assert_close(actual.s1, expected[0], 5.0e-13);
+            assert_close(actual.s2, expected[1], 5.0e-13);
+        }
+        assert_eq!(filter.statistics().filtered_samples, 300);
+        assert_eq!(filter.statistics().state_resets, 1);
         Ok(())
     }
 
