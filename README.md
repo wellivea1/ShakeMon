@@ -1064,9 +1064,16 @@ campaign ceilings, production-limit sources, reviewed corpus identities, pinned
 hosted and clean-tree Windows execution policy, and the separate dormant-limit
 registry. `cargo xtask check` and `cargo xtask ci` verify the same inventory,
 including exact target parity across `fuzz/Cargo.toml`, the hosted matrix, and
-the Windows runner. The inventory deliberately distinguishes exact maximum-plus-
-one campaigns from bounded harness campaigns that do not cover every selected
-caller ceiling. It is review input only: an internal commissioning record must
+the Windows runner. Its `inventory_text` and `http_response` entries bind the
+five selected audit callers to `parse_channel_text` or `parse_response_bytes`:
+the France documentation audit, France FDSN metadata audit, two-region fixture,
+two-region live-v2 audit, and its successor. They share one compiled limit
+source and exercise both the 2 MiB standard and 8 MiB large profiles. Six compact cases cover the two
+inventory response ceilings, the shared 64 KiB and 64-field HTTP header
+ceilings, and both HTTP body ceilings at maximum plus one without storing large
+bodies in the repository. Exact maximum tests pass size admission. Inventory
+row-count semantics remain bounded but have no exact boundary verdict. The
+scope is review input only: an internal commissioning record must
 still bind an exact commit/tree and campaign-report hashes, name both a triage
 owner and an independent reviewer, retain findings and negative results, and
 record the actual verdict. The command does not close SEC-001 or authorize

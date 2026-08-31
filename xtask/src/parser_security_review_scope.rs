@@ -355,9 +355,97 @@ fn validate_repository_bindings(
     }
 
     crate::parser_limit_dispositions::verify_committed(root)?;
+    verify_selected_caller_limit_bindings(root)?;
     verify_fuzz_manifest(root, &registry.targets)?;
     verify_hosted_matrix(root, &registry.targets)?;
     verify_windows_runner(root, &registry.targets)?;
+    Ok(())
+}
+
+fn verify_selected_caller_limit_bindings(root: &Path) -> Result<(), TaskError> {
+    use crate::parser_caller_limits::{
+        SELECTED_HTTP_MAXIMUM_HEADER_BYTES, SELECTED_HTTP_MAXIMUM_HEADER_FIELDS,
+        SELECTED_INVENTORY_MAXIMUM_LINE_BYTES, SELECTED_LARGE_MAXIMUM_INVENTORY_ROWS,
+        SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES, SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS,
+        SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+    };
+
+    if SELECTED_HTTP_MAXIMUM_HEADER_BYTES == 0
+        || SELECTED_HTTP_MAXIMUM_HEADER_FIELDS == 0
+        || SELECTED_INVENTORY_MAXIMUM_LINE_BYTES == 0
+        || SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS == 0
+        || SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES >= SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES
+        || SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS >= SELECTED_LARGE_MAXIMUM_INVENTORY_ROWS
+    {
+        return Err(scope_error(
+            "selected parser caller-limit constants are zero or not strictly ordered",
+        ));
+    }
+
+    let bindings: [(&str, &[&str]); 7] = [
+        (
+            "xtask/src/provider_audit/documentation.rs",
+            &[
+                "SELECTED_HTTP_MAXIMUM_HEADER_BYTES as MAXIMUM_HEADER_BYTES",
+                "SELECTED_HTTP_MAXIMUM_HEADER_FIELDS as MAXIMUM_HEADER_FIELDS",
+                "SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES as MAXIMUM_BODY_BYTES",
+            ],
+        ),
+        (
+            "xtask/src/provider_audit/france_fdsn_metadata.rs",
+            &[
+                "SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES as MAXIMUM_BODY_BYTES_PER_RESPONSE",
+                "SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS as MAXIMUM_ROWS_PER_RESPONSE",
+                "SELECTED_INVENTORY_MAXIMUM_LINE_BYTES as MAXIMUM_LINE_BYTES",
+            ],
+        ),
+        (
+            "xtask/src/provider_audit/inventory_compare.rs",
+            &[
+                "SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES as MAXIMUM_RESPONSE_BYTES",
+                "SELECTED_LARGE_MAXIMUM_INVENTORY_ROWS as MAXIMUM_ROWS",
+                "SELECTED_INVENTORY_MAXIMUM_LINE_BYTES as MAXIMUM_LINE_BYTES",
+            ],
+        ),
+        (
+            "xtask/src/provider_audit/inventory_compare/live.rs",
+            &[
+                "SELECTED_HTTP_MAXIMUM_HEADER_BYTES as MAXIMUM_HEADER_BYTES",
+                "SELECTED_HTTP_MAXIMUM_HEADER_FIELDS as MAXIMUM_HEADER_FIELDS",
+            ],
+        ),
+        (
+            "xtask/src/provider_audit/inventory_compare/live/successor.rs",
+            &[
+                "SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES as MAXIMUM_RESPONSE_BYTES_PER_REQUEST",
+                "SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS as MAXIMUM_ROWS_PER_RESPONSE",
+            ],
+        ),
+        (
+            "xtask/src/provider_audit/inventory_compare/parser.rs",
+            &[
+                "InventoryFuzzProfile::Standard",
+                "InventoryFuzzProfile::Large",
+                "decode_selected_response_overbound",
+            ],
+        ),
+        (
+            "xtask/src/provider_audit/http1.rs",
+            &[
+                "SELECTED_STANDARD_RESPONSE_LIMITS",
+                "SELECTED_LARGE_RESPONSE_LIMITS",
+                "decode_selected_limit_overbound",
+            ],
+        ),
+    ];
+    for (relative, markers) in bindings {
+        let source = read_normalized(root, relative)?;
+        if markers.iter().any(|marker| !source.contains(marker)) {
+            return Err(scope_error(format!(
+                "selected parser caller `{relative}` is missing a canonical shared-limit or harness binding"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -542,14 +630,17 @@ fn expected_targets() -> [ExpectedTarget; 16] {
         ExpectedTarget {
             target: "inventory_text",
             sanitizer_max_len_bytes: 262_144,
-            campaign_boundary_relationship: "bounded_harness_campaign_below_some_selected_application_response_ceilings_no_global_maximum_verdict",
+            campaign_boundary_relationship: "bounded_semantic_harness_with_exact_selected_standard_and_large_response_maximum_plus_one_refusals_via_compact_seeds_no_exact_row_limit_verdict",
             production_limit_sources: &[
-                "xtask/src/provider_audit/inventory_compare.rs::MAXIMUM_RESPONSE_BYTES",
-                "xtask/src/provider_audit/france_fdsn_metadata.rs::MAXIMUM_BODY_BYTES_PER_RESPONSE",
-                "xtask/src/provider_audit/inventory_compare/parser.rs::InventoryLimits",
+                "xtask/src/parser_caller_limits.rs::SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES",
+                "xtask/src/parser_caller_limits.rs::SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES",
+                "xtask/src/parser_caller_limits.rs::SELECTED_INVENTORY_MAXIMUM_LINE_BYTES",
+                "xtask/src/parser_caller_limits.rs::SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS",
+                "xtask/src/parser_caller_limits.rs::SELECTED_LARGE_MAXIMUM_INVENTORY_ROWS",
             ],
             larger_limit_disposition_reference: None,
             review_source_paths: &[
+                "xtask/src/parser_caller_limits.rs",
                 "xtask/src/provider_audit/inventory_compare/parser.rs",
                 "xtask/src/provider_audit/inventory_compare.rs",
                 "xtask/src/provider_audit/france_fdsn_metadata.rs",
@@ -558,14 +649,16 @@ fn expected_targets() -> [ExpectedTarget; 16] {
         ExpectedTarget {
             target: "http_response",
             sanitizer_max_len_bytes: 262_144,
-            campaign_boundary_relationship: "bounded_harness_campaign_exercising_fixed_test_limits_not_every_selected_caller_ceiling",
+            campaign_boundary_relationship: "exact_selected_shared_header_byte_header_field_and_standard_large_body_maximum_plus_one_refusals_via_compact_seeds",
             production_limit_sources: &[
-                "xtask/src/provider_audit/http1.rs::ResponseLimits",
-                "xtask/src/provider_audit/france_fdsn_metadata.rs::MAXIMUM_HEADER_BYTES",
-                "xtask/src/provider_audit/france_fdsn_metadata.rs::MAXIMUM_BODY_BYTES_PER_RESPONSE",
+                "xtask/src/parser_caller_limits.rs::SELECTED_HTTP_MAXIMUM_HEADER_BYTES",
+                "xtask/src/parser_caller_limits.rs::SELECTED_HTTP_MAXIMUM_HEADER_FIELDS",
+                "xtask/src/parser_caller_limits.rs::SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES",
+                "xtask/src/parser_caller_limits.rs::SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES",
             ],
             larger_limit_disposition_reference: None,
             review_source_paths: &[
+                "xtask/src/parser_caller_limits.rs",
                 "xtask/src/provider_audit/http1.rs",
                 "xtask/src/provider_audit/https.rs",
                 "xtask/src/provider_audit/documentation.rs",

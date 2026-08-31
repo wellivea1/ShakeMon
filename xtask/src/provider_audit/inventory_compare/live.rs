@@ -12,12 +12,18 @@ use super::{
     read_git_state, require_json_bool, require_json_string, require_json_u64, sha256_hex,
     summarize_rows, validate_commit_identifier, validate_new_output,
 };
-use crate::TaskError;
 pub(crate) use crate::provider_audit::https;
 pub(crate) use crate::provider_audit::https::{LiveClock, SystemLiveClock};
 use crate::provider_audit::inventory_compare::{
     http1::ParsedResponse,
     parser::{InventoryRow, ParseLimits, parse_channel_text},
+};
+use crate::{
+    TaskError,
+    parser_caller_limits::{
+        SELECTED_HTTP_MAXIMUM_HEADER_BYTES as MAXIMUM_HEADER_BYTES,
+        SELECTED_HTTP_MAXIMUM_HEADER_FIELDS as MAXIMUM_HEADER_FIELDS,
+    },
 };
 
 mod successor;
@@ -43,8 +49,6 @@ const SOURCE_REVIEW_SCHEMA_VERSION: &str = "eew.provider-source-recheck/1";
 const MAXIMUM_SOURCE_REVIEW_BYTES: u64 = 131_072;
 const MAXIMUM_REMOTE_SOURCE_BYTES: u64 = 2_097_152;
 const SOURCE_REVIEW_CLAIM_BOUNDARY: &str = "official documentation recheck only; no provider permission, waveform right, service guarantee, scientific qualification, region selection, or warning capability is established";
-const MAXIMUM_HEADER_BYTES: usize = 65_536;
-const MAXIMUM_HEADER_FIELDS: usize = 64;
 const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
 const READ_WRITE_TIMEOUT_NS: u64 = 15_000_000_000;
 const CANDIDATE_DEADLINE_NS: u64 = 45_000_000_000;

@@ -83,7 +83,7 @@ const PROVIDER_AUDIT_CORPUS_FILES: [&str; 44] = [
     "ringserver-streams-xml-valid-station",
     "station-valid",
 ];
-const INVENTORY_TEXT_CORPUS_FILES: [&str; 19] = [
+const INVENTORY_TEXT_CORPUS_FILES: [&str; 21] = [
     "duplicate-identity",
     "duplicate-time-alias",
     "empty-input",
@@ -97,6 +97,8 @@ const INVENTORY_TEXT_CORPUS_FILES: [&str; 19] = [
     "invalid-numeric",
     "invalid-time",
     "invalid-time-offset",
+    "response-large-over",
+    "response-standard-over",
     "unsupported-header",
     "valid-comments-formal-header",
     "valid-cx",
@@ -104,13 +106,17 @@ const INVENTORY_TEXT_CORPUS_FILES: [&str; 19] = [
     "valid-nz",
     "wrong-channel",
 ];
-const HTTP_RESPONSE_CORPUS_FILES: [&str; 10] = [
+const HTTP_RESPONSE_CORPUS_FILES: [&str; 14] = [
     "ambiguous-framing",
     "duplicate-length",
     "empty-input",
     "forbidden-headers",
+    "header-bytes-over",
+    "header-fields-over",
     "invalid-chunk",
+    "large-body-over",
     "oversized-length",
+    "standard-body-over",
     "truncated-length",
     "valid-chunked",
     "valid-close",

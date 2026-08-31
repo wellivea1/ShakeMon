@@ -5,6 +5,12 @@ use time::{
     Date, Month, OffsetDateTime, PrimitiveDateTime, Time, format_description::well_known::Rfc3339,
 };
 
+use crate::parser_caller_limits::{
+    SELECTED_INVENTORY_MAXIMUM_LINE_BYTES, SELECTED_LARGE_MAXIMUM_INVENTORY_ROWS,
+    SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES, SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS,
+    SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+};
+
 pub(crate) const FDSN_CHANNEL_TEXT_HEADER: &str = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFreq|ScaleUnits|SampleRate|StartTime|EndTime";
 pub(crate) const FDSN_CHANNEL_TEXT_FORMAL_HEADER: &str = "#Network|Station|Location|Channel|Latitude|Longitude|Elevation|Depth|Azimuth|Dip|SensorDescription|Scale|ScaleFrequency|ScaleUnits|SampleRate|StartTime|EndTime";
 pub(crate) const REGISTERED_CHANNEL_FAMILIES: [&str; 4] = ["BH?", "HH?", "BN?", "HN?"];
@@ -608,19 +614,74 @@ pub(crate) fn exercise_fuzz_input(data: &[u8]) {
     let start = OffsetDateTime::parse("2026-08-12T00:00:00Z", &Rfc3339);
     let end = OffsetDateTime::parse("2026-08-13T00:00:00Z", &Rfc3339);
     if let (Ok(reference_start), Ok(reference_end)) = (start, end) {
-        let _result = parse_channel_text(
-            data,
-            ParseLimits {
-                expected_network: "NZ",
-                channel_families: &REGISTERED_CHANNEL_FAMILIES,
-                reference_start,
-                reference_end,
-                maximum_response_bytes: 8_388_608,
-                maximum_line_bytes: 16_384,
-                maximum_rows: 50_000,
-            },
-        );
+        for profile in [InventoryFuzzProfile::Standard, InventoryFuzzProfile::Large] {
+            let _result = parse_channel_text(
+                data,
+                selected_fuzz_limits(profile, reference_start, reference_end),
+            );
+        }
+        if let Some((profile, decoded)) = decode_selected_response_overbound(data) {
+            let _result = parse_channel_text(
+                &decoded,
+                selected_fuzz_limits(profile, reference_start, reference_end),
+            );
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InventoryFuzzProfile {
+    Standard,
+    Large,
+}
+
+fn selected_fuzz_limits(
+    profile: InventoryFuzzProfile,
+    reference_start: OffsetDateTime,
+    reference_end: OffsetDateTime,
+) -> ParseLimits<'static> {
+    let (maximum_response_bytes, maximum_rows) = match profile {
+        InventoryFuzzProfile::Standard => (
+            SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+            SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS,
+        ),
+        InventoryFuzzProfile::Large => (
+            SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES,
+            SELECTED_LARGE_MAXIMUM_INVENTORY_ROWS,
+        ),
+    };
+    ParseLimits {
+        expected_network: "NZ",
+        channel_families: &REGISTERED_CHANNEL_FAMILIES,
+        reference_start,
+        reference_end,
+        maximum_response_bytes,
+        maximum_line_bytes: SELECTED_INVENTORY_MAXIMUM_LINE_BYTES,
+        maximum_rows,
+    }
+}
+
+fn decode_selected_response_overbound(data: &[u8]) -> Option<(InventoryFuzzProfile, Vec<u8>)> {
+    let data = data
+        .strip_suffix(b"\r\n")
+        .or_else(|| data.strip_suffix(b"\n"))
+        .unwrap_or(data);
+    let (profile, maximum) = match data {
+        b"inventory-response-standard-over" => (
+            InventoryFuzzProfile::Standard,
+            SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+        ),
+        b"inventory-response-large-over" => (
+            InventoryFuzzProfile::Large,
+            SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES,
+        ),
+        _ => return None,
+    };
+    let length = maximum.checked_add(1)?;
+    let mut decoded = Vec::new();
+    decoded.try_reserve_exact(length).ok()?;
+    decoded.resize(length, b' ');
+    Some((profile, decoded))
 }
 
 #[cfg(test)]
@@ -629,9 +690,13 @@ mod tests {
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
     use super::{
-        FDSN_CHANNEL_TEXT_FORMAL_HEADER, FDSN_CHANNEL_TEXT_HEADER, InventoryRow, ParseLimits,
-        REGISTERED_CHANNEL_FAMILIES, normalize_fdsn_error, parse_channel_text,
-        parse_fdsn_utc_timestamp, validate_inventory_row,
+        FDSN_CHANNEL_TEXT_FORMAL_HEADER, FDSN_CHANNEL_TEXT_HEADER, InventoryFuzzProfile,
+        InventoryRow, ParseLimits, REGISTERED_CHANNEL_FAMILIES, decode_selected_response_overbound,
+        normalize_fdsn_error, parse_channel_text, parse_fdsn_utc_timestamp, selected_fuzz_limits,
+        validate_inventory_row,
+    };
+    use crate::parser_caller_limits::{
+        SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES, SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
     };
 
     fn limits(network: &'static str) -> ParseLimits<'static> {
@@ -926,6 +991,69 @@ mod tests {
                 .category(),
             "response_too_large"
         );
+    }
+
+    #[test]
+    fn selected_response_byte_ceilings_admit_maximum_and_refuse_maximum_plus_one() {
+        for (profile, maximum) in [
+            (
+                InventoryFuzzProfile::Standard,
+                SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES,
+            ),
+            (
+                InventoryFuzzProfile::Large,
+                SELECTED_LARGE_MAXIMUM_RESPONSE_BYTES,
+            ),
+        ] {
+            let directive = match profile {
+                InventoryFuzzProfile::Standard => {
+                    include_bytes!("../../../../fuzz/corpus/inventory_text/response-standard-over")
+                        .as_slice()
+                }
+                InventoryFuzzProfile::Large => {
+                    include_bytes!("../../../../fuzz/corpus/inventory_text/response-large-over")
+                        .as_slice()
+                }
+            };
+            let (decoded_profile, bytes) = decode_selected_response_overbound(directive)
+                .expect("registered response overbound directive must decode");
+            assert_eq!(decoded_profile, profile);
+            assert_eq!(bytes.len(), maximum + 1);
+            let reference_start = OffsetDateTime::parse("2026-08-12T00:00:00Z", &Rfc3339)
+                .expect("registered start timestamp");
+            let reference_end = OffsetDateTime::parse("2026-08-13T00:00:00Z", &Rfc3339)
+                .expect("registered end timestamp");
+            assert_ne!(
+                parse_channel_text(
+                    &bytes[..maximum],
+                    selected_fuzz_limits(profile, reference_start, reference_end),
+                )
+                .expect_err("blank maximum-sized response must fail semantically")
+                .category(),
+                "response_too_large"
+            );
+            assert_eq!(
+                parse_channel_text(
+                    &bytes,
+                    selected_fuzz_limits(profile, reference_start, reference_end),
+                )
+                .expect_err("maximum-plus-one response must fail admission")
+                .category(),
+                "response_too_large"
+            );
+        }
+    }
+
+    #[test]
+    fn response_overbound_directives_are_exact_and_closed() {
+        for input in [
+            b"inventory-response-standard".as_slice(),
+            b"inventory-response-standard-over-extra".as_slice(),
+            b"inventory-response-large".as_slice(),
+            b"inventory-response-large-over-extra".as_slice(),
+        ] {
+            assert!(decode_selected_response_overbound(input).is_none());
+        }
     }
 
     #[test]

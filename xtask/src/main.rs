@@ -24,6 +24,7 @@ mod gates;
 mod map_context_package;
 mod map_context_source;
 mod miniseed_differential;
+mod parser_caller_limits;
 mod parser_limit_dispositions;
 mod parser_security_review_scope;
 mod perf;

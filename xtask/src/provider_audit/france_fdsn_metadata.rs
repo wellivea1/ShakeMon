@@ -25,7 +25,16 @@ use super::{
         validate_inventory_row,
     },
 };
-use crate::TaskError;
+use crate::{
+    TaskError,
+    parser_caller_limits::{
+        SELECTED_HTTP_MAXIMUM_HEADER_BYTES as MAXIMUM_HEADER_BYTES,
+        SELECTED_HTTP_MAXIMUM_HEADER_FIELDS as MAXIMUM_HEADER_FIELDS,
+        SELECTED_INVENTORY_MAXIMUM_LINE_BYTES as MAXIMUM_LINE_BYTES,
+        SELECTED_STANDARD_MAXIMUM_INVENTORY_ROWS as MAXIMUM_ROWS_PER_RESPONSE,
+        SELECTED_STANDARD_MAXIMUM_RESPONSE_BYTES as MAXIMUM_BODY_BYTES_PER_RESPONSE,
+    },
+};
 
 const ATTEMPT_SCHEMA_VERSION: &str = "eew.france-fdsn-station-metadata-attempt/1";
 const RESULT_SCHEMA_VERSION: &str = "eew.france-fdsn-station-metadata-observation/1";
@@ -63,12 +72,7 @@ const SOURCE_REVIEW_SHA256: &str =
 const CONNECT_TIMEOUT_NS: u64 = 10_000_000_000;
 const READ_WRITE_TIMEOUT_NS: u64 = 15_000_000_000;
 const CANDIDATE_AND_TOTAL_DEADLINE_NS: u64 = 45_000_000_000;
-const MAXIMUM_HEADER_BYTES: usize = 65_536;
-const MAXIMUM_HEADER_FIELDS: usize = 64;
-const MAXIMUM_BODY_BYTES_PER_RESPONSE: usize = 2_097_152;
 const MAXIMUM_TOTAL_BODY_BYTES: u64 = 8_388_608;
-const MAXIMUM_LINE_BYTES: usize = 16_384;
-const MAXIMUM_ROWS_PER_RESPONSE: usize = 15_000;
 const MAXIMUM_TOTAL_ROWS: usize = 50_000;
 const MAXIMUM_ERROR_INPUT_BYTES: usize = 16_384;
 const MAXIMUM_ERROR_REASON_BYTES: usize = 160;
