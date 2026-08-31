@@ -17,8 +17,8 @@ use std::{
 
 use eew_core::{
     AssembledComponentWindow, CausalPassbandAnalyzer, CausalPassbandConfig, ComponentAssembler,
-    ComponentAssemblyConfig, NormalizedWaveformRecord, PhysicalSampleState, PhysicalUnit,
-    WaveformHealthAnalyzer, WaveformHealthConfig,
+    ComponentAssemblyConfig, ComponentReleasePolicy, NormalizedWaveformRecord, PhysicalSampleState,
+    PhysicalUnit, WaveformHealthAnalyzer, WaveformHealthConfig,
 };
 use eew_domain::{ContentHash, MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::TimingPrecisionBasis;
@@ -990,9 +990,17 @@ fn process_prepared(
         let expected_unit = spec
             .expected_unit(&fdsn)
             .ok_or_else(|| format!("{} has no unit contract for {fdsn}", spec.experiment_id))?;
-        let mut assembler = ComponentAssembler::new(ComponentAssemblyConfig::new(
-            0, 8_192, 8_192, 64, 8, 8, 16_384,
-        )?);
+        // This historical exporter already owns the complete bounded interval.
+        // Retain every pending one-second window until all of its packetized
+        // records have arrived, then final-flush in event-time order. A zero-
+        // deadline assembler would finalize each record's trailing partial
+        // window before the next record could complete it and make the output
+        // depend on miniSEED packet boundaries. Filtering remains causal and
+        // this offline evidence makes no latency claim.
+        let mut assembler = ComponentAssembler::with_release_policy(
+            ComponentAssemblyConfig::new(0, 8_192, 8_192, 64, 8, 8, 16_384)?,
+            ComponentReleasePolicy::CoverageWatermark,
+        );
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut passband = CausalPassbandAnalyzer::new(CausalPassbandConfig::new(
             0.5,
@@ -1033,6 +1041,14 @@ fn process_prepared(
                 &mut valid_samples,
                 spec,
             )?;
+        }
+        let assembly = assembler.statistics();
+        if assembly.late_records != 0
+            || assembly.pending_records != 0
+            || assembly.pending_windows != 0
+            || assembly.pending_slice_references != 0
+        {
+            return Err("EXP-0012 coverage-watermark assembly did not drain exactly".into());
         }
         let expected = expected_counts
             .get(&fdsn)
