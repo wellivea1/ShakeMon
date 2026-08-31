@@ -80,6 +80,14 @@ settled tail, rather than by inspecting coefficients.
 | Order-2 coefficients vs closed-form biquad | exact to 1e-12 |
 | Zero-phase symmetry residual | 1.7e-17 |
 
+The project-authored sensitivity/passband contract fixture additionally runs
+integer miniSEED through StationXML scalar-sensitivity normalization, component
+assembly, health assessment, and the native-rate causal passband analyzer. Its
+two contiguous 100 Hz windows preserve SciPy state; a skipped window forces an
+explicit zero-state reset. The fixture deliberately applies no full response
+removal, resampling, or orientation and makes no natural-waveform, detector,
+phase-pick, latency, or warning claim.
+
 Stopband bounds are derived from the analog Butterworth magnitude response at
 the test frequency rather than from a fixed threshold, because a fixed threshold
 would pass or fail purely as a function of filter order.
