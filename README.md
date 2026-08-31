@@ -1134,14 +1134,15 @@ Default tests are deterministic, use no external network service, and do not
 contain provider-derived waveform data or credentials.
 
 Before decoded samples can enter scientific processing, the stable gate also
-regenerates and verifies a versioned 22-case project-authored miniSEED corpus:
+regenerates and verifies a versioned 23-case project-authored miniSEED corpus:
 
 ```text
 cargo xtask miniseed-differential verify
 ```
 
 The corpus covers miniSEED 2 and 3 across INT16, INT32, FLOAT32, FLOAT64,
-Steim-1, and Steim-2, plus registered timing, framing, CRC, blockette, SID,
+Steim-1, and Steim-2, including a 200-sample multi-frame big-endian miniSEED 2
+Steim-2 record, plus registered timing, framing, CRC, blockette, SID,
 JSON-header, sample-capacity, and non-finite boundaries. It compares project
 admission with committed observations from official EarthScope libmseed 3.5.4
 at commit `d6e6ad306de5b7bdde072e5a5e3d58ddcc11abd8`. Fixture bytes, the
@@ -1158,7 +1159,7 @@ resulting static library with compiler warnings treated as errors, and run:
 cargo xtask miniseed-differential verify --oracle path/to/libmseed-oracle --libmseed-source path/to/libmseed-v3.5.4
 ```
 
-The registered Windows x64/MSVC reference run found 12 exact common-field and
+The registered Windows x64/MSVC reference run found 13 exact common-field and
 sample agreements, three mutual rejections, six explicit project-stricter
 rejections, and one isolated reference-process crash. The crash occurred when
 a 512-byte miniSEED 2 record declared a 1024-byte record length; project

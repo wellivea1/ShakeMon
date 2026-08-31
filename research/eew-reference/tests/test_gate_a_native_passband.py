@@ -3,13 +3,26 @@
 from __future__ import annotations
 
 import copy
+import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy import signal  # type: ignore[import-untyped]
 
 from eew_reference import gate_a_native_passband as native
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+TYPED_FIXTURE = (
+    REPOSITORY_ROOT
+    / "tests"
+    / "fixtures"
+    / "scipy-typed-native-passband"
+    / "v1"
+    / "end_to_end_reference.json"
+)
 
 
 def _exp0013_registration() -> native.JsonObject:
@@ -566,6 +579,36 @@ def test_plan_hash_candidate_boundary_and_natural_metrics_are_frozen() -> None:
     assert native._metric(reference[:100], reference[:100])["verdict"] == (
         "insufficient_evidence"
     )
+
+
+def test_project_authored_typed_fixture_reaches_metric_boundary() -> None:
+    fixture = json.loads(TYPED_FIXTURE.read_text(encoding="utf-8"))
+    sections = np.asarray(fixture["sos"], dtype=np.float64)
+    assert float(np.max(np.abs(sections - native._sections()))) <= 5.0e-15
+    observed_units: set[str] = set()
+    for station in fixture["stations"]:
+        representation = station["representation"]
+        observed_units.add(representation["stationxml_input_unit"])
+        counts = np.asarray(station["continuous"]["raw_counts"], dtype=np.int32)
+        scalar = counts.astype(np.float64) / float(
+            representation["instrument_sensitivity_value"]
+        )
+        expected_scalar = np.asarray(
+            station["continuous"]["scalar_values"], dtype=np.float64
+        )
+        assert np.array_equal(scalar, expected_scalar)
+        filtered = np.asarray(signal.sosfilt(sections, scalar), dtype=np.float64)
+        expected_filtered = np.asarray(
+            station["continuous"]["output"], dtype=np.float64
+        )
+        assert float(np.max(np.abs(filtered - expected_filtered))) <= 5.0e-13
+        repeat_count = math.ceil(native.SAMPLE_FLOOR / expected_filtered.size)
+        metric_input = np.tile(expected_filtered, repeat_count)[: native.SAMPLE_FLOOR]
+        assert native._metric(metric_input.copy(), metric_input)["verdict"] == "pass"
+        changed = metric_input.copy()
+        changed[100] += 1.0e-5
+        assert native._metric(changed, metric_input)["verdict"] == "fail"
+    assert observed_units == {"M/S", "M/S**2"}
 
 
 def test_structured_component_quality_reasons_are_counted_by_stable_tag() -> None:
