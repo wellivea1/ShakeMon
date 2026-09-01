@@ -30,6 +30,7 @@ eew-exp0013-typed-native-passband-evaluate = "eew_reference.gate_a_native_passba
 eew-exp0014-qualified-admitted-sample-plan = "eew_reference.gate_a_native_passband:plan_exp0014_main"
 eew-exp0014-qualified-admitted-sample-evaluate = "eew_reference.gate_a_native_passband:exp0014_main"
 eew-adr0077-typed-reference-fixture = "eew_reference.gate_a_native_passband:adr0077_public_fixture_main"
+eew-exp0016-miniseed-profile-qualification = "eew_reference.miniseed_profile_qualification:main"
 eew-stationxml-xsd-reference = "eew_reference.stationxml_xsd_reference:main"
 
 [build-system]
@@ -68,6 +69,8 @@ ignore = ["D203", "D213"]
 "src/eew_reference/gate_a_target_reference.py" = ["ANN401"]
 # The public audit uses dynamic machine-report and synthetic evalresp boundaries.
 "src/eew_reference/gate_a_target_reference_audit.py" = ["ANN401"]
+# The locked ObsPy boundary exposes dynamic trace/stats objects and strict JSON.
+"src/eew_reference/miniseed_profile_qualification.py" = ["ANN401"]
 # lxml's extension types are intentionally kept behind a bounded offline API.
 "src/eew_reference/stationxml_xsd_reference.py" = ["ANN401"]
 # The viewer embeds self-contained JavaScript/HTML. Its line layout and en-dash

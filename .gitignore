@@ -4,6 +4,7 @@
 /internal/
 
 # Rust build and generated coverage output
+/.cache/
 /target/
 /tools/gis-format-spike/target/
 /coverage/
