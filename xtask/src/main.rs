@@ -19,6 +19,7 @@ mod context_manifest_fuzz;
 mod context_package_fuzz;
 mod context_source_fuzz;
 mod exact_repeat_fuzz;
+mod exp0018_public_fixture;
 mod fuzz_smoke;
 mod gates;
 mod map_context_package;
@@ -76,6 +77,9 @@ fn run() -> Result<(), TaskError> {
         "parser-security-review-scope" => parser_security_review_scope::run(&root, arguments),
         "perf" => perf::run(&root, arguments),
         "miniseed-differential" => miniseed_differential::run(&root, arguments),
+        "exp0018-qualified-count-domain-public-fixture" => {
+            exp0018_public_fixture::run(&root, arguments)
+        }
         _ => Err(TaskError::Usage),
     }
 }
@@ -195,10 +199,18 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
 
 fn run_python_quality(root: &Path) -> Result<(), TaskError> {
     let reference_root = root.join("research/eew-reference");
-    let environment = [(
-        OsString::from("UV_PYTHON_DOWNLOADS"),
-        OsString::from("never"),
-    )];
+    let current_executable = env::current_exe()
+        .map_err(|source| TaskError::Io("resolve current xtask executable", source))?;
+    let environment = [
+        (
+            OsString::from("UV_PYTHON_DOWNLOADS"),
+            OsString::from("never"),
+        ),
+        (
+            OsString::from("EEW_XTASK_EXECUTABLE"),
+            current_executable.into_os_string(),
+        ),
+    ];
     run_command(
         &reference_root,
         OsString::from("uv"),
