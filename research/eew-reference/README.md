@@ -227,9 +227,20 @@ sample decoder or emit amplitudes. Unknown or unqualified records produce a
 complete `insufficient_evidence` artifact. The EXP-0014 planner then requires
 that exact passing artifact in the same fresh outside-Git parent, independently
 recomputes the qualified header topology with locked ObsPy in header-only mode,
-and binds both views into its plan. This milestone does not yet implement or
-authorize the one-shot private production/evaluation commands, and neither
-artifact is natural-waveform or warning evidence.
+and binds both views into its plan. The distinct production command emits a
+manifest plus separated admitted-integer/reference-input and candidate-value
+sidecars. The evaluator freezes its independent topology, StationXML scalar,
+and SciPy filter hashes before reading candidate values. None of these contracts
+is natural-waveform or warning evidence by itself.
+
+EXP-0015 adds a separate Rust-only observed-header inventory command,
+`event-rich-exp0015-observed-miniseed-header-profile-inventory`. It uses the
+same strict no-amplitude inspector to aggregate every normalized profile field,
+count, and deterministic record assignment. It never invokes the sample
+decoder or reads StationXML or catalogs, and its bounded atomic output cannot
+qualify a profile or establish DSP, detector, latency, warning, or operational
+behavior. Private use still requires an immutable registration, a separately
+merged execution binding, and an outside-Git no-clobber output.
 
 ## Gates
 
