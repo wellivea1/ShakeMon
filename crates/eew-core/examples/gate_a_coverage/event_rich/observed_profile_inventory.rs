@@ -36,6 +36,7 @@ const EVIDENCE_CLASS: &str = concat!(
 );
 const SIGNATURE_HASH_DOMAIN: &[u8] = b"eew-exp0015-normalized-header-profile-v1\0";
 const RECORD_ROWS_HASH_DOMAIN: &[u8] = b"eew-exp0015-header-profile-record-rows-v1\0";
+const FAILURE_ROWS_HASH_DOMAIN: &[u8] = b"eew-exp0015-header-profile-failure-rows-v1\0";
 const OBJECT_SUMMARIES_HASH_DOMAIN: &[u8] = b"eew-exp0015-header-profile-object-summaries-v1\0";
 const INVENTORY_SUMMARY_HASH_DOMAIN: &[u8] = b"eew-exp0015-header-profile-inventory-v1\0";
 const MAX_OUTPUT_BYTES: usize = 16 * 1_048_576;
@@ -446,8 +447,11 @@ struct InventoryCore {
     records_assigned_exactly_once: bool,
     retained_failures: Vec<InventoryFailure>,
     unretained_failure_count: u64,
+    failures_sha256: String,
     verdict: &'static str,
     claim_limits: ClaimLimits,
+    #[serde(skip)]
+    failure_rows_hash_state: StreamingDomainHash,
 }
 
 #[derive(Debug, Serialize)]
@@ -457,6 +461,7 @@ struct InventoryDocument {
     deterministic_summary_sha256: String,
 }
 
+#[derive(Clone, Debug)]
 struct StreamingDomainHash {
     hasher: Sha256,
 }
@@ -476,8 +481,8 @@ impl StreamingDomainHash {
         Ok(())
     }
 
-    fn finish(self) -> String {
-        ContentHash::from_bytes(self.hasher.finalize().into()).to_hex()
+    fn finish(&self) -> String {
+        ContentHash::from_bytes(self.hasher.clone().finalize().into()).to_hex()
     }
 }
 
@@ -492,6 +497,7 @@ struct InventoryBuilder {
     signature_records_omitted_due_to_limit: u64,
     retained_failures: Vec<InventoryFailure>,
     total_failures: u64,
+    failure_rows_hash: StreamingDomainHash,
 }
 
 impl InventoryBuilder {
@@ -507,6 +513,7 @@ impl InventoryBuilder {
             signature_records_omitted_due_to_limit: 0,
             retained_failures: Vec::new(),
             total_failures: 0,
+            failure_rows_hash: StreamingDomainHash::new(FAILURE_ROWS_HASH_DOMAIN),
         }
     }
 
@@ -519,8 +526,9 @@ impl InventoryBuilder {
         let mut offset = 0_usize;
         let mut records_inspected = 0_u64;
         let mut records_assigned = 0_u64;
-        let mut first_start = None;
-        let mut last_end = None;
+        let mut first_start: Option<i64> = None;
+        let mut last_end: Option<i64> = None;
+        let mut previous_start: Option<i64> = None;
         let mut signature_counts = BTreeMap::new();
         let mut omitted_signature_records = 0_u64;
         let mut failures = 0_u64;
@@ -588,6 +596,24 @@ impl InventoryBuilder {
                 offset = checked_add_usize(offset, record_bytes.len(), "record offset")?;
                 continue;
             }
+            let record_start = inspection.start_time_utc.unix_nanos();
+            if previous_start.is_some_and(|previous| record_start <= previous) {
+                self.retain_failure(
+                    InventoryFailure {
+                        station_id: Some(descriptor.station_id.clone()),
+                        interval_id: Some(descriptor.interval_id.clone()),
+                        fdsn: Some(descriptor.fdsn.clone()),
+                        object_sha256: Some(descriptor.object_sha256.clone()),
+                        archive_record_ordinal: Some(ordinal),
+                        record_sha256: Some(inspection.raw_sha256.to_hex()),
+                        reason: "record_start_not_strictly_increasing",
+                    },
+                    &mut failures,
+                )?;
+                offset = checked_add_usize(offset, record_bytes.len(), "record offset")?;
+                continue;
+            }
+            previous_start = Some(record_start);
             let normalized = NormalizedHeaderFields::from_inspection(&inspection);
             let signature_id = domain_hash(SIGNATURE_HASH_DOMAIN, &normalized)?;
             let row = serde_json::json!([
@@ -608,8 +634,9 @@ impl InventoryBuilder {
             object_rows_hash.update(&row)?;
             self.records_assigned = checked_add(self.records_assigned, 1, "assigned record count")?;
             records_assigned = checked_add(records_assigned, 1, "assigned object record count")?;
-            first_start.get_or_insert(inspection.start_time_utc.unix_nanos());
-            last_end = Some(inspection.expected_next_sample_time_utc.unix_nanos());
+            first_start = Some(first_start.map_or(record_start, |value| value.min(record_start)));
+            let record_end = inspection.expected_next_sample_time_utc.unix_nanos();
+            last_end = Some(last_end.map_or(record_end, |value| value.max(record_end)));
             if let Some(signature) = self.signatures.get_mut(&signature_id) {
                 if signature.normalized_header_fields != normalized {
                     return Err("EXP-0015 normalized profile hash collision".into());
@@ -692,6 +719,7 @@ impl InventoryBuilder {
         failure: InventoryFailure,
         object_failures: &mut u64,
     ) -> Result<(), Box<dyn Error>> {
+        self.failure_rows_hash.update(&failure)?;
         self.total_failures = checked_add(self.total_failures, 1, "inventory failure count")?;
         *object_failures = checked_add(*object_failures, 1, "object failure count")?;
         if self.retained_failures.len() < MAX_RETAINED_FAILURES {
@@ -745,6 +773,7 @@ impl InventoryBuilder {
             .map(|(signature_id, value)| value.finish(signature_id))
             .collect();
         let retained_failure_count = u64::try_from(self.retained_failures.len())?;
+        let failures_sha256 = self.failure_rows_hash.finish();
         Ok(InventoryCore {
             schema_version: OUTPUT_SCHEMA,
             inventory_identity: INVENTORY_IDENTITY,
@@ -774,6 +803,7 @@ impl InventoryBuilder {
             records_assigned_exactly_once: assigned_exactly_once,
             retained_failures: self.retained_failures,
             unretained_failure_count: self.total_failures.saturating_sub(retained_failure_count),
+            failures_sha256,
             verdict,
             claim_limits: ClaimLimits {
                 raw_record_bytes_emitted: false,
@@ -790,6 +820,7 @@ impl InventoryBuilder {
                 warning_capability: false,
                 operational_qualification: false,
             },
+            failure_rows_hash_state: self.failure_rows_hash,
         })
     }
 }
@@ -928,6 +959,8 @@ fn encode_bounded(
         record_sha256: None,
         reason: "complete_profile_inventory_exceeded_output_cap",
     };
+    core.failure_rows_hash_state.update(&failure)?;
+    core.failures_sha256 = core.failure_rows_hash_state.finish();
     if core.retained_failures.len() < MAX_RETAINED_FAILURES {
         core.retained_failures.push(failure);
     } else {
@@ -1034,6 +1067,15 @@ mod tests {
         encoding: EncodingFormat,
         flags: Option<(u8, u8)>,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
+        record_at(station, encoding, flags, 0)
+    }
+
+    fn record_at(
+        station: &str,
+        encoding: EncodingFormat,
+        flags: Option<(u8, u8)>,
+        second: u8,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut record = MseedRecord::new()
             .with_nslc("CI", station, "", "HNZ")
             .with_start_time(NanoTime {
@@ -1041,7 +1083,7 @@ mod tests {
                 day: 10,
                 hour: 0,
                 minute: 0,
-                second: 0,
+                second,
                 nanosecond: 0,
             })
             .with_sample_rate(100.0)
@@ -1104,6 +1146,29 @@ mod tests {
             "2".repeat(64),
             REGISTRATION_SHA256.to_owned(),
         )
+    }
+
+    fn profile_signature(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
+        let inspection = inspect_miniseed_profile(bytes, MiniSeedLimits::default())?;
+        domain_hash(
+            SIGNATURE_HASH_DOMAIN,
+            &NormalizedHeaderFields::from_inspection(&inspection),
+        )
+    }
+
+    fn assert_signature_changes_or_inspection_rejects(
+        baseline_signature: &str,
+        bytes: &[u8],
+        mutation: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        if let Ok(inspection) = inspect_miniseed_profile(bytes, MiniSeedLimits::default()) {
+            let changed = domain_hash(
+                SIGNATURE_HASH_DOMAIN,
+                &NormalizedHeaderFields::from_inspection(&inspection),
+            )?;
+            assert_ne!(changed, baseline_signature, "mutation {mutation}");
+        }
+        Ok(())
     }
 
     fn exact_scope_configuration() -> EventRichConfiguration {
@@ -1202,7 +1267,7 @@ mod tests {
     fn all_records_are_canonicalized_and_assigned_without_sample_decode()
     -> Result<(), Box<dyn Error>> {
         let first = record("AAA", EncodingFormat::Int16, None)?;
-        let mut second = record("AAA", EncodingFormat::Int16, Some((0x01, 0x30)))?;
+        let mut second = record_at("AAA", EncodingFormat::Int16, Some((0x01, 0x30)), 2)?;
         let third = record("BBB", EncodingFormat::Steim2, None)?;
         let mut first_object = first;
         first_object.append(&mut second);
@@ -1285,10 +1350,127 @@ mod tests {
     }
 
     #[test]
+    fn registered_header_mutations_change_signature_or_fail_inspection()
+    -> Result<(), Box<dyn Error>> {
+        let baseline = record("AAA", EncodingFormat::Int16, None)?;
+        let baseline_signature = profile_signature(&baseline)?;
+        let single_byte_mutations = [
+            ("data_quality_indicator", 6, b'R'),
+            ("activity_flags", 36, 0x01),
+            ("io_clock_flags", 37, 0x30),
+            ("data_quality_flags", 38, 0x01),
+            ("blockette_count", 39, 0x01),
+            ("encoding", 52, 0x03),
+            ("word_order", 53, 0x00),
+            ("record_length_exponent", 54, 0x0a),
+            ("blockette_1000_reserved", 55, 0x01),
+            ("blockette_1001_microsecond_correction", 61, 0x01),
+            ("blockette_1001_reserved", 62, 0x01),
+        ];
+        for (name, offset, value) in single_byte_mutations {
+            let mut changed = baseline.clone();
+            changed[offset] = value;
+            assert_signature_changes_or_inspection_rejects(&baseline_signature, &changed, name)?;
+        }
+        let multi_byte_mutations = [
+            ("sample_rate_factor", 32, 50_i16.to_be_bytes()),
+            ("sample_rate_multiplier", 34, 2_i16.to_be_bytes()),
+            ("data_offset", 44, 72_u16.to_be_bytes()),
+            ("first_blockette_offset", 46, 56_u16.to_be_bytes()),
+            ("blockette_type", 56, 1000_u16.to_be_bytes()),
+        ];
+        for (name, offset, value) in multi_byte_mutations {
+            let mut changed = baseline.clone();
+            changed[offset..offset + 2].copy_from_slice(&value);
+            assert_signature_changes_or_inspection_rejects(&baseline_signature, &changed, name)?;
+        }
+        let mut correction = baseline;
+        correction[40..44].copy_from_slice(&1_i32.to_be_bytes());
+        assert_signature_changes_or_inspection_rejects(
+            &baseline_signature,
+            &correction,
+            "time_correction",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn omission_duplication_reordering_and_signature_reassignment_fail_closed()
+    -> Result<(), Box<dyn Error>> {
+        let omission = build_test_core(
+            vec![
+                (
+                    descriptor(0, 0, "AAA", "CI.AAA.--.HNZ", 'a'),
+                    record("AAA", EncodingFormat::Int16, None)?,
+                ),
+                (
+                    descriptor(1, 0, "BBB", "CI.BBB.--.HNZ", 'b'),
+                    record("BBB", EncodingFormat::Int16, None)?,
+                ),
+            ],
+            test_spec(3, 8),
+        )?;
+        assert_eq!(omission.verdict, "insufficient_evidence");
+
+        for records in [
+            [
+                record("AAA", EncodingFormat::Int16, None)?,
+                record("AAA", EncodingFormat::Int16, None)?,
+            ]
+            .concat(),
+            [
+                record_at("AAA", EncodingFormat::Int16, None, 2)?,
+                record("AAA", EncodingFormat::Int16, None)?,
+            ]
+            .concat(),
+        ] {
+            let core = build_test_core(
+                vec![
+                    (descriptor(0, 0, "AAA", "CI.AAA.--.HNZ", 'a'), records),
+                    (
+                        descriptor(1, 0, "BBB", "CI.BBB.--.HNZ", 'b'),
+                        record("BBB", EncodingFormat::Int16, None)?,
+                    ),
+                ],
+                test_spec(3, 8),
+            )?;
+            assert_eq!(core.verdict, "insufficient_evidence");
+            assert!(!core.records_assigned_exactly_once);
+            assert!(
+                core.retained_failures
+                    .iter()
+                    .any(|failure| failure.reason == "record_start_not_strictly_increasing")
+            );
+        }
+
+        let bytes = record("AAA", EncodingFormat::Int16, None)?;
+        let inspection = inspect_miniseed_profile(&bytes, MiniSeedLimits::default())?;
+        let normalized = NormalizedHeaderFields::from_inspection(&inspection);
+        let signature_id = domain_hash(SIGNATURE_HASH_DOMAIN, &normalized)?;
+        let mut reassigned = normalized;
+        reassigned.activity_flags ^= 0x01;
+        let mut builder = InventoryBuilder::new(InventorySpec {
+            expected_objects: 1,
+            expected_records: 1,
+            expected_stream_records: BTreeMap::from([("CI.AAA.--.HNZ".to_owned(), 1)]),
+            maximum_signatures: 8,
+            maximum_output_bytes: MAX_OUTPUT_BYTES,
+        });
+        builder
+            .signatures
+            .insert(signature_id, SignatureAccumulator::new(reassigned));
+        let error = builder
+            .inspect_object(&descriptor(0, 0, "AAA", "CI.AAA.--.HNZ", 'a'), &bytes)
+            .expect_err("signature reassignment must fail closed");
+        assert!(error.to_string().contains("hash collision"));
+        Ok(())
+    }
+
+    #[test]
     fn sample_count_and_timing_quality_are_bounded_profile_distributions()
     -> Result<(), Box<dyn Error>> {
         let first = record("AAA", EncodingFormat::Int16, None)?;
-        let mut second = first.clone();
+        let mut second = record_at("AAA", EncodingFormat::Int16, None, 2)?;
         second[30..32].copy_from_slice(&100_u16.to_be_bytes());
         second[60] = 90;
         let core = build_test_core(
@@ -1324,7 +1506,7 @@ mod tests {
                     descriptor(0, 0, "AAA", "CI.AAA.--.HNZ", 'a'),
                     [
                         record("AAA", EncodingFormat::Int16, None)?,
-                        record("AAA", EncodingFormat::Steim2, None)?,
+                        record_at("AAA", EncodingFormat::Steim2, None, 2)?,
                     ]
                     .concat(),
                 ),
@@ -1363,7 +1545,79 @@ mod tests {
         )?;
         assert_eq!(malformed.verdict, "insufficient_evidence");
         assert!(!malformed.retained_failures.is_empty());
+        assert_ne!(
+            malformed.failures_sha256,
+            StreamingDomainHash::new(FAILURE_ROWS_HASH_DOMAIN).finish()
+        );
         assert_eq!(malformed.claim_limits.sample_decoder_invocations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn every_failure_is_hashed_even_after_the_retention_cap() -> Result<(), Box<dyn Error>> {
+        let build_duplicates = |count: usize| -> Result<InventoryCore, Box<dyn Error>> {
+            let records = (0..count)
+                .map(|_| record("AAA", EncodingFormat::Int16, None))
+                .collect::<Result<Vec<_>, _>>()?
+                .concat();
+            build_test_core(
+                vec![(descriptor(0, 0, "AAA", "CI.AAA.--.HNZ", 'a'), records)],
+                InventorySpec {
+                    expected_objects: 1,
+                    expected_records: u64::try_from(count)?,
+                    expected_stream_records: BTreeMap::from([(
+                        "CI.AAA.--.HNZ".to_owned(),
+                        u64::try_from(count)?,
+                    )]),
+                    maximum_signatures: 8,
+                    maximum_output_bytes: MAX_OUTPUT_BYTES,
+                },
+            )
+        };
+        let seventeen_failures = build_duplicates(MAX_RETAINED_FAILURES + 2)?;
+        let eighteen_failures = build_duplicates(MAX_RETAINED_FAILURES + 3)?;
+        assert_eq!(
+            seventeen_failures.retained_failures.len(),
+            MAX_RETAINED_FAILURES
+        );
+        assert_eq!(seventeen_failures.unretained_failure_count, 1);
+        assert_eq!(eighteen_failures.unretained_failure_count, 2);
+        assert_ne!(
+            seventeen_failures.failures_sha256,
+            eighteen_failures.failures_sha256
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_encoding_is_identical_and_forbidden_read_paths_are_absent()
+    -> Result<(), Box<dyn Error>> {
+        let core = build_test_core(
+            vec![
+                (
+                    descriptor(0, 0, "AAA", "CI.AAA.--.HNZ", 'a'),
+                    record("AAA", EncodingFormat::Int16, None)?,
+                ),
+                (
+                    descriptor(1, 0, "BBB", "CI.BBB.--.HNZ", 'b'),
+                    record("BBB", EncodingFormat::Steim2, None)?,
+                ),
+            ],
+            test_spec(2, 8),
+        )?;
+        assert_eq!(encode_core(&core)?, encode_core(&core)?);
+        let source = include_str!("observed_profile_inventory.rs");
+        for forbidden_call in [
+            ["admit_", "miniseed("].concat(),
+            ["decode_", "miniseed("].concat(),
+            ["read_", "stationxml("].concat(),
+            ["load_", "catalog("].concat(),
+        ] {
+            assert!(!source.contains(&forbidden_call), "{forbidden_call}");
+        }
+        assert_eq!(core.claim_limits.sample_decoder_invocations, 0);
+        assert_eq!(core.claim_limits.stationxml_reads, 0);
+        assert_eq!(core.claim_limits.catalog_reads, 0);
         Ok(())
     }
 
@@ -1375,7 +1629,7 @@ mod tests {
                     descriptor(0, 0, "AAA", "CI.AAA.--.HNZ", 'a'),
                     [
                         record("AAA", EncodingFormat::Int16, None)?,
-                        record("AAA", EncodingFormat::Int16, None)?,
+                        record_at("AAA", EncodingFormat::Int16, None, 2)?,
                     ]
                     .concat(),
                 ),
