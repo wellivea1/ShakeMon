@@ -138,6 +138,15 @@
 //!   <private-object-root> <private-acquisition-receipt> \
 //!   <run-configuration-json> <run-configuration-sha256> \
 //!   <exp0015-registration-sha256>
+//!   event-rich-exp0017-observed-profile-preflight \
+//!   <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <exp0017-registration-sha256>
+//!   event-rich-exp0017-observed-profile-qualified-admitted-sample-plan \
+//!   <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <profile-preflight-json> <profile-preflight-sha256> \
+//!   <exp0017-registration-sha256>
 //! ```
 //!
 //! Its one atomic artifact is profile-discovery evidence only. It cannot
@@ -407,6 +416,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0015-observed-miniseed-header-profile-inventory") => {
             event_rich::export_exp0015_observed_profile_inventory(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0017-observed-profile-preflight") => {
+            event_rich::export_exp0017_profile_preflight(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0017-observed-profile-qualified-admitted-sample-plan") => {
+            event_rich::export_exp0017_value_free_plan(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

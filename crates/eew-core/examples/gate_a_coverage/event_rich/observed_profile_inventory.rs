@@ -134,6 +134,15 @@ impl NormalizedHeaderFields {
     }
 }
 
+pub(super) fn normalized_signature_id(
+    inspection: &MiniSeedProfileInspection,
+) -> Result<String, Box<dyn Error>> {
+    domain_hash(
+        SIGNATURE_HASH_DOMAIN,
+        &NormalizedHeaderFields::from_inspection(inspection),
+    )
+}
+
 const fn encoding_code(value: MiniSeedEncoding) -> u8 {
     match value {
         MiniSeedEncoding::Int16 => 1,
@@ -615,7 +624,7 @@ impl InventoryBuilder {
             }
             previous_start = Some(record_start);
             let normalized = NormalizedHeaderFields::from_inspection(&inspection);
-            let signature_id = domain_hash(SIGNATURE_HASH_DOMAIN, &normalized)?;
+            let signature_id = normalized_signature_id(&inspection)?;
             let row = serde_json::json!([
                 descriptor.station_id,
                 descriptor.interval_id,

@@ -9,6 +9,8 @@
 mod native_passband;
 #[path = "event_rich/observed_profile_inventory.rs"]
 mod observed_profile_inventory;
+#[path = "event_rich/observed_profile_qualified_reference.rs"]
+mod observed_profile_qualified_reference;
 #[path = "event_rich/public_typed_fixture.rs"]
 mod public_typed_fixture;
 #[path = "event_rich/qualified_admitted_reference.rs"]
@@ -134,6 +136,18 @@ pub(super) fn export_exp0015_observed_profile_inventory(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     observed_profile_inventory::export(arguments)
+}
+
+pub(super) fn export_exp0017_profile_preflight(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    observed_profile_qualified_reference::export_profile_preflight(arguments)
+}
+
+pub(super) fn export_exp0017_value_free_plan(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    observed_profile_qualified_reference::export_plan(arguments)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
