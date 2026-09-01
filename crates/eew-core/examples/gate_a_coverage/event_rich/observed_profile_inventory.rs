@@ -16,6 +16,7 @@ use eew_domain::ContentHash;
 use eew_ingest::{
     MINISEED_PROFILE_INSPECTION_IDENTITY, MiniSeedByteOrder, MiniSeedEncoding, MiniSeedLimits,
     MiniSeedProfileInspection, MiniSeedVersion, inspect_miniseed_profile,
+    normalized_miniseed_header_profile_sha256,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -34,6 +35,7 @@ const EVIDENCE_CLASS: &str = concat!(
     "registered_historical_corpus_identity_and_header_profile_inventory_",
     "without_sample_decode_or_latency_claim"
 );
+#[cfg(test)]
 const SIGNATURE_HASH_DOMAIN: &[u8] = b"eew-exp0015-normalized-header-profile-v1\0";
 const RECORD_ROWS_HASH_DOMAIN: &[u8] = b"eew-exp0015-header-profile-record-rows-v1\0";
 const FAILURE_ROWS_HASH_DOMAIN: &[u8] = b"eew-exp0015-header-profile-failure-rows-v1\0";
@@ -137,10 +139,7 @@ impl NormalizedHeaderFields {
 pub(super) fn normalized_signature_id(
     inspection: &MiniSeedProfileInspection,
 ) -> Result<String, Box<dyn Error>> {
-    domain_hash(
-        SIGNATURE_HASH_DOMAIN,
-        &NormalizedHeaderFields::from_inspection(inspection),
-    )
+    Ok(normalized_miniseed_header_profile_sha256(inspection)?.to_hex())
 }
 
 const fn encoding_code(value: MiniSeedEncoding) -> u8 {

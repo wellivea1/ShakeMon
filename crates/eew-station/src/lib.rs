@@ -35,6 +35,14 @@
 //! neither is an event.
 
 pub mod envelope;
+mod qualified_count;
+
+pub use qualified_count::{
+    QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY, QualifiedCountFrameOutcome,
+    QualifiedCountStationError, QualifiedCountStationProcessor,
+    QualifiedCountStationProcessorConfig, QualifiedCountStationProcessorStatistics,
+    QualifiedCountStationResetReason,
+};
 
 use std::collections::BTreeMap;
 

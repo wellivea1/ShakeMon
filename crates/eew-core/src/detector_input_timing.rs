@@ -82,54 +82,74 @@ impl DetectorInputFrameSummary {
     pub fn timing_breakdown(
         &self,
     ) -> Result<DetectorInputTimingBreakdown, DetectorInputTimingError> {
-        let first_observed_nanos = self.first_observed_at_monotonic.nanos();
-        let processing_started_nanos = self.processing_started_at_monotonic.nanos();
-        let processing_completed_nanos = self.processing_completed_at_monotonic.nanos();
-
-        let pre_processing_wait_nanos = processing_started_nanos
-            .checked_sub(first_observed_nanos)
-            .ok_or(
-                DetectorInputTimingError::ProcessingStartedBeforeFirstObservation {
-                    first_observed_nanos,
-                    processing_started_nanos,
-                },
-            )?;
-        let derived_processing_duration_nanos = processing_completed_nanos
-            .checked_sub(processing_started_nanos)
-            .ok_or(DetectorInputTimingError::ProcessingCompletedBeforeStart {
-                processing_started_nanos,
-                processing_completed_nanos,
-            })?;
-        if derived_processing_duration_nanos != self.processing_duration_nanos {
-            return Err(DetectorInputTimingError::ProcessingDurationMismatch {
-                recorded_nanos: self.processing_duration_nanos,
-                derived_nanos: derived_processing_duration_nanos,
-            });
-        }
-
-        let arrival_to_output_nanos = pre_processing_wait_nanos
-            .checked_add(derived_processing_duration_nanos)
-            .ok_or(DetectorInputTimingError::Overflow)?;
-        if arrival_to_output_nanos != self.observation_wait_nanos {
-            return Err(DetectorInputTimingError::ArrivalToOutputMismatch {
-                recorded_nanos: self.observation_wait_nanos,
-                derived_nanos: arrival_to_output_nanos,
-            });
-        }
-
-        Ok(DetectorInputTimingBreakdown {
-            schema_version: "eew.detector-input-timing-breakdown/1",
-            method_identity: DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY,
-            first_observed_at_monotonic: self.first_observed_at_monotonic,
-            processing_started_at_monotonic: self.processing_started_at_monotonic,
-            processing_completed_at_monotonic: self.processing_completed_at_monotonic,
-            processing_started_at_utc: self.processing_started_at_utc,
-            processing_completed_at_utc: self.processing_completed_at_utc,
-            pre_processing_wait_nanos,
-            processing_duration_nanos: derived_processing_duration_nanos,
-            arrival_to_output_nanos,
-        })
+        timing_breakdown_from_boundaries(
+            self.first_observed_at_monotonic,
+            self.processing_started_at_monotonic,
+            self.processing_completed_at_monotonic,
+            self.processing_started_at_utc,
+            self.processing_completed_at_utc,
+            self.processing_duration_nanos,
+            self.observation_wait_nanos,
+        )
     }
+}
+
+pub(crate) fn timing_breakdown_from_boundaries(
+    first_observed_at_monotonic: MonotonicTimestamp,
+    processing_started_at_monotonic: MonotonicTimestamp,
+    processing_completed_at_monotonic: MonotonicTimestamp,
+    processing_started_at_utc: UtcTimestamp,
+    processing_completed_at_utc: UtcTimestamp,
+    processing_duration_nanos: u64,
+    observation_wait_nanos: u64,
+) -> Result<DetectorInputTimingBreakdown, DetectorInputTimingError> {
+    let first_observed_nanos = first_observed_at_monotonic.nanos();
+    let processing_started_nanos = processing_started_at_monotonic.nanos();
+    let processing_completed_nanos = processing_completed_at_monotonic.nanos();
+
+    let pre_processing_wait_nanos = processing_started_nanos
+        .checked_sub(first_observed_nanos)
+        .ok_or(
+            DetectorInputTimingError::ProcessingStartedBeforeFirstObservation {
+                first_observed_nanos,
+                processing_started_nanos,
+            },
+        )?;
+    let derived_processing_duration_nanos = processing_completed_nanos
+        .checked_sub(processing_started_nanos)
+        .ok_or(DetectorInputTimingError::ProcessingCompletedBeforeStart {
+            processing_started_nanos,
+            processing_completed_nanos,
+        })?;
+    if derived_processing_duration_nanos != processing_duration_nanos {
+        return Err(DetectorInputTimingError::ProcessingDurationMismatch {
+            recorded_nanos: processing_duration_nanos,
+            derived_nanos: derived_processing_duration_nanos,
+        });
+    }
+
+    let arrival_to_output_nanos = pre_processing_wait_nanos
+        .checked_add(derived_processing_duration_nanos)
+        .ok_or(DetectorInputTimingError::Overflow)?;
+    if arrival_to_output_nanos != observation_wait_nanos {
+        return Err(DetectorInputTimingError::ArrivalToOutputMismatch {
+            recorded_nanos: observation_wait_nanos,
+            derived_nanos: arrival_to_output_nanos,
+        });
+    }
+
+    Ok(DetectorInputTimingBreakdown {
+        schema_version: "eew.detector-input-timing-breakdown/1",
+        method_identity: DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY,
+        first_observed_at_monotonic,
+        processing_started_at_monotonic,
+        processing_completed_at_monotonic,
+        processing_started_at_utc,
+        processing_completed_at_utc,
+        pre_processing_wait_nanos,
+        processing_duration_nanos: derived_processing_duration_nanos,
+        arrival_to_output_nanos,
+    })
 }
 
 impl DetectorInputFrame {

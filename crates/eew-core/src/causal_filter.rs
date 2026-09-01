@@ -594,7 +594,7 @@ impl SectionState {
 }
 
 #[derive(Clone, Debug)]
-struct StreamFilterState {
+pub(crate) struct StreamFilterState {
     design: CausalPassbandDesign,
     high_pass: SectionState,
     low_pass: SectionState,
@@ -602,13 +602,53 @@ struct StreamFilterState {
 }
 
 impl StreamFilterState {
-    fn new(design: CausalPassbandDesign) -> Self {
+    pub(crate) fn new(design: CausalPassbandDesign) -> Self {
         Self {
             design,
             high_pass: SectionState::default(),
             low_pass: SectionState::default(),
             processed_samples: 0,
         }
+    }
+
+    pub(crate) const fn design(&self) -> CausalPassbandDesign {
+        self.design
+    }
+
+    pub(crate) const fn processed_samples(&self) -> usize {
+        self.processed_samples
+    }
+
+    /// Runs the exact registered two-section recurrence over one causal
+    /// interval. Callers own rollback of this state when a larger product
+    /// operation fails after invoking it.
+    pub(crate) fn process(&mut self, values: &[f64]) -> Result<Vec<f64>, CausalPassbandError> {
+        let mut output = Vec::with_capacity(values.len());
+        for (sample_index, input) in values.iter().copied().enumerate() {
+            if !input.is_finite() {
+                return Err(CausalPassbandError::NonFiniteInput { sample_index });
+            }
+            let high = self.high_pass.run(self.design.high_pass, input);
+            if !high.is_finite() {
+                return Err(CausalPassbandError::NonFiniteOutput {
+                    stage: "high_pass",
+                    sample_index,
+                });
+            }
+            let filtered = self.low_pass.run(self.design.low_pass, high);
+            if !filtered.is_finite() {
+                return Err(CausalPassbandError::NonFiniteOutput {
+                    stage: "low_pass",
+                    sample_index,
+                });
+            }
+            output.push(filtered);
+        }
+        self.processed_samples = self
+            .processed_samples
+            .checked_add(values.len())
+            .ok_or(CausalPassbandError::SampleArithmeticOverflow)?;
+        Ok(output)
     }
 }
 
@@ -1009,33 +1049,9 @@ impl CausalPassbandAnalyzer {
         if state.design != design {
             return Err(CausalPassbandError::WindowSummaryMismatch);
         }
-        let samples_before_record = state.processed_samples;
-        let mut output = Vec::with_capacity(sample_count);
-        for (sample_index, input) in values.iter().copied().enumerate() {
-            if !input.is_finite() {
-                return Err(CausalPassbandError::NonFiniteInput { sample_index });
-            }
-            let high = state.high_pass.run(design.high_pass, input);
-            if !high.is_finite() {
-                return Err(CausalPassbandError::NonFiniteOutput {
-                    stage: "high_pass",
-                    sample_index,
-                });
-            }
-            let filtered = state.low_pass.run(design.low_pass, high);
-            if !filtered.is_finite() {
-                return Err(CausalPassbandError::NonFiniteOutput {
-                    stage: "low_pass",
-                    sample_index,
-                });
-            }
-            output.push(filtered);
-        }
-        state.processed_samples = state
-            .processed_samples
-            .checked_add(sample_count)
-            .ok_or(CausalPassbandError::SampleArithmeticOverflow)?;
-        let samples_after_record = state.processed_samples;
+        let samples_before_record = state.processed_samples();
+        let output = state.process(values)?;
+        let samples_after_record = state.processed_samples();
         let required_warmup_samples =
             duration_samples(self.config.warmup_duration_nanos, sample_rate_hz)?;
         let valid_from_sample_index =
@@ -1310,7 +1326,7 @@ fn reset_reason_order(reason: &PassbandResetReason) -> u8 {
     }
 }
 
-fn duration_samples(
+pub(crate) fn duration_samples(
     duration_nanos: u64,
     sample_rate_hz: f64,
 ) -> Result<usize, CausalPassbandError> {
@@ -1323,7 +1339,7 @@ fn duration_samples(
         .map_err(|_| CausalPassbandError::TimeArithmeticOverflow)
 }
 
-fn valid_from_sample_index(
+pub(crate) fn valid_from_sample_index(
     required_warmup_samples: usize,
     samples_before_record: usize,
     record_samples: usize,
