@@ -9,6 +9,7 @@ candidate-value sidecar.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
 import shutil
@@ -53,6 +54,8 @@ ADMITTED_HASH_DOMAIN: Final = (
 CANDIDATE_HASH_DOMAIN: Final = (
     b"eew-exp0017-observed-profile-qualified-admitted-sample-candidate-values-v1\0"
 )
+SERIALIZED_SUMMARY_FIELD_PREFIX: Final = b',"deterministic_summary_sha256":"'
+SERIALIZED_SUMMARY_SUFFIX: Final = b'"}\n'
 ADMITTED_SCHEMA: Final = (
     "eew.exp0017-observed-profile-qualified-admitted-integer-reference-input/1"
 )
@@ -716,6 +719,7 @@ def _validate_sidecar(
     profile_preflight_sha256: str,
     plan_sha256: str,
     plan: JsonObject,
+    serialized_artifact: bytes | None = None,
 ) -> None:
     common = {
         "schema_version",
@@ -797,11 +801,49 @@ def _validate_sidecar(
             "reference_input_present",
         )
     )
-    core = {key: artifact[key] for key in core_order}
     domain = ADMITTED_HASH_DOMAIN if admitted else CANDIDATE_HASH_DOMAIN
-    if artifact.get("deterministic_summary_sha256") != base._rust_ordered_domain_hash(
-        domain, core
+    if serialized_artifact is None:
+        core = {key: artifact[key] for key in core_order}
+        if artifact.get(
+            "deterministic_summary_sha256"
+        ) != base._rust_ordered_domain_hash(domain, core):
+            raise NativePassbandError(f"{label} summary hash disagrees")
+    else:
+        _validate_serialized_sidecar_summary(
+            serialized_artifact,
+            domain,
+            artifact.get("deterministic_summary_sha256"),
+            label,
+        )
+
+
+def _validate_serialized_sidecar_summary(
+    serialized: bytes, domain: bytes, parsed_summary: object, label: str
+) -> None:
+    """Verify the Rust flattened-core hash without reserializing float values."""
+    if (
+        not serialized.startswith(b"{")
+        or not serialized.endswith(SERIALIZED_SUMMARY_SUFFIX)
+        or serialized.count(SERIALIZED_SUMMARY_FIELD_PREFIX) != 1
     ):
+        raise NativePassbandError(f"{label} serialized summary envelope changed")
+    marker = serialized.index(SERIALIZED_SUMMARY_FIELD_PREFIX)
+    summary_start = marker + len(SERIALIZED_SUMMARY_FIELD_PREFIX)
+    embedded_bytes = serialized[summary_start : -len(SERIALIZED_SUMMARY_SUFFIX)]
+    try:
+        embedded = embedded_bytes.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise NativePassbandError(f"{label} serialized summary is not ASCII") from error
+    if (
+        not isinstance(parsed_summary, str)
+        or embedded != parsed_summary
+        or len(embedded) != 64
+        or any(character not in "0123456789abcdef" for character in embedded)
+    ):
+        raise NativePassbandError(f"{label} serialized summary field disagrees")
+    serialized_core = serialized[:marker] + b"}"
+    observed = hashlib.sha256(domain + serialized_core).hexdigest()
+    if embedded != observed:
         raise NativePassbandError(f"{label} summary hash disagrees")
 
 
@@ -1131,10 +1173,14 @@ def evaluate_run(args: argparse.Namespace) -> JsonObject:
         plan=plan,
     )
     production_directory = manifest_path.parent
+    admitted_path = production_directory / "admitted-integers.json"
     admitted, admitted_sha256, admitted_bytes = base._read_exp0014_sidecar(
-        production_directory / "admitted-integers.json",
+        admitted_path,
         descriptors["admitted-integers.json"],
         "EXP-0017 admitted integers",
+    )
+    admitted_serialized = legacy._read_bound_file(
+        admitted_path, admitted_sha256, "EXP-0017 admitted integers"
     )
     _validate_sidecar(
         admitted,
@@ -1143,7 +1189,9 @@ def evaluate_run(args: argparse.Namespace) -> JsonObject:
         profile_preflight_sha256=namespace.profile_preflight_sha256,
         plan_sha256=namespace.plan_sha256,
         plan=plan,
+        serialized_artifact=admitted_serialized,
     )
+    del admitted_serialized
     plan_rows = _reconstruct_and_validate_plan_rows(admitted, plan, configuration)
 
     # Only admitted integer values and independently parsed StationXML are used
@@ -1159,10 +1207,14 @@ def evaluate_run(args: argparse.Namespace) -> JsonObject:
         plan_rows_override=plan_rows,
     )
 
+    candidate_path = production_directory / "candidate-values.json"
     candidate, candidate_sha256, candidate_bytes = base._read_exp0014_sidecar(
-        production_directory / "candidate-values.json",
+        candidate_path,
         descriptors["candidate-values.json"],
         "EXP-0017 candidate values",
+    )
+    candidate_serialized = legacy._read_bound_file(
+        candidate_path, candidate_sha256, "EXP-0017 candidate values"
     )
     _validate_sidecar(
         candidate,
@@ -1171,7 +1223,9 @@ def evaluate_run(args: argparse.Namespace) -> JsonObject:
         profile_preflight_sha256=namespace.profile_preflight_sha256,
         plan_sha256=namespace.plan_sha256,
         plan=plan,
+        serialized_artifact=candidate_serialized,
     )
+    del candidate_serialized
     combined_streams = base._combine_exp0014_streams(admitted, candidate)
     interval_bounds = base._configured_interval_bounds(configuration)
     metrics: dict[str, JsonObject] = {}
