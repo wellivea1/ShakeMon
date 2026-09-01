@@ -127,6 +127,22 @@
 //! This command inspects only immutable identities and strictly bounded
 //! miniSEED headers. It emits no sample amplitude and records
 //! `insufficient_evidence` for an unknown or unqualified profile.
+//!
+//! EXP-0015 inventories the exact observed normalized header profiles without
+//! decoding or interpreting a sample payload:
+//!
+//! ```text
+//! EEW_GATE_A_EXP0015_PROFILE_INVENTORY_PATH=/absolute/new/inventory.json \
+//! cargo run --locked --offline --release -p eew-core --example gate_a_coverage -- \
+//!   event-rich-exp0015-observed-miniseed-header-profile-inventory \
+//!   <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <exp0015-registration-sha256>
+//! ```
+//!
+//! Its one atomic artifact is profile-discovery evidence only. It cannot
+//! qualify a profile or establish DSP, detector, latency, warning, or
+//! operational behavior.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -388,6 +404,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0014-qualified-admitted-sample-export") => {
             event_rich::export_exp0014_qualified_admitted_samples(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0015-observed-miniseed-header-profile-inventory") => {
+            event_rich::export_exp0015_observed_profile_inventory(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

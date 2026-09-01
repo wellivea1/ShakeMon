@@ -7,6 +7,8 @@
 
 #[path = "event_rich/native_passband.rs"]
 mod native_passband;
+#[path = "event_rich/observed_profile_inventory.rs"]
+mod observed_profile_inventory;
 #[path = "event_rich/public_typed_fixture.rs"]
 mod public_typed_fixture;
 #[path = "event_rich/qualified_admitted_reference.rs"]
@@ -126,6 +128,12 @@ pub(super) fn export_exp0014_qualified_admitted_samples(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     native_passband::export_exp0014(arguments)
+}
+
+pub(super) fn export_exp0015_observed_profile_inventory(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    observed_profile_inventory::export(arguments)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
