@@ -109,6 +109,39 @@ def test_exp0017_registration_reader_rejects_predecessor_identity_reuse() -> Non
         evaluation._validate_registration(changed)
 
 
+def test_exp0017_sidecar_summary_uses_exact_rust_float_serialization() -> None:
+    core = b'{"candidate_values":[1e-7,-2.5e-12,3.0]}'
+    summary = hashlib.sha256(evaluation.CANDIDATE_HASH_DOMAIN + core).hexdigest()
+    artifact = (
+        core[:-1]
+        + evaluation.SERIALIZED_SUMMARY_FIELD_PREFIX
+        + summary.encode("ascii")
+        + evaluation.SERIALIZED_SUMMARY_SUFFIX
+    )
+    parsed = json.loads(artifact)
+
+    evaluation._validate_serialized_sidecar_summary(
+        artifact,
+        evaluation.CANDIDATE_HASH_DOMAIN,
+        parsed["deterministic_summary_sha256"],
+        "public scientific-notation candidate",
+    )
+    python_core = {"candidate_values": parsed["candidate_values"]}
+    assert (
+        base._rust_ordered_domain_hash(evaluation.CANDIDATE_HASH_DOMAIN, python_core)
+        != summary
+    )
+
+    rewritten = artifact.replace(b"1e-7", b"1e-07")
+    with pytest.raises(evaluation.NativePassbandError, match="summary hash disagrees"):
+        evaluation._validate_serialized_sidecar_summary(
+            rewritten,
+            evaluation.CANDIDATE_HASH_DOMAIN,
+            json.loads(rewritten)["deterministic_summary_sha256"],
+            "rewritten scientific-notation candidate",
+        )
+
+
 def _rewrite_steim2_records(source: bytes, *, station: str) -> bytes:
     if len(source) == 0 or len(source) % 512 != 0:
         raise AssertionError("public vertical fixture is not 512-byte recordized")
