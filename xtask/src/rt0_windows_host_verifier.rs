@@ -2196,6 +2196,7 @@ mod tests {
         Rt0WindowsSyncInventoryBackend, ValidatedRt0ReferenceHostProbeResult,
         prepare_rt0_windows_host_verification_registration,
     };
+    #[cfg(windows)]
     use tempfile::tempdir;
 
     use crate::rt0_control_fuzz::windows_host_baseline_fixture;
