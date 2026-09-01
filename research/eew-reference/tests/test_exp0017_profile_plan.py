@@ -1,4 +1,4 @@
-"""Public composition tests for the EXP-0017 value-free Rust commands."""
+"""Public composition tests for the EXP-0017/0018 value-free Rust commands."""
 
 from __future__ import annotations
 
@@ -34,11 +34,15 @@ from eew_reference import (
 from eew_reference import (
     exp0017_observed_profile_qualified_admitted_sample_review as review_aid,
 )
+from eew_reference import exp0018_qualified_count_domain_plan as count_plan
 from eew_reference import gate_a_native_passband as base
 from eew_reference import gate_a_stage_two as stage_two
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 REGISTRATION_SHA256 = "036c623dfbfcec54c08e061abf0d91327c70fc260f468216b8f01a356ec8bed2"
+EXP0018_REGISTRATION_SHA256 = (
+    "ba15e7a1306cdc84acd135bdfa719c0b33eb527b2c0d1ad2086f75eb0f3df664"
+)
 PROFILE_SCHEMA = (
     "eew.exp0017-observed-profile-qualified-admitted-sample-profile-preflight/1"
 )
@@ -215,7 +219,7 @@ def _rewrite_steim2_records(source: bytes, *, station: str) -> bytes:
     for offset in range(0, len(rewritten), 512):
         record = memoryview(rewritten)[offset : offset + 512]
         record[8:13] = station.ljust(5).encode("ascii")
-        if station == "AAA":
+        if station in {"AAA", "GSC"}:
             record[13:15] = b"  "
             record[15:18] = b"HNZ"
         else:
@@ -306,6 +310,130 @@ def exp0017_public_fixture(tmp_path_factory: pytest.TempPathFactory) -> Path:
     configuration["corpus"]["acquisition_receipt_sha256"] = _sha256(receipt_path)
     _write_json(configuration_path, configuration)
     return root
+
+
+@pytest.fixture(scope="session")
+def exp0018_public_fixture(
+    exp0017_public_fixture: Path, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Retarget the authored two-family fixture to exact GSC/PASC identities."""
+    root = tmp_path_factory.mktemp("exp0018-profile") / "bundle"
+    shutil.copytree(exp0017_public_fixture, root)
+    configuration_path = root / "configuration.json"
+    receipt_path = root / "receipt.json"
+    configuration = json.loads(configuration_path.read_text(encoding="utf-8"))
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt_by_key = {item["key"]: item for item in receipt["objects"]}
+    station_names = {"AAA": "GSC", "BBB": "PASC"}
+    for station in configuration["stations"]:
+        old_station = station["station_id"]
+        new_station = station_names[old_station]
+        station["station_id"] = new_station
+        station["group"] = station["group"].replace(old_station, new_station)
+        stationxml_key = station["stationxml_key"]
+        stationxml_path = root / "inputs" / stationxml_key
+        stationxml = stationxml_path.read_bytes().replace(
+            f'code="{old_station}"'.encode("ascii"),
+            f'code="{new_station}"'.encode("ascii"),
+        )
+        stationxml_path.write_bytes(stationxml)
+        stationxml_sha = _sha256(stationxml_path)
+        station["stationxml_sha256"] = stationxml_sha
+        receipt_by_key[stationxml_key]["content_sha256"] = stationxml_sha
+        receipt_by_key[stationxml_key]["received_size_bytes"] = len(stationxml)
+        for stream in station["streams"]:
+            stream["fdsn"] = stream["fdsn"].replace(old_station, new_station)
+            if stream["role"] != "vertical":
+                continue
+            for configured in stream["objects"]:
+                key = configured["key"]
+                path = root / "inputs" / key
+                rewritten = _rewrite_steim2_records(
+                    path.read_bytes(), station=new_station
+                )
+                path.write_bytes(rewritten)
+                digest = _sha256(path)
+                configured["content_sha256"] = digest
+                receipt_by_key[key]["content_sha256"] = digest
+                receipt_by_key[key]["received_size_bytes"] = len(rewritten)
+    for run in configuration["required_runs"]:
+        for old_station, new_station in station_names.items():
+            run["run_id"] = run["run_id"].replace(old_station, new_station)
+        run["station_order"] = [station_names[value] for value in run["station_order"]]
+    _write_json(receipt_path, receipt)
+    configuration["corpus"]["acquisition_receipt_sha256"] = _sha256(receipt_path)
+    _write_json(configuration_path, configuration)
+    return root
+
+
+@pytest.fixture(scope="session")
+def exp0018_preflight(exp0018_public_fixture: Path) -> Path:
+    """Run the fresh EXP-0018 header-only preflight once."""
+    parent = exp0018_public_fixture.parent / "attempt"
+    parent.mkdir()
+    output = parent / "profile-preflight.json"
+    configuration = exp0018_public_fixture / "configuration.json"
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0018_PROFILE_PREFLIGHT_PATH"] = str(output)
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-p",
+            "eew-core",
+            "--example",
+            "gate_a_coverage",
+            "--",
+            "event-rich-exp0018-qualified-count-profile-preflight",
+            str(exp0018_public_fixture / "inputs"),
+            str(exp0018_public_fixture / "receipt.json"),
+            str(configuration),
+            _sha256(configuration),
+            EXP0018_REGISTRATION_SHA256,
+        ],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return output
+
+
+@pytest.fixture(scope="session")
+def exp0018_plan(exp0018_public_fixture: Path, exp0018_preflight: Path) -> Path:
+    """Run the fresh EXP-0018 compact count-domain planner once."""
+    output = exp0018_preflight.parent / "plan.json"
+    configuration = exp0018_public_fixture / "configuration.json"
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0018_PLAN_PATH"] = str(output)
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-p",
+            "eew-core",
+            "--example",
+            "gate_a_coverage",
+            "--",
+            "event-rich-exp0018-qualified-count-domain-plan",
+            str(exp0018_public_fixture / "inputs"),
+            str(exp0018_public_fixture / "receipt.json"),
+            str(configuration),
+            _sha256(configuration),
+            str(exp0018_preflight),
+            _sha256(exp0018_preflight),
+            EXP0018_REGISTRATION_SHA256,
+        ],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return output
 
 
 @pytest.fixture(scope="session")
@@ -821,3 +949,197 @@ def test_exp0017_independent_evaluator_freezes_reference_before_candidate(
     ]
     assert result_path.is_file()
     assert diagnostics.is_dir()
+
+
+def test_exp0018_preflight_and_plan_are_fresh_bounded_count_contracts(
+    exp0018_preflight: Path, exp0018_plan: Path
+) -> None:
+    validation = count_plan.validate_pair(exp0018_preflight, exp0018_plan)
+    preflight = json.loads(exp0018_preflight.read_text(encoding="utf-8"))
+    plan = json.loads(exp0018_plan.read_text(encoding="utf-8"))
+    assert validation["verdict"] == "pass"
+    assert validation["waveform_amplitudes_accessed"] is False
+    assert validation["combined_bytes"] <= 8_388_608
+    assert preflight["schema_version"] == count_plan.PROFILE_SCHEMA
+    assert preflight["inspector_identity"] == count_plan.PROFILE_IDENTITY
+    assert preflight["exp0018_registration_sha256"] == EXP0018_REGISTRATION_SHA256
+    assert preflight["required_streams"] == ["CI.GSC.--.HNZ", "CI.PASC.00.HHZ"]
+    assert preflight["output_value_domain"] == "digital_counts"
+    assert preflight["records_inspected"] == preflight["qualified_records"] == 16
+    assert preflight["observed_profile_counts"] == {RESERVED_ZERO_SIGNATURE: 16}
+    assert plan["schema_version"] == count_plan.PLAN_SCHEMA
+    assert plan["planner_identity"] == count_plan.PLAN_IDENTITY
+    assert plan["exp0018_registration_sha256"] == EXP0018_REGISTRATION_SHA256
+    assert plan["record_rows_emitted"] is False
+    assert plan["record_rows_count"] == 16
+    assert plan["declared_input_unit_by_stream"] == {
+        "CI.GSC.--.HNZ": "M/S**2",
+        "CI.PASC.00.HHZ": "M/S",
+    }
+    assert plan["declared_output_unit_by_stream"] == {
+        "CI.GSC.--.HNZ": "COUNTS",
+        "CI.PASC.00.HHZ": "COUNTS",
+    }
+    assert plan["output_value_domain_by_stream"] == {
+        "CI.GSC.--.HNZ": "digital_counts",
+        "CI.PASC.00.HHZ": "digital_counts",
+    }
+    assert plan["profile_classification_before_amplitudes"] is True
+    assert plan["full_sample_decode_used"] is False
+    assert plan["waveform_amplitudes_used"] is False
+    assert plan["integer_values_emitted"] is False
+    assert plan["sensitivity_applied_to_values"] is False
+    assert plan["warmup_samples"] == 150
+    assert plan["lookahead_samples"] == 0
+
+
+def test_exp0018_preflight_and_plan_are_deterministic_and_no_clobber(
+    exp0018_public_fixture: Path,
+    exp0018_preflight: Path,
+    exp0018_plan: Path,
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "attempt"
+    parent.mkdir()
+    second_preflight = parent / "profile-preflight.json"
+    configuration = exp0018_public_fixture / "configuration.json"
+    preflight_command = [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "eew-core",
+        "--example",
+        "gate_a_coverage",
+        "--",
+        "event-rich-exp0018-qualified-count-profile-preflight",
+        str(exp0018_public_fixture / "inputs"),
+        str(exp0018_public_fixture / "receipt.json"),
+        str(configuration),
+        _sha256(configuration),
+        EXP0018_REGISTRATION_SHA256,
+    ]
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0018_PROFILE_PREFLIGHT_PATH"] = str(second_preflight)
+    subprocess.run(
+        preflight_command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert second_preflight.read_bytes() == exp0018_preflight.read_bytes()
+    before = second_preflight.read_bytes()
+    refused = subprocess.run(
+        preflight_command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert second_preflight.read_bytes() == before
+
+    second_plan = parent / "plan.json"
+    plan_command = [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "eew-core",
+        "--example",
+        "gate_a_coverage",
+        "--",
+        "event-rich-exp0018-qualified-count-domain-plan",
+        str(exp0018_public_fixture / "inputs"),
+        str(exp0018_public_fixture / "receipt.json"),
+        str(configuration),
+        _sha256(configuration),
+        str(second_preflight),
+        _sha256(second_preflight),
+        EXP0018_REGISTRATION_SHA256,
+    ]
+    environment["EEW_GATE_A_EXP0018_PLAN_PATH"] = str(second_plan)
+    subprocess.run(
+        plan_command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert second_plan.read_bytes() == exp0018_plan.read_bytes()
+    before = second_plan.read_bytes()
+    refused = subprocess.run(
+        plan_command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert second_plan.read_bytes() == before
+
+
+def test_exp0018_strict_reader_rejects_claim_mutation(
+    exp0018_preflight: Path,
+    exp0018_plan: Path,
+    tmp_path: Path,
+) -> None:
+    preflight = tmp_path / "profile-preflight.json"
+    plan = tmp_path / "plan.json"
+    shutil.copyfile(exp0018_preflight, preflight)
+    mutated = json.loads(exp0018_plan.read_text(encoding="utf-8"))
+    mutated["sensitivity_applied_to_values"] = True
+    _write_json(plan, mutated)
+
+    with pytest.raises(
+        count_plan.QualifiedCountPlanError,
+        match="identity or claims changed",
+    ):
+        count_plan.validate_pair(preflight, plan)
+
+
+def test_exp0018_rejects_predecessor_artifacts_and_wrong_streams(
+    exp0017_public_fixture: Path,
+    exp0017_preflight: Path,
+    exp0017_plan: Path,
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(count_plan.QualifiedCountPlanError, match="changed"):
+        count_plan.validate_pair(exp0017_preflight, exp0017_plan)
+
+    parent = tmp_path / "attempt"
+    parent.mkdir()
+    output = parent / "profile-preflight.json"
+    configuration = exp0017_public_fixture / "configuration.json"
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0018_PROFILE_PREFLIGHT_PATH"] = str(output)
+    refused = subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-p",
+            "eew-core",
+            "--example",
+            "gate_a_coverage",
+            "--",
+            "event-rich-exp0018-qualified-count-profile-preflight",
+            str(exp0017_public_fixture / "inputs"),
+            str(exp0017_public_fixture / "receipt.json"),
+            str(configuration),
+            _sha256(configuration),
+            EXP0018_REGISTRATION_SHA256,
+        ],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert not output.exists()

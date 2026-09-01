@@ -138,6 +138,15 @@
 //!   <private-object-root> <private-acquisition-receipt> \
 //!   <run-configuration-json> <run-configuration-sha256> \
 //!   <exp0015-registration-sha256>
+//! ```
+//!
+//! Its one atomic artifact is profile-discovery evidence only. It cannot
+//! qualify a profile or establish DSP, detector, latency, warning, or
+//! operational behavior.
+//!
+//! EXP-0017 retains its terminal fresh preflight, plan, and production readers:
+//!
+//! ```text
 //!   event-rich-exp0017-observed-profile-preflight \
 //!   <private-object-root> <private-acquisition-receipt> \
 //!   <run-configuration-json> <run-configuration-sha256> \
@@ -155,9 +164,27 @@
 //!   <exp0017-registration-sha256>
 //! ```
 //!
-//! Its one atomic artifact is profile-discovery evidence only. It cannot
-//! qualify a profile or establish DSP, detector, latency, warning, or
-//! operational behavior.
+//! EXP-0018 adds distinct header-only count-domain commitments. Both output
+//! paths must be new, absolute, outside Git, and share one otherwise-empty
+//! parent. Their combined serialized size is capped at 8 MiB:
+//!
+//! ```text
+//! EEW_GATE_A_EXP0018_PROFILE_PREFLIGHT_PATH=/absolute/new/preflight.json \
+//!   event-rich-exp0018-qualified-count-profile-preflight \
+//!   <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <exp0018-registration-sha256>
+//! EEW_GATE_A_EXP0018_PLAN_PATH=/absolute/new/plan.json \
+//!   event-rich-exp0018-qualified-count-domain-plan \
+//!   <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <profile-preflight-json> <profile-preflight-sha256> \
+//!   <exp0018-registration-sha256>
+//! ```
+//!
+//! These artifacts contain only exact header identities, topology commitments,
+//! declared metadata provenance, and count-domain claim limits. They decode no
+//! waveform sample and authorize no private execution by themselves.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -431,6 +458,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0017-observed-profile-qualified-admitted-sample-export") => {
             event_rich::export_exp0017_qualified_admitted_samples(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0018-qualified-count-profile-preflight") => {
+            event_rich::export_exp0018_profile_preflight(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0018-qualified-count-domain-plan") => {
+            event_rich::export_exp0018_value_free_plan(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

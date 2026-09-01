@@ -80,7 +80,7 @@ pub(super) const SIGNATURE_EBB1: &str =
     "ebb13074bd98ef7e00f832ed74870d087c000929f1207dd30a16d5bf2e27ed13";
 
 #[derive(Clone, Copy, Debug, Serialize)]
-struct QualifiedProfile {
+pub(super) struct QualifiedProfile {
     signature_id: &'static str,
     represented_observed_records: u64,
     blockette_1001_microsecond_correction: i8,
@@ -89,7 +89,7 @@ struct QualifiedProfile {
     compatibility_class: &'static str,
 }
 
-const QUALIFIED_PROFILES: [QualifiedProfile; 6] = [
+pub(super) const QUALIFIED_PROFILES: [QualifiedProfile; 6] = [
     QualifiedProfile {
         signature_id: SIGNATURE_21DA,
         represented_observed_records: 3,
@@ -141,7 +141,7 @@ const QUALIFIED_PROFILES: [QualifiedProfile; 6] = [
 ];
 
 #[derive(Clone, Copy, Debug, Serialize)]
-struct SecondaryDomain {
+pub(super) struct SecondaryDomain {
     sample_count_minimum: usize,
     sample_count_maximum: usize,
     timing_quality_exact_set: [u8; 3],
@@ -154,7 +154,7 @@ struct SecondaryDomain {
     v3_flags_exact_set: [u8; 1],
 }
 
-const SECONDARY_DOMAIN: SecondaryDomain = SecondaryDomain {
+pub(super) const SECONDARY_DOMAIN: SecondaryDomain = SecondaryDomain {
     sample_count_minimum: 4,
     sample_count_maximum: 692,
     timing_quality_exact_set: [80, 90, 100],
@@ -168,11 +168,11 @@ const SECONDARY_DOMAIN: SecondaryDomain = SecondaryDomain {
 };
 
 #[derive(Clone, Debug)]
-struct ProfileHashRow {
-    station_id: String,
-    interval_id: String,
-    fdsn: String,
-    object_sha256: String,
+pub(super) struct ProfileHashRow {
+    pub(super) station_id: String,
+    pub(super) interval_id: String,
+    pub(super) fdsn: String,
+    pub(super) object_sha256: String,
     archive_record_ordinal: u64,
     record_offset_bytes: usize,
     record_sha256: String,
@@ -189,7 +189,7 @@ struct ProfileHashRow {
 }
 
 impl ProfileHashRow {
-    fn hash_row(&self) -> serde_json::Value {
+    pub(super) fn hash_row(&self) -> serde_json::Value {
         serde_json::json!([
             self.station_id,
             self.interval_id,
@@ -213,19 +213,19 @@ impl ProfileHashRow {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct ProfileObjectSummary {
-    station_id: String,
-    interval_id: String,
-    fdsn: String,
-    object_sha256: String,
-    object_bytes: usize,
-    records_inspected: u64,
-    qualified_records: u64,
-    profile_counts: BTreeMap<&'static str, u64>,
-    first_record_start_unix_nanos: Option<i64>,
-    last_record_end_exclusive_unix_nanos: Option<i64>,
+pub(super) struct ProfileObjectSummary {
+    pub(super) station_id: String,
+    pub(super) interval_id: String,
+    pub(super) fdsn: String,
+    pub(super) object_sha256: String,
+    pub(super) object_bytes: usize,
+    pub(super) records_inspected: u64,
+    pub(super) qualified_records: u64,
+    pub(super) profile_counts: BTreeMap<&'static str, u64>,
+    pub(super) first_record_start_unix_nanos: Option<i64>,
+    pub(super) last_record_end_exclusive_unix_nanos: Option<i64>,
     profile_rows_sha256: String,
-    failures: u64,
+    pub(super) failures: u64,
 }
 
 impl ProfileObjectSummary {
@@ -248,7 +248,7 @@ impl ProfileObjectSummary {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct ProfileFailure {
+pub(super) struct ProfileFailure {
     station_id: String,
     interval_id: String,
     fdsn: String,
@@ -275,7 +275,7 @@ struct ClaimLimits {
 }
 
 #[derive(Debug, Serialize)]
-struct ProfilePreflightCore {
+pub(super) struct ProfilePreflightCore {
     schema_version: &'static str,
     inspector_identity: &'static str,
     header_inspection_identity: &'static str,
@@ -289,15 +289,15 @@ struct ProfilePreflightCore {
     provider_id: &'static str,
     qualified_profiles: [QualifiedProfile; 6],
     observed_secondary_domain: SecondaryDomain,
-    object_summaries: Vec<ProfileObjectSummary>,
+    pub(super) object_summaries: Vec<ProfileObjectSummary>,
     object_summaries_sha256: String,
-    observed_profile_counts: BTreeMap<&'static str, u64>,
-    records_inspected: u64,
-    qualified_records: u64,
+    pub(super) observed_profile_counts: BTreeMap<&'static str, u64>,
+    pub(super) records_inspected: u64,
+    pub(super) qualified_records: u64,
     profile_rows_sha256: String,
-    retained_failures: Vec<ProfileFailure>,
-    unretained_failure_count: u64,
-    verdict: &'static str,
+    pub(super) retained_failures: Vec<ProfileFailure>,
+    pub(super) unretained_failure_count: u64,
+    pub(super) verdict: &'static str,
     claim_limits: ClaimLimits,
 }
 
@@ -327,7 +327,7 @@ pub(super) struct PlanRecordRow {
 }
 
 impl PlanRecordRow {
-    fn hash_row(&self) -> serde_json::Value {
+    pub(super) fn hash_row(&self) -> serde_json::Value {
         serde_json::json!([
             self.station_id,
             self.interval_id,
@@ -348,17 +348,17 @@ impl PlanRecordRow {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-struct PlanObjectSummary {
-    station_id: String,
-    interval_id: String,
-    fdsn: String,
-    object_content_sha256: String,
-    records: u64,
-    segments: u32,
-    profile_counts: BTreeMap<&'static str, u64>,
-    first_record_start_unix_nanos: i64,
-    last_record_end_exclusive_unix_nanos: i64,
-    candidate_valid_samples: u64,
+pub(super) struct PlanObjectSummary {
+    pub(super) station_id: String,
+    pub(super) interval_id: String,
+    pub(super) fdsn: String,
+    pub(super) object_content_sha256: String,
+    pub(super) records: u64,
+    pub(super) segments: u32,
+    pub(super) profile_counts: BTreeMap<&'static str, u64>,
+    pub(super) first_record_start_unix_nanos: i64,
+    pub(super) last_record_end_exclusive_unix_nanos: i64,
+    pub(super) candidate_valid_samples: u64,
     record_rows_sha256: String,
 }
 
@@ -380,9 +380,9 @@ impl PlanObjectSummary {
     }
 }
 
-struct PlanTopologySummary {
-    objects: Vec<PlanObjectSummary>,
-    candidate_valid_samples_by_stream: BTreeMap<String, u64>,
+pub(super) struct PlanTopologySummary {
+    pub(super) objects: Vec<PlanObjectSummary>,
+    pub(super) candidate_valid_samples_by_stream: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -624,7 +624,7 @@ fn build_profile_preflight(
     Ok(json)
 }
 
-fn inspect_configuration(
+pub(super) fn inspect_configuration(
     root: &Path,
     receipt: &super::VerifiedEventRichReceipt,
     configuration: &EventRichConfiguration,
@@ -1309,7 +1309,7 @@ pub(super) fn validate_production_inputs(
     })
 }
 
-fn build_plan_rows(
+pub(super) fn build_plan_rows(
     rows: &[ProfileHashRow],
     intervals: &[super::ConfiguredInterval],
 ) -> Result<Vec<PlanRecordRow>, Box<dyn Error>> {
@@ -1388,7 +1388,7 @@ fn build_plan_rows(
     Ok(plan_rows)
 }
 
-fn summarize_plan_rows(
+pub(super) fn summarize_plan_rows(
     rows: &[PlanRecordRow],
     intervals: &[super::ConfiguredInterval],
 ) -> Result<PlanTopologySummary, Box<dyn Error>> {
