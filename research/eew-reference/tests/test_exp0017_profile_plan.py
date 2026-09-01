@@ -12,7 +12,18 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from obspy.core.inventory import Inventory  # type: ignore[import-untyped]
+from obspy import UTCDateTime  # type: ignore[import-untyped]
+from obspy.core.inventory import (  # type: ignore[import-untyped]
+    Channel,
+    Inventory,
+    Network,
+    Site,
+    Station,
+)
+from obspy.core.inventory.response import (  # type: ignore[import-untyped]
+    InstrumentSensitivity,
+    Response,
+)
 
 from eew_reference import (
     exp0017_observed_profile_qualified_admitted_sample_diagnostic as diagnostic,
@@ -140,6 +151,61 @@ def test_exp0017_sidecar_summary_uses_exact_rust_float_serialization() -> None:
             json.loads(rewritten)["deterministic_summary_sha256"],
             "rewritten scientific-notation candidate",
         )
+
+
+def test_exp0017_adjacent_epochs_use_the_selected_channel_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def channel(start: int, end: int, sensitivity: float) -> Channel:
+        return Channel(
+            code="HHZ",
+            location_code="00",
+            latitude=34.0,
+            longitude=-118.0,
+            elevation=100.0,
+            depth=0.0,
+            sample_rate=100.0,
+            start_date=UTCDateTime(start),
+            end_date=UTCDateTime(end),
+            response=Response(
+                instrument_sensitivity=InstrumentSensitivity(
+                    sensitivity, 1.0, "M/S", "COUNTS"
+                )
+            ),
+        )
+
+    inventory = Inventory(
+        networks=[
+            Network(
+                code="CI",
+                stations=[
+                    Station(
+                        code="PASC",
+                        latitude=34.0,
+                        longitude=-118.0,
+                        elevation=100.0,
+                        site=Site(name="public adjacent-epoch fixture"),
+                        channels=[channel(0, 10, 2_000.0), channel(10, 20, 4_000.0)],
+                    )
+                ],
+            )
+        ],
+        source="public EXP-0017 adjacent-epoch fixture",
+    )
+
+    def reject_global_lookup(*_: object, **__: object) -> object:
+        raise AssertionError("epoch-local parsing must not perform a global lookup")
+
+    monkeypatch.setattr(inventory, "get_response", reject_global_lookup)
+    epochs = base._exp0014_stationxml_epochs(
+        inventory,
+        "a" * 64,
+        "CI.PASC.00.HHZ",
+        base.EXP0017_SPEC,
+    )
+
+    assert [epoch["sensitivity_value"] for epoch in epochs] == [2_000.0, 4_000.0]
+    assert [epoch["sensitivity_frequency_hz"] for epoch in epochs] == [1.0, 1.0]
 
 
 def _rewrite_steim2_records(source: bytes, *, station: str) -> bytes:

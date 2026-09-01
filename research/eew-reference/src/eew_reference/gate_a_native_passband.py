@@ -35,6 +35,7 @@ import obspy  # type: ignore[import-untyped]
 import scipy  # type: ignore[import-untyped]
 from obspy import UTCDateTime, read_inventory
 from obspy.core.inventory import Inventory  # type: ignore[import-untyped]
+from obspy.core.inventory.response import Response  # type: ignore[import-untyped]
 from scipy import signal
 
 from . import gate_a_record_reference as record
@@ -2061,6 +2062,17 @@ def _sensitivity(
     spec: NativePassbandSpec = EXP0012_SPEC,
 ) -> tuple[float, float, str]:
     response = inventory.get_response(_obspy_id(fdsn), UTCDateTime(ns=at_nanos))
+    return _response_sensitivity(response, fdsn, spec)
+
+
+def _response_sensitivity(
+    response: Response | None,
+    fdsn: str,
+    spec: NativePassbandSpec = EXP0012_SPEC,
+) -> tuple[float, float, str]:
+    """Validate sensitivity on one already-selected StationXML response."""
+    if response is None:
+        raise NativePassbandError(f"StationXML has no response for {fdsn}")
     sensitivity = response.instrument_sensitivity
     if sensitivity is None:
         raise NativePassbandError(f"StationXML has no sensitivity for {fdsn}")
@@ -4283,8 +4295,8 @@ def _exp0014_stationxml_epochs(
                 else:
                     digest.update(b"\1")
                     digest.update(end.to_bytes(8, byteorder="big", signed=True))
-                sensitivity_value, sensitivity_frequency, physical_unit = _sensitivity(
-                    inventory, fdsn, start, spec
+                sensitivity_value, sensitivity_frequency, physical_unit = (
+                    _response_sensitivity(channel.response, fdsn, spec)
                 )
                 matches.append(
                     {
