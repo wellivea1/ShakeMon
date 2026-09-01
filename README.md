@@ -1127,6 +1127,8 @@ cargo deny check
 cargo deny --manifest-path fuzz/Cargo.toml check
 cargo xtask parser-limit-dispositions
 cargo xtask miniseed-differential verify
+cargo xtask miniseed-differential verify-v2
+cargo xtask miniseed-differential verify-qualification
 cargo xtask fuzz smoke
 ```
 
@@ -1134,20 +1136,34 @@ Default tests are deterministic, use no external network service, and do not
 contain provider-derived waveform data or credentials.
 
 Before decoded samples can enter scientific processing, the stable gate also
-regenerates and verifies a versioned 23-case project-authored miniSEED corpus:
+regenerates and verifies two immutable project-authored miniSEED corpus
+revisions and the current public-profile qualification:
 
 ```text
 cargo xtask miniseed-differential verify
+cargo xtask miniseed-differential verify-v2
+cargo xtask miniseed-differential verify-qualification
 ```
 
-The corpus covers miniSEED 2 and 3 across INT16, INT32, FLOAT32, FLOAT64,
-Steim-1, and Steim-2, including a 200-sample multi-frame big-endian miniSEED 2
-Steim-2 record, plus registered timing, framing, CRC, blockette, SID,
-JSON-header, sample-capacity, and non-finite boundaries. It compares project
-admission with committed observations from official EarthScope libmseed 3.5.4
-at commit `d6e6ad306de5b7bdde072e5a5e3d58ddcc11abd8`. Fixture bytes, the
-manifest, oracle source, and observation snapshot are hash-bound. The default
-gate is network-free and does not execute C code.
+The preserved v1 corpus has 23 cases covering miniSEED 2 and 3 across INT16,
+INT32, FLOAT32, FLOAT64, Steim-1, and Steim-2, plus registered timing, framing,
+CRC, blockette, SID, JSON-header, sample-capacity, and non-finite boundaries.
+The v2 corpus retains those bytes and adds seven EXP-0016 records spanning all
+six preregistered observed-header signatures, the 4/692 sample-count endpoints,
+the 200-sample multi-frame baseline, timing qualities 80/90/100, and populated
+frame counts 1/2/3/5/6/7. The nonzero Blockette 1001 reserved octet is retained
+only as an exact opaque legacy compatibility byte; it is not assigned FDSN
+semantics or claimed as conformant.
+
+Both revisions compare project admission with hash-bound observations from
+official EarthScope libmseed 3.5.4 at commit
+`d6e6ad306de5b7bdde072e5a5e3d58ddcc11abd8`. EXP-0016 additionally requires
+exact samples and timing from locked ObsPy 1.5.0 and passes 13 registered
+fault-injection classes. The default gate is deterministic and network-free,
+does not execute C code, and reads no provider or private waveform data. This
+is public synthetic/fault-injection evidence only; it does not establish
+natural-waveform suitability, DSP Gate A/C1, warning capability, or operational
+qualification.
 
 libmseed is an Apache-2.0 external differential reference only. It is not
 vendored, linked into a production component, or used as a silent fallback.
@@ -1157,6 +1173,7 @@ resulting static library with compiler warnings treated as errors, and run:
 
 ```text
 cargo xtask miniseed-differential verify --oracle path/to/libmseed-oracle --libmseed-source path/to/libmseed-v3.5.4
+cargo xtask miniseed-differential verify-v2 --oracle path/to/libmseed-oracle --libmseed-source path/to/libmseed-v3.5.4
 ```
 
 The registered Windows x64/MSVC reference run found 13 exact common-field and
@@ -1165,7 +1182,9 @@ rejections, and one isolated reference-process crash. The crash occurred when
 a 512-byte miniSEED 2 record declared a 1024-byte record length; project
 preflight rejected it before decoder entry. This is registered
 synthetic/fault-injection evidence for that exact build, not a claim about all
-libmseed builds or provider data.
+libmseed builds or provider data. The v2 extension retained those outcomes and
+added seven exact libmseed agreements, for 20 equivalent accepts across its 30
+cases.
 
 The optional sanitizer targets require cargo-fuzz 0.13.2, the pinned
 `nightly-2026-08-11` toolchain, and an AddressSanitizer-capable host:

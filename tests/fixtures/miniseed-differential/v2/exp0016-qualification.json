@@ -1,0 +1,321 @@
+{
+  "aggregate": {
+    "DSP_Gate_A_or_C1": "not_evaluated",
+    "all_registered_mutation_classes_pass": true,
+    "all_required_secondary_domain_covered": true,
+    "all_six_signatures_qualified": true,
+    "all_three_decoders_exact_samples_and_time": true,
+    "nonzero_reserved_octet_FDSN_conformance_claimed": false,
+    "reserved_70_interpreted_semantically": false
+  },
+  "claim_limits": {
+    "DSP_Gate_A_or_C1": false,
+    "FDSN_conformance_of_nonzero_reserved_octet": false,
+    "captured_or_modeled_latency": false,
+    "detector_or_picker_selection": false,
+    "natural_waveform_suitability": false,
+    "operational_qualification": false,
+    "private_record_physical_truth": false,
+    "reserved_octet_semantics": false,
+    "response_or_calibration_accuracy": false,
+    "universal_miniseed_equivalence": false,
+    "warning_capability": false
+  },
+  "deterministic_summary_sha256": "03ec6d8daa0c2fca7c6ed39592d969ca01667c7713b0a1a1c73da8ae84cab572",
+  "evidence_class": "registered_project_authored_synthetic_and_fault_injection",
+  "experiment_id": "EXP-0016",
+  "mutation_results": [
+    {
+      "mutation_class": "correction_byte_changes_signature_identity_and_expected_time",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "reserved_byte_changes_signature_and_raw_identity_without_changing_project_decoded_samples_or_time",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "unregistered_correction_reserved_pair_is_unqualified_even_if_a_decoder_accepts",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "fixture_id_cannot_survive_reassignment_to_another_frozen_signature",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "timing_quality_outside_exact_set_is_unqualified",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "frame_count_outside_exact_set_or_inconsistent_with_recordization_fails_closed",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "activity_io_clock_data_quality_or_v3_flag_change_is_unqualified",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "wrong_encoding_byte_order_record_length_data_offset_or_blockette_topology_fails_closed",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "truncated_record_trailing_data_impossible_sample_count_and_resource_excess_fail_closed",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "payload_mutation_changes_raw_and_sample_identity",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "concatenation_and_equivalent_packetization_preserve_ordered_sample_time_content",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "manifest_observation_or_deterministic_summary_hash_mutation_fails_closed",
+      "verdict": "pass"
+    },
+    {
+      "mutation_class": "output_is_atomic_no_clobber_and_bounded",
+      "verdict": "pass"
+    }
+  ],
+  "positive_case_count": 7,
+  "profile_count": 6,
+  "profiles": [
+    {
+      "blockette_1001_microsecond_correction": 96,
+      "blockette_1001_reserved": 70,
+      "case_id": "exp0016-21da-corr96-reserved70-frame6",
+      "compatibility_class": "legacy_compatibility_nonzero_reserved_octet",
+      "decoder_relations": {
+        "locked_ObsPy_1_5_0_exact_samples_and_time": "pass",
+        "official_libmseed_3_5_4_exact_samples_and_time": "pass",
+        "project_decoder_exact_samples_and_time": "pass",
+        "project_inspector_exact_signature": "pass"
+      },
+      "expected_next_sample_time_unix_nanos": 1786669324200096000,
+      "frame_count": 6,
+      "raw_sha256": "1172cb303746c5e1ecc236a869d0951ca158638e8776abc3398a0149241af315",
+      "sample_count": 80,
+      "sample_values_sha256": "4fad444c2272de588ea9c9fb77cca0d5cda8b922a9de24a2ec835665598dcb36",
+      "signature_id": "21da2bd1c5f0b65d535c707574d4c147d82b62bb1c205c499eac29d051736b0d",
+      "start_time_unix_nanos": 1786669323400096000,
+      "timing_quality": 100,
+      "warnings": {
+        "locked_ObsPy": [],
+        "official_libmseed_bounded_oracle": []
+      }
+    },
+    {
+      "blockette_1001_microsecond_correction": 93,
+      "blockette_1001_reserved": 70,
+      "case_id": "exp0016-6b91-corr93-reserved70-samples692",
+      "compatibility_class": "legacy_compatibility_nonzero_reserved_octet",
+      "decoder_relations": {
+        "locked_ObsPy_1_5_0_exact_samples_and_time": "pass",
+        "official_libmseed_3_5_4_exact_samples_and_time": "pass",
+        "project_decoder_exact_samples_and_time": "pass",
+        "project_inspector_exact_signature": "pass"
+      },
+      "expected_next_sample_time_unix_nanos": 1786669330320093000,
+      "frame_count": 7,
+      "raw_sha256": "a6f7b7bd64d22d11aa2641e439c0a75bd49489a0647b69294411b2e6c2a7b790",
+      "sample_count": 692,
+      "sample_values_sha256": "8c1f64701cbf078343e5bd6a5c52a83732e8c2981c0d836801706cf1c5141ab8",
+      "signature_id": "6b9114cf486cc9a9c0fd4e52ab9f7be976b081a001e8ac47e8ded40fa0545766",
+      "start_time_unix_nanos": 1786669323400093000,
+      "timing_quality": 80,
+      "warnings": {
+        "locked_ObsPy": [],
+        "official_libmseed_bounded_oracle": []
+      }
+    },
+    {
+      "blockette_1001_microsecond_correction": 0,
+      "blockette_1001_reserved": 0,
+      "case_id": "exp0016-85bb-corr00-reserved00-samples200",
+      "compatibility_class": "reserved_zero_baseline",
+      "decoder_relations": {
+        "locked_ObsPy_1_5_0_exact_samples_and_time": "pass",
+        "official_libmseed_3_5_4_exact_samples_and_time": "pass",
+        "project_decoder_exact_samples_and_time": "pass",
+        "project_inspector_exact_signature": "pass"
+      },
+      "expected_next_sample_time_unix_nanos": 1786669325400000000,
+      "frame_count": 6,
+      "raw_sha256": "79d9d0afd3ef5e7f9bfaffd84b8cdb631d682716f40ceb64b9e02773b5c239ed",
+      "sample_count": 200,
+      "sample_values_sha256": "9bb2f891c1f257d1e1472223f35c9cad9dfcf3302e5e8180f6d2a2904f54385b",
+      "signature_id": "85bb6162de57353422cddbb37556351eb98adab5b08546f763146c3f8c43b75f",
+      "start_time_unix_nanos": 1786669323400000000,
+      "timing_quality": 100,
+      "warnings": {
+        "locked_ObsPy": [],
+        "official_libmseed_bounded_oracle": []
+      }
+    },
+    {
+      "blockette_1001_microsecond_correction": 0,
+      "blockette_1001_reserved": 0,
+      "case_id": "exp0016-85bb-corr00-reserved00-samples4",
+      "compatibility_class": "reserved_zero_baseline",
+      "decoder_relations": {
+        "locked_ObsPy_1_5_0_exact_samples_and_time": "pass",
+        "official_libmseed_3_5_4_exact_samples_and_time": "pass",
+        "project_decoder_exact_samples_and_time": "pass",
+        "project_inspector_exact_signature": "pass"
+      },
+      "expected_next_sample_time_unix_nanos": 1786669323440000000,
+      "frame_count": 1,
+      "raw_sha256": "276206d79df222747425597e461fb1c0775d5c684dc70b0719ec93c2f9974bb4",
+      "sample_count": 4,
+      "sample_values_sha256": "38fcfca55f7f90403f24c0c2589a945235fb08dc760634c0e4f46a971515d5ca",
+      "signature_id": "85bb6162de57353422cddbb37556351eb98adab5b08546f763146c3f8c43b75f",
+      "start_time_unix_nanos": 1786669323400000000,
+      "timing_quality": 100,
+      "warnings": {
+        "locked_ObsPy": [],
+        "official_libmseed_bounded_oracle": []
+      }
+    },
+    {
+      "blockette_1001_microsecond_correction": 91,
+      "blockette_1001_reserved": 70,
+      "case_id": "exp0016-8e93-corr91-reserved70-frame3",
+      "compatibility_class": "legacy_compatibility_nonzero_reserved_octet",
+      "decoder_relations": {
+        "locked_ObsPy_1_5_0_exact_samples_and_time": "pass",
+        "official_libmseed_3_5_4_exact_samples_and_time": "pass",
+        "project_decoder_exact_samples_and_time": "pass",
+        "project_inspector_exact_signature": "pass"
+      },
+      "expected_next_sample_time_unix_nanos": 1786669323750091000,
+      "frame_count": 3,
+      "raw_sha256": "4e98ba64b74641ef6b0bc2b5eec52dd94e2c84debd2b40712d0e6e5c7ae0bbe3",
+      "sample_count": 35,
+      "sample_values_sha256": "525559d61b0a066f57ea56b53260257fa13051efbee8675b2a3fecf8728baa1d",
+      "signature_id": "8e934d763f98c005315ef14e3270262241721b65ab9d87e36672a7ed5d736b3b",
+      "start_time_unix_nanos": 1786669323400091000,
+      "timing_quality": 90,
+      "warnings": {
+        "locked_ObsPy": [],
+        "official_libmseed_bounded_oracle": []
+      }
+    },
+    {
+      "blockette_1001_microsecond_correction": 89,
+      "blockette_1001_reserved": 70,
+      "case_id": "exp0016-9622-corr89-reserved70-frame2",
+      "compatibility_class": "legacy_compatibility_nonzero_reserved_octet",
+      "decoder_relations": {
+        "locked_ObsPy_1_5_0_exact_samples_and_time": "pass",
+        "official_libmseed_3_5_4_exact_samples_and_time": "pass",
+        "project_decoder_exact_samples_and_time": "pass",
+        "project_inspector_exact_signature": "pass"
+      },
+      "expected_next_sample_time_unix_nanos": 1786669323600089000,
+      "frame_count": 2,
+      "raw_sha256": "65c3077c7dc22f3416fa5e5965154dce3800650c8f8f13007e1e0b47a09c553a",
+      "sample_count": 20,
+      "sample_values_sha256": "a219b70386ce0789fce73c3721482172e6181043cad4d3e238b78a94a8ca40f5",
+      "signature_id": "96224b7d74bfb6f2908d65452ad674a3045f4b3701c29b0c7865d69d6b4bea35",
+      "start_time_unix_nanos": 1786669323400089000,
+      "timing_quality": 100,
+      "warnings": {
+        "locked_ObsPy": [],
+        "official_libmseed_bounded_oracle": []
+      }
+    },
+    {
+      "blockette_1001_microsecond_correction": 94,
+      "blockette_1001_reserved": 70,
+      "case_id": "exp0016-ebb1-corr94-reserved70-frame5",
+      "compatibility_class": "legacy_compatibility_nonzero_reserved_octet",
+      "decoder_relations": {
+        "locked_ObsPy_1_5_0_exact_samples_and_time": "pass",
+        "official_libmseed_3_5_4_exact_samples_and_time": "pass",
+        "project_decoder_exact_samples_and_time": "pass",
+        "project_inspector_exact_signature": "pass"
+      },
+      "expected_next_sample_time_unix_nanos": 1786669324050094000,
+      "frame_count": 5,
+      "raw_sha256": "3e18a343a93fdd772c76b5db1d083a70fb832f8a8ded2327804a7364305ccc0d",
+      "sample_count": 65,
+      "sample_values_sha256": "18fdddeebb3a0e86b8f1629cd79561e8a714cebd2d73dd33217f9d05f4374f95",
+      "signature_id": "ebb13074bd98ef7e00f832ed74870d087c000929f1207dd30a16d5bf2e27ed13",
+      "start_time_unix_nanos": 1786669323400094000,
+      "timing_quality": 100,
+      "warnings": {
+        "locked_ObsPy": [],
+        "official_libmseed_bounded_oracle": []
+      }
+    }
+  ],
+  "qualification_identity": "eew-xtask/exp0016-observed-miniseed-profile-public-qualification/1",
+  "registration_sha256": "4df1a28be6ee29e978d214488bb2d06a961fb75dc552de5ce21343b48c8ab5e0",
+  "resource_boundary": {
+    "atomic_no_clobber_output": true,
+    "maximum_complete_artifact_bytes": 16777216,
+    "maximum_mutation_cases": 256,
+    "maximum_positive_records": 64,
+    "maximum_single_record_bytes": 512,
+    "network_access": false,
+    "observed_mutation_classes": 13,
+    "observed_positive_records": 7,
+    "private_data": false,
+    "provider_data": false
+  },
+  "schema_version": "eew.exp0016-observed-miniseed-profile-public-qualification/1",
+  "secondary_domain": {
+    "blockette_1001_reserved": [
+      0,
+      70
+    ],
+    "frame_count": [
+      1,
+      2,
+      3,
+      5,
+      6,
+      7
+    ],
+    "microsecond_correction": [
+      0,
+      89,
+      91,
+      93,
+      94,
+      96
+    ],
+    "sample_count_required_and_observed": [
+      4,
+      200,
+      692
+    ],
+    "timing_quality": [
+      80,
+      90,
+      100
+    ]
+  },
+  "source_artifacts": {
+    "corpus_manifest": {
+      "bytes": 35216,
+      "path": "tests/fixtures/miniseed-differential/v2/manifest.json",
+      "sha256": "231f5ef4438b6414c9b40cb1e574acdb8ae46a668c08da3cf998d1f493bf1b31"
+    },
+    "locked_ObsPy_observations": {
+      "bytes": 7909,
+      "path": "tests/fixtures/miniseed-differential/v2/locked-obspy-1.5.0-observations.json",
+      "sha256": "b0aafe663888499e75c86fce40cd9dc3cde2b9b8b8a7bda2bf6be07458d90afb",
+      "version": "1.5.0"
+    },
+    "official_libmseed_observations": {
+      "bytes": 50329,
+      "commit": "d6e6ad306de5b7bdde072e5a5e3d58ddcc11abd8",
+      "path": "tests/fixtures/miniseed-differential/v2/official-libmseed-3.5.4-observations.json",
+      "sha256": "9d86d64b79b46c170eb51a01adc6e0021b821ee86b91f9e8160019964f579475",
+      "version": "3.5.4"
+    }
+  },
+  "status": "pass_for_exact_public_raw_profile_qualification_only"
+}
