@@ -236,11 +236,13 @@ is natural-waveform or warning evidence by itself.
 EXP-0015 adds a separate Rust-only observed-header inventory command,
 `event-rich-exp0015-observed-miniseed-header-profile-inventory`. It uses the
 same strict no-amplitude inspector to aggregate every normalized profile field,
-count, and deterministic record assignment. It never invokes the sample
-decoder or reads StationXML or catalogs, and its bounded atomic output cannot
-qualify a profile or establish DSP, detector, latency, warning, or operational
-behavior. Private use still requires an immutable registration, a separately
-merged execution binding, and an outside-Git no-clobber output.
+count, and deterministic record assignment. Every failure, including entries
+beyond the bounded retained sample, contributes to a separate domain hash; a
+duplicate or non-increasing record start fails closed. It never invokes the
+sample decoder or reads StationXML or catalogs, and its bounded atomic output
+cannot qualify a profile or establish DSP, detector, latency, warning, or
+operational behavior. Private use still requires an immutable registration, a
+separately merged execution binding, and an outside-Git no-clobber output.
 
 ## Gates
 
