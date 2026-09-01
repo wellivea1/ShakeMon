@@ -50,6 +50,7 @@ mod orientation_transform;
 #[cfg(test)]
 mod orientation_transform_tests;
 mod pipeline;
+mod qualified_count_detector_input;
 mod raw_capture_activation;
 #[cfg(test)]
 mod record_ownership_tests;
@@ -337,6 +338,19 @@ pub use orientation_transform::{
     OrientationMetadataUncertaintyReason,
 };
 pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
+pub use qualified_count_detector_input::{
+    EXP0018_QUALIFIED_PROFILE_6B91, EXP0018_QUALIFIED_PROFILE_8E93, EXP0018_QUALIFIED_PROFILE_21DA,
+    EXP0018_QUALIFIED_PROFILE_85BB, EXP0018_QUALIFIED_PROFILE_9622, EXP0018_QUALIFIED_PROFILE_EBB1,
+    EXP0018_QUALIFIED_PROFILE_IDS, QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY,
+    QUALIFIED_COUNT_HIGH_PASS_HZ, QUALIFIED_COUNT_LOOKAHEAD_SAMPLES, QUALIFIED_COUNT_LOW_PASS_HZ,
+    QUALIFIED_COUNT_SAMPLE_RATE_HZ, QUALIFIED_COUNT_VALUE_DOMAIN, QUALIFIED_COUNT_WARMUP_NANOS,
+    QUALIFIED_COUNT_WARMUP_SAMPLES, QualifiedCountAvailability, QualifiedCountContinuity,
+    QualifiedCountDetectorInputAnalyzer, QualifiedCountDetectorInputConfig,
+    QualifiedCountDetectorInputError, QualifiedCountDetectorInputFrame,
+    QualifiedCountDetectorInputFrameSummary, QualifiedCountDetectorInputStatistics,
+    QualifiedCountInputBasis, QualifiedCountResetReason, QualifiedCountSourceOwnership,
+    QualifiedCountUnavailableReason, QualifiedCountValidity,
+};
 pub use raw_capture_activation::{
     ActivationBackupRule, ActivationClaimLimits, ActivationClock, ActivationEncryptionDisposition,
     ActivationEvidenceReference, ActivationFeed, ActivationFormats, ActivationGate,

@@ -21,6 +21,12 @@ const PARSER_IDENTITY: &str = "miniseed-rs/0.2.1+eew-preflight/1";
 /// Header-only inspection identity used by exact-profile gates.
 pub const MINISEED_PROFILE_INSPECTION_IDENTITY: &str =
     "eew-ingest/strict-miniseed-profile-inspection/1";
+/// Stable identity of the normalized header-profile digest first registered
+/// by EXP-0015 and qualified for six observed profiles by EXP-0016.
+pub const NORMALIZED_MINISEED_HEADER_PROFILE_IDENTITY: &str =
+    "eew-ingest/exp0015-normalized-miniseed-header-profile/1";
+
+const NORMALIZED_HEADER_PROFILE_HASH_DOMAIN: &[u8] = b"eew-exp0015-normalized-header-profile-v1\0";
 
 /// Conservative ceiling for one real-time miniSEED record (1 MiB).
 pub const DEFAULT_MAX_MINISEED_RECORD_BYTES: usize = 1024 * 1024;
@@ -381,6 +387,11 @@ pub struct AdmittedMiniSeedRecord {
     data_quality_indicator: Option<char>,
     publication_version: Option<u8>,
     extra_headers: Option<String>,
+    /// Value-free exact profile identity retained from the admission
+    /// preflight. It is deliberately skipped from the legacy serialized
+    /// record shape; downstream products read it through the typed accessor.
+    #[serde(skip)]
+    normalized_header_profile_sha256: ContentHash,
     samples: MiniSeedSamples,
 }
 
@@ -487,6 +498,16 @@ impl AdmittedMiniSeedRecord {
         self.extra_headers.as_deref()
     }
 
+    /// Domain-separated identity of the normalized miniSEED header profile.
+    ///
+    /// This is computed by the strict admission preflight before sample
+    /// decoding. Variable source, sequence, sample-time, sample-count, and
+    /// payload fields are excluded by the registered profile contract.
+    #[must_use]
+    pub const fn normalized_header_profile_sha256(&self) -> ContentHash {
+        self.normalized_header_profile_sha256
+    }
+
     #[must_use]
     pub const fn samples(&self) -> &MiniSeedSamples {
         &self.samples
@@ -523,6 +544,96 @@ struct Preflight {
     publication_version: Option<u8>,
     extra_headers: Option<String>,
     mini_seed_2: Option<MiniSeed2ProfileFields>,
+}
+
+/// The immutable field order and names used by the EXP-0015 normalized
+/// header-profile digest. Keep this representation byte-compatible with the
+/// original public qualification artifact.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct NormalizedHeaderProfileFields {
+    mini_seed_version: MiniSeedVersion,
+    data_quality_indicator: Option<char>,
+    encoding: MiniSeedEncoding,
+    encoding_code: u8,
+    byte_order: MiniSeedByteOrder,
+    record_length_bytes: usize,
+    wire_sample_rate: f64,
+    effective_sample_rate_hz: f64,
+    applied_time_correction_nanos: i64,
+    mini_seed_2: Option<MiniSeed2ProfileFields>,
+    activity_flags: u8,
+    io_clock_flags: u8,
+    data_quality_flags: u8,
+    v3_flags: u8,
+    publication_version: Option<u8>,
+    extra_headers_present: bool,
+}
+
+impl NormalizedHeaderProfileFields {
+    fn from_preflight(value: &Preflight) -> Self {
+        Self {
+            mini_seed_version: value.version,
+            data_quality_indicator: value.data_quality_indicator,
+            encoding: value.encoding,
+            encoding_code: value.encoding.code(),
+            byte_order: value.byte_order,
+            record_length_bytes: value.record_length,
+            wire_sample_rate: value.wire_sample_rate,
+            effective_sample_rate_hz: value.effective_sample_rate_hz,
+            applied_time_correction_nanos: value.applied_time_correction_nanos,
+            mini_seed_2: value.mini_seed_2.clone(),
+            activity_flags: value.timing_quality.activity_flags,
+            io_clock_flags: value.timing_quality.io_clock_flags,
+            data_quality_flags: value.timing_quality.data_quality_flags,
+            v3_flags: value.timing_quality.v3_flags,
+            publication_version: value.publication_version,
+            extra_headers_present: value.extra_headers.is_some(),
+        }
+    }
+
+    fn from_inspection(value: &MiniSeedProfileInspection) -> Self {
+        Self {
+            mini_seed_version: value.version,
+            data_quality_indicator: value.data_quality_indicator,
+            encoding: value.encoding,
+            encoding_code: value.encoding.code(),
+            byte_order: value.byte_order,
+            record_length_bytes: value.record_length_bytes,
+            wire_sample_rate: value.wire_sample_rate,
+            effective_sample_rate_hz: value.effective_sample_rate_hz,
+            applied_time_correction_nanos: value.applied_time_correction_nanos,
+            mini_seed_2: value.mini_seed_2.clone(),
+            activity_flags: value.timing_quality.activity_flags,
+            io_clock_flags: value.timing_quality.io_clock_flags,
+            data_quality_flags: value.timing_quality.data_quality_flags,
+            v3_flags: value.timing_quality.v3_flags,
+            publication_version: value.publication_version,
+            extra_headers_present: value.extra_headers_sha256.is_some(),
+        }
+    }
+}
+
+fn normalized_header_profile_hash(
+    value: &NormalizedHeaderProfileFields,
+) -> Result<ContentHash, MiniSeedError> {
+    let encoded = serde_json::to_vec(value).map_err(|_| {
+        invalid_field(
+            "normalized_header_profile",
+            "registered profile fields could not be serialized",
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(NORMALIZED_HEADER_PROFILE_HASH_DOMAIN);
+    hasher.update(encoded);
+    Ok(ContentHash::from_bytes(hasher.finalize().into()))
+}
+
+/// Computes the exact value-free normalized header profile used by the
+/// EXP-0015 inventory and EXP-0016 public qualification.
+pub fn normalized_miniseed_header_profile_sha256(
+    inspection: &MiniSeedProfileInspection,
+) -> Result<ContentHash, MiniSeedError> {
+    normalized_header_profile_hash(&NormalizedHeaderProfileFields::from_inspection(inspection))
 }
 
 /// Reads the record length that a candidate record declares for itself.
@@ -656,6 +767,8 @@ pub fn admit_miniseed(
     let decoded = guarded_decode(|| miniseed_rs::decode(bytes))?;
     validate_decoded(&preflight, &decoded)?;
     let samples = convert_samples(decoded.samples)?;
+    let normalized_header_profile_sha256 =
+        normalized_header_profile_hash(&NormalizedHeaderProfileFields::from_preflight(&preflight))?;
     let expected_next_sample_time_utc = expected_next_sample_time(
         preflight.start_time_utc,
         preflight.sample_count,
@@ -681,6 +794,7 @@ pub fn admit_miniseed(
         data_quality_indicator: preflight.data_quality_indicator,
         publication_version: preflight.publication_version,
         extra_headers: preflight.extra_headers,
+        normalized_header_profile_sha256,
         samples,
     })
 }
@@ -1625,8 +1739,53 @@ mod tests {
     use super::{
         MAX_EXTRA_HEADERS_BYTES, MiniSeedEncoding, MiniSeedError, MiniSeedLimits, MiniSeedSamples,
         MiniSeedVersion, admit_miniseed, admit_seedlink_waveform, guarded_decode,
-        inspect_miniseed_profile,
+        inspect_miniseed_profile, normalized_miniseed_header_profile_sha256,
     };
+
+    const QUALIFIED_PROFILE_FIXTURES: [(&[u8], &str); 7] = [
+        (
+            include_bytes!(
+                "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-21da-corr96-reserved70-frame6.mseed"
+            ),
+            "21da2bd1c5f0b65d535c707574d4c147d82b62bb1c205c499eac29d051736b0d",
+        ),
+        (
+            include_bytes!(
+                "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-6b91-corr93-reserved70-samples692.mseed"
+            ),
+            "6b9114cf486cc9a9c0fd4e52ab9f7be976b081a001e8ac47e8ded40fa0545766",
+        ),
+        (
+            include_bytes!(
+                "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-85bb-corr00-reserved00-samples200.mseed"
+            ),
+            "85bb6162de57353422cddbb37556351eb98adab5b08546f763146c3f8c43b75f",
+        ),
+        (
+            include_bytes!(
+                "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-85bb-corr00-reserved00-samples4.mseed"
+            ),
+            "85bb6162de57353422cddbb37556351eb98adab5b08546f763146c3f8c43b75f",
+        ),
+        (
+            include_bytes!(
+                "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-8e93-corr91-reserved70-frame3.mseed"
+            ),
+            "8e934d763f98c005315ef14e3270262241721b65ab9d87e36672a7ed5d736b3b",
+        ),
+        (
+            include_bytes!(
+                "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-9622-corr89-reserved70-frame2.mseed"
+            ),
+            "96224b7d74bfb6f2908d65452ad674a3045f4b3701c29b0c7865d69d6b4bea35",
+        ),
+        (
+            include_bytes!(
+                "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-ebb1-corr94-reserved70-frame5.mseed"
+            ),
+            "ebb13074bd98ef7e00f832ed74870d087c000929f1207dd30a16d5bf2e27ed13",
+        ),
+    ];
 
     fn start_time() -> NanoTime {
         NanoTime {
@@ -1673,6 +1832,24 @@ mod tests {
         record.publication_version = 2;
         record.extra_headers = valid_extra_headers();
         encode(&record)
+    }
+
+    #[test]
+    fn admitted_and_header_only_profile_identities_preserve_exp0016_qualification()
+    -> Result<(), Box<dyn Error>> {
+        for (bytes, expected) in QUALIFIED_PROFILE_FIXTURES {
+            let inspection = inspect_miniseed_profile(bytes, MiniSeedLimits::default())?;
+            assert_eq!(
+                normalized_miniseed_header_profile_sha256(&inspection)?.to_hex(),
+                expected
+            );
+            let admitted = admit_miniseed(bytes, MiniSeedLimits::default())?;
+            assert_eq!(
+                admitted.normalized_header_profile_sha256().to_hex(),
+                expected
+            );
+        }
+        Ok(())
     }
 
     fn v4_frame(format: u8, subformat: u8, payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {

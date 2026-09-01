@@ -1,0 +1,338 @@
+//! Product-reachability evidence for the EXP-0018 count-domain seam.
+//!
+//! Real public EXP-0016-qualified miniSEED bytes travel through capture-backed
+//! normalization, assembly, waveform health, the qualified count passband,
+//! and the existing recursive STA/LTA candidate detector. This is registered
+//! synthetic/fault-injection engineering evidence, not detector accuracy.
+
+use std::{
+    collections::VecDeque,
+    error::Error,
+    sync::{Arc, Mutex},
+};
+
+use eew_capture::{CaptureWriter, FilesystemCaptureStorage};
+use eew_core::{
+    ArchiveOrigin, Clock, ClockError, ClockReading, ComponentAssembler, ComponentAssemblyConfig,
+    ComponentReleasePolicy, ManualClock, QualifiedCountDetectorInputAnalyzer,
+    QualifiedCountDetectorInputConfig, QualifiedCountDetectorInputFrame, WaveformHealthAnalyzer,
+    WaveformHealthConfig, normalize_archive_record,
+};
+use eew_detect::{
+    ThresholdBasis,
+    candidate::Eligibility,
+    recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector},
+};
+use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+use eew_ingest::{
+    AdmittedStationXmlSnapshot, MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance,
+    admit_stationxml,
+};
+use eew_station::{
+    QualifiedCountStationError, QualifiedCountStationProcessor,
+    QualifiedCountStationProcessorConfig,
+};
+
+const PROFILE_6B91: &[u8] = include_bytes!(
+    "../../../tests/fixtures/miniseed-differential/v2/records/exp0016-6b91-corr93-reserved70-samples692.mseed"
+);
+
+struct Archive {
+    _directory: tempfile::TempDir,
+    writer: CaptureWriter,
+}
+
+impl Archive {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let storage = FilesystemCaptureStorage::new(directory.path().to_path_buf())?;
+        Ok(Self {
+            writer: CaptureWriter::new(Arc::new(storage)),
+            _directory: directory,
+        })
+    }
+
+    fn record(
+        &self,
+        metadata: &AdmittedStationXmlSnapshot,
+    ) -> Result<Arc<eew_core::NormalizedWaveformRecord>, Box<dyn Error>> {
+        let origin = ArchiveOrigin {
+            provider: "qualified-count-public-fixture".to_owned(),
+            endpoint: "fixture-object".to_owned(),
+            object_key: "exp0016-6b91.mseed".to_owned(),
+            receipt_sha256: "a".repeat(64),
+        };
+        Ok(Arc::new(normalize_archive_record(
+            &self.writer,
+            &origin,
+            PROFILE_6B91,
+            0,
+            MiniSeedLimits::default(),
+            &[metadata],
+        )?))
+    }
+}
+
+fn snapshot() -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+<FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
+  <Source>qualified-count-adapter-test</Source><Created>2026-08-14T00:00:00Z</Created>
+  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+    <Station code="DIF16" startDate="2020-01-01T00:00:00Z">
+      <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
+      <Site><Name>Qualified count fixture</Name></Site>
+      <Channel code="HHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
+        <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
+        <Depth>1</Depth><Azimuth>0</Azimuth><Dip>-90</Dip><SampleRate>100</SampleRate>
+        <Response><InstrumentSensitivity><Value>2000</Value><Frequency>1</Frequency>
+          <InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits>
+        </InstrumentSensitivity></Response>
+      </Channel>
+    </Station>
+  </Network>
+</FDSNStationXML>"#;
+    let provenance = StationXmlSnapshotProvenance::new(
+        eew_domain::ProviderId::new("qualified-count-metadata")?,
+        eew_domain::EndpointId::new("fixture-stationxml")?,
+        eew_domain::TransportSessionId::new("fixture-stationxml-session")?,
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+        "https://example.invalid/qualified-count-stationxml",
+    )?;
+    Ok(admit_stationxml(
+        document.as_bytes(),
+        provenance,
+        StationXmlLimits::default(),
+    )?)
+}
+
+fn clock() -> Result<ManualClock, Box<dyn Error>> {
+    Ok(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_900_000_000_000)?),
+        MonotonicTimestamp::from_nanos(10_000_000),
+    ))
+}
+
+fn count_frames() -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
+    let archive = Archive::new()?;
+    let record = archive.record(&snapshot()?)?;
+    let mut assembler = ComponentAssembler::with_release_policy(
+        ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
+        ComponentReleasePolicy::CoverageWatermark,
+    );
+    assembler.ingest(&record, MonotonicTimestamp::from_nanos(1))?;
+    let windows = assembler.finish()?;
+    let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+    let mut input =
+        QualifiedCountDetectorInputAnalyzer::new(QualifiedCountDetectorInputConfig::new(8, 1_024)?);
+    let clock = clock()?;
+    let mut frames = Vec::new();
+    for window in windows {
+        let assessed = health.assess_window(&window)?;
+        frames.extend(input.process_window(&window, &assessed, &clock)?);
+    }
+    Ok(frames)
+}
+
+fn detector_config() -> StaLtaConfig {
+    let mut config = StaLtaConfig::unselected();
+    config.windows.short_seconds = 0.01;
+    config.windows.long_seconds = 0.10;
+    config.thresholds.trigger = 1.01;
+    config.thresholds.detrigger = 0.50;
+    config.thresholds.minimum_duration_seconds = 0.01;
+    config.thresholds.debounce_seconds = 0.0;
+    config.warmup_seconds = 0.0;
+    config
+}
+
+fn onset_indices(values: &[f64], scale: f64) -> Result<Vec<u64>, Box<dyn Error>> {
+    let mut detector = StaLtaDetector::new(detector_config(), 100.0)?;
+    let mut onsets = Vec::new();
+    for value in values {
+        if let Some(onset) = detector
+            .observe(*value * scale, Eligibility::Eligible)
+            .candidate
+        {
+            onsets.push(onset.first_crossing_index);
+        }
+    }
+    Ok(onsets)
+}
+
+struct SequenceClock {
+    readings: Mutex<VecDeque<ClockReading>>,
+}
+
+impl SequenceClock {
+    fn new(readings: impl IntoIterator<Item = ClockReading>) -> Self {
+        Self {
+            readings: Mutex::new(readings.into_iter().collect()),
+        }
+    }
+}
+
+impl Clock for SequenceClock {
+    fn now(&self) -> Result<ClockReading, ClockError> {
+        self.readings
+            .lock()
+            .map_err(|_| ClockError::Poisoned)?
+            .pop_front()
+            .ok_or(ClockError::Poisoned)
+    }
+}
+
+#[test]
+fn qualified_count_frame_reaches_unselected_recursive_sta_lta_candidate()
+-> Result<(), Box<dyn Error>> {
+    let frames = count_frames()?;
+    let valid_values = frames
+        .iter()
+        .flat_map(|frame| frame.valid_values().unwrap_or_default().iter().copied())
+        .collect::<Vec<_>>();
+    assert!(!valid_values.is_empty());
+
+    // Recursive STA/LTA consumes squared station-local values. The same real
+    // implementation therefore has identical onset indices under nonzero
+    // scale and sign changes, while its threshold provenance stays explicit.
+    let baseline_onsets = onset_indices(&valid_values, 1.0)?;
+    assert!(!baseline_onsets.is_empty());
+    assert_eq!(baseline_onsets, onset_indices(&valid_values, 2.0)?);
+    assert_eq!(baseline_onsets, onset_indices(&valid_values, -1.0)?);
+
+    let detector_config = detector_config();
+    let mut processor = QualifiedCountStationProcessor::new(
+        QualifiedCountStationProcessorConfig::new(8)?,
+        move |rate_hz| {
+            StaLtaDetector::new(detector_config.clone(), rate_hz).map_err(|error| {
+                QualifiedCountStationError::UnusableDetector {
+                    rate_hz,
+                    detail: error.to_string(),
+                }
+            })
+        },
+    );
+    let clock = clock()?;
+    let mut candidates = Vec::new();
+    for frame in &frames {
+        clock.advance(DurationNanos::from_nanos(1))?;
+        candidates.extend(
+            processor
+                .observe(frame, &clock)?
+                .candidates()
+                .iter()
+                .cloned(),
+        );
+    }
+    assert!(!candidates.is_empty());
+    for candidate in &candidates {
+        candidate.validate()?;
+        assert_eq!(
+            candidate.detector.threshold_basis,
+            Some(ThresholdBasis::Unselected)
+        );
+        assert_eq!(candidate.detector.detector, "recursive-sta-lta");
+        assert_eq!(candidate.lineage.unit, "COUNTS");
+        assert!(!candidate.lineage.response_corrected);
+        assert!(!candidate.lineage.canonical_orientation);
+        assert_eq!(candidate.stream.component.as_deref(), Some("HHZ"));
+        assert_eq!(candidate.stream.contributing_sources.len(), 1);
+        assert!(!candidate.declares_event);
+        assert!(!candidate.warning_capability);
+        assert!(candidate.experimental);
+    }
+    let statistics = processor.statistics();
+    assert_eq!(
+        usize::try_from(statistics.valid_samples_observed)?,
+        valid_values.len()
+    );
+    assert_eq!(usize::try_from(statistics.candidates)?, candidates.len());
+    Ok(())
+}
+
+#[test]
+fn adapter_clock_failure_rolls_back_detector_state_and_counters() -> Result<(), Box<dyn Error>> {
+    let frames = count_frames()?;
+    let frame = frames
+        .iter()
+        .find(|frame| {
+            frame
+                .valid_values()
+                .is_some_and(|values| !values.is_empty())
+        })
+        .ok_or("fixture produced no valid count frame")?;
+    let detector_config = detector_config();
+    let mut processor = QualifiedCountStationProcessor::new(
+        QualifiedCountStationProcessorConfig::new(8)?,
+        move |rate_hz| {
+            StaLtaDetector::new(detector_config.clone(), rate_hz).map_err(|error| {
+                QualifiedCountStationError::UnusableDetector {
+                    rate_hz,
+                    detail: error.to_string(),
+                }
+            })
+        },
+    );
+    let summary = frame.summary();
+    let completed_monotonic = summary.processing_completed_at_monotonic.nanos();
+    let completed_utc = summary.processing_completed_at_utc.unix_nanos();
+    let clock = SequenceClock::new([
+        ClockReading {
+            utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(completed_utc + 2)?),
+            monotonic: MonotonicTimestamp::from_nanos(completed_monotonic + 2),
+        },
+        ClockReading {
+            utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(completed_utc + 3)?),
+            // Deliberately before adapter start: failure occurs only after the
+            // detector consumed the complete valid slice.
+            monotonic: MonotonicTimestamp::from_nanos(completed_monotonic + 1),
+        },
+    ]);
+    assert!(matches!(
+        processor.observe(frame, &clock),
+        Err(QualifiedCountStationError::StationTiming(_))
+    ));
+    let statistics = processor.statistics();
+    assert_eq!(statistics.frames_observed, 0);
+    assert_eq!(statistics.valid_samples_observed, 0);
+    assert_eq!(statistics.candidates, 0);
+    assert_eq!(statistics.resets, 0);
+    assert_eq!(statistics.tracked_streams, 0);
+    Ok(())
+}
+
+#[test]
+fn exp0018_adapter_rejects_non_unselected_threshold_provenance() -> Result<(), Box<dyn Error>> {
+    let frames = count_frames()?;
+    let frame = frames
+        .iter()
+        .find(|frame| {
+            frame
+                .valid_values()
+                .is_some_and(|values| !values.is_empty())
+        })
+        .ok_or("fixture produced no valid count frame")?;
+    let mut detector_config = detector_config();
+    detector_config.thresholds.basis = ThresholdBasis::Synthetic;
+    detector_config.thresholds.version = "synthetic-test-only/1".to_owned();
+    let mut processor = QualifiedCountStationProcessor::new(
+        QualifiedCountStationProcessorConfig::new(8)?,
+        move |rate_hz| {
+            StaLtaDetector::new(detector_config.clone(), rate_hz).map_err(|error| {
+                QualifiedCountStationError::UnusableDetector {
+                    rate_hz,
+                    detail: error.to_string(),
+                }
+            })
+        },
+    );
+    assert_eq!(
+        processor.observe(frame, &clock()?),
+        Err(QualifiedCountStationError::ThresholdBasisNotUnselected {
+            observed: ThresholdBasis::Synthetic,
+        })
+    );
+    let statistics = processor.statistics();
+    assert_eq!(statistics.frames_observed, 0);
+    assert_eq!(statistics.tracked_streams, 0);
+    Ok(())
+}
