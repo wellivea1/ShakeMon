@@ -29,6 +29,7 @@ eew-exp0013-typed-native-passband-plan = "eew_reference.gate_a_native_passband:p
 eew-exp0013-typed-native-passband-evaluate = "eew_reference.gate_a_native_passband:exp0013_main"
 eew-exp0014-qualified-admitted-sample-plan = "eew_reference.gate_a_native_passband:plan_exp0014_main"
 eew-exp0014-qualified-admitted-sample-evaluate = "eew_reference.gate_a_native_passband:exp0014_main"
+eew-exp0017-observed-profile-qualified-admitted-sample-evaluate = "eew_reference.exp0017_observed_profile_qualified_admitted_sample_evaluation:main"
 eew-adr0077-typed-reference-fixture = "eew_reference.gate_a_native_passband:adr0077_public_fixture_main"
 eew-exp0016-miniseed-profile-qualification = "eew_reference.miniseed_profile_qualification:main"
 eew-stationxml-xsd-reference = "eew_reference.stationxml_xsd_reference:main"

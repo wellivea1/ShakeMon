@@ -51,9 +51,10 @@ pub(super) const RECORD_ROWS_HASH_DOMAIN: &[u8] =
     b"eew-exp0017-observed-profile-qualified-admitted-sample-record-rows-v1\0";
 pub(super) const PLAN_SUMMARY_HASH_DOMAIN: &[u8] =
     b"eew-exp0017-observed-profile-qualified-admitted-sample-plan-v1\0";
-const PLAN_OBJECT_RECORD_ROWS_HASH_DOMAIN: &[u8] =
+pub(super) const PLAN_OBJECT_RECORD_ROWS_HASH_DOMAIN: &[u8] =
     b"eew-exp0017-observed-profile-qualified-plan-object-record-rows-v1\0";
-const PLAN_OBJECTS_HASH_DOMAIN: &[u8] = b"eew-exp0017-observed-profile-qualified-plan-objects-v1\0";
+pub(super) const PLAN_OBJECTS_HASH_DOMAIN: &[u8] =
+    b"eew-exp0017-observed-profile-qualified-plan-objects-v1\0";
 
 const OUTPUT_ENVIRONMENT: &str = "EEW_GATE_A_EXP0017_PROFILE_PREFLIGHT_PATH";
 const PLAN_OUTPUT_ENVIRONMENT: &str = "EEW_GATE_A_EXP0017_PLAN_PATH";
@@ -308,21 +309,21 @@ struct ProfilePreflight {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-struct PlanRecordRow {
-    station_id: String,
-    interval_id: String,
-    fdsn: String,
-    object_content_sha256: String,
-    archive_record_ordinal: u64,
-    record_sha256: String,
-    record_start_unix_nanos: i64,
-    sample_count: u32,
-    timing_precision_basis: &'static str,
-    timing_quantum_nanos: u64,
-    segment_index: u32,
-    segment_sample_offset: u64,
-    record_offset_bytes: usize,
-    profile_id: &'static str,
+pub(super) struct PlanRecordRow {
+    pub(super) station_id: String,
+    pub(super) interval_id: String,
+    pub(super) fdsn: String,
+    pub(super) object_content_sha256: String,
+    pub(super) archive_record_ordinal: u64,
+    pub(super) record_sha256: String,
+    pub(super) record_start_unix_nanos: i64,
+    pub(super) sample_count: u32,
+    pub(super) timing_precision_basis: &'static str,
+    pub(super) timing_quantum_nanos: u64,
+    pub(super) segment_index: u32,
+    pub(super) segment_sample_offset: u64,
+    pub(super) record_offset_bytes: usize,
+    pub(super) profile_id: &'static str,
 }
 
 impl PlanRecordRow {
@@ -412,6 +413,24 @@ struct ValueFreePlan {
     deterministic_summary_sha256: String,
 }
 
+/// Header-only commitments that a production exporter must verify before its
+/// first sample decode. The rows cover only records intersecting the frozen
+/// configured intervals; the profile preflight still covers every record in
+/// every immutable daily object.
+pub(super) struct ProductionPlanBinding {
+    pub(super) record_rows: Vec<PlanRecordRow>,
+    pub(super) record_rows_sha256: String,
+    pub(super) candidate_valid_samples_by_stream: BTreeMap<String, u64>,
+    pub(super) profile_rows_sha256: String,
+}
+
+pub(super) struct ProductionDocumentBindings<'a> {
+    pub(super) profile_preflight_path: &'a Path,
+    pub(super) profile_preflight_sha256: &'a str,
+    pub(super) plan_path: &'a Path,
+    pub(super) plan_sha256: &'a str,
+}
+
 pub(super) fn export_profile_preflight(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
@@ -485,7 +504,7 @@ fn build_plan(
         &configuration_sha256,
         &configuration.corpus.acquisition_receipt_sha256,
     )?;
-    let record_rows = build_plan_rows(&observed_rows)?;
+    let record_rows = build_plan_rows(&observed_rows, &configuration.intervals)?;
     let record_rows_sha256 = domain_hash(
         RECORD_ROWS_HASH_DOMAIN,
         &record_rows
@@ -1070,7 +1089,239 @@ fn validate_bound_preflight(
     Ok(())
 }
 
-fn build_plan_rows(rows: &[ProfileHashRow]) -> Result<Vec<PlanRecordRow>, Box<dyn Error>> {
+pub(super) fn validate_production_inputs(
+    root: &Path,
+    receipt: &super::VerifiedEventRichReceipt,
+    configuration: &EventRichConfiguration,
+    configuration_sha256: &str,
+    documents: ProductionDocumentBindings<'_>,
+) -> Result<ProductionPlanBinding, Box<dyn Error>> {
+    let ProductionDocumentBindings {
+        profile_preflight_path,
+        profile_preflight_sha256: expected_profile_preflight_sha256,
+        plan_path,
+        plan_sha256: expected_plan_sha256,
+    } = documents;
+    validate_sha256(expected_profile_preflight_sha256)?;
+    validate_sha256(expected_plan_sha256)?;
+    let profile_preflight_path = profile_preflight_path.canonicalize()?;
+    let plan_path = plan_path.canonicalize()?;
+    refuse_file_in_git_worktree(&profile_preflight_path, "EXP-0017 profile preflight")?;
+    refuse_file_in_git_worktree(&plan_path, "EXP-0017 value-free plan")?;
+    let preflight_bytes = read_bounded_file(
+        &profile_preflight_path,
+        u64::try_from(MAX_PREFLIGHT_BYTES)?,
+        "EXP-0017 profile preflight",
+    )?;
+    let plan_bytes = read_bounded_file(
+        &plan_path,
+        u64::try_from(MAX_PREFLIGHT_BYTES)?,
+        "EXP-0017 value-free plan",
+    )?;
+    if preflight_bytes.len().saturating_add(plan_bytes.len()) > MAX_PREFLIGHT_BYTES {
+        return Err("EXP-0017 profile preflight and plan exceed 16 MiB".into());
+    }
+    validate_value_free_json(&preflight_bytes)?;
+    validate_value_free_json(&plan_bytes)?;
+    if sha256_hex(&preflight_bytes) != expected_profile_preflight_sha256
+        || sha256_hex(&plan_bytes) != expected_plan_sha256
+    {
+        return Err("EXP-0017 preflight or plan hash disagrees with its binding".into());
+    }
+
+    // Rebuild the complete header observation before any caller is permitted
+    // to invoke the waveform sample decoder.
+    let (observed_preflight, observed_profile_rows) = inspect_configuration(
+        root,
+        receipt,
+        configuration,
+        configuration_sha256.to_owned(),
+        EXP0017_REGISTRATION_SHA256.to_owned(),
+    )?;
+    let preflight: serde_json::Value = serde_json::from_slice(&preflight_bytes)?;
+    validate_bound_preflight(
+        &preflight,
+        &observed_preflight,
+        configuration_sha256,
+        &configuration.corpus.acquisition_receipt_sha256,
+    )?;
+
+    let record_rows = build_plan_rows(&observed_profile_rows, &configuration.intervals)?;
+    let record_rows_sha256 = domain_hash(
+        RECORD_ROWS_HASH_DOMAIN,
+        &record_rows
+            .iter()
+            .map(PlanRecordRow::hash_row)
+            .collect::<Vec<_>>(),
+    )?;
+    let topology = summarize_plan_rows(&record_rows, &configuration.intervals)?;
+    let object_plan_summaries_sha256 = domain_hash(
+        PLAN_OBJECTS_HASH_DOMAIN,
+        &topology
+            .objects
+            .iter()
+            .map(PlanObjectSummary::hash_row)
+            .collect::<Vec<_>>(),
+    )?;
+    let physical_unit_by_stream = registered_units(
+        topology
+            .candidate_valid_samples_by_stream
+            .keys()
+            .map(String::as_str),
+    )?;
+
+    let plan: serde_json::Value = serde_json::from_slice(&plan_bytes)?;
+    let fields = plan
+        .as_object()
+        .ok_or("EXP-0017 value-free plan is not an object")?;
+    let expected_fields = BTreeSet::from([
+        "schema_version",
+        "planner_identity",
+        "evidence_class",
+        "exp0017_registration_sha256",
+        "configuration_sha256",
+        "receipt_sha256",
+        "record_rows_emitted",
+        "record_rows_count",
+        "record_rows_sha256",
+        "object_plan_summaries",
+        "object_plan_summaries_sha256",
+        "candidate_valid_samples_by_stream",
+        "physical_unit_by_stream",
+        "profile_preflight_sha256",
+        "profile_rows_sha256",
+        "profile_classification_before_amplitudes",
+        "full_sample_decode_used",
+        "waveform_amplitudes_used",
+        "coalesced_trace_identity_used",
+        "interpolation_used",
+        "fitted_shift_used",
+        "timestamp_relabeling_used",
+        "outcome_selected_exclusion_used",
+        "deterministic_summary_sha256",
+    ]);
+    if fields.keys().map(String::as_str).collect::<BTreeSet<_>>() != expected_fields {
+        return Err("EXP-0017 value-free plan fields changed".into());
+    }
+    let record_rows_count = u64::try_from(record_rows.len())?;
+    let object_plan_summaries = serde_json::to_value(&topology.objects)?;
+    let candidate_counts = serde_json::to_value(&topology.candidate_valid_samples_by_stream)?;
+    let units = serde_json::to_value(&physical_unit_by_stream)?;
+    if fields
+        .get("schema_version")
+        .and_then(serde_json::Value::as_str)
+        != Some(PLAN_SCHEMA)
+        || fields
+            .get("planner_identity")
+            .and_then(serde_json::Value::as_str)
+            != Some(PLAN_IDENTITY)
+        || fields
+            .get("evidence_class")
+            .and_then(serde_json::Value::as_str)
+            != Some(EVIDENCE_CLASS)
+        || fields
+            .get("exp0017_registration_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(EXP0017_REGISTRATION_SHA256)
+        || fields
+            .get("configuration_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(configuration_sha256)
+        || fields
+            .get("receipt_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(configuration.corpus.acquisition_receipt_sha256.as_str())
+        || fields
+            .get("record_rows_emitted")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || fields
+            .get("record_rows_count")
+            .and_then(serde_json::Value::as_u64)
+            != Some(record_rows_count)
+        || fields
+            .get("record_rows_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(record_rows_sha256.as_str())
+        || fields.get("object_plan_summaries") != Some(&object_plan_summaries)
+        || fields
+            .get("object_plan_summaries_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(object_plan_summaries_sha256.as_str())
+        || fields.get("candidate_valid_samples_by_stream") != Some(&candidate_counts)
+        || fields.get("physical_unit_by_stream") != Some(&units)
+        || fields
+            .get("profile_preflight_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(expected_profile_preflight_sha256)
+        || fields
+            .get("profile_rows_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(observed_preflight.profile_rows_sha256.as_str())
+        || fields
+            .get("profile_classification_before_amplitudes")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || fields
+            .get("full_sample_decode_used")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || [
+            "waveform_amplitudes_used",
+            "coalesced_trace_identity_used",
+            "interpolation_used",
+            "fitted_shift_used",
+            "timestamp_relabeling_used",
+            "outcome_selected_exclusion_used",
+        ]
+        .iter()
+        .any(|name| fields.get(*name).and_then(serde_json::Value::as_bool) != Some(false))
+    {
+        return Err("EXP-0017 value-free plan lineage or topology changed".into());
+    }
+    let expected_summary = domain_hash(
+        PLAN_SUMMARY_HASH_DOMAIN,
+        &serde_json::json!([
+            EXP0017_REGISTRATION_SHA256,
+            configuration_sha256,
+            configuration.corpus.acquisition_receipt_sha256,
+            record_rows_sha256,
+            record_rows_count,
+            object_plan_summaries_sha256,
+            topology.candidate_valid_samples_by_stream,
+            physical_unit_by_stream,
+            expected_profile_preflight_sha256,
+            observed_preflight.profile_rows_sha256,
+        ]),
+    )?;
+    if fields
+        .get("deterministic_summary_sha256")
+        .and_then(serde_json::Value::as_str)
+        != Some(expected_summary.as_str())
+    {
+        return Err("EXP-0017 value-free plan summary hash disagrees".into());
+    }
+    Ok(ProductionPlanBinding {
+        record_rows,
+        record_rows_sha256,
+        candidate_valid_samples_by_stream: topology.candidate_valid_samples_by_stream,
+        profile_rows_sha256: observed_preflight.profile_rows_sha256,
+    })
+}
+
+fn build_plan_rows(
+    rows: &[ProfileHashRow],
+    intervals: &[super::ConfiguredInterval],
+) -> Result<Vec<PlanRecordRow>, Box<dyn Error>> {
+    let bounds = intervals
+        .iter()
+        .map(|interval| {
+            (
+                interval.interval_id.as_str(),
+                (interval.start_unix_nanos, interval.end_exclusive_unix_nanos),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut plan_rows = Vec::with_capacity(rows.len());
     let mut previous_object: Option<(String, String, String, String)> = None;
     let mut previous_end = 0_i64;
@@ -1078,6 +1329,15 @@ fn build_plan_rows(rows: &[ProfileHashRow]) -> Result<Vec<PlanRecordRow>, Box<dy
     let mut segment_index = 0_u32;
     let mut segment_sample_offset = 0_u64;
     for row in rows {
+        let (interval_start, interval_end) = bounds
+            .get(row.interval_id.as_str())
+            .copied()
+            .ok_or("EXP-0017 profile row names an unknown interval")?;
+        if row.expected_next_sample_time_unix_nanos <= interval_start
+            || row.start_time_unix_nanos >= interval_end
+        {
+            continue;
+        }
         let object = (
             row.station_id.clone(),
             row.interval_id.clone(),
@@ -1560,6 +1820,14 @@ mod tests {
         }
     }
 
+    fn interval(start: i64, end: i64) -> super::super::ConfiguredInterval {
+        super::super::ConfiguredInterval {
+            interval_id: "window_01".to_owned(),
+            start_unix_nanos: start,
+            end_exclusive_unix_nanos: end,
+        }
+    }
+
     #[test]
     fn plan_segmentation_resets_on_true_gap_and_profile_change() -> Result<(), Box<dyn Error>> {
         let rows = vec![
@@ -1568,7 +1836,7 @@ mod tests {
             profile_row(2, 4_000_000_000, 6_000_000_000, SIGNATURE_6B91),
             profile_row(3, 7_000_000_000, 9_000_000_000, SIGNATURE_6B91),
         ];
-        let plan = build_plan_rows(&rows)?;
+        let plan = build_plan_rows(&rows, &[interval(0, 9_000_000_000)])?;
         assert_eq!(
             plan.iter()
                 .map(|row| (row.segment_index, row.segment_sample_offset))
@@ -1582,6 +1850,27 @@ mod tests {
             )?,
             "0".repeat(64)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_commits_only_records_intersecting_the_frozen_interval() -> Result<(), Box<dyn Error>> {
+        let rows = vec![
+            profile_row(0, -4_000_000_000, -2_000_000_000, SIGNATURE_85BB),
+            profile_row(1, -1_000_000_000, 1_000_000_000, SIGNATURE_85BB),
+            profile_row(2, 1_000_000_000, 3_000_000_000, SIGNATURE_85BB),
+            profile_row(3, 4_000_000_000, 6_000_000_000, SIGNATURE_85BB),
+        ];
+        let plan = build_plan_rows(&rows, &[interval(0, 4_000_000_000)])?;
+        assert_eq!(
+            plan.iter()
+                .map(|row| row.archive_record_ordinal)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(plan[0].segment_index, 0);
+        assert_eq!(plan[0].segment_sample_offset, 0);
+        assert_eq!(plan[1].segment_sample_offset, 200);
         Ok(())
     }
 

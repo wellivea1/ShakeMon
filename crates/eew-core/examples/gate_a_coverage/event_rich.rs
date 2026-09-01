@@ -150,6 +150,12 @@ pub(super) fn export_exp0017_value_free_plan(
     observed_profile_qualified_reference::export_plan(arguments)
 }
 
+pub(super) fn export_exp0017_qualified_admitted_samples(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export_exp0017(arguments)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfiguredRole {
