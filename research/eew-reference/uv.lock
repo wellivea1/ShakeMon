@@ -315,6 +315,7 @@ dependencies = [
 gate-a-stage-two = [
     { name = "numpy" },
     { name = "obspy" },
+    { name = "pillow" },
     { name = "scipy" },
 ]
 stationxml-xsd = [
@@ -334,6 +335,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.0,<3" },
     { name = "numpy", marker = "extra == 'gate-a-stage-two'", specifier = "==2.5.2" },
     { name = "obspy", marker = "extra == 'gate-a-stage-two'", specifier = "==1.5.0" },
+    { name = "pillow", marker = "extra == 'gate-a-stage-two'", specifier = "==12.3.0" },
     { name = "scipy", marker = "extra == 'gate-a-stage-two'", specifier = "==1.18.0" },
 ]
 provides-extras = ["gate-a-stage-two", "stationxml-xsd"]

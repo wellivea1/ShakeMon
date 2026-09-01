@@ -10,6 +10,7 @@ dependencies = ["numpy>=2.0,<3"]
 gate-a-stage-two = [
   "numpy==2.5.2",
   "obspy==1.5.0",
+  "pillow==12.3.0",
   "scipy==1.18.0",
 ]
 stationxml-xsd = ["lxml==6.1.2"]
@@ -30,6 +31,7 @@ eew-exp0013-typed-native-passband-evaluate = "eew_reference.gate_a_native_passba
 eew-exp0014-qualified-admitted-sample-plan = "eew_reference.gate_a_native_passband:plan_exp0014_main"
 eew-exp0014-qualified-admitted-sample-evaluate = "eew_reference.gate_a_native_passband:exp0014_main"
 eew-exp0017-observed-profile-qualified-admitted-sample-evaluate = "eew_reference.exp0017_observed_profile_qualified_admitted_sample_evaluation:main"
+eew-exp0018-qualified-count-domain-public-fixture-verify = "eew_reference.exp0018_qualified_count_domain_public_fixture:main"
 eew-adr0077-typed-reference-fixture = "eew_reference.gate_a_native_passband:adr0077_public_fixture_main"
 eew-exp0016-miniseed-profile-qualification = "eew_reference.miniseed_profile_qualification:main"
 eew-stationxml-xsd-reference = "eew_reference.stationxml_xsd_reference:main"
@@ -74,6 +76,8 @@ ignore = ["D203", "D213"]
 "src/eew_reference/miniseed_profile_qualification.py" = ["ANN401"]
 # lxml's extension types are intentionally kept behind a bounded offline API.
 "src/eew_reference/stationxml_xsd_reference.py" = ["ANN401"]
+# The public EXP-0018 verifier has bounded dynamic JSON and untyped ObsPy seams.
+"src/eew_reference/exp0018_qualified_count_domain_public_fixture.py" = ["ANN401"]
 # The viewer embeds self-contained JavaScript/HTML. Its line layout and en-dash
 # typography belong to that output language rather than Python source style.
 "src/eew_reference/viewer.py" = ["E501", "RUF001"]
