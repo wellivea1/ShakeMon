@@ -15,6 +15,8 @@ mod observed_profile_qualified_reference;
 mod public_typed_fixture;
 #[path = "event_rich/qualified_admitted_reference.rs"]
 mod qualified_admitted_reference;
+#[path = "event_rich/qualified_count_plan.rs"]
+mod qualified_count_plan;
 #[path = "event_rich/stage_two.rs"]
 mod stage_two;
 
@@ -154,6 +156,18 @@ pub(super) fn export_exp0017_qualified_admitted_samples(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     native_passband::export_exp0017(arguments)
+}
+
+pub(super) fn export_exp0018_profile_preflight(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    qualified_count_plan::export_profile_preflight(arguments)
+}
+
+pub(super) fn export_exp0018_value_free_plan(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    qualified_count_plan::export_plan(arguments)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
