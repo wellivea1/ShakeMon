@@ -37,9 +37,11 @@ const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 const MAX_CLOCK_OUTPUT_LINES: usize = 512;
 const MAX_ACL_RULES_PER_ROOT: usize = 256;
+#[cfg(windows)]
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const PROBE_FILE_BYTES: &[u8] = b"eew-rt0-reference-host-probe-v1\n";
+#[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x0000_2000;
 const FILESYSTEM_WRITE_RIGHTS_MASK: i64 = 0x001f_01f6;
