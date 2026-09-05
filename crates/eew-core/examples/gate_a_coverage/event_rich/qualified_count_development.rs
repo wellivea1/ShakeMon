@@ -8,6 +8,7 @@ use std::{
     path::PathBuf,
 };
 
+use eew_core::{QUALIFIED_COUNT_ANCHOR_IDENTITY, QualifiedCountInitialization};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -20,20 +21,31 @@ use super::super::{
 use super::{
     EVIDENCE_CLASS, EXP0018_MAX_PRODUCTION_BYTES, Exp0018AdmittedStream, Exp0018CandidateStream,
     Exp0018ProductionBundle, RecordPlanRow, domain_hash, find_repository_root, load_configuration,
-    prepare_exp0017_inputs, process_exp0018_prepared, read_bounded_file,
+    prepare_exp0017_inputs, process_qualified_count_prepared, read_bounded_file,
     refuse_file_in_git_worktree, sha256_hex, verify_event_rich_receipt, write_exp0018_bundle,
 };
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
-    if fields.len() != 7 {
+    if !(7..=8).contains(&fields.len()) {
         return Err(concat!(
             "usage: gate_a_coverage event-rich-qualified-count-development-export ",
             "<object-root> <receipt-json> <configuration-json> <configuration-sha256> ",
-            "<development-request-json> <development-request-sha256> <new-output-directory>"
+            "<development-request-json> <development-request-sha256> <new-output-directory> ",
+            "[first_sample_anchor|zero_state]"
         )
         .into());
     }
+    let initialization = match fields.get(7).map_or("first_sample_anchor", String::as_str) {
+        "first_sample_anchor" => QualifiedCountInitialization::FirstSampleAnchor,
+        "zero_state" => QualifiedCountInitialization::ZeroState,
+        _ => {
+            return Err(
+                "development initialization must be first_sample_anchor or zero_state".into(),
+            );
+        }
+    };
+    let anchored = !initialization.is_zero_state();
     let root = PathBuf::from(&fields[0]).canonicalize()?;
     if !root.is_dir() || find_repository_root(&root).is_some() {
         return Err("development inputs must be an outside-Git directory".into());
@@ -181,8 +193,11 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     {
         return Err("development decoded topology disagrees with the header plan".into());
     }
-    let processed =
-        process_exp0018_prepared(prepared, &topology.candidate_valid_samples_by_stream)?;
+    let processed = process_qualified_count_prepared(
+        prepared,
+        &topology.candidate_valid_samples_by_stream,
+        initialization,
+    )?;
     writeln!(
         io::stderr().lock(),
         "development: {} qualified-count streams processed",
@@ -218,7 +233,11 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     // Serialize the existing typed frames directly: conversion through Value
     // would reorder nested range fields that participate in topology hashes.
     let admitted = encode(&DevelopmentSidecar {
-        schema_version: "eew.qualified-count-development-admitted/1",
+        schema_version: if anchored {
+            "eew.qualified-count-development-admitted/2"
+        } else {
+            "eew.qualified-count-development-admitted/1"
+        },
         development_only: true,
         configuration_sha256: &configuration_sha256,
         development_request_sha256: &fields[5],
@@ -226,15 +245,19 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         streams: admitted_streams,
     })?;
     let candidate = encode(&DevelopmentSidecar {
-        schema_version: "eew.qualified-count-development-candidate/1",
+        schema_version: if anchored {
+            "eew.qualified-count-development-candidate/2"
+        } else {
+            "eew.qualified-count-development-candidate/1"
+        },
         development_only: true,
         configuration_sha256: &configuration_sha256,
         development_request_sha256: &fields[5],
         value_domain: "digital_counts",
         streams: candidate_streams,
     })?;
-    let manifest = encode(&json!({
-        "schema_version": "eew.qualified-count-development-production/1",
+    let mut manifest_value = json!({
+        "schema_version": if anchored { "eew.qualified-count-development-production/2" } else { "eew.qualified-count-development-production/1" },
         "development_only": true, "registered_experiment_run": false,
         "evidence_class": EVIDENCE_CLASS, "configuration_sha256": configuration_sha256,
         "development_request_sha256": fields[5],
@@ -257,7 +280,12 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
             {"relative_path": "candidate-values.json", "artifact_kind": "development_candidate_counts",
                 "sha256": sha256_hex(&candidate), "bytes": candidate.len()},
         ],
-    }))?;
+    });
+    if anchored {
+        manifest_value["input_conditioning"] = json!(QUALIFIED_COUNT_ANCHOR_IDENTITY);
+        manifest_value["product_pipeline_identity"] = json!(initialization.pipeline_identity());
+    }
+    let manifest = encode(&manifest_value)?;
     if manifest
         .len()
         .saturating_add(admitted.len())

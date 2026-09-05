@@ -201,11 +201,14 @@
 //! ```text
 //! event-rich-qualified-count-development-export <object-root> <receipt-json> \
 //!   <configuration-json> <configuration-sha256> \
-//!   <development-request-json> <development-request-sha256> <new-output-directory>
+//!   <development-request-json> <development-request-sha256> <new-output-directory> \
+//!   [first_sample_anchor|zero_state]
 //! ```
 //!
 //! It validates declared stations/channels/days before samples, does not contact
 //! a provider, and does not constitute a registered EXP-0018 execution.
+//! Development defaults to the versioned first-sample anchor; zero_state retains
+//! the previous development baseline without changing its frozen experiment.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;

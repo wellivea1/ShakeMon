@@ -2179,6 +2179,18 @@ fn process_exp0018_prepared(
     prepared: Vec<PreparedInterval>,
     expected_counts: &BTreeMap<String, u64>,
 ) -> Result<Vec<Exp0018ProcessedStream>, Box<dyn Error>> {
+    process_qualified_count_prepared(
+        prepared,
+        expected_counts,
+        eew_core::QualifiedCountInitialization::ZeroState,
+    )
+}
+
+fn process_qualified_count_prepared(
+    prepared: Vec<PreparedInterval>,
+    expected_counts: &BTreeMap<String, u64>,
+    initialization: eew_core::QualifiedCountInitialization,
+) -> Result<Vec<Exp0018ProcessedStream>, Box<dyn Error>> {
     let mut by_station = BTreeMap::<String, Vec<PreparedInterval>>::new();
     for item in prepared {
         by_station
@@ -2206,7 +2218,7 @@ fn process_exp0018_prepared(
         );
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let mut count = QualifiedCountDetectorInputAnalyzer::new(
-            QualifiedCountDetectorInputConfig::new(8, 1_024)?,
+            QualifiedCountDetectorInputConfig::new(8, 1_024)?.with_initialization(initialization),
         );
         let mut clock_nanos = 1_u64;
         let mut input_bases = BTreeMap::<String, Exp0018InputBasis>::new();
@@ -2417,7 +2429,7 @@ fn append_exp0018_windows(
                 return Err("EXP-0018 passband design changed inside one stream".into());
             }
             *passband_design = Some(design);
-            if summary.pipeline_identity != eew_core::QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY
+            if summary.pipeline_identity != count.config().initialization().pipeline_identity()
                 || summary.sample_rate_hz.to_bits() != 100.0_f64.to_bits()
                 || summary.sensitivity_applied
                 || summary.response_removed

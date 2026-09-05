@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 
 use eew_core::{
-    Clock, ClockError, EncodingRailAssessment, HealthUseRecommendation,
-    QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY, QualifiedCountAvailability, QualifiedCountContinuity,
-    QualifiedCountDetectorInputFrame, QualifiedCountInputBasis, QualifiedCountResetReason,
+    Clock, ClockError, EncodingRailAssessment, HealthUseRecommendation, QualifiedCountAvailability,
+    QualifiedCountContinuity, QualifiedCountDetectorInputFrame, QualifiedCountFirstSampleAnchor,
+    QualifiedCountInitialization, QualifiedCountInputBasis, QualifiedCountResetReason,
     RepeatedRailAssessment, WaveformHealthLevel,
 };
 use eew_detect::{
@@ -31,6 +31,8 @@ use thiserror::Error;
 /// Stable identity of the count-domain frame-to-candidate seam.
 pub const QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/exp0018-qualified-count-frame-to-candidate/1";
+pub const QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/2";
 
 /// Caller-owned resource configuration. Scientific detector configuration is
 /// still supplied by the detector factory and carries its own identity and
@@ -38,6 +40,8 @@ pub const QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY: &str =
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct QualifiedCountStationProcessorConfig {
     max_tracked_streams: usize,
+    #[serde(skip_serializing_if = "QualifiedCountInitialization::is_zero_state")]
+    initialization: QualifiedCountInitialization,
 }
 
 impl QualifiedCountStationProcessorConfig {
@@ -50,7 +54,25 @@ impl QualifiedCountStationProcessorConfig {
         }
         Ok(Self {
             max_tracked_streams,
+            initialization: QualifiedCountInitialization::ZeroState,
         })
+    }
+
+    #[must_use]
+    pub const fn with_initialization(
+        mut self,
+        initialization: QualifiedCountInitialization,
+    ) -> Self {
+        self.initialization = initialization;
+        self
+    }
+
+    const fn processor_identity(self) -> &'static str {
+        if self.initialization.is_zero_state() {
+            QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY
+        } else {
+            QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY
+        }
     }
 
     #[must_use]
@@ -133,6 +155,7 @@ struct StationKey {
 
 #[derive(Clone, Debug, PartialEq)]
 struct StationBasis {
+    first_sample_anchor: Option<QualifiedCountFirstSampleAnchor>,
     qualified_profile_id: String,
     metadata_snapshot_sha256: String,
     metadata_epoch_sha256: String,
@@ -151,6 +174,7 @@ impl StationBasis {
         sample_rate_hz: f64,
     ) -> Self {
         Self {
+            first_sample_anchor: value.first_sample_anchor.clone(),
             qualified_profile_id: observed_profile_id.to_owned(),
             metadata_snapshot_sha256: value.metadata_snapshot_sha256.clone(),
             metadata_epoch_sha256: value.metadata_epoch_sha256.clone(),
@@ -229,7 +253,7 @@ where
     pub fn statistics(&self) -> QualifiedCountStationProcessorStatistics {
         QualifiedCountStationProcessorStatistics {
             schema_version: "eew.qualified-count-station-processor.statistics/1",
-            processor_identity: QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY,
+            processor_identity: self.config.processor_identity(),
             frames_observed: self.counters.frames_observed,
             frames_without_available_output: self.counters.frames_without_available_output,
             health_excluded_frames: self.counters.health_excluded_frames,
@@ -267,6 +291,9 @@ where
         bump(&mut self.counters.frames_observed)?;
         let mut outcome = QualifiedCountFrameOutcome::default();
         let summary = frame.summary();
+        if summary.pipeline_identity != self.config.initialization.pipeline_identity() {
+            return Err(QualifiedCountStationError::ContradictoryFrame);
+        }
 
         let available = matches!(summary.availability, QualifiedCountAvailability::Available);
         let Some(basis) = summary.basis.as_ref() else {
@@ -284,6 +311,9 @@ where
         let Some(values) = frame.values() else {
             return Err(QualifiedCountStationError::ContradictoryFrame);
         };
+        if basis.first_sample_anchor.is_none() != self.config.initialization.is_zero_state() {
+            return Err(QualifiedCountStationError::ContradictoryFrame);
+        }
         if !available || values.len() != summary.output_sample_count {
             return Err(QualifiedCountStationError::ContradictoryFrame);
         }
@@ -442,8 +472,8 @@ where
                 lineage: InputLineage {
                     pipeline_identity: format!(
                         "{} -> {}",
-                        QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY,
-                        QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY
+                        summary.pipeline_identity,
+                        self.config.processor_identity()
                     ),
                     unit: "COUNTS".to_owned(),
                     response_corrected: false,

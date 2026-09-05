@@ -45,12 +45,22 @@ bounded to 80 MiB and explicitly identifies itself as a development export.
 It uses the same production processing and typed frames as the frozen exporter.
 Its small header inventory identifies the first record of each qualified profile
 in configured object/record order, before waveform amplitudes are decoded.
+New development exports default to version 2: subtract the first observed
+integer count of each uninterrupted state segment, then apply the existing
+causal filter. Each frame retains the anchor count and exact raw sample identity.
+This assumes constant prehistory; it is not a pre-event mean or a physical unit.
+The 150-sample warmup, qualification, resets and native timestamps stay explicit.
+Append `zero_state` to reproduce the version 1 development baseline. The frozen
+EXP-0018 command retains zero-state behavior.
 
 From this package directory, `eew-qualified-count-development-evaluate --help`
 describes the matching independent evaluator. It verifies the manifest hash,
 reconstructs the source/time/reset contract and SciPy reference, then opens the
 candidate values. Optional hash-bound review criteria select reference-based
-inspection windows; diagnostics remain bounded to 32 MiB and the result to
+inspection windows. For version 2, the independent realization filters raw counts
+with SciPy constant-prehistory SOS state and verifies every anchor against raw
+ownership before candidate access. Version 1 exports remain readable. These
+diagnostics remain bounded to 32 MiB and the result to
 1 MiB. Development plots explicitly label the production and reference series.
 Every invocation uses new output paths outside Git. Development permits
 diagnosis and retries on its declared inputs; its outputs cannot be read as a

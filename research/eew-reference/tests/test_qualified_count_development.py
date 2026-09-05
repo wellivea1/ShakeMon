@@ -199,6 +199,7 @@ def test_actual_development_export_reconstructs_without_a_registered_run(
     args = _arguments(development_inputs, development_export, tmp_path / "result.json")
     result = development.evaluate(args)
     assert result["schema_version"] == development.RESULT_SCHEMA
+    assert result["input_conditioning"] == count.FIRST_SAMPLE_ANCHOR_IDENTITY
     assert result["development_only"] is True
     assert result["registered_experiment_run"] is False
     assert result["numerical_verdict"] == "insufficient_evidence"
@@ -308,6 +309,29 @@ def test_development_reader_rejects_frozen_experiment_identity(
             _arguments(development_inputs, production, tmp_path / "result.json")
         )
     assert not (tmp_path / "result.json").exists()
+
+
+def test_zero_state_development_v1_is_still_readable(
+    development_inputs: Path, tmp_path: Path
+) -> None:
+    production = tmp_path / "zero-state-production"
+    subprocess.run(
+        [*_export_command(development_inputs, production), "zero_state"],
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    manifest = json.loads((production / "manifest.json").read_bytes())
+    assert manifest["schema_version"] == development.LEGACY_PRODUCTION_SCHEMA
+    assert "input_conditioning" not in manifest
+    result = development.evaluate(
+        _arguments(development_inputs, production, tmp_path / "result.json")
+    )
+    assert result["input_conditioning"] == "zero_state"
+    for metric in result["numerical_comparisons"].values():
+        assert metric["comparison_samples"] == 138
+        assert metric["samplewise_tolerance_violations"] == 0
 
 
 def test_development_result_failure_removes_only_new_diagnostics(

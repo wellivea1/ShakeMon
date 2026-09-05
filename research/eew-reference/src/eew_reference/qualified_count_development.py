@@ -21,10 +21,12 @@ from . import gate_a_native_passband as base
 from . import gate_a_stage_two as legacy
 
 JsonObject = dict[str, Any]
-PRODUCTION_SCHEMA: Final = "eew.qualified-count-development-production/1"
-ADMITTED_SCHEMA: Final = "eew.qualified-count-development-admitted/1"
-CANDIDATE_SCHEMA: Final = "eew.qualified-count-development-candidate/1"
-RESULT_SCHEMA: Final = "eew.qualified-count-development-evaluation/1"
+PRODUCTION_SCHEMA: Final = "eew.qualified-count-development-production/2"
+ADMITTED_SCHEMA: Final = "eew.qualified-count-development-admitted/2"
+CANDIDATE_SCHEMA: Final = "eew.qualified-count-development-candidate/2"
+RESULT_SCHEMA: Final = "eew.qualified-count-development-evaluation/2"
+LEGACY_PRODUCTION_SCHEMA: Final = "eew.qualified-count-development-production/1"
+ANCHORED_PIPELINE: Final = "eew-core/qualified-count-detector-input/2"
 
 
 def _sidecar(value: JsonObject, schema: str, manifest: JsonObject) -> None:
@@ -76,6 +78,12 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         count.MAXIMUM_PRODUCTION_BYTES,
         "development manifest",
     )
+    anchored = manifest.get("schema_version") == PRODUCTION_SCHEMA
+    if manifest.get("schema_version") not in {
+        PRODUCTION_SCHEMA,
+        LEGACY_PRODUCTION_SCHEMA,
+    }:
+        raise ValueError("development manifest scope disagrees")
     legacy._require_exact_fields(
         manifest,
         {
@@ -99,11 +107,12 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
             "public_redistribution_authorized",
             "maximum_production_directory_bytes",
             "files",
-        },
+        }
+        | ({"input_conditioning", "product_pipeline_identity"} if anchored else set()),
         "development manifest",
     )
     if (
-        manifest["schema_version"] != PRODUCTION_SCHEMA
+        manifest["schema_version"] not in {PRODUCTION_SCHEMA, LEGACY_PRODUCTION_SCHEMA}
         or manifest["development_only"] is not True
         or manifest["registered_experiment_run"] is not False
         or manifest["evidence_class"] != count.EVIDENCE_CLASS
@@ -119,6 +128,11 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         != count.MAXIMUM_PRODUCTION_BYTES
     ):
         raise ValueError("development manifest scope disagrees")
+    if anchored and (
+        manifest["input_conditioning"] != count.FIRST_SAMPLE_ANCHOR_IDENTITY
+        or manifest["product_pipeline_identity"] != ANCHORED_PIPELINE
+    ):
+        raise ValueError("development conditioning identity disagrees")
     bound: dict[str, JsonObject] = {}
     for name in ("configuration", "receipt", "development_request"):
         path = count._argument_path(getattr(args, name), name, existing=True)
@@ -197,7 +211,11 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
     _, admitted, admitted_sha = count._read_sidecar(
         directory, descriptors[0], "admitted counts"
     )
-    _sidecar(admitted, ADMITTED_SCHEMA, manifest)
+    _sidecar(
+        admitted,
+        ADMITTED_SCHEMA if anchored else ADMITTED_SCHEMA.replace("/2", "/1"),
+        manifest,
+    )
     object_root = count._argument_path(args.object_root, "object root", existing=True)
     legacy._require_private_path(object_root, "object root", existing=True)
     inventories = base._read_inventories(object_root, receipt, configuration)
@@ -208,6 +226,7 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         inventories=inventories,
         plan=plan,
         coefficient_vector=coefficients,
+        first_sample_anchor=anchored,
     )
     del admitted
     review: JsonObject = {
@@ -235,13 +254,23 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
     _, candidate, candidate_sha = count._read_sidecar(
         directory, descriptors[1], "candidate counts"
     )
-    _sidecar(candidate, CANDIDATE_SCHEMA, manifest)
+    _sidecar(
+        candidate,
+        CANDIDATE_SCHEMA if anchored else CANDIDATE_SCHEMA.replace("/2", "/1"),
+        manifest,
+    )
     comparison = count.compare_candidate_streams(
-        candidate["streams"], references, coefficient_error
+        candidate["streams"],
+        references,
+        coefficient_error,
+        first_sample_anchor=anchored,
     )
     del candidate
     result: JsonObject = {
         "schema_version": RESULT_SCHEMA,
+        "input_conditioning": count.FIRST_SAMPLE_ANCHOR_IDENTITY
+        if anchored
+        else "zero_state",
         "development_only": True,
         "registered_experiment_run": False,
         "evidence_class": count.EVIDENCE_CLASS,

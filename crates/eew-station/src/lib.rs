@@ -38,6 +38,7 @@ pub mod envelope;
 mod qualified_count;
 
 pub use qualified_count::{
+    QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY,
     QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY, QualifiedCountFrameOutcome,
     QualifiedCountStationError, QualifiedCountStationProcessor,
     QualifiedCountStationProcessorConfig, QualifiedCountStationProcessorStatistics,

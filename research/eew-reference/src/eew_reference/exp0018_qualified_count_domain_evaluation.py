@@ -102,6 +102,7 @@ MAXIMUM_ALL_PRIVATE_OUTPUTS_BYTES: Final = 134_217_728
 SAMPLE_RATE_HZ: Final = 100.0
 SAMPLE_PERIOD_NANOS: Final = 10_000_000
 WARMUP_SAMPLES: Final = 150
+FIRST_SAMPLE_ANCHOR_IDENTITY: Final = "first_sample_constant_prehistory/1"
 SAMPLE_FLOOR: Final = 30_000
 REVIEW_WINDOW_SAMPLES: Final = 6_000
 REVIEW_WINDOW_NANOS: Final = 60_000_000_000
@@ -798,7 +799,9 @@ def _comparison_indices(value: object, sample_count: int) -> npt.NDArray[np.int6
     return np.asarray(result, dtype=np.int64)
 
 
-def _basis_catalog(value: object, fdsn: str) -> dict[str, JsonObject]:
+def _basis_catalog(
+    value: object, fdsn: str, *, first_sample_anchor: bool = False
+) -> dict[str, JsonObject]:
     catalog: dict[str, JsonObject] = {}
     expected_fields = {
         "value_domain",
@@ -824,6 +827,8 @@ def _basis_catalog(value: object, fdsn: str) -> dict[str, JsonObject]:
         "causal",
         "lookahead_samples",
     }
+    if first_sample_anchor:
+        expected_fields.add("first_sample_anchor")
     for item in legacy._array(value, "input basis catalog"):
         entry = legacy._object(item, "input basis entry")
         legacy._require_exact_fields(
@@ -832,6 +837,36 @@ def _basis_catalog(value: object, fdsn: str) -> dict[str, JsonObject]:
         identity = legacy._sha256(entry.get("basis_sha256"), "input basis SHA-256")
         basis = legacy._object(entry.get("basis"), "input basis")
         legacy._require_exact_fields(basis, expected_fields, "input basis")
+        if first_sample_anchor:
+            anchor = legacy._object(
+                basis.get("first_sample_anchor"), "first-sample anchor"
+            )
+            legacy._require_exact_fields(
+                anchor,
+                {
+                    "identity",
+                    "count",
+                    "raw_record_sha256",
+                    "source_index",
+                    "sample_time_unix_nanos",
+                },
+                "first-sample anchor",
+            )
+            if (
+                anchor.get("identity") != FIRST_SAMPLE_ANCHOR_IDENTITY
+                or not -(2**31)
+                <= legacy._integer(anchor.get("count"), "anchor count")
+                < 2**31
+                or legacy._integer(anchor.get("source_index"), "anchor source index")
+                < 0
+            ):
+                raise QualifiedCountEvaluationError(
+                    "first-sample anchor identity or count is invalid"
+                )
+            legacy._sha256(anchor.get("raw_record_sha256"), "anchor raw record")
+            legacy._utc_nanos(
+                anchor.get("sample_time_unix_nanos"), "anchor sample time"
+            )
         location_value = basis.get("location")
         if not isinstance(location_value, str):
             raise QualifiedCountEvaluationError("basis location is not a string")
@@ -1002,6 +1037,7 @@ def reconstruct_references(
     inventories: dict[str, Inventory],
     plan: JsonObject,
     coefficient_vector: FloatArray,
+    first_sample_anchor: bool = False,
 ) -> ReferenceBundle:
     """Reconstruct count values and ownership after caller-specific admission."""
     bounds = _configured_bounds(configuration)
@@ -1037,7 +1073,9 @@ def reconstruct_references(
             raise QualifiedCountEvaluationError(
                 "EXP-0018 admitted value domain changed"
             )
-        catalog = _basis_catalog(stream.get("input_bases"), fdsn)
+        catalog = _basis_catalog(
+            stream.get("input_bases"), fdsn, first_sample_anchor=first_sample_anchor
+        )
         used_bases: dict[str, int] = {}
         inventory = inventories.get(station_id)
         if inventory is None:
@@ -1047,6 +1085,7 @@ def reconstruct_references(
         state = np.zeros((sos.shape[0], 2), dtype=np.float64)
         processed = 0
         seen = False
+        anchor: JsonObject | None = None
         reference_frames: list[ReferenceFrame] = []
         for expected_ordinal, frame_value in enumerate(
             legacy._array(stream.get("frames"), "admitted frames")
@@ -1186,6 +1225,28 @@ def reconstruct_references(
                 start = owner.frame_first_index
                 end = start + owner.count
                 source = np.asarray(integers32[start:end], dtype=np.float64)
+                if first_sample_anchor:
+                    if continuity_state in {"first_observed", "reset"}:
+                        anchor = {
+                            "identity": FIRST_SAMPLE_ANCHOR_IDENTITY,
+                            "count": int(integers32[start]),
+                            "raw_record_sha256": owner.record_sha256,
+                            "source_index": owner.source_first_index,
+                            "sample_time_unix_nanos": owner.source_first_timestamp,
+                        }
+                        # Independent realization: filter the uncentered raw
+                        # counts with SciPy's constant-prehistory SOS state.
+                        state = signal.sosfilt_zi(sos) * float(source[0])
+                    basis = catalog.get(owner.basis_sha256)
+                    if (
+                        anchor is None
+                        or basis is None
+                        or basis.get("first_sample_anchor") != anchor
+                    ):
+                        raise QualifiedCountEvaluationError(
+                            "first-sample anchor disagrees with "
+                            "independent raw ownership"
+                        )
                 filtered, state = signal.sosfilt(sos, source, zi=state)
                 filtered = np.asarray(filtered, dtype=np.float64)
                 if not np.isfinite(filtered).all():
@@ -1561,7 +1622,11 @@ def _validate_candidate(
 
 
 def compare_candidate_streams(
-    streams: object, references: ReferenceBundle, coefficient_error: float
+    streams: object,
+    references: ReferenceBundle,
+    coefficient_error: float,
+    *,
+    first_sample_anchor: bool = False,
 ) -> CandidateEvaluation:
     """Compare product rows and numerical values after caller-specific admission."""
     metrics: dict[str, JsonObject] = {}
@@ -1597,7 +1662,11 @@ def compare_candidate_streams(
             statistics.get("schema_version")
             != "eew.qualified-count-detector-input.statistics/1"
             or statistics.get("pipeline_identity")
-            != "eew-core/exp0018-qualified-count-detector-input/1"
+            != (
+                "eew-core/qualified-count-detector-input/2"
+                if first_sample_anchor
+                else "eew-core/exp0018-qualified-count-detector-input/1"
+            )
             or statistics.get("unavailable_frames") != 0
             or statistics.get("overload_rejections") != 0
         ):
