@@ -15,6 +15,27 @@ NOT AN OFFICIAL EARTHQUAKE WARNING SOURCE
 DO NOT USE FOR PROTECTIVE ACTION
 ```
 
+## Qualified-count production/reference composition
+
+Run the authored waveform/StationXML fixture through the actual Rust exporter
+and independent Python evaluator from this package directory:
+
+```text
+uv run --offline --locked --all-extras pytest tests/test_exp0017_profile_plan.py -k exp0018
+```
+
+The check reconstructs source ownership, native timestamps, metadata lineage,
+warmup and reset state before opening the filtered candidate sidecar. It keeps
+digital counts unscaled, distinguishes total valid samples from comparison
+interval samples, and checks deterministic export, no-clobber behavior and
+cleanup after diagnostic/result failures. The PNG diagnostics show raw counts,
+both filtered series, residuals and eligibility.
+
+The fixture substitutes authored corpus/review bindings only inside tests. It
+does not run the registered natural-data experiment or establish Gate A,
+detector accuracy or latency. Recorded fixture results are in
+[VALIDATION.md](VALIDATION.md#qualified-count-composition--2026-09-05).
+
 ## Layout
 
 | Module | Contents |

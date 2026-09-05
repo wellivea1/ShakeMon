@@ -180,11 +180,20 @@
 //!   <run-configuration-json> <run-configuration-sha256> \
 //!   <profile-preflight-json> <profile-preflight-sha256> \
 //!   <exp0018-registration-sha256>
+//! EEW_GATE_A_EXP0018_PRODUCTION_DIRECTORY=/absolute/new/production \
+//!   event-rich-exp0018-qualified-count-domain-export \
+//!   <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <profile-preflight-json> <profile-preflight-sha256> \
+//!   <value-free-plan-json> <value-free-plan-sha256> \
+//!   <exp0018-registration-sha256>
 //! ```
 //!
-//! These artifacts contain only exact header identities, topology commitments,
-//! declared metadata provenance, and count-domain claim limits. They decode no
-//! waveform sample and authorize no private execution by themselves.
+//! The preflight and plan contain only header identities, topology commitments,
+//! metadata provenance, and count-domain claim limits; they decode no samples.
+//! The production export performs the full decode and keeps admitted integers
+//! separate from filtered candidate values for the independent reference.
+//! The commands do not authorize private execution by themselves.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -464,6 +473,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0018-qualified-count-domain-plan") => {
             event_rich::export_exp0018_value_free_plan(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0018-qualified-count-domain-export") => {
+            event_rich::export_exp0018_qualified_count_values(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

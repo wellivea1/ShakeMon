@@ -34,6 +34,12 @@ from eew_reference import (
 from eew_reference import (
     exp0017_observed_profile_qualified_admitted_sample_review as review_aid,
 )
+from eew_reference import (
+    exp0018_qualified_count_domain_diagnostic as count_diagnostic,
+)
+from eew_reference import (
+    exp0018_qualified_count_domain_evaluation as count_evaluation,
+)
 from eew_reference import exp0018_qualified_count_domain_plan as count_plan
 from eew_reference import gate_a_native_passband as base
 from eew_reference import gate_a_stage_two as stage_two
@@ -425,6 +431,47 @@ def exp0018_plan(exp0018_public_fixture: Path, exp0018_preflight: Path) -> Path:
             _sha256(configuration),
             str(exp0018_preflight),
             _sha256(exp0018_preflight),
+            EXP0018_REGISTRATION_SHA256,
+        ],
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return output
+
+
+@pytest.fixture(scope="session")
+def exp0018_production(
+    exp0018_public_fixture: Path,
+    exp0018_preflight: Path,
+    exp0018_plan: Path,
+) -> Path:
+    """Run the sole-decode EXP-0018 exporter over public authored records."""
+    output = exp0018_preflight.parent / "production"
+    configuration = exp0018_public_fixture / "configuration.json"
+    environment = dict(os.environ)
+    environment["EEW_GATE_A_EXP0018_PRODUCTION_DIRECTORY"] = str(output)
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--locked",
+            "-p",
+            "eew-core",
+            "--example",
+            "gate_a_coverage",
+            "--",
+            "event-rich-exp0018-qualified-count-domain-export",
+            str(exp0018_public_fixture / "inputs"),
+            str(exp0018_public_fixture / "receipt.json"),
+            str(configuration),
+            _sha256(configuration),
+            str(exp0018_preflight),
+            _sha256(exp0018_preflight),
+            str(exp0018_plan),
+            _sha256(exp0018_plan),
             EXP0018_REGISTRATION_SHA256,
         ],
         cwd=REPOSITORY_ROOT,
@@ -993,10 +1040,248 @@ def test_exp0018_preflight_and_plan_are_fresh_bounded_count_contracts(
     assert plan["lookahead_samples"] == 0
 
 
+def test_exp0018_production_is_one_decode_compact_and_count_domain(
+    exp0018_production: Path,
+) -> None:
+    manifest = json.loads(
+        (exp0018_production / "manifest.json").read_text(encoding="utf-8")
+    )
+    admitted = json.loads(
+        (exp0018_production / "admitted-integers.json").read_text(encoding="utf-8")
+    )
+    candidate = json.loads(
+        (exp0018_production / "candidate-values.json").read_text(encoding="utf-8")
+    )
+    assert (
+        manifest["schema_version"] == "eew.exp0018-qualified-count-domain-production/1"
+    )
+    assert manifest["exporter_identity"] == (
+        "eew-core/exp0018-qualified-count-domain-production-export/1"
+    )
+    assert manifest["output_value_domain"] == "digital_counts"
+    assert manifest["sensitivity_applied"] is False
+    assert manifest["maximum_production_directory_bytes"] == 83_886_080
+    assert admitted["full_private_raw_decode_count"] == 1
+    assert admitted["production_filtered_values_present"] is False
+    assert admitted["private_paths_present"] is False
+    assert candidate["admitted_integer_values_present"] is False
+    assert candidate["independent_reference_values_present"] is False
+    assert candidate["sensitivity_applied"] is False
+    assert [item["fdsn"] for item in admitted["streams"]] == [
+        "CI.GSC.--.HNZ",
+        "CI.PASC.00.HHZ",
+    ]
+    assert [item["fdsn"] for item in candidate["streams"]] == [
+        "CI.GSC.--.HNZ",
+        "CI.PASC.00.HHZ",
+    ]
+    assert all(item["input_bases"] for item in admitted["streams"])
+    assert all(item["frames"] for item in admitted["streams"])
+    assert all(item["frames"] for item in candidate["streams"])
+    for stream in candidate["streams"]:
+        statistics = stream["product_statistics"]
+        # The authored records include comparison-interval padding and six
+        # segments. Every segment must reset the canonical FDSN stream, even
+        # though the exported identity uses the dotted display representation.
+        assert statistics["valid_samples"] == 238
+        assert stream["valid_samples"] == 138
+        assert statistics["explicit_resets"] == 6
+        assert statistics["tracked_streams"] == 0
+        resets = [
+            continuity
+            for frame in stream["frames"]
+            for _, continuity in frame["continuity_occurrences"]
+            if continuity["state"] == "reset"
+        ]
+        assert len(resets) == 5
+        assert all(
+            {"reason": "explicit_reset_or_interval_boundary"} in item["reasons"]
+            for item in resets
+        )
+    assert (
+        sum(path.stat().st_size for path in exp0018_production.iterdir()) <= 83_886_080
+    )
+
+
+@pytest.fixture
+def exp0018_evaluation_arguments(
+    exp0018_public_fixture: Path,
+    exp0018_preflight: Path,
+    exp0018_plan: Path,
+    exp0018_production: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> argparse.Namespace:
+    """Bind the real evaluator to authored data without granting private access."""
+    configuration_path = exp0018_public_fixture / "configuration.json"
+    receipt_path = exp0018_public_fixture / "receipt.json"
+    registration_path = tmp_path / "registration.json"
+    criteria_path = tmp_path / "criteria.json"
+    registration_path.write_text("{}\n", encoding="utf-8")
+    criteria_path.write_text("{}\n", encoding="utf-8")
+    original_read_json = count_evaluation._read_bound_json
+
+    def read_json_for_public_fixture(
+        path: Path,
+        expected_sha256: str,
+        maximum: int,
+        label: str,
+    ) -> tuple[bytes, count_evaluation.JsonObject]:
+        if path in {registration_path, criteria_path}:
+            return path.read_bytes(), {}
+        return original_read_json(path, expected_sha256, maximum, label)
+
+    monkeypatch.setattr(
+        count_evaluation, "_read_bound_json", read_json_for_public_fixture
+    )
+    monkeypatch.setattr(count_evaluation, "_validate_registration", lambda _: None)
+    monkeypatch.setattr(base, "_require_registered_corpus_hashes", lambda *_: None)
+    configuration = json.loads(configuration_path.read_text(encoding="utf-8"))
+    interval_ids = [item["interval_id"] for item in configuration["intervals"]]
+    monkeypatch.setattr(
+        count_evaluation,
+        "_validate_review_criteria",
+        lambda _: {"non_catalog_interval_ids": interval_ids, "catalog_contexts": []},
+    )
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    preflight = attempt / "profile-preflight.json"
+    plan = attempt / "plan.json"
+    shutil.copyfile(exp0018_preflight, preflight)
+    shutil.copyfile(exp0018_plan, plan)
+    production = shutil.copytree(exp0018_production, attempt / "production")
+    manifest = production / "manifest.json"
+    return argparse.Namespace(
+        object_root=str(exp0018_public_fixture / "inputs"),
+        receipt=str(receipt_path),
+        receipt_sha256=_sha256(receipt_path),
+        configuration=str(configuration_path),
+        configuration_sha256=_sha256(configuration_path),
+        registration=str(registration_path),
+        registration_sha256=EXP0018_REGISTRATION_SHA256,
+        review_criteria=str(criteria_path),
+        review_criteria_sha256=count_evaluation.REVIEW_CRITERIA_SHA256,
+        profile_preflight=str(preflight),
+        profile_preflight_sha256=_sha256(preflight),
+        plan=str(plan),
+        plan_sha256=_sha256(plan),
+        production_export=str(manifest),
+        production_export_sha256=_sha256(manifest),
+        diagnostic_directory=str(attempt / "diagnostics"),
+        output=str(attempt / "result.json"),
+    )
+
+
+def test_exp0018_independent_evaluator_freezes_reference_and_selection_first(
+    exp0018_evaluation_arguments: argparse.Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evaluation_order: list[str] = []
+    original_read_sidecar = count_evaluation._read_sidecar
+    original_build_references = count_evaluation._build_references
+    original_select_review = count_evaluation._select_review_slices
+
+    def tracked_read_sidecar(
+        production_directory: Path,
+        descriptor: count_evaluation.JsonObject,
+        label: str,
+    ) -> tuple[bytes, count_evaluation.JsonObject, str]:
+        evaluation_order.append(Path(str(descriptor["relative_path"])).name)
+        return original_read_sidecar(production_directory, descriptor, label)
+
+    def tracked_build_references(
+        *args: object, **kwargs: object
+    ) -> count_evaluation.ReferenceBundle:
+        result = original_build_references(*args, **kwargs)  # type: ignore[arg-type]
+        evaluation_order.append("reference-frozen")
+        return result
+
+    def tracked_select_review(
+        review: count_evaluation.JsonObject,
+        run_configuration: count_evaluation.JsonObject,
+        references: count_evaluation.ReferenceBundle,
+    ) -> count_evaluation.JsonObject:
+        result = original_select_review(review, run_configuration, references)
+        evaluation_order.append("selection-frozen")
+        return result
+
+    monkeypatch.setattr(count_evaluation, "_read_sidecar", tracked_read_sidecar)
+    monkeypatch.setattr(count_evaluation, "_build_references", tracked_build_references)
+    monkeypatch.setattr(
+        count_evaluation, "_select_review_slices", tracked_select_review
+    )
+    diagnostics = Path(exp0018_evaluation_arguments.diagnostic_directory)
+    result_path = Path(exp0018_evaluation_arguments.output)
+    result = count_evaluation.evaluate_run(exp0018_evaluation_arguments)
+    assert result["schema_version"] == count_evaluation.RESULT_SCHEMA
+    assert result["evaluator_identity"] == count_evaluation.EVALUATOR_IDENTITY
+    assert result["stage_two_numerical_verdict"] == "insufficient_evidence"
+    assert (
+        result["reference_order"]["independent_private_raw_decode_performed"] is False
+    )
+    assert result["reference_freeze"]["review_selection_frozen_before_candidate_open"]
+    assert all(
+        metric["samplewise_tolerance_violations"] == 0
+        for metric in result["natural_record_comparisons"].values()
+    )
+    assert evaluation_order == [
+        "admitted-integers.json",
+        "reference-frozen",
+        "selection-frozen",
+        "candidate-values.json",
+    ]
+    assert result_path.is_file()
+    assert result_path.stat().st_size <= count_evaluation.MAXIMUM_RESULT_BYTES
+    assert diagnostics.is_dir()
+    assert result["review_selection"]["artifact_count"] <= 32
+
+
+@pytest.mark.parametrize("failure", ["diagnostic_cap", "result_encode", "result_write"])
+def test_exp0018_evaluation_failure_preserves_inputs_and_removes_partial_outputs(
+    exp0018_evaluation_arguments: argparse.Namespace,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    attempt = Path(exp0018_evaluation_arguments.output).parent
+    before = {
+        path.relative_to(attempt): path.read_bytes()
+        for path in attempt.rglob("*")
+        if path.is_file()
+    }
+
+    def fail_encoding(result: count_evaluation.JsonObject, committed: int) -> bytes:
+        raise OSError("injected result serialization failure")
+
+    def fail_write(path: Path, encoded: bytes) -> None:
+        raise OSError("injected result write failure")
+
+    if failure == "diagnostic_cap":
+        monkeypatch.setattr(count_diagnostic, "MAXIMUM_BYTES_PER_ARTIFACT", 1)
+    elif failure == "result_encode":
+        monkeypatch.setattr(count_evaluation, "_encode_sized_result", fail_encoding)
+    else:
+        monkeypatch.setattr(stage_two, "_atomic_write_new", fail_write)
+    with pytest.raises((OSError, count_evaluation.QualifiedCountEvaluationError)):
+        count_evaluation.evaluate_run(exp0018_evaluation_arguments)
+    assert not Path(exp0018_evaluation_arguments.output).exists()
+    assert not Path(exp0018_evaluation_arguments.diagnostic_directory).exists()
+    assert {path.name for path in attempt.iterdir()} == {
+        "profile-preflight.json",
+        "plan.json",
+        "production",
+    }
+    assert {
+        path.relative_to(attempt): path.read_bytes()
+        for path in attempt.rglob("*")
+        if path.is_file()
+    } == before
+
+
 def test_exp0018_preflight_and_plan_are_deterministic_and_no_clobber(
     exp0018_public_fixture: Path,
     exp0018_preflight: Path,
     exp0018_plan: Path,
+    exp0018_production: Path,
     tmp_path: Path,
 ) -> None:
     parent = tmp_path / "attempt"
@@ -1082,6 +1367,55 @@ def test_exp0018_preflight_and_plan_are_deterministic_and_no_clobber(
     )
     assert refused.returncode != 0
     assert second_plan.read_bytes() == before
+
+    second_production = parent / "production"
+    production_command = [
+        "cargo",
+        "run",
+        "--locked",
+        "-p",
+        "eew-core",
+        "--example",
+        "gate_a_coverage",
+        "--",
+        "event-rich-exp0018-qualified-count-domain-export",
+        str(exp0018_public_fixture / "inputs"),
+        str(exp0018_public_fixture / "receipt.json"),
+        str(configuration),
+        _sha256(configuration),
+        str(second_preflight),
+        _sha256(second_preflight),
+        str(second_plan),
+        _sha256(second_plan),
+        EXP0018_REGISTRATION_SHA256,
+    ]
+    environment["EEW_GATE_A_EXP0018_PRODUCTION_DIRECTORY"] = str(second_production)
+    subprocess.run(
+        production_command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert {path.name: path.read_bytes() for path in second_production.iterdir()} == {
+        path.name: path.read_bytes() for path in exp0018_production.iterdir()
+    }
+    production_before = {
+        path.name: path.read_bytes() for path in second_production.iterdir()
+    }
+    refused = subprocess.run(
+        production_command,
+        cwd=REPOSITORY_ROOT,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert {
+        path.name: path.read_bytes() for path in second_production.iterdir()
+    } == production_before
 
 
 def test_exp0018_strict_reader_rejects_claim_mutation(

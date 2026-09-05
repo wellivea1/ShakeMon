@@ -48,7 +48,8 @@ const PROFILE_OBJECTS_HASH_DOMAIN: &[u8] =
     b"eew-exp0018-qualified-count-domain-profile-objects-v1\0";
 const PROFILE_PREFLIGHT_HASH_DOMAIN: &[u8] =
     b"eew-exp0018-qualified-count-domain-profile-preflight-v1\0";
-const RECORD_ROWS_HASH_DOMAIN: &[u8] = b"eew-exp0018-qualified-count-domain-record-rows-v1\0";
+pub(super) const RECORD_ROWS_HASH_DOMAIN: &[u8] =
+    b"eew-exp0018-qualified-count-domain-record-rows-v1\0";
 const PLAN_OBJECT_RECORD_ROWS_HASH_DOMAIN: &[u8] =
     b"eew-exp0018-qualified-count-domain-plan-object-record-rows-v1\0";
 const PLAN_OBJECTS_HASH_DOMAIN: &[u8] = b"eew-exp0018-qualified-count-domain-plan-objects-v1\0";
@@ -250,6 +251,28 @@ struct ValueFreePlan {
     deterministic_summary_sha256: String,
 }
 
+/// Header-only commitments that the production exporter must reproduce before
+/// its sole full-record decode. No serialized EXP-0017 artifact is accepted.
+pub(super) struct ProductionPlanBinding {
+    pub(super) record_rows: Vec<PlanRecordRow>,
+    pub(super) record_rows_sha256: String,
+    pub(super) candidate_valid_samples_by_stream: BTreeMap<String, u64>,
+    pub(super) profile_rows_sha256: String,
+}
+
+pub(super) struct ProductionDocumentBindings<'a> {
+    pub(super) profile_preflight_path: &'a Path,
+    pub(super) profile_preflight_sha256: &'a str,
+    pub(super) plan_path: &'a Path,
+    pub(super) plan_sha256: &'a str,
+}
+
+struct EncodedPlan {
+    bytes: Vec<u8>,
+    record_rows_sha256: String,
+    candidate_valid_samples_by_stream: BTreeMap<String, u64>,
+}
+
 pub(super) fn export_profile_preflight(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
@@ -417,6 +440,26 @@ fn build_plan(
         return Err("EXP-0018 profile preflight disagrees with fresh header inspection".into());
     }
     let plan_rows = build_plan_rows(&rows, &configuration.intervals)?;
+    let profile_rows_sha256 = profile_rows_sha256(&preflight_bytes)?;
+    Ok(encode_plan(
+        &configuration,
+        observed_configuration_sha256,
+        fields[5].clone(),
+        profile_rows_sha256,
+        &plan_rows,
+        preflight_bytes.len(),
+    )?
+    .bytes)
+}
+
+fn encode_plan(
+    configuration: &super::EventRichConfiguration,
+    configuration_sha256: String,
+    profile_preflight_sha256: String,
+    profile_rows_sha256: String,
+    plan_rows: &[PlanRecordRow],
+    preflight_bytes: usize,
+) -> Result<EncodedPlan, Box<dyn Error>> {
     let record_rows_sha256 = domain_hash(
         RECORD_ROWS_HASH_DOMAIN,
         &plan_rows
@@ -424,14 +467,14 @@ fn build_plan(
             .map(PlanRecordRow::hash_row)
             .collect::<Vec<_>>(),
     )?;
-    let topology = summarize_plan_rows(&plan_rows, &configuration.intervals)?;
+    let topology = summarize_plan_rows(plan_rows, &configuration.intervals)?;
     require_registered_streams(
         topology
             .candidate_valid_samples_by_stream
             .keys()
             .map(String::as_str),
     )?;
-    let object_plan_summaries = fresh_plan_object_summaries(&topology.objects, &plan_rows)?;
+    let object_plan_summaries = fresh_plan_object_summaries(&topology.objects, plan_rows)?;
     let object_plan_summaries_sha256 = domain_hash(
         PLAN_OBJECTS_HASH_DOMAIN,
         &object_plan_summaries
@@ -440,12 +483,6 @@ fn build_plan(
             .collect::<Vec<_>>(),
     )?;
     let record_rows_count = u64::try_from(plan_rows.len())?;
-    let preflight: serde_json::Value = serde_json::from_slice(&preflight_bytes)?;
-    let profile_rows_sha256 = preflight
-        .get("profile_rows_sha256")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("EXP-0018 profile preflight omits its row hash")?
-        .to_owned();
     let declared_input_unit_by_stream = registered_map("M/S**2", "M/S");
     let declared_output_unit_by_stream = registered_map("COUNTS", "COUNTS");
     let output_value_domain_by_stream = registered_map("digital_counts", "digital_counts");
@@ -455,19 +492,19 @@ fn build_plan(
         evidence_class: EVIDENCE_CLASS,
         experiment_id: "EXP-0018",
         exp0018_registration_sha256: REGISTRATION_SHA256,
-        configuration_sha256: observed_configuration_sha256,
+        configuration_sha256,
         receipt_sha256: configuration.corpus.acquisition_receipt_sha256.clone(),
         required_streams: REQUIRED_STREAMS,
         record_rows_emitted: false,
         record_rows_count,
-        record_rows_sha256,
+        record_rows_sha256: record_rows_sha256.clone(),
         object_plan_summaries,
         object_plan_summaries_sha256,
-        candidate_valid_samples_by_stream: topology.candidate_valid_samples_by_stream,
+        candidate_valid_samples_by_stream: topology.candidate_valid_samples_by_stream.clone(),
         declared_input_unit_by_stream,
         declared_output_unit_by_stream,
         output_value_domain_by_stream,
-        profile_preflight_sha256: fields[5].clone(),
+        profile_preflight_sha256,
         profile_rows_sha256,
         profile_classification_before_amplitudes: true,
         full_sample_decode_used: false,
@@ -492,11 +529,103 @@ fn build_plan(
         deterministic_summary_sha256,
     })?;
     json.push(b'\n');
-    if preflight_bytes.len().saturating_add(json.len()) > MAXIMUM_PREFLIGHT_AND_PLAN_BYTES {
+    if preflight_bytes.saturating_add(json.len()) > MAXIMUM_PREFLIGHT_AND_PLAN_BYTES {
         return Err("EXP-0018 profile preflight and plan exceed 8 MiB".into());
     }
     validate_value_free_json(&json)?;
-    Ok(json)
+    Ok(EncodedPlan {
+        bytes: json,
+        record_rows_sha256,
+        candidate_valid_samples_by_stream: topology.candidate_valid_samples_by_stream,
+    })
+}
+
+fn profile_rows_sha256(preflight_bytes: &[u8]) -> Result<String, Box<dyn Error>> {
+    let preflight: serde_json::Value = serde_json::from_slice(preflight_bytes)?;
+    preflight
+        .get("profile_rows_sha256")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "EXP-0018 profile preflight omits its row hash".into())
+}
+
+pub(super) fn validate_production_inputs(
+    root: &Path,
+    receipt: &super::VerifiedEventRichReceipt,
+    configuration: &super::EventRichConfiguration,
+    configuration_sha256: &str,
+    documents: ProductionDocumentBindings<'_>,
+) -> Result<ProductionPlanBinding, Box<dyn Error>> {
+    let ProductionDocumentBindings {
+        profile_preflight_path,
+        profile_preflight_sha256: expected_profile_preflight_sha256,
+        plan_path,
+        plan_sha256: expected_plan_sha256,
+    } = documents;
+    validate_sha256(expected_profile_preflight_sha256)?;
+    validate_sha256(expected_plan_sha256)?;
+    let profile_preflight_path = profile_preflight_path.canonicalize()?;
+    let plan_path = plan_path.canonicalize()?;
+    refuse_file_in_git_worktree(&profile_preflight_path, "EXP-0018 profile preflight")?;
+    refuse_file_in_git_worktree(&plan_path, "EXP-0018 value-free plan")?;
+    let preflight_bytes = read_bounded_file(
+        &profile_preflight_path,
+        u64::try_from(MAXIMUM_PREFLIGHT_AND_PLAN_BYTES)?,
+        "EXP-0018 profile preflight",
+    )?;
+    let plan_bytes = read_bounded_file(
+        &plan_path,
+        u64::try_from(MAXIMUM_PREFLIGHT_AND_PLAN_BYTES)?,
+        "EXP-0018 value-free plan",
+    )?;
+    if preflight_bytes.len().saturating_add(plan_bytes.len()) > MAXIMUM_PREFLIGHT_AND_PLAN_BYTES {
+        return Err("EXP-0018 profile preflight and plan exceed 8 MiB".into());
+    }
+    validate_value_free_json(&preflight_bytes)?;
+    validate_value_free_json(&plan_bytes)?;
+    if sha256_hex(&preflight_bytes) != expected_profile_preflight_sha256
+        || sha256_hex(&plan_bytes) != expected_plan_sha256
+    {
+        return Err("EXP-0018 preflight or plan hash disagrees with its binding".into());
+    }
+
+    // Rebuild every header commitment before returning rows to the caller that
+    // owns the sole full-record decode.
+    let (prior, profile_rows) = inspect_configuration(
+        root,
+        receipt,
+        configuration,
+        configuration_sha256.to_owned(),
+        REGISTRATION_SHA256.to_owned(),
+    )?;
+    let expected_preflight = encode_profile_preflight(
+        configuration,
+        configuration_sha256.to_owned(),
+        prior,
+        &profile_rows,
+    )?;
+    if preflight_bytes != expected_preflight {
+        return Err("EXP-0018 profile preflight disagrees with fresh header inspection".into());
+    }
+    let profile_rows_sha256 = profile_rows_sha256(&preflight_bytes)?;
+    let record_rows = build_plan_rows(&profile_rows, &configuration.intervals)?;
+    let expected_plan = encode_plan(
+        configuration,
+        configuration_sha256.to_owned(),
+        expected_profile_preflight_sha256.to_owned(),
+        profile_rows_sha256.clone(),
+        &record_rows,
+        preflight_bytes.len(),
+    )?;
+    if plan_bytes != expected_plan.bytes {
+        return Err("EXP-0018 value-free plan disagrees with fresh header inspection".into());
+    }
+    Ok(ProductionPlanBinding {
+        record_rows,
+        record_rows_sha256: expected_plan.record_rows_sha256,
+        candidate_valid_samples_by_stream: expected_plan.candidate_valid_samples_by_stream,
+        profile_rows_sha256,
+    })
 }
 
 fn fresh_profile_object_summaries(
