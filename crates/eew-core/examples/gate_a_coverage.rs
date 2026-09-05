@@ -194,6 +194,18 @@
 //! The production export performs the full decode and keeps admitted integers
 //! separate from filtered candidate values for the independent reference.
 //! The commands do not authorize private execution by themselves.
+//!
+//! Ordinary development uses a distinct command and artifact identity, with
+//! the same qualified production path and an explicit development request:
+//!
+//! ```text
+//! event-rich-qualified-count-development-export <object-root> <receipt-json> \
+//!   <configuration-json> <configuration-sha256> \
+//!   <development-request-json> <development-request-sha256> <new-output-directory>
+//! ```
+//!
+//! It validates declared stations/channels/days before samples, does not contact
+//! a provider, and does not constitute a registered EXP-0018 execution.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -476,6 +488,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0018-qualified-count-domain-export") => {
             event_rich::export_exp0018_qualified_count_values(std::env::args().skip(2))
+        }
+        Some("event-rich-qualified-count-development-export") => {
+            event_rich::export_qualified_count_development(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

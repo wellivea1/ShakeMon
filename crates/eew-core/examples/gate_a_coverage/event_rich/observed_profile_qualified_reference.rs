@@ -167,7 +167,7 @@ pub(super) const SECONDARY_DOMAIN: SecondaryDomain = SecondaryDomain {
     v3_flags_exact_set: [0],
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct ProfileHashRow {
     pub(super) station_id: String,
     pub(super) interval_id: String,
@@ -176,7 +176,7 @@ pub(super) struct ProfileHashRow {
     archive_record_ordinal: u64,
     record_offset_bytes: usize,
     record_sha256: String,
-    profile_id: &'static str,
+    pub(super) profile_id: &'static str,
     record_length_bytes: usize,
     start_time_unix_nanos: i64,
     expected_next_sample_time_unix_nanos: i64,

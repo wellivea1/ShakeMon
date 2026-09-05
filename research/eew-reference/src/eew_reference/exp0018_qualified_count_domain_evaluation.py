@@ -984,6 +984,26 @@ def _build_references(
         admitted.get("deterministic_summary_sha256"),
         "EXP-0018 admitted integers",
     )
+    return reconstruct_references(
+        admitted.get("streams"),
+        admitted_sha256=admitted_sha256,
+        configuration=configuration,
+        inventories=inventories,
+        plan=plan,
+        coefficient_vector=coefficient_vector,
+    )
+
+
+def reconstruct_references(
+    streams: object,
+    *,
+    admitted_sha256: str,
+    configuration: JsonObject,
+    inventories: dict[str, Inventory],
+    plan: JsonObject,
+    coefficient_vector: FloatArray,
+) -> ReferenceBundle:
+    """Reconstruct count values and ownership after caller-specific admission."""
     bounds = _configured_bounds(configuration)
     sos = base._sections()
     reference_coefficient_vector = np.asarray(sos.reshape(-1), dtype=np.float64)
@@ -995,7 +1015,7 @@ def _build_references(
     record_fragments: dict[tuple[object, ...], tuple[list[object], set[int]]] = {}
     candidate_counts: Counter[str] = Counter()
     profile_counts: Counter[str] = Counter()
-    for stream_value in legacy._array(admitted.get("streams"), "admitted streams"):
+    for stream_value in legacy._array(streams, "admitted streams"):
         stream = legacy._object(stream_value, "admitted stream")
         legacy._require_exact_fields(
             stream,
@@ -1535,9 +1555,18 @@ def _validate_candidate(
         candidate.get("deterministic_summary_sha256"),
         "EXP-0018 candidate values",
     )
+    return compare_candidate_streams(
+        candidate.get("streams"), references, coefficient_error
+    )
+
+
+def compare_candidate_streams(
+    streams: object, references: ReferenceBundle, coefficient_error: float
+) -> CandidateEvaluation:
+    """Compare product rows and numerical values after caller-specific admission."""
     metrics: dict[str, JsonObject] = {}
     frame_values_by_stream: dict[str, tuple[FloatArray, ...]] = {}
-    for stream_value in legacy._array(candidate.get("streams"), "candidate streams"):
+    for stream_value in legacy._array(streams, "candidate streams"):
         stream = legacy._object(stream_value, "candidate stream")
         legacy._require_exact_fields(
             stream,
@@ -1840,13 +1869,15 @@ def _select_review_slices(
             for start_value in np.unique(minute_starts):
                 start = int(start_value)
                 indices = np.flatnonzero(minute_starts == start)
-                expected = start + (
+                if indices.size != REVIEW_WINDOW_SAMPLES:
+                    continue
+                # UTC bins choose the interval; the observed native phase sets
+                # its sample grid. Do not round fractional-phase input times.
+                expected = timestamps[indices[0]] + (
                     np.arange(REVIEW_WINDOW_SAMPLES, dtype=np.int64)
                     * SAMPLE_PERIOD_NANOS
                 )
-                if indices.size != REVIEW_WINDOW_SAMPLES or not np.array_equal(
-                    timestamps[indices], expected
-                ):
+                if not np.array_equal(timestamps[indices], expected):
                     continue
                 windows.append(
                     {
@@ -2208,6 +2239,8 @@ def _write_review_plot(
     stream: ReferenceStream,
     candidate_frames: tuple[FloatArray, ...],
     selection: JsonObject,
+    *,
+    development: bool = False,
 ) -> JsonObject | None:
     import matplotlib.pyplot as plt
 
@@ -2228,13 +2261,18 @@ def _write_review_plot(
     try:
         axes[0].plot(seconds, broken(raw), linewidth=0.55, color="#4c566a")
         axes[0].set_ylabel("raw counts")
-        axes[1].plot(seconds, broken(candidate), linewidth=0.7, label="series A")
+        axes[1].plot(
+            seconds,
+            broken(candidate),
+            linewidth=0.7,
+            label="Rust production" if development else "series A",
+        )
         axes[1].plot(
             seconds,
             broken(reference),
             linewidth=0.6,
             alpha=0.8,
-            label="series B",
+            label="SciPy reference" if development else "series B",
         )
         axes[1].set_ylabel("causal counts")
         axes[1].legend(loc="upper right")
@@ -2244,14 +2282,15 @@ def _write_review_plot(
             linewidth=0.65,
             color="#bf616a",
         )
-        axes[2].set_ylabel("A minus B")
+        axes[2].set_ylabel("production minus reference" if development else "A minus B")
         axes[3].step(seconds, valid, linewidth=0.65, where="post")
         axes[3].set_ylabel("eligible")
         axes[3].set_ylim(-0.05, 1.05)
         axes[3].set_xlabel("seconds from selected native timestamp")
         kind = legacy._string(selection.get("kind"), "plot kind")
+        review_kind = "development" if development else "blinded"
         figure.suptitle(
-            f"Qualified count-domain blinded review — {stream.fdsn} — {kind}"
+            f"Qualified count-domain {review_kind} review — {stream.fdsn} — {kind}"
         )
         figure.text(
             0.01,
@@ -2327,11 +2366,15 @@ def _write_review_plot(
         "width_pixels": diagnostic.WIDTH,
         "height_pixels": diagnostic.HEIGHT,
         "color_model": "indexed_256_color",
-        "reviewer_plot_is_candidate_name_blinded": True,
-        "series_mapping_for_evidence_owner": {
-            "A": "Rust production",
-            "B": "independent SciPy reference",
-        },
+        "reviewer_plot_is_candidate_name_blinded": not development,
+        "series_mapping_for_evidence_owner": (
+            {
+                "Rust production": "Rust production",
+                "SciPy reference": "independent SciPy reference",
+            }
+            if development
+            else {"A": "Rust production", "B": "independent SciPy reference"}
+        ),
         "contains_provider_derived_values": True,
         "public_redistribution_authorized": False,
     }
@@ -2342,8 +2385,10 @@ def _write_review_aids(
     references: ReferenceBundle,
     candidate: CandidateEvaluation,
     frozen_selection: JsonObject,
+    *,
+    development: bool = False,
 ) -> JsonObject:
-    """Atomically write the bounded candidate-name-blinded PNG selection."""
+    """Atomically write bounded review PNGs with explicit development labels."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -2373,7 +2418,9 @@ def _write_review_aids(
                 raise QualifiedCountEvaluationError(
                     "frozen review selection names an absent stream"
                 )
-            artifact = _write_review_plot(temporary, stream, frames, selection)
+            artifact = _write_review_plot(
+                temporary, stream, frames, selection, development=development
+            )
             if artifact is not None:
                 artifacts.append(artifact)
                 if len(artifacts) > diagnostic.MAXIMUM_ARTIFACTS:
@@ -2396,8 +2443,16 @@ def _write_review_aids(
         temporary.replace(directory)
         return {
             **frozen_selection,
-            **diagnostic.identity_fields(),
-            **review_aid.identity_fields(),
+            **(
+                {
+                    "diagnostic_schema_version": (
+                        "eew.qualified-count-development-diagnostic/1"
+                    ),
+                    "development_only": True,
+                }
+                if development
+                else {**diagnostic.identity_fields(), **review_aid.identity_fields()}
+            ),
             "artifacts": artifacts,
             "artifact_count": len(artifacts),
             "maximum_artifacts": diagnostic.MAXIMUM_ARTIFACTS,

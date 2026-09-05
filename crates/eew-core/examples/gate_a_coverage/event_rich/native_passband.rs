@@ -56,6 +56,15 @@ use super::{
     validate_value_free_json, verify_event_rich_receipt, write_result_to_path,
 };
 
+#[path = "qualified_count_development.rs"]
+mod development;
+
+pub(super) fn export_count_development(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    development::export(arguments)
+}
+
 pub(super) const PLAN_SCHEMA: &str = "eew.exp0012-native-passband-plan/1";
 pub(super) const PLAN_IDENTITY: &str = "eew-reference/exp0012-native-passband-plan/1";
 pub(super) const EXPORT_SCHEMA: &str = "eew.exp0012-native-passband-production/2";

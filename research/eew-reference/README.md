@@ -36,6 +36,27 @@ does not run the registered natural-data experiment or establish Gate A,
 detector accuracy or latency. Recorded fixture results are in
 [VALIDATION.md](VALIDATION.md#qualified-count-composition--2026-09-05).
 
+For inspectable natural-record development, the separate
+`event-rich-qualified-count-development-export` example command accepts the
+object root, receipt, configuration and its hash, development request and its
+hash, and a new output directory. It verifies declared development stations,
+channels and UTC days before header qualification and decoding. The output is
+bounded to 80 MiB and explicitly identifies itself as a development export.
+It uses the same production processing and typed frames as the frozen exporter.
+Its small header inventory identifies the first record of each qualified profile
+in configured object/record order, before waveform amplitudes are decoded.
+
+From this package directory, `eew-qualified-count-development-evaluate --help`
+describes the matching independent evaluator. It verifies the manifest hash,
+reconstructs the source/time/reset contract and SciPy reference, then opens the
+candidate values. Optional hash-bound review criteria select reference-based
+inspection windows; diagnostics remain bounded to 32 MiB and the result to
+1 MiB. Development plots explicitly label the production and reference series.
+Every invocation uses new output paths outside Git. Development permits
+diagnosis and retries on its declared inputs; its outputs cannot be read as a
+registered EXP-0018 run. A numerical pass still needs the applicable Gate A
+development review before detector tuning.
+
 ## Layout
 
 | Module | Contents |

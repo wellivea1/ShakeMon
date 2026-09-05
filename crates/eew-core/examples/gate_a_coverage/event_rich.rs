@@ -176,6 +176,12 @@ pub(super) fn export_exp0018_qualified_count_values(
     native_passband::export_exp0018(arguments)
 }
 
+pub(super) fn export_qualified_count_development(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export_count_development(arguments)
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ConfiguredRole {
