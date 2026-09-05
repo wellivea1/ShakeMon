@@ -1,212 +1,142 @@
 # AGENTS.md
 
-## Mission
+## Mission and scope
 
-Build and evaluate an experimental open-source earthquake early warning platform that is more scientifically defensible, operationally robust, and feature-complete than the archived GlobalQuake 0.11.0 implementation.
+Build an experimental open-source earthquake early warning platform with a Rust
+scientific core, defensible detection and timing, reliable revisioned alerts,
+and a cross-platform reference client. The long-term comparison target is the
+archived GlobalQuake 0.11.0 implementation. Improvement claims require evidence.
 
-The system is intended to ingest legally accessible real-time seismic and geodetic data, derive causal observations, maintain multiple event hypotheses, estimate evolving source and ground-motion products, issue signed revisioned experimental decisions, and support a cross-platform reference client. It remains experimental until the applicable prospective, independent-review, legal, and operational gates are met.
+Complete the user's requested deliverable. A task ends when that deliverable is
+implemented, appropriately checked, and reported, or when a specific dependency
+blocks it. Repository-wide software completion is a release objective, not the
+default stopping rule for every task. Continue across milestones only when the
+user requests a campaign, goal, or broader deliverable.
 
-## Mandatory working method
+## Start with a small reading set
 
-Work through successive bounded, evidence-backed milestones in the current
-iteration and dependency order from
-`internal/planning/03-iterative-build-plan.md`. A bounded milestone is a
-reviewable commit unit, not a session stopping rule. After its evidence, gates,
-status update, and commit are complete, continue immediately to the next
-unblocked matrix item.
+1. Read this file and internal/STATUS.md. Read README.md once when unfamiliar
+   with the application or when changing its documented behavior.
+2. Use internal/planning/00-planning-map.md to locate the relevant owner.
+3. Read only the affected completion rows, contract sections, source, tests,
+   and accepted decisions. Read documents 08/10 for detector or DSP changes;
+   add 09/11 only for corpus, split, protected-evaluation, or power changes.
+4. Read internal/GOAL_PROMPT.md only when resuming the standing backlog.
 
-Continue until the repository is software-complete under
-`internal/implementation/software-completion-matrix.md`, every remaining item
-is explicitly externally blocked, or a hard execution-environment limit makes
-further work impossible. A routine checkpoint, successful gate, or completed
-commit is not by itself a terminal condition.
+Do not load the full completion matrix, ADR library, report index, or history
+before routine work. Current process rules are in planning/03 and ADR-0081;
+historical run registrations are not default instructions for new development.
 
-The following standing lanes may continue across iteration boundaries because stopping them would destroy evidence or security:
+## Match evidence to the change
 
-- legally permitted raw transport capture and integrity monitoring;
-- CI, deterministic replay, gate tooling, and corpus maintenance;
-- urgent dependency, credential, signing, and security remediation;
-- documentation/schema fixes needed to keep current work reproducible.
+| Work | Required evidence and records |
+| --- | --- |
+| Routine ingestion, metadata retrieval, plumbing, UI, tooling, refactoring | Relevant tests or a focused check and a short change description. No experiment, separate report, or ADR by default. |
+| Sample decoding, identity, epochs, units, clocks, causal DSP, streaming state | Relevant conformance/reference and failure tests; representative natural-record checks for the consumed path. Keep a compact result for a changed numerical boundary. |
+| Detector/model selection, calibration, scientific or performance claims | Reproducible baseline comparison, appropriate continuous exposure and slices, frozen criteria for protected evaluation, uncertainty, and one consolidated report. |
+| External alerting, operational qualification, protective action | Applicable reliability, security, independent-review, prospective, governance, and device gates. |
 
-Do not start a future scientific feature merely because the current iteration is difficult or blocked.
+Development data may be inspected, debugged, and reused under its recorded
+rights and split role. Private storage does not make data a statistical holdout.
+Keep old frozen results unchanged. Never reuse exposed data as untouched
+protected evidence, tune against a holdout, or relax a protected threshold after
+seeing results. A development tooling failure permits a logged engineering fix
+and repeat; it does not require a different scientific strategy.
 
-Before changing code, read the minimum orientation set:
+Public documentation retrieval and permitted development acquisition use normal
+bounded tools and a concise provider/configuration record. Preserve access
+controls, credentials, rate limits, source identity, time, raw integrity, and
+loss accounting. Independent deployment commissioning is not a prerequisite for
+ordinary development. Existing runtime restrictions still apply until a focused,
+tested implementation supports the intended development mode; never label a
+network run synthetic or bypass a production activation check.
 
-- `README.md`;
-- this file;
-- `internal/STATUS.md`, if present;
-- `internal/planning/00-planning-map.md`;
-- `internal/implementation/software-completion-matrix.md`.
+## Implementation and validation
 
-Then follow the task-specific reading set in the planning map. Read only the
-ADRs, scientific plans, policies, and evidence needed for the boundary being
-changed. Do not reread the entire internal library before routine work, and do
-not treat accumulated prose volume as evidence of implementation progress.
+- Choose the smallest usable change that advances the requested capability.
+  Reuse existing adapters, schemas, fixtures, and reference tools.
+- Keep dependency order for consuming scientific results. A blocked scientific
+  promotion does not block unrelated integration or development diagnosis.
+- Run focused checks while editing. Run the configured full aggregate once per
+  integrated code merge candidate, then repeat only for relevant changes or
+  failures. Documentation-only changes need link, consistency, and diff checks.
+- cargo xtask completion-status assesses the whole roadmap. Its incomplete
+  exit status is expected during development and does not fail a completed task.
+- Add a regression for a consequential defect. Do not create a verifier,
+  schema, sanitizer campaign, or generic framework without a concrete gap.
+- Use an ADR only for a durable decision with material alternatives. Routine
+  fixes, retries, output encoding, and debug storage choices need no ADR.
+- Record ordinary changes in the commit/PR. Update STATUS once per task and
+  affected completion rows when their state or remaining work changes. Create
+  one report for a material scientific gate; link it instead of copying history.
+- Preserve pre-existing work. Commit only coherent changes belonging to this
+  task; do not force unrelated pending code into a documentation commit.
+- Maintain already authorized capture and integrity monitoring without expanding
+  their scope. Urgent security fixes and evidence maintenance remain valid work.
 
-Before detector or picker work, the planning map requires documents 08-11 and
-the relevant DSP/corpus decisions. Before changing capture, replay, protocols,
-licensing, publishing, or security boundaries, read the corresponding accepted
-ADRs and policies. Consult the latest benchmark, regression, incident, or
-prospective report only when its lineage is relevant to the change.
+## Architecture and correctness
 
-The `internal/` tree is canonical project record material and is deliberately
-excluded from future public source archives. Do not duplicate it into a generated
-aggregate document.
+- Rust production scientific core; modular monolith first. Add a critical-path
+  broker or service only when measurement justifies it. Narrow capture,
+  distribution, hardware, and trust/licensing sidecars are permitted.
+- Python is for research, calibration, offline evaluation, non-authoritative
+  tooling, and bounded shadow challengers. Production inference has a stable
+  versioned interface selected by benchmark and ADR.
+- Raw transport capture is separate from the semantic decision ledger.
+  Stamp input once, retain original payload and arrival/session/clock metadata
+  where permitted, and preserve immutable captures and content identities.
+- Preserve full source identity, provider/transport lineage, metadata epochs,
+  units, calibration, sample times, clock quality, and processing provenance.
+  Never infer missing units or conceal stale feeds, gaps, duplicates, or loss.
+- Use bounded queues, deadlines, explicit overload/degradation, and tested
+  recovery. Persistence pressure must not silently stall scientific processing.
+- Direct observed ground motion is independent of source association.
+  Source fusion and ground-motion fusion are separate. Event lifecycle and
+  alert action are separate state machines.
+- Models are region/instrument aware; uncertainty and track disagreement remain
+  visible. Support point-source, direct-motion, finite/line-source, GNSS, and
+  optional learned tracks according to the declared release profile. Future
+  tracks do not block the first conventional-seismic vertical slice.
+- No LLM in picking, association, source/magnitude estimation, ground-motion
+  forecasting, alert policy, or automated protective action.
+- The background service survives UI failure or closure. External messages are
+  language-neutral, versioned, signed, idempotent, ordered, expiring, cancellable,
+  and recoverable after reconnect.
+- Preserve readers for released raw-capture, ledger, message, model,
+  coefficient, and configuration formats. Never rewrite immutable evidence.
 
-## Evidence hierarchy
+## Scientific and public-use limits
 
-Strongest to weakest:
+Evidence strength is: prospective operation; captured-latency replay;
+capture-fitted modeled-latency replay; historical scientific replay;
+synthetic/fault tests; component tests; inspection/demo. State the class and
+clock boundary for results. Weaker evidence cannot satisfy a stronger gate.
 
-1. locked prospective operation by a frozen candidate lineage;
-2. captured-latency replay of original transport payloads and arrival timestamps;
-3. modeled-latency replay of historical waveforms using a versioned capture-fitted model;
-4. historical scientific replay without a latency claim;
-5. registered synthetic/fault-injection tests;
-6. component tests and analytical reasoning;
-7. code inspection or a visual demo.
+E gates are engineering invariants; R gates are research targets; C gates are
+public-candidate qualification; S metrics are sentinels. Use pass, fail, or
+insufficient evidence honestly. Preserve registered negative slices and
+confidence intervals. Catalogs are versioned uncertain references. Do not invent
+benchmarks, latency, rights, labels, provenance, external reviews, or clearance.
 
-A weaker evidence class cannot silently satisfy a stronger gate. Label every result with its evidence class.
+Until applicable C gates pass, keep the system experimental and automated
+protective action disabled by default. Show data age, clock quality, uncertainty,
+degradation, revisions, cancellations, expiry, and finalization. Use official
+native alerts as primary where available. Never claim future-earthquake
+prediction, exact countdowns, official-system equivalence, or zero false-alert
+rate from finite exposure. Publish known failures with any eventual claims.
 
-Never fabricate:
+## Task completion and continuity
 
-- benchmark outcomes;
-- station inventory or telemetry latency;
-- provider permissions or service guarantees;
-- reviewed catalog values or phase labels;
-- model/data provenance;
-- licenses or patent clearance;
-- external review, certification, or qualification.
+A task is complete when its agreed behavior or document change exists, relevant
+checks pass, limitations are explicit, and its changes are reviewable. Statistical
+reports and confidence intervals apply to scientific results, not every task.
 
-Do not claim improved accuracy, warning time, latency, resource use, reliability, or calibration without a registered paired benchmark on the relevant slices.
+Keep internal/STATUS.md under roughly 150 lines: current milestone, last valid
+gate and evidence link, exact blockers, standing-lane health, and one next
+bounded action. Use its template if absent. Detailed evidence stays in canonical
+reports and Git history. Use existing ADR, experiment, benchmark, and incident
+templates only when that record type is warranted.
 
-Do not weaken a threshold after viewing protected outcomes. Use the gate classes
-and `pass`, `fail`, or `insufficient evidence` rules in
-`internal/planning/02-evaluation-goals.md`.
-
-A catalog is a versioned reference with uncertainty, not infallible truth. Preserve magnitude scale, channel/metadata epoch, site, processing, model, coefficient, and timing provenance.
-
-If evidence invalidates a planning assumption, do not blindly implement it. Create an ADR describing:
-
-- the contradiction and evidence;
-- alternatives;
-- scientific and latency consequences;
-- licensing/data/patent/security effects;
-- migration and compatibility cost;
-- registered validation and rollback.
-
-## Gate classes
-
-- **E — Engineering invariant:** a controlled correctness/safety/interoperability/latency property. Must pass once the component exists.
-- **R — Research target:** model-selection or scientific target. Report pass, fail, or insufficient evidence.
-- **C — Public-candidate gate:** requires the specified prospective exposure and independent review.
-- **S — Sentinel metric:** always report; sparse evidence may prevent pass/fail.
-
-Do not present an R or S result as a C qualification.
-
-## Change requirements
-
-Every material change must include, as applicable:
-
-- unit, integration, replay, conformance, fuzz, and failure-mode tests;
-- machine-readable evidence and a human-readable report;
-- data/model/coefficient/configuration/schema provenance;
-- deterministic or tolerance-bounded replay behavior;
-- explicit overload, degradation, rollback, and recovery behavior;
-- comparison with simple and prior-candidate baselines;
-- all registered protected slices and regressions;
-- license, provider-terms, patent/FTO, privacy, and security review when boundaries change.
-
-Preserve readers for every released raw-capture, decision-ledger, message, model, coefficient, and configuration format. Never rewrite immutable capture in place.
-
-## Non-negotiable architecture
-
-- Rust production scientific core.
-- Modular monolith first; a broker or microservice enters the critical path only after measurement justifies it.
-- Narrow sidecars are permitted for raw capture, external distribution, hardware-specific inference, or explicit trust/licensing boundaries.
-- Python is restricted to research, training, calibration, offline evaluation, and non-authoritative tools or shadow challengers with bounded interfaces.
-- Production inference uses a stable versioned interface selected by benchmark and ADR.
-- Raw transport capture is separate from the canonical semantic decision ledger.
-- Direct observed-ground-motion processing does not depend on source association.
-- Source-product and ground-motion-product fusion are separate.
-- Event lifecycle and alert action are separate state machines.
-- Full source identity, metadata epoch, units, timing quality, provider, and transport provenance are retained.
-- Region-aware latency, velocity, station, magnitude, ground-motion, site, noise, and policy models.
-- Multiple scientific tracks remain independently scoreable and visible when they disagree.
-- No LLM in picking, association, source/magnitude estimation, ground-motion forecasting, alert policy, or automated protective action.
-- The desktop background service remains functional if the UI closes or fails.
-- External messages are language-neutral, versioned, signed, idempotent, ordered, expiring, and cancellable.
-- No silent unit assumption, ambiguous stream identity, stale-feed masking, unbounded queue, or gap-induced pipeline stall.
-
-## Scientific tracks
-
-The architecture must support:
-
-1. a fast point-source baseline;
-2. a direct observed-ground-motion track;
-3. a finite-source or line-source track where the hazard/data warrant it;
-4. real-time GNSS displacement where available and timely;
-5. optional learned challengers that remain independently inspectable.
-
-Not every track blocks the first vertical slice. Each release profile must state which tracks are present, absent, degraded, uncalibrated, or unsupported.
-
-No single model silently becomes authoritative for all regions, instruments, and event sizes.
-
-## Raw data and storage
-
-- Capture original payloads and arrival/session/clock metadata before scientific transformation when provider terms permit.
-- Store immutable compressed chunks and content-addressed manifests.
-- The decision ledger references raw segments rather than turning every sample into a database event.
-- Enforce tiered retention and capacity alarms.
-- Do not redistribute captured waveforms, metadata, or provider-derived products without explicit permission.
-- Record all excluded or lost exposure; never count capture downtime as quiet successful operation.
-
-## Safety and claim limits
-
-Until the applicable C gates and reviews pass:
-
-- label the system experimental;
-- keep automated protective action disabled by default;
-- do not claim equivalence to ShakeAlert, JMA, or another official system;
-- do not call rupture detection prediction of a future earthquake;
-- do not present countdowns as exact;
-- expose data age, clock quality, uncertainty, disagreement, and degraded mode;
-- preserve update, cancellation, expiry, and finalization semantics;
-- recommend official native alerts as primary where available;
-- publish known failures and negative results;
-- do not infer “zero false-alert rate” from finite exposure.
-
-## Agent continuity
-
-If `internal/STATUS.md` is absent, create it from
-`internal/templates/STATUS_TEMPLATE.md`.
-
-Use:
-
-- `internal/templates/ADR_TEMPLATE.md` for decisions;
-- `internal/templates/EXPERIMENT_RECORD_TEMPLATE.md` for challengers;
-- `internal/templates/BENCHMARK_REPORT_TEMPLATE.md` for gates;
-- `internal/templates/INCIDENT_REPORT_TEMPLATE.md` for live/shadow failures.
-
-Before ending work, update `internal/STATUS.md` with:
-
-- current iteration and bounded milestone;
-- exact gate verdicts and evidence paths;
-- blockers and changed risks;
-- standing-lane health;
-- one next bounded action.
-
-## Definition of done
-
-An iteration or milestone is not complete because code compiles or a demo works. It is complete only when:
-
-- specified deliverables exist and are versioned;
-- relevant engineering invariants pass;
-- scientific targets have honest verdicts and confidence intervals;
-- all registered slices are reported;
-- replay/evidence class and clock boundaries are explicit;
-- failure, overload, degradation, recovery, and rollback are tested;
-- no new license, provider, provenance, patent/FTO, privacy, or security ambiguity is left unrecorded;
-- benchmark/regression or decision reports are committed;
-- `internal/STATUS.md` identifies the next bounded action;
-- internal records remain consistent with accepted ADRs and the publication
-  boundary in `internal/policies/PUBLISHING.md`.
+The internal tree is canonical project material excluded from public archives.
+Do not generate aggregate copies. Preserve the publishing boundary and provider,
+license, privacy, security, and patent/FTO requirements for the affected use.
