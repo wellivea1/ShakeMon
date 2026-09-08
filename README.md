@@ -159,9 +159,12 @@ Offline `waveform normalize` and `waveform assemble` select this profile with
 stored snapshots reopen with their recorded parser version. Rejected metadata
 preserves raw capture and the admission failure evidence.
 
-A development comparison found differing Rust/ObsPy sample values on EPOS-France
-Steim1 records with a nonzero initial difference. Those records are debugging
-inputs pending decoder correction, not validated scientific input.
+Current waveform admission uses corrected, versioned Rust Steim-1/2 decoding.
+It preserves the first sample, respects byte-lane order, integrates with explicit
+32-bit wrapping and rejects a mismatching final integration constant. The
+`LegacyV1` admission API retains earlier decoding for evidence reproduction;
+original captures remain unchanged. Scientific comparisons made with the older
+decoder must be refreshed before promotion under this parser generation.
 
 The existing RT0 contracts cover activation, finite storage, loss accounting,
 host checks, logs, revocation, and retention. Their implementation does not prove

@@ -11,6 +11,8 @@ use time::{Date, PrimitiveDateTime, Time};
 
 use crate::{ExactSeedLinkFrame, MiniSeedError, SeedLinkPayloadFormat, SeedLinkPayloadSubformat};
 
+mod steim;
+
 const V2_HEADER_BYTES: usize = 48;
 const V3_HEADER_BYTES: usize = 40;
 const MAX_BLOCKETTES: usize = 64;
@@ -18,6 +20,26 @@ const MAX_CONFIGURED_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIGURED_SAMPLES: usize = 16 * 1024 * 1024;
 const MAX_EXTRA_HEADERS_BYTES: usize = 65_535;
 const PARSER_IDENTITY: &str = "miniseed-rs/0.2.1+eew-preflight/1";
+const CURRENT_PARSER_IDENTITY: &str = "miniseed-rs/0.2.1+eew-preflight/2+eew-steim/1";
+
+/// Current decoding is the default. Legacy decoding exists only to reproduce
+/// already recorded evidence; it retains the known Steim initial-difference bug.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MiniSeedAdmissionProfile {
+    LegacyV1,
+    #[default]
+    CurrentV2,
+}
+
+impl MiniSeedAdmissionProfile {
+    #[must_use]
+    pub const fn parser_identity(self) -> &'static str {
+        match self {
+            Self::LegacyV1 => PARSER_IDENTITY,
+            Self::CurrentV2 => CURRENT_PARSER_IDENTITY,
+        }
+    }
+}
 /// Header-only inspection identity used by exact-profile gates.
 pub const MINISEED_PROFILE_INSPECTION_IDENTITY: &str =
     "eew-ingest/strict-miniseed-profile-inspection/1";
@@ -33,7 +55,7 @@ pub const DEFAULT_MAX_MINISEED_RECORD_BYTES: usize = 1024 * 1024;
 /// Independent decoded-sample allocation ceiling.
 pub const DEFAULT_MAX_MINISEED_SAMPLES: usize = 262_144;
 
-/// Resource bounds applied before invoking the reviewed decoder.
+/// Resource bounds applied before invoking the selected sample decoder.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MiniSeedLimits {
     max_record_bytes: usize,
@@ -396,7 +418,7 @@ pub struct AdmittedMiniSeedRecord {
 }
 
 impl AdmittedMiniSeedRecord {
-    /// Exact reviewed decoder and project preflight identity.
+    /// Exact selected decoder and project preflight identity.
     #[must_use]
     pub const fn parser_identity(&self) -> &'static str {
         self.parser_identity
@@ -535,6 +557,7 @@ struct Preflight {
     effective_sample_rate_hz: f64,
     decoder_sample_rate_crosscheck: Option<f64>,
     record_length: usize,
+    data_offset: usize,
     sample_count: usize,
     encoding: MiniSeedEncoding,
     byte_order: MiniSeedByteOrder,
@@ -743,11 +766,22 @@ pub fn inspect_miniseed_profile(
     })
 }
 
-/// Strictly preflights one complete waveform record, guards the reviewed
-/// decoder against panics, and cross-checks every field used downstream.
+/// Validates one complete waveform record and decodes its samples. The current
+/// Steim path uses bounded project-owned decoding; other encodings retain the
+/// guarded dependency decoder and header cross-checks.
 pub fn admit_miniseed(
     bytes: &[u8],
     limits: MiniSeedLimits,
+) -> Result<AdmittedMiniSeedRecord, MiniSeedError> {
+    admit_miniseed_with_profile(bytes, limits, MiniSeedAdmissionProfile::CurrentV2)
+}
+
+/// Explicit parser selection for reproducing earlier evidence without changing
+/// the current production default or the original record bytes.
+pub fn admit_miniseed_with_profile(
+    bytes: &[u8],
+    limits: MiniSeedLimits,
+    profile: MiniSeedAdmissionProfile,
 ) -> Result<AdmittedMiniSeedRecord, MiniSeedError> {
     if bytes.is_empty() {
         return Err(MiniSeedError::Empty);
@@ -764,9 +798,25 @@ pub fn admit_miniseed(
     } else {
         preflight_v2(bytes, limits)?
     };
-    let decoded = guarded_decode(|| miniseed_rs::decode(bytes))?;
-    validate_decoded(&preflight, &decoded)?;
-    let samples = convert_samples(decoded.samples)?;
+    let samples = if profile == MiniSeedAdmissionProfile::CurrentV2
+        && matches!(
+            preflight.encoding,
+            MiniSeedEncoding::Steim1 | MiniSeedEncoding::Steim2
+        ) {
+        // The bounded project header parser and CRC checks above are authoritative
+        // for this path. Do not invoke the faulty dependency decoder first: its
+        // signed accumulation can panic before a correction could be applied.
+        MiniSeedSamples::Integer(steim::decode(
+            &bytes[preflight.data_offset..],
+            preflight.sample_count,
+            preflight.encoding,
+            preflight.byte_order,
+        )?)
+    } else {
+        let decoded = guarded_decode(|| miniseed_rs::decode(bytes))?;
+        validate_decoded(&preflight, &decoded)?;
+        convert_samples(decoded.samples)?
+    };
     let normalized_header_profile_sha256 =
         normalized_header_profile_hash(&NormalizedHeaderProfileFields::from_preflight(&preflight))?;
     let expected_next_sample_time_utc = expected_next_sample_time(
@@ -777,7 +827,7 @@ pub fn admit_miniseed(
     let raw_sha256 = ContentHash::from_bytes(Sha256::digest(bytes).into());
 
     Ok(AdmittedMiniSeedRecord {
-        parser_identity: PARSER_IDENTITY,
+        parser_identity: profile.parser_identity(),
         version: preflight.version,
         raw_record: bytes.to_vec().into_boxed_slice(),
         raw_sha256,
@@ -805,6 +855,15 @@ pub fn admit_seedlink_waveform(
     frame: &ExactSeedLinkFrame,
     limits: MiniSeedLimits,
 ) -> Result<AdmittedMiniSeedRecord, MiniSeedError> {
+    admit_seedlink_waveform_with_profile(frame, limits, MiniSeedAdmissionProfile::CurrentV2)
+}
+
+/// Replays a selected decoder generation while retaining exact transport bytes.
+pub fn admit_seedlink_waveform_with_profile(
+    frame: &ExactSeedLinkFrame,
+    limits: MiniSeedLimits,
+    profile: MiniSeedAdmissionProfile,
+) -> Result<AdmittedMiniSeedRecord, MiniSeedError> {
     if frame.subformat() != SeedLinkPayloadSubformat::Data {
         return Err(MiniSeedError::NotWaveformPayload {
             reason: "subformat is not data",
@@ -819,7 +878,7 @@ pub fn admit_seedlink_waveform(
             });
         }
     };
-    let admitted = admit_miniseed(frame.payload(), limits)?;
+    let admitted = admit_miniseed_with_profile(frame.payload(), limits, profile)?;
     if admitted.version() != declared {
         return Err(MiniSeedError::DeclaredVersionMismatch {
             declared: version_label(declared),
@@ -925,6 +984,7 @@ fn preflight_v3(bytes: &[u8], limits: MiniSeedLimits) -> Result<Preflight, MiniS
         effective_sample_rate_hz,
         decoder_sample_rate_crosscheck: Some(wire_sample_rate),
         record_length: total_length,
+        data_offset: extra_end,
         sample_count,
         encoding,
         byte_order: if matches!(
@@ -1093,6 +1153,7 @@ fn preflight_v2(bytes: &[u8], limits: MiniSeedLimits) -> Result<Preflight, MiniS
         effective_sample_rate_hz,
         decoder_sample_rate_crosscheck,
         record_length: blockettes.record_length,
+        data_offset,
         sample_count,
         encoding,
         byte_order: blockettes.byte_order,

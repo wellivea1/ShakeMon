@@ -31,11 +31,12 @@ pub use frame::{
 };
 pub use mseed::{
     AdmittedMiniSeedRecord, DEFAULT_MAX_MINISEED_RECORD_BYTES, DEFAULT_MAX_MINISEED_SAMPLES,
-    MINISEED_PROFILE_INSPECTION_IDENTITY, MiniSeed2ProfileFields, MiniSeedByteOrder,
-    MiniSeedEncoding, MiniSeedLimits, MiniSeedProfileInspection, MiniSeedSamples,
-    MiniSeedTimingQuality, MiniSeedVersion, NORMALIZED_MINISEED_HEADER_PROFILE_IDENTITY,
-    TimingPrecision, TimingPrecisionBasis, WaveformSourceIdentity, admit_miniseed,
-    admit_seedlink_waveform, declared_record_length, inspect_miniseed_profile,
+    MINISEED_PROFILE_INSPECTION_IDENTITY, MiniSeed2ProfileFields, MiniSeedAdmissionProfile,
+    MiniSeedByteOrder, MiniSeedEncoding, MiniSeedLimits, MiniSeedProfileInspection,
+    MiniSeedSamples, MiniSeedTimingQuality, MiniSeedVersion,
+    NORMALIZED_MINISEED_HEADER_PROFILE_IDENTITY, TimingPrecision, TimingPrecisionBasis,
+    WaveformSourceIdentity, admit_miniseed, admit_miniseed_with_profile, admit_seedlink_waveform,
+    admit_seedlink_waveform_with_profile, declared_record_length, inspect_miniseed_profile,
     normalized_miniseed_header_profile_sha256,
 };
 pub use sequence::{SequenceDisposition, SequenceTracker};

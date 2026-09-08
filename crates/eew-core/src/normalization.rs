@@ -1120,7 +1120,7 @@ mod tests {
         assert_eq!(normalized.original_samples(), &original);
         assert_eq!(
             normalized.admitted_miniseed().parser_identity(),
-            "miniseed-rs/0.2.1+eew-preflight/1"
+            "miniseed-rs/0.2.1+eew-preflight/2+eew-steim/1"
         );
         assert_eq!(
             normalized.metadata().epoch().start_utc().unix_nanos(),
