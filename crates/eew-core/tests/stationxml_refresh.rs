@@ -78,6 +78,14 @@ fn build_controller(
     maximum_snapshots: usize,
     maximum_transitions: usize,
 ) -> Result<(TempDir, LiveStationXmlRefreshController, ManualClock), Box<dyn Error>> {
+    build_controller_with_charset(maximum_snapshots, maximum_transitions, false)
+}
+
+fn build_controller_with_charset(
+    maximum_snapshots: usize,
+    maximum_transitions: usize,
+    repeated_utf8_charset: bool,
+) -> Result<(TempDir, LiveStationXmlRefreshController, ManualClock), Box<dyn Error>> {
     let directory = TempDir::new()?;
     let stationxml_limits = StationXmlLimits::default();
     let retained = maximum_snapshots.clamp(1, 3);
@@ -90,6 +98,11 @@ fn build_controller(
         retrieval_limits(),
         stationxml_limits,
     )?;
+    let profile = if repeated_utf8_charset {
+        profile.with_repeated_utf8_charset()?
+    } else {
+        profile
+    };
     let store = FilesystemStationXmlStore::new(
         directory.path(),
         StationXmlStoreLimits::new(stationxml_limits, maximum_snapshots, maximum_transitions)?,
@@ -105,6 +118,50 @@ fn build_controller(
         MonotonicTimestamp::from_nanos(10),
     );
     Ok((directory, controller, clock))
+}
+
+#[test]
+fn development_repeated_utf8_is_hash_bound_and_does_not_admit_conflicting_encodings()
+-> Result<(), Box<dyn Error>> {
+    let (_strict_root, strict, _) = build_controller_with_charset(1, 1, false)?;
+    let (_development_root, development, _) = build_controller_with_charset(1, 1, true)?;
+    assert_ne!(
+        strict.profile().profile_identity_sha256(),
+        development.profile().profile_identity_sha256()
+    );
+    for (header, development_accepted) in [
+        ("application/xml; charset=utf-8; charset=UTF-8", true),
+        ("application/xml; charset=utf-8; charset=latin1", false),
+        ("application/xml; charset=utf-8; encoding=utf-8", false),
+        ("text/html; charset=utf-8; charset=utf-8", false),
+    ] {
+        for enabled in [false, true] {
+            let (_root, mut controller, clock) = build_controller_with_charset(1, 1, enabled)?;
+            let mut response = ResponseTemplate::stationxml("2");
+            response.media_type = Some(header.to_owned());
+            let mut transport =
+                LocalTransport::new(clock.clone(), [ScriptedAttempt::Response(response)]);
+            let result = controller.refresh(
+                &mut transport,
+                &clock,
+                TransportSessionId::new("repeated-charset-test")?,
+            )?;
+            assert_eq!(
+                result.snapshot_receipt.is_some(),
+                enabled && development_accepted
+            );
+            assert_eq!(
+                result
+                    .attempt
+                    .response
+                    .ok_or("missing response")?
+                    .stationxml_media_type_accepted,
+                enabled && development_accepted
+            );
+            controller.store().verify_all()?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]

@@ -1,8 +1,8 @@
-//! Network-locked `eewd` ownership of live StationXML pins, continuity, and
+//! `eewd` ownership of live StationXML pins, continuity, and
 //! normalization.
 //!
-//! The production configuration remains disabled in this release. Tests may
-//! inject the existing local-fixture transport into an exact validated
+//! Schema-4 development uses committed views from a separate bounded retrieval
+//! worker. Tests may also inject local-fixture transport into an exact validated
 //! controller. A durable capture is pinned synchronously before it enters this
 //! module's bounded command/normalization queue; verification and normalization
 //! then run on the blocking pool. An acknowledged generation barrier prevents
@@ -12,7 +12,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use eew_capture::{CaptureReceipt, CaptureStorage, verify_manifest_file};
+use eew_capture::{
+    CaptureReceipt, CaptureStorage, CaptureStorageMonitor, FilesystemCaptureStorage,
+    verify_manifest_file,
+};
 use eew_core::{
     AcquisitionContinuityAcknowledgement, AcquisitionContinuityAcknowledgementOutcome,
     AcquisitionContinuityCommand, AcquisitionContinuityConsumer,
@@ -29,7 +32,7 @@ use eew_ingest::SeedLinkProtocol;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -58,6 +61,8 @@ pub enum LiveStationXmlDaemonMode {
     DisabledByConfiguration,
     /// A test supplied the exact injected local-fixture transport.
     InjectedLocalFixture,
+    /// Real, finite development HTTPS retrieval; no operational qualification.
+    DevelopmentProvider,
 }
 
 /// Exact bounded queue and waveform protocol configuration.
@@ -137,6 +142,7 @@ pub enum LiveStationXmlProcessingFailureStage {
     PinConsistency,
     Normalization,
     ContinuityInvalidated,
+    DiagnosticPersistence,
 }
 
 /// Last completed bounded normalization job.
@@ -176,6 +182,7 @@ pub struct LiveStationXmlDaemonSummary {
     pub captures_reverified: u64,
     pub capture_verification_failures: u64,
     pub normalization_failures: u64,
+    pub diagnostic_persistence_failures: u64,
     pub normalized_records: u64,
     pub current_continuity_generation: u64,
     pub continuity_invalidations_applied: u64,
@@ -206,6 +213,7 @@ impl LiveStationXmlDaemonSummary {
             captures_reverified: 0,
             capture_verification_failures: 0,
             normalization_failures: 0,
+            diagnostic_persistence_failures: 0,
             normalized_records: 0,
             current_continuity_generation: 0,
             continuity_invalidations_applied: 0,
@@ -221,11 +229,58 @@ impl LiveStationXmlDaemonSummary {
     }
 }
 
+enum PinController {
+    Injected(Box<LiveStationXmlRefreshController>),
+    Development {
+        view: watch::Receiver<eew_core::LiveStationXmlRegistry>,
+        last_observed: Option<eew_domain::MonotonicTimestamp>,
+    },
+}
+
+impl PinController {
+    fn pin(
+        &mut self,
+        observed: ClockReading,
+    ) -> Result<LiveStationXmlPinOutcome, LiveStationXmlDaemonError> {
+        match self {
+            Self::Injected(controller) => Ok(controller.pin(observed)?),
+            Self::Development {
+                view,
+                last_observed,
+            } => {
+                if let Some(previous) = *last_observed
+                    && observed.monotonic < previous
+                {
+                    return Err(eew_core::LiveStationXmlRegistryError::ClockMovedBackwards {
+                        previous: previous.nanos(),
+                        observed: observed.monotonic.nanos(),
+                    }
+                    .into());
+                }
+                *last_observed = Some(observed.monotonic);
+                // Only immutable content/committed state crosses this watch.
+                // No network or disk lock is held while issuing a pin.
+                Ok(view.borrow_and_update().clone().pin(observed)?)
+            }
+        }
+    }
+
+    fn summary(
+        &self,
+        observed: ClockReading,
+    ) -> Result<LiveStationXmlStateSummary, LiveStationXmlDaemonError> {
+        match self {
+            Self::Injected(controller) => Ok(controller.summary(observed)?),
+            Self::Development { view, .. } => Ok(view.borrow().summary(observed)?),
+        }
+    }
+}
+
 enum OwnerMode {
     Disabled,
     Finalized,
     Injected {
-        controller: Box<LiveStationXmlRefreshController>,
+        controller: PinController,
         sender: mpsc::Sender<WorkerMessage>,
         worker: JoinHandle<Result<(), LiveStationXmlDaemonError>>,
     },
@@ -275,21 +330,85 @@ impl LiveStationXmlDaemonOwner {
         controller: LiveStationXmlRefreshController,
         capture_storage: Arc<dyn CaptureStorage>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel(config.normalization_queue_capacity());
-        let summary = Arc::new(Mutex::new(LiveStationXmlDaemonSummary::new(
+        Self::start(
+            config,
+            PinController::Injected(Box::new(controller)),
+            capture_storage,
             LiveStationXmlDaemonMode::InjectedLocalFixture,
-            config.normalization_queue_capacity(),
-        )));
+            None,
+        )
+    }
+
+    /// Binds an enabled development configuration to committed metadata views.
+    /// The application separately owns its bounded retrieval worker.
+    pub fn start_development(
+        config: &eew_core::ValidatedConfig,
+        view: watch::Receiver<eew_core::LiveStationXmlRegistry>,
+        capture_storage: Arc<dyn CaptureStorage>,
+        diagnostic_storage: Arc<FilesystemCaptureStorage>,
+    ) -> Result<Self, LiveStationXmlDaemonError> {
+        if !config.provider_execution_ready() || !config.live_stationxml().is_enabled() {
+            return Err(LiveStationXmlDaemonError::ProviderContactForbidden);
+        }
+        let eew_core::ValidatedLiveStationXmlActivation::Development(profile) =
+            config.live_stationxml()
+        else {
+            return Err(LiveStationXmlDaemonError::MetadataDisabled);
+        };
+        if view.borrow().config() != profile.registry() {
+            return Err(LiveStationXmlDaemonError::ProviderContactForbidden);
+        }
+        let provider = config
+            .provider()
+            .seedlink()
+            .ok_or(LiveStationXmlDaemonError::MetadataDisabled)?;
+        let queue = LiveStationXmlDaemonConfig::new(
+            provider.session().protocol(),
+            config.channel_capacity(),
+        )?;
+        let stop_free_bytes = config
+            .capture_run_policy()
+            .ok_or(LiveStationXmlDaemonError::MetadataDisabled)?
+            .stop_free_bytes();
+        Ok(Self::start(
+            queue,
+            PinController::Development {
+                view,
+                last_observed: None,
+            },
+            capture_storage,
+            LiveStationXmlDaemonMode::DevelopmentProvider,
+            Some((diagnostic_storage, stop_free_bytes)),
+        ))
+    }
+
+    fn start(
+        config: LiveStationXmlDaemonConfig,
+        controller: PinController,
+        capture_storage: Arc<dyn CaptureStorage>,
+        mode: LiveStationXmlDaemonMode,
+        diagnostics: Option<(Arc<FilesystemCaptureStorage>, u64)>,
+    ) -> Self {
+        let (sender, receiver) = mpsc::channel(config.normalization_queue_capacity());
+        let mut initial =
+            LiveStationXmlDaemonSummary::new(mode, config.normalization_queue_capacity());
+        if mode == LiveStationXmlDaemonMode::DevelopmentProvider {
+            initial.owner_identity = "eewd/live-stationxml-owner/development-1";
+            initial.provider_contact_enabled = true;
+            initial.qualification = "real development metadata and waveform normalization only; receipt UTC is unqualified, waveform data age unknown; no detector, latency or operational qualification";
+        }
+        let summary = Arc::new(Mutex::new(initial));
         let worker_summary = Arc::clone(&summary);
         let worker = tokio::spawn(run_worker(
             receiver,
             capture_storage,
             config.protocol(),
             worker_summary,
+            diagnostics,
         ));
         Self {
             mode: OwnerMode::Injected {
-                controller: Box::new(controller),
+                controller,
                 sender,
                 worker,
             },
@@ -308,7 +427,11 @@ impl LiveStationXmlDaemonOwner {
         if transport.transport_kind() != LiveStationXmlTransportKind::InjectedLocalFixture {
             return Err(LiveStationXmlDaemonError::ProviderContactForbidden);
         }
-        let OwnerMode::Injected { controller, .. } = &mut self.mode else {
+        let OwnerMode::Injected {
+            controller: PinController::Injected(controller),
+            ..
+        } = &mut self.mode
+        else {
             return Err(LiveStationXmlDaemonError::MetadataDisabled);
         };
         Ok(controller.refresh(transport, clock, retrieval_session)?)
@@ -322,7 +445,7 @@ impl LiveStationXmlDaemonOwner {
         let OwnerMode::Injected { controller, .. } = &self.mode else {
             return Err(LiveStationXmlDaemonError::MetadataDisabled);
         };
-        Ok(controller.summary(clock.now()?)?)
+        controller.summary(clock.now()?)
     }
 
     /// Persists and applies one explicit, forward-only rollback in injected
@@ -337,7 +460,11 @@ impl LiveStationXmlDaemonOwner {
     ) -> Result<(LiveStationXmlTransition, StationXmlTransitionReceipt), LiveStationXmlDaemonError>
     {
         let observed = clock.now()?;
-        let OwnerMode::Injected { controller, .. } = &mut self.mode else {
+        let OwnerMode::Injected {
+            controller: PinController::Injected(controller),
+            ..
+        } = &mut self.mode
+        else {
             return Err(LiveStationXmlDaemonError::MetadataDisabled);
         };
         Ok(controller.rollback(
@@ -424,7 +551,7 @@ impl LiveStationXmlDaemonOwner {
                     pinned: None,
                 };
                 record_dispatch(&self.summary, dispatch)?;
-                return Err(error.into());
+                return Err(error);
             }
         };
         let pin = match pin {
@@ -593,6 +720,7 @@ async fn run_worker(
     storage: Arc<dyn CaptureStorage>,
     protocol: SeedLinkProtocol,
     summary: Arc<Mutex<LiveStationXmlDaemonSummary>>,
+    diagnostics: Option<(Arc<FilesystemCaptureStorage>, u64)>,
 ) -> Result<(), LiveStationXmlDaemonError> {
     while let Some(message) = receiver.recv().await {
         match message {
@@ -613,14 +741,21 @@ async fn run_worker(
                     continue;
                 }
                 let storage = Arc::clone(&storage);
+                let diagnostics = diagnostics.clone();
                 let processing = tokio::task::spawn_blocking(move || {
-                    process_capture(
+                    let processing = process_capture(
                         storage.as_ref(),
                         protocol,
                         *capture,
                         pin,
                         continuity_generation,
-                    )
+                    );
+                    if let Some((storage, stop_free_bytes)) = diagnostics
+                        && persist_processing(&storage, stop_free_bytes, &processing).is_err()
+                    {
+                        return diagnostic_failure(processing);
+                    }
+                    processing
                 })
                 .await
                 .map_err(|error| LiveStationXmlDaemonError::WorkerJoin {
@@ -646,6 +781,67 @@ async fn run_worker(
         }
     }
     Err(LiveStationXmlDaemonError::WorkerClosed)
+}
+
+/// Independent, per-record normalization evidence ceiling for development runs.
+pub const MAX_DEVELOPMENT_NORMALIZATION_RECORD_BYTES: usize = 32 * 1024;
+
+fn persist_processing(
+    storage: &FilesystemCaptureStorage,
+    stop_free_bytes: u64,
+    processing: &LiveStationXmlProcessingSummary,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema_version": "eew.development-normalization/1",
+        "execution_mode": "development_provider", "receipt_clock_quality": "unqualified_host_utc",
+        "waveform_data_age_qualified": false, "processing": processing,
+    }))?;
+    if bytes.len() > MAX_DEVELOPMENT_NORMALIZATION_RECORD_BYTES
+        || storage.snapshot()?.available_bytes()
+            <= stop_free_bytes + MAX_DEVELOPMENT_NORMALIZATION_RECORD_BYTES as u64
+    {
+        return Err("normalization diagnostic capacity unavailable".into());
+    }
+    let id = match processing {
+        LiveStationXmlProcessingSummary::Normalized {
+            capture_record_id, ..
+        }
+        | LiveStationXmlProcessingSummary::Unavailable {
+            capture_record_id, ..
+        } => capture_record_id,
+    };
+    let name = format!("{id}.normalization.json");
+    storage.write_immutable(&name, &bytes)?;
+    if storage.read(&name)? != bytes {
+        return Err("normalization diagnostic readback mismatch".into());
+    }
+    Ok(())
+}
+
+fn diagnostic_failure(
+    processing: LiveStationXmlProcessingSummary,
+) -> LiveStationXmlProcessingSummary {
+    let (capture_record_id, continuity_generation, pin) = match processing {
+        LiveStationXmlProcessingSummary::Normalized {
+            capture_record_id,
+            continuity_generation,
+            pin,
+            ..
+        }
+        | LiveStationXmlProcessingSummary::Unavailable {
+            capture_record_id,
+            continuity_generation,
+            pin,
+            ..
+        } => (capture_record_id, continuity_generation, pin),
+    };
+    LiveStationXmlProcessingSummary::Unavailable {
+        capture_record_id,
+        continuity_generation,
+        pin,
+        stage: LiveStationXmlProcessingFailureStage::DiagnosticPersistence,
+        category: "diagnostic_persistence",
+    }
 }
 
 fn process_capture(
@@ -959,6 +1155,10 @@ fn record_processing(
                 summary.continuity_invalidated_jobs =
                     summary.continuity_invalidated_jobs.saturating_add(1);
             }
+            LiveStationXmlProcessingFailureStage::DiagnosticPersistence => {
+                summary.diagnostic_persistence_failures =
+                    summary.diagnostic_persistence_failures.saturating_add(1);
+            }
         },
     }
     summary.last_processing = Some(processing);
@@ -991,7 +1191,7 @@ pub enum LiveStationXmlDaemonError {
         "live StationXML normalization queue capacity {observed} must be between 1 and {maximum}"
     )]
     InvalidQueueCapacity { observed: usize, maximum: usize },
-    #[error("provider-backed StationXML execution is forbidden in this release")]
+    #[error("provider-backed StationXML execution is forbidden in this owner configuration")]
     ProviderContactForbidden,
     #[error("live StationXML execution is disabled by validated configuration")]
     MetadataDisabled,

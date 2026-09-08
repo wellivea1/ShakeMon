@@ -635,6 +635,10 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
             if config.development_capture().is_some() {
+                anyhow::ensure!(
+                    !config.live_stationxml().is_enabled(),
+                    "metadata-enabled development capture requires eewd --development-capture"
+                );
                 let config = config.with_development_record_limit(*frames)?;
                 let (stop, receiver) = tokio::sync::watch::channel(false);
                 let signal = tokio::spawn(async move {

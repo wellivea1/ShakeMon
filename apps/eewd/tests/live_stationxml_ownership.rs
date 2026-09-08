@@ -428,6 +428,135 @@ fn daemon_queue_capacity_is_independently_bounded() {
 }
 
 #[tokio::test]
+async fn development_views_preserve_queued_pins_and_reject_stale_content()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let text = include_str!("../../../config/development_capture.example.toml")
+        .replace("enabled = false\nid", "enabled = true\nid")
+        .replace("network = \"FR\"", "network = \"XF\"")
+        .replace("station = \"ABJF\"", "station = \"DIF01\"")
+        .replace(
+            "protocol = \"v3\"",
+            "protocol = \"v4\"\nuser_agent = \"fixture/1\"",
+        )
+        .replace("00HHZ.D", "00_HHZ.D")
+        .replace(
+            "[live_stationxml]\nenabled = false",
+            r#"[live_stationxml]
+enabled = true
+[live_stationxml.development]
+host = "metadata.invalid"
+provider_id = "metadata-fixture-provider"
+rights_reference = "authored fixture"
+refresh_interval_millis = 10000
+stale_after_millis = 20000
+maximum_attempts = 3
+maximum_document_bytes = 65536
+request_timeout_millis = 2000"#,
+        );
+    let config = eew_core::ValidatedConfig::from_toml_bytes(
+        text.as_bytes(),
+        &eew_core::ConfigValidationContext::new(None, root.path().to_path_buf()),
+    )?;
+    let eew_core::ValidatedLiveStationXmlActivation::Development(profile) =
+        config.live_stationxml()
+    else {
+        return Err("metadata missing".into());
+    };
+    let mut controller = LiveStationXmlRefreshController::new(
+        profile.registry().clone(),
+        profile.profile().clone(),
+        TransportSessionId::new("development-fixture-registry")?,
+        FilesystemStationXmlStore::new(root.path().join("metadata"), profile.store_limits())?,
+    )?;
+    let (views, receiver) = tokio::sync::watch::channel(controller.pinning_view());
+    let storage = Arc::new(BlockingReadStorage::new(FilesystemCaptureStorage::new(
+        root.path().join("raw"),
+    )?));
+    let diagnostics = Arc::new(FilesystemCaptureStorage::new(
+        root.path().join("normalization"),
+    )?);
+    let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
+    let first_receipt = capture(&pipeline.client(), 1).await?;
+    let second_receipt = capture(&pipeline.client(), 2).await?;
+    let stale_receipt = capture(&pipeline.client(), 3).await?;
+    let clock = clock()?;
+    let mut transport = LocalTransport::new(
+        clock.clone(),
+        [
+            ScriptedAttempt::StationXml("2".into()),
+            ScriptedAttempt::StationXml("3".into()),
+            ScriptedAttempt::Failure,
+        ],
+    );
+    let mut owner = LiveStationXmlDaemonOwner::start_development(
+        &config,
+        receiver,
+        storage.clone(),
+        diagnostics.clone(),
+    )?;
+    let first = controller.refresh(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("development-fixture-1")?,
+    )?;
+    views.send_replace(controller.pinning_view());
+    storage.block_reads()?;
+    assert!(matches!(
+        owner.observe_durable_capture(&first_receipt, &clock)?,
+        LiveStationXmlRecordDispatch::Queued { .. }
+    ));
+    storage.wait_until_blocked().await?;
+    clock.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    let second = controller.refresh(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("development-fixture-2")?,
+    )?;
+    views.send_replace(controller.pinning_view());
+    assert!(matches!(
+        owner.observe_durable_capture(&second_receipt, &clock)?,
+        LiveStationXmlRecordDispatch::Queued { .. }
+    ));
+    clock.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    let _failure = controller.refresh(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("development-fixture-3")?,
+    )?;
+    views.send_replace(controller.pinning_view());
+    // A failed refresh never extends the last successful content's lifetime.
+    clock.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    assert!(matches!(
+        owner.observe_durable_capture(&stale_receipt, &clock)?,
+        LiveStationXmlRecordDispatch::MetadataUnavailable { .. }
+    ));
+    storage.release_reads()?;
+    let summary = owner.shutdown().await?;
+    assert_eq!(summary.normalized_records, 2);
+    assert_eq!(summary.metadata_pins_unavailable, 1);
+    assert_eq!(summary.diagnostic_persistence_failures, 0);
+    for (receipt, hash) in [
+        (&first_receipt, first.attempt.admitted_snapshot_sha256),
+        (&second_receipt, second.attempt.admitted_snapshot_sha256),
+    ] {
+        let bytes = diagnostics.read(&format!("{}.normalization.json", receipt.record_id))?;
+        let evidence: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            evidence["processing"]["pin"]["snapshot_sha256"].as_str(),
+            hash.as_deref()
+        );
+        assert_eq!(
+            evidence["processing"]["normalization"]["metadata_snapshot_sha256"].as_str(),
+            hash.as_deref()
+        );
+    }
+    let _pipeline = pipeline.shutdown().await?;
+    assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn production_configuration_stays_disabled_and_preserves_raw_capture()
 -> Result<(), Box<dyn Error>> {
     let capture_directory = TempDir::new()?;

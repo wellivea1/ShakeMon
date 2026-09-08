@@ -36,6 +36,7 @@ mod detector_input;
 mod detector_input_product_tests;
 mod detector_input_timing;
 mod development_capture;
+mod development_stationxml;
 mod digital_chain_profile;
 mod digital_chain_target;
 mod doctor;
@@ -260,8 +261,9 @@ pub use detector_input_timing::{
 };
 pub use development_capture::{
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureError, DevelopmentCaptureObservations,
-    DevelopmentCaptureResult, run_development_capture,
+    DevelopmentCaptureResult, DevelopmentCaptureRun, run_development_capture,
 };
+pub use development_stationxml::ValidatedDevelopmentStationXml;
 pub use digital_chain_profile::{
     DIGITAL_CHAIN_EVALUATION_IDENTITY, DIGITAL_CHAIN_EXTREMA_SEMANTICS,
     DIGITAL_CHAIN_PROFILE_IDENTITY, DigitalChainProfile, DigitalChainRejection,

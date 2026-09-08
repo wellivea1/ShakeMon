@@ -1,8 +1,9 @@
 //! Product-owned daemon seams for the experimental EEW background process.
 //!
-//! Provider-backed live StationXML execution remains locked. The exported
-//! ownership seam exists so deterministic integration tests exercise the same
-//! bounded pin-before-normalization path compiled into `eewd`.
+//! Explicit schema-4 development capture shares the bounded metadata pin and
+//! normalization owners exercised by injected fixtures. Registered RT0 and
+//! operational qualification retain their separate gates.
 
+pub mod development_capture;
 pub mod live_stationxml;
 pub mod rt0_logging;

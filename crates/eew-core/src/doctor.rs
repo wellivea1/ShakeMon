@@ -151,6 +151,10 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
                 "live_stationxml_activation",
                 "provider-backed StationXML execution is disabled by validated configuration",
             )),
+            ValidatedLiveStationXmlActivation::Development(_) => checks.push(pass(
+                "live_stationxml_activation",
+                "bounded development metadata is configured for eewd; validation performs no retrieval or storage mutation",
+            )),
         }
     } else {
         checks.push(fail(

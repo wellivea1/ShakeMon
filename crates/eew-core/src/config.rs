@@ -162,13 +162,13 @@ struct ProviderConfig {
 
 /// Fail-closed live StationXML activation switch.
 ///
-/// The current release accepts only `enabled = false`. Exact injected fixture
-/// profiles are constructed through the separately validated daemon seam; a
-/// future provider-backed mode requires its own authorization and schema.
+/// Schema 4 may explicitly enable the bounded development metadata profile.
+/// Older schemas remain disabled and injected fixtures keep their own seam.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveStationXmlActivationConfig {
     enabled: bool,
+    development: Option<crate::development_stationxml::DevelopmentStationXmlConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -519,17 +519,19 @@ impl ValidatedReservedMultiInflightCapture {
 }
 
 /// Whether the daemon may own a live StationXML retrieval profile.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ValidatedLiveStationXmlActivation {
     /// No retrieval controller, provider contact, or live normalization is authorized.
     Disabled,
+    /// Finite metadata retrieval for the schema-4 development daemon only.
+    Development(Box<crate::ValidatedDevelopmentStationXml>),
 }
 
 impl ValidatedLiveStationXmlActivation {
     /// Returns whether provider-backed live StationXML execution is authorized.
     #[must_use]
-    pub const fn is_enabled(self) -> bool {
-        false
+    pub const fn is_enabled(&self) -> bool {
+        matches!(self, Self::Development(_))
     }
 }
 
@@ -769,7 +771,12 @@ impl ValidatedConfig {
             run_safety,
             max_payload_bytes,
         )?;
-        let live_stationxml = validate_live_stationxml(live_stationxml)?;
+        let live_stationxml = validate_live_stationxml(
+            schema_version,
+            provider_configured,
+            &provider,
+            live_stationxml,
+        )?;
         let repository_root = context
             .repository_root
             .as_deref()
@@ -957,8 +964,8 @@ impl ValidatedConfig {
 
     /// Returns the fail-closed live StationXML activation state.
     #[must_use]
-    pub const fn live_stationxml(&self) -> ValidatedLiveStationXmlActivation {
-        self.live_stationxml
+    pub const fn live_stationxml(&self) -> &ValidatedLiveStationXmlActivation {
+        &self.live_stationxml
     }
 
     /// Applies an explicit command-line capture directory through the same
@@ -1530,15 +1537,37 @@ fn validate_u64_range(field: &'static str, value: u64, maximum: u64) -> Result<(
 }
 
 fn validate_live_stationxml(
+    schema_version: u16,
+    provider_enabled: bool,
+    provider: &ValidatedProvider,
     raw: LiveStationXmlActivationConfig,
 ) -> Result<ValidatedLiveStationXmlActivation, ConfigError> {
-    if raw.enabled {
+    if !raw.enabled && raw.development.is_none() {
+        return Ok(ValidatedLiveStationXmlActivation::Disabled);
+    }
+    if schema_version != CONFIG_SCHEMA_VERSION_DEVELOPMENT || !raw.enabled || !provider_enabled {
         return Err(ConfigError::field(
             "live_stationxml.enabled",
-            "provider-backed metadata execution is not authorized in this release; use injected local fixtures in tests",
+            "metadata requires an enabled schema-4 development provider and explicit metadata profile",
         ));
     }
-    Ok(ValidatedLiveStationXmlActivation::Disabled)
+    let raw = raw.development.ok_or_else(|| {
+        ConfigError::field(
+            "live_stationxml.development",
+            "an explicit bounded metadata profile is required",
+        )
+    })?;
+    let provider = provider.seedlink().ok_or_else(|| {
+        ConfigError::field(
+            "live_stationxml.development",
+            "a configured SeedLink source is required",
+        )
+    })?;
+    Ok(ValidatedLiveStationXmlActivation::Development(Box::new(
+        raw.validate(provider).map_err(|error| {
+            ConfigError::field("live_stationxml.development", error.to_string())
+        })?,
+    )))
 }
 
 fn validate_provider(
@@ -1965,7 +1994,7 @@ mod tests {
         assert_eq!(validated.queued_payload_capacity_bytes(), 8 * 1024);
         assert_eq!(
             validated.live_stationxml(),
-            ValidatedLiveStationXmlActivation::Disabled
+            &ValidatedLiveStationXmlActivation::Disabled
         );
         Ok(())
     }

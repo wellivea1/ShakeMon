@@ -148,9 +148,12 @@ async fn run(cli: Cli) -> Result<()> {
             let _signal = tokio::signal::ctrl_c().await;
             let _stop = stop.send(true);
         });
-        let result =
-            eew_core::run_development_capture(&config, &eew_core::SystemClock::new(), receiver)
-                .await;
+        let result = eewd::development_capture::run(
+            &config,
+            Arc::new(eew_core::SystemClock::new()),
+            receiver,
+        )
+        .await;
         signal.abort();
         let result = result?;
         writeln!(
@@ -159,9 +162,16 @@ async fn run(cli: Cli) -> Result<()> {
             serde_json::to_string_pretty(&result)?
         )?;
         anyhow::ensure!(
-            result.failure_category.is_none(),
+            result.capture.failure_category.is_none(),
             "development capture failed: {:?}",
-            result.failure_category
+            result.capture.failure_category
+        );
+        anyhow::ensure!(
+            result
+                .metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.failure_category.is_none()),
+            "development metadata did not finalize cleanly; inspect metadata-result.json"
         );
         return Ok(());
     }

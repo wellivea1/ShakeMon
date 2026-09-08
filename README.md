@@ -121,8 +121,36 @@ queue and retry bounds also apply. Persistence waits and shutdown drain each hav
 five-second observation limit; an unresolved worker outcome is a failed run,
 not a confirmed loss or successful capture. Unknown loss at disconnects remains
 explicit. Retention is operator-owned; there is no automatic deletion or public
-redistribution. Metadata refresh and scientific live processing remain separate
-unfinished integration work.
+redistribution.
+
+The daemon also supports optional bounded StationXML refresh through
+`live_stationxml.development` in the example. Record the metadata host's terms,
+enable that profile, and use `eewd --development-capture`; `eewctl provider capture`
+accepts raw-only profiles. The daemon derives an exact FDSN response request from
+the waveform selectors, excludes restricted metadata queries, and uses the existing
+direct HTTPS client with platform certificate verification and no redirect, proxy,
+credential, or plaintext fallback. Refresh runs independently of raw capture.
+Records pin a durably stored snapshot before entering the bounded normalization
+queue. They keep that snapshot across refreshes; failed retrieval never extends
+its monotonic freshness deadline. Missing or stale metadata leaves raw capture
+intact and normalization explicitly unavailable.
+
+Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
+per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
+refresh interval to 600 seconds. Metadata and per-record normalization receipts
+have separate bounded storage reservations. The run adds `metadata-start.json`,
+`stationxml/`, `normalization/`, and `metadata-result.json`; normalized receipts
+retain the capture, snapshot, epoch, units and response identities. The daemon's
+JSON result contains `capture` and `metadata` summaries. Shutdown allows an
+in-flight metadata request its configured deadline plus five seconds to report;
+an unresolved worker remains a failure. Waveform receipt-clock quality and data
+age remain unqualified. Metadata freshness describes time since retrieval,
+not the provider's inventory accuracy. Scientific live processing remains open.
+
+Provider-format compatibility is still incomplete. The current StationXML parser
+rejects ASCII declarations, timestamps without timezone offsets, and metadata
+end dates beyond its supported range. A rejected document produces unavailable
+normalization while retaining the raw waveforms and metadata failure evidence.
 
 The existing RT0 contracts cover activation, finite storage, loss accounting,
 host checks, logs, revocation, and retention. Their implementation does not prove
