@@ -89,6 +89,8 @@ impl SeedLinkCaptureLimit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeedLinkCaptureTermination {
+    /// Development's total receive budget (including overlaps) was exhausted.
+    IngressLimit,
     /// The configured durable-frame limit was reached.
     FrameLimit,
     /// The registered maximum durable-record count was reached.
@@ -107,6 +109,13 @@ pub enum SeedLinkCaptureTermination {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum WaveformObservation {
+    /// Decoding succeeded, but an unqualified host clock cannot establish data age.
+    AdmittedUnqualifiedClock {
+        stream: String,
+        sample_start_utc: eew_domain::UtcTimestamp,
+        sample_end_exclusive_utc: eew_domain::UtcTimestamp,
+        timing_quality_percent: Option<u8>,
+    },
     /// The raw frame was durably captured before strict waveform admission.
     Admitted {
         /// Full decoded FDSN stream identity.
@@ -129,6 +138,15 @@ pub enum WaveformObservation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SeedLinkCaptureEvent {
+    ConnectionAttempted {
+        connection_attempt: u64,
+    },
+    /// Complete framing boundary, before storage probes or semantic decoding.
+    FrameReceived {
+        session_id: String,
+        wire_sequence: u64,
+        original_payload_bytes: usize,
+    },
     /// One preflight, periodic, pre-write, or post-write capacity observation.
     StorageHealth {
         phase: &'static str,
@@ -184,7 +202,10 @@ pub enum SeedLinkCaptureEvent {
         message: String,
     },
     /// The finite reconnect state machine authorized one retry.
-    ReconnectScheduled { attempt: u32, delay_millis: u64 },
+    ReconnectScheduled {
+        attempt: u32,
+        delay_millis: u64,
+    },
 }
 
 /// Exact registered finite-run values copied into every capture summary.
@@ -206,7 +227,7 @@ pub struct CaptureRunPolicySummary {
 }
 
 impl CaptureRunPolicySummary {
-    fn new(policy: ValidatedCaptureRunPolicy, max_reconnects: u32) -> Self {
+    pub(crate) fn new(policy: ValidatedCaptureRunPolicy, max_reconnects: u32) -> Self {
         Self {
             max_duration_millis: duration_millis(policy.max_duration()),
             capacity_check_interval_millis: duration_millis(policy.capacity_check_interval()),
@@ -229,6 +250,8 @@ impl CaptureRunPolicySummary {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SeedLinkCaptureSummary {
     pub schema_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub development: Option<DevelopmentCaptureContext>,
     pub evidence_class: &'static str,
     pub termination: SeedLinkCaptureTermination,
     pub stop_reason: Option<CaptureRunStopReason>,
@@ -264,6 +287,21 @@ pub struct SeedLinkCaptureSummary {
     pub qualification: &'static str,
 }
 
+/// Real development transport is explicitly distinct from fixture execution.
+/// Its isolated protocol evidence does not qualify scientific or latency results.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DevelopmentCaptureContext {
+    pub execution_mode: &'static str,
+    pub provider_contact_attempted: bool,
+    pub receipt_clock_quality: &'static str,
+    pub clock_offset_nanos: Option<i64>,
+    pub clock_uncertainty_nanos: Option<u64>,
+    pub data_age_qualified: bool,
+    pub maximum_received_frames: u64,
+    pub maximum_received_bytes: u64,
+    pub received_bytes: u64,
+}
+
 impl SeedLinkCaptureSummary {
     fn new(
         policy: ValidatedCaptureRunPolicy,
@@ -272,6 +310,7 @@ impl SeedLinkCaptureSummary {
     ) -> Self {
         Self {
             schema_version: "eew.seedlink.capture.summary/2",
+            development: None,
             evidence_class: "component_only",
             termination: SeedLinkCaptureTermination::Shutdown,
             stop_reason: None,
@@ -323,6 +362,12 @@ impl SeedLinkCaptureSummary {
 /// Shared acquisition, clock, identity, sequence, and persistence failures.
 #[derive(Debug, Error)]
 pub enum AcquisitionError {
+    #[error(
+        "development persistence did not finish before its deadline; durable outcome needs shutdown/read-back reconciliation"
+    )]
+    PersistenceDeadline,
+    #[error("provider execution requires an enabled schema-4 development profile")]
+    DevelopmentConfigurationRequired,
     #[error("bounded capture frame limit must be between 1 and {maximum}, not {actual}")]
     InvalidFrameLimit { actual: u64, maximum: u64 },
     #[error("capture-run accounting overflowed field `{field}`")]
@@ -369,6 +414,7 @@ impl AcquisitionCaptureSink for SingleUnresolvedCaptureTeeIngress {
 }
 
 enum SessionEnd {
+    IngressLimit,
     FrameLimit,
     RegisteredRecordLimit,
     DurationLimit,
@@ -553,8 +599,64 @@ pub async fn run_seedlink_capture<F>(
     clock: &dyn Clock,
     safety: SeedLinkCaptureRunSafety,
     limit: SeedLinkCaptureLimit,
+    shutdown: watch::Receiver<bool>,
+    observe: F,
+) -> Result<SeedLinkCaptureSummary, AcquisitionError>
+where
+    F: FnMut(&SeedLinkCaptureEvent),
+{
+    run_seedlink_capture_inner(
+        profile, pipeline, clock, safety, limit, shutdown, observe, false,
+    )
+    .await
+}
+
+/// Executes only the explicitly enabled development configuration through the
+/// same finite transport/storage loop. Receipt UTC is retained as unqualified.
+pub async fn run_development_seedlink_capture<F>(
+    config: &crate::ValidatedConfig,
+    pipeline: &PipelineClient,
+    clock: &dyn Clock,
+    storage_monitor: Arc<dyn CaptureStorageMonitor>,
+    shutdown: watch::Receiver<bool>,
+    observe: F,
+) -> Result<SeedLinkCaptureSummary, AcquisitionError>
+where
+    F: FnMut(&SeedLinkCaptureEvent),
+{
+    if !config.provider_execution_ready() {
+        return Err(AcquisitionError::DevelopmentConfigurationRequired);
+    }
+    let profile = config
+        .provider()
+        .seedlink()
+        .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
+    let policy = *config
+        .capture_run_policy()
+        .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
+    run_seedlink_capture_inner(
+        profile,
+        pipeline,
+        clock,
+        SeedLinkCaptureRunSafety::new(policy, storage_monitor),
+        SeedLinkCaptureLimit::continuous(),
+        shutdown,
+        observe,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_seedlink_capture_inner<F>(
+    profile: &ValidatedSeedLinkProvider,
+    pipeline: &PipelineClient,
+    clock: &dyn Clock,
+    safety: SeedLinkCaptureRunSafety,
+    limit: SeedLinkCaptureLimit,
     mut shutdown: watch::Receiver<bool>,
     mut observe: F,
+    development: bool,
 ) -> Result<SeedLinkCaptureSummary, AcquisitionError>
 where
     F: FnMut(&SeedLinkCaptureEvent),
@@ -563,6 +665,20 @@ where
     let (mut guard, preflight) = CaptureRunGuard::start(policy, safety.storage_monitor)?;
     let mut summary =
         SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
+    if development {
+        summary.schema_version = "eew.seedlink.capture.summary/3";
+        summary.development = Some(DevelopmentCaptureContext {
+            execution_mode: "development_provider",
+            provider_contact_attempted: false,
+            receipt_clock_quality: "unqualified_host_utc",
+            clock_offset_nanos: None,
+            clock_uncertainty_nanos: None,
+            data_age_qualified: false,
+            maximum_received_frames: policy.max_records().saturating_mul(4),
+            maximum_received_bytes: policy.max_original_payload_bytes(),
+            received_bytes: 0,
+        });
+    }
     observe(&SeedLinkCaptureEvent::StorageHealth {
         phase: "preflight",
         storage: preflight.storage,
@@ -588,6 +704,10 @@ where
         }
         connection_attempt = connection_attempt.saturating_add(1);
         let session_id = new_session_id(clock, connection_attempt)?;
+        if let Some(context) = &mut summary.development {
+            context.provider_contact_attempted = true;
+        }
+        observe(&SeedLinkCaptureEvent::ConnectionAttempted { connection_attempt });
         let connection = match await_guarded(
             connect_seedlink(profile.session(), &resume),
             &mut timers,
@@ -693,7 +813,8 @@ where
                     &guard,
                 ));
             }
-            SessionEnd::RegisteredRecordLimit
+            SessionEnd::IngressLimit
+            | SessionEnd::RegisteredRecordLimit
             | SessionEnd::DurationLimit
             | SessionEnd::ReconnectLimit
             | SessionEnd::RunSafety(_)
@@ -736,6 +857,13 @@ fn finish_from_session_end(
     guard: &CaptureRunGuard,
 ) -> Result<SeedLinkCaptureSummary, AcquisitionError> {
     match end {
+        SessionEnd::IngressLimit => Ok(finish_summary(
+            summary,
+            SeedLinkCaptureTermination::IngressLimit,
+            None,
+            timers,
+            guard,
+        )),
         SessionEnd::FrameLimit => Ok(finish_summary(
             summary,
             SeedLinkCaptureTermination::FrameLimit,
@@ -809,6 +937,15 @@ where
         profile.station_key().station()
     );
     loop {
+        if let Some(context) = &summary.development
+            && (summary.received_frames >= context.maximum_received_frames
+                || context.received_bytes.saturating_add(
+                    u64::try_from(profile.session().frame_limits().max_frame_bytes())
+                        .unwrap_or(u64::MAX),
+                ) > context.maximum_received_bytes)
+        {
+            return Ok(SessionEnd::IngressLimit);
+        }
         if limit.reached(summary.captured_frames) {
             return Ok(SessionEnd::FrameLimit);
         }
@@ -829,7 +966,11 @@ where
                 Ok(frame) => frame,
                 Err(error) => return Ok(SessionEnd::Transport(error)),
             },
-            GuardedAwait::Shutdown => return Ok(SessionEnd::Shutdown),
+            GuardedAwait::Shutdown => {
+                summary.unresolved_transport_boundaries =
+                    summary.unresolved_transport_boundaries.saturating_add(1);
+                return Ok(SessionEnd::Shutdown);
+            }
             GuardedAwait::DurationLimit => {
                 summary.unresolved_transport_boundaries =
                     summary.unresolved_transport_boundaries.saturating_add(1);
@@ -846,6 +987,20 @@ where
                 field: "received_frames",
             },
         )?;
+        // Take the receipt reading before even the bounded observation callback.
+        let reading = clock.now();
+        observe(&SeedLinkCaptureEvent::FrameReceived {
+            session_id: session_id.as_str().to_owned(),
+            wire_sequence: frame.sequence(),
+            original_payload_bytes: frame.raw_bytes().len(),
+        });
+        // Stamp the complete-frame boundary before storage probing/queuing.
+        let reading = reading?;
+        if let Some(context) = &mut summary.development {
+            context.received_bytes = context
+                .received_bytes
+                .saturating_add(u64::try_from(frame.raw_bytes().len()).unwrap_or(u64::MAX));
+        }
         let tracker_before = sequences.clone();
         let disposition = sequences.observe(&station_id, frame.sequence())?;
         if matches!(
@@ -898,7 +1053,6 @@ where
             return Ok(SessionEnd::RunSafety(reason));
         }
 
-        let reading = clock.now()?;
         let identity = RecordIdentity::new(
             profile.provider_id().clone(),
             profile.endpoint_id().clone(),
@@ -915,7 +1069,17 @@ where
             ),
             frame.raw_bytes().to_vec(),
         )?;
-        let capture = match capture_sink.capture_record(record).await {
+        let captured = if summary.development.is_some() {
+            let deadline = timers
+                .deadline
+                .min(Instant::now() + crate::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+            tokio::time::timeout_at(deadline, capture_sink.capture_record(record))
+                .await
+                .map_err(|_| AcquisitionError::PersistenceDeadline)?
+        } else {
+            capture_sink.capture_record(record).await
+        };
+        let capture = match captured {
             Ok(receipt) => receipt,
             Err(error) => {
                 *sequences = tracker_before;
@@ -1002,6 +1166,34 @@ fn observe_waveform(
         return WaveformObservation::Unavailable {
             stream: Some(stream),
             reason: "decoded waveform station differs from the configured subscription".to_owned(),
+        };
+    }
+    if summary.development.is_some() {
+        let source = admitted.source();
+        let selector = match profile.session().protocol() {
+            eew_ingest::SeedLinkProtocol::V3 => {
+                format!("{}{}.D", source.location(), source.channel())
+            }
+            eew_ingest::SeedLinkProtocol::V4 => {
+                format!("{}_{}.D", source.location(), source.channel())
+            }
+        };
+        if !profile.session().subscriptions()[0]
+            .selectors()
+            .contains(&selector)
+        {
+            return WaveformObservation::Unavailable {
+                stream: Some(stream),
+                reason:
+                    "decoded channel/location differs from the configured development selectors"
+                        .to_owned(),
+            };
+        }
+        return WaveformObservation::AdmittedUnqualifiedClock {
+            stream,
+            sample_start_utc: admitted.start_time_utc(),
+            sample_end_exclusive_utc: admitted.expected_next_sample_time_utc(),
+            timing_quality_percent: admitted.timing_quality().timing_quality_percent,
         };
     }
     let age = match receipt.data_age_since(admitted.expected_next_sample_time_utc()) {
@@ -1926,6 +2118,68 @@ mod tests {
                 ..
             }
         )));
+        Ok(())
+    }
+
+    struct PendingCaptureSink;
+    impl AcquisitionCaptureSink for PendingCaptureSink {
+        async fn capture_record(
+            &mut self,
+            _record: RawTransportRecord,
+        ) -> Result<CaptureReceipt, AcquisitionError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn development_persistence_deadline_never_advances_the_durable_cursor()
+    -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let config = validated_config(directory.path())?;
+        let profile = config.provider().seedlink().ok_or("provider")?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let (mut guard, mut timers, mut summary) = capture_state(&config, &storage)?;
+        summary.development = Some(DevelopmentCaptureContext {
+            execution_mode: "development_provider",
+            provider_contact_attempted: false,
+            receipt_clock_quality: "unqualified_host_utc",
+            clock_offset_nanos: None,
+            clock_uncertainty_nanos: None,
+            data_age_qualified: false,
+            maximum_received_frames: 4,
+            maximum_received_bytes: 32768,
+            received_bytes: 0,
+        });
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut session = session(
+            profile,
+            &resume,
+            "DATA",
+            vec![v4_frame(1, &valid_miniseed_v3()?)?],
+        )
+        .await?;
+        let (_stop, mut shutdown) = watch::channel(false);
+        let result = capture_session(
+            profile,
+            &mut PendingCaptureSink,
+            &clock()?,
+            SeedLinkCaptureLimit::frames(1)?,
+            &TransportSessionId::new("development-deadline-test")?,
+            &mut session,
+            &mut resume,
+            &mut sequences,
+            &mut summary,
+            &mut shutdown,
+            &mut timers,
+            &mut guard,
+            &mut ignore_capture_event,
+        )
+        .await;
+        assert!(matches!(result, Err(AcquisitionError::PersistenceDeadline)));
+        assert_eq!(summary.received_frames, 1);
+        assert_eq!(summary.captured_frames, 0);
+        assert_eq!(resume.cursor(profile.station_key()), None);
         Ok(())
     }
 

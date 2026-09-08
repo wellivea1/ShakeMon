@@ -23,7 +23,7 @@ mod serve;
 #[command(
     name = "eewd",
     version,
-    about = "R0 offline-research groundwork daemon; not an earthquake warning service"
+    about = "Experimental research daemon with bounded development capture; not an earthquake warning service"
 )]
 struct Cli {
     /// Strict TOML configuration file.
@@ -33,6 +33,10 @@ struct Cli {
     /// Validate, start the bounded pipeline, report health, and shut down immediately.
     #[arg(long)]
     dry_run: bool,
+
+    /// Execute one explicitly configured finite development provider capture.
+    #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
+    development_capture: bool,
 
     /// Serve the local console backend instead of running the capture pipeline.
     ///
@@ -84,7 +88,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
+    let development = cli.development_capture;
+    let outcome = runtime.block_on(run(cli));
+    if development {
+        runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+    }
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(
@@ -133,6 +142,42 @@ async fn run(cli: Cli) -> Result<()> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     let config = ValidatedConfig::load(&cli.config, &context)?;
+    if cli.development_capture {
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let signal = tokio::spawn(async move {
+            let _signal = tokio::signal::ctrl_c().await;
+            let _stop = stop.send(true);
+        });
+        let result =
+            eew_core::run_development_capture(&config, &eew_core::SystemClock::new(), receiver)
+                .await;
+        signal.abort();
+        let result = result?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&result)?
+        )?;
+        anyhow::ensure!(
+            result.failure_category.is_none(),
+            "development capture failed: {:?}",
+            result.failure_category
+        );
+        return Ok(());
+    }
+    if config.development_capture().is_some() {
+        anyhow::ensure!(
+            cli.dry_run,
+            "development capture requires --development-capture; no provider was contacted"
+        );
+        tracing::info!(
+            component = "development_capture",
+            configured = config.provider_execution_ready(),
+            provider_contacted = false,
+            "development configuration validated without storage mutation or provider contact"
+        );
+        return Ok(());
+    }
     if prepare_schema_three_boundary(&config, cli.dry_run)? {
         return Ok(());
     }

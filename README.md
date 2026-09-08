@@ -1,12 +1,13 @@
 # Experimental EEW Groundwork
 
 A Rust foundation for an experimental earthquake early warning platform. The
-current application supports verified historical waveform playback and
+current application supports bounded development acquisition, verified historical waveform playback and
 engineering tests of station detection and picking. It does not issue earthquake
 warnings and is not qualified for safety decisions. Use official native alerts
 as the primary source where available.
 
-The authorized release stage remains R0: offline research. Detector thresholds
+The authorized release stage remains R0 research groundwork. Development
+transport debugging does not qualify a live scientific service. Detector thresholds
 are unselected. Association, source location, magnitude, ground motion/intensity,
 scientific alert decisions, public distribution, and protective automation are
 not yet implemented as an authoritative end-to-end system.
@@ -28,8 +29,10 @@ not yet implemented as an authoritative end-to-end system.
   Natural Earth map context, and private local monitored sites.
 - Bounded injected acquisition, storage, continuity, shutdown, and recovery
   classification tests.
+- Explicit finite development provider capture with original bytes, read-back,
+  reconnect/resume, loss counters and unqualified receipt-clock reporting.
 
-These are component, synthetic/fault, or explicitly historical replay results.
+These are component, development transport, synthetic/fault, or explicitly historical replay results.
 They establish no detector accuracy, warning-time, provider availability, or
 operational-latency improvement.
 
@@ -81,16 +84,50 @@ Use eewd or eewctl with --help for their command-line options.
 
 ## Live acquisition status
 
-Current application entry points refuse provider capture before transport
-construction. Schema-1/2 provider profiles are compatibility readers;
-schema 3 composes injected local fixtures and dry-run topology.
-Setting an enable flag does not provide a working live service.
+Schema 4 provides explicit bounded development capture through the existing
+SeedLink transport and serial immutable capture owners. Copy the
+[development example](config/development_capture.example.toml), configure an
+actually permitted provider and its terms/retention record, then enable that
+profile. Use a new run directory whose parent already exists outside Git.
+Only exact two-character location and three-character channel data selectors
+are supported, with up to three selectors at one station.
+
+~~~text
+cargo run -p eewctl -- --config PRIVATE_CONFIG config validate --json
+cargo run -p eewctl -- --config PRIVATE_CONFIG provider capture --frames 3 --json
+# Alternatively, use the configured record cap and Ctrl+C stop path:
+cargo run -p eewd -- --config PRIVATE_CONFIG --development-capture
+~~~
+
+The committed example is disabled. `eewd --dry-run` validates this mode without
+storage mutation or contact; non-dry daemon execution requires the explicit
+development flag. Schema 1/2 remain disabled compatibility readers, and schema
+3 retains its injected/registered RT0 boundary. No RT0 activation is bypassed.
+
+Each run writes an immutable `start.json`, a `raw/` directory readable by the
+existing capture tools, and a bounded `result.json`. An interrupted run without
+a final result is incomplete; existing run directories are never reused or
+automatically repaired. Reconnect resumes only from a durable cursor within
+that run. Receipt UTC offset/uncertainty are unknown, so trusted data age and
+captured-latency claims remain unavailable. Real input is identified as
+`development_provider`; its `component_only` evidence tier describes isolated
+acquisition evidence, not synthetic input or prospective qualification.
+
+The profile caps duration at five minutes and durable records at 4,096. Complete
+received frames, including duplicates, are capped at four times the configured
+record limit and the configured original-byte limit. Partial-frame and negotiation
+reads retain their separate per-attempt protocol bounds. Configured file/storage/
+queue and retry bounds also apply. Persistence waits and shutdown drain each have a
+five-second observation limit; an unresolved worker outcome is a failed run,
+not a confirmed loss or successful capture. Unknown loss at disconnects remains
+explicit. Retention is operator-owned; there is no automatic deletion or public
+redistribution. Metadata refresh and scientific live processing remain separate
+unfinished integration work.
 
 The existing RT0 contracts cover activation, finite storage, loss accounting,
 host checks, logs, revocation, and retention. Their implementation does not prove
-provider permission, actual host readiness, or a successful live run. A simpler
-development acquisition workflow is planned; its runtime integration has not
-been implemented or qualified by a documentation change.
+provider permission, actual host readiness, or a qualified live run. Development
+capture does not confer those qualifications.
 
 ## Dataflow and timing
 

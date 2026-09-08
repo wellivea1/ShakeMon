@@ -124,7 +124,7 @@ enum FixtureCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
-    /// Reserved capture command; prepares topology then refuses network contact.
+    /// Run an enabled development profile; older provider modes remain unavailable.
     Capture {
         /// Number of non-overlap frames to durably capture.
         #[arg(long, default_value_t = 1)]
@@ -472,7 +472,16 @@ fn main() -> ExitCode {
             return write_command_failure(&cli, &format!("build R0 async runtime: {error}"));
         }
     };
-    match runtime.block_on(run(&cli)) {
+    let outcome = runtime.block_on(run(&cli));
+    if matches!(
+        cli.command,
+        Command::Provider {
+            command: ProviderCommand::Capture { .. }
+        }
+    ) {
+        runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+    }
+    match outcome {
         Ok(CommandStatus::Success) => ExitCode::SUCCESS,
         Ok(CommandStatus::Failure) => ExitCode::FAILURE,
         Err(error) => {
@@ -526,10 +535,16 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 channel_capacity: config.channel_capacity(),
                 max_payload_bytes: config.max_payload_bytes(),
                 capture_directory: config.capture_directory().display().to_string(),
-                capture_integration_mode: if reserved.is_some() {
-                    "reserved_multi_inflight"
-                } else {
-                    "disabled_compatibility"
+                capture_integration_mode: match config.capture_integration() {
+                    eew_core::ValidatedCaptureIntegration::ReservedMultiInflight(_) => {
+                        "reserved_multi_inflight"
+                    }
+                    eew_core::ValidatedCaptureIntegration::DevelopmentSerial(_) => {
+                        "development_serial"
+                    }
+                    eew_core::ValidatedCaptureIntegration::DisabledCompatibility => {
+                        "disabled_compatibility"
+                    }
                 },
                 ledger_parent_directory: reserved.map(|config| {
                     config
@@ -547,13 +562,18 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             };
             write_output(cli.json, &output, || {
                 format!(
-                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; capture integration: {}; provider profile: {}; provider connections: disabled; live StationXML: {}; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; capture integration: {}; provider profile: {}; provider connections: {}; live StationXML: {}; warning capability: none",
                     config.capture_directory().display(),
                     output.capture_integration_mode,
                     if config.provider().is_enabled() {
                         "configured"
                     } else {
                         "absent"
+                    },
+                    if config.provider_execution_ready() {
+                        "development only"
+                    } else {
+                        "disabled"
                     },
                     if config.live_stationxml().is_enabled() {
                         "enabled"
@@ -611,9 +631,36 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             Ok(CommandStatus::Success)
         }
         Command::Provider {
-            command: ProviderCommand::Capture { frames: _ },
+            command: ProviderCommand::Capture { frames },
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
+            if config.development_capture().is_some() {
+                let config = config.with_development_record_limit(*frames)?;
+                let (stop, receiver) = tokio::sync::watch::channel(false);
+                let signal = tokio::spawn(async move {
+                    let _signal = tokio::signal::ctrl_c().await;
+                    let _stop = stop.send(true);
+                });
+                let result = eew_core::run_development_capture(
+                    &config,
+                    &eew_core::SystemClock::new(),
+                    receiver,
+                )
+                .await;
+                signal.abort();
+                let result = result?;
+                write_output(cli.json, &result, || {
+                    format!(
+                        "development capture: {} received, {} captured; unqualified receipt clock; no warning capability",
+                        result.observations.received_frames, result.observations.captured_frames
+                    )
+                })?;
+                return Ok(if result.failure_category.is_none() {
+                    CommandStatus::Success
+                } else {
+                    CommandStatus::Failure
+                });
+            }
             prepare_provider_capture_boundary(&config)
         }
         Command::Provider {

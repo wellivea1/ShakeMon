@@ -1,0 +1,58 @@
+# Explicit development-only provider mode; no connection as committed.
+# Record actual permitted source/retention terms before enabling a real endpoint.
+schema_version = 4
+
+[runtime]
+channel_capacity = 4
+
+[capture]
+max_payload_bytes = 4096
+
+[capture.run_safety]
+max_duration_millis = 60000
+capacity_check_interval_millis = 1000
+max_records = 8
+max_original_payload_bytes = 32768
+max_finalized_bytes = 1048576
+max_temporary_bytes = 131072
+max_file_count = 16
+max_staging_bytes = 131072
+warning_free_bytes = 16777216
+stop_free_bytes = 8388608
+reserved_operator_bytes = 4194304
+
+[capture.data_directory]
+# A new run directory; its parent must already exist outside every Git worktree.
+# The runtime derives raw/ plus immutable start.json and result.json here.
+kind = "platform_data"
+relative = "experimental-eew/development-run"
+
+[capture.integration]
+mode = "development_serial"
+source_terms_id = "example-only-not-provider-permission"
+rights_reference = "Replace with the reviewed provider terms/source record"
+retention_days = 7
+
+[provider]
+enabled = false
+id = "development-example"
+
+[provider.seedlink]
+host = "provider.invalid"
+port = 18000
+protocol = "v3"
+security = "plaintext"
+network = "FR"
+station = "ABJF"
+selectors = ["00HHZ.D"]
+connection_timeout_ms = 3000
+negotiation_timeout_ms = 3000
+frame_timeout_ms = 5000
+max_v4_payload_bytes = 1024
+max_frame_bytes = 1296
+reconnect_initial_ms = 1000
+reconnect_maximum_ms = 2000
+reconnect_maximum_attempts = 2
+
+[live_stationxml]
+enabled = false

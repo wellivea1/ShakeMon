@@ -35,6 +35,7 @@ mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
 mod detector_input_timing;
+mod development_capture;
 mod digital_chain_profile;
 mod digital_chain_target;
 mod doctor;
@@ -69,9 +70,10 @@ mod stationxml_store;
 mod waveform_health;
 
 pub use acquisition::{
-    AcquisitionError, CaptureRunPolicySummary, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureRunSafety, SeedLinkCaptureSummary, SeedLinkCaptureTermination,
-    WaveformObservation, run_seedlink_capture,
+    AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
+    SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SeedLinkCaptureSummary,
+    SeedLinkCaptureTermination, WaveformObservation, run_development_seedlink_capture,
+    run_seedlink_capture,
 };
 pub use acquisition_application::{
     ACQUISITION_APPLICATION_DIAGNOSTIC_SCHEMA, ACQUISITION_APPLICATION_RESTART_INSPECTION_SCHEMA,
@@ -226,8 +228,9 @@ pub use config::{
     CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
     MAX_CONFIGURATION_BYTES, MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode,
     ValidatedCaptureIntegration, ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology,
-    ValidatedConfig, ValidatedLiveStationXmlActivation, ValidatedProvider,
-    ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider, find_repository_root,
+    ValidatedConfig, ValidatedDevelopmentCapture, ValidatedLiveStationXmlActivation,
+    ValidatedProvider, ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider,
+    find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,
@@ -254,6 +257,10 @@ pub use detector_input::{
 pub use detector_input_timing::{
     DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,
     DetectorInputTimingError,
+};
+pub use development_capture::{
+    DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureError, DevelopmentCaptureObservations,
+    DevelopmentCaptureResult, run_development_capture,
 };
 pub use digital_chain_profile::{
     DIGITAL_CHAIN_EVALUATION_IDENTITY, DIGITAL_CHAIN_EXTREMA_SEMANTICS,

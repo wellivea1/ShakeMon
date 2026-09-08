@@ -83,7 +83,7 @@ impl DoctorReport {
     }
 }
 
-/// Checks only prerequisites relevant to the synthetic groundwork milestone.
+/// Checks local prerequisites; development checks never create a run directory.
 #[must_use]
 pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
     let mut checks = Vec::new();
@@ -125,6 +125,20 @@ pub fn run_doctor(config: Result<&ValidatedConfig, String>) -> DoctorReport {
     if let Some(config) = config {
         if let Some(reserved) = config.reserved_multi_inflight() {
             check_schema_three_storage(reserved.storage_topology(), &mut checks);
+        } else if let Some(development) = config.development_capture() {
+            let parent_is_valid = development
+                .run_directory()
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .is_some_and(|parent| {
+                    parent.is_dir() && crate::find_repository_root(&parent).is_none()
+                });
+            let unused = matches!(std::fs::symlink_metadata(development.run_directory()), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+            checks.push(if parent_is_valid && unused {
+                pass("development_run_directory", "unused run path has an existing parent outside Git; no write probe performed; runtime capacity/writes remain to be checked")
+            } else {
+                fail("development_run_directory", "requires an unused run path with an existing parent outside Git; no mutation performed")
+            });
         } else {
             checks.push(pass(
                 "capture_storage_topology",
