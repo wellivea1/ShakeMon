@@ -153,9 +153,12 @@ enum WaveformCommand {
         /// SeedLink framing version used by the exact captured bytes.
         #[arg(long, value_enum)]
         seedlink_protocol: SeedLinkProtocolCli,
-        /// Exact StationXML 1.2 snapshot file.
+        /// Exact StationXML 1.1 or 1.2 snapshot file.
         #[arg(long)]
         stationxml: PathBuf,
+        /// Explicit versioned StationXML admission conventions.
+        #[arg(long, value_enum, default_value_t = StationXmlAdmissionCli::LegacyV2)]
+        stationxml_admission: StationXmlAdmissionCli,
         /// Provider identity for this metadata retrieval.
         #[arg(long)]
         metadata_provider_id: String,
@@ -180,9 +183,12 @@ enum WaveformCommand {
         /// SeedLink framing version used by every exact captured frame.
         #[arg(long, value_enum)]
         seedlink_protocol: SeedLinkProtocolCli,
-        /// Exact StationXML 1.2 snapshot file covering every input record.
+        /// Exact StationXML 1.1 or 1.2 snapshot file covering every input record.
         #[arg(long)]
         stationxml: PathBuf,
+        /// Explicit versioned StationXML admission conventions.
+        #[arg(long, value_enum, default_value_t = StationXmlAdmissionCli::LegacyV2)]
+        stationxml_admission: StationXmlAdmissionCli,
         /// Provider identity for this metadata retrieval.
         #[arg(long)]
         metadata_provider_id: String,
@@ -307,6 +313,21 @@ enum ReplayCliMode {
 enum SeedLinkProtocolCli {
     V3,
     V4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum StationXmlAdmissionCli {
+    LegacyV2,
+    ProviderV3,
+}
+
+impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
+    fn from(value: StationXmlAdmissionCli) -> Self {
+        match value {
+            StationXmlAdmissionCli::LegacyV2 => Self::LegacyV2,
+            StationXmlAdmissionCli::ProviderV3 => Self::ProviderV3,
+        }
+    }
 }
 
 impl From<SeedLinkProtocolCli> for SeedLinkProtocol {
@@ -747,6 +768,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     record_id,
                     seedlink_protocol,
                     stationxml,
+                    stationxml_admission,
                     metadata_provider_id,
                     metadata_endpoint_id,
                     metadata_session_id,
@@ -773,7 +795,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     *metadata_retrieved_utc_nanos,
                 )?),
                 metadata_source_url.clone(),
-            )?;
+            )?
+            .with_admission_profile((*stationxml_admission).into());
             let metadata = admit_stationxml(&stationxml_bytes, provenance, limits)?;
             let normalized = normalize_verified_seedlink_capture(
                 capture,
@@ -781,7 +804,11 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 &[&metadata],
             )?;
             let output = WaveformNormalizationOutput {
-                schema_version: "eewctl.waveform.normalize/2",
+                schema_version: if *stationxml_admission == StationXmlAdmissionCli::ProviderV3 {
+                    "eewctl.waveform.normalize/3"
+                } else {
+                    "eewctl.waveform.normalize/2"
+                },
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 normalization: normalized.summary(),
@@ -810,6 +837,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     capture_dir,
                     seedlink_protocol,
                     stationxml,
+                    stationxml_admission,
                     metadata_provider_id,
                     metadata_endpoint_id,
                     metadata_session_id,
@@ -928,7 +956,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     *metadata_retrieved_utc_nanos,
                 )?),
                 metadata_source_url.clone(),
-            )?;
+            )?
+            .with_admission_profile((*stationxml_admission).into());
             let metadata = admit_stationxml(&stationxml_bytes, provenance, limits)?;
             let reorder_window_nanos = reorder_window_millis
                 .checked_mul(1_000_000)
@@ -1157,7 +1186,11 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.unavailable_windows == 0
                 });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/12",
+                schema_version: if *stationxml_admission == StationXmlAdmissionCli::ProviderV3 {
+                    "eewctl.waveform.assemble/13"
+                } else {
+                    "eewctl.waveform.assemble/12"
+                },
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -2205,6 +2238,7 @@ enabled = false
                     record_id: None,
                     seedlink_protocol: SeedLinkProtocolCli::V4,
                     stationxml,
+                    stationxml_admission: super::StationXmlAdmissionCli::LegacyV2,
                     metadata_provider_id: "metadata-provider".to_owned(),
                     metadata_endpoint_id: "metadata-endpoint".to_owned(),
                     metadata_session_id: "metadata-session".to_owned(),
@@ -2261,6 +2295,7 @@ enabled = false
                     capture_dir: None,
                     seedlink_protocol: SeedLinkProtocolCli::V4,
                     stationxml,
+                    stationxml_admission: super::StationXmlAdmissionCli::LegacyV2,
                     metadata_provider_id: "metadata-provider".to_owned(),
                     metadata_endpoint_id: "metadata-endpoint".to_owned(),
                     metadata_session_id: "metadata-session".to_owned(),

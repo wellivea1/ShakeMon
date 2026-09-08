@@ -147,10 +147,21 @@ an unresolved worker remains a failure. Waveform receipt-clock quality and data
 age remain unqualified. Metadata freshness describes time since retrieval,
 not the provider's inventory accuracy. Scientific live processing remains open.
 
-Provider-format compatibility is still incomplete. The current StationXML parser
-rejects ASCII declarations, timestamps without timezone offsets, and metadata
-end dates beyond its supported range. A rejected document produces unavailable
-normalization while retaining the raw waveforms and metadata failure evidence.
+Development refresh uses the versioned `provider-v3` StationXML admission profile.
+It accepts ASCII declarations only when the original bytes are all ASCII, records
+timezone-free full date-times as UTC under the FDSN convention, and preserves exact
+metadata epochs through year 9999. Epoch nanoseconds outside the signed 64-bit
+range serialize as decimal strings. Sample and receipt clocks keep their existing
+bounds. Original XML bytes, selected parser identity and admission conventions
+remain traceable; unsupported calibration stays explicitly unavailable.
+Offline `waveform normalize` and `waveform assemble` select this profile with
+`--stationxml-admission provider-v3`; their default remains `legacy-v2`. Existing
+stored snapshots reopen with their recorded parser version. Rejected metadata
+preserves raw capture and the admission failure evidence.
+
+A development comparison found differing Rust/ObsPy sample values on EPOS-France
+Steim1 records with a nonzero initial difference. Those records are debugging
+inputs pending decoder correction, not validated scientific input.
 
 The existing RT0 contracts cover activation, finite storage, loss accounting,
 host checks, logs, revocation, and retention. Their implementation does not prove

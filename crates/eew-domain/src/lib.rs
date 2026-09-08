@@ -5,6 +5,7 @@
 
 mod error;
 mod identity;
+mod metadata_time;
 mod record;
 mod time;
 mod version;
@@ -14,6 +15,7 @@ pub use identity::{
     ContentHash, EndpointId, ProviderId, RecordIdentity, RecordSequence, SourceIdentity,
     TransportSessionId,
 };
+pub use metadata_time::MetadataEpochTimestamp;
 pub use record::{EvidenceClass, RawRecordMetadata, RawTransportRecord};
 pub use time::{DataAge, DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 pub use version::FormatVersion;

@@ -127,6 +127,7 @@ pub struct LiveStationXmlRetrievalProfile {
     registry_identity_sha256: String,
     profile_identity_sha256: String,
     repeated_utf8_charset: bool,
+    admission_profile: eew_ingest::StationXmlAdmissionProfile,
 }
 
 impl LiveStationXmlRetrievalProfile {
@@ -198,6 +199,7 @@ impl LiveStationXmlRetrievalProfile {
             registry_identity_sha256,
             profile_identity_sha256: String::new(),
             repeated_utf8_charset: false,
+            admission_profile: eew_ingest::StationXmlAdmissionProfile::LegacyV2,
         };
         let probe = profile.request_at(0)?;
         validate_bounded_https_request(&probe).map_err(|_| {
@@ -216,6 +218,16 @@ impl LiveStationXmlRetrievalProfile {
     /// legacy profiles keep their original strict behavior and identities.
     pub fn with_repeated_utf8_charset(mut self) -> Result<Self, LiveStationXmlRefreshError> {
         self.repeated_utf8_charset = true;
+        self.profile_identity_sha256 = profile_identity(&self)?;
+        Ok(self)
+    }
+
+    /// Binds one explicit parser generation into request/profile provenance.
+    pub fn with_admission_profile(
+        mut self,
+        profile: eew_ingest::StationXmlAdmissionProfile,
+    ) -> Result<Self, LiveStationXmlRefreshError> {
+        self.admission_profile = profile;
         self.profile_identity_sha256 = profile_identity(&self)?;
         Ok(self)
     }
@@ -949,7 +961,7 @@ fn classify_attempt(
                 retrieved.utc,
                 request.url.clone(),
             ) {
-                Ok(provenance) => provenance,
+                Ok(provenance) => provenance.with_admission_profile(profile.admission_profile),
                 Err(_) => {
                     return ClassifiedAttempt {
                         transport,
@@ -1274,6 +1286,12 @@ fn profile_identity(
         hasher.text(
             "response_media_policy",
             "application-xml/repeated-utf8-charset/1",
+        )?;
+    }
+    if profile.admission_profile != eew_ingest::StationXmlAdmissionProfile::LegacyV2 {
+        hasher.text(
+            "stationxml_admission",
+            profile.admission_profile.parser_identity(),
         )?;
     }
     hasher.text("accept_encoding", LIVE_STATIONXML_ACCEPT_ENCODING)?;

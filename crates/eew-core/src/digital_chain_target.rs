@@ -40,8 +40,8 @@ pub struct EpochBoundDigitalChainAssessment {
     pub waveform_sample_rate_hz: f64,
     pub metadata_sample_rate_hz: f64,
     pub sample_rate_maximum_relative_error: f64,
-    pub metadata_epoch_start_unix_nanos: i64,
-    pub metadata_epoch_end_unix_nanos: Option<i64>,
+    pub metadata_epoch_start_unix_nanos: eew_domain::MetadataEpochTimestamp,
+    pub metadata_epoch_end_unix_nanos: Option<eew_domain::MetadataEpochTimestamp>,
     pub metadata_provider: String,
     pub metadata_endpoint: String,
     pub metadata_transport_session: String,
@@ -219,14 +219,18 @@ pub fn assess_epoch_bound_digital_chain(
     .map_err(|detail| DigitalChainTargetRejection::Measurement { detail })?;
 
     Ok(EpochBoundDigitalChainAssessment {
-        schema_version: EPOCH_BOUND_DIGITAL_CHAIN_ASSESSMENT_SCHEMA,
+        schema_version: if snapshot.admission_conventions().is_some() {
+            "eew.epoch-bound-digital-chain-assessment/2"
+        } else {
+            EPOCH_BOUND_DIGITAL_CHAIN_ASSESSMENT_SCHEMA
+        },
         canonical_source: target.canonical_source.clone(),
         observation_time_unix_nanos: target.observation_time_utc.unix_nanos(),
         waveform_sample_rate_hz: target.waveform_sample_rate_hz,
         metadata_sample_rate_hz: epoch.sample_rate_hz(),
         sample_rate_maximum_relative_error: MAX_SAMPLE_RATE_RELATIVE_ERROR,
-        metadata_epoch_start_unix_nanos: epoch.start_utc().unix_nanos(),
-        metadata_epoch_end_unix_nanos: epoch.end_utc().map(UtcTimestamp::unix_nanos),
+        metadata_epoch_start_unix_nanos: epoch.start_utc(),
+        metadata_epoch_end_unix_nanos: epoch.end_utc(),
         metadata_provider: snapshot.provenance().provider().as_str().to_owned(),
         metadata_endpoint: snapshot.provenance().endpoint().as_str().to_owned(),
         metadata_transport_session: snapshot.provenance().session().as_str().to_owned(),
@@ -378,7 +382,10 @@ mod tests {
             DigitalChainTolerances::frozen(),
         )
         .map_err(|error| format!("{error:?}"))?;
-        assert_eq!(assessment.metadata_epoch_start_unix_nanos, BOUNDARY);
+        assert_eq!(
+            assessment.metadata_epoch_start_unix_nanos.unix_nanos(),
+            i128::from(BOUNDARY)
+        );
         assert_eq!(assessment.stationxml_snapshot_sha256.len(), 64);
         assert_eq!(assessment.metadata_epoch_sha256.len(), 64);
         assert_eq!(assessment.decoded_response_sha256.len(), 64);

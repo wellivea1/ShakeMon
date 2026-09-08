@@ -20,6 +20,68 @@ use tempfile::TempDir;
 const URL: &str = "https://metadata.invalid/fdsnws/station/1/query";
 const REQUIRED: &str = "FDSN:XF_TEST_00_H_H_Z";
 
+#[test]
+fn parser_generations_reopen_exactly_and_cannot_relabel_existing_content()
+-> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let store = store(&directory, 4, 8)?;
+    let legacy = snapshot("2", "legacy", 1000)?;
+    let legacy_receipt = store.persist_snapshot(&legacy)?;
+    let old_manifest = fs::read(directory.path().join(&legacy_receipt.manifest_file))?;
+    let as_provider = admit_stationxml(
+        legacy.raw_document(),
+        legacy
+            .provenance()
+            .clone()
+            .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV3),
+        StationXmlLimits::default(),
+    )?;
+    assert!(matches!(
+        store.ensure_snapshot_content(&as_provider),
+        Err(StationXmlStoreError::ImmutableConflict { .. })
+    ));
+    assert_eq!(
+        fs::read(directory.path().join(&legacy_receipt.manifest_file))?,
+        old_manifest
+    );
+    assert_eq!(
+        store
+            .load_snapshot(legacy.raw_sha256())?
+            .snapshot()
+            .catalog(),
+        legacy.catalog()
+    );
+
+    let text = stationxml("3")
+        .replace("encoding=\"UTF-8\"", "encoding=\"ASCII\"")
+        .replace(
+            "<Channel code=\"HHZ\"",
+            "<Channel endDate=\"2500-12-31T23:59:59\" code=\"HHZ\"",
+        );
+    let candidate = admit_stationxml(
+        text.as_bytes(),
+        legacy
+            .provenance()
+            .clone()
+            .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV3),
+        StationXmlLimits::default(),
+    )?;
+    store.persist_snapshot(&candidate)?;
+    let loaded = store.load_snapshot(candidate.raw_sha256())?;
+    assert_eq!(loaded.snapshot().raw_document(), text.as_bytes());
+    assert_eq!(loaded.snapshot().provenance(), candidate.provenance());
+    assert_eq!(loaded.snapshot().catalog(), candidate.catalog());
+    assert_eq!(
+        loaded.snapshot().catalog().epochs()[0]
+            .end_utc()
+            .ok_or("lost end")?
+            .unix_nanos(),
+        16_756_761_599_000_000_000
+    );
+    assert_eq!(store.verify_all()?.snapshot_count, 2);
+    Ok(())
+}
+
 fn reading(utc: i64, monotonic: u64) -> Result<ClockReading, Box<dyn Error>> {
     Ok(ClockReading {
         utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(utc)?),
