@@ -131,7 +131,8 @@ pub struct EventLifecycleRecord {
     pub clock_epoch_sha256: ContentHash,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventBirth {
     pub evidence_refs: Vec<ContentHash>,
     pub lease: DurationNanos,
@@ -146,7 +147,8 @@ pub enum EventReplacementKind {
     Supersession,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EventLifecycleCommand {
     Birth(EventBirth),
     Revise {
@@ -168,6 +170,37 @@ pub enum EventLifecycleCommand {
     PruneTerminal {
         expected: EventLifecycleRef,
     },
+}
+
+impl EventLifecycleLimits {
+    pub(crate) fn check_command_bounds(
+        self,
+        command: &EventLifecycleCommand,
+    ) -> Result<(), EventLifecycleError> {
+        let valid = match command {
+            EventLifecycleCommand::Birth(seed) => {
+                seed.evidence_refs.len() <= self.max_evidence_refs
+            }
+            EventLifecycleCommand::Revise { evidence_refs, .. } => {
+                evidence_refs.len() <= self.max_evidence_refs
+            }
+            EventLifecycleCommand::Replace {
+                parents, children, ..
+            } => {
+                parents.len() <= self.max_lineage_refs
+                    && children.len() <= self.max_lineage_refs
+                    && children
+                        .iter()
+                        .all(|seed| seed.evidence_refs.len() <= self.max_evidence_refs)
+            }
+            _ => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(EventLifecycleError::CapacityExceeded)
+        }
+    }
 }
 
 #[derive(Debug, Error)]

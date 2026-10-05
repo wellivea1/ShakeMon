@@ -41,6 +41,7 @@ mod digital_chain_profile;
 mod digital_chain_target;
 mod doctor;
 mod event_lifecycle;
+mod event_lifecycle_ledger;
 mod fixture;
 mod health;
 mod health_aggregation;
@@ -284,6 +285,12 @@ pub use event_lifecycle::{
     EventLifecycleChange, EventLifecycleCommand, EventLifecycleError, EventLifecycleLimits,
     EventLifecycleOwner, EventLifecycleRecord, EventLifecycleRef, EventLifecycleState,
     EventReplacementKind, LifecycleEventId, MAX_EVENT_LIFECYCLE_CHECKPOINT_BYTES,
+};
+pub use event_lifecycle_ledger::{
+    EVENT_LIFECYCLE_LEDGER_SCHEMA, EventLifecycleCommitReceipt, EventLifecycleLedger,
+    EventLifecycleLedgerClient, EventLifecycleLedgerConfig, EventLifecycleLedgerError,
+    EventLifecycleLedgerFlushBoundary, EventLifecycleLedgerHead, EventLifecycleLedgerLimits,
+    EventLifecycleLedgerWorker, EventLifecycleProducer, MAX_EVENT_LIFECYCLE_COMMIT_BYTES,
 };
 pub use fixture::{
     FixtureCaptureResult, FixtureVerificationResult, build_fixture_record, run_fixture_capture,

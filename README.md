@@ -30,8 +30,10 @@ not yet implemented as an authoritative end-to-end system.
 - Bounded injected acquisition, storage, continuity, shutdown, and recovery
   classification tests.
 - A bounded core event lifecycle owner with revisioned identities, atomic
-  split/merge lineage, monotonic leases and checkpoint recovery. Association
-  evidence and durable ledger integration remain caller responsibilities.
+  split/merge lineage and monotonic leases. A bounded storage worker retains
+  immutable revision/checkpoint commits and verifies them by replay on recovery.
+  Receipts expose the file/directory flush boundary; power-loss qualification,
+  scientific association and backend product integration remain open.
 - Explicit finite development provider capture with original bytes, read-back,
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
 
