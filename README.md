@@ -96,6 +96,22 @@ solutions and warnings remain unavailable. Windows directory durability remains
 unqualified. The ledger is bounded at 4,096 commits / 1 GiB, with separately
 bounded control records; exhaustion requires an explicit continuation policy.
 
+A stopped registered lifecycle root, including one at capacity, can be inspected
+without clock recovery or new acknowledgement. Supply the registration hash and
+an acknowledged head from your independently retained trusted records:
+
+~~~text
+cargo run -p eewctl -- lifecycle inspect --root PRIVATE_ROOT --registration-sha256 RETAINED_REGISTRATION_SHA256 --acknowledged-sequence RETAINED_SEQUENCE --acknowledged-commit-sha256 RETAINED_COMMIT_SHA256 --json
+~~~
+
+The command verifies the control chain and every ledger commit, and reports
+recorded events, checkpoint hash, acknowledged head and any verified later tail.
+Leases remain as recorded; present validity is not evaluated. It does not adopt
+or repair a tail, initialize a root, or enable warnings. Inspection holds the
+existing writer lock until it finishes, so stop the lifecycle owner first.
+Ledger and control directories are resolved when opened; later working-directory
+changes do not redirect commits or acknowledgements.
+
 ## Live acquisition status
 
 Schema 4 provides explicit bounded development capture through the existing

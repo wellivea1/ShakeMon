@@ -214,6 +214,105 @@ pub struct EventLifecycleLedger {
     writer: Box<dyn CommitWriter>,
 }
 
+/// Verified recorded state, without evaluating a new clock or writing recovery.
+/// Holds the existing writer lock until dropped. Recorded leases are not a
+/// statement about their present validity; a verified tail may be unacknowledged.
+pub struct EventLifecycleLedgerSnapshot {
+    root: PathBuf,
+    config: EventLifecycleLedgerConfig,
+    _lock: File,
+    owner: EventLifecycleOwner,
+    head: EventLifecycleLedgerHead,
+    heads: Vec<EventLifecycleLedgerHead>,
+    stored_bytes: u64,
+    uncommitted_temporaries: usize,
+}
+
+impl EventLifecycleLedgerSnapshot {
+    /// Whether an exact retained commit head belongs to the verified history.
+    #[must_use]
+    pub fn contains_head(&self, head: EventLifecycleLedgerHead) -> bool {
+        head.sequence
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.heads.get(index))
+            == Some(&head)
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> &EventLifecycleOwner {
+        &self.owner
+    }
+
+    #[must_use]
+    pub const fn head(&self) -> EventLifecycleLedgerHead {
+        self.head
+    }
+
+    #[must_use]
+    pub const fn stored_bytes(&self) -> u64 {
+        self.stored_bytes
+    }
+
+    #[must_use]
+    pub const fn uncommitted_temporaries(&self) -> usize {
+        self.uncommitted_temporaries
+    }
+
+    /// Explicitly convert the locked snapshot to a writer, durably applying the
+    /// existing clock-recovery rules before returning usable state. The root and
+    /// configuration are those verified by read_snapshot; the lock is continuous.
+    pub fn into_writer(
+        self,
+        clock_epoch_sha256: ContentHash,
+        clock: &dyn Clock,
+    ) -> Result<
+        (EventLifecycleLedger, Option<EventLifecycleCommitReceipt>),
+        EventLifecycleLedgerError,
+    > {
+        let Self {
+            root,
+            config,
+            _lock: lock,
+            owner,
+            head,
+            uncommitted_temporaries,
+            ..
+        } = self;
+        let at = clock.now().map_err(EventLifecycleError::from)?;
+        let before = owner.checkpoint_bytes()?;
+        let (recovered, revisions) = EventLifecycleOwner::restore_checkpoint(
+            &before,
+            config.lifecycle_limits,
+            clock_epoch_sha256,
+            &RecordedClock(at),
+        )?;
+        let mut ledger = EventLifecycleLedger {
+            root,
+            _lock: lock,
+            config,
+            owner,
+            head: Some(head),
+            needs_recovery: false,
+            uncommitted_temporaries,
+            writer: Box::new(FileCommitWriter),
+        };
+        let receipt = if before == recovered.checkpoint_bytes()? {
+            None
+        } else {
+            Some(ledger.persist(
+                Operation::Recovery {
+                    clock_epoch_sha256,
+                    at,
+                },
+                recovered,
+                revisions,
+            )?)
+        };
+        Ok((ledger, receipt))
+    }
+}
+
 impl EventLifecycleLedger {
     /// Deterministic anchor for registration before any filesystem mutation.
     pub fn expected_genesis_head(
@@ -262,7 +361,7 @@ impl EventLifecycleLedger {
         if !root.exists() {
             return Self::create(root, config, epoch);
         }
-        check_regular_directory(&root)?;
+        let root = resolve_directory(&root)?;
         let lock_path = root.join(LOCK_NAME);
         let lock = if lock_path.exists() {
             check_regular_file(&lock_path)?;
@@ -317,6 +416,7 @@ impl EventLifecycleLedger {
     ) -> Result<Self, EventLifecycleLedgerError> {
         let root = root.into();
         fs::create_dir(&root).map_err(|source| io("create ledger directory", source))?;
+        let root = resolve_directory(&root)?;
         let mut lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -348,19 +448,18 @@ impl EventLifecycleLedger {
         Ok(ledger)
     }
 
-    /// Verifies every retained commit, then durably records clock recovery before
-    /// returning usable state. Supply the last acknowledged head retained outside
-    /// this directory. It may be an acknowledged ancestor of the current tail;
-    /// a valid later commit can recover an acknowledgement lost after promotion.
-    pub fn open(
+    /// Replay every retained commit against an acknowledged head retained outside
+    /// this directory. This also works at capacity: it does not read a new clock,
+    /// create files, acknowledge a tail, expire leases or apply recovery.
+    /// An acknowledged ancestor is accepted; the returned head identifies the
+    /// complete verified tail. The snapshot keeps writers excluded until dropped.
+    pub fn read_snapshot(
         root: impl Into<PathBuf>,
         config: EventLifecycleLedgerConfig,
         anchor: EventLifecycleLedgerHead,
-        clock_epoch_sha256: ContentHash,
-        clock: &dyn Clock,
-    ) -> Result<(Self, Option<EventLifecycleCommitReceipt>), EventLifecycleLedgerError> {
+    ) -> Result<EventLifecycleLedgerSnapshot, EventLifecycleLedgerError> {
         let root = root.into();
-        check_regular_directory(&root)?;
+        let root = resolve_directory(&root)?;
         check_regular_file(&root.join(LOCK_NAME))?;
         let lock = OpenOptions::new()
             .read(true)
@@ -375,6 +474,7 @@ impl EventLifecycleLedger {
         }
         let mut owner: Option<EventLifecycleOwner> = None;
         let mut head: Option<EventLifecycleLedgerHead> = None;
+        let mut heads = Vec::with_capacity(inventory.commits.len());
         let mut anchor_seen = false;
         let limits_sha256 = hash(&serde_json::to_vec(&config.lifecycle_limits)?);
         for (index, file_name) in inventory.commits.iter().enumerate() {
@@ -439,6 +539,7 @@ impl EventLifecycleLedger {
                 sequence,
                 commit_sha256: hash(&bytes),
             };
+            heads.push(current);
             if anchor.sequence == sequence {
                 if anchor != current {
                     return Err(EventLifecycleLedgerError::Integrity);
@@ -452,37 +553,30 @@ impl EventLifecycleLedger {
             return Err(EventLifecycleLedgerError::Integrity);
         }
         let owner = owner.ok_or(EventLifecycleLedgerError::InvalidData("missing owner"))?;
-        let at = clock.now().map_err(EventLifecycleError::from)?;
-        let before = owner.checkpoint_bytes()?;
-        let (recovered, revisions) = EventLifecycleOwner::restore_checkpoint(
-            &before,
-            config.lifecycle_limits,
-            clock_epoch_sha256,
-            &RecordedClock(at),
-        )?;
-        let mut ledger = Self {
+        Ok(EventLifecycleLedgerSnapshot {
             root,
-            _lock: lock,
             config,
+            _lock: lock,
             owner,
-            head,
-            needs_recovery: false,
+            head: head.ok_or(EventLifecycleLedgerError::InvalidData("missing head"))?,
+            heads,
+            stored_bytes: inventory.total_bytes,
             uncommitted_temporaries: inventory.temporaries,
-            writer: Box::new(FileCommitWriter),
-        };
-        let receipt = if before == recovered.checkpoint_bytes()? {
-            None
-        } else {
-            Some(ledger.persist(
-                Operation::Recovery {
-                    clock_epoch_sha256,
-                    at,
-                },
-                recovered,
-                revisions,
-            )?)
-        };
-        Ok((ledger, receipt))
+        })
+    }
+
+    /// Verifies every retained commit, then durably records clock recovery before
+    /// returning usable state. Supply the last acknowledged head retained outside
+    /// this directory. It may be an acknowledged ancestor of the current tail;
+    /// a valid later commit can recover an acknowledgement lost after promotion.
+    pub fn open(
+        root: impl Into<PathBuf>,
+        config: EventLifecycleLedgerConfig,
+        anchor: EventLifecycleLedgerHead,
+        clock_epoch_sha256: ContentHash,
+        clock: &dyn Clock,
+    ) -> Result<(Self, Option<EventLifecycleCommitReceipt>), EventLifecycleLedgerError> {
+        Self::read_snapshot(root, config, anchor)?.into_writer(clock_epoch_sha256, clock)
     }
 
     #[must_use]
@@ -696,6 +790,12 @@ impl EventLifecycleLedgerClient {
             Err(mpsc::error::TrySendError::Closed(_)) => Err(EventLifecycleLedgerError::Closed),
         }
     }
+}
+
+fn resolve_directory(path: &Path) -> Result<PathBuf, EventLifecycleLedgerError> {
+    check_regular_directory(path)?;
+    path.canonicalize()
+        .map_err(|source| io("resolve ledger directory", source))
 }
 
 fn check_regular_directory(path: &Path) -> Result<(), EventLifecycleLedgerError> {

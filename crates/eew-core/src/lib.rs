@@ -290,7 +290,8 @@ pub use event_lifecycle_ledger::{
     EVENT_LIFECYCLE_LEDGER_SCHEMA, EventLifecycleCommitReceipt, EventLifecycleLedger,
     EventLifecycleLedgerClient, EventLifecycleLedgerConfig, EventLifecycleLedgerError,
     EventLifecycleLedgerFlushBoundary, EventLifecycleLedgerHead, EventLifecycleLedgerLimits,
-    EventLifecycleLedgerWorker, EventLifecycleProducer, MAX_EVENT_LIFECYCLE_COMMIT_BYTES,
+    EventLifecycleLedgerSnapshot, EventLifecycleLedgerWorker, EventLifecycleProducer,
+    MAX_EVENT_LIFECYCLE_COMMIT_BYTES,
 };
 pub use fixture::{
     FixtureCaptureResult, FixtureVerificationResult, build_fixture_record, run_fixture_capture,

@@ -6,8 +6,9 @@ use eew_capture::ImmutableObjectWriter;
 use eew_core::{
     Clock, EventLifecycleCommand, EventLifecycleCommitReceipt, EventLifecycleLedger,
     EventLifecycleLedgerConfig, EventLifecycleLedgerError, EventLifecycleLedgerHead,
-    EventLifecycleLedgerLimits, EventLifecycleLedgerWorker, EventLifecycleLimits,
-    EventLifecycleProducer, EventLifecycleRecord, EventLifecycleRef, LifecycleEventId,
+    EventLifecycleLedgerLimits, EventLifecycleLedgerSnapshot, EventLifecycleLedgerWorker,
+    EventLifecycleLimits, EventLifecycleProducer, EventLifecycleRecord, EventLifecycleRef,
+    LifecycleEventId,
 };
 use eew_domain::{ContentHash, EvidenceClass};
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,156 @@ fn write_control(root: &Path, name: &str, bytes: &[u8]) -> Result<(), EventLifec
     Ok(())
 }
 
+fn resolve_root(root: &Path) -> Result<PathBuf, BackendLifecycleError> {
+    let metadata = fs::symlink_metadata(root)
+        .map_err(|source| storage_io("inspect lifecycle root", source))?;
+    if !metadata.file_type().is_dir() {
+        return Err(BackendLifecycleError::InvalidControl);
+    }
+    root.canonicalize()
+        .map_err(|source| storage_io("resolve lifecycle root", source).into())
+}
+
+fn read_registration(root: &Path) -> Result<Registration, BackendLifecycleError> {
+    let bytes = read_control(&root.join("registration.json"))?;
+    let registration: Registration =
+        serde_json::from_slice(&bytes).map_err(|_| BackendLifecycleError::InvalidControl)?;
+    if serde_json::to_vec(&registration).map_err(|_| BackendLifecycleError::InvalidControl)?
+        != bytes
+        || registration.schema_version != BACKEND_LIFECYCLE_REGISTRATION_SCHEMA
+        || registration.genesis
+            != EventLifecycleLedger::expected_genesis_head(
+                registration
+                    .settings
+                    .config(registration.authority_sha256)?,
+                registration.genesis_epoch_sha256,
+            )?
+    {
+        return Err(BackendLifecycleError::InvalidControl);
+    }
+    Ok(registration)
+}
+
+fn read_anchors(
+    root: &Path,
+    registration: &Registration,
+    required_head: Option<EventLifecycleLedgerHead>,
+) -> Result<(AnchorStore, Vec<EventLifecycleLedgerHead>), BackendLifecycleError> {
+    let mut ack_files = Vec::new();
+    let mut entries = 0;
+    for entry in fs::read_dir(root)
+        .map_err(|source| storage_io("read lifecycle control inventory", source))?
+    {
+        entries += 1;
+        if entries > registration.settings.max_commits + 18 {
+            return Err(BackendLifecycleError::InvalidControl);
+        }
+        let entry = entry.map_err(|source| storage_io("read lifecycle control entry", source))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| BackendLifecycleError::InvalidControl)?;
+        if name == "registration.json" || name == "ledger" {
+            continue;
+        }
+        if name.starts_with("ack-") && name.ends_with(".json") {
+            ack_files.push(name);
+        } else if name.starts_with(".eew-object-") && name.ends_with(".tmp") {
+            let _retained = read_control(&entry.path())?;
+        } else {
+            return Err(BackendLifecycleError::InvalidControl);
+        }
+    }
+    ack_files.sort_unstable();
+    let mut store = AnchorStore {
+        root: root.to_owned(),
+        ordinal: 0,
+        head: registration.genesis,
+        max_commits: registration.settings.max_commits,
+        registration_sha256: control_hash(
+            &serde_json::to_vec(registration).map_err(EventLifecycleLedgerError::from)?,
+        ),
+        last_ack_sha256: None,
+    };
+    let mut anchor_seen = required_head.is_none_or(|head| head == store.head);
+    let mut heads = vec![store.head];
+    for file_name in ack_files {
+        let bytes = read_control(&root.join(&file_name))?;
+        let ack: Acknowledgement =
+            serde_json::from_slice(&bytes).map_err(|_| BackendLifecycleError::InvalidControl)?;
+        if serde_json::to_vec(&ack).map_err(|_| BackendLifecycleError::InvalidControl)? != bytes
+            || ack.schema_version != ACK_SCHEMA
+            || ack.ordinal != store.ordinal + 1
+            || file_name != format!("ack-{:04}.json", ack.ordinal)
+            || ack.previous_head != store.head
+            || ack.head.sequence <= store.head.sequence
+        {
+            return Err(BackendLifecycleError::InvalidControl);
+        }
+        store.ordinal = ack.ordinal;
+        store.head = ack.head;
+        heads.push(store.head);
+        store.last_ack_sha256 = Some(control_hash(&bytes));
+        anchor_seen |= required_head == Some(store.head);
+    }
+    if !anchor_seen {
+        return Err(BackendLifecycleError::InvalidControl);
+    }
+    Ok((store, heads))
+}
+
+fn check_acknowledgements(
+    snapshot: &EventLifecycleLedgerSnapshot,
+    heads: &[EventLifecycleLedgerHead],
+) -> Result<(), BackendLifecycleError> {
+    if !heads.iter().all(|head| snapshot.contains_head(*head)) {
+        return Err(BackendLifecycleError::InvalidControl);
+    }
+    Ok(())
+}
+
+/// Registered, verified recorded state. Keeps the ledger's writer lock held.
+/// A tail after the acknowledged head is visible but is not adopted or repaired.
+pub struct BackendLifecycleSnapshot {
+    ledger: EventLifecycleLedgerSnapshot,
+    registration_sha256: ContentHash,
+    authority_sha256: ContentHash,
+    evidence_class: EvidenceClass,
+    acknowledged_head: EventLifecycleLedgerHead,
+}
+
+impl BackendLifecycleSnapshot {
+    #[must_use]
+    pub fn ledger(&self) -> &EventLifecycleLedgerSnapshot {
+        &self.ledger
+    }
+
+    #[must_use]
+    pub const fn registration_sha256(&self) -> ContentHash {
+        self.registration_sha256
+    }
+
+    #[must_use]
+    pub const fn authority_sha256(&self) -> ContentHash {
+        self.authority_sha256
+    }
+
+    #[must_use]
+    pub const fn evidence_class(&self) -> EvidenceClass {
+        self.evidence_class
+    }
+
+    #[must_use]
+    pub const fn acknowledged_head(&self) -> EventLifecycleLedgerHead {
+        self.acknowledged_head
+    }
+
+    #[must_use]
+    pub fn has_unacknowledged_tail(&self) -> bool {
+        self.ledger.head() != self.acknowledged_head
+    }
+}
+
 struct AnchorStore {
     root: PathBuf,
     ordinal: usize,
@@ -202,6 +353,49 @@ pub struct BackendLifecycle {
 }
 
 impl BackendLifecycle {
+    /// Inspect a stopped registered backend, including one whose ledger is full.
+    /// Both anchors must be retained outside this root by the caller. Later
+    /// acknowledgements/tails are verified, but no clock, cache or files change.
+    pub fn read_snapshot(
+        root: impl Into<PathBuf>,
+        registration_sha256: ContentHash,
+        acknowledged_head: EventLifecycleLedgerHead,
+    ) -> Result<BackendLifecycleSnapshot, BackendLifecycleError> {
+        let root = root.into();
+        let root = resolve_root(&root)?;
+        let registration = read_registration(&root)?;
+        let (store, heads) = read_anchors(&root, &registration, Some(acknowledged_head))?;
+        if store.registration_sha256 != registration_sha256 {
+            return Err(BackendLifecycleError::InvalidControl);
+        }
+        let ledger = EventLifecycleLedger::read_snapshot(
+            root.join("ledger"),
+            registration
+                .settings
+                .config(registration.authority_sha256)?,
+            store.head,
+        )?;
+        check_acknowledgements(&ledger, &heads)?;
+        // Retain the ledger lock while rechecking the controls: an overlapping
+        // writer may have completed between the initial scan and lock acquisition.
+        let (checked, checked_heads) = read_anchors(&root, &registration, Some(acknowledged_head))?;
+        if control_hash(&read_control(&root.join("registration.json"))?) != registration_sha256
+            || checked.ordinal != store.ordinal
+            || checked.head != store.head
+            || checked.last_ack_sha256 != store.last_ack_sha256
+            || checked_heads != heads
+        {
+            return Err(BackendLifecycleError::InvalidControl);
+        }
+        Ok(BackendLifecycleSnapshot {
+            ledger,
+            registration_sha256,
+            authority_sha256: registration.authority_sha256,
+            evidence_class: registration.settings.evidence_class,
+            acknowledged_head: store.head,
+        })
+    }
+
     /// Blocking initialization; call on a storage thread before attaching it.
     /// Registration is retained before genesis. An interrupted registered
     /// initialization may finish, but existing commits are never reinitialized.
@@ -212,35 +406,14 @@ impl BackendLifecycle {
         clock_epoch: ContentHash,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, BackendLifecycleError> {
-        let root = root.into();
+        let mut root = root.into();
         let bootstrap_config = settings.config(bootstrap_authority)?;
-        let registration_path = root.join("registration.json");
         let registration = if root.exists() {
-            let metadata = fs::symlink_metadata(&root)
-                .map_err(|source| storage_io("inspect lifecycle root", source))?;
-            if !metadata.file_type().is_dir() {
-                return Err(BackendLifecycleError::InvalidControl);
-            }
-            let bytes = read_control(&registration_path)?;
-            let registration: Registration = serde_json::from_slice(&bytes)
-                .map_err(|_| BackendLifecycleError::InvalidControl)?;
-            if serde_json::to_vec(&registration)
-                .map_err(|_| BackendLifecycleError::InvalidControl)?
-                != bytes
-                || registration.schema_version != BACKEND_LIFECYCLE_REGISTRATION_SCHEMA
-                || {
-                    let mut fixed = settings.clone();
-                    fixed.producer = registration.settings.producer;
-                    registration.settings != fixed
-                }
-                || registration.genesis
-                    != EventLifecycleLedger::expected_genesis_head(
-                        registration
-                            .settings
-                            .config(registration.authority_sha256)?,
-                        registration.genesis_epoch_sha256,
-                    )?
-            {
+            root = resolve_root(&root)?;
+            let registration = read_registration(&root)?;
+            let mut fixed = settings.clone();
+            fixed.producer = registration.settings.producer;
+            if registration.settings != fixed {
                 return Err(BackendLifecycleError::InvalidControl);
             }
             registration
@@ -257,6 +430,7 @@ impl BackendLifecycle {
             };
             fs::create_dir(&root)
                 .map_err(|source| storage_io("create lifecycle control root", source))?;
+            root = resolve_root(&root)?;
             write_control(
                 &root,
                 "registration.json",
@@ -264,60 +438,7 @@ impl BackendLifecycle {
             )?;
             registration
         };
-        let mut ack_files = Vec::new();
-        let mut entries = 0;
-        for entry in fs::read_dir(&root)
-            .map_err(|source| storage_io("read lifecycle control inventory", source))?
-        {
-            entries += 1;
-            if entries > settings.max_commits + 18 {
-                return Err(BackendLifecycleError::InvalidControl);
-            }
-            let entry =
-                entry.map_err(|source| storage_io("read lifecycle control entry", source))?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| BackendLifecycleError::InvalidControl)?;
-            if name == "registration.json" || name == "ledger" {
-                continue;
-            }
-            if name.starts_with("ack-") && name.ends_with(".json") {
-                ack_files.push(name);
-            } else if name.starts_with(".eew-object-") && name.ends_with(".tmp") {
-                let _retained = read_control(&entry.path())?;
-            } else {
-                return Err(BackendLifecycleError::InvalidControl);
-            }
-        }
-        ack_files.sort_unstable();
-        let mut store = AnchorStore {
-            root: root.clone(),
-            ordinal: 0,
-            head: registration.genesis,
-            max_commits: settings.max_commits,
-            registration_sha256: control_hash(
-                &serde_json::to_vec(&registration).map_err(EventLifecycleLedgerError::from)?,
-            ),
-            last_ack_sha256: None,
-        };
-        for file_name in ack_files {
-            let bytes = read_control(&root.join(&file_name))?;
-            let ack: Acknowledgement = serde_json::from_slice(&bytes)
-                .map_err(|_| BackendLifecycleError::InvalidControl)?;
-            if serde_json::to_vec(&ack).map_err(|_| BackendLifecycleError::InvalidControl)? != bytes
-                || ack.schema_version != ACK_SCHEMA
-                || ack.ordinal != store.ordinal + 1
-                || file_name != format!("ack-{:04}.json", ack.ordinal)
-                || ack.previous_head != store.head
-                || ack.head.sequence <= store.head.sequence
-            {
-                return Err(BackendLifecycleError::InvalidControl);
-            }
-            store.ordinal = ack.ordinal;
-            store.head = ack.head;
-            store.last_ack_sha256 = Some(control_hash(&bytes));
-        }
+        let (mut store, acknowledged_heads) = read_anchors(&root, &registration, None)?;
         let config = settings.config(registration.authority_sha256)?;
         let ledger_root = root.join("ledger");
         if !ledger_root
@@ -337,13 +458,9 @@ impl BackendLifecycle {
             )?;
             drop(ledger);
         }
-        let (ledger, _) = EventLifecycleLedger::open(
-            &ledger_root,
-            config,
-            store.head,
-            clock_epoch,
-            clock.as_ref(),
-        )?;
+        let snapshot = EventLifecycleLedger::read_snapshot(&ledger_root, config, store.head)?;
+        check_acknowledgements(&snapshot, &acknowledged_heads)?;
+        let (ledger, _) = snapshot.into_writer(clock_epoch, clock.as_ref())?;
         let head = ledger.head().ok_or(BackendLifecycleError::InvalidControl)?;
         store.acknowledge(head)?;
         let records = ledger

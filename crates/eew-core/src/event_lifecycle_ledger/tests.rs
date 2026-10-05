@@ -220,6 +220,84 @@ fn invalid_commands_and_capacity_refusal_leave_memory_and_files_unchanged()
 }
 
 #[test]
+fn full_snapshot_retains_recorded_leases_and_excludes_writers_without_recovery()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("ledger");
+    let mut config = config()?;
+    config.storage_limits = EventLifecycleLedgerLimits::new(2, 4 * 1024 * 1024)?;
+    let mut ledger = EventLifecycleLedger::create(&root, config, digest(2))?;
+    let receipt = ledger.apply(birth(5), &clock(10)?)?;
+    let checkpoint = ledger.owner().checkpoint_bytes()?;
+    let original = files(&root)?;
+    drop(ledger);
+    assert!(matches!(
+        EventLifecycleLedger::open(&root, config, receipt.head, digest(9), &clock(1)?),
+        Err(EventLifecycleLedgerError::Capacity)
+    ));
+    let snapshot = EventLifecycleLedger::read_snapshot(&root, config, receipt.head)?;
+    assert_eq!(snapshot.head(), receipt.head);
+    assert_eq!(snapshot.owner().checkpoint_bytes()?, checkpoint);
+    assert_eq!(
+        snapshot.owner().records().next().ok_or("record")?.state,
+        EventLifecycleState::Tentative
+    );
+    assert_eq!(snapshot.uncommitted_temporaries(), 0);
+    assert_eq!(
+        snapshot.stored_bytes(),
+        original
+            .iter()
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum::<u64>()
+    );
+    assert!(matches!(
+        EventLifecycleLedger::read_snapshot(&root, config, receipt.head),
+        Err(EventLifecycleLedgerError::Locked)
+    ));
+    assert!(matches!(
+        EventLifecycleLedger::open(&root, config, receipt.head, digest(2), &clock(10)?),
+        Err(EventLifecycleLedgerError::Locked)
+    ));
+    assert_eq!(files(&root)?, original);
+    drop(snapshot);
+    let (ledger, recovery) =
+        EventLifecycleLedger::open(&root, config, receipt.head, digest(2), &clock(10)?)?;
+    assert!(recovery.is_none());
+    assert_eq!(ledger.owner().checkpoint_bytes()?, checkpoint);
+    assert_eq!(files(&root)?, original);
+    Ok(())
+}
+
+#[test]
+fn snapshot_replays_recovery_and_retains_a_tail_and_uncommitted_temporary()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("ledger");
+    let config = config()?;
+    let mut ledger = EventLifecycleLedger::create(&root, config, digest(2))?;
+    let ancestor = ledger.head().ok_or("genesis")?;
+    let first = ledger.apply(birth(5), &clock(10)?)?;
+    drop(ledger);
+    let (ledger, recovery) =
+        EventLifecycleLedger::open(&root, config, first.head, digest(9), &clock(1)?)?;
+    let recovery = recovery.ok_or("recovery")?;
+    let checkpoint = ledger.owner().checkpoint_bytes()?;
+    drop(ledger);
+    fs::write(root.join(".eew-object-interrupted.tmp"), b"partial")?;
+    let original = files(&root)?;
+    let snapshot = EventLifecycleLedger::read_snapshot(&root, config, ancestor)?;
+    assert_eq!(snapshot.head(), recovery.head);
+    assert_eq!(snapshot.owner().checkpoint_bytes()?, checkpoint);
+    assert_eq!(snapshot.uncommitted_temporaries(), 1);
+    assert_eq!(
+        snapshot.owner().records().next().ok_or("record")?.change,
+        EventLifecycleChange::ClockEpochChanged
+    );
+    assert_eq!(files(&root)?, original);
+    Ok(())
+}
+
+#[test]
 fn locks_and_unexpected_objects_are_explicit_and_temporaries_are_retained()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
@@ -282,6 +360,10 @@ fn corrupted_chain_checkpoint_trace_and_rollback_anchor_fail_closed() -> Result<
             fs::write(&path, serde_json::to_vec(&commit)?)?;
         }
         assert!(
+            EventLifecycleLedger::read_snapshot(&root, config, receipt.head).is_err(),
+            "snapshot: {defect}"
+        );
+        assert!(
             EventLifecycleLedger::open(&root, config, receipt.head, digest(2), &clock(10)?)
                 .is_err(),
             "{defect}"
@@ -304,6 +386,10 @@ fn semantic_trace_verification_detects_an_unacknowledged_corrupt_tail() -> Resul
     let mut commit: Commit = serde_json::from_slice(&fs::read(&path)?)?;
     commit.revisions[0].evidence_refs = vec![digest(99)];
     fs::write(&path, serde_json::to_vec(&commit)?)?;
+    assert!(matches!(
+        EventLifecycleLedger::read_snapshot(&root, config, genesis),
+        Err(EventLifecycleLedgerError::Integrity)
+    ));
     assert!(matches!(
         EventLifecycleLedger::open(&root, config, genesis, digest(2), &clock(10)?),
         Err(EventLifecycleLedgerError::Integrity)
@@ -429,6 +515,59 @@ fn abrupt_process_exit_recovers_committed_state_and_releases_the_writer_lock()
     for (name, bytes) in original {
         assert_eq!(fs::read(root.join(name))?, bytes);
     }
+    Ok(())
+}
+
+#[test]
+fn relative_snapshot_writer_keeps_the_verified_directory() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let original = temp.path().join("original");
+    let other = temp.path().join("other");
+    fs::create_dir(&original)?;
+    fs::create_dir(&other)?;
+    let mut ledger = EventLifecycleLedger::create(original.join("ledger"), config()?, digest(2))?;
+    let anchor = ledger.apply(birth(5), &clock(10)?)?.head;
+    drop(ledger);
+    fs::create_dir(other.join("ledger"))?;
+    for entry in fs::read_dir(original.join("ledger"))? {
+        let entry = entry?;
+        fs::copy(entry.path(), other.join("ledger").join(entry.file_name()))?;
+    }
+    let other_before = files(&other.join("ledger"))?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "event_lifecycle_ledger::tests::relative_snapshot_writer_child",
+            "--nocapture",
+        ])
+        .env("EEW_LEDGER_CWD_ORIGINAL", &original)
+        .env("EEW_LEDGER_CWD_OTHER", &other)
+        .env("EEW_LEDGER_CWD_ANCHOR", serde_json::to_string(&anchor)?)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(files(&other.join("ledger"))?, other_before);
+    let snapshot = EventLifecycleLedger::read_snapshot(original.join("ledger"), config()?, anchor)?;
+    assert_eq!(snapshot.head().sequence, anchor.sequence + 1);
+    assert_eq!(snapshot.owner().records().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn relative_snapshot_writer_child() -> Result<(), Box<dyn Error>> {
+    let Some(original) = std::env::var_os("EEW_LEDGER_CWD_ORIGINAL") else {
+        return Ok(());
+    };
+    let other = std::env::var_os("EEW_LEDGER_CWD_OTHER").ok_or("other directory")?;
+    let anchor = serde_json::from_str(&std::env::var("EEW_LEDGER_CWD_ANCHOR")?)?;
+    std::env::set_current_dir(original)?;
+    let snapshot = EventLifecycleLedger::read_snapshot("ledger", config()?, anchor)?;
+    std::env::set_current_dir(other)?;
+    let (mut ledger, _) = snapshot.into_writer(digest(2), &clock(10)?)?;
+    let _receipt = ledger.apply(birth(6), &clock(10)?)?;
     Ok(())
 }
 

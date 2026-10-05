@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use eew_backend::lifecycle::BackendLifecycle;
 use eew_capture::{
     CaptureReceipt, FilesystemCaptureStorage, VerifiedCapture, verify_capture_directory,
     verify_capture_directory_bounded,
@@ -38,13 +39,14 @@ use eew_core::{
     write_canonical_input_ledger_file,
 };
 use eew_domain::{
-    EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
-    UtcTimestamp,
+    ContentHash, EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp,
+    TransportSessionId, UtcTimestamp,
 };
 use eew_ingest::{
     SeedLinkProtocol, StationXmlLimits, StationXmlSnapshotProvenance, admit_stationxml,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 const FIXTURE_BYTES: &[u8] = include_bytes!("../../../tests/fixtures/synthetic-transport.bin");
 const FIXTURE_UTC_NANOS: i64 = 1_800_000_000_000_000_000;
@@ -71,6 +73,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect stopped lifecycle storage against independently retained anchors.
+    Lifecycle {
+        #[command(subcommand)]
+        command: LifecycleCommand,
+    },
     /// Validate strict local configuration.
     Config {
         #[command(subcommand)]
@@ -97,6 +104,24 @@ enum Command {
     Replay {
         #[command(subcommand)]
         command: ReplayCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LifecycleCommand {
+    /// Verify recorded state without clock recovery, acknowledgement or writes.
+    Inspect {
+        #[arg(long)]
+        root: PathBuf,
+        /// Registration hash retained outside the inspected root.
+        #[arg(long)]
+        registration_sha256: String,
+        /// Sequence of an acknowledged head retained outside the inspected root.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        acknowledged_sequence: u64,
+        /// Commit hash of that independently retained acknowledged head.
+        #[arg(long)]
+        acknowledged_commit_sha256: String,
     },
 }
 
@@ -543,6 +568,58 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
+        Command::Lifecycle {
+            command:
+                LifecycleCommand::Inspect {
+                    root,
+                    registration_sha256,
+                    acknowledged_sequence,
+                    acknowledged_commit_sha256,
+                },
+        } => {
+            let anchor = eew_core::EventLifecycleLedgerHead {
+                sequence: *acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(acknowledged_commit_sha256)?,
+            };
+            let snapshot = BackendLifecycle::read_snapshot(
+                root,
+                ContentHash::from_hex(registration_sha256)?,
+                anchor,
+            )?;
+            let checkpoint = snapshot.ledger().owner().checkpoint_bytes()?;
+            let records = snapshot.ledger().owner().records().collect::<Vec<_>>();
+            let output = serde_json::json!({
+                "schema_version": "eewctl.lifecycle-snapshot/1",
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_recorded_state",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": snapshot.authority_sha256(),
+                "evidence_class": snapshot.evidence_class(),
+                "supplied_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(&checkpoint).into()),
+                "stored_ledger_bytes": snapshot.ledger().stored_bytes(),
+                "uncommitted_temporaries": snapshot.ledger().uncommitted_temporaries(),
+                "records_as_recorded": records,
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "read_only": true,
+                "warning_capability": false,
+                "qualification": "verified recorded state; no current lease, adoption or power-loss qualification",
+            });
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; lifecycle recorded head {}; acknowledged head {}; {} recorded events; unacknowledged tail: {}; current leases unevaluated",
+                    snapshot.ledger().head().sequence,
+                    snapshot.acknowledged_head().sequence,
+                    records.len(),
+                    snapshot.has_unacknowledged_tail(),
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
         Command::Config {
             command: ConfigCommand::Validate,
         } => {

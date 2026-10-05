@@ -11,6 +11,7 @@ description = "Local diagnostic CLI for experimental EEW groundwork"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+eew-backend.workspace = true
 eew-capture.workspace = true
 eew-core.workspace = true
 eew-domain.workspace = true
