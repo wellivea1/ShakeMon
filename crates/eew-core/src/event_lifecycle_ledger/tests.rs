@@ -574,3 +574,37 @@ fn byte_inventory_limits_and_head_tampering_refuse_without_advancing_state()
     assert_eq!(ledger.head(), Some(head));
     Ok(())
 }
+
+#[test]
+fn acknowledgement_barrier_failure_blocks_later_worker_commands() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("ledger");
+    let config = config()?;
+    let ledger = EventLifecycleLedger::create(&root, config, digest(2))?;
+    let anchor = ledger.head().ok_or("genesis")?;
+    assert_eq!(
+        anchor,
+        EventLifecycleLedger::expected_genesis_head(config, digest(2))?
+    );
+    let worker =
+        ledger.into_worker_with_acknowledger(1, |_| Err(EventLifecycleLedgerError::Integrity))?;
+    assert!(matches!(
+        worker
+            .client
+            .try_submit(birth(5), &clock(10)?)?
+            .blocking_recv()?,
+        Err(EventLifecycleLedgerError::Integrity)
+    ));
+    assert!(matches!(
+        worker
+            .client
+            .try_submit(birth(6), &clock(10)?)?
+            .blocking_recv()?,
+        Err(EventLifecycleLedgerError::NeedsRecovery)
+    ));
+    drop(worker.client);
+    worker.completion.blocking_recv()?;
+    let (recovered, _) = EventLifecycleLedger::open(&root, config, anchor, digest(2), &clock(10)?)?;
+    assert_eq!(recovered.owner().records().len(), 1);
+    Ok(())
+}

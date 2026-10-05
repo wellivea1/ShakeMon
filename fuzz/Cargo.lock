@@ -162,6 +162,7 @@ dependencies = [
 name = "eew-backend"
 version = "0.1.0"
 dependencies = [
+ "eew-capture",
  "eew-core",
  "eew-detect",
  "eew-domain",

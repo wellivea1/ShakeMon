@@ -11,6 +11,7 @@ description = "Headless authoritative backend: product store, replay clock, comm
 workspace = true
 
 [dependencies]
+eew-capture.workspace = true
 eew-core.workspace = true
 eew-detect.workspace = true
 eew-domain.workspace = true

@@ -87,6 +87,15 @@ matching metadata/provenance. The repository contains no general provider
 waveform corpus. A station candidate or phase pick is not an associated event.
 Use eewd or eewctl with --help for their command-line options.
 
+For explicit lifecycle persistence, add `--lifecycle-root <private-new-directory>`
+to `eewd --serve`. The offline backend retains registration and acknowledgement
+anchors separately from its immutable lifecycle ledger, and verifies them on
+restart. A new root must be previously absent; an unregistered existing directory
+is refused. This enables bookkeeping and recovery only. Association, source
+solutions and warnings remain unavailable. Windows directory durability remains
+unqualified. The ledger is bounded at 4,096 commits / 1 GiB, with separately
+bounded control records; exhaustion requires an explicit continuation policy.
+
 ## Live acquisition status
 
 Schema 4 provides explicit bounded development capture through the existing

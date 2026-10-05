@@ -215,6 +215,100 @@ pub struct EventLifecycleLedger {
 }
 
 impl EventLifecycleLedger {
+    /// Deterministic anchor for registration before any filesystem mutation.
+    pub fn expected_genesis_head(
+        config: EventLifecycleLedgerConfig,
+        epoch: ContentHash,
+    ) -> Result<EventLifecycleLedgerHead, EventLifecycleLedgerError> {
+        let owner = EventLifecycleOwner::new(
+            config.authority_sha256,
+            epoch,
+            config.evidence_class,
+            config.lifecycle_limits,
+        );
+        let commit = Commit {
+            schema_version: EVENT_LIFECYCLE_LEDGER_SCHEMA.to_owned(),
+            sequence: 1,
+            previous_commit_sha256: None,
+            authority_sha256: config.authority_sha256,
+            evidence_class: config.evidence_class,
+            lifecycle_limits_sha256: hash(&serde_json::to_vec(&config.lifecycle_limits)?),
+            producer: config.producer,
+            operation: Operation::Genesis {
+                clock_epoch_sha256: epoch,
+            },
+            revisions: Vec::new(),
+            checkpoint: String::from_utf8(owner.checkpoint_bytes()?)
+                .map_err(|_| EventLifecycleLedgerError::InvalidData("checkpoint UTF-8"))?,
+        };
+        Ok(EventLifecycleLedgerHead {
+            sequence: 1,
+            commit_sha256: hash(&serde_json::to_vec(&commit)?),
+        })
+    }
+
+    /// Complete an interrupted, externally registered genesis. Only the exact
+    /// registered genesis is allowed; existing commits are never replaced.
+    pub fn finish_registered_creation(
+        root: impl Into<PathBuf>,
+        config: EventLifecycleLedgerConfig,
+        epoch: ContentHash,
+        anchor: EventLifecycleLedgerHead,
+    ) -> Result<Self, EventLifecycleLedgerError> {
+        if anchor != Self::expected_genesis_head(config, epoch)? {
+            return Err(EventLifecycleLedgerError::Integrity);
+        }
+        let root = root.into();
+        if !root.exists() {
+            return Self::create(root, config, epoch);
+        }
+        check_regular_directory(&root)?;
+        let lock_path = root.join(LOCK_NAME);
+        let lock = if lock_path.exists() {
+            check_regular_file(&lock_path)?;
+            OpenOptions::new().read(true).write(true).open(&lock_path)
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+        }
+        .map_err(|source| io("open registered genesis lock", source))?;
+        lock.try_lock()
+            .map_err(|_| EventLifecycleLedgerError::Locked)?;
+        let inventory = inventory(&root, config.storage_limits)?;
+        if !inventory.commits.is_empty() {
+            return Err(EventLifecycleLedgerError::Integrity);
+        }
+        let owner = EventLifecycleOwner::new(
+            config.authority_sha256,
+            epoch,
+            config.evidence_class,
+            config.lifecycle_limits,
+        );
+        let mut ledger = Self {
+            root,
+            _lock: lock,
+            config,
+            owner: owner.clone(),
+            head: None,
+            needs_recovery: false,
+            uncommitted_temporaries: inventory.temporaries,
+            writer: Box::new(FileCommitWriter),
+        };
+        let receipt = ledger.persist(
+            Operation::Genesis {
+                clock_epoch_sha256: epoch,
+            },
+            owner,
+            Vec::new(),
+        )?;
+        if receipt.head != anchor {
+            return Err(EventLifecycleLedgerError::Integrity);
+        }
+        Ok(ledger)
+    }
     /// Creates a dedicated, previously absent directory. Never reinitializes it.
     pub fn create(
         root: impl Into<PathBuf>,
@@ -503,6 +597,21 @@ impl EventLifecycleLedger {
         self,
         capacity: usize,
     ) -> Result<EventLifecycleLedgerWorker, EventLifecycleLedgerError> {
+        self.into_worker_with_acknowledger(capacity, |_| Ok(()))
+    }
+
+    /// The storage-thread acknowledgement barrier must succeed before a receipt
+    /// becomes visible. Failure requires reopen, just like an uncertain write.
+    pub fn into_worker_with_acknowledger<F>(
+        self,
+        capacity: usize,
+        mut acknowledge: F,
+    ) -> Result<EventLifecycleLedgerWorker, EventLifecycleLedgerError>
+    where
+        F: FnMut(&EventLifecycleCommitReceipt) -> Result<(), EventLifecycleLedgerError>
+            + Send
+            + 'static,
+    {
         if !(1..=64).contains(&capacity) {
             return Err(EventLifecycleLedgerError::InvalidData("queue capacity"));
         }
@@ -514,7 +623,16 @@ impl EventLifecycleLedger {
             .spawn(move || {
                 let mut ledger = self;
                 while let Some(request) = receiver.blocking_recv() {
-                    let result = ledger.apply(request.command, &RecordedClock(request.at));
+                    let result = match ledger.apply(request.command, &RecordedClock(request.at)) {
+                        Ok(receipt) => match acknowledge(&receipt) {
+                            Ok(()) => Ok(receipt),
+                            Err(error) => {
+                                ledger.needs_recovery = true;
+                                Err(error)
+                            }
+                        },
+                        Err(error) => Err(error),
+                    };
                     let _delivery = request.response.send(result);
                 }
                 drop(ledger);

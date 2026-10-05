@@ -64,6 +64,10 @@ struct Cli {
     /// included in exported diagnostics.
     #[arg(long, requires = "serve")]
     site_registry: Option<PathBuf>,
+    /// Explicit private lifecycle registration/ledger root for the offline backend.
+    /// Does not enable association, source solutions or warnings.
+    #[arg(long, requires = "serve")]
+    lifecycle_root: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -135,6 +139,7 @@ async fn run(cli: Cli) -> Result<()> {
             endpoint,
             cli.service_instance_id.clone(),
             cli.site_registry.clone(),
+            cli.lifecycle_root.clone(),
         )
         .await;
     }

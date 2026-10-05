@@ -22,6 +22,7 @@ use eew_backend::{BackendService, ClientSession, Served};
 use eew_protocol::{
     BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
 };
+use sha2::{Digest, Sha256};
 
 /// Bounds this backend will not exceed, stated to every client that connects.
 const LIMITS: Limits = Limits {
@@ -54,10 +55,57 @@ pub async fn run(
     endpoint: String,
     service_instance_id: Option<String>,
     site_registry_path: Option<PathBuf>,
+    lifecycle_root: Option<PathBuf>,
 ) -> Result<()> {
     let service_instance_id = service_instance_id.unwrap_or_else(|| runtime_identity("service"));
     let stream_epoch = runtime_identity("epoch");
     let mut service = build_service(&service_instance_id, &stream_epoch, site_registry_path)?;
+    if let Some(root) = lifecycle_root {
+        let authority = content_hash(runtime_identity("lifecycle-authority").as_bytes());
+        let epoch = content_hash(runtime_identity("lifecycle-clock-epoch").as_bytes());
+        let lifecycle = tokio::task::spawn_blocking(
+            move || -> Result<eew_backend::lifecycle::BackendLifecycle> {
+                let mut settings = eew_backend::lifecycle::BackendLifecycleSettings {
+                    evidence_class: eew_domain::EvidenceClass::SyntheticFaultInjection,
+                    producer: eew_core::EventLifecycleProducer {
+                        software_sha256: current_binary_hash()?,
+                        configuration_sha256: content_hash(b"pending configuration encoding"),
+                    },
+                    max_events: 128,
+                    max_evidence_refs: 64,
+                    max_lineage_refs: 16,
+                    max_commits: 4096,
+                    max_storage_bytes: 1_073_741_824,
+                };
+                let policy = serde_json::to_vec(&(
+                    "eewd.offline-lifecycle/1",
+                    settings.evidence_class,
+                    settings.max_events,
+                    settings.max_evidence_refs,
+                    settings.max_lineage_refs,
+                    settings.max_commits,
+                    settings.max_storage_bytes,
+                ))?;
+                settings.producer.configuration_sha256 = content_hash(&policy);
+                eew_backend::lifecycle::BackendLifecycle::open_or_create(
+                    root,
+                    settings,
+                    authority,
+                    epoch,
+                    std::sync::Arc::new(eew_core::SystemClock::new()),
+                )
+                .map_err(Into::into)
+            },
+        )
+        .await
+        .context("join lifecycle initialization")??;
+        service.attach_lifecycle(lifecycle)?;
+        tracing::info!(
+            evidence_class = "synthetic_fault_injection",
+            source_products = "unavailable",
+            "backend lifecycle registration and recovery admitted"
+        );
+    }
     tracing::info!(
         monitored_site_persistence = if service.site_registry().persistence_configured() {
             "explicit_local_file"
@@ -148,6 +196,39 @@ fn build_service(
         sites,
     )
     .context("building the backend service")
+}
+
+fn content_hash(bytes: &[u8]) -> eew_domain::ContentHash {
+    eew_domain::ContentHash::from_bytes(Sha256::digest(bytes).into())
+}
+
+fn current_binary_hash() -> Result<eew_domain::ContentHash> {
+    use std::io::Read;
+    const MAX_BINARY_BYTES: u64 = 268_435_456;
+    let executable = std::env::current_exe().context("locate running lifecycle producer binary")?;
+    let mut file = std::fs::File::open(executable)
+        .context("open lifecycle producer binary")?
+        .take(MAX_BINARY_BYTES + 1);
+    let mut digest = Sha256::new();
+    let mut count = 0_u64;
+    let mut buffer = [0_u8; 65_536];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .context("read lifecycle producer binary")?;
+        if read == 0 {
+            break;
+        }
+        count += u64::try_from(read)?;
+        anyhow::ensure!(
+            count <= MAX_BINARY_BYTES,
+            "lifecycle producer binary exceeds its hash bound"
+        );
+        digest.update(&buffer[..read]);
+    }
+    Ok(eew_domain::ContentHash::from_bytes(
+        digest.finalize().into(),
+    ))
 }
 
 fn build_commit_identity() -> (String, bool) {

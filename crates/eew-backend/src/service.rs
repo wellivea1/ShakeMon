@@ -127,9 +127,77 @@ pub struct BackendService {
     /// inputs. Its current projection travels through the product stream so a
     /// reconnect sees one coherent state.
     sites: crate::site::SiteRegistry,
+    lifecycle: Option<crate::lifecycle::BackendLifecycle>,
 }
 
 impl BackendService {
+    /// Attach a recovered authority without deriving source products.
+    pub fn attach_lifecycle(
+        &mut self,
+        lifecycle: crate::lifecycle::BackendLifecycle,
+    ) -> Result<(), crate::lifecycle::BackendLifecycleError> {
+        if self.lifecycle.is_some() || !self.lifecycle_class_matches(lifecycle.evidence_class()) {
+            return Err(crate::lifecycle::BackendLifecycleError::ModeMismatch);
+        }
+        self.lifecycle = Some(lifecycle);
+        Ok(())
+    }
+
+    fn lifecycle_class_matches(&self, class: eew_domain::EvidenceClass) -> bool {
+        matches!(
+            (self.mode, class),
+            (
+                BackendMode::OfflineDemo,
+                eew_domain::EvidenceClass::SyntheticFaultInjection
+            ) | (
+                BackendMode::ArchiveReplay,
+                eew_domain::EvidenceClass::HistoricalScientificReplay
+            )
+        )
+    }
+
+    #[must_use]
+    pub fn lifecycle(&self) -> Option<&crate::lifecycle::BackendLifecycle> {
+        self.lifecycle.as_ref()
+    }
+
+    /// Trusted producer surface, separate from client commands and alert policy.
+    pub fn submit_lifecycle(
+        &mut self,
+        command: eew_core::EventLifecycleCommand,
+    ) -> Result<(), crate::lifecycle::BackendLifecycleError> {
+        let class = self
+            .lifecycle
+            .as_ref()
+            .ok_or(crate::lifecycle::BackendLifecycleError::ModeMismatch)?
+            .evidence_class();
+        if !self.lifecycle_class_matches(class) {
+            return Err(crate::lifecycle::BackendLifecycleError::ModeMismatch);
+        }
+        self.lifecycle
+            .as_mut()
+            .ok_or(crate::lifecycle::BackendLifecycleError::ModeMismatch)?
+            .submit(command)
+    }
+
+    pub fn poll_lifecycle(
+        &mut self,
+    ) -> Result<
+        Option<eew_core::EventLifecycleCommitReceipt>,
+        crate::lifecycle::BackendLifecycleError,
+    > {
+        match &mut self.lifecycle {
+            Some(lifecycle) => lifecycle.poll(),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn close_lifecycle(&mut self) -> Result<(), crate::lifecycle::BackendLifecycleError> {
+        if let Some(lifecycle) = self.lifecycle.take() {
+            lifecycle.close().await?;
+        }
+        Ok(())
+    }
     /// Opens a service over the bundled scenario.
     ///
     /// # Errors
@@ -272,6 +340,7 @@ impl BackendService {
             message_counter: 0,
             pending_resnapshot: false,
             sites,
+            lifecycle: None,
         };
         // The input link, before anything derived from it. A client connecting
         // to a fresh daemon that never opens a session or seeks would otherwise
@@ -1402,6 +1471,53 @@ mod tests {
             limits(),
         )
         .expect("the bundled service opens")
+    }
+
+    #[tokio::test]
+    async fn lifecycle_is_backend_owned_mode_gated_and_does_not_fabricate_products()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_core::{EventBirth, EventLifecycleCommand, ManualClock};
+        use eew_domain::{ContentHash, DurationNanos, ServerReceiptTimestamp};
+        let temp = tempfile::TempDir::new()?;
+        let clock = std::sync::Arc::new(ManualClock::new(
+            ServerReceiptTimestamp::new(origin().utc()),
+            MonotonicTimestamp::from_nanos(10),
+        ));
+        let lifecycle = crate::lifecycle::BackendLifecycle::open_or_create(
+            temp.path().join("lifecycle"),
+            crate::lifecycle::tests::settings(),
+            ContentHash::from_bytes([1; 32]),
+            ContentHash::from_bytes([2; 32]),
+            clock,
+        )?;
+        let mut service = service();
+        service.attach_lifecycle(lifecycle)?;
+        let products = service.snapshot().products;
+        let birth = EventLifecycleCommand::Birth(EventBirth {
+            evidence_refs: vec![ContentHash::from_bytes([5; 32])],
+            lease: DurationNanos::from_nanos(100),
+        });
+        service.mode = eew_protocol::BackendMode::ArchiveReplay;
+        assert!(matches!(
+            service.submit_lifecycle(birth.clone()),
+            Err(crate::lifecycle::BackendLifecycleError::ModeMismatch)
+        ));
+        service.mode = eew_protocol::BackendMode::OfflineDemo;
+        service.submit_lifecycle(birth)?;
+        let wait = async {
+            loop {
+                if service.poll_lifecycle()?.is_some() {
+                    return Ok::<_, crate::lifecycle::BackendLifecycleError>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait).await??;
+        assert_eq!(service.lifecycle().ok_or("lifecycle")?.records().len(), 1);
+        assert_eq!(service.snapshot().products, products);
+        service.close_lifecycle().await?;
+        assert!(service.lifecycle().is_none());
+        Ok(())
     }
 
     fn published_snapshot(mut draft: Snapshot) -> Snapshot {

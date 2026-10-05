@@ -24,6 +24,7 @@ pub mod diagnostics;
 pub mod feed;
 pub mod frame;
 pub mod historical;
+pub mod lifecycle;
 pub mod scenario;
 pub mod service;
 pub mod session;
