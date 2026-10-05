@@ -1091,6 +1091,7 @@ name = "eew-core"
 version = "0.1.0"
 dependencies = [
  "eew-capture",
+ "eew-detect",
  "eew-domain",
  "eew-ingest",
  "miniseed-rs",

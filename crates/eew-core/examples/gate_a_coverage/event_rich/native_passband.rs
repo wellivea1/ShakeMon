@@ -65,6 +65,12 @@ pub(super) fn export_count_development(
     development::export(arguments)
 }
 
+pub(super) fn export_count_candidate_development(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    development::export_candidates(arguments)
+}
+
 pub(super) const PLAN_SCHEMA: &str = "eew.exp0012-native-passband-plan/1";
 pub(super) const PLAN_IDENTITY: &str = "eew-reference/exp0012-native-passband-plan/1";
 pub(super) const EXPORT_SCHEMA: &str = "eew.exp0012-native-passband-production/2";
@@ -2200,6 +2206,28 @@ fn process_qualified_count_prepared_scoped(
     initialization: eew_core::QualifiedCountInitialization,
     development: bool,
 ) -> Result<Vec<Exp0018ProcessedStream>, Box<dyn Error>> {
+    process_qualified_count_prepared_observed(
+        prepared,
+        expected_counts,
+        initialization,
+        development,
+        &mut |_, _| Ok(()),
+    )
+}
+
+type CountFrameObserver<'a> = dyn FnMut(
+        &eew_core::QualifiedCountDetectorInputFrame,
+        &PreparedInterval,
+    ) -> Result<(), Box<dyn Error>>
+    + 'a;
+
+fn process_qualified_count_prepared_observed(
+    prepared: Vec<PreparedInterval>,
+    expected_counts: &BTreeMap<String, u64>,
+    initialization: eew_core::QualifiedCountInitialization,
+    development: bool,
+    observer: &mut CountFrameObserver<'_>,
+) -> Result<Vec<Exp0018ProcessedStream>, Box<dyn Error>> {
     let mut by_station = BTreeMap::<String, Vec<PreparedInterval>>::new();
     for item in prepared {
         by_station
@@ -2267,6 +2295,7 @@ fn process_qualified_count_prepared_scoped(
                         &mut candidate_frames,
                         &mut valid_samples,
                         &mut passband_design,
+                        observer,
                     )?;
                 }
                 let emitted = assembler
@@ -2286,6 +2315,7 @@ fn process_qualified_count_prepared_scoped(
                     &mut candidate_frames,
                     &mut valid_samples,
                     &mut passband_design,
+                    observer,
                 )?;
                 previous_record = Some(record);
                 previous_segment_index = Some(row.segment_index);
@@ -2301,6 +2331,7 @@ fn process_qualified_count_prepared_scoped(
                 &mut candidate_frames,
                 &mut valid_samples,
                 &mut passband_design,
+                observer,
             )?;
         }
         let assembly = assembler.statistics();
@@ -2364,6 +2395,7 @@ fn finish_exp0018_segment(
     candidate_frames: &mut Vec<Exp0018CandidateFrame>,
     valid_samples: &mut u64,
     passband_design: &mut Option<CausalPassbandDesign>,
+    observer: &mut CountFrameObserver<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let emitted = assembler.finish()?;
     append_exp0018_windows(
@@ -2377,6 +2409,7 @@ fn finish_exp0018_segment(
         candidate_frames,
         valid_samples,
         passband_design,
+        observer,
     )?;
     assembler.reset_state()?;
     let canonical_source = prepared
@@ -2406,6 +2439,7 @@ fn append_exp0018_windows(
     candidate_frames: &mut Vec<Exp0018CandidateFrame>,
     valid_samples: &mut u64,
     passband_design: &mut Option<CausalPassbandDesign>,
+    observer: &mut CountFrameObserver<'_>,
 ) -> Result<(), Box<dyn Error>> {
     for window in windows {
         let component = window.summary();
@@ -2469,6 +2503,7 @@ fn append_exp0018_windows(
             {
                 return Err("EXP-0018 product frame expanded its registered value claims".into());
             }
+            observer(&product_frame, prepared)?;
             let ownership = &summary.source_ownership;
             let component_first =
                 *component_first_sample_index.get_or_insert(ownership.window_first_index);

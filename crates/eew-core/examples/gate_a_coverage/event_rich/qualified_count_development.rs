@@ -27,7 +27,20 @@ use super::{
     refuse_file_in_git_worktree, sha256_hex, verify_event_rich_receipt, write_exp0018_bundle,
 };
 
+#[path = "candidate_development.rs"]
+mod candidates;
+
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    run(arguments, false)
+}
+
+pub(super) fn export_candidates(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    run(arguments, true)
+}
+
+fn run(arguments: impl Iterator<Item = String>, candidate_run: bool) -> Result<(), Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
     if !(7..=8).contains(&fields.len()) {
         return Err(concat!(
@@ -48,6 +61,9 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         }
     };
     let anchored = !initialization.is_zero_state();
+    if candidate_run && !anchored {
+        return Err("candidate development requires the Gate A first-sample-anchor scope".into());
+    }
     let root = PathBuf::from(&fields[0]).canonicalize()?;
     if !root.is_dir() || find_repository_root(&root).is_some() {
         return Err("development inputs must be an outside-Git directory".into());
@@ -202,6 +218,17 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     )? != row_hash
     {
         return Err("development decoded topology disagrees with the header plan".into());
+    }
+    if candidate_run {
+        return candidates::run(
+            prepared,
+            &topology.candidate_valid_samples_by_stream,
+            &configuration,
+            &configuration_sha256,
+            &fields[5],
+            &plan,
+            &output,
+        );
     }
     let processed = process_qualified_count_prepared_scoped(
         prepared,

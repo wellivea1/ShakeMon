@@ -12,7 +12,8 @@
 //! six properties need observed and nothing else: no configuration type, no
 //! tuning surface, and no way to ask a detector how well it is doing. The last
 //! of those is the point. A trait with a `score()` on it would be a trait that
-//! invited a comparison this project is not permitted to run yet.
+//! invited this interface to claim performance; evaluation belongs to a
+//! separately scoped driver with the required evidence gates.
 
 use serde::Serialize;
 

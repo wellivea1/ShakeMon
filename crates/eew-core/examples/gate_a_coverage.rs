@@ -203,6 +203,10 @@
 //!   <configuration-json> <configuration-sha256> \
 //!   <development-request-json> <development-request-sha256> <new-output-directory> \
 //!   [first_sample_anchor|zero_state]
+//!
+//! `event-rich-qualified-count-candidate-development` takes the same arguments,
+//! requires first_sample_anchor, and records the two unselected Rust methods
+//! with frame health, timing, ownership and exclusions. It selects no baseline.
 //! ```
 //!
 //! It validates declared stations/channels/days before samples, does not contact
@@ -494,6 +498,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-qualified-count-development-export") => {
             event_rich::export_qualified_count_development(std::env::args().skip(2))
+        }
+        Some("event-rich-qualified-count-candidate-development") => {
+            event_rich::export_qualified_count_candidate_development(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }

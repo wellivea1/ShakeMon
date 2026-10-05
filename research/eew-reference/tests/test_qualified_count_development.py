@@ -214,6 +214,118 @@ def _arguments(root: Path, production: Path, output: Path) -> argparse.Namespace
     )
 
 
+def test_candidate_development_keeps_health_native_owners_and_unselected_methods(
+    development_inputs: Path, tmp_path: Path
+) -> None:
+    output = tmp_path / "candidate-production"
+    command = _export_command(development_inputs, output)
+    command[command.index("event-rich-qualified-count-development-export")] = (
+        "event-rich-qualified-count-candidate-development"
+    )
+    subprocess.run(
+        command,
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    result_path = output / "result.json"
+    result_hash = _sha(result_path)
+    result = json.loads(result_path.read_bytes())
+    assert result["schema_version"] == "eew.qualified-count-candidate-development/1"
+    assert (
+        result["input_pipeline_identity"] == "eew-core/qualified-count-detector-input/3"
+    )
+    assert result["configuration_sha256"] == _sha(
+        development_inputs / "configuration.json"
+    )
+    assert result["development_only"] and not result["registered_experiment_run"]
+    assert not result["phase_picking"] and not result["false_pick_rate_assessed"]
+    assert not result["scientific_detector_selection"]
+    assert not result["warning_capability"]
+    expected = sum(row["valid_samples"] for row in result["upstream"])
+    observed = sum(
+        stream["requested_offered_samples"]
+        + stream["requested_health_excluded_samples"]
+        for stream in result["streams"].values()
+    )
+    assert observed == expected
+    for stream in result["streams"].values():
+        frames = stream["frames"]
+        assert (
+            stream["offered_interval_union_nanos"]
+            <= stream["offered_sample_duration_nanos"]
+        )
+        assert stream["dsp_warmup_samples"] > 0
+        assert stream["offered_samples"] == (
+            stream["requested_offered_samples"]
+            + stream["boundary_padding_offered_samples"]
+        )
+        assert {method["detector"] for method in stream["methods"]} == {
+            "recursive-sta-lta",
+            "baer-kradolfer-recursive",
+        }
+        for frame in frames:
+            assert (
+                frame["end_exclusive_unix_nanos"] - frame["start_unix_nanos"]
+                == frame["sample_count"] * 10_000_000
+            )
+            assert frame["source_ownership"]["sample_count"] == frame["sample_count"]
+            assert frame["basis_sha256"] in stream["input_bases"]
+            assert frame["health"]["detection_recommendation"] in {
+                "no_restriction",
+                "downweight",
+                "exclude",
+            }
+        for method in stream["methods"]:
+            assert method["threshold_basis"] == "unselected"
+            assert method["threshold_version"] == "unselected/1"
+            assert method["noise_warmup_samples"] > 0
+            assert (
+                method["requested_noise_warmup_samples"]
+                <= method["noise_warmup_samples"]
+            )
+            assert method["requested_noise_updates"] <= method["noise_updates"]
+            assert method["requested_candidate_count"] == sum(
+                candidate["emission_within_requested_interval"]
+                for candidate in method["candidates"]
+            )
+            assert method["candidate_count"] == len(method["candidates"])
+            for candidate in method["candidates"]:
+                assert candidate["reference_match"] == "unreviewed"
+                owner = frames[candidate["first_crossing_frame_ordinal"]]
+                assert (
+                    candidate["first_crossing_raw_record_sha256"]
+                    == owner["source_ownership"]["raw_record_sha256"]
+                )
+                assert candidate["state_epoch"] == owner["state_epoch"]
+                delta = (
+                    candidate["first_crossing_source_index"]
+                    - owner["source_ownership"]["source_first_index"]
+                )
+                assert 0 <= delta < owner["sample_count"]
+                assert candidate["first_crossing_unix_nanos"] == (
+                    owner["start_unix_nanos"] + delta * 10_000_000
+                )
+                assert (
+                    candidate["first_crossing_unix_nanos"]
+                    <= candidate["latest_sample_used_unix_nanos"]
+                )
+    refused = subprocess.run(
+        command, cwd=REPOSITORY_ROOT, capture_output=True, text=True, timeout=120
+    )
+    assert refused.returncode != 0 and _sha(result_path) == result_hash
+    command[-1] = str(tmp_path / "zero-state-candidates")
+    command.append("zero_state")
+    refused = subprocess.run(
+        command, cwd=REPOSITORY_ROOT, capture_output=True, text=True, timeout=120
+    )
+    assert refused.returncode != 0
+    assert "requires the Gate A first-sample-anchor scope" in refused.stderr
+    assert not Path(command[-2]).exists()
+
+
 def test_actual_development_export_reconstructs_without_a_registered_run(
     development_inputs: Path,
     development_export: Path,
