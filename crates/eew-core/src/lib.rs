@@ -40,6 +40,7 @@ mod development_stationxml;
 mod digital_chain_profile;
 mod digital_chain_target;
 mod doctor;
+mod event_lifecycle;
 mod fixture;
 mod health;
 mod health_aggregation;
@@ -278,6 +279,12 @@ pub use digital_chain_target::{
     EpochBoundDigitalChainAssessment, assess_epoch_bound_digital_chain,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
+pub use event_lifecycle::{
+    EVENT_LIFECYCLE_CHECKPOINT_SCHEMA, EVENT_LIFECYCLE_RECORD_SCHEMA, EventBirth,
+    EventLifecycleChange, EventLifecycleCommand, EventLifecycleError, EventLifecycleLimits,
+    EventLifecycleOwner, EventLifecycleRecord, EventLifecycleRef, EventLifecycleState,
+    EventReplacementKind, LifecycleEventId, MAX_EVENT_LIFECYCLE_CHECKPOINT_BYTES,
+};
 pub use fixture::{
     FixtureCaptureResult, FixtureVerificationResult, build_fixture_record, run_fixture_capture,
     run_fixture_verify,

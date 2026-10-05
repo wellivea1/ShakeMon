@@ -29,6 +29,9 @@ not yet implemented as an authoritative end-to-end system.
   Natural Earth map context, and private local monitored sites.
 - Bounded injected acquisition, storage, continuity, shutdown, and recovery
   classification tests.
+- A bounded core event lifecycle owner with revisioned identities, atomic
+  split/merge lineage, monotonic leases and checkpoint recovery. Association
+  evidence and durable ledger integration remain caller responsibilities.
 - Explicit finite development provider capture with original bytes, read-back,
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
 
