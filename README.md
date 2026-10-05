@@ -34,7 +34,9 @@ not yet implemented as an authoritative end-to-end system.
   immutable revision/checkpoint commits and verifies them by replay on recovery.
   Explicit continuation preserves the verified checkpoint and event namespace
   across up to eight retained journals. Receipts expose the file/directory flush boundary; power-loss qualification,
-  scientific association and backend product integration remain open.
+  scientific association and source products remain open. The backend publishes
+  acknowledged bookkeeping state to the console's lifecycle panel and processes
+  expiry while the console is disconnected.
 - Explicit finite development provider capture with original bytes, read-back,
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
 
@@ -96,6 +98,27 @@ is refused. This enables bookkeeping and recovery only. Association, source
 solutions and warnings remain unavailable. Windows directory durability remains
 unqualified. The ledger is bounded at 4,096 commits / 1 GiB, with separately
 bounded control records; exhaustion requires explicit continuation.
+
+The console's Products view shows retained event IDs, revisions, replacements,
+state, evidence references and recorded lease timestamps. Each delta carries a
+complete acknowledged owner state, preserving split/merge batches on reconnect.
+Storage or lease-clock failure is explicit. Host UTC quality and data age remain
+unqualified; recorded deadlines do not provide a client countdown. Oversized
+views show unavailable state, and bounded transport history requires resnapshot
+when a client falls behind.
+
+To try one project-authored bookkeeping birth with a two-second lease, use a
+new absent root whose parent exists, then launch the console separately:
+
+~~~text
+cargo run -p eewd -- --serve --lifecycle-root PRIVATE_NEW_DEMO_ROOT --lifecycle-demo
+cargo run -p eew-console
+~~~
+
+The explicit demo refuses existing roots and predecessor chains. Its record
+expires in the background without a connected UI and remains visible on reconnect.
+It uses synthetic/fault evidence with no waveform or scientific source. Restart
+the same root without `--lifecycle-demo` to retain its history without adding a birth.
 
 A stopped registered lifecycle root, including one at capacity, can be inspected
 without clock recovery or new acknowledgement. Supply the registration hash and

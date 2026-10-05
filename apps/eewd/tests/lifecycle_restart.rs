@@ -142,3 +142,109 @@ fn daemon_reopens_registered_lifecycle_without_reinitializing() -> Result<(), Bo
     drop(continued);
     Ok(())
 }
+
+#[tokio::test]
+async fn authored_demo_expires_without_a_console_and_reconnect_snapshot_contains_the_record()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
+    use eew_protocol::{BuildIdentity, LogicalMessage, OpaqueId, ProtocolTimestamp};
+    let temp = tempfile::TempDir::new()?;
+    let root = temp.path().join("authored-demo");
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    #[cfg(windows)]
+    let endpoint = format!(
+        r"\\.\pipe\eew-lifecycle-idle-demo-{}-{nonce}",
+        std::process::id()
+    );
+    #[cfg(not(windows))]
+    let endpoint = temp
+        .path()
+        .join(format!("demo-{nonce}.sock"))
+        .to_string_lossy()
+        .into_owned();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eewd"));
+    command
+        .args(["--serve", "--endpoint", &endpoint, "--lifecycle-root"])
+        .arg(&root)
+        .arg("--lifecycle-demo")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut daemon = Daemon(command.spawn()?);
+    await_anchor(&mut daemon, &root.join("ack-0003.json"))?;
+    let now = ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?;
+    let build = BuildIdentity {
+        build_id: OpaqueId::new("build", "test")?,
+        commit_sha: "0".repeat(40),
+        version: "test".to_owned(),
+        target: "test".to_owned(),
+        dirty: false,
+    };
+    let hello = client_hello(
+        "console.idle-demo",
+        build,
+        now,
+        u64::from(DEFAULT_MAX_FRAME_BYTES),
+    )?;
+    // The durable acknowledgement precedes receipt delivery to the service.
+    // Reconnect cuts are allowed to precede adoption; await a cut that includes it.
+    let view: LifecycleView = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            #[cfg(windows)]
+            let mut stream =
+                tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint)?;
+            #[cfg(not(windows))]
+            let mut stream = tokio::net::UnixStream::connect(&endpoint).await?;
+            write_frame(
+                &mut stream,
+                &LogicalMessage::ClientHello(Box::new(hello.clone())),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await?;
+            let server: LogicalMessage = read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?;
+            assert!(matches!(server, LogicalMessage::ServerHello(_)));
+            let snapshot: LogicalMessage = read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?;
+            let LogicalMessage::Snapshot(snapshot) = snapshot else {
+                return Err::<_, Box<dyn Error>>("snapshot".into());
+            };
+            let envelope = snapshot
+                .products
+                .iter()
+                .find(|item| item.payload_schema_version == LIFECYCLE_VIEW_SCHEMA)
+                .ok_or("view")?;
+            let view: LifecycleView = serde_json::from_value(envelope.payload.clone())?;
+            if view
+                .recorded_owner()?
+                .ok_or("owner")?
+                .records()
+                .any(|record| record.state == eew_core::EventLifecycleState::Expired)
+            {
+                return Ok(view);
+            }
+            drop(stream);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let owner = view.recorded_owner()?.ok_or("owner")?;
+    let record = owner.records().next().ok_or("record")?;
+    assert_eq!(record.state, eew_core::EventLifecycleState::Expired);
+    assert_eq!(record.identity.event_id.sequence, 1);
+    assert!(!view.warning_capability);
+    assert!(!view.scientific_source_available);
+    let registration = fs::read(root.join("registration.json"))?;
+    drop(daemon);
+    let refused = Command::new(env!("CARGO_BIN_EXE_eewd"))
+        .args(["--serve", "--endpoint", &endpoint, "--lifecycle-root"])
+        .arg(&root)
+        .arg("--lifecycle-demo")
+        .output()?;
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(root.join("registration.json"))?, registration);
+    Ok(())
+}

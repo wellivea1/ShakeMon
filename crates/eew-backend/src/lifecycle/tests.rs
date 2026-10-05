@@ -33,7 +33,7 @@ fn birth() -> EventLifecycleCommand {
         lease: DurationNanos::from_nanos(100),
     })
 }
-async fn completed(
+pub(crate) async fn completed(
     manager: &mut BackendLifecycle,
 ) -> Result<EventLifecycleCommitReceipt, Box<dyn Error>> {
     let wait = async {
@@ -48,6 +48,85 @@ async fn completed(
 }
 
 type RetainedFiles = Vec<(PathBuf, Vec<u8>)>;
+
+#[tokio::test]
+async fn recorded_view_is_exact_preack_excluded_and_refuses_false_qualifications()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("backend");
+    let manual = clock(10)?;
+    let mut manager =
+        BackendLifecycle::open_or_create(&root, settings(), digest(1), digest(2), manual.clone())?;
+    let before = manager.view(eew_protocol::BackendMode::OfflineDemo)?;
+    assert_eq!(before.recorded_owner()?.ok_or("owner")?.records().len(), 0);
+    manager.submit(birth())?;
+    assert_eq!(
+        manager.view(eew_protocol::BackendMode::OfflineDemo)?,
+        before
+    );
+    let receipt = completed(&mut manager).await?;
+    let view = manager.view(eew_protocol::BackendMode::OfflineDemo)?;
+    let owner = view.recorded_owner()?.ok_or("owner")?;
+    assert_eq!(owner, *receipt.checkpoint());
+    assert_eq!(view.acknowledged_head, receipt.head);
+    assert_eq!(view.checkpoint_sha256, receipt.checkpoint_sha256);
+    let encoded = serde_json::to_vec(&view)?;
+    let roundtrip: LifecycleView = serde_json::from_slice(&encoded)?;
+    assert_eq!(roundtrip.recorded_owner()?, Some(owner));
+    for defect in [
+        "hash",
+        "namespace",
+        "canonical",
+        "warning",
+        "age",
+        "lease",
+        "source",
+        "generation",
+    ] {
+        let mut invalid = view.clone();
+        match defect {
+            "hash" => invalid.checkpoint_sha256 = digest(99),
+            "namespace" => invalid.authority_sha256 = digest(99),
+            "canonical" => {
+                let data = invalid.data.as_mut().ok_or("data")?;
+                data.checkpoint.push(' ');
+                invalid.checkpoint_sha256 = control_hash(data.checkpoint.as_bytes());
+            }
+            "warning" => invalid.warning_capability = true,
+            "age" => invalid.data_age_nanos = Some(0),
+            "lease" => invalid.current_leases_evaluated = true,
+            "source" => invalid.scientific_source_available = true,
+            "generation" => invalid.journal_generation = eew_core::MAX_EVENT_LIFECYCLE_JOURNALS,
+            _ => return Err("defect".into()),
+        }
+        assert!(invalid.recorded_owner().is_err(), "{defect}");
+    }
+    let mismatch = manager.view(eew_protocol::BackendMode::ArchiveReplay)?;
+    assert_eq!(mismatch.scope, LifecycleViewScope::ModeMismatch);
+    assert!(mismatch.recorded_owner()?.is_none());
+    let head = manager.head();
+    for _ in 0..3 {
+        manager.submit_expiry_if_due()?;
+        assert!(manager.poll()?.is_none());
+    }
+    assert_eq!(manager.head(), head);
+    manual.advance(DurationNanos::from_nanos(200))?;
+    manager.submit_expiry_if_due()?;
+    assert_eq!(manager.head(), head);
+    completed(&mut manager).await?;
+    assert_eq!(
+        manager.records().next().ok_or("expired")?.state,
+        EventLifecycleState::Expired
+    );
+    let expired = manager.head();
+    for _ in 0..3 {
+        manager.submit_expiry_if_due()?;
+        assert!(manager.poll()?.is_none());
+    }
+    assert_eq!(manager.head(), expired);
+    manager.close().await?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn full_continuation_preserves_recorded_state_then_acknowledges_new_clock_recovery()

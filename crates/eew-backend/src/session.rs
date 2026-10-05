@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const LIFECYCLE_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 use crate::{
     BackendError, frame::FrameError, identity, read_frame, service::BackendService, write_frame,
@@ -81,14 +82,23 @@ where
     ) -> Result<Self, SessionError> {
         // Bounded by the default before negotiation: the size a client is
         // allowed to send cannot itself be set by an unbounded client message.
-        let hello: LogicalMessage = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES),
-        )
-        .await
-        .map_err(|_| SessionError::Timeout {
-            operation: "waiting for the client hello",
-        })??;
+        let hello: LogicalMessage = {
+            let reading = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES),
+            );
+            tokio::pin!(reading);
+            loop {
+                tokio::select! {
+                    result = &mut reading => break result.map_err(|_| SessionError::Timeout {
+                        operation: "waiting for the client hello",
+                    })??,
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() => {
+                        service.drive_lifecycle()?;
+                    }
+                }
+            }
+        };
         let LogicalMessage::ClientHello(hello) = hello else {
             return Err(SessionError::UnexpectedMessage {
                 observed: message_label(&hello),
@@ -181,6 +191,8 @@ where
         &mut self,
         service: &mut BackendService,
     ) -> Result<(), SessionError> {
+        // Adopt any receipt already available before taking the reconnect cut.
+        service.drive_lifecycle()?;
         let snapshot = service.snapshot();
         self.send_snapshot_message(service, &snapshot).await
     }
@@ -213,17 +225,7 @@ where
         service: &mut BackendService,
         delta: &Delta,
     ) -> Result<(), SessionError> {
-        let mut published = delta.clone();
-        published.validate_publication_draft(service.capabilities().limits)?;
-        published.backend_publication = Some(service.begin_state_message_publication()?);
-        published.validate(service.capabilities().limits)?;
-        write_bounded(
-            &mut self.stream,
-            &LogicalMessage::Delta(Box::new(published)),
-            self.maximum_frame_bytes,
-        )
-        .await?;
-        Ok(())
+        send_delta_to(&mut self.stream, self.maximum_frame_bytes, service, delta).await
     }
 
     /// Reads one client message and answers it.
@@ -239,27 +241,46 @@ where
         &mut self,
         service: &mut BackendService,
     ) -> Result<Served, SessionError> {
-        let message: LogicalMessage =
-            match read_frame(&mut self.stream, self.maximum_frame_bytes).await {
-                Ok(message) => message,
-                Err(FrameError::Closed) => return Ok(Served::Finished),
-                Err(error) if error.stream_is_resumable() => {
-                    let typed = protocol_error(
-                        service,
-                        ErrorCategory::MalformedMessage,
-                        "the message could not be decoded",
-                        Recoverability::RetrySameConnection,
-                    )?;
-                    write_bounded(
-                        &mut self.stream,
-                        &LogicalMessage::ProtocolError(Box::new(typed)),
-                        self.maximum_frame_bytes,
-                    )
-                    .await?;
-                    return Ok(Served::Command);
+        // Ready commands must not repeatedly cancel the idle tick and starve
+        // owner adoption or expiry processing.
+        if let Some(delta) = service.drive_lifecycle()? {
+            self.send_delta(service, &delta).await?;
+        }
+        let received = {
+            let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
+            let reading = read_frame(&mut reader, self.maximum_frame_bytes);
+            tokio::pin!(reading);
+            loop {
+                tokio::select! {
+                    result = &mut reading => break result,
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() => {
+                        if let Some(delta) = service.drive_lifecycle()? {
+                            send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta).await?;
+                        }
+                    }
                 }
-                Err(error) => return Err(SessionError::Frame(error)),
-            };
+            }
+        };
+        let message: LogicalMessage = match received {
+            Ok(message) => message,
+            Err(FrameError::Closed) => return Ok(Served::Finished),
+            Err(error) if error.stream_is_resumable() => {
+                let typed = protocol_error(
+                    service,
+                    ErrorCategory::MalformedMessage,
+                    "the message could not be decoded",
+                    Recoverability::RetrySameConnection,
+                )?;
+                write_bounded(
+                    &mut self.stream,
+                    &LogicalMessage::ProtocolError(Box::new(typed)),
+                    self.maximum_frame_bytes,
+                )
+                .await?;
+                return Ok(Served::Command);
+            }
+            Err(error) => return Err(SessionError::Frame(error)),
+        };
 
         let LogicalMessage::Command(command) = message else {
             // Only commands travel client to server after the handshake. A
@@ -348,6 +369,24 @@ where
     }
 }
 
+async fn send_delta_to<S: AsyncWrite + Unpin>(
+    writer: &mut S,
+    maximum_frame_bytes: u32,
+    service: &mut BackendService,
+    delta: &Delta,
+) -> Result<(), SessionError> {
+    let mut published = delta.clone();
+    published.validate_publication_draft(service.capabilities().limits)?;
+    published.backend_publication = Some(service.begin_state_message_publication()?);
+    published.validate(service.capabilities().limits)?;
+    write_bounded(
+        writer,
+        &LogicalMessage::Delta(Box::new(published)),
+        maximum_frame_bytes,
+    )
+    .await
+}
+
 async fn write_bounded<S>(
     stream: &mut S,
     message: &LogicalMessage,
@@ -431,6 +470,7 @@ pub fn client_hello(
             crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
             crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
             crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
+            crate::lifecycle::LIFECYCLE_VIEW_SCHEMA.to_owned(),
         ],
         maximum_message_bytes,
     })

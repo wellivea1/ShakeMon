@@ -103,6 +103,18 @@ pub enum BackendError {
     },
     #[error("stream epoch generation exhausted")]
     StreamEpochExhausted,
+    #[error("lifecycle: {reason}")]
+    Lifecycle { reason: String },
+    #[error("lifecycle publication exceeds the configured message/product bounds")]
+    LifecyclePublicationBound,
+}
+
+impl From<crate::lifecycle::BackendLifecycleError> for BackendError {
+    fn from(error: crate::lifecycle::BackendLifecycleError) -> Self {
+        Self::Lifecycle {
+            reason: error.to_string(),
+        }
+    }
 }
 
 /// Builds one protocol identifier, naming the field for the error.

@@ -57,50 +57,74 @@ pub async fn run(
     site_registry_path: Option<PathBuf>,
     lifecycle_root: Option<PathBuf>,
     lifecycle_predecessors: Vec<PathBuf>,
+    lifecycle_demo: bool,
 ) -> Result<()> {
+    if lifecycle_demo {
+        anyhow::ensure!(
+            lifecycle_root.as_ref().is_some_and(|root| !root.exists())
+                && lifecycle_predecessors.is_empty(),
+            "authored lifecycle demo requires a new absent root and no predecessors"
+        );
+    }
     let service_instance_id = service_instance_id.unwrap_or_else(|| runtime_identity("service"));
     let stream_epoch = runtime_identity("epoch");
     let mut service = build_service(&service_instance_id, &stream_epoch, site_registry_path)?;
     if let Some(root) = lifecycle_root {
         let authority = content_hash(runtime_identity("lifecycle-authority").as_bytes());
         let epoch = content_hash(runtime_identity("lifecycle-clock-epoch").as_bytes());
-        let lifecycle = tokio::task::spawn_blocking(
-            move || -> Result<eew_backend::lifecycle::BackendLifecycle> {
-                let mut settings = eew_backend::lifecycle::BackendLifecycleSettings {
-                    evidence_class: eew_domain::EvidenceClass::SyntheticFaultInjection,
-                    producer: eew_core::EventLifecycleProducer {
-                        software_sha256: current_binary_hash()?,
-                        configuration_sha256: content_hash(b"pending configuration encoding"),
-                    },
-                    max_events: 128,
-                    max_evidence_refs: 64,
-                    max_lineage_refs: 16,
-                    max_commits: 4096,
-                    max_storage_bytes: 1_073_741_824,
-                };
-                let policy = serde_json::to_vec(&(
-                    "eewd.offline-lifecycle/1",
-                    settings.evidence_class,
-                    settings.max_events,
-                    settings.max_evidence_refs,
-                    settings.max_lineage_refs,
-                    settings.max_commits,
-                    settings.max_storage_bytes,
-                ))?;
-                settings.producer.configuration_sha256 = content_hash(&policy);
-                eew_backend::lifecycle::BackendLifecycle::open_or_create_with_predecessors(
-                    root,
-                    settings,
-                    authority,
-                    epoch,
-                    std::sync::Arc::new(eew_core::SystemClock::new()),
-                    &lifecycle_predecessors,
-                )
-                .map_err(Into::into)
-            },
-        )
-        .await
-        .context("join lifecycle initialization")??;
+        let mut lifecycle =
+            tokio::task::spawn_blocking(
+                move || -> Result<eew_backend::lifecycle::BackendLifecycle> {
+                    let mut settings = eew_backend::lifecycle::BackendLifecycleSettings {
+                        evidence_class: eew_domain::EvidenceClass::SyntheticFaultInjection,
+                        producer: eew_core::EventLifecycleProducer {
+                            software_sha256: current_binary_hash()?,
+                            configuration_sha256: content_hash(b"pending configuration encoding"),
+                        },
+                        max_events: 128,
+                        max_evidence_refs: 64,
+                        max_lineage_refs: 16,
+                        max_commits: 4096,
+                        max_storage_bytes: 1_073_741_824,
+                    };
+                    let policy = serde_json::to_vec(&(
+                        "eewd.offline-lifecycle/1",
+                        settings.evidence_class,
+                        settings.max_events,
+                        settings.max_evidence_refs,
+                        settings.max_lineage_refs,
+                        settings.max_commits,
+                        settings.max_storage_bytes,
+                    ))?;
+                    settings.producer.configuration_sha256 = content_hash(&policy);
+                    if lifecycle_demo {
+                        settings.producer.configuration_sha256 = content_hash(&serde_json::to_vec(
+                            &("eewd.authored-lifecycle-demo/1", &policy, 2_000_000_000_u64),
+                        )?);
+                    }
+                    eew_backend::lifecycle::BackendLifecycle::open_or_create_with_predecessors(
+                        root,
+                        settings,
+                        authority,
+                        epoch,
+                        std::sync::Arc::new(eew_core::SystemClock::new()),
+                        &lifecycle_predecessors,
+                    )
+                    .map_err(Into::into)
+                },
+            )
+            .await
+            .context("join lifecycle initialization")??;
+        if lifecycle_demo {
+            lifecycle.submit(eew_core::EventLifecycleCommand::Birth(eew_core::EventBirth {
+                evidence_refs: vec![content_hash(b"eewd.authored-lifecycle-demo/1; one project-authored bookkeeping birth; no waveform, association or source")],
+                lease: eew_domain::DurationNanos::from_nanos(2_000_000_000),
+            }))?;
+            tracing::info!(
+                evidence_class = "synthetic_fault_injection",
+                "one authored lifecycle demonstration submitted; no scientific source or warning"
+            );
+        }
         service.attach_lifecycle(lifecycle)?;
         tracing::info!(
             evidence_class = "synthetic_fault_injection",
@@ -121,7 +145,21 @@ pub async fn run(
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
 
     loop {
-        let stream = match listener.accept().await {
+        let accepted = {
+            let accepting = listener.accept();
+            tokio::pin!(accepting);
+            loop {
+                tokio::select! {
+                    result = &mut accepting => break result,
+                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() => {
+                        if let Err(error) = service.drive_lifecycle() {
+                            tracing::warn!(%error, "lifecycle publication could not advance");
+                        }
+                    }
+                }
+            }
+        };
+        let stream = match accepted {
             Ok(stream) => stream,
             Err(error) => {
                 tracing::warn!(%error, "a client could not be accepted");

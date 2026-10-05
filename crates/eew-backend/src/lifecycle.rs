@@ -7,14 +7,12 @@ use eew_core::{
     Clock, EventLifecycleCommand, EventLifecycleCommitReceipt, EventLifecycleLedger,
     EventLifecycleLedgerConfig, EventLifecycleLedgerError, EventLifecycleLedgerHead,
     EventLifecycleLedgerLimits, EventLifecycleLedgerSnapshot, EventLifecycleLedgerWorker,
-    EventLifecycleLimits, EventLifecycleProducer, EventLifecycleRecord, EventLifecycleRef,
-    LifecycleEventId,
+    EventLifecycleLimits, EventLifecycleOwner, EventLifecycleProducer, EventLifecycleRecord,
 };
 use eew_domain::{ContentHash, EvidenceClass};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -23,6 +21,8 @@ use std::{
 use tokio::sync::oneshot;
 
 mod continuation;
+mod view;
+pub use view::{LIFECYCLE_VIEW_SCHEMA, LifecycleView, LifecycleViewData, LifecycleViewScope};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -359,7 +359,6 @@ impl AnchorStore {
 }
 
 struct Pending {
-    prune: Option<EventLifecycleRef>,
     receiver: oneshot::Receiver<Result<EventLifecycleCommitReceipt, EventLifecycleLedgerError>>,
 }
 
@@ -367,10 +366,14 @@ pub struct BackendLifecycle {
     clock: Arc<dyn Clock>,
     worker: EventLifecycleLedgerWorker,
     settings: BackendLifecycleSettings,
-    records: BTreeMap<LifecycleEventId, EventLifecycleRecord>,
+    owner: EventLifecycleOwner,
+    registration_sha256: ContentHash,
+    generation: u8,
+    checkpoint_sha256: ContentHash,
     head: EventLifecycleLedgerHead,
     pending: Option<Pending>,
     faulted: bool,
+    lease_clock_faulted: bool,
 }
 
 impl BackendLifecycle {
@@ -452,27 +455,34 @@ impl BackendLifecycle {
         let (mut store, _) = read_anchors(&root, &registration, None)?;
         let (ancestors, snapshot) =
             continuation::load_for_startup(&root, &registration, predecessors)?;
+        let generation = snapshot.generation();
         let (ledger, _) = snapshot
             .with_producer(settings.producer)
             .into_writer(clock_epoch, clock.as_ref())?;
         drop(ancestors);
         let head = ledger.head().ok_or(BackendLifecycleError::InvalidControl)?;
         store.acknowledge(head)?;
-        let records = ledger
-            .owner()
-            .records()
-            .map(|record| (record.identity.event_id, record.clone()))
-            .collect();
+        let owner = ledger.owner().clone();
+        let checkpoint_sha256 = control_hash(
+            &owner
+                .checkpoint_bytes()
+                .map_err(EventLifecycleLedgerError::from)?,
+        );
+        let registration_sha256 = store.registration_sha256;
         let worker = ledger
             .into_worker_with_acknowledger(1, move |receipt| store.acknowledge(receipt.head))?;
         Ok(Self {
             clock,
             worker,
             settings,
-            records,
+            owner,
+            registration_sha256,
+            generation,
+            checkpoint_sha256,
             head,
             pending: None,
             faulted: false,
+            lease_clock_faulted: false,
         })
     }
 
@@ -486,11 +496,16 @@ impl BackendLifecycle {
     }
     #[must_use]
     pub fn records(&self) -> impl ExactSizeIterator<Item = &EventLifecycleRecord> {
-        self.records.values()
+        self.owner.records()
     }
     #[must_use]
     pub fn faulted(&self) -> bool {
         self.faulted
+    }
+
+    #[must_use]
+    pub const fn lease_clock_faulted(&self) -> bool {
+        self.lease_clock_faulted
     }
 
     pub fn submit(&mut self, command: EventLifecycleCommand) -> Result<(), BackendLifecycleError> {
@@ -500,15 +515,11 @@ impl BackendLifecycle {
         if self.pending.is_some() {
             return Err(BackendLifecycleError::Busy);
         }
-        let prune = match &command {
-            EventLifecycleCommand::PruneTerminal { expected } => Some(*expected),
-            _ => None,
-        };
         let receiver = self
             .worker
             .client
             .try_submit(command, self.clock.as_ref())?;
-        self.pending = Some(Pending { prune, receiver });
+        self.pending = Some(Pending { receiver });
         Ok(())
     }
 
@@ -526,8 +537,7 @@ impl BackendLifecycle {
                 return Err(BackendLifecycleError::Closed);
             }
         };
-        let pending = self
-            .pending
+        self.pending
             .take()
             .ok_or(BackendLifecycleError::InvalidControl)?;
         let receipt = match result {
@@ -537,13 +547,21 @@ impl BackendLifecycle {
                 return Err(error.into());
             }
         };
-        if let Some(expected) = pending.prune {
-            self.records.remove(&expected.event_id);
+        let owner = receipt.checkpoint();
+        if owner.authority_sha256() != self.owner.authority_sha256()
+            || owner.evidence_class() != self.settings.evidence_class
+            || control_hash(
+                &owner
+                    .checkpoint_bytes()
+                    .map_err(EventLifecycleLedgerError::from)?,
+            ) != receipt.checkpoint_sha256
+        {
+            self.faulted = true;
+            return Err(BackendLifecycleError::InvalidControl);
         }
-        for record in &receipt.revisions {
-            self.records
-                .insert(record.identity.event_id, record.clone());
-        }
+        self.owner = owner.clone();
+        self.lease_clock_faulted = false;
+        self.checkpoint_sha256 = receipt.checkpoint_sha256;
         self.head = receipt.head;
         Ok(Some(receipt))
     }

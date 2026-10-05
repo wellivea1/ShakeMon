@@ -243,7 +243,7 @@ struct Checkpoint {
 
 /// One canonical owner per authority namespace. Clone permits caller-side
 /// persist-before-adopt integration without rewriting emitted revisions.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EventLifecycleOwner {
     limits: EventLifecycleLimits,
     authority_sha256: ContentHash,
@@ -278,6 +278,21 @@ impl EventLifecycleOwner {
     #[must_use]
     pub const fn recorded_clock_epoch_sha256(&self) -> ContentHash {
         self.clock_epoch_sha256
+    }
+
+    #[must_use]
+    pub const fn authority_sha256(&self) -> ContentHash {
+        self.authority_sha256
+    }
+
+    #[must_use]
+    pub const fn evidence_class(&self) -> EvidenceClass {
+        self.evidence_class
+    }
+
+    #[must_use]
+    pub const fn last_processed_monotonic(&self) -> Option<MonotonicTimestamp> {
+        self.last_processed_at
     }
 
     #[must_use]
@@ -324,15 +339,12 @@ impl EventLifecycleOwner {
         Ok(bytes)
     }
 
-    /// Same-clock replay retains leases. A new process clock conservatively
-    /// expires all nonterminal records and emits explicit recovery revisions;
-    /// elapsed downtime is not inferred from unqualified host UTC.
-    pub fn restore_checkpoint(
+    /// Validate recorded state without a clock, recovery or lease evaluation.
+    /// This reader does not establish the external custody of the checkpoint.
+    pub fn read_recorded_checkpoint(
         bytes: &[u8],
         limits: EventLifecycleLimits,
-        clock_epoch_sha256: ContentHash,
-        clock: &dyn Clock,
-    ) -> Result<(Self, Vec<EventLifecycleRecord>), EventLifecycleError> {
+    ) -> Result<Self, EventLifecycleError> {
         if bytes.len() > MAX_EVENT_LIFECYCLE_CHECKPOINT_BYTES {
             return Err(EventLifecycleError::CheckpointTooLarge);
         }
@@ -376,6 +388,19 @@ impl EventLifecycleOwner {
                 }
             }
         }
+        Ok(owner)
+    }
+
+    /// Same-clock replay retains leases. A new process clock conservatively
+    /// expires all nonterminal records and emits explicit recovery revisions;
+    /// elapsed downtime is not inferred from unqualified host UTC.
+    pub fn restore_checkpoint(
+        bytes: &[u8],
+        limits: EventLifecycleLimits,
+        clock_epoch_sha256: ContentHash,
+        clock: &dyn Clock,
+    ) -> Result<(Self, Vec<EventLifecycleRecord>), EventLifecycleError> {
+        let mut owner = Self::read_recorded_checkpoint(bytes, limits)?;
         let now = clock.now()?;
         let changed = clock_epoch_sha256 != owner.clock_epoch_sha256;
         if !changed {

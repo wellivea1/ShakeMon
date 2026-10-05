@@ -9,6 +9,31 @@ fn hash(value: u8) -> ContentHash {
     ContentHash::from_bytes([value; 32])
 }
 
+#[test]
+fn recorded_checkpoint_reader_preserves_overdue_state_without_recovery()
+-> Result<(), Box<dyn Error>> {
+    let mut owner = owner(4)?;
+    let initial = clock(1000, 10)?;
+    owner.apply(EventLifecycleCommand::Birth(seed(5)), &initial)?;
+    let bytes = owner.checkpoint_bytes()?;
+    let recorded = EventLifecycleOwner::read_recorded_checkpoint(&bytes, owner.limits)?;
+    assert_eq!(recorded, owner);
+    assert_eq!(recorded.checkpoint_bytes()?, bytes);
+    assert_eq!(
+        recorded.records().next().ok_or("record")?.state,
+        EventLifecycleState::Tentative
+    );
+    let (recovered, revisions) =
+        EventLifecycleOwner::restore_checkpoint(&bytes, owner.limits, hash(2), &clock(1200, 210)?)?;
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(
+        recovered.records().next().ok_or("expired")?.state,
+        EventLifecycleState::Expired
+    );
+    assert_eq!(recorded.checkpoint_bytes()?, bytes);
+    Ok(())
+}
+
 fn clock(utc: i64, monotonic: u64) -> Result<ManualClock, Box<dyn Error>> {
     Ok(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(utc)?),

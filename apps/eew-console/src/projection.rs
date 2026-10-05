@@ -11,6 +11,7 @@
 //! a map with something invented, which is not.
 
 use eew_backend::WaveformViewport;
+use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
 use eew_products::{
     arrival::ArrivalField,
     detection::DetectionCandidate,
@@ -148,6 +149,7 @@ pub struct Projected {
     stations: Vec<StationObservation>,
     detections: Vec<StationProduct<DetectionCandidate>>,
     picks: Vec<StationProduct<PhasePick>>,
+    lifecycle_views: Vec<LifecycleProjection>,
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     hypocenter: Option<GeoPoint>,
@@ -169,6 +171,29 @@ pub struct Projected {
     /// The typed fields above are what this console can draw. This is what it
     /// was sent, and the difference between the two is itself information.
     ledger: Vec<HeldProduct>,
+}
+
+/// Recorded backend bookkeeping. These rows provide no geographic source.
+#[derive(Clone, Debug)]
+pub struct LifecycleProjection {
+    pub view: LifecycleView,
+    pub rows: Vec<LifecycleRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LifecycleRow {
+    pub event_sequence: u64,
+    pub revision: u64,
+    pub state: String,
+    pub change: String,
+    pub supersedes_revision: Option<u64>,
+    pub parents: Vec<String>,
+    pub replacements: Vec<String>,
+    pub evidence_refs: Vec<String>,
+    pub clock_epoch: String,
+    pub generated_utc: ProtocolTimestamp,
+    pub generated_monotonic_nanos: u64,
+    pub expiry_monotonic_nanos: u64,
 }
 
 impl Projected {
@@ -269,6 +294,63 @@ impl Projected {
             // field would drift from the contract without failing.
             EnvelopeKind::FeedHealth => {
                 self.feed = Some(decode!(eew_backend::FeedHealth));
+            }
+            EnvelopeKind::DiagnosticEvent
+                if envelope.payload_schema_version == LIFECYCLE_VIEW_SCHEMA =>
+            {
+                let view = decode!(LifecycleView);
+                let owner = match view.recorded_owner() {
+                    Ok(owner) => owner,
+                    Err(_) => {
+                        self.undecodable.push(envelope.product_kind);
+                        return false;
+                    }
+                };
+                let rows = owner.as_ref().map_or_else(Vec::new, |owner| {
+                    owner
+                        .records()
+                        .map(|record| LifecycleRow {
+                            event_sequence: record.identity.event_id.sequence,
+                            revision: record.identity.revision,
+                            state: format!("{:?}", record.state),
+                            change: format!("{:?}", record.change),
+                            supersedes_revision: record.supersedes_revision,
+                            parents: record
+                                .parents
+                                .iter()
+                                .map(|item| {
+                                    format!(
+                                        "event {} / revision {}",
+                                        item.event_id.sequence, item.revision
+                                    )
+                                })
+                                .collect(),
+                            replacements: record
+                                .replacements
+                                .iter()
+                                .map(|item| {
+                                    format!(
+                                        "event {} / revision {}",
+                                        item.event_id.sequence, item.revision
+                                    )
+                                })
+                                .collect(),
+                            evidence_refs: record
+                                .evidence_refs
+                                .iter()
+                                .map(|hash| hash.to_hex())
+                                .collect(),
+                            clock_epoch: record.clock_epoch_sha256.to_hex(),
+                            generated_utc: ProtocolTimestamp::from_utc(
+                                record.generated_at_utc.utc(),
+                            ),
+                            generated_monotonic_nanos: record.generated_at_monotonic.nanos(),
+                            expiry_monotonic_nanos: record.expires_at_monotonic.nanos(),
+                        })
+                        .collect()
+                });
+                self.lifecycle_views
+                    .push(LifecycleProjection { view, rows });
             }
             EnvelopeKind::DetectionObservation => {
                 let candidate = decode!(DetectionCandidate);
@@ -439,6 +521,11 @@ impl Projected {
             self.grid = self.arrival_fields.first().map(|field| field.grid.clone());
         }
         self
+    }
+
+    #[must_use]
+    pub fn lifecycle_views(&self) -> &[LifecycleProjection] {
+        &self.lifecycle_views
     }
 
     /// Products that are current: active or final.
@@ -722,6 +809,98 @@ pub(crate) fn bundled_for_tests() -> Projected {
     bundled_at_for_tests(eew_backend::DURATION_NS)
 }
 
+/// An actual registered, acknowledged owner projected through the service.
+#[cfg(test)]
+pub(crate) fn lifecycle_for_tests() -> Projected {
+    Projected::from_envelopes(&lifecycle_envelopes_for_tests())
+}
+
+#[cfg(test)]
+fn lifecycle_envelopes_for_tests() -> Vec<ProductEnvelope> {
+    use eew_backend::lifecycle::{BackendLifecycle, BackendLifecycleSettings};
+    use eew_core::{EventBirth, EventLifecycleCommand, EventLifecycleProducer, ManualClock};
+    use eew_domain::{
+        ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp,
+    };
+    use eew_protocol::{BuildIdentity, Limits, ProducerIdentity, Sha256Hex};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let temp = tempfile::TempDir::new().expect("fixture");
+        let digest = |value| ContentHash::from_bytes([value; 32]);
+        let now = ProtocolTimestamp::parse("2026-08-20T00:00:00Z").expect("UTC");
+        let clock = std::sync::Arc::new(ManualClock::new(
+            ServerReceiptTimestamp::new(now.utc()),
+            MonotonicTimestamp::from_nanos(10),
+        ));
+        let settings = BackendLifecycleSettings {
+            evidence_class: EvidenceClass::SyntheticFaultInjection,
+            producer: EventLifecycleProducer {
+                software_sha256: digest(3),
+                configuration_sha256: digest(4),
+            },
+            max_events: 8,
+            max_evidence_refs: 4,
+            max_lineage_refs: 4,
+            max_commits: 32,
+            max_storage_bytes: 1_048_576,
+        };
+        let mut manager = BackendLifecycle::open_or_create(
+            temp.path().join("life"),
+            settings,
+            digest(1),
+            digest(2),
+            clock,
+        )
+        .expect("owner");
+        manager
+            .submit(EventLifecycleCommand::Birth(EventBirth {
+                evidence_refs: vec![digest(5)],
+                lease: DurationNanos::from_nanos(1000),
+            }))
+            .expect("birth");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if manager.poll().expect("poll").is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("bounded fixture");
+        let producer = ProducerIdentity {
+            component: "eew-backend".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build", "test").expect("id"),
+                commit_sha: "0".repeat(40),
+                version: "test".to_owned(),
+                target: "test".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: Sha256Hex::from_content_hash(digest(4)),
+        };
+        let limits = Limits {
+            maximum_message_bytes: 16_777_216,
+            maximum_snapshot_products: 10_000,
+            maximum_delta_changes: 1024,
+            maximum_waveform_viewport_samples: 262_144,
+            journal_capacity: 100_000,
+            maximum_monitored_sites: 32,
+        };
+        let mut service =
+            eew_backend::BackendService::new("service.life", "epoch.life", producer, now, limits)
+                .expect("service");
+        service.attach_lifecycle(manager).expect("attach");
+        let mut envelopes = service.snapshot().products;
+        envelopes.retain(|item| item.payload_schema_version == LIFECYCLE_VIEW_SCHEMA);
+        service.close_lifecycle().await.expect("close");
+        envelopes
+    })
+}
+
 /// The real bundled projection plus one typed private site and unavailable impact.
 #[cfg(test)]
 pub(crate) fn bundled_with_site_for_tests() -> Projected {
@@ -946,6 +1125,36 @@ mod tests {
         OpaqueId, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity, ProductEnvelope, ProductKind,
         ProtocolTimestamp, Revision, Sha256Hex, SitePersistencePolicy, SitePrivacyPolicy,
     };
+
+    #[test]
+    fn lifecycle_projection_refuses_corrupt_or_overqualified_views_without_geography() {
+        let envelopes = super::lifecycle_envelopes_for_tests();
+        let valid = Projected::from_envelopes(&envelopes);
+        assert_eq!(valid.lifecycle_views().len(), 1);
+        assert_eq!(valid.lifecycle_views()[0].rows.len(), 1);
+        assert!(valid.hypocenter().is_none());
+        assert!(valid.grid().is_none());
+        for (field, value) in [
+            ("host_utc_qualified", serde_json::json!(true)),
+            ("warning_capability", serde_json::json!(true)),
+            ("scientific_source_available", serde_json::json!(true)),
+            ("current_leases_evaluated", serde_json::json!(true)),
+            ("scope", serde_json::json!("mode_mismatch")),
+            (
+                "checkpoint_sha256",
+                serde_json::to_value(eew_domain::ContentHash::from_bytes([0; 32])).expect("hash"),
+            ),
+        ] {
+            let mut corrupt = envelopes.clone();
+            corrupt[0].payload[field] = value;
+            let rejected = Projected::from_envelopes(&corrupt);
+            assert!(rejected.lifecycle_views().is_empty(), "{field}");
+            assert_eq!(rejected.undecodable.len(), 1, "{field}");
+            assert!(rejected.ledger[0].decode_failed);
+            assert!(rejected.hypocenter().is_none());
+            assert!(rejected.grid().is_none());
+        }
+    }
 
     fn id(value: &str) -> OpaqueId {
         OpaqueId::new("test", value).expect("valid identifier")

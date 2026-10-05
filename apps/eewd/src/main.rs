@@ -71,6 +71,14 @@ struct Cli {
     /// Retained predecessor roots in oldest-to-newest order for a continued journal.
     #[arg(long, requires = "lifecycle_root")]
     lifecycle_predecessor_root: Vec<PathBuf>,
+    /// Create one authored synthetic bookkeeping record in a new lifecycle root.
+    /// Its two-second lease expires independently of console connections.
+    #[arg(
+        long,
+        requires = "lifecycle_root",
+        conflicts_with = "lifecycle_predecessor_root"
+    )]
+    lifecycle_demo: bool,
 }
 
 fn main() -> ExitCode {
@@ -144,6 +152,7 @@ async fn run(cli: Cli) -> Result<()> {
             cli.site_registry.clone(),
             cli.lifecycle_root.clone(),
             cli.lifecycle_predecessor_root.clone(),
+            cli.lifecycle_demo,
         )
         .await;
     }

@@ -29,6 +29,8 @@ use crate::{
     scenario::BundledScenario,
 };
 
+mod lifecycle_view;
+
 /// The qualification every snapshot carries.
 ///
 /// Repeated on the wire rather than left to the client to remember. A console
@@ -128,6 +130,8 @@ pub struct BackendService {
     /// reconnect sees one coherent state.
     sites: crate::site::SiteRegistry,
     lifecycle: Option<crate::lifecycle::BackendLifecycle>,
+    lifecycle_view_stamp: Option<(eew_core::EventLifecycleLedgerHead, bool, bool, BackendMode)>,
+    lifecycle_projection_clock: Arc<dyn Clock>,
 }
 
 impl BackendService {
@@ -135,11 +139,15 @@ impl BackendService {
     pub fn attach_lifecycle(
         &mut self,
         lifecycle: crate::lifecycle::BackendLifecycle,
-    ) -> Result<(), crate::lifecycle::BackendLifecycleError> {
+    ) -> Result<(), BackendError> {
         if self.lifecycle.is_some() || !self.lifecycle_class_matches(lifecycle.evidence_class()) {
-            return Err(crate::lifecycle::BackendLifecycleError::ModeMismatch);
+            return Err(crate::lifecycle::BackendLifecycleError::ModeMismatch.into());
         }
         self.lifecycle = Some(lifecycle);
+        if let Err(error) = self.publish_lifecycle_view() {
+            self.lifecycle.take();
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -180,16 +188,8 @@ impl BackendService {
             .submit(command)
     }
 
-    pub fn poll_lifecycle(
-        &mut self,
-    ) -> Result<
-        Option<eew_core::EventLifecycleCommitReceipt>,
-        crate::lifecycle::BackendLifecycleError,
-    > {
-        match &mut self.lifecycle {
-            Some(lifecycle) => lifecycle.poll(),
-            None => Ok(None),
-        }
+    pub fn poll_lifecycle(&mut self) -> Result<Option<Delta>, BackendError> {
+        self.drive_lifecycle()
     }
 
     pub async fn close_lifecycle(&mut self) -> Result<(), crate::lifecycle::BackendLifecycleError> {
@@ -341,6 +341,8 @@ impl BackendService {
             pending_resnapshot: false,
             sites,
             lifecycle: None,
+            lifecycle_view_stamp: None,
+            lifecycle_projection_clock: Arc::new(SystemClock::new()),
         };
         // The input link, before anything derived from it. A client connecting
         // to a fresh daemon that never opens a session or seeks would otherwise
@@ -405,6 +407,7 @@ impl BackendService {
                 crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
                 crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
                 crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
+                crate::lifecycle::LIFECYCLE_VIEW_SCHEMA.to_owned(),
                 eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned(),
                 eew_products::site::SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
             ],
@@ -959,6 +962,8 @@ impl BackendService {
         self.completed.clear();
         self.completed_order.clear();
         self.pending_resnapshot = true;
+        self.lifecycle_view_stamp = None;
+        self.publish_lifecycle_view()?;
         Ok(())
     }
 
@@ -1014,7 +1019,7 @@ impl BackendService {
             return Ok(None);
         }
         let message_id = self.next_message_id("catch-up");
-        Ok(Some(Delta {
+        let delta = Delta {
             schema_version: DELTA_SCHEMA.to_owned(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id,
@@ -1028,7 +1033,21 @@ impl BackendService {
             coalesced: false,
             coalesced_from_sequence: None,
             changes,
-        }))
+        };
+        if self.lifecycle.is_some() {
+            let bytes = serde_json::to_vec(&delta).map_err(|error| error.to_string())?;
+            if !bytes
+                .len()
+                .checked_add(lifecycle_view::PUBLICATION_RESERVE_BYTES)
+                .is_some_and(|size| size as u64 <= self.limits.maximum_message_bytes)
+            {
+                return Err(
+                    "catch-up exceeds the configured message byte limit; request a resnapshot"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(Some(delta))
     }
 
     fn clock_delta(&mut self) -> Delta {
@@ -1507,14 +1526,23 @@ mod tests {
         let wait = async {
             loop {
                 if service.poll_lifecycle()?.is_some() {
-                    return Ok::<_, crate::lifecycle::BackendLifecycleError>(());
+                    return Ok::<_, crate::BackendError>(());
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), wait).await??;
         assert_eq!(service.lifecycle().ok_or("lifecycle")?.records().len(), 1);
-        assert_eq!(service.snapshot().products, products);
+        let current = service.snapshot().products;
+        let scientific = |items: Vec<eew_protocol::ProductEnvelope>| {
+            items
+                .into_iter()
+                .filter(|item| {
+                    item.payload_schema_version != crate::lifecycle::LIFECYCLE_VIEW_SCHEMA
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scientific(current), scientific(products));
         service.close_lifecycle().await?;
         assert!(service.lifecycle().is_none());
         Ok(())

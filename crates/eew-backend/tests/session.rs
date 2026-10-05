@@ -68,6 +68,115 @@ const fn limits() -> Limits {
     }
 }
 
+#[tokio::test]
+async fn lifecycle_expiry_crosses_an_idle_partial_frame_without_losing_header_bytes()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::lifecycle::{
+        BackendLifecycle, BackendLifecycleSettings, LIFECYCLE_VIEW_SCHEMA, LifecycleView,
+    };
+    use eew_core::{
+        EventBirth, EventLifecycleCommand, EventLifecycleProducer, EventLifecycleState,
+    };
+    use eew_domain::{ContentHash, DurationNanos, EvidenceClass};
+    use tokio::io::AsyncWriteExt;
+    let digest = |value| ContentHash::from_bytes([value; 32]);
+    let temp = tempfile::TempDir::new()?;
+    let manual = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(origin()?.utc()),
+        MonotonicTimestamp::from_nanos(10),
+    ));
+    let settings = BackendLifecycleSettings {
+        evidence_class: EvidenceClass::SyntheticFaultInjection,
+        producer: EventLifecycleProducer {
+            software_sha256: digest(3),
+            configuration_sha256: digest(4),
+        },
+        max_events: 8,
+        max_evidence_refs: 4,
+        max_lineage_refs: 4,
+        max_commits: 32,
+        max_storage_bytes: 1_048_576,
+    };
+    let mut manager = BackendLifecycle::open_or_create(
+        temp.path().join("life"),
+        settings,
+        digest(1),
+        digest(2),
+        manual.clone(),
+    )?;
+    manager.submit(EventLifecycleCommand::Birth(EventBirth {
+        evidence_refs: vec![digest(5)],
+        lease: DurationNanos::from_nanos(100),
+    }))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if manager.poll()?.is_some() {
+                return Ok::<_, eew_backend::lifecycle::BackendLifecycleError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await??;
+    let mut service = service()?;
+    service.attach_lifecycle(manager)?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let requested = command(
+        "resnapshot.partial",
+        CommandType::RequestResnapshot,
+        CommandArguments::default(),
+    )?;
+    let body = serde_json::to_vec(&LogicalMessage::Command(Box::new(requested)))?;
+    let header = u32::try_from(body.len())?.to_be_bytes();
+    client.write_all(&header[..2]).await?;
+    let server = tokio::spawn(async move {
+        let result = session.serve_next(&mut service).await?;
+        service
+            .close_lifecycle()
+            .await
+            .map_err(|error| SessionError::Backend(error.into()))?;
+        Ok::<_, SessionError>(result)
+    });
+    manual.advance(DurationNanos::from_nanos(200))?;
+    let next: LogicalMessage = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES),
+    )
+    .await??;
+    let LogicalMessage::Delta(delta) = next else {
+        return Err("expiry must arrive as a delta before the incomplete command".into());
+    };
+    assert_eq!(delta.changes.len(), 1);
+    assert_eq!(
+        delta.changes[0].product.payload_schema_version,
+        LIFECYCLE_VIEW_SCHEMA
+    );
+    let expired: LifecycleView = serde_json::from_value(delta.changes[0].product.payload.clone())?;
+    assert_eq!(
+        expired
+            .recorded_owner()?
+            .ok_or("owner")?
+            .records()
+            .next()
+            .ok_or("record")?
+            .state,
+        EventLifecycleState::Expired
+    );
+    client.write_all(&header[2..]).await?;
+    client.write_all(&body).await?;
+    let response: LogicalMessage = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES),
+    )
+    .await??;
+    assert!(matches!(response, LogicalMessage::CommandResult(_)));
+    let snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(snapshot, LogicalMessage::Snapshot(_)));
+    assert_eq!(server.await??, Served::Resnapshot);
+    Ok(())
+}
+
 fn service() -> Result<BackendService, Box<dyn Error>> {
     let clock = Arc::new(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(origin()?.unix_nanos())?),

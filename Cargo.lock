@@ -1073,6 +1073,7 @@ version = "0.1.0"
 dependencies = [
  "accesskit",
  "eew-backend",
+ "eew-core",
  "eew-domain",
  "eew-map-context",
  "eew-products",
@@ -1081,6 +1082,7 @@ dependencies = [
  "eframe",
  "egui",
  "serde_json",
+ "tempfile",
  "tokio",
  "ttf-parser",
  "wgpu",

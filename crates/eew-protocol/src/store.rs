@@ -102,6 +102,11 @@ impl ProductStore {
         &self.journal
     }
 
+    pub fn limit_retained_journal_bytes(&mut self, maximum: usize) -> Result<(), StoreError> {
+        self.journal.limit_retained_bytes(maximum)?;
+        Ok(())
+    }
+
     /// The sequence the store is currently coherent at.
     #[must_use]
     pub const fn sequence(&self) -> Sequence {

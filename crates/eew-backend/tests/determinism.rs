@@ -22,8 +22,11 @@ use sha2::{Digest, Sha256};
 const EXPECTED_JOURNAL_SHA256: &str =
     "f58226db7acf004e67ace0aae8d0d67d4cd96e6999481b07f61f9b81cd5fdd31";
 
-/// The final-snapshot hash of the same play-through.
+/// The final snapshot now advertises the acknowledged lifecycle payload.
 const EXPECTED_FINAL_SNAPSHOT_SHA256: &str =
+    "820c09d340d88d7bee7b22e7b5be3ed3697b017f752f8cf01d47e9aed8426570";
+/// Removing only that capability must reproduce the previous fixture exactly.
+const EXPECTED_PRE_LIFECYCLE_SNAPSHOT_SHA256: &str =
     "bd05bf2c943075ac53339ae5a91645deeaef2bcd60e2f95e1b0e1a86460769fe";
 
 fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
@@ -87,6 +90,19 @@ fn play_through() -> Result<(String, String), Box<dyn Error>> {
     // state *is*, so it is excluded rather than pinned.
     final_state.message_id = id("message.pinned")?;
     snapshot.update(serde_json::to_vec(&final_state)?);
+    let mut previous = final_state;
+    previous
+        .capabilities
+        .product_schema_versions
+        .retain(|schema| schema != eew_backend::lifecycle::LIFECYCLE_VIEW_SCHEMA);
+    let mut previous_hash = Sha256::new();
+    previous_hash.update(b"eew.bundled-scenario.final-snapshot/3\0");
+    previous_hash.update(serde_json::to_vec(&previous)?);
+    assert_eq!(
+        hex(&previous_hash.finalize()),
+        EXPECTED_PRE_LIFECYCLE_SNAPSHOT_SHA256,
+        "the previous fixture must differ only by the new payload advertisement"
+    );
 
     Ok((hex(&journal.finalize()), hex(&snapshot.finalize())))
 }

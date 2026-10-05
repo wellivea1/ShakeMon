@@ -88,6 +88,16 @@ pub struct EventLifecycleCommitReceipt {
     pub checkpoint_sha256: ContentHash,
     pub revisions: Vec<EventLifecycleRecord>,
     pub flush_boundary: EventLifecycleLedgerFlushBoundary,
+    checkpoint: EventLifecycleOwner,
+}
+
+impl EventLifecycleCommitReceipt {
+    /// Exact committed state. Worker consumers receive this only after their
+    /// configured acknowledgement barrier succeeds.
+    #[must_use]
+    pub const fn checkpoint(&self) -> &EventLifecycleOwner {
+        &self.checkpoint
+    }
 }
 
 /// Completed flush calls, not physical power-loss or deployment qualification.
@@ -814,6 +824,7 @@ impl EventLifecycleLedger {
             checkpoint_sha256: hash(&checkpoint),
             revisions,
             flush_boundary: self.flush_boundary(),
+            checkpoint: self.owner.clone(),
         })
     }
 

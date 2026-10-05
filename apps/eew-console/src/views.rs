@@ -274,7 +274,93 @@ pub fn products(
     ui.add_space(rhythm::SECTION_GAP);
     station_product_details(ui, projected);
     ui.add_space(rhythm::SECTION_GAP);
+    lifecycle_details(ui, projected);
+    ui.add_space(rhythm::SECTION_GAP);
     product_ledger(ui, projected);
+}
+
+pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
+    use eew_backend::lifecycle::LifecycleViewScope;
+    section(ui, "Event lifecycle");
+    note(
+        ui,
+        "Source solutions unavailable. Recorded leases have no client countdown; data age and host UTC quality are unqualified.",
+    );
+    if projected.lifecycle_views().is_empty() {
+        note(ui, "No lifecycle owner view has been published.");
+    }
+    for projection in projected.lifecycle_views() {
+        let view = &projection.view;
+        ui.label(format!("Authority {}", view.authority_sha256.to_hex()));
+        ui.label(format!(
+            "Evidence: {:?}; journal generation {}; acknowledged commit {}",
+            view.current_writer.evidence_class,
+            view.journal_generation,
+            view.acknowledged_head.sequence
+        ));
+        ui.label(format!(
+            "Registration {}; checkpoint {}",
+            view.registration_sha256.to_hex(),
+            view.checkpoint_sha256.to_hex()
+        ));
+        if view.storage_faulted {
+            note(
+                ui,
+                "Storage degraded: showing the last acknowledged state; verified reopen is required.",
+            );
+        }
+        if view.lease_clock_faulted {
+            note(
+                ui,
+                "Lease clock degraded: deadlines remain as recorded; expiry processing is unavailable.",
+            );
+        }
+        match view.scope {
+            LifecycleViewScope::ModeMismatch => note(
+                ui,
+                "Lifecycle records are unavailable in the current session mode.",
+            ),
+            LifecycleViewScope::PublicationBound => note(
+                ui,
+                "Lifecycle records exceed the configured publication bounds and are unavailable.",
+            ),
+            LifecycleViewScope::Admitted => {
+                if projection.rows.is_empty() {
+                    note(
+                        ui,
+                        "No event records are retained in the current owner cache.",
+                    );
+                }
+                for row in &projection.rows {
+                    ui.separator();
+                    ui.label(format!(
+                        "Event {} / revision {} — {} ({})",
+                        row.event_sequence, row.revision, row.state, row.change
+                    ));
+                    if let Some(previous) = row.supersedes_revision {
+                        ui.label(format!("Supersedes revision {previous}"));
+                    }
+                    ui.label(format!(
+                        "Reported host UTC {}; clock epoch {}",
+                        row.generated_utc, row.clock_epoch
+                    ));
+                    ui.label(format!(
+                        "Recorded monotonic generation {} ns; expiry {} ns",
+                        row.generated_monotonic_nanos, row.expiry_monotonic_nanos
+                    ));
+                    for parent in &row.parents {
+                        ui.label(format!("Parent {parent}"));
+                    }
+                    for replacement in &row.replacements {
+                        ui.label(format!("Replacement {replacement}"));
+                    }
+                    for reference in &row.evidence_refs {
+                        ui.label(format!("Evidence {reference}"));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Validated station detections and phase picks, without event aggregation.

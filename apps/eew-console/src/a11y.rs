@@ -114,6 +114,31 @@ mod tests {
             .to_lowercase()
     }
 
+    #[test]
+    fn acknowledged_lifecycle_state_and_qualification_reach_accessibility_tree() {
+        let projected = crate::projection::lifecycle_for_tests();
+        let update = tree_of(|ui| views::lifecycle_details(ui, &projected));
+        let text = readable(&update);
+        for expected in [
+            "event lifecycle",
+            "source solutions unavailable",
+            "host utc",
+            "unqualified",
+            "event 1",
+            "revision 1",
+            "tentative",
+            "expiry",
+            "clock epoch",
+            "acknowledged commit",
+            "evidence",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(projected.hypocenter().is_none());
+        assert_eq!(projected.lifecycle_views().len(), 1);
+        assert_eq!(projected.lifecycle_views()[0].rows[0].event_sequence, 1);
+    }
+
     /// Nodes of an interactive role, as `(role, label)`.
     fn controls(update: &accesskit::TreeUpdate) -> Vec<(accesskit::Role, String)> {
         update
