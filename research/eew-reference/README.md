@@ -50,8 +50,16 @@ integer count of each uninterrupted state segment, then apply the existing
 causal filter. Each frame retains the anchor count and exact raw sample identity.
 This assumes constant prehistory; it is not a pre-event mean or a physical unit.
 The 150-sample warmup, qualification, resets and native timestamps stay explicit.
-Append `zero_state` to reproduce the version 1 development baseline. The frozen
+Append `zero_state` to select the version 1 initialization convention. The frozen
 EXP-0018 command retains zero-state behavior.
+
+New count bases and development manifests carry `miniseed_parser_identity`.
+It participates in the basis content hash, and a decoder change clears causal
+state and warmup with `decoder_identity_changed`. The evaluator checks every
+basis against the declared decoder before reconstructing reference values.
+Released bases/manifests without this additive field remain readable; their
+decoder lineage is unknown rather than inferred. `zero_state` selects filter
+initialization only; it does not select the legacy miniSEED decoder.
 
 From this package directory, `eew-qualified-count-development-evaluate --help`
 describes the matching independent evaluator. It verifies the manifest hash,

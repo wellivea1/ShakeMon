@@ -162,6 +162,7 @@ pub enum QualifiedCountResetReason {
     SampleRateChanged,
     TransportSessionChanged,
     EncodingChanged,
+    DecoderIdentityChanged,
     QualifiedProfileChanged,
     DeclaredUnitChanged,
     SensitivityChanged,
@@ -185,6 +186,7 @@ impl QualifiedCountResetReason {
             Self::SampleRateChanged => "sample_rate_changed",
             Self::TransportSessionChanged => "transport_session_changed",
             Self::EncodingChanged => "encoding_changed",
+            Self::DecoderIdentityChanged => "decoder_identity_changed",
             Self::QualifiedProfileChanged => "qualified_profile_changed",
             Self::DeclaredUnitChanged => "declared_unit_changed",
             Self::SensitivityChanged => "sensitivity_changed",
@@ -255,6 +257,8 @@ pub struct QualifiedCountFirstSampleAnchor {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QualifiedCountInputBasis {
     pub value_domain: &'static str,
+    /// Selected sample interpretation; raw/profile hashes alone do not identify it.
+    pub miniseed_parser_identity: &'static str,
     pub canonical_source: String,
     pub network: String,
     pub station: String,
@@ -423,6 +427,7 @@ struct StreamKey {
 #[derive(Clone, Debug, PartialEq)]
 struct StreamBasis {
     profile_id: String,
+    miniseed_parser_identity: &'static str,
     metadata_snapshot_sha256: ContentHash,
     metadata_epoch_sha256: ContentHash,
     response_sha256: ContentHash,
@@ -1082,6 +1087,7 @@ fn qualify_slice(
         .map_err(|_| QualifiedCountUnavailableReason::UnqualifiedSecondaryDomain)?;
     let basis = StreamBasis {
         profile_id: profile_id.clone(),
+        miniseed_parser_identity: admitted.parser_identity(),
         metadata_snapshot_sha256: record.metadata().snapshot().raw_sha256(),
         metadata_epoch_sha256: epoch.epoch_sha256(),
         response_sha256,
@@ -1095,6 +1101,7 @@ fn qualify_slice(
     let waveform_source = admitted.source();
     let public_basis = QualifiedCountInputBasis {
         value_domain: QUALIFIED_COUNT_VALUE_DOMAIN,
+        miniseed_parser_identity: admitted.parser_identity(),
         canonical_source: waveform_source.source().canonical().to_owned(),
         network: waveform_source.network().to_owned(),
         station: waveform_source.station().to_owned(),
@@ -1277,6 +1284,9 @@ fn basis_reset_reasons(
     current: &StreamBasis,
 ) -> Vec<QualifiedCountResetReason> {
     let mut reasons = Vec::new();
+    if previous.miniseed_parser_identity != current.miniseed_parser_identity {
+        reasons.push(QualifiedCountResetReason::DecoderIdentityChanged);
+    }
     if previous.profile_id != current.profile_id {
         reasons.push(QualifiedCountResetReason::QualifiedProfileChanged);
     }
@@ -1342,6 +1352,7 @@ fn reset_reason_order(reason: &QualifiedCountResetReason) -> u8 {
         QualifiedCountResetReason::IncompleteCoverage => 14,
         QualifiedCountResetReason::InputUnavailable => 15,
         QualifiedCountResetReason::ExplicitResetOrIntervalBoundary => 16,
+        QualifiedCountResetReason::DecoderIdentityChanged => 17,
     }
 }
 
@@ -1497,7 +1508,22 @@ mod tests {
         metadata: &eew_ingest::AdmittedStationXmlSnapshot,
         sequence: u64,
     ) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
-        let admitted = admit_miniseed(bytes, MiniSeedLimits::default())?;
+        normalized_record_with_decoder(
+            bytes,
+            metadata,
+            sequence,
+            eew_ingest::MiniSeedAdmissionProfile::CurrentV2,
+        )
+    }
+
+    fn normalized_record_with_decoder(
+        bytes: &[u8],
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        sequence: u64,
+        profile: eew_ingest::MiniSeedAdmissionProfile,
+    ) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
+        let admitted =
+            eew_ingest::admit_miniseed_with_profile(bytes, MiniSeedLimits::default(), profile)?;
         let source = admitted.source();
         let subscription = format!(
             "SEEDLINK:{}_{}:{}{}.D",
@@ -2105,6 +2131,76 @@ mod tests {
         assert!(!first.summary().orientation_applied);
         assert!(!first.summary().resampled);
         assert!(!first.summary().warning_capability);
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_transition_restarts_conditioning_and_exposes_selected_identity()
+    -> Result<(), Box<dyn Error>> {
+        use eew_ingest::MiniSeedAdmissionProfile::{CurrentV2, LegacyV1};
+        let metadata = snapshot(2.0, "M/S", "decoder-transition")?;
+        for initialization in [
+            QualifiedCountInitialization::ZeroState,
+            QualifiedCountInitialization::FirstSampleAnchor,
+        ] {
+            for (old, new) in [(LegacyV1, CurrentV2), (CurrentV2, LegacyV1)] {
+                let first =
+                    normalized_record_with_decoder(&shifted_record(0, 1)?, &metadata, 1, old)?;
+                let second =
+                    normalized_record_with_decoder(&shifted_record(692, 2)?, &metadata, 2, new)?;
+                // The unchanged raw record/profile identity cannot distinguish decoders.
+                let alternate =
+                    normalized_record_with_decoder(&shifted_record(692, 2)?, &metadata, 2, old)?;
+                assert_eq!(
+                    second.admitted_miniseed().raw_sha256(),
+                    alternate.admitted_miniseed().raw_sha256()
+                );
+                assert_eq!(
+                    second
+                        .admitted_miniseed()
+                        .normalized_header_profile_sha256(),
+                    alternate
+                        .admitted_miniseed()
+                        .normalized_header_profile_sha256()
+                );
+                let windows = assembled(&[first, second])?;
+                let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+                let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(
+                    QualifiedCountDetectorInputConfig::new(8, 1_024)?
+                        .with_initialization(initialization),
+                );
+                let clock = anchor_clock()?;
+                let mut saw_reset = false;
+                for window in &windows {
+                    let assessed = health.assess_window(window)?;
+                    let frames = analyzer.process_window(window, &assessed, &clock)?;
+                    for frame in frames {
+                        let summary = frame.summary();
+                        let basis = summary.basis.as_ref().ok_or("basis unavailable")?;
+                        if let QualifiedCountContinuity::Reset { reasons } = &summary.continuity
+                            && reasons.contains(&QualifiedCountResetReason::DecoderIdentityChanged)
+                        {
+                            saw_reset = true;
+                            assert_eq!(basis.miniseed_parser_identity, new.parser_identity());
+                            assert_eq!(summary.validity.ok_or("validity")?.samples_before_frame, 0);
+                            if initialization == QualifiedCountInitialization::FirstSampleAnchor {
+                                assert_eq!(frame.values().ok_or("values")?[0], 0.0);
+                                let anchor = basis.first_sample_anchor.as_ref().ok_or("anchor")?;
+                                assert_eq!(
+                                    anchor.raw_record_sha256,
+                                    summary.source_ownership.raw_record_sha256
+                                );
+                                assert_eq!(
+                                    anchor.source_index,
+                                    summary.source_ownership.source_first_index
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(saw_reset, "decoder transition was not reported");
+            }
+        }
         Ok(())
     }
 

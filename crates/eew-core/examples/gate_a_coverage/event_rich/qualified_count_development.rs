@@ -258,6 +258,7 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     })?;
     let mut manifest_value = json!({
         "schema_version": if anchored { "eew.qualified-count-development-production/2" } else { "eew.qualified-count-development-production/1" },
+        "miniseed_parser_identity": eew_ingest::MiniSeedAdmissionProfile::CurrentV2.parser_identity(),
         "development_only": true, "registered_experiment_run": false,
         "evidence_class": EVIDENCE_CLASS, "configuration_sha256": configuration_sha256,
         "development_request_sha256": fields[5],

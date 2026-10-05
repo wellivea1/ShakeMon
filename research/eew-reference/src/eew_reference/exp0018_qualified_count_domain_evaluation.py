@@ -800,7 +800,11 @@ def _comparison_indices(value: object, sample_count: int) -> npt.NDArray[np.int6
 
 
 def _basis_catalog(
-    value: object, fdsn: str, *, first_sample_anchor: bool = False
+    value: object,
+    fdsn: str,
+    *,
+    first_sample_anchor: bool = False,
+    miniseed_parser_identity: str | None = None,
 ) -> dict[str, JsonObject]:
     catalog: dict[str, JsonObject] = {}
     expected_fields = {
@@ -836,7 +840,26 @@ def _basis_catalog(
         )
         identity = legacy._sha256(entry.get("basis_sha256"), "input basis SHA-256")
         basis = legacy._object(entry.get("basis"), "input basis")
-        legacy._require_exact_fields(basis, expected_fields, "input basis")
+        # Released bases omitted decoder lineage. Keep those readable without
+        # inferring a decoder; new development exports bind it explicitly.
+        fields = expected_fields | (
+            {"miniseed_parser_identity"}
+            if "miniseed_parser_identity" in basis
+            else set()
+        )
+        legacy._require_exact_fields(basis, fields, "input basis")
+        if "miniseed_parser_identity" in basis and basis[
+            "miniseed_parser_identity"
+        ] not in {
+            "miniseed-rs/0.2.1+eew-preflight/1",
+            "miniseed-rs/0.2.1+eew-preflight/2+eew-steim/1",
+        }:
+            raise QualifiedCountEvaluationError("unknown miniSEED parser identity")
+        if (
+            miniseed_parser_identity is not None
+            and basis.get("miniseed_parser_identity") != miniseed_parser_identity
+        ):
+            raise QualifiedCountEvaluationError("miniSEED parser identity disagrees")
         if first_sample_anchor:
             anchor = legacy._object(
                 basis.get("first_sample_anchor"), "first-sample anchor"
@@ -1038,6 +1061,7 @@ def reconstruct_references(
     plan: JsonObject,
     coefficient_vector: FloatArray,
     first_sample_anchor: bool = False,
+    miniseed_parser_identity: str | None = None,
 ) -> ReferenceBundle:
     """Reconstruct count values and ownership after caller-specific admission."""
     bounds = _configured_bounds(configuration)
@@ -1074,7 +1098,10 @@ def reconstruct_references(
                 "EXP-0018 admitted value domain changed"
             )
         catalog = _basis_catalog(
-            stream.get("input_bases"), fdsn, first_sample_anchor=first_sample_anchor
+            stream.get("input_bases"),
+            fdsn,
+            first_sample_anchor=first_sample_anchor,
+            miniseed_parser_identity=miniseed_parser_identity,
         )
         used_bases: dict[str, int] = {}
         inventory = inventories.get(station_id)

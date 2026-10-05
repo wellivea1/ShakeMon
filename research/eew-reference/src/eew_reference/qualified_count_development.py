@@ -108,7 +108,12 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
             "maximum_production_directory_bytes",
             "files",
         }
-        | ({"input_conditioning", "product_pipeline_identity"} if anchored else set()),
+        | ({"input_conditioning", "product_pipeline_identity"} if anchored else set())
+        | (
+            {"miniseed_parser_identity"}
+            if "miniseed_parser_identity" in manifest
+            else set()
+        ),
         "development manifest",
     )
     if (
@@ -133,6 +138,12 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         or manifest["product_pipeline_identity"] != ANCHORED_PIPELINE
     ):
         raise ValueError("development conditioning identity disagrees")
+    parser_identity = manifest.get("miniseed_parser_identity")
+    if parser_identity is not None and parser_identity not in {
+        "miniseed-rs/0.2.1+eew-preflight/1",
+        "miniseed-rs/0.2.1+eew-preflight/2+eew-steim/1",
+    }:
+        raise ValueError("unknown development miniSEED parser identity")
     bound: dict[str, JsonObject] = {}
     for name in ("configuration", "receipt", "development_request"):
         path = count._argument_path(getattr(args, name), name, existing=True)
@@ -227,6 +238,7 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         plan=plan,
         coefficient_vector=coefficients,
         first_sample_anchor=anchored,
+        miniseed_parser_identity=parser_identity,
     )
     del admitted
     review: JsonObject = {
@@ -273,6 +285,7 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         else "zero_state",
         "development_only": True,
         "registered_experiment_run": False,
+        "miniseed_parser_identity": parser_identity,
         "evidence_class": count.EVIDENCE_CLASS,
         "input_sha256": {
             name: manifest[f"{name}_sha256"]

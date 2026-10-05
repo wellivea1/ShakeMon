@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from eew_reference import exp0018_qualified_count_domain_evaluation as count
+from eew_reference import exp0018_qualified_count_domain_public_fixture as public
 from eew_reference import qualified_count_development as development
 from test_exp0017_profile_plan import (
     exp0017_public_fixture as exp0017_public_fixture,
@@ -23,6 +24,46 @@ from test_exp0017_profile_plan import (
 )
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+CURRENT_DECODER = "miniseed-rs/0.2.1+eew-preflight/2+eew-steim/1"
+
+
+def test_decoder_basis_binding_and_released_basis_reader(
+    development_export: Path,
+) -> None:
+    admitted = json.loads((development_export / "admitted-integers.json").read_bytes())
+    stream = admitted["streams"][0]
+    entries = stream["input_bases"]
+    count._basis_catalog(
+        entries,
+        stream["fdsn"],
+        first_sample_anchor=True,
+        miniseed_parser_identity=CURRENT_DECODER,
+    )
+    with pytest.raises(
+        count.QualifiedCountEvaluationError, match="parser identity disagrees"
+    ):
+        count._basis_catalog(
+            entries,
+            stream["fdsn"],
+            first_sample_anchor=True,
+            miniseed_parser_identity="miniseed-rs/0.2.1+eew-preflight/1",
+        )
+    # Reproduce the released field shape and its own content identity.
+    for entry in entries:
+        del entry["basis"]["miniseed_parser_identity"]
+        entry["basis_sha256"] = public._rust_ordered_domain_hash(
+            count.INPUT_BASIS_HASH_DOMAIN, entry["basis"]
+        )
+    assert count._basis_catalog(entries, stream["fdsn"], first_sample_anchor=True)
+    with pytest.raises(
+        count.QualifiedCountEvaluationError, match="parser identity disagrees"
+    ):
+        count._basis_catalog(
+            entries,
+            stream["fdsn"],
+            first_sample_anchor=True,
+            miniseed_parser_identity=CURRENT_DECODER,
+        )
 
 
 @pytest.mark.parametrize("phase", [0, 8_393_000])
