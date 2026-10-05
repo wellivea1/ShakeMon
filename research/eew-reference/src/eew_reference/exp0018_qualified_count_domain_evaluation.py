@@ -20,7 +20,7 @@ import struct
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -805,6 +805,7 @@ def _basis_catalog(
     *,
     first_sample_anchor: bool = False,
     miniseed_parser_identity: str | None = None,
+    required_unit: str | None = None,
 ) -> dict[str, JsonObject]:
     catalog: dict[str, JsonObject] = {}
     expected_fields = {
@@ -906,7 +907,8 @@ def _basis_catalog(
             public._rust_ordered_domain_hash(INPUT_BASIS_HASH_DOMAIN, basis) != identity
             or observed_fdsn != fdsn
             or basis.get("value_domain") != "digital_counts"
-            or basis.get("declared_input_unit") != REQUIRED_UNITS.get(fdsn)
+            or basis.get("declared_input_unit")
+            != (required_unit or REQUIRED_UNITS.get(fdsn))
             or basis.get("declared_output_unit") != "COUNTS"
             or basis.get("waveform_provider_id") != "scedc-pds"
             or basis.get("sensitivity_applied") is not False
@@ -946,9 +948,15 @@ def _validate_stationxml_basis(
     fdsn: str,
     at_nanos: int,
     basis: JsonObject,
+    required_units: dict[str, str] | None = None,
 ) -> None:
     sensitivity, frequency, unit = base._sensitivity(
-        inventory, fdsn, at_nanos, base.EXP0017_SPEC
+        inventory,
+        fdsn,
+        at_nanos,
+        replace(base.EXP0017_SPEC, registered_units=required_units)
+        if required_units is not None
+        else base.EXP0017_SPEC,
     )
     if (
         sensitivity != basis.get("sensitivity_value")
@@ -1062,8 +1070,12 @@ def reconstruct_references(
     coefficient_vector: FloatArray,
     first_sample_anchor: bool = False,
     miniseed_parser_identity: str | None = None,
+    required_units: dict[str, str] | None = None,
 ) -> ReferenceBundle:
     """Reconstruct count values and ownership after caller-specific admission."""
+    units = REQUIRED_UNITS if required_units is None else required_units
+    if not units or any(unit not in {"M/S", "M/S**2"} for unit in units.values()):
+        raise QualifiedCountEvaluationError("unsupported declared count-input units")
     bounds = _configured_bounds(configuration)
     sos = base._sections()
     reference_coefficient_vector = np.asarray(sos.reshape(-1), dtype=np.float64)
@@ -1091,7 +1103,7 @@ def reconstruct_references(
         )
         station_id = legacy._string(stream.get("station_id"), "admitted station")
         fdsn = legacy._string(stream.get("fdsn"), "admitted FDSN")
-        if fdsn in references or fdsn not in REQUIRED_STREAMS:
+        if fdsn in references or fdsn not in units:
             raise QualifiedCountEvaluationError("EXP-0018 admitted stream set changed")
         if stream.get("value_domain") != "digital_counts":
             raise QualifiedCountEvaluationError(
@@ -1102,6 +1114,7 @@ def reconstruct_references(
             fdsn,
             first_sample_anchor=first_sample_anchor,
             miniseed_parser_identity=miniseed_parser_identity,
+            required_unit=units[fdsn],
         )
         used_bases: dict[str, int] = {}
         inventory = inventories.get(station_id)
@@ -1415,7 +1428,9 @@ def reconstruct_references(
                 "unused or missing EXP-0018 input basis"
             )
         for identity, at_nanos in used_bases.items():
-            _validate_stationxml_basis(inventory, fdsn, at_nanos, catalog[identity])
+            _validate_stationxml_basis(
+                inventory, fdsn, at_nanos, catalog[identity], required_units
+            )
         valid_samples = legacy._integer(
             stream.get("valid_samples"), "stream valid samples"
         )
@@ -1427,7 +1442,7 @@ def reconstruct_references(
             frames=tuple(reference_frames),
             valid_samples=valid_samples,
         )
-    if set(references) != REQUIRED_STREAMS:
+    if set(references) != set(units):
         raise QualifiedCountEvaluationError("EXP-0018 admitted stream coverage changed")
     rows: list[list[object]] = []
     for record_key in sorted(record_fragments):
@@ -1654,6 +1669,7 @@ def compare_candidate_streams(
     coefficient_error: float,
     *,
     first_sample_anchor: bool = False,
+    required_streams: set[str] | None = None,
 ) -> CandidateEvaluation:
     """Compare product rows and numerical values after caller-specific admission."""
     metrics: dict[str, JsonObject] = {}
@@ -1824,7 +1840,9 @@ def compare_candidate_streams(
             fdsn, reference_values, candidate_values, coefficient_error
         )
         frame_values_by_stream[fdsn] = tuple(retained_frames)
-    if set(metrics) != REQUIRED_STREAMS:
+    if set(metrics) != (
+        REQUIRED_STREAMS if required_streams is None else required_streams
+    ):
         raise QualifiedCountEvaluationError("candidate omits a required stream")
     return CandidateEvaluation(
         metrics=metrics,

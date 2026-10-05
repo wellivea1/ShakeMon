@@ -389,3 +389,61 @@ def test_development_result_failure_removes_only_new_diagnostics(
     assert not Path(args.output).exists()
     assert not Path(args.diagnostic_directory).exists()
     assert {path.name: _sha(path) for path in development_export.iterdir()} == before
+
+
+def test_single_station_development_uses_metadata_units_and_keeps_frozen_defaults(
+    development_inputs: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = shutil.copytree(development_inputs, tmp_path / "inputs-bundle")
+    configuration = json.loads((root / "configuration.json").read_bytes())
+    configuration.update(
+        schema_version="eew.qualified-count-development-run-configuration/1",
+        runner_identity="eew-core/qualified-count-development/1",
+        result_schema=development.PRODUCTION_SCHEMA,
+    )
+    configuration["stations"] = configuration["stations"][:1]
+    configuration["required_runs"] = configuration["required_runs"][:1]
+    _write(root / "configuration.json", configuration)
+    request = json.loads((root / "development-request.json").read_bytes())
+    request["stations"] = request["stations"][:1]
+    _write(root / "development-request.json", request)
+    production = tmp_path / "single-production"
+    subprocess.run(
+        _export_command(root, production),
+        cwd=REPOSITORY_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    compare = count.compare_candidate_streams
+
+    def check_default_scope(
+        *args: object, **kwargs: object
+    ) -> count.CandidateEvaluation:
+        frozen_kwargs = dict(kwargs)
+        frozen_kwargs.pop("required_streams")
+        with pytest.raises(count.QualifiedCountEvaluationError, match="omits"):
+            compare(*args, **frozen_kwargs)  # type: ignore[arg-type]
+        return compare(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(count, "compare_candidate_streams", check_default_scope)
+    result = development.evaluate(
+        _arguments(root, production, tmp_path / "result.json")
+    )
+    fdsn = configuration["stations"][0]["streams"][0]["fdsn"]
+    assert set(result["numerical_comparisons"]) == {fdsn}
+    assert result["numerical_comparisons"][fdsn]["samplewise_tolerance_violations"] == 0
+    admitted = json.loads((production / "admitted-integers.json").read_bytes())
+    entries = admitted["streams"][0]["input_bases"]
+    unit = entries[0]["basis"]["declared_input_unit"]
+    with pytest.raises(count.QualifiedCountEvaluationError, match="basis"):
+        count._basis_catalog(
+            entries,
+            fdsn,
+            first_sample_anchor=True,
+            required_unit="M/S" if unit == "M/S**2" else "M/S**2",
+        )
+    assert {"CI.GSC.--.HNZ", "CI.PASC.00.HHZ"} == count.REQUIRED_STREAMS
+    assert count.REQUIRED_UNITS == {"CI.GSC.--.HNZ": "M/S**2", "CI.PASC.00.HHZ": "M/S"}

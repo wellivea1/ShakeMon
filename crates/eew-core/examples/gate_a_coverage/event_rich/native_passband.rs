@@ -2191,6 +2191,15 @@ fn process_qualified_count_prepared(
     expected_counts: &BTreeMap<String, u64>,
     initialization: eew_core::QualifiedCountInitialization,
 ) -> Result<Vec<Exp0018ProcessedStream>, Box<dyn Error>> {
+    process_qualified_count_prepared_scoped(prepared, expected_counts, initialization, false)
+}
+
+fn process_qualified_count_prepared_scoped(
+    prepared: Vec<PreparedInterval>,
+    expected_counts: &BTreeMap<String, u64>,
+    initialization: eew_core::QualifiedCountInitialization,
+    development: bool,
+) -> Result<Vec<Exp0018ProcessedStream>, Box<dyn Error>> {
     let mut by_station = BTreeMap::<String, Vec<PreparedInterval>>::new();
     for item in prepared {
         by_station
@@ -2319,12 +2328,20 @@ fn process_qualified_count_prepared(
         });
     }
     streams.sort_by(|left, right| left.fdsn.cmp(&right.fdsn));
-    if streams
+    let observed = streams
         .iter()
         .map(|stream| stream.fdsn.as_str())
-        .collect::<Vec<_>>()
-        != ["CI.GSC.--.HNZ", "CI.PASC.00.HHZ"]
-    {
+        .collect::<Vec<_>>();
+    if development {
+        if observed
+            != expected_counts
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        {
+            return Err("development production changed its configured stream set".into());
+        }
+    } else if observed != ["CI.GSC.--.HNZ", "CI.PASC.00.HHZ"] {
         return Err("EXP-0018 production requires both exact registered streams".into());
     }
     Ok(streams)

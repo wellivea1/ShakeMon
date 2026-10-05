@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::super::{
+    load_development_configuration,
     observed_profile_qualified_reference::{
         build_plan_rows, inspect_configuration, summarize_plan_rows,
     },
@@ -20,8 +21,8 @@ use super::super::{
 };
 use super::{
     EVIDENCE_CLASS, EXP0018_MAX_PRODUCTION_BYTES, Exp0018AdmittedStream, Exp0018CandidateStream,
-    Exp0018ProductionBundle, RecordPlanRow, domain_hash, find_repository_root, load_configuration,
-    prepare_exp0017_inputs, process_qualified_count_prepared, read_bounded_file,
+    Exp0018ProductionBundle, RecordPlanRow, domain_hash, find_repository_root,
+    prepare_exp0017_inputs, process_qualified_count_prepared_scoped, read_bounded_file,
     refuse_file_in_git_worktree, sha256_hex, verify_event_rich_receipt, write_exp0018_bundle,
 };
 
@@ -61,7 +62,7 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     }
     refuse_file_in_git_worktree(&output, "development output")?;
     let (configuration, configuration_sha256) =
-        load_configuration(&PathBuf::from(&fields[2]), &fields[3])?;
+        load_development_configuration(&PathBuf::from(&fields[2]), &fields[3])?;
     let request_bytes =
         read_bounded_file(&PathBuf::from(&fields[4]), 1_048_576, "development request")?;
     if sha256_hex(&request_bytes) != fields[5] {
@@ -153,6 +154,14 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         || !inspection.retained_failures.is_empty()
         || inspection.unretained_failure_count != 0
     {
+        writeln!(
+            io::stderr().lock(),
+            "development qualification: {} inspected, {} qualified, {} unretained failures; retained={}",
+            inspection.records_inspected,
+            inspection.qualified_records,
+            inspection.unretained_failure_count,
+            serde_json::to_string(&inspection.retained_failures)?
+        )?;
         return Err("development header qualification failed before sample decoding".into());
     }
     let rows = build_plan_rows(&profile_rows, &configuration.intervals)?;
@@ -193,10 +202,11 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     {
         return Err("development decoded topology disagrees with the header plan".into());
     }
-    let processed = process_qualified_count_prepared(
+    let processed = process_qualified_count_prepared_scoped(
         prepared,
         &topology.candidate_valid_samples_by_stream,
         initialization,
+        true,
     )?;
     writeln!(
         io::stderr().lock(),

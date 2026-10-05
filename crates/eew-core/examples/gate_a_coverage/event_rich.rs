@@ -1342,6 +1342,21 @@ fn load_configuration(
     path: &Path,
     expected_sha256: &str,
 ) -> Result<(EventRichConfiguration, String), Box<dyn Error>> {
+    load_configuration_scoped(path, expected_sha256, false)
+}
+
+fn load_development_configuration(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<(EventRichConfiguration, String), Box<dyn Error>> {
+    load_configuration_scoped(path, expected_sha256, true)
+}
+
+fn load_configuration_scoped(
+    path: &Path,
+    expected_sha256: &str,
+    development: bool,
+) -> Result<(EventRichConfiguration, String), Box<dyn Error>> {
     validate_sha256(expected_sha256)?;
     let bytes = read_bounded_file(path, MAX_CONFIGURATION_BYTES, "event-rich configuration")?;
     let observed = sha256_hex(&bytes);
@@ -1352,14 +1367,36 @@ fn load_configuration(
         .into());
     }
     let configuration: EventRichConfiguration = serde_json::from_slice(&bytes)?;
-    validate_configuration(&configuration)?;
+    if development
+        && configuration.schema_version == "eew.qualified-count-development-run-configuration/1"
+    {
+        validate_configuration_scoped(&configuration, true)?;
+    } else {
+        validate_configuration(&configuration)?;
+    }
     Ok((configuration, observed))
 }
 
 fn validate_configuration(configuration: &EventRichConfiguration) -> Result<(), Box<dyn Error>> {
-    if configuration.schema_version != CONFIGURATION_SCHEMA
-        || configuration.runner_identity != RUNNER_IDENTITY
-        || configuration.result_schema != RESULT_SCHEMA
+    validate_configuration_scoped(configuration, false)
+}
+
+fn validate_configuration_scoped(
+    configuration: &EventRichConfiguration,
+    development: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (schema, runner, result) = if development {
+        (
+            "eew.qualified-count-development-run-configuration/1",
+            "eew-core/qualified-count-development/1",
+            "eew.qualified-count-development-production/2",
+        )
+    } else {
+        (CONFIGURATION_SCHEMA, RUNNER_IDENTITY, RESULT_SCHEMA)
+    };
+    if configuration.schema_version != schema
+        || configuration.runner_identity != runner
+        || configuration.result_schema != result
         || configuration.evidence_class != EVIDENCE_CLASS
         || configuration.corpus.acquisition_receipt_schema != RECEIPT_SCHEMA
     {
@@ -1416,7 +1453,9 @@ fn validate_configuration(configuration: &EventRichConfiguration) -> Result<(), 
         }
         last_end = Some(interval.end_exclusive_unix_nanos);
     }
-    if configuration.stations.len() != 2 {
+    if (!development && configuration.stations.len() != 2)
+        || (development && !(1..=2).contains(&configuration.stations.len()))
+    {
         return Err("event-rich configuration must contain exactly two stations".into());
     }
     let mut station_ids = Vec::new();
@@ -1484,29 +1523,30 @@ fn validate_configuration(configuration: &EventRichConfiguration) -> Result<(), 
     }
     let mut sorted_station_ids = station_ids.clone();
     sorted_station_ids.sort();
-    if station_ids != sorted_station_ids || station_ids[0] == station_ids[1] {
+    if station_ids != sorted_station_ids || station_ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("event-rich stations must be unique and ordinally sorted".into());
     }
     let first = &station_ids[0];
-    let second = &station_ids[1];
-    let expected_runs = vec![
-        ConfiguredRun {
-            run_id: format!("{first}_isolated"),
-            station_order: vec![first.clone()],
-        },
-        ConfiguredRun {
-            run_id: format!("{second}_isolated"),
-            station_order: vec![second.clone()],
-        },
-        ConfiguredRun {
-            run_id: format!("{first}_then_{second}"),
-            station_order: vec![first.clone(), second.clone()],
-        },
-        ConfiguredRun {
-            run_id: format!("{second}_then_{first}"),
-            station_order: vec![second.clone(), first.clone()],
-        },
-    ];
+    let mut expected_runs = vec![ConfiguredRun {
+        run_id: format!("{first}_isolated"),
+        station_order: vec![first.clone()],
+    }];
+    if let Some(second) = station_ids.get(1) {
+        expected_runs.extend(vec![
+            ConfiguredRun {
+                run_id: format!("{second}_isolated"),
+                station_order: vec![second.clone()],
+            },
+            ConfiguredRun {
+                run_id: format!("{first}_then_{second}"),
+                station_order: vec![first.clone(), second.clone()],
+            },
+            ConfiguredRun {
+                run_id: format!("{second}_then_{first}"),
+                station_order: vec![second.clone(), first.clone()],
+            },
+        ]);
+    }
     if configuration.required_runs.len() != expected_runs.len()
         || configuration
             .required_runs
@@ -2506,6 +2546,27 @@ mod tests {
             fixture.configuration_sha256.clone(),
             run_id.to_owned(),
         ]
+    }
+
+    #[test]
+    fn single_station_development_preserves_registered_configuration_scope()
+    -> Result<(), Box<dyn Error>> {
+        let mut configuration = test_configuration();
+        configuration.stations.truncate(1);
+        configuration.required_runs.truncate(1);
+        assert!(validate_configuration(&configuration).is_err());
+        configuration.schema_version =
+            "eew.qualified-count-development-run-configuration/1".to_owned();
+        configuration.runner_identity = "eew-core/qualified-count-development/1".to_owned();
+        configuration.result_schema = "eew.qualified-count-development-production/2".to_owned();
+        validate_configuration_scoped(&configuration, true)?;
+        assert!(validate_configuration(&configuration).is_err());
+        configuration.claim_limits.detector_threshold_tuning = true;
+        assert!(validate_configuration_scoped(&configuration, true).is_err());
+        configuration.claim_limits.detector_threshold_tuning = false;
+        configuration.stations[0].streams[0].fdsn = "CI.OTHER.--.HNZ".to_owned();
+        assert!(validate_configuration_scoped(&configuration, true).is_err());
+        Ok(())
     }
 
     #[test]

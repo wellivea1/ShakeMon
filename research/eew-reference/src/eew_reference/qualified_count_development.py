@@ -230,6 +230,33 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
     object_root = count._argument_path(args.object_root, "object root", existing=True)
     legacy._require_private_path(object_root, "object root", existing=True)
     inventories = base._read_inventories(object_root, receipt, configuration)
+    required_units: dict[str, str] | None = None
+    if (
+        configuration.get("schema_version")
+        == "eew.qualified-count-development-run-configuration/1"
+    ):
+        if (
+            configuration.get("runner_identity")
+            != "eew-core/qualified-count-development/1"
+            or configuration.get("result_schema") != PRODUCTION_SCHEMA
+        ):
+            raise ValueError("development configuration identity disagrees")
+        required_units = {}
+        at_nanos = configuration["intervals"][0]["start_unix_nanos"]
+        for station in configuration["stations"]:
+            for stream in station["streams"]:
+                if stream["role"] != "vertical":
+                    continue
+                fdsn = stream["fdsn"]
+                response = inventories[station["station_id"]].get_response(
+                    base._obspy_id(fdsn), obspy.UTCDateTime(ns=at_nanos)
+                )
+                if response.instrument_sensitivity is None:
+                    raise ValueError("development StationXML sensitivity is absent")
+                # Bind units to the exact metadata epoch.
+                required_units[fdsn] = str(
+                    response.instrument_sensitivity.input_units
+                ).upper()
     references = count.reconstruct_references(
         admitted["streams"],
         admitted_sha256=admitted_sha,
@@ -239,6 +266,7 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         coefficient_vector=coefficients,
         first_sample_anchor=anchored,
         miniseed_parser_identity=parser_identity,
+        required_units=required_units,
     )
     del admitted
     review: JsonObject = {
@@ -276,6 +304,7 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         references,
         coefficient_error,
         first_sample_anchor=anchored,
+        required_streams=None if required_units is None else set(required_units),
     )
     del candidate
     result: JsonObject = {
