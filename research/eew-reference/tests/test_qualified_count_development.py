@@ -447,3 +447,19 @@ def test_single_station_development_uses_metadata_units_and_keeps_frozen_default
         )
     assert {"CI.GSC.--.HNZ", "CI.PASC.00.HHZ"} == count.REQUIRED_STREAMS
     assert count.REQUIRED_UNITS == {"CI.GSC.--.HNZ": "M/S**2", "CI.PASC.00.HHZ": "M/S"}
+
+
+def test_development_owner_profile_does_not_expand_frozen_reader(
+    development_export: Path,
+) -> None:
+    admitted = json.loads((development_export / "admitted-integers.json").read_bytes())
+    row = admitted["streams"][0]["frames"][0]["owner_runs"][0].copy()
+    profile = "39495b9151adc561130a2db7c6fa867c038366b144ae1cfe3651e3ce8974d128"
+    row[10] = profile
+    with pytest.raises(count.QualifiedCountEvaluationError, match="owner provenance"):
+        count._owner_run(row)
+    allowed = public.REQUIRED_PROFILES | {profile}
+    assert count._owner_run(row, allowed).profile_id == profile
+    row[10] = "f" * 64
+    with pytest.raises(count.QualifiedCountEvaluationError, match="owner provenance"):
+        count._owner_run(row, allowed)

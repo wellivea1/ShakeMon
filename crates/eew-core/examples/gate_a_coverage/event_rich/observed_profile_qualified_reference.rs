@@ -631,6 +631,41 @@ pub(super) fn inspect_configuration(
     configuration_sha256: String,
     registration_sha256: String,
 ) -> Result<(ProfilePreflightCore, Vec<ProfileHashRow>), Box<dyn Error>> {
+    inspect_configuration_scoped(
+        root,
+        receipt,
+        configuration,
+        configuration_sha256,
+        registration_sha256,
+        false,
+    )
+}
+
+pub(super) fn inspect_development_configuration(
+    root: &Path,
+    receipt: &super::VerifiedEventRichReceipt,
+    configuration: &EventRichConfiguration,
+    configuration_sha256: String,
+    registration_sha256: String,
+) -> Result<(ProfilePreflightCore, Vec<ProfileHashRow>), Box<dyn Error>> {
+    inspect_configuration_scoped(
+        root,
+        receipt,
+        configuration,
+        configuration_sha256,
+        registration_sha256,
+        true,
+    )
+}
+
+fn inspect_configuration_scoped(
+    root: &Path,
+    receipt: &super::VerifiedEventRichReceipt,
+    configuration: &EventRichConfiguration,
+    configuration_sha256: String,
+    registration_sha256: String,
+    development: bool,
+) -> Result<(ProfilePreflightCore, Vec<ProfileHashRow>), Box<dyn Error>> {
     if configuration.native_sample_rate_hz != 100 {
         return Err("EXP-0017 configuration is not native 100 Hz".into());
     }
@@ -725,7 +760,12 @@ pub(super) fn inspect_configuration(
                         .ok_or("EXP-0017 record offset overflow")?;
                     continue;
                 }
-                let profile_id = match classify_profile(&inspection) {
+                let classification = if development {
+                    classify_development_profile(&inspection)
+                } else {
+                    classify_profile(&inspection)
+                };
+                let profile_id = match classification {
                     Ok(value) => value,
                     Err(reason) => {
                         count_failure(&mut total_failures, &mut failures)?;
@@ -1584,6 +1624,29 @@ pub(super) fn classify_profile(
     }
 }
 
+// Exact additional development signature: +97 us, reserved octet 70. All 440
+// retained DJJ records matched libmseed/ObsPy, including timing-quality 90/100.
+// The frozen six-profile registered classifier and its domain are unchanged.
+pub(super) const DEVELOPMENT_PROFILE_97: &str =
+    "39495b9151adc561130a2db7c6fa867c038366b144ae1cfe3651e3ce8974d128";
+
+fn classify_development_profile(
+    inspection: &MiniSeedProfileInspection,
+) -> Result<&'static str, &'static str> {
+    match classify_profile(inspection) {
+        Err("unqualified_profile_signature") => {
+            let signature = normalized_signature_id(inspection)
+                .map_err(|_| "normalized_signature_hash_failed")?;
+            if signature == DEVELOPMENT_PROFILE_97 {
+                Ok(DEVELOPMENT_PROFILE_97)
+            } else {
+                Err("unqualified_profile_signature")
+            }
+        }
+        result => result,
+    }
+}
+
 fn preflight_summary_hash(core: &ProfilePreflightCore) -> Result<String, Box<dyn Error>> {
     let failures = core
         .retained_failures
@@ -1766,6 +1829,44 @@ mod tests {
             let inspection = inspect_miniseed_profile(raw, MiniSeedLimits::default())?;
             assert_eq!(normalized_signature_id(&inspection)?, expected);
             assert_eq!(classify_profile(&inspection), Ok(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn development_profile_97_keeps_registered_scope_and_domain_failures()
+    -> Result<(), Box<dyn Error>> {
+        let mut raw = CASES[1].0.to_vec();
+        raw[61] = 97;
+        let inspect = |bytes: &[u8]| inspect_miniseed_profile(bytes, MiniSeedLimits::default());
+        let inspection = inspect(&raw)?;
+        assert_eq!(
+            normalized_signature_id(&inspection)?,
+            DEVELOPMENT_PROFILE_97
+        );
+        assert_eq!(
+            classify_profile(&inspection),
+            Err("unqualified_profile_signature")
+        );
+        assert_eq!(
+            classify_development_profile(&inspection),
+            Ok(DEVELOPMENT_PROFILE_97)
+        );
+        for (offset, value, expected) in [
+            (61, 98, "unqualified_profile_signature"),
+            (62, 0, "unqualified_profile_signature"),
+            (60, 95, "unqualified_secondary_domain"),
+            (63, 4, "unqualified_secondary_domain"),
+        ] {
+            let mut changed = raw.clone();
+            changed[offset] = value;
+            assert_eq!(
+                classify_development_profile(&inspect(&changed)?),
+                Err(expected)
+            );
+        }
+        for (raw, expected) in CASES {
+            assert_eq!(classify_development_profile(&inspect(raw)?), Ok(expected));
         }
         Ok(())
     }

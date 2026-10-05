@@ -32,6 +32,12 @@ pub const QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY: &str =
 /// Count conditioning with explicit first-sample constant prehistory.
 pub const QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY: &str =
     "eew-core/qualified-count-detector-input/2";
+/// Explicit development scope extending the qualified header set by +97 us.
+/// Numerical conditioning is unchanged; released v1/v2 scopes stay available.
+pub const QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY: &str =
+    "eew-core/qualified-count-detector-input/3";
+pub const QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97: &str =
+    "39495b9151adc561130a2db7c6fa867c038366b144ae1cfe3651e3ce8974d128";
 pub const QUALIFIED_COUNT_ANCHOR_IDENTITY: &str = "first_sample_constant_prehistory/1";
 /// Stable value domain. It is not a StationXML physical unit.
 pub const QUALIFIED_COUNT_VALUE_DOMAIN: &str = "digital_counts";
@@ -99,6 +105,8 @@ pub struct QualifiedCountDetectorInputConfig {
     passband: CausalPassbandConfig,
     #[serde(skip_serializing_if = "QualifiedCountInitialization::is_zero_state")]
     initialization: QualifiedCountInitialization,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    development_profile97: bool,
 }
 
 impl QualifiedCountDetectorInputConfig {
@@ -108,6 +116,7 @@ impl QualifiedCountDetectorInputConfig {
     ) -> Result<Self, QualifiedCountDetectorInputError> {
         Ok(Self {
             initialization: QualifiedCountInitialization::ZeroState,
+            development_profile97: false,
             passband: CausalPassbandConfig::new(
                 QUALIFIED_COUNT_HIGH_PASS_HZ,
                 QUALIFIED_COUNT_LOW_PASS_HZ,
@@ -125,6 +134,23 @@ impl QualifiedCountDetectorInputConfig {
     ) -> Self {
         self.initialization = initialization;
         self
+    }
+
+    /// Selects only the independently checked +97 us development profile in
+    /// addition to the frozen six. Rate, units and secondary limits still apply.
+    #[must_use]
+    pub const fn with_development_profile97(mut self) -> Self {
+        self.development_profile97 = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn pipeline_identity(self) -> &'static str {
+        if self.development_profile97 {
+            QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+        } else {
+            self.initialization.pipeline_identity()
+        }
     }
 
     #[must_use]
@@ -594,7 +620,7 @@ impl QualifiedCountDetectorInputAnalyzer {
     pub fn statistics(&self) -> QualifiedCountDetectorInputStatistics {
         QualifiedCountDetectorInputStatistics {
             schema_version: "eew.qualified-count-detector-input.statistics/1",
-            pipeline_identity: self.config.initialization.pipeline_identity(),
+            pipeline_identity: self.config.pipeline_identity(),
             emitted_frames: self.counters.emitted_frames,
             available_frames: self.counters.available_frames,
             unavailable_frames: self.counters.unavailable_frames,
@@ -681,7 +707,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                 )?);
                 continue;
             }
-            let qualified = match qualify_slice(slice) {
+            let qualified = match qualify_slice(slice, self.config.development_profile97) {
                 Ok(qualified) => qualified,
                 Err(reason) => {
                     prepared.push(self.unavailable_slice(
@@ -732,7 +758,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                     } else {
                         "eew.qualified-count-detector-input-frame.summary/2"
                     },
-                    pipeline_identity: self.config.initialization.pipeline_identity(),
+                    pipeline_identity: self.config.pipeline_identity(),
                     processing_started_at_utc: started.utc.utc(),
                     processing_started_at_monotonic: started.monotonic,
                     processing_completed_at_utc: completed.utc.utc(),
@@ -765,7 +791,9 @@ impl QualifiedCountDetectorInputAnalyzer {
                     lookahead_samples: QUALIFIED_COUNT_LOOKAHEAD_SAMPLES,
                     experimental: true,
                     warning_capability: false,
-                    qualification: if self.config.initialization.is_zero_state() { concat!(
+                    qualification: if self.config.development_profile97 {
+                        "qualified digital-count development profile with +97 us header correction; experimental development only; no physical amplitude or warning qualification"
+                    } else if self.config.initialization.is_zero_state() { concat!(
                         "qualified unscaled digital-count causal passband for EXP-0018 ",
                         "engineering and DSP Gate-A evaluation only; no physical amplitude, ",
                         "detector selection, event, ground-motion, or warning claim",
@@ -1006,6 +1034,7 @@ impl QualifiedCountDetectorInputAnalyzer {
 
 fn qualify_slice(
     slice: &crate::ComponentSampleSlice,
+    development_profile97: bool,
 ) -> Result<QualifiedSlice, QualifiedCountUnavailableReason> {
     let record = slice.record();
     let admitted = record.admitted_miniseed();
@@ -1016,7 +1045,9 @@ fn qualify_slice(
         return Err(QualifiedCountUnavailableReason::UnsupportedSampleRate);
     }
     let profile_id = admitted.normalized_header_profile_sha256().to_hex();
-    if !EXP0018_QUALIFIED_PROFILE_IDS.contains(&profile_id.as_str()) {
+    if !EXP0018_QUALIFIED_PROFILE_IDS.contains(&profile_id.as_str())
+        && !(development_profile97 && profile_id == QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97)
+    {
         return Err(QualifiedCountUnavailableReason::UnqualifiedHeaderProfile {
             observed_sha256: profile_id,
         });
@@ -2390,6 +2421,63 @@ mod tests {
         assert_eq!(after.state_resets, before.state_resets);
         assert_eq!(after.tracked_streams, before.tracked_streams);
         assert_eq!(after.overload_rejections, before.overload_rejections + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn development_profile97_is_explicit_and_preserves_unavailable_defaults()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot(2.0, "M/S", "development97")?;
+        let mut raw = PROFILE_6B91.to_vec();
+        raw[61] = 97;
+        let record = normalized_record(&raw, &metadata, 77)?;
+        let defaults = frames(std::slice::from_ref(&record))?;
+        assert!(!defaults.is_empty());
+        assert!(defaults.iter().all(|frame| frame.values().is_none()));
+        let config = anchored_config()?.with_development_profile97();
+        assert_eq!(
+            config.pipeline_identity(),
+            QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+        );
+        assert!(!serde_json::to_string(&anchored_config()?)?.contains("development_profile97"));
+        assert!(serde_json::to_string(&config)?.contains("development_profile97"));
+        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
+        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut count = 0;
+        for window in assembled(&[record])? {
+            let assessed = health.assess_window(&window)?;
+            for frame in analyzer.process_window(&window, &assessed, &anchor_clock()?)? {
+                assert!(frame.values().is_some());
+                assert_eq!(
+                    frame.summary().pipeline_identity,
+                    QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+                );
+                assert_eq!(
+                    frame.summary().observed_profile_id,
+                    QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97
+                );
+                assert!(
+                    frame
+                        .summary()
+                        .basis
+                        .as_ref()
+                        .is_some_and(|basis| basis.first_sample_anchor.is_some())
+                );
+                count += frame.summary().input_sample_count;
+            }
+        }
+        assert_eq!(count, 692);
+        raw[61] = 98;
+        let unqualified = normalized_record(&raw, &metadata, 78)?;
+        for window in assembled(&[unqualified])? {
+            let assessed = health.assess_window(&window)?;
+            assert!(
+                analyzer
+                    .process_window(&window, &assessed, &anchor_clock()?)?
+                    .iter()
+                    .all(|frame| frame.values().is_none())
+            );
+        }
         Ok(())
     }
 

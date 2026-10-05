@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use super::super::{
     load_development_configuration,
     observed_profile_qualified_reference::{
-        build_plan_rows, inspect_configuration, summarize_plan_rows,
+        DEVELOPMENT_PROFILE_97, build_plan_rows, inspect_development_configuration,
+        summarize_plan_rows,
     },
     qualified_count_plan::RECORD_ROWS_HASH_DOMAIN,
 };
@@ -142,7 +143,7 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     let receipt = verify_event_rich_receipt(&PathBuf::from(&fields[1]), &configuration)?;
     // Only header/provenance inspection occurs until every source record passes.
     // The scanner's historical report wrapper is not emitted or used as a trial.
-    let (inspection, profile_rows) = inspect_configuration(
+    let (inspection, profile_rows) = inspect_development_configuration(
         &root,
         &receipt,
         &configuration,
@@ -276,6 +277,8 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         "plan": plan, "passband_design": design, "value_domain": "digital_counts",
         "sensitivity_applied": false, "response_removed": false, "lookahead_samples": 0,
         "profile_qualification": {
+            "identity": "eew-core/qualified-count-development-profile-qualification/1",
+            "additional_development_signature": DEVELOPMENT_PROFILE_97,
             "records_inspected": inspection.records_inspected,
             "qualified_records": inspection.qualified_records,
             "profile_counts": inspection.observed_profile_counts,
@@ -294,7 +297,8 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     });
     if anchored {
         manifest_value["input_conditioning"] = json!(QUALIFIED_COUNT_ANCHOR_IDENTITY);
-        manifest_value["product_pipeline_identity"] = json!(initialization.pipeline_identity());
+        manifest_value["product_pipeline_identity"] =
+            json!(eew_core::QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY);
     }
     let manifest = encode(&manifest_value)?;
     if manifest

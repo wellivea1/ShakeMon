@@ -135,7 +135,8 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         raise ValueError("development manifest scope disagrees")
     if anchored and (
         manifest["input_conditioning"] != count.FIRST_SAMPLE_ANCHOR_IDENTITY
-        or manifest["product_pipeline_identity"] != ANCHORED_PIPELINE
+        or manifest["product_pipeline_identity"]
+        not in {ANCHORED_PIPELINE, "eew-core/qualified-count-detector-input/3"}
     ):
         raise ValueError("development conditioning identity disagrees")
     parser_identity = manifest.get("miniseed_parser_identity")
@@ -187,6 +188,23 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         <= 0
     ):
         raise ValueError("development headers were not fully qualified")
+    if (
+        anchored
+        and manifest["product_pipeline_identity"]
+        == "eew-core/qualified-count-detector-input/3"
+        and "identity" not in qualification
+    ):
+        raise ValueError("development pipeline requires explicit profile qualification")
+    required_profiles: set[str] | None = None
+    if "identity" in qualification:
+        additional = "39495b9151adc561130a2db7c6fa867c038366b144ae1cfe3651e3ce8974d128"
+        if (
+            qualification["identity"]
+            != "eew-core/qualified-count-development-profile-qualification/1"
+            or qualification.get("additional_development_signature") != additional
+        ):
+            raise ValueError("development profile qualification identity disagrees")
+        required_profiles = public.REQUIRED_PROFILES | {additional}
     design = legacy._object(manifest["passband_design"], "passband design")
     if (
         design.get("sample_rate_hz") != 100.0
@@ -267,6 +285,7 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         first_sample_anchor=anchored,
         miniseed_parser_identity=parser_identity,
         required_units=required_units,
+        required_profiles=required_profiles,
     )
     del admitted
     review: JsonObject = {
@@ -289,7 +308,9 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         review_hash = hashlib.sha256(review_bytes).hexdigest()
         review_document = legacy._object(json.loads(review_bytes), "review criteria")
         review = legacy._object(review_document.get("review_plan"), "review plan")
-    selection = count._select_review_slices(review, configuration, references)
+    selection = count._select_review_slices(
+        review, configuration, references, required_profiles=required_profiles
+    )
     # Both reference values and inspection windows are fixed before this read.
     _, candidate, candidate_sha = count._read_sidecar(
         directory, descriptors[1], "candidate counts"
@@ -305,6 +326,9 @@ def evaluate(args: argparse.Namespace) -> JsonObject:
         coefficient_error,
         first_sample_anchor=anchored,
         required_streams=None if required_units is None else set(required_units),
+        pipeline_identity=manifest.get("product_pipeline_identity")
+        if anchored
+        else None,
     )
     del candidate
     result: JsonObject = {

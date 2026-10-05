@@ -688,7 +688,7 @@ def _read_sidecar(
     return serialized, value, expected_sha
 
 
-def _owner_run(value: object) -> OwnerRun:
+def _owner_run(value: object, required_profiles: set[str] | None = None) -> OwnerRun:
     row = legacy._array(value, "EXP-0018 owner run")
     if len(row) != len(OWNER_RUN_FIELD_ORDER):
         raise QualifiedCountEvaluationError("EXP-0018 owner-run width changed")
@@ -716,7 +716,10 @@ def _owner_run(value: object) -> OwnerRun:
         or owner.timing_basis != "mini_seed2_blockette1001"
         or owner.timing_quantum_nanos != 1_000
         or owner.record_offset_bytes < 0
-        or owner.profile_id not in public.REQUIRED_PROFILES
+        or owner.profile_id
+        not in (
+            public.REQUIRED_PROFILES if required_profiles is None else required_profiles
+        )
         or owner.segment_index < 0
         or owner.segment_first_offset < owner.source_first_index
     ):
@@ -1071,6 +1074,7 @@ def reconstruct_references(
     first_sample_anchor: bool = False,
     miniseed_parser_identity: str | None = None,
     required_units: dict[str, str] | None = None,
+    required_profiles: set[str] | None = None,
 ) -> ReferenceBundle:
     """Reconstruct count values and ownership after caller-specific admission."""
     units = REQUIRED_UNITS if required_units is None else required_units
@@ -1186,7 +1190,9 @@ def reconstruct_references(
                 )
             integers32 = np.asarray(integers, dtype=np.int32)
             owner_values = legacy._array(frame.get("owner_runs"), "owner runs")
-            owners = tuple(_owner_run(value) for value in owner_values)
+            owners = tuple(
+                _owner_run(value, required_profiles) for value in owner_values
+            )
             if not owners:
                 raise QualifiedCountEvaluationError(
                     "EXP-0018 admitted frame has no owner"
@@ -1670,6 +1676,7 @@ def compare_candidate_streams(
     *,
     first_sample_anchor: bool = False,
     required_streams: set[str] | None = None,
+    pipeline_identity: str | None = None,
 ) -> CandidateEvaluation:
     """Compare product rows and numerical values after caller-specific admission."""
     metrics: dict[str, JsonObject] = {}
@@ -1706,9 +1713,12 @@ def compare_candidate_streams(
             != "eew.qualified-count-detector-input.statistics/1"
             or statistics.get("pipeline_identity")
             != (
-                "eew-core/qualified-count-detector-input/2"
-                if first_sample_anchor
-                else "eew-core/exp0018-qualified-count-detector-input/1"
+                pipeline_identity
+                or (
+                    "eew-core/qualified-count-detector-input/2"
+                    if first_sample_anchor
+                    else "eew-core/exp0018-qualified-count-detector-input/1"
+                )
             )
             or statistics.get("unavailable_frames") != 0
             or statistics.get("overload_rejections") != 0
@@ -1951,8 +1961,13 @@ def _select_review_slices(
     review: JsonObject,
     configuration: JsonObject,
     references: ReferenceBundle,
+    *,
+    required_profiles: set[str] | None = None,
 ) -> JsonObject:
     """Freeze every diagnostic choice without reading candidate values."""
+    profiles = (
+        public.REQUIRED_PROFILES if required_profiles is None else required_profiles
+    )
     bounds = _configured_bounds(configuration)
     non_catalog = {
         legacy._string(value, "non-catalog interval")
@@ -2125,7 +2140,7 @@ def _select_review_slices(
             for owner in frame.owners:
                 profile_first.setdefault(owner.profile_id, (stream, frame, owner))
     profile_selections: JsonObject = {}
-    for profile_id in sorted(public.REQUIRED_PROFILES):
+    for profile_id in sorted(profiles):
         found = profile_first.get(profile_id)
         if found is None:
             profile_selections[profile_id] = None
@@ -2147,7 +2162,7 @@ def _select_review_slices(
         profile_selections[profile_id] = selection
     profile_status = (
         "available"
-        if set(references.profile_counts) == public.REQUIRED_PROFILES
+        if set(references.profile_counts) == profiles
         and all(value is not None for value in profile_selections.values())
         else "insufficient_evidence"
     )
@@ -2273,7 +2288,7 @@ def _select_review_slices(
         ),
         "by_station": by_station,
         "profile_coverage": {
-            "required_profile_ids": sorted(public.REQUIRED_PROFILES),
+            "required_profile_ids": sorted(profiles),
             "observed_profile_counts": references.profile_counts,
             "plot_selections_by_profile": profile_selections,
             "status": profile_status,
