@@ -32,7 +32,8 @@ not yet implemented as an authoritative end-to-end system.
 - A bounded core event lifecycle owner with revisioned identities, atomic
   split/merge lineage and monotonic leases. A bounded storage worker retains
   immutable revision/checkpoint commits and verifies them by replay on recovery.
-  Receipts expose the file/directory flush boundary; power-loss qualification,
+  Explicit continuation preserves the verified checkpoint and event namespace
+  across up to eight retained journals. Receipts expose the file/directory flush boundary; power-loss qualification,
   scientific association and backend product integration remain open.
 - Explicit finite development provider capture with original bytes, read-back,
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
@@ -94,7 +95,7 @@ restart. A new root must be previously absent; an unregistered existing director
 is refused. This enables bookkeeping and recovery only. Association, source
 solutions and warnings remain unavailable. Windows directory durability remains
 unqualified. The ledger is bounded at 4,096 commits / 1 GiB, with separately
-bounded control records; exhaustion requires an explicit continuation policy.
+bounded control records; exhaustion requires explicit continuation.
 
 A stopped registered lifecycle root, including one at capacity, can be inspected
 without clock recovery or new acknowledgement. Supply the registration hash and
@@ -111,6 +112,36 @@ or repair a tail, initialize a root, or enable warnings. Inspection holds the
 existing writer lock until it finishes, so stop the lifecycle owner first.
 Ledger and control directories are resolved when opened; later working-directory
 changes do not redirect commits or acknowledgements.
+
+To continue a stopped verified journal into a new directory, supply the same
+retained anchors and declare the successor genesis producer identities:
+
+~~~text
+cargo run -p eewctl -- lifecycle continue --root PRIVATE_ROOT --registration-sha256 RETAINED_REGISTRATION_SHA256 --acknowledged-sequence RETAINED_SEQUENCE --acknowledged-commit-sha256 RETAINED_COMMIT_SHA256 --destination PRIVATE_SUCCESSOR_ROOT --software-sha256 DECLARED_SOFTWARE_SHA256 --configuration-sha256 DECLARED_CONFIGURATION_SHA256 --json
+~~~
+
+Continuation retains every old byte, seals the old writer, and copies the exact
+replay-verified checkpoint. Event namespace, allocation, revisions, lineage and
+recorded clock state carry forward; local commit numbering starts at one.
+The output supplies successor registration/head anchors to retain independently.
+An exact interrupted handoff can be retried with the same arguments. Inspection
+reports sealed or intent-only roots; they cannot resume writing.
+
+Inspect the successor using its anchors and `--predecessor-root PRIVATE_ROOT`.
+For subsequent continuations, repeat that option for all retained predecessors
+in oldest-to-newest order. Start its offline owner with:
+
+~~~text
+cargo run -p eewd -- --serve --lifecycle-root PRIVATE_SUCCESSOR_ROOT --lifecycle-predecessor-root PRIVATE_ROOT
+~~~
+
+Each startup verifies every retained predecessor and seal before applying the
+usual conservative clock recovery. Missing or corrupt history refuses startup.
+Paths are runtime inputs and may point to unchanged retained roots on another
+local storage tier. Chains stop at eight journals; quotas are inherited, old
+history is not deleted, and further growth is refused. The dedicated continuation
+controls add at most 68 KiB per sealed journal. Hostile directory mutation and
+Windows power-loss durability remain unqualified; no warning capability is added.
 
 ## Live acquisition status
 

@@ -98,6 +98,109 @@ fn split_batches_and_checkpoint_recover_exactly_without_rewriting() -> Result<()
 }
 
 #[test]
+fn full_journal_continues_without_namespace_allocator_or_checkpoint_reset()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("original");
+    let successor = temp.path().join("successor");
+    let mut config = config()?;
+    config.storage_limits = EventLifecycleLedgerLimits::new(2, 4 * 1024 * 1024)?;
+    let mut ledger = EventLifecycleLedger::create(&root, config, digest(2))?;
+    let birth_receipt = ledger.apply(birth(5), &clock(10)?)?;
+    let before = ledger.owner().checkpoint_bytes()?;
+    let original = files(&root)?;
+    drop(ledger);
+    let mut parent = EventLifecycleLedger::read_snapshot(&root, config, birth_receipt.head)?;
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    assert!(parent.closed_for_continuation());
+    let snapshot = EventLifecycleLedger::finish_registered_continuation(
+        &successor,
+        &parent,
+        &plan,
+        digest(40),
+    )?;
+    assert_eq!(snapshot.owner().checkpoint_bytes()?, before);
+    assert_eq!(snapshot.generation(), 1);
+    let (mut next, recovery) = snapshot.into_writer(digest(2), &clock(10)?)?;
+    assert!(recovery.is_none());
+    let new_birth = next.apply(birth(6), &clock(10)?)?;
+    assert_eq!(
+        new_birth.revisions[0].identity.event_id.authority_sha256,
+        digest(1)
+    );
+    assert_eq!(new_birth.revisions[0].identity.event_id.sequence, 2);
+    drop(next);
+    for (name, bytes) in original {
+        assert_eq!(fs::read(root.join(name))?, bytes);
+    }
+    assert!(matches!(
+        EventLifecycleLedger::read_snapshot(&successor, config, plan.head()),
+        Err(EventLifecycleLedgerError::PredecessorRequired)
+    ));
+    let reopened = EventLifecycleLedger::read_continued_snapshot(
+        &successor,
+        config,
+        plan.head(),
+        &parent,
+        digest(40),
+    )?;
+    assert_eq!(reopened.head(), new_birth.head);
+    drop(reopened);
+    drop(parent);
+    assert!(matches!(
+        EventLifecycleLedger::open(&root, config, birth_receipt.head, digest(9), &clock(1)?),
+        Err(EventLifecycleLedgerError::Sealed)
+    ));
+    Ok(())
+}
+
+#[test]
+fn continuation_intent_retry_and_new_clock_recovery_preserve_history() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new()?;
+    let root = temp.path().join("original");
+    let successor = temp.path().join("successor");
+    let config = config()?;
+    let mut ledger = EventLifecycleLedger::create(&root, config, digest(2))?;
+    let receipt = ledger.apply(birth(5), &clock(10)?)?;
+    drop(ledger);
+    fs::create_dir(root.join(continuation::DIRECTORY))?;
+    fs::write(
+        root.join(continuation::DIRECTORY)
+            .join(".eew-object-interrupted.tmp"),
+        b"partial",
+    )?;
+    let mut parent = EventLifecycleLedger::read_snapshot(&root, config, receipt.head)?;
+    assert!(parent.closed_for_continuation());
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    parent.seal_continuation(&plan, digest(40))?;
+    assert!(parent.seal_continuation(&plan, digest(41)).is_err());
+    let child = EventLifecycleLedger::finish_registered_continuation(
+        &successor,
+        &parent,
+        &plan,
+        digest(40),
+    )?;
+    let (mut child, recovery) = child.into_writer(digest(9), &clock(1)?)?;
+    assert_eq!(
+        recovery.ok_or("recovery")?.revisions[0].change,
+        EventLifecycleChange::ClockEpochChanged
+    );
+    let next = child.apply(birth(6), &clock(1)?)?;
+    assert_eq!(next.revisions[0].identity.event_id.sequence, 2);
+    assert_eq!(
+        fs::read(
+            root.join(continuation::DIRECTORY)
+                .join(".eew-object-interrupted.tmp")
+        )?,
+        b"partial"
+    );
+    Ok(())
+}
+
+#[test]
 fn new_clock_recovery_is_itself_an_immutable_replayed_commit() -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let root = temp.path().join("ledger");
@@ -681,6 +784,31 @@ fn all_command_variants_replay_with_historical_lineage_after_pruning() -> Result
             .sequence,
         6
     );
+    let anchor = recovered.head().ok_or("head")?;
+    let checkpoint = recovered.owner().checkpoint_bytes()?;
+    drop(recovered);
+    let mut parent = EventLifecycleLedger::read_snapshot(&root, config, anchor)?;
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    let child = temp.path().join("successor");
+    let snapshot =
+        EventLifecycleLedger::finish_registered_continuation(&child, &parent, &plan, digest(40))?;
+    assert_eq!(snapshot.owner().checkpoint_bytes()?, checkpoint);
+    let (mut continued, recovery) = snapshot.into_writer(digest(2), &clock)?;
+    assert!(recovery.is_none());
+    assert_eq!(
+        continued.apply(birth(9), &clock)?.revisions[0]
+            .identity
+            .event_id
+            .sequence,
+        7
+    );
+    let head = continued.head().ok_or("head")?;
+    let checkpoint = continued.owner().checkpoint_bytes()?;
+    drop(continued);
+    let replayed =
+        EventLifecycleLedger::read_continued_snapshot(&child, config, head, &parent, digest(40))?;
+    assert_eq!(replayed.owner().checkpoint_bytes()?, checkpoint);
     Ok(())
 }
 
@@ -745,5 +873,101 @@ fn acknowledgement_barrier_failure_blocks_later_worker_commands() -> Result<(), 
     worker.completion.blocking_recv()?;
     let (recovered, _) = EventLifecycleLedger::open(&root, config, anchor, digest(2), &clock(10)?)?;
     assert_eq!(recovered.owner().records().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn byte_quota_exhaustion_still_allows_bounded_seal_and_exact_successor()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("ledger");
+    let mut config = config()?;
+    config.storage_limits = EventLifecycleLedgerLimits::new(64, 4096)?;
+    let mut ledger = EventLifecycleLedger::create(&root, config, digest(2))?;
+    for value in 5..21 {
+        match ledger.apply(birth(value), &clock(10)?) {
+            Ok(_) => {}
+            Err(EventLifecycleLedgerError::Capacity) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let head = ledger.head().ok_or("head")?;
+    assert!(head.sequence < 64);
+    let checkpoint = ledger.owner().checkpoint_bytes()?;
+    assert!(matches!(
+        ledger.apply(birth(22), &clock(10)?),
+        Err(EventLifecycleLedgerError::Capacity)
+    ));
+    assert_eq!(ledger.owner().checkpoint_bytes()?, checkpoint);
+    drop(ledger);
+    let mut parent = EventLifecycleLedger::read_snapshot(&root, config, head)?;
+    let before = parent.stored_bytes();
+    assert!(before <= 4096);
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    assert!(parent.stored_bytes() > before);
+    assert!(parent.stored_bytes() <= before + 69632);
+    let child = EventLifecycleLedger::finish_registered_continuation(
+        temp.path().join("successor"),
+        &parent,
+        &plan,
+        digest(40),
+    )?;
+    assert_eq!(child.owner().checkpoint_bytes()?, checkpoint);
+    assert!(child.stored_bytes() <= 4096);
+    Ok(())
+}
+
+#[test]
+fn malformed_or_excessive_continuation_controls_close_without_writing() -> Result<(), Box<dyn Error>>
+{
+    for defect in ["unknown", "oversized", "too_many", "seal_binding"] {
+        let temp = TempDir::new()?;
+        let root = temp.path().join("ledger");
+        let ledger = EventLifecycleLedger::create(&root, config()?, digest(2))?;
+        let head = ledger.head().ok_or("head")?;
+        drop(ledger);
+        let mut snapshot = EventLifecycleLedger::read_snapshot(&root, config()?, head)?;
+        let plan = snapshot.plan_continuation(config()?.producer)?;
+        let directory = root.join("continuation");
+        match defect {
+            "seal_binding" => {
+                snapshot.seal_continuation(&plan, digest(40))?;
+                let path = directory.join("seal.json");
+                let mut seal: continuation::Seal = serde_json::from_slice(&fs::read(&path)?)?;
+                seal.successor_registration_sha256 = digest(99);
+                fs::write(path, serde_json::to_vec(&seal)?)?;
+            }
+            _ => {
+                fs::create_dir(&directory)?;
+                match defect {
+                    "unknown" => fs::write(directory.join("unexpected.json"), b"unknown")?,
+                    "oversized" => {
+                        fs::write(directory.join(".eew-object-large.tmp"), vec![0; 4097])?
+                    }
+                    "too_many" => {
+                        for index in 0..17 {
+                            fs::write(
+                                directory.join(format!(".eew-object-{index}.tmp")),
+                                b"partial",
+                            )?;
+                        }
+                    }
+                    _ => return Err("defect".into()),
+                }
+            }
+        }
+        let original = files(&directory)?;
+        assert!(
+            snapshot.seal_continuation(&plan, digest(40)).is_err(),
+            "{defect}"
+        );
+        assert!(
+            snapshot.into_writer(digest(9), &clock(1)?).is_err(),
+            "{defect}"
+        );
+        assert_eq!(files(&directory)?, original);
+        assert!(!root.join(name(2)).exists());
+    }
     Ok(())
 }

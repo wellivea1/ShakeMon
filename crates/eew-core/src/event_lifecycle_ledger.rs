@@ -27,10 +27,14 @@ use crate::{
     EventLifecycleLimits, EventLifecycleOwner, EventLifecycleRecord,
 };
 
+mod continuation;
 #[cfg(test)]
 mod tests;
+pub use continuation::EventLifecycleContinuationPlan;
 
 pub const EVENT_LIFECYCLE_LEDGER_SCHEMA: &str = "eew.event-lifecycle.commit/1";
+pub const EVENT_LIFECYCLE_CONTINUATION_SCHEMA: &str = "eew.event-lifecycle.commit/2";
+pub const MAX_EVENT_LIFECYCLE_JOURNALS: u8 = 8;
 pub const MAX_EVENT_LIFECYCLE_COMMIT_BYTES: usize = 16 * 1024 * 1024;
 const LOCK_NAME: &str = ".eew-event-lifecycle.lock";
 const MAX_UNCOMMITTED_TEMPORARIES: usize = 16;
@@ -101,6 +105,10 @@ pub enum EventLifecycleLedgerError {
     Integrity,
     #[error("lifecycle ledger storage capacity exceeded")]
     Capacity,
+    #[error("lifecycle journal is closed for continuation")]
+    Sealed,
+    #[error("continued lifecycle journal requires its verified predecessor")]
+    PredecessorRequired,
     #[error("lifecycle ledger already has a writer, or file locking is unavailable")]
     Locked,
     #[error("lifecycle ledger write outcome requires verified reopen")]
@@ -126,6 +134,10 @@ pub enum EventLifecycleLedgerError {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
+    Continuation {
+        predecessor_head: EventLifecycleLedgerHead,
+        predecessor_checkpoint_sha256: ContentHash,
+    },
     Genesis {
         clock_epoch_sha256: ContentHash,
     },
@@ -212,6 +224,7 @@ pub struct EventLifecycleLedger {
     needs_recovery: bool,
     uncommitted_temporaries: usize,
     writer: Box<dyn CommitWriter>,
+    schema: &'static str,
 }
 
 /// Verified recorded state, without evaluating a new clock or writing recovery.
@@ -226,9 +239,42 @@ pub struct EventLifecycleLedgerSnapshot {
     heads: Vec<EventLifecycleLedgerHead>,
     stored_bytes: u64,
     uncommitted_temporaries: usize,
+    schema: &'static str,
+    continuation: continuation::SealState,
+    generation: u8,
 }
 
 impl EventLifecycleLedgerSnapshot {
+    /// Producer content identities remain explicitly caller supplied.
+    #[must_use]
+    pub fn with_producer(mut self, producer: EventLifecycleProducer) -> Self {
+        self.config.producer = producer;
+        self
+    }
+    #[must_use]
+    pub const fn generation(&self) -> u8 {
+        self.generation
+    }
+    #[must_use]
+    pub const fn closed_for_continuation(&self) -> bool {
+        self.continuation.closed
+    }
+
+    #[must_use]
+    pub fn successor_head(&self) -> Option<EventLifecycleLedgerHead> {
+        self.continuation
+            .seal
+            .as_ref()
+            .map(|seal| seal.successor_head)
+    }
+
+    #[must_use]
+    pub fn successor_registration_sha256(&self) -> Option<ContentHash> {
+        self.continuation
+            .seal
+            .as_ref()
+            .map(|seal| seal.successor_registration_sha256)
+    }
     /// Whether an exact retained commit head belongs to the verified history.
     #[must_use]
     pub fn contains_head(&self, head: EventLifecycleLedgerHead) -> bool {
@@ -270,6 +316,11 @@ impl EventLifecycleLedgerSnapshot {
         (EventLifecycleLedger, Option<EventLifecycleCommitReceipt>),
         EventLifecycleLedgerError,
     > {
+        let actual = continuation::read_seal(&self.root)?;
+        actual.validate(self.head, hash(&self.owner.checkpoint_bytes()?))?;
+        if actual.closed {
+            return Err(EventLifecycleLedgerError::Sealed);
+        }
         let Self {
             root,
             config,
@@ -277,6 +328,7 @@ impl EventLifecycleLedgerSnapshot {
             owner,
             head,
             uncommitted_temporaries,
+            schema,
             ..
         } = self;
         let at = clock.now().map_err(EventLifecycleError::from)?;
@@ -296,6 +348,7 @@ impl EventLifecycleLedgerSnapshot {
             needs_recovery: false,
             uncommitted_temporaries,
             writer: Box::new(FileCommitWriter),
+            schema,
         };
         let receipt = if before == recovered.checkpoint_bytes()? {
             None
@@ -395,6 +448,7 @@ impl EventLifecycleLedger {
             needs_recovery: false,
             uncommitted_temporaries: inventory.temporaries,
             writer: Box::new(FileCommitWriter),
+            schema: EVENT_LIFECYCLE_LEDGER_SCHEMA,
         };
         let receipt = ledger.persist(
             Operation::Genesis {
@@ -443,6 +497,7 @@ impl EventLifecycleLedger {
             needs_recovery: false,
             uncommitted_temporaries: 0,
             writer: Box::new(FileCommitWriter),
+            schema: EVENT_LIFECYCLE_LEDGER_SCHEMA,
         };
         ledger.persist(Operation::Genesis { clock_epoch_sha256 }, owner, Vec::new())?;
         Ok(ledger)
@@ -457,6 +512,30 @@ impl EventLifecycleLedger {
         root: impl Into<PathBuf>,
         config: EventLifecycleLedgerConfig,
         anchor: EventLifecycleLedgerHead,
+    ) -> Result<EventLifecycleLedgerSnapshot, EventLifecycleLedgerError> {
+        Self::read_snapshot_scoped(root, config, anchor, None)
+    }
+
+    pub fn read_continued_snapshot(
+        root: impl Into<PathBuf>,
+        config: EventLifecycleLedgerConfig,
+        anchor: EventLifecycleLedgerHead,
+        predecessor: &EventLifecycleLedgerSnapshot,
+        registration_sha256: ContentHash,
+    ) -> Result<EventLifecycleLedgerSnapshot, EventLifecycleLedgerError> {
+        Self::read_snapshot_scoped(
+            root,
+            config,
+            anchor,
+            Some((predecessor, registration_sha256)),
+        )
+    }
+
+    fn read_snapshot_scoped(
+        root: impl Into<PathBuf>,
+        config: EventLifecycleLedgerConfig,
+        anchor: EventLifecycleLedgerHead,
+        predecessor: Option<(&EventLifecycleLedgerSnapshot, ContentHash)>,
     ) -> Result<EventLifecycleLedgerSnapshot, EventLifecycleLedgerError> {
         let root = root.into();
         let root = resolve_directory(&root)?;
@@ -476,6 +555,8 @@ impl EventLifecycleLedger {
         let mut head: Option<EventLifecycleLedgerHead> = None;
         let mut heads = Vec::with_capacity(inventory.commits.len());
         let mut anchor_seen = false;
+        let mut schema = EVENT_LIFECYCLE_LEDGER_SCHEMA;
+        let mut generation = 0;
         let limits_sha256 = hash(&serde_json::to_vec(&config.lifecycle_limits)?);
         for (index, file_name) in inventory.commits.iter().enumerate() {
             let sequence =
@@ -485,8 +566,19 @@ impl EventLifecycleLedger {
             }
             let bytes = read_commit(&root.join(file_name))?;
             let commit: Commit = serde_json::from_slice(&bytes)?;
+            if sequence == 1 {
+                schema = match (&commit.operation, commit.schema_version.as_str()) {
+                    (Operation::Genesis { .. }, EVENT_LIFECYCLE_LEDGER_SCHEMA) => {
+                        EVENT_LIFECYCLE_LEDGER_SCHEMA
+                    }
+                    (Operation::Continuation { .. }, EVENT_LIFECYCLE_CONTINUATION_SCHEMA) => {
+                        EVENT_LIFECYCLE_CONTINUATION_SCHEMA
+                    }
+                    _ => return Err(EventLifecycleLedgerError::Integrity),
+                };
+            }
             if serde_json::to_vec(&commit)? != bytes
-                || commit.schema_version != EVENT_LIFECYCLE_LEDGER_SCHEMA
+                || commit.schema_version != schema
                 || commit.sequence != sequence
                 || commit.previous_commit_sha256 != head.map(|head| head.commit_sha256)
                 || commit.authority_sha256 != config.authority_sha256
@@ -496,15 +588,43 @@ impl EventLifecycleLedger {
                 return Err(EventLifecycleLedgerError::Integrity);
             }
             let (next, revisions) = match &commit.operation {
-                Operation::Genesis { clock_epoch_sha256 } if sequence == 1 => (
-                    EventLifecycleOwner::new(
-                        config.authority_sha256,
-                        *clock_epoch_sha256,
-                        config.evidence_class,
-                        config.lifecycle_limits,
-                    ),
-                    Vec::new(),
-                ),
+                Operation::Continuation {
+                    predecessor_head,
+                    predecessor_checkpoint_sha256,
+                } if sequence == 1 => {
+                    let (parent, binding) =
+                        predecessor.ok_or(EventLifecycleLedgerError::PredecessorRequired)?;
+                    generation = parent
+                        .generation
+                        .checked_add(1)
+                        .filter(|value| *value < MAX_EVENT_LIFECYCLE_JOURNALS)
+                        .ok_or(EventLifecycleLedgerError::Capacity)?;
+                    continuation::validate_successor(
+                        parent,
+                        config,
+                        *predecessor_head,
+                        *predecessor_checkpoint_sha256,
+                        EventLifecycleLedgerHead {
+                            sequence,
+                            commit_sha256: hash(&bytes),
+                        },
+                        binding,
+                    )?;
+                    (parent.owner.clone(), Vec::new())
+                }
+                Operation::Genesis { clock_epoch_sha256 }
+                    if sequence == 1 && predecessor.is_none() =>
+                {
+                    (
+                        EventLifecycleOwner::new(
+                            config.authority_sha256,
+                            *clock_epoch_sha256,
+                            config.evidence_class,
+                            config.lifecycle_limits,
+                        ),
+                        Vec::new(),
+                    )
+                }
                 Operation::Command { command, at } => {
                     let mut next = owner.take().ok_or(EventLifecycleLedgerError::InvalidData(
                         "command before genesis",
@@ -553,15 +673,24 @@ impl EventLifecycleLedger {
             return Err(EventLifecycleLedgerError::Integrity);
         }
         let owner = owner.ok_or(EventLifecycleLedgerError::InvalidData("missing owner"))?;
+        let head = head.ok_or(EventLifecycleLedgerError::InvalidData("missing head"))?;
+        let continuation = continuation::read_seal(&root)?;
+        continuation.validate(head, hash(&owner.checkpoint_bytes()?))?;
         Ok(EventLifecycleLedgerSnapshot {
             root,
             config,
             _lock: lock,
             owner,
-            head: head.ok_or(EventLifecycleLedgerError::InvalidData("missing head"))?,
+            head,
             heads,
-            stored_bytes: inventory.total_bytes,
+            stored_bytes: inventory
+                .total_bytes
+                .checked_add(continuation.stored_bytes)
+                .ok_or(EventLifecycleLedgerError::Capacity)?,
             uncommitted_temporaries: inventory.temporaries,
+            schema,
+            continuation,
+            generation,
         })
     }
 
@@ -627,13 +756,16 @@ impl EventLifecycleLedger {
         if self.needs_recovery {
             return Err(EventLifecycleLedgerError::NeedsRecovery);
         }
+        if continuation::read_seal(&self.root)?.closed {
+            return Err(EventLifecycleLedgerError::Sealed);
+        }
         let sequence = self
             .head
             .map_or(Some(1), |head| head.sequence.checked_add(1))
             .ok_or(EventLifecycleLedgerError::Capacity)?;
         let checkpoint = next.checkpoint_bytes()?;
         let commit = Commit {
-            schema_version: EVENT_LIFECYCLE_LEDGER_SCHEMA.to_owned(),
+            schema_version: self.schema.to_owned(),
             sequence,
             previous_commit_sha256: self.head.map(|head| head.commit_sha256),
             authority_sha256: self.config.authority_sha256,
@@ -847,7 +979,7 @@ fn inventory(
     let mut count = 0;
     for entry in entries {
         count += 1;
-        if count > limits.max_commits + MAX_UNCOMMITTED_TEMPORARIES + 1 {
+        if count > limits.max_commits + MAX_UNCOMMITTED_TEMPORARIES + 2 {
             return Err(EventLifecycleLedgerError::Capacity);
         }
         let entry = entry.map_err(|source| io("read ledger entry", source))?;
@@ -855,6 +987,10 @@ fn inventory(
             .file_name()
             .into_string()
             .map_err(|_| EventLifecycleLedgerError::InvalidData("object name UTF-8"))?;
+        if name == continuation::DIRECTORY {
+            let _bounded_control = continuation::read_seal(root)?;
+            continue;
+        }
         let size = check_regular_file(&entry.path())?;
         if size > MAX_EVENT_LIFECYCLE_COMMIT_BYTES as u64 {
             return Err(EventLifecycleLedgerError::Capacity);

@@ -276,6 +276,11 @@ impl EventLifecycleOwner {
     }
 
     #[must_use]
+    pub const fn recorded_clock_epoch_sha256(&self) -> ContentHash {
+        self.clock_epoch_sha256
+    }
+
+    #[must_use]
     pub fn records(&self) -> impl ExactSizeIterator<Item = &EventLifecycleRecord> {
         self.records.values()
     }

@@ -48,6 +48,281 @@ async fn completed(
 }
 
 type RetainedFiles = Vec<(PathBuf, Vec<u8>)>;
+
+#[tokio::test]
+async fn full_continuation_preserves_recorded_state_then_acknowledges_new_clock_recovery()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("backend");
+    let child = temp.path().join("successor");
+    let mut settings = settings();
+    settings.max_commits = 3;
+    let mut manager = BackendLifecycle::open_or_create(
+        &root,
+        settings.clone(),
+        digest(1),
+        digest(2),
+        clock(10)?,
+    )?;
+    let acknowledged = manager.head();
+    manager.submit(birth())?;
+    let tail = completed(&mut manager).await?;
+    let record = manager.records().next().ok_or("record")?.clone();
+    manager.close().await?;
+    // Authored loss of an acknowledgement leaves the verified tail visible.
+    fs::remove_file(root.join("ack-0002.json"))?;
+    let registration = control_hash(&fs::read(root.join("registration.json"))?);
+    let original = retained_files(&root)?;
+    let producer = EventLifecycleProducer {
+        software_sha256: digest(7),
+        configuration_sha256: digest(8),
+    };
+    let snapshot = BackendLifecycle::continue_registered(
+        &root,
+        registration,
+        acknowledged,
+        &[],
+        &child,
+        producer,
+    )?;
+    assert_eq!(snapshot.ledger().generation(), 1);
+    assert_eq!(snapshot.authority_sha256(), digest(1));
+    assert_eq!(snapshot.ledger().owner().records().next(), Some(&record));
+    assert_eq!(
+        control_hash(&snapshot.ledger().owner().checkpoint_bytes()?),
+        tail.checkpoint_sha256
+    );
+    let child_registration = snapshot.registration_sha256();
+    let first = snapshot.ledger().head();
+    assert_eq!(first.sequence, 1);
+    drop(snapshot);
+    assert_eq!(retained_files(&root)?, original);
+    assert!(BackendLifecycle::read_snapshot(&child, child_registration, first).is_err());
+    assert!(matches!(
+        BackendLifecycle::open_or_create(&root, settings.clone(), digest(1), digest(9), clock(1)?),
+        Err(BackendLifecycleError::Ledger(
+            EventLifecycleLedgerError::Sealed
+        ))
+    ));
+    let predecessors = [root.clone()];
+    let snapshot = BackendLifecycle::read_snapshot_with_predecessors(
+        &child,
+        child_registration,
+        first,
+        &predecessors,
+    )?;
+    assert_eq!(snapshot.ledger().owner().records().next(), Some(&record));
+    drop(snapshot);
+    // Compatible caller-supplied producer changes apply only to new commits.
+    settings.producer.software_sha256 = digest(11);
+    let mut manager = BackendLifecycle::open_or_create_with_predecessors(
+        &child,
+        settings.clone(),
+        digest(77),
+        digest(9),
+        clock(1)?,
+        &predecessors,
+    )?;
+    assert_eq!(manager.head().sequence, 2);
+    assert_eq!(
+        manager.records().next().ok_or("expired")?.state,
+        EventLifecycleState::Expired
+    );
+    manager.submit(birth())?;
+    let receipt = completed(&mut manager).await?;
+    assert_eq!(receipt.head.sequence, 3);
+    assert_eq!(
+        receipt.revisions[0].identity.event_id.authority_sha256,
+        digest(1)
+    );
+    assert_eq!(receipt.revisions[0].identity.event_id.sequence, 2);
+    manager.close().await?;
+    let retry = BackendLifecycle::continue_registered(
+        &root,
+        registration,
+        acknowledged,
+        &[],
+        &child,
+        producer,
+    )?;
+    assert_eq!(retry.ledger().head(), receipt.head);
+    drop(retry);
+    let duplicate = temp.path().join("duplicate-identity");
+    assert!(
+        BackendLifecycle::continue_registered(
+            &root,
+            registration,
+            acknowledged,
+            &[],
+            &duplicate,
+            producer,
+        )
+        .is_err()
+    );
+    assert!(!duplicate.exists());
+    let conflict = temp.path().join("conflict");
+    assert!(
+        BackendLifecycle::continue_registered(
+            &root,
+            registration,
+            acknowledged,
+            &[],
+            &conflict,
+            settings.producer,
+        )
+        .is_err()
+    );
+    assert!(!conflict.exists());
+    assert_eq!(retained_files(&root)?, original);
+    // The child's anchor cannot excuse corruption in retained predecessor bytes.
+    fs::write(
+        root.join("ledger/commit-00000000000000000002.json"),
+        b"corrupt fixture",
+    )?;
+    assert!(
+        BackendLifecycle::read_snapshot_with_predecessors(
+            &child,
+            child_registration,
+            first,
+            &predecessors,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_interrupted_handoff_resumes_only_with_verified_predecessors()
+-> Result<(), Box<dyn Error>> {
+    for partial_seal in [false, true] {
+        let temp = TempDir::new()?;
+        let root = temp.path().join("backend");
+        let child = temp.path().join("successor");
+        let settings = settings();
+        let manager = BackendLifecycle::open_or_create(
+            &root,
+            settings.clone(),
+            digest(1),
+            digest(2),
+            clock(10)?,
+        )?;
+        let head = manager.head();
+        manager.close().await?;
+        let registration = control_hash(&fs::read(root.join("registration.json"))?);
+        let parent = BackendLifecycle::read_snapshot(&root, registration, head)?;
+        let plan = parent.ledger().plan_continuation(settings.producer)?;
+        let next: Registration = serde_json::from_value(serde_json::json!({
+            "schema_version": BACKEND_LIFECYCLE_CONTINUATION_SCHEMA,
+            "authority_sha256": digest(1),
+            "genesis_epoch_sha256": digest(2),
+            "settings": settings,
+            "genesis": plan.head(),
+            "continuation": {
+                "generation": 1,
+                "registration_sha256": registration,
+                "head": head,
+                "checkpoint_sha256": control_hash(&parent.ledger().owner().checkpoint_bytes()?),
+            },
+        }))?;
+        fs::create_dir(&child)?;
+        write_control(&child, "registration.json", &serde_json::to_vec(&next)?)?;
+        let original = retained_files(&root)?;
+        if partial_seal {
+            fs::create_dir(root.join("ledger/continuation"))?;
+            fs::write(
+                root.join("ledger/continuation/.eew-object-interrupted.tmp"),
+                b"partial",
+            )?;
+        }
+        drop(parent);
+        assert!(
+            BackendLifecycle::open_or_create(
+                &child,
+                settings.clone(),
+                digest(77),
+                digest(9),
+                clock(1)?,
+            )
+            .is_err()
+        );
+        assert!(!child.join("ledger").exists());
+        let manager = BackendLifecycle::open_or_create_with_predecessors(
+            &child,
+            settings,
+            digest(77),
+            digest(9),
+            clock(1)?,
+            std::slice::from_ref(&root),
+        )?;
+        assert_eq!(manager.head().sequence, 2);
+        manager.close().await?;
+        assert_eq!(retained_files(&root)?, original);
+        if partial_seal {
+            assert_eq!(
+                fs::read(root.join("ledger/continuation/.eew-object-interrupted.tmp"))?,
+                b"partial"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_chain_is_bounded_and_wrong_order_or_missing_seal_is_refused()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let mut root = temp.path().join("base");
+    let manager =
+        BackendLifecycle::open_or_create(&root, settings(), digest(1), digest(2), clock(10)?)?;
+    let mut head = manager.head();
+    manager.close().await?;
+    let mut registration = control_hash(&fs::read(root.join("registration.json"))?);
+    let mut predecessors = Vec::new();
+    for generation in 1..eew_core::MAX_EVENT_LIFECYCLE_JOURNALS {
+        let child = temp.path().join(format!("successor-{generation}"));
+        let snapshot = BackendLifecycle::continue_registered(
+            &root,
+            registration,
+            head,
+            &predecessors,
+            &child,
+            settings().producer,
+        )?;
+        assert_eq!(snapshot.ledger().generation(), generation);
+        registration = snapshot.registration_sha256();
+        head = snapshot.ledger().head();
+        drop(snapshot);
+        predecessors.push(root);
+        root = child;
+    }
+    let overflow = temp.path().join("overflow");
+    assert!(matches!(
+        BackendLifecycle::continue_registered(
+            &root,
+            registration,
+            head,
+            &predecessors,
+            &overflow,
+            settings().producer,
+        ),
+        Err(BackendLifecycleError::Ledger(
+            EventLifecycleLedgerError::Capacity
+        ))
+    ));
+    assert!(!overflow.exists());
+    let mut wrong_order = predecessors.clone();
+    wrong_order.reverse();
+    assert!(
+        BackendLifecycle::read_snapshot_with_predecessors(&root, registration, head, &wrong_order,)
+            .is_err()
+    );
+    fs::remove_file(predecessors[0].join("ledger/continuation/seal.json"))?;
+    assert!(BackendLifecycle::read_snapshot_with_predecessors(
+        &root, registration, head, &predecessors,
+    ).is_err());
+    Ok(())
+}
+
 fn retained_files(root: &Path) -> Result<RetainedFiles, Box<dyn Error>> {
     let mut paths = vec![];
     for directory in [root.to_owned(), root.join("ledger")] {
@@ -380,6 +655,7 @@ async fn registered_initialization_finishes_empty_or_interrupted_genesis()
             genesis_epoch_sha256: digest(2),
             settings: settings.clone(),
             genesis: EventLifecycleLedger::expected_genesis_head(config, digest(2))?,
+            continuation: None,
         };
         write_control(
             &root,

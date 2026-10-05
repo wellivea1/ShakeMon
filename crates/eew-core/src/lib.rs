@@ -287,11 +287,12 @@ pub use event_lifecycle::{
     EventReplacementKind, LifecycleEventId, MAX_EVENT_LIFECYCLE_CHECKPOINT_BYTES,
 };
 pub use event_lifecycle_ledger::{
-    EVENT_LIFECYCLE_LEDGER_SCHEMA, EventLifecycleCommitReceipt, EventLifecycleLedger,
+    EVENT_LIFECYCLE_CONTINUATION_SCHEMA, EVENT_LIFECYCLE_LEDGER_SCHEMA,
+    EventLifecycleCommitReceipt, EventLifecycleContinuationPlan, EventLifecycleLedger,
     EventLifecycleLedgerClient, EventLifecycleLedgerConfig, EventLifecycleLedgerError,
     EventLifecycleLedgerFlushBoundary, EventLifecycleLedgerHead, EventLifecycleLedgerLimits,
     EventLifecycleLedgerSnapshot, EventLifecycleLedgerWorker, EventLifecycleProducer,
-    MAX_EVENT_LIFECYCLE_COMMIT_BYTES,
+    MAX_EVENT_LIFECYCLE_COMMIT_BYTES, MAX_EVENT_LIFECYCLE_JOURNALS,
 };
 pub use fixture::{
     FixtureCaptureResult, FixtureVerificationResult, build_fixture_record, run_fixture_capture,

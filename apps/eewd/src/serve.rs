@@ -56,6 +56,7 @@ pub async fn run(
     service_instance_id: Option<String>,
     site_registry_path: Option<PathBuf>,
     lifecycle_root: Option<PathBuf>,
+    lifecycle_predecessors: Vec<PathBuf>,
 ) -> Result<()> {
     let service_instance_id = service_instance_id.unwrap_or_else(|| runtime_identity("service"));
     let stream_epoch = runtime_identity("epoch");
@@ -87,12 +88,13 @@ pub async fn run(
                     settings.max_storage_bytes,
                 ))?;
                 settings.producer.configuration_sha256 = content_hash(&policy);
-                eew_backend::lifecycle::BackendLifecycle::open_or_create(
+                eew_backend::lifecycle::BackendLifecycle::open_or_create_with_predecessors(
                     root,
                     settings,
                     authority,
                     epoch,
                     std::sync::Arc::new(eew_core::SystemClock::new()),
+                    &lifecycle_predecessors,
                 )
                 .map_err(Into::into)
             },

@@ -105,7 +105,17 @@ fn inspect(
     registration: ContentHash,
     anchor: EventLifecycleLedgerHead,
 ) -> Result<Output, Box<dyn Error>> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_eewctl"))
+    inspect_with_predecessors(root, registration, anchor, &[])
+}
+
+fn inspect_with_predecessors(
+    root: &Path,
+    registration: ContentHash,
+    anchor: EventLifecycleLedgerHead,
+    predecessors: &[PathBuf],
+) -> Result<Output, Box<dyn Error>> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eewctl"));
+    command
         .current_dir(root.parent().ok_or("parent")?)
         .args([
             "--config",
@@ -123,8 +133,97 @@ fn inspect(
             &anchor.sequence.to_string(),
             "--acknowledged-commit-sha256",
             &anchor.commit_sha256.to_hex(),
-        ])
-        .output()?)
+        ]);
+    for predecessor in predecessors {
+        command.arg("--predecessor-root").arg(predecessor);
+    }
+    Ok(command.output()?)
+}
+
+#[tokio::test]
+async fn cli_continues_full_or_unacknowledged_history_and_requires_retained_roots()
+-> Result<(), Box<dyn Error>> {
+    for lost_ack in [false, true] {
+        let fixture = full_fixture().await?;
+        let anchor = if lost_ack {
+            fs::remove_file(fixture.root().join("ack-0002.json"))?;
+            fixture.before
+        } else {
+            fixture.head
+        };
+        let original = retained(&fixture.root())?;
+        let destination = fixture.temp.path().join("successor");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_eewctl"));
+        command
+            .args(["--json", "lifecycle", "continue", "--root"])
+            .arg(fixture.root())
+            .args([
+                "--registration-sha256",
+                &fixture.registration.to_hex(),
+                "--acknowledged-sequence",
+                &anchor.sequence.to_string(),
+                "--acknowledged-commit-sha256",
+                &anchor.commit_sha256.to_hex(),
+                "--software-sha256",
+                &digest(7).to_hex(),
+                "--configuration-sha256",
+                &digest(8).to_hex(),
+                "--destination",
+            ])
+            .arg(&destination);
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(result["schema_version"], "eewctl.lifecycle-continuation/1");
+        assert_eq!(
+            result["checkpoint_sha256"],
+            serde_json::to_value(fixture.checkpoint)?
+        );
+        assert_eq!(result["generation"], 1);
+        assert_eq!(result["source_closed_for_continuation"], true);
+        assert_eq!(result["clock_recovery_applied"], false);
+        assert_eq!(result["current_leases_evaluated"], false);
+        assert_eq!(result["warning_capability"], false);
+        assert_eq!(retained(&fixture.root())?, original);
+        let retry = command.output()?;
+        assert!(retry.status.success());
+        assert_eq!(retry.stdout, output.stdout);
+        let duplicate = fixture.temp.path().join("duplicate-identity");
+        let arguments = command.get_args().collect::<Vec<_>>();
+        let refused = Command::new(command.get_program())
+            .args(&arguments[..arguments.len() - 1])
+            .arg(&duplicate)
+            .output()?;
+        assert!(!refused.status.success());
+        assert!(!duplicate.exists());
+        let registration = serde_json::from_value(result["registration_sha256"].clone())?;
+        let head = serde_json::from_value(result["acknowledged_head"].clone())?;
+        assert!(!inspect(&destination, registration, head)?.status.success());
+        let inspected =
+            inspect_with_predecessors(&destination, registration, head, &[fixture.root()])?;
+        assert!(
+            inspected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let child: Value = serde_json::from_slice(&inspected.stdout)?;
+        assert_eq!(child["records_as_recorded"], result["records_as_recorded"]);
+        let source: Value = serde_json::from_slice(
+            &inspect(&fixture.root(), fixture.registration, anchor)?.stdout,
+        )?;
+        assert_eq!(source["closed_for_continuation"], true);
+        assert_eq!(source["has_unacknowledged_tail"], lost_ack);
+        assert_eq!(
+            source["successor_registration_sha256"],
+            result["registration_sha256"]
+        );
+        assert_eq!(retained(&fixture.root())?, original);
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -73,7 +73,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Inspect stopped lifecycle storage against independently retained anchors.
+    /// Inspect or explicitly continue stopped lifecycle storage from retained anchors.
     Lifecycle {
         #[command(subcommand)]
         command: LifecycleCommand,
@@ -111,18 +111,41 @@ enum Command {
 enum LifecycleCommand {
     /// Verify recorded state without clock recovery, acknowledgement or writes.
     Inspect {
-        #[arg(long)]
-        root: PathBuf,
-        /// Registration hash retained outside the inspected root.
-        #[arg(long)]
-        registration_sha256: String,
-        /// Sequence of an acknowledged head retained outside the inspected root.
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        acknowledged_sequence: u64,
-        /// Commit hash of that independently retained acknowledged head.
-        #[arg(long)]
-        acknowledged_commit_sha256: String,
+        #[command(flatten)]
+        source: LifecycleSource,
     },
+    /// Seal a verified stopped journal and preserve its exact state in a successor.
+    Continue {
+        #[command(flatten)]
+        source: LifecycleSource,
+        /// New root, or the exact registered destination of an interrupted handoff.
+        #[arg(long)]
+        destination: PathBuf,
+        /// Caller-declared software identity for the successor genesis.
+        #[arg(long)]
+        software_sha256: String,
+        /// Caller-declared configuration identity for the successor genesis.
+        #[arg(long)]
+        configuration_sha256: String,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+struct LifecycleSource {
+    #[arg(long)]
+    root: PathBuf,
+    /// Registration hash retained outside the inspected root.
+    #[arg(long)]
+    registration_sha256: String,
+    /// Sequence of an acknowledged head retained outside the inspected root.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    acknowledged_sequence: u64,
+    /// Commit hash of that independently retained acknowledged head.
+    #[arg(long)]
+    acknowledged_commit_sha256: String,
+    /// Retained predecessor roots, repeated in oldest-to-newest order (at most seven).
+    #[arg(long)]
+    predecessor_root: Vec<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -569,22 +592,17 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
         Command::Lifecycle {
-            command:
-                LifecycleCommand::Inspect {
-                    root,
-                    registration_sha256,
-                    acknowledged_sequence,
-                    acknowledged_commit_sha256,
-                },
+            command: LifecycleCommand::Inspect { source },
         } => {
             let anchor = eew_core::EventLifecycleLedgerHead {
-                sequence: *acknowledged_sequence,
-                commit_sha256: ContentHash::from_hex(acknowledged_commit_sha256)?,
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
             };
-            let snapshot = BackendLifecycle::read_snapshot(
-                root,
-                ContentHash::from_hex(registration_sha256)?,
+            let snapshot = BackendLifecycle::read_snapshot_with_predecessors(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
                 anchor,
+                &source.predecessor_root,
             )?;
             let checkpoint = snapshot.ledger().owner().checkpoint_bytes()?;
             let records = snapshot.ledger().owner().records().collect::<Vec<_>>();
@@ -602,6 +620,10 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(&checkpoint).into()),
                 "stored_ledger_bytes": snapshot.ledger().stored_bytes(),
                 "uncommitted_temporaries": snapshot.ledger().uncommitted_temporaries(),
+                "generation": snapshot.ledger().generation(),
+                "closed_for_continuation": snapshot.ledger().closed_for_continuation(),
+                "successor_head": snapshot.ledger().successor_head(),
+                "successor_registration_sha256": snapshot.ledger().successor_registration_sha256(),
                 "records_as_recorded": records,
                 "clock_recovery_applied": false,
                 "current_leases_evaluated": false,
@@ -616,6 +638,65 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     snapshot.acknowledged_head().sequence,
                     records.len(),
                     snapshot.has_unacknowledged_tail(),
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
+        Command::Lifecycle {
+            command:
+                LifecycleCommand::Continue {
+                    source,
+                    destination,
+                    software_sha256,
+                    configuration_sha256,
+                },
+        } => {
+            let anchor = eew_core::EventLifecycleLedgerHead {
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
+            };
+            let producer = eew_core::EventLifecycleProducer {
+                software_sha256: ContentHash::from_hex(software_sha256)?,
+                configuration_sha256: ContentHash::from_hex(configuration_sha256)?,
+            };
+            let snapshot = BackendLifecycle::continue_registered(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
+                anchor,
+                &source.predecessor_root,
+                destination,
+                producer,
+            )?;
+            let output = serde_json::json!({
+                "schema_version": "eewctl.lifecycle-continuation/1",
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_continuation",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": snapshot.authority_sha256(),
+                "evidence_class": snapshot.evidence_class(),
+                "caller_declared_producer": producer,
+                "source_registration_sha256": ContentHash::from_hex(&source.registration_sha256)?,
+                "source_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "generation": snapshot.ledger().generation(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(snapshot.ledger().owner().checkpoint_bytes()?).into()),
+                "source_closed_for_continuation": true,
+                "records_as_recorded": snapshot.ledger().owner().records().collect::<Vec<_>>(),
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "read_only": false,
+                "warning_capability": false,
+                "qualification": "retain successor registration/head anchors independently; writer startup requires the retained predecessor chain and clock recovery; no power-loss qualification",
+            });
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; verified lifecycle continuation generation {}; successor registration {}; acknowledged head {}:{}; retain these anchors independently; recorded leases unevaluated",
+                    snapshot.ledger().generation(),
+                    snapshot.registration_sha256().to_hex(),
+                    snapshot.acknowledged_head().sequence,
+                    snapshot.acknowledged_head().commit_sha256.to_hex()
                 )
             })?;
             Ok(CommandStatus::Success)

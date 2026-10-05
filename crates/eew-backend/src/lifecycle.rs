@@ -22,10 +22,12 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+mod continuation;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub const BACKEND_LIFECYCLE_REGISTRATION_SCHEMA: &str = "eew.backend-lifecycle.registration/1";
+pub const BACKEND_LIFECYCLE_CONTINUATION_SCHEMA: &str = "eew.backend-lifecycle.registration/2";
 const ACK_SCHEMA: &str = "eew.backend-lifecycle.acknowledgement/1";
 const MAX_CONTROL_BYTES: u64 = 16_384;
 
@@ -71,6 +73,8 @@ struct Registration {
     genesis_epoch_sha256: ContentHash,
     settings: BackendLifecycleSettings,
     genesis: EventLifecycleLedgerHead,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<continuation::Predecessor>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -150,14 +154,29 @@ fn read_registration(root: &Path) -> Result<Registration, BackendLifecycleError>
         serde_json::from_slice(&bytes).map_err(|_| BackendLifecycleError::InvalidControl)?;
     if serde_json::to_vec(&registration).map_err(|_| BackendLifecycleError::InvalidControl)?
         != bytes
-        || registration.schema_version != BACKEND_LIFECYCLE_REGISTRATION_SCHEMA
-        || registration.genesis
-            != EventLifecycleLedger::expected_genesis_head(
-                registration
+        || match (
+            &registration.continuation,
+            registration.schema_version.as_str(),
+        ) {
+            (None, BACKEND_LIFECYCLE_REGISTRATION_SCHEMA) => {
+                registration.genesis
+                    != EventLifecycleLedger::expected_genesis_head(
+                        registration
+                            .settings
+                            .config(registration.authority_sha256)?,
+                        registration.genesis_epoch_sha256,
+                    )?
+            }
+            (Some(previous), BACKEND_LIFECYCLE_CONTINUATION_SCHEMA) => {
+                let _bounded = registration
                     .settings
-                    .config(registration.authority_sha256)?,
-                registration.genesis_epoch_sha256,
-            )?
+                    .config(registration.authority_sha256)?;
+                registration.genesis.sequence != 1
+                    || previous.generation == 0
+                    || previous.generation >= eew_core::MAX_EVENT_LIFECYCLE_JOURNALS
+            }
+            _ => true,
+        }
     {
         return Err(BackendLifecycleError::InvalidControl);
     }
@@ -250,6 +269,8 @@ pub struct BackendLifecycleSnapshot {
     authority_sha256: ContentHash,
     evidence_class: EvidenceClass,
     acknowledged_head: EventLifecycleLedgerHead,
+    root: PathBuf,
+    registration: Registration,
 }
 
 impl BackendLifecycleSnapshot {
@@ -361,39 +382,7 @@ impl BackendLifecycle {
         registration_sha256: ContentHash,
         acknowledged_head: EventLifecycleLedgerHead,
     ) -> Result<BackendLifecycleSnapshot, BackendLifecycleError> {
-        let root = root.into();
-        let root = resolve_root(&root)?;
-        let registration = read_registration(&root)?;
-        let (store, heads) = read_anchors(&root, &registration, Some(acknowledged_head))?;
-        if store.registration_sha256 != registration_sha256 {
-            return Err(BackendLifecycleError::InvalidControl);
-        }
-        let ledger = EventLifecycleLedger::read_snapshot(
-            root.join("ledger"),
-            registration
-                .settings
-                .config(registration.authority_sha256)?,
-            store.head,
-        )?;
-        check_acknowledgements(&ledger, &heads)?;
-        // Retain the ledger lock while rechecking the controls: an overlapping
-        // writer may have completed between the initial scan and lock acquisition.
-        let (checked, checked_heads) = read_anchors(&root, &registration, Some(acknowledged_head))?;
-        if control_hash(&read_control(&root.join("registration.json"))?) != registration_sha256
-            || checked.ordinal != store.ordinal
-            || checked.head != store.head
-            || checked.last_ack_sha256 != store.last_ack_sha256
-            || checked_heads != heads
-        {
-            return Err(BackendLifecycleError::InvalidControl);
-        }
-        Ok(BackendLifecycleSnapshot {
-            ledger,
-            registration_sha256,
-            authority_sha256: registration.authority_sha256,
-            evidence_class: registration.settings.evidence_class,
-            acknowledged_head: store.head,
-        })
+        Self::read_snapshot_with_predecessors(root, registration_sha256, acknowledged_head, &[])
     }
 
     /// Blocking initialization; call on a storage thread before attaching it.
@@ -405,6 +394,24 @@ impl BackendLifecycle {
         bootstrap_authority: ContentHash,
         clock_epoch: ContentHash,
         clock: Arc<dyn Clock>,
+    ) -> Result<Self, BackendLifecycleError> {
+        Self::open_or_create_with_predecessors(
+            root,
+            settings,
+            bootstrap_authority,
+            clock_epoch,
+            clock,
+            &[],
+        )
+    }
+
+    pub fn open_or_create_with_predecessors(
+        root: impl Into<PathBuf>,
+        settings: BackendLifecycleSettings,
+        bootstrap_authority: ContentHash,
+        clock_epoch: ContentHash,
+        clock: Arc<dyn Clock>,
+        predecessors: &[PathBuf],
     ) -> Result<Self, BackendLifecycleError> {
         let mut root = root.into();
         let bootstrap_config = settings.config(bootstrap_authority)?;
@@ -418,6 +425,9 @@ impl BackendLifecycle {
             }
             registration
         } else {
+            if !predecessors.is_empty() {
+                return Err(EventLifecycleLedgerError::PredecessorRequired.into());
+            }
             let registration = Registration {
                 schema_version: BACKEND_LIFECYCLE_REGISTRATION_SCHEMA.to_owned(),
                 authority_sha256: bootstrap_authority,
@@ -427,6 +437,7 @@ impl BackendLifecycle {
                     bootstrap_config,
                     clock_epoch,
                 )?,
+                continuation: None,
             };
             fs::create_dir(&root)
                 .map_err(|source| storage_io("create lifecycle control root", source))?;
@@ -438,29 +449,13 @@ impl BackendLifecycle {
             )?;
             registration
         };
-        let (mut store, acknowledged_heads) = read_anchors(&root, &registration, None)?;
-        let config = settings.config(registration.authority_sha256)?;
-        let ledger_root = root.join("ledger");
-        if !ledger_root
-            .join("commit-00000000000000000001.json")
-            .exists()
-        {
-            if store.head != registration.genesis {
-                return Err(BackendLifecycleError::InvalidControl);
-            }
-            let ledger = EventLifecycleLedger::finish_registered_creation(
-                &ledger_root,
-                registration
-                    .settings
-                    .config(registration.authority_sha256)?,
-                registration.genesis_epoch_sha256,
-                registration.genesis,
-            )?;
-            drop(ledger);
-        }
-        let snapshot = EventLifecycleLedger::read_snapshot(&ledger_root, config, store.head)?;
-        check_acknowledgements(&snapshot, &acknowledged_heads)?;
-        let (ledger, _) = snapshot.into_writer(clock_epoch, clock.as_ref())?;
+        let (mut store, _) = read_anchors(&root, &registration, None)?;
+        let (ancestors, snapshot) =
+            continuation::load_for_startup(&root, &registration, predecessors)?;
+        let (ledger, _) = snapshot
+            .with_producer(settings.producer)
+            .into_writer(clock_epoch, clock.as_ref())?;
+        drop(ancestors);
         let head = ledger.head().ok_or(BackendLifecycleError::InvalidControl)?;
         store.acknowledge(head)?;
         let records = ledger

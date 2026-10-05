@@ -68,6 +68,9 @@ struct Cli {
     /// Does not enable association, source solutions or warnings.
     #[arg(long, requires = "serve")]
     lifecycle_root: Option<PathBuf>,
+    /// Retained predecessor roots in oldest-to-newest order for a continued journal.
+    #[arg(long, requires = "lifecycle_root")]
+    lifecycle_predecessor_root: Vec<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -140,6 +143,7 @@ async fn run(cli: Cli) -> Result<()> {
             cli.service_instance_id.clone(),
             cli.site_registry.clone(),
             cli.lifecycle_root.clone(),
+            cli.lifecycle_predecessor_root.clone(),
         )
         .await;
     }
