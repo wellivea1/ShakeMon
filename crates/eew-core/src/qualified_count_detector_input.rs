@@ -1679,6 +1679,15 @@ mod tests {
         samples: &[i32],
         chunk_size: usize,
     ) -> Result<Vec<Arc<crate::NormalizedWaveformRecord>>, Box<dyn Error>> {
+        authored_records_scoped(station, samples, chunk_size, false)
+    }
+
+    fn authored_records_scoped(
+        station: &str,
+        samples: &[i32],
+        chunk_size: usize,
+        development: bool,
+    ) -> Result<Vec<Arc<crate::NormalizedWaveformRecord>>, Box<dyn Error>> {
         use miniseed_rs::{ByteOrder, EncodingFormat, MseedRecord, NanoTime, Samples, encode};
         let metadata = snapshot_for_station(2.0, "M/S", "anchor", station)?;
         let mut records = Vec::new();
@@ -1704,7 +1713,7 @@ mod tests {
             let mut bytes = encode(&record)?;
             assert_eq!(bytes.len(), 512);
             assert_eq!(&bytes[56..58], &1001_u16.to_be_bytes());
-            bytes[61] = 93;
+            bytes[61] = if development { 97 } else { 93 };
             bytes[62] = 70;
             bytes[63] = u8::try_from(
                 bytes[64..]
@@ -1715,7 +1724,11 @@ mod tests {
             let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
             assert_eq!(
                 admitted.normalized_header_profile_sha256().to_hex(),
-                EXP0018_QUALIFIED_PROFILE_6B91
+                if development {
+                    QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97
+                } else {
+                    EXP0018_QUALIFIED_PROFILE_6B91
+                }
             );
             assert!(
                 QUALIFIED_FRAME_COUNTS.contains(&bytes[63]),
@@ -1743,8 +1756,15 @@ mod tests {
     fn anchored_windows(
         windows: Vec<AssembledComponentWindow>,
     ) -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
+        anchored_windows_scoped(windows, anchored_config()?)
+    }
+
+    fn anchored_windows_scoped(
+        windows: Vec<AssembledComponentWindow>,
+        config: QualifiedCountDetectorInputConfig,
+    ) -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
-        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(anchored_config()?);
+        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
         let clock = anchor_clock()?;
         let mut result = Vec::new();
         for window in windows {
@@ -1757,13 +1777,17 @@ mod tests {
     fn anchored_trace(
         frames: &[QualifiedCountDetectorInputFrame],
     ) -> BTreeMap<String, Vec<(i64, u64, bool)>> {
+        anchored_trace_scoped(frames, QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY)
+    }
+
+    fn anchored_trace_scoped(
+        frames: &[QualifiedCountDetectorInputFrame],
+        pipeline_identity: &str,
+    ) -> BTreeMap<String, Vec<(i64, u64, bool)>> {
         let mut traces = BTreeMap::<String, Vec<(i64, u64, bool)>>::new();
         for frame in frames {
             let summary = frame.summary();
-            assert_eq!(
-                summary.pipeline_identity,
-                QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY
-            );
+            assert_eq!(summary.pipeline_identity, pipeline_identity);
             assert_eq!(
                 summary.schema_version,
                 "eew.qualified-count-detector-input-frame.summary/2"
@@ -1918,6 +1942,77 @@ mod tests {
     }
 
     #[test]
+    fn development_profile97_packetization_prefix_and_station_order_invariants()
+    -> Result<(), Box<dyn Error>> {
+        let samples = onset_samples();
+        let config = anchored_config()?.with_development_profile97();
+        let collect =
+            |records: &[Arc<crate::NormalizedWaveformRecord>]| -> Result<_, Box<dyn Error>> {
+                Ok(anchored_trace_scoped(
+                    &anchored_windows_scoped(assembled(records)?, config)?,
+                    config.pipeline_identity(),
+                ))
+            };
+        let baseline = collect(&authored_records_scoped("DIF16", &samples, 560, true)?)?;
+        assert!(
+            baseline
+                .values()
+                .flatten()
+                .any(|(_, bits, valid)| *valid && f64::from_bits(*bits).abs() > 1.0)
+        );
+        for chunk in [70, 140, 560] {
+            for offset in [0, -5_000, i32::MIN + 32, i32::MAX - 32] {
+                let shifted = samples
+                    .iter()
+                    .map(|value| value.checked_add(offset).ok_or("offset overflow"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(
+                    collect(&authored_records_scoped("DIF16", &shifted, chunk, true)?)?,
+                    baseline
+                );
+            }
+        }
+        let prefix = collect(&authored_records_scoped(
+            "DIF16",
+            &samples[..1120],
+            560,
+            true,
+        )?)?;
+        for (source, values) in prefix {
+            assert_eq!(values, baseline[&source][..values.len()]);
+        }
+        let first = authored_records_scoped("DIF16", &samples, 140, true)?;
+        let second_samples = samples
+            .iter()
+            .map(|value| 100_000 - value * 2)
+            .collect::<Vec<_>>();
+        let second = authored_records_scoped("DIF17", &second_samples, 140, true)?;
+        let mut expected = collect(&first)?;
+        expected.extend(collect(&second)?);
+        let interleaved = first
+            .iter()
+            .zip(&second)
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(collect(&interleaved)?, expected);
+        let mut windows = assembled(&interleaved)?;
+        windows.sort_by_key(|window| {
+            (
+                window.channels()[0].canonical_source().to_owned(),
+                window.summary().record_start_utc.unix_nanos(),
+            )
+        });
+        assert_eq!(
+            anchored_trace_scoped(
+                &anchored_windows_scoped(windows, config)?,
+                config.pipeline_identity()
+            ),
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
     fn anchored_gap_profile_and_metadata_boundaries_replace_the_anchor()
     -> Result<(), Box<dyn Error>> {
         let metadata = snapshot(2.0, "M/S", "anchor-reset")?;
@@ -1980,6 +2075,18 @@ mod tests {
     #[test]
     fn anchored_explicit_and_cold_restart_agree_and_late_failure_is_atomic()
     -> Result<(), Box<dyn Error>> {
+        for development in [false, true] {
+            check_anchored_restart_atomicity(development)?;
+        }
+        Ok(())
+    }
+
+    fn check_anchored_restart_atomicity(development: bool) -> Result<(), Box<dyn Error>> {
+        let config = if development {
+            anchored_config()?.with_development_profile97()
+        } else {
+            anchored_config()?
+        };
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct FailsAtCompletion {
             calls: AtomicUsize,
@@ -1994,14 +2101,19 @@ mod tests {
                 }
             }
         }
-        let windows = assembled(&authored_records("DIF16", &onset_samples(), 560)?)?;
+        let windows = assembled(&authored_records_scoped(
+            "DIF16",
+            &onset_samples(),
+            560,
+            development,
+        )?)?;
         assert!(windows.len() > 4);
         let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
         let assessed = windows
             .iter()
             .map(|window| health.assess_window(window))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(anchored_config()?);
+        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
         let clock = anchor_clock()?;
         for index in 0..2 {
             analyzer.process_window(&windows[index], &assessed[index], &clock)?;
@@ -2011,9 +2123,12 @@ mod tests {
             1
         );
         let explicit = analyzer.process_window(&windows[2], &assessed[2], &clock)?;
-        let mut cold = QualifiedCountDetectorInputAnalyzer::new(anchored_config()?);
+        let mut cold = QualifiedCountDetectorInputAnalyzer::new(config);
         let restarted = cold.process_window(&windows[2], &assessed[2], &clock)?;
-        assert_eq!(anchored_trace(&explicit), anchored_trace(&restarted));
+        assert_eq!(
+            anchored_trace_scoped(&explicit, config.pipeline_identity()),
+            anchored_trace_scoped(&restarted, config.pipeline_identity())
+        );
         assert!(matches!(
             explicit[0].summary().continuity,
             QualifiedCountContinuity::Reset { .. }

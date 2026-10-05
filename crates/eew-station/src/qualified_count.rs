@@ -33,6 +33,8 @@ pub const QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/exp0018-qualified-count-frame-to-candidate/1";
 pub const QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/qualified-count-frame-to-candidate/2";
+pub const QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/3";
 
 /// Caller-owned resource configuration. Scientific detector configuration is
 /// still supplied by the detector factory and carries its own identity and
@@ -42,6 +44,8 @@ pub struct QualifiedCountStationProcessorConfig {
     max_tracked_streams: usize,
     #[serde(skip_serializing_if = "QualifiedCountInitialization::is_zero_state")]
     initialization: QualifiedCountInitialization,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    development_profile97: bool,
 }
 
 impl QualifiedCountStationProcessorConfig {
@@ -55,6 +59,7 @@ impl QualifiedCountStationProcessorConfig {
         Ok(Self {
             max_tracked_streams,
             initialization: QualifiedCountInitialization::ZeroState,
+            development_profile97: false,
         })
     }
 
@@ -67,8 +72,26 @@ impl QualifiedCountStationProcessorConfig {
         self
     }
 
+    /// Requires frames from the explicit profile-97 development count scope.
+    /// Detector thresholds remain caller-supplied and may stay unselected.
+    #[must_use]
+    pub const fn with_development_profile97(mut self) -> Self {
+        self.development_profile97 = true;
+        self
+    }
+
+    const fn input_pipeline_identity(self) -> &'static str {
+        if self.development_profile97 {
+            eew_core::QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+        } else {
+            self.initialization.pipeline_identity()
+        }
+    }
+
     const fn processor_identity(self) -> &'static str {
-        if self.initialization.is_zero_state() {
+        if self.development_profile97 {
+            QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY
+        } else if self.initialization.is_zero_state() {
             QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY
         } else {
             QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY
@@ -291,7 +314,7 @@ where
         bump(&mut self.counters.frames_observed)?;
         let mut outcome = QualifiedCountFrameOutcome::default();
         let summary = frame.summary();
-        if summary.pipeline_identity != self.config.initialization.pipeline_identity() {
+        if summary.pipeline_identity != self.config.input_pipeline_identity() {
             return Err(QualifiedCountStationError::ContradictoryFrame);
         }
 
