@@ -17,6 +17,30 @@ DO NOT USE FOR PROTECTIVE ACTION
 
 ## Qualified-count production/reference composition
 
+The Rust `event-rich-qualified-count-candidate-development` command emits
+version 2 observation ranges for each unselected method: operational state,
+post-observation characteristic availability and noise updates. Version 1 results
+remain readable by the offline join with detector readiness marked unrecorded.
+
+Join hash-bound annual catalog/phase metadata to the actual observation ledger:
+
+```text
+uv run --offline --locked --all-extras python -m eew_reference.primary_development_join \
+  --pilot-result /private/pilot/result.json --pilot-sha256 <sha256> \
+  --phase-bindings /private/phase-bindings.json --phase-bindings-sha256 <sha256> \
+  --output /private/new-join.json
+```
+
+The development binding identifies catalog and phase files plus their original
+retrieval receipts and hashes. Exact network/station/location/channel identity
+is required. Blank `--` locations retain their original form and normalize only
+for joining. Phase timestamps use their own STP header origin and exact decimal
+offset; catalog origin differences remain visible. Provider quality, onset,
+polarity, original rows and unknown analyst/uncertainty fields are retained.
+Nominal references are joined to sample intervals and recorded detector states.
+Missing references and unreviewed candidates stay explicit; this tool performs
+no phase picking, matching, false-pick classification or protected evaluation.
+
 Run the authored waveform/StationXML fixture through the actual Rust exporter
 and independent Python evaluator from this package directory:
 
@@ -326,10 +350,10 @@ uv run --offline --locked --all-extras pytest -m "not requires_fdsn_stationxml_x
 ```
 
 From the repository root, `cargo xtask python` runs that same network-free gate,
-and `cargo xtask ci` includes it. The self-contained suite has 281 tests and
-zero skipped tests. To run the separate exact-schema gate, set
+and `cargo xtask ci` includes it. The self-contained suite excludes the separate
+exact-schema test. To run that gate, set
 `EEW_FDSN_STATIONXML_1_2_XSD` to the absolute path of the exact FDSN
-StationXML 1.2 XSD and run all 282 tests:
+StationXML 1.2 XSD and run all tests:
 
 ```bash
 uv run --offline --locked --all-extras pytest

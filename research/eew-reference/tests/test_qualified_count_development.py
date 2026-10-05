@@ -233,7 +233,7 @@ def test_candidate_development_keeps_health_native_owners_and_unselected_methods
     result_path = output / "result.json"
     result_hash = _sha(result_path)
     result = json.loads(result_path.read_bytes())
-    assert result["schema_version"] == "eew.qualified-count-candidate-development/1"
+    assert result["schema_version"] == "eew.qualified-count-candidate-development/2"
     assert (
         result["input_pipeline_identity"] == "eew-core/qualified-count-detector-input/3"
     )
@@ -312,6 +312,35 @@ def test_candidate_development_keeps_health_native_owners_and_unselected_methods
                     candidate["first_crossing_unix_nanos"]
                     <= candidate["latest_sample_used_unix_nanos"]
                 )
+        for method_index, method in enumerate(stream["methods"]):
+            warmup = 0
+            updates = 0
+            for frame in frames:
+                ranges = frame["detector_observations"][method_index]
+                offered: set[int] = set()
+                for spans in ranges["phases"].values():
+                    for first, end in spans:
+                        indices = set(range(first, end))
+                        assert not offered.intersection(indices)
+                        offered.update(indices)
+                valid_from = frame["validity"]["valid_from_sample_index"]
+                expected_indices = (
+                    set(range(valid_from, frame["sample_count"]))
+                    if valid_from is not None and frame["eligibility"] != "excluded"
+                    else set()
+                )
+                assert offered == expected_indices
+                warmup += sum(
+                    end - first for first, end in ranges["phases"].get("warmup", [])
+                )
+                updates += sum(end - first for first, end in ranges["noise_updates"])
+                assert all(
+                    index in offered
+                    for first, end in ranges["characteristic_unavailable"]
+                    for index in range(first, end)
+                )
+            assert warmup == method["noise_warmup_samples"]
+            assert updates == method["noise_updates"]
     refused = subprocess.run(
         command, cwd=REPOSITORY_ROOT, capture_output=True, text=True, timeout=120
     )

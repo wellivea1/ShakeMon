@@ -62,6 +62,41 @@ struct OwnerSpan {
     source: QualifiedCountSourceOwnership,
 }
 
+#[derive(Default, Serialize)]
+struct ObservationRanges {
+    phases: BTreeMap<&'static str, Vec<[usize; 2]>>,
+    characteristic_unavailable: Vec<[usize; 2]>,
+    noise_updates: Vec<[usize; 2]>,
+}
+
+impl ObservationRanges {
+    fn record(&mut self, index: usize, phase: Phase, available: bool, noise_updated: bool) {
+        let name = match phase {
+            Phase::Warmup => "warmup",
+            Phase::Quiet => "quiet",
+            Phase::Triggered => "triggered",
+            Phase::Debounce => "debounce",
+        };
+        append_index(self.phases.entry(name).or_default(), index);
+        if !available {
+            append_index(&mut self.characteristic_unavailable, index);
+        }
+        if noise_updated {
+            append_index(&mut self.noise_updates, index);
+        }
+    }
+}
+
+fn append_index(ranges: &mut Vec<[usize; 2]>, index: usize) {
+    if let Some(last) = ranges.last_mut()
+        && last[1] == index
+    {
+        last[1] = index + 1;
+    } else {
+        ranges.push([index, index + 1]);
+    }
+}
+
 struct Stream {
     methods: [Method; 2],
     origin: Option<i64>,
@@ -162,6 +197,7 @@ impl Stream {
         let requested_count = u64::try_from(requested_end - requested_first)?;
         self.dsp_warmup_samples += u64::try_from(valid_from)?;
         let frame_ordinal = self.frames.len();
+        let mut observations = [ObservationRanges::default(), ObservationRanges::default()];
         self.frames.push(json!({
             "frame_ordinal": frame_ordinal,
             "interval_id": interval.interval_id,
@@ -175,6 +211,7 @@ impl Stream {
             "input_count_bits_sha256": summary.input_count_bits_sha256,
             "output_value_bits_sha256": summary.output_value_bits_sha256,
             "requested_valid_sample_count": requested_count,
+            "detector_observations": observations,
         }));
         if eligibility == Eligibility::Excluded {
             self.health_excluded_samples += u64::try_from(eligible_values.len())?;
@@ -224,8 +261,14 @@ impl Stream {
                 .checked_add(u64::try_from(offset)?)
                 .ok_or("index overflow")?;
             let requested = requested_first <= offset && offset < requested_end;
-            for method in &mut self.methods {
+            for (method, observation) in self.methods.iter_mut().zip(&mut observations) {
                 let step = method.detector.observe(*value, eligibility);
+                observation.record(
+                    valid_from + offset,
+                    step.phase,
+                    method.detector.characteristic_value().is_some(),
+                    step.noise_updated,
+                );
                 method.noise_updates += u64::from(step.noise_updated);
                 method.warmup_samples += u64::from(step.phase == Phase::Warmup);
                 method.requested_noise_updates += u64::from(requested && step.noise_updated);
@@ -267,6 +310,7 @@ impl Stream {
                 }
             }
         }
+        self.frames[frame_ordinal]["detector_observations"] = json!(observations);
         Ok(())
     }
 
@@ -404,7 +448,7 @@ pub(super) fn run(
         .map(|(source, stream)| stream.result().map(|result| (source, result)))
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let result = json!({
-        "schema_version": "eew.qualified-count-candidate-development/1",
+        "schema_version": "eew.qualified-count-candidate-development/2",
         "development_only": true, "registered_experiment_run": false,
         "evidence_class": EVIDENCE_CLASS,
         "configuration_sha256": configuration_sha256,
@@ -416,6 +460,7 @@ pub(super) fn run(
         "value_domain": "digital_counts", "native_sample_rate_hz": 100,
         "boundary_padding": "whole selected records; frame times retain actual bounds",
         "candidate_sample_time_boundary": "filtered detector inputs; upstream conditioning prehistory remains in input_bases",
+        "detector_observation_boundary": "post-observe phase and characteristic availability at each recorded sample; no future samples consumed",
         "clock_boundary": "sample headers; injected preprocessing clock; measured offline elapsed only",
         "offline_elapsed_nanos": started.elapsed().as_nanos(),
         "plan": plan, "upstream": upstream, "streams": streams,
@@ -462,5 +507,18 @@ mod tests {
         assert_eq!(requested_range(8_300_000, 8, &interval), (2, 5));
         assert_eq!(requested_range(8_300_000, 3, &interval), (2, 3));
         assert_eq!(requested_range(100_000_000, 8, &interval), (0, 0));
+    }
+
+    #[test]
+    fn observation_ranges_keep_disjoint_states_and_unavailable_scores() {
+        let mut ranges = ObservationRanges::default();
+        ranges.record(7, Phase::Warmup, false, true);
+        ranges.record(8, Phase::Warmup, false, false);
+        ranges.record(9, Phase::Quiet, true, true);
+        ranges.record(11, Phase::Quiet, false, false);
+        assert_eq!(ranges.phases["warmup"], [[7, 9]]);
+        assert_eq!(ranges.phases["quiet"], [[9, 10], [11, 12]]);
+        assert_eq!(ranges.characteristic_unavailable, [[7, 9], [11, 12]]);
+        assert_eq!(ranges.noise_updates, [[7, 8], [9, 10]]);
     }
 }
