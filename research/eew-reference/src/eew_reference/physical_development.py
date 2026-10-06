@@ -16,9 +16,13 @@ MAX_FRAMES = 16_384
 MAX_BASES = MAX_FRAMES * 3
 SCHEMAS = {
     f"eew.physical-detector-input-development-production/{generation}"
-    for generation in (1, 2, 3)
+    for generation in (1, 2, 3, 4)
 }
 COMPACT_SCHEMA = "eew.physical-detector-input-development-production/3"
+COMPACT_SCHEMAS = {
+    COMPACT_SCHEMA,
+    "eew.physical-detector-input-development-production/4",
+}
 
 
 class PhysicalDevelopmentError(ValueError):
@@ -81,7 +85,7 @@ def _validate(document: dict[str, Any]) -> None:
         raise PhysicalDevelopmentError("unsupported physical export generation")
     if len(_array(document.get("frames"), "frames")) > MAX_FRAMES:
         raise PhysicalDevelopmentError("physical frame count exceeds bound")
-    if document["schema_version"] == COMPACT_SCHEMA:
+    if document["schema_version"] in COMPACT_SCHEMAS:
         for name in ("corrected_bases", "resampled_bases"):
             if len(_object(document.get(name), name)) > MAX_BASES:
                 raise PhysicalDevelopmentError("physical basis count exceeds bound")
@@ -102,7 +106,7 @@ def expanded_frames(document: dict[str, Any]) -> Iterator[dict[str, Any]]:
     floating-point JSON to invent a different cross-language content identity.
     """
     _validate(document)
-    compact = document["schema_version"] == COMPACT_SCHEMA
+    compact = document["schema_version"] in COMPACT_SCHEMAS
     corrected = _object(document.get("corrected_bases", {}), "corrected bases")
     resampled = _object(document.get("resampled_bases", {}), "resampled bases")
 

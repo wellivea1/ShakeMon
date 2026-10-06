@@ -51,10 +51,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    MAX_RESULT_BYTES, NATIVE_SAMPLE_RATE_HZ, SAMPLE_FLOOR, StationStageOneSummary,
-    StreamRegistrationSummary, TARGET_SAMPLE_RATE_HZ, UnsignedDistribution, emit_result,
-    freeze_station_registry, normalize_relative_path, register_stream, sha256_hex,
-    summarize_stations_within, unsigned_distribution, validate_declared_phase,
+    CandidateSegmentProfile, MAX_RESULT_BYTES, NATIVE_SAMPLE_RATE_HZ, SAMPLE_FLOOR,
+    StationStageOneSummary, StreamRegistrationSummary, TARGET_SAMPLE_RATE_HZ, UnsignedDistribution,
+    emit_result, freeze_station_registry, normalize_relative_path, register_stream, sha256_hex,
+    summarize_stations_within_profile, unsigned_distribution, validate_declared_phase,
     write_result_to_path,
 };
 
@@ -898,12 +898,19 @@ fn execute_interval(
     if execution.summary().unregistered_records != 0 {
         return Err("registered interval replay emitted unregistered records".into());
     }
-    let stations = summarize_stations_within(
+    let stations = summarize_stations_within_profile(
         &execution,
         context
             .configuration
             .candidate_valid_sample_floor_per_station,
         Some((interval.start_unix_nanos, interval.end_exclusive_unix_nanos)),
+        if physical_development::identities(context.configuration)
+            == physical_development::CONFIGURATION_IDENTITIES_V4
+        {
+            CandidateSegmentProfile::AdmittedPrecisionContinuityV2
+        } else {
+            CandidateSegmentProfile::ExactReportedTimeV1
+        },
     )?;
     let expected_groups = context
         .selected_run
@@ -2607,6 +2614,7 @@ mod tests {
             physical_development::CONFIGURATION_IDENTITIES,
             physical_development::CONFIGURATION_IDENTITIES_V2,
             physical_development::CONFIGURATION_IDENTITIES_V3,
+            physical_development::CONFIGURATION_IDENTITIES_V4,
         ] {
             let fixture = synthetic_stage_two_fixture()?;
             let mut configuration: EventRichConfiguration =
@@ -2648,6 +2656,14 @@ mod tests {
             let bytes = fs::read(&output)?;
             let result: serde_json::Value = serde_json::from_slice(&bytes)?;
             assert_eq!(result["schema_version"], identity.2);
+            if identity == physical_development::CONFIGURATION_IDENTITIES_V4 {
+                assert_eq!(
+                    result["readiness_segment_profile"],
+                    "admitted_precision_continuity_v2"
+                );
+            } else {
+                assert!(result.get("readiness_segment_profile").is_none());
+            }
             if identity != physical_development::CONFIGURATION_IDENTITIES {
                 assert_eq!(result["response_correction_profile"], "complete_anchor_v4");
                 assert_eq!(

@@ -26,11 +26,18 @@ pub(super) const CONFIGURATION_IDENTITIES_V3: (&str, &str, &str) = (
     "eew-core/physical-detector-input-development/3",
     "eew.physical-detector-input-development-production/3",
 );
+pub(super) const CONFIGURATION_IDENTITIES_V4: (&str, &str, &str) = (
+    "eew.physical-detector-input-development-run-configuration/4",
+    "eew-core/physical-detector-input-development/4",
+    "eew.physical-detector-input-development-production/4",
+);
 
 pub(super) fn identities(
     configuration: &EventRichConfiguration,
 ) -> (&'static str, &'static str, &'static str) {
-    if configuration.schema_version == CONFIGURATION_IDENTITIES_V3.0 {
+    if configuration.schema_version == CONFIGURATION_IDENTITIES_V4.0 {
+        CONFIGURATION_IDENTITIES_V4
+    } else if configuration.schema_version == CONFIGURATION_IDENTITIES_V3.0 {
         CONFIGURATION_IDENTITIES_V3
     } else if configuration.schema_version == CONFIGURATION_IDENTITIES_V2.0 {
         CONFIGURATION_IDENTITIES_V2
@@ -46,6 +53,13 @@ const MAX_BASES: usize = MAX_FRAMES * 3;
 
 pub(super) fn uses_complete_anchor(configuration: &EventRichConfiguration) -> bool {
     identities(configuration) != CONFIGURATION_IDENTITIES
+}
+
+fn uses_compact_bases(configuration: &EventRichConfiguration) -> bool {
+    matches!(
+        identities(configuration),
+        CONFIGURATION_IDENTITIES_V3 | CONFIGURATION_IDENTITIES_V4
+    )
 }
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
@@ -128,7 +142,10 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         result["response_correction_profile"] =
             serde_json::to_value(eew_core::ResponseCorrectionProfile::CompleteAnchorV4)?;
     }
-    if identity == CONFIGURATION_IDENTITIES_V3 {
+    if identity == CONFIGURATION_IDENTITIES_V4 {
+        result["readiness_segment_profile"] = json!("admitted_precision_continuity_v2");
+    }
+    if uses_compact_bases(&configuration) {
         result["corrected_bases"] = serde_json::to_value(export.corrected_bases)?;
         result["resampled_bases"] = serde_json::to_value(export.resampled_bases)?;
         result["maximum_bases_per_stage"] = json!(MAX_BASES);
@@ -395,7 +412,7 @@ impl Values {
             "resampling":frame.resampling().summary(),"resampled_channels":resampled,
             "orientation":frame.orientation().summary(),"canonical":canonical});
         canonicalize_archive_sha256_fields(&mut value)?;
-        if identities(configuration) == CONFIGURATION_IDENTITIES_V3 {
+        if uses_compact_bases(configuration) {
             self.compact_frame(&mut value)?;
         }
         self.charge(&value)?;

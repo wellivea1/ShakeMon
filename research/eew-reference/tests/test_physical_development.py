@@ -94,15 +94,18 @@ def test_expansion_retains_values_basis_resets_and_signed_zero() -> None:
     assert document == before
 
 
-@pytest.mark.parametrize("generation", [1, 2, 3])
+@pytest.mark.parametrize("generation", [1, 2, 3, 4])
 def test_released_generations_and_unavailable_states_remain_readable(
     generation: int,
 ) -> None:
     compact, original = fixture()
     original["canonical"] = None
     original["resampled_channels"][0]["samples"] = None
-    if generation == 3:
+    if generation >= 3:
         document = compact
+        document["schema_version"] = (
+            f"eew.physical-detector-input-development-production/{generation}"
+        )
         document["frames"][0]["canonical"] = None
         document["frames"][0]["resampled_channels"][0]["samples"] = None
     else:
