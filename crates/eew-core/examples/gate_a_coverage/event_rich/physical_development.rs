@@ -87,6 +87,19 @@ fn uses_compact_bases(configuration: &EventRichConfiguration) -> bool {
 }
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    export_impl(arguments, false)
+}
+
+pub(super) fn export_with_station_check(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    export_impl(arguments, true)
+}
+
+fn export_impl(
+    arguments: impl Iterator<Item = String>,
+    check_station_input: bool,
+) -> Result<(), Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
     if !(7..=8).contains(&fields.len()) {
         return Err(concat!(
@@ -146,8 +159,15 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     let mut registrations = BTreeMap::new();
     let mut export = Values::default();
     let mut intervals = Vec::new();
+    let mut station_checks = Vec::new();
     for interval in &configuration.intervals {
         let execution = execute_interval(&context, interval, &mut registrations)?;
+        if check_station_input {
+            station_checks.push(super::physical_station_input::check(
+                &execution.frames,
+                &interval.interval_id,
+            )?);
+        }
         let first_frame = export.frames.len();
         for frame in &execution.frames {
             export.push(frame, interval, &configuration)?;
@@ -188,6 +208,17 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         );
     }
     canonicalize_archive_sha256_fields(&mut result)?;
+    if check_station_input {
+        result = json!({
+            "schema_version":"eew.physical-station-input-development-check/1",
+            "physical_export":result,"station_input_checks":station_checks,
+            "consumer_identity":eew_station::STATION_PROCESSOR_IDENTITY,
+            "probe_semantics":"record exact detector input bits; emit no candidates or picks",
+            "development_only":true,"pass":true,"human_review":false,
+            "network_access":false,"protected_access":false,"warning_capability":false,
+            "scientific_qualification":false
+        });
+    }
     let mut bytes = serde_json::to_vec(&result)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_BYTES {

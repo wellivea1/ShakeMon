@@ -15,6 +15,8 @@ mod observed_profile_inventory;
 mod observed_profile_qualified_reference;
 #[path = "event_rich/physical_development.rs"]
 mod physical_development;
+#[path = "event_rich/physical_station_input.rs"]
+mod physical_station_input;
 #[path = "event_rich/public_typed_fixture.rs"]
 mod public_typed_fixture;
 #[path = "event_rich/qualified_admitted_reference.rs"]
@@ -196,6 +198,12 @@ pub(super) fn export_physical_development(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     physical_development::export(arguments)
+}
+
+pub(super) fn check_physical_station_input(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    physical_development::export_with_station_check(arguments)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -2638,6 +2646,29 @@ mod tests {
     fn check_physical_development_export(
         identity: (&str, &str, &str),
     ) -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(identity, false)
+    }
+
+    #[test]
+    fn physical_station_consumer_check_preserves_export_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V5,
+            true,
+        )
+    }
+
+    fn check_physical_development_export_mode(
+        identity: (&str, &str, &str),
+        check_station: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let run_export = |arguments: std::vec::IntoIter<String>| {
+            if check_station {
+                physical_development::export_with_station_check(arguments)
+            } else {
+                physical_development::export(arguments)
+            }
+        };
         {
             let fixture = synthetic_stage_two_fixture()?;
             let mut configuration: EventRichConfiguration =
@@ -2675,9 +2706,39 @@ mod tests {
                 sha256_hex(&request_bytes),
                 output.display().to_string(),
             ];
-            physical_development::export(arguments.clone().into_iter())?;
+            run_export(arguments.clone().into_iter())?;
             let bytes = fs::read(&output)?;
-            let result: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let mut result: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if check_station {
+                assert_eq!(
+                    result["schema_version"],
+                    "eew.physical-station-input-development-check/1"
+                );
+                assert_eq!(result["consumer_identity"], "eew-station/frame-to-pick/2");
+                assert_eq!(result["pass"], true);
+                assert_eq!(result["scientific_qualification"], false);
+                assert_eq!(result["warning_capability"], false);
+                let checks = result["station_input_checks"]
+                    .as_array()
+                    .ok_or("missing consumer checks")?;
+                assert_eq!(checks.len(), 1);
+                assert_eq!(checks[0]["pass"], true);
+                assert!(
+                    checks[0]["valid_vertical_values"]
+                        .as_u64()
+                        .ok_or("missing valid count")?
+                        > 0
+                );
+                assert!(
+                    checks[0]["invalid_values_skipped"]
+                        .as_u64()
+                        .ok_or("missing excluded count")?
+                        > 0
+                );
+                assert_eq!(checks[0]["statistics"]["candidates"], 0);
+                assert_eq!(checks[0]["statistics"]["picks"], 0);
+                result = result["physical_export"].take();
+            }
             assert_eq!(result["schema_version"], identity.2);
             if physical_development::uses_admitted_continuity(&configuration) {
                 assert_eq!(
@@ -2741,7 +2802,7 @@ mod tests {
             let mut checked = result.clone();
             stage_two::canonicalize_archive_sha256_fields(&mut checked)?;
             assert_eq!(checked, result);
-            assert!(physical_development::export(arguments.clone().into_iter()).is_err());
+            assert!(run_export(arguments.clone().into_iter()).is_err());
             assert_eq!(fs::read(&output)?, bytes);
             arguments[6] = fixture
                 ._directory
@@ -2750,7 +2811,7 @@ mod tests {
                 .display()
                 .to_string();
             arguments[3] = "0".repeat(64);
-            assert!(physical_development::export(arguments.clone().into_iter()).is_err());
+            assert!(run_export(arguments.clone().into_iter()).is_err());
             assert!(!Path::new(&arguments[6]).exists());
             arguments[3] = sha256_hex(&configuration_bytes);
             let mut protected = request;
@@ -2759,7 +2820,7 @@ mod tests {
             fs::write(&request_path, &protected_bytes)?;
             arguments[5] = sha256_hex(&protected_bytes);
             assert!(
-                physical_development::export(arguments.into_iter())
+                run_export(arguments.into_iter())
                     .unwrap_err()
                     .to_string()
                     .contains("protected")

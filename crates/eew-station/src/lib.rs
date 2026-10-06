@@ -77,7 +77,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Stable identity of this adapter.
-pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/1";
+pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/2";
 
 /// Compiled ceiling on stations one processor tracks at once.
 pub const MAX_TRACKED_STATIONS: usize = 4_096;
@@ -180,6 +180,8 @@ pub enum StationError {
     CounterOverflow,
     #[error("identity could not be serialized: {message}")]
     IdentitySerialization { message: String },
+    #[error("canonical validity disagrees with its sample values or time grid")]
+    ContradictoryCanonicalValidity,
     #[error(transparent)]
     DetectorInputTiming(#[from] DetectorInputTimingError),
     #[error(transparent)]
@@ -213,6 +215,8 @@ pub enum FrameResetReason {
     /// background estimate across a hole the waveform chain refused to carry
     /// filter memory across.
     NoCanonicalOutput,
+    /// Canonical values exist, but an invalid interval interrupts usable history.
+    InvalidCanonicalSamples,
 }
 
 impl FrameResetReason {
@@ -225,6 +229,7 @@ impl FrameResetReason {
             Self::MetadataEpochChanged => "metadata_epoch_changed",
             Self::UnitChanged => "unit_changed",
             Self::NoCanonicalOutput => "no_canonical_output",
+            Self::InvalidCanonicalSamples => "invalid_canonical_samples",
         }
     }
 
@@ -233,7 +238,9 @@ impl FrameResetReason {
     pub const fn detector_reason(self) -> ResetReason {
         match self {
             Self::FirstFrame => ResetReason::FirstObservation,
-            Self::TimeDiscontinuity | Self::NoCanonicalOutput => ResetReason::Discontinuity,
+            Self::TimeDiscontinuity | Self::NoCanonicalOutput | Self::InvalidCanonicalSamples => {
+                ResetReason::Discontinuity
+            }
             Self::SampleRateChanged => ResetReason::SampleRateChanged,
             Self::MetadataEpochChanged | Self::UnitChanged => ResetReason::MetadataEpochChanged,
         }
@@ -273,6 +280,9 @@ pub struct StationProcessorStatistics {
     pub processor_identity: &'static str,
     pub frames_observed: u64,
     pub frames_without_canonical_output: u64,
+    pub frames_without_valid_canonical_samples: u64,
+    pub invalid_canonical_samples_skipped: u64,
+    /// Valid canonical samples passed to the detector and all refinement state.
     pub samples_observed: u64,
     pub candidates: u64,
     pub picks: u64,
@@ -443,7 +453,7 @@ where
             make_detector,
             stations: BTreeMap::new(),
             counters: StationProcessorStatistics {
-                schema_version: "eew.station-processor.statistics/1",
+                schema_version: "eew.station-processor.statistics/2",
                 processor_identity: STATION_PROCESSOR_IDENTITY,
                 ..StationProcessorStatistics::default()
             },
@@ -514,6 +524,49 @@ where
         };
         let basis = canonical.basis();
         let rate_hz = basis.target_sample_rate_hz;
+        let validity = canonical.validity();
+        let valid_from = validity
+            .valid_from_output_sample_index
+            .unwrap_or(canonical.values().len());
+        let valid_values = canonical
+            .values()
+            .get(valid_from..)
+            .ok_or(StationError::ContradictoryCanonicalValidity)?;
+        if valid_values.len() != validity.valid_sample_count || rate_hz == 0 {
+            return Err(StationError::ContradictoryCanonicalValidity);
+        }
+        self.counters.invalid_canonical_samples_skipped = self
+            .counters
+            .invalid_canonical_samples_skipped
+            .checked_add(u64::try_from(valid_from).map_err(|_| StationError::CounterOverflow)?)
+            .ok_or(StationError::CounterOverflow)?;
+        if valid_values.is_empty() {
+            bump(&mut self.counters.frames_without_valid_canonical_samples)?;
+            let mut outcome = FrameOutcome::default();
+            if let Some(station) = self.stations.get_mut(&group)
+                && station.state_start_utc.is_some()
+            {
+                station.reset(FrameResetReason::InvalidCanonicalSamples);
+                outcome
+                    .resets
+                    .push(FrameResetReason::InvalidCanonicalSamples);
+                bump(&mut self.counters.resets)?;
+            }
+            return Ok(outcome);
+        }
+        let offset = u64::try_from(valid_from)
+            .map_err(|_| StationError::ContradictoryCanonicalValidity)?
+            .checked_mul(1_000_000_000)
+            .filter(|value| value.is_multiple_of(u64::from(rate_hz)))
+            .ok_or(StationError::ContradictoryCanonicalValidity)?
+            / u64::from(rate_hz);
+        let valid_start_utc = start_utc
+            .unix_nanos()
+            .checked_add(
+                i64::try_from(offset).map_err(|_| StationError::ContradictoryCanonicalValidity)?,
+            )
+            .and_then(|value| UtcTimestamp::from_unix_nanos(value).ok())
+            .ok_or(StationError::ContradictoryCanonicalValidity)?;
         let unit = canonical.unit();
         let epoch = summary
             .components
@@ -546,6 +599,16 @@ where
                 outcome.resets.push(reason);
                 bump(&mut self.counters.resets)?;
             }
+            // An invalid prefix is a hole even when the enclosing windows
+            // touch. None of the detector, covariance, energy, refinement or
+            // pending arrival history may cross it.
+            if valid_from > 0 && station.state_start_utc.is_some() {
+                station.reset(FrameResetReason::InvalidCanonicalSamples);
+                outcome
+                    .resets
+                    .push(FrameResetReason::InvalidCanonicalSamples);
+                bump(&mut self.counters.resets)?;
+            }
             station.sample_rate_hz = Some(rate_hz);
             station.unit = Some(unit);
             station.metadata_epoch = Some(epoch.clone());
@@ -554,17 +617,17 @@ where
         let stream = stream_identity(summary, unit.stationxml_symbol(), &epoch);
         let eligibility = eligibility_of(summary.eligibility);
 
-        // One pass over the frame's canonical vectors.
+        // Only the intersected valid suffix reaches any scientific state.
         let mut crossings = Vec::new();
         {
             let station = self
                 .stations
                 .get_mut(&group)
                 .ok_or(StationError::CounterOverflow)?;
-            for vector in canonical.values() {
+            for vector in valid_values {
                 let index = station.sample_index;
                 if station.state_start_utc.is_none() {
-                    station.state_start_utc = Some(start_utc);
+                    station.state_start_utc = Some(valid_start_utc);
                 }
                 station.covariance.push(Zne {
                     vertical: vector.z_up,
@@ -737,9 +800,10 @@ where
             condition: input_condition(frame, phase == Phase::Warmup),
             lineage: InputLineage {
                 pipeline_identity: format!(
-                    "{} [{}]",
+                    "{} [{} -> {}]",
                     summary.pipeline_identity,
-                    stage_identities(frame)
+                    stage_identities(frame),
+                    STATION_PROCESSOR_IDENTITY,
                 ),
                 unit: frame
                     .unit()
@@ -1307,7 +1371,8 @@ fn configuration_identity(config: &StationProcessorConfig) -> Result<String, Sta
             message: error.to_string(),
         })?;
     let mut hasher = Sha256::new();
-    hasher.update(b"eew-station-configuration-v1\0");
+    hasher.update(b"eew-station-configuration-v2\0");
+    hash_identity_text(&mut hasher, STATION_PROCESSOR_IDENTITY)?;
     hasher.update(rendered);
     Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
 }

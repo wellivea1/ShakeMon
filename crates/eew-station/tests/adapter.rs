@@ -15,17 +15,18 @@
 //! accuracy. No threshold here was selected against data, and every record the
 //! adapter emits says so.
 
-use std::{error::Error, sync::Arc};
+use std::{cell::RefCell, error::Error, rc::Rc, sync::Arc};
 
 use eew_capture::{CaptureWriter, FilesystemCaptureStorage};
 use eew_core::{
     ArchiveOrigin, CanonicalOrientationConfig, CausalResamplingConfig, ComponentAssemblyConfig,
     ComponentCoherenceConfig, DetectorInputFrame, DetectorInputPipeline,
-    DetectorInputPipelineConfig, ManualClock, NormalizedWaveformRecord, WaveformHealthConfig,
-    normalize_archive_record,
+    DetectorInputPipelineConfig, ManualClock, NormalizedWaveformRecord, ResponseCorrectionProfile,
+    WaveformHealthConfig, normalize_archive_record,
 };
 use eew_detect::{
-    StationTimingError, ThresholdBasis,
+    CandidateDetector, Onset, Phase, ResetReason, StationTimingError, Step, ThresholdBasis,
+    candidate::{Eligibility, EligibilityReason},
     pick::{PhaseFamily, PickState},
     recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector},
 };
@@ -296,11 +297,27 @@ fn frames_for(
     traces: &[Vec<i32>; 3],
     window_samples: usize,
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    frames_for_config(
+        archive,
+        stations,
+        traces,
+        window_samples,
+        pipeline_config()?,
+    )
+}
+
+fn frames_for_config(
+    archive: &Archive,
+    stations: &[(&AdmittedStationXmlSnapshot, &str)],
+    traces: &[Vec<i32>; 3],
+    window_samples: usize,
+    config: DetectorInputPipelineConfig,
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let clock = ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
         MonotonicTimestamp::from_nanos(0),
     );
-    let mut pipeline = DetectorInputPipeline::new(pipeline_config()?);
+    let mut pipeline = DetectorInputPipeline::new(config);
     let mut produced = Vec::new();
     let mut ordinal = 0;
     let total = traces[0].len();
@@ -364,6 +381,288 @@ fn processor() -> Result<Processor, Box<dyn Error>> {
         StationProcessorConfig::unselected(),
         build_detector as fn(f64) -> Result<StaLtaDetector, StationError>,
     )?)
+}
+
+/// Authored seam probe: record every value actually consumed and emit once
+/// after each reset, so timestamps and discarded pending state are observable.
+#[derive(Debug)]
+struct ValidityProbe {
+    observed_bits: Rc<RefCell<Vec<u64>>>,
+    seen: u64,
+    last_reset: ResetReason,
+}
+
+impl CandidateDetector for ValidityProbe {
+    fn detector(&self) -> &'static str {
+        "authored-validity-probe"
+    }
+    fn detector_version(&self) -> &'static str {
+        "1"
+    }
+    fn threshold_basis(&self) -> ThresholdBasis {
+        ThresholdBasis::Unselected
+    }
+    fn threshold_version(&self) -> &str {
+        "authored-probe/1"
+    }
+    fn observe(&mut self, value: f64, _eligibility: Eligibility) -> Step {
+        self.observed_bits.borrow_mut().push(value.to_bits());
+        let candidate = (self.seen == 0).then_some(Onset {
+            first_crossing_index: 0,
+            first_crossing_value: 1.0,
+            peak_value: 1.0,
+            threshold: 0.5,
+        });
+        self.seen += 1;
+        Step {
+            characteristic_value: 1.0,
+            phase: Phase::Quiet,
+            noise_updated: false,
+            candidate,
+        }
+    }
+    fn reset(&mut self, reason: ResetReason) {
+        self.seen = 0;
+        self.last_reset = reason;
+    }
+    fn phase(&self) -> Phase {
+        Phase::Quiet
+    }
+    fn samples_seen(&self) -> u64 {
+        self.seen
+    }
+    fn characteristic_value(&self) -> Option<f64> {
+        Some(1.0)
+    }
+    fn last_reset(&self) -> ResetReason {
+        self.last_reset
+    }
+    fn eligibility_reasons(&self) -> Vec<EligibilityReason> {
+        Vec::new()
+    }
+}
+
+fn validity_frames(warmup_nanos: u64) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let archive = Archive::new()?;
+    let metadata = snapshot(STATION)?;
+    let base = pipeline_config()?;
+    let config = DetectorInputPipelineConfig::new(
+        base.component_assembly(),
+        base.waveform_health(),
+        eew_core::CausalPassbandConfig::new(0.5, 20.0, warmup_nanos, 64, 4_096)?,
+        base.resampling(),
+        base.orientation(),
+        base.component_coherence(),
+    )
+    .with_response_correction_profile(ResponseCorrectionProfile::CompensatedAnchorV5);
+    frames_for_config(
+        &archive,
+        &[(&metadata, STATION)],
+        &waveform(1_000, 1_000),
+        100,
+        config,
+    )
+}
+
+#[test]
+fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
+-> Result<(), Box<dyn Error>> {
+    let produced = validity_frames(2_450_000_000)?;
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), |_| {
+        Ok(ValidityProbe {
+            observed_bits: observed.clone(),
+            seen: 0,
+            last_reset: ResetReason::FirstObservation,
+        })
+    })?;
+    let clock = manual_clock()?;
+    let mut expected = Vec::new();
+    let mut first_valid_utc = None;
+    let mut invalid_frames = 0;
+    let mut partial_frames = 0;
+    let mut candidates = Vec::new();
+    for frame in &produced {
+        let canonical = frame
+            .canonical()
+            .ok_or("missing authored canonical product")?;
+        let validity = canonical.validity();
+        match validity.valid_from_output_sample_index {
+            None => invalid_frames += 1,
+            Some(first) => {
+                partial_frames += usize::from(first > 0);
+                if first_valid_utc.is_none() {
+                    let start = canonical.output_start_utc().ok_or("missing start")?;
+                    first_valid_utc = Some(UtcTimestamp::from_unix_nanos(
+                        start.unix_nanos() + i64::try_from(first)? * 20_000_000,
+                    )?);
+                }
+                expected.extend(canonical.values()[first..].iter().map(|v| v.z_up.to_bits()));
+            }
+        }
+        let outcome = processor.observe(frame, &clock)?;
+        if validity.valid_sample_count == 0 {
+            assert!(outcome.candidates().is_empty());
+            assert!(outcome.picks().is_empty());
+            assert_eq!(processor.statistics().samples_observed, 0);
+        }
+        candidates.extend(outcome.candidates().to_vec());
+    }
+    assert!(invalid_frames > 0 && partial_frames > 0 && !expected.is_empty());
+    assert_eq!(*observed.borrow(), expected);
+    assert_eq!(
+        processor.statistics().samples_observed,
+        u64::try_from(expected.len())?
+    );
+    let stats = processor.statistics();
+    assert_eq!(stats.processor_identity, "eew-station/frame-to-pick/2");
+    assert_eq!(stats.schema_version, "eew.station-processor.statistics/2");
+    assert_eq!(stats.frames_without_valid_canonical_samples, invalid_frames);
+    let total = produced
+        .iter()
+        .filter_map(DetectorInputFrame::canonical)
+        .map(|samples| samples.values().len())
+        .sum::<usize>();
+    assert_eq!(
+        stats.invalid_canonical_samples_skipped,
+        u64::try_from(total - expected.len())?
+    );
+    assert_eq!(candidates.len(), 1);
+    let candidate = &candidates[0];
+    assert_eq!(
+        candidate.first_sample_utc,
+        first_valid_utc.ok_or("no valid source time")?
+    );
+    assert_eq!(candidate.first_crossing_utc, candidate.first_sample_utc);
+    assert_eq!(candidate.latest_sample_utc, candidate.first_sample_utc);
+    assert!(
+        candidate
+            .lineage
+            .pipeline_identity
+            .contains("eew-station/frame-to-pick/2")
+    );
+    candidate
+        .timing
+        .as_ref()
+        .ok_or("missing finalized timing")?
+        .validate()?;
+    Ok(())
+}
+
+#[test]
+fn canonical_validity_gaps_discard_pending_history_and_match_fresh_suffix()
+-> Result<(), Box<dyn Error>> {
+    let warm = validity_frames(2_450_000_000)?;
+    let ready = validity_frames(1_000_000)?;
+    let partial = warm
+        .iter()
+        .find(|frame| {
+            frame.canonical().is_some_and(|samples| {
+                samples
+                    .validity()
+                    .valid_from_output_sample_index
+                    .is_some_and(|first| first > 0)
+            })
+        })
+        .ok_or("no partial validity frame")?;
+    let partial_start = partial
+        .canonical()
+        .ok_or("partial absent")?
+        .output_start_utc()
+        .ok_or("partial start absent")?;
+    let invalid = warm
+        .iter()
+        .find(|frame| {
+            frame.canonical().is_some_and(|samples| {
+                samples.validity().valid_sample_count == 0
+                    && samples.output_end_exclusive_utc() == Some(partial_start)
+            })
+        })
+        .ok_or("no preceding invalid frame")?;
+    let invalid_start = invalid
+        .canonical()
+        .ok_or("invalid absent")?
+        .output_start_utc()
+        .ok_or("invalid start absent")?;
+    for include_invalid_frame in [false, true] {
+        let prefix_end = if include_invalid_frame {
+            invalid_start
+        } else {
+            partial_start
+        };
+        let prior = ready
+            .iter()
+            .find(|frame| {
+                frame.canonical().is_some_and(|samples| {
+                    samples.output_end_exclusive_utc() == Some(prefix_end)
+                        && samples.validity().valid_sample_count == samples.values().len()
+                })
+            })
+            .ok_or("no valid prefix frame")?;
+        let make = |observed: Rc<RefCell<Vec<u64>>>| {
+            let mut config = StationProcessorConfig::unselected();
+            // Keep the first candidate pending beyond this one-second frame.
+            config.refinement.post_seconds = 3.0;
+            StationProcessor::new(config, move |_| {
+                Ok(ValidityProbe {
+                    observed_bits: observed.clone(),
+                    seen: 0,
+                    last_reset: ResetReason::FirstObservation,
+                })
+            })
+        };
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut recovered = make(observed.clone())?;
+        let clock = manual_clock()?;
+        let first = recovered.observe(prior, &clock)?;
+        assert_eq!(first.candidates().len(), 1);
+        assert_eq!(recovered.statistics().pending_candidates, 1);
+        observed.borrow_mut().clear();
+        if include_invalid_frame {
+            let outcome = recovered.observe(invalid, &clock)?;
+            assert_eq!(
+                outcome.resets(),
+                &[FrameResetReason::InvalidCanonicalSamples]
+            );
+            assert!(outcome.candidates().is_empty() && outcome.picks().is_empty());
+            assert_eq!(recovered.statistics().pending_candidates, 0);
+            assert!(observed.borrow().is_empty());
+        }
+        let outcome = recovered.observe(partial, &clock)?;
+        if !include_invalid_frame {
+            assert!(
+                outcome
+                    .resets()
+                    .contains(&FrameResetReason::InvalidCanonicalSamples)
+            );
+        }
+        let fresh_bits = Rc::new(RefCell::new(Vec::new()));
+        let mut fresh = make(fresh_bits.clone())?;
+        let control = fresh.observe(partial, &clock)?;
+        assert_eq!(*observed.borrow(), *fresh_bits.borrow());
+        assert!(!observed.borrow().is_empty());
+        assert_eq!(outcome.candidates().len(), 1);
+        assert_eq!(control.candidates().len(), 1);
+        let mut expected_candidate = control.candidates()[0].clone();
+        // Recovery carries its actual reset provenance; a cold owner names
+        // first_frame. Every other candidate field, including clocks, matches.
+        expected_candidate.lineage.reset_reasons = vec![
+            if include_invalid_frame {
+                "first_frame"
+            } else {
+                "invalid_canonical_samples"
+            }
+            .to_owned(),
+        ];
+        assert_eq!(outcome.candidates(), &[expected_candidate]);
+        assert_eq!(outcome.picks(), control.picks());
+        assert_eq!(outcome.candidates().len(), 1);
+        assert_eq!(
+            recovered.statistics().pending_candidates,
+            fresh.statistics().pending_candidates
+        );
+    }
+    Ok(())
 }
 
 #[test]

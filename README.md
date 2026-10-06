@@ -23,6 +23,9 @@ not yet implemented as an authoritative end-to-end system.
 - Candidate detectors, AIC onset refinement, and explicit P/S assessment with
   unselected thresholds. A distinct qualified count-domain vertical frame also
   reaches an unselected recursive STA/LTA adapter.
+  Physical station processing consumes only the intersected canonical valid
+  suffix; invalid intervals clear local detector/refinement history and retain
+  excluded-sample accounting.
 - An authoritative headless backend, versioned local protocol, revision journal,
   reconnect/resnapshot behavior, and a separate native console.
 - Historical waveforms, station products, health and lineage views, offline

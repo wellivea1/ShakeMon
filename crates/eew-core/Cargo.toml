@@ -23,6 +23,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 eew-detect.workspace = true
+eew-station.workspace = true
 miniseed-rs.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

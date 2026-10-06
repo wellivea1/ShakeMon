@@ -1096,6 +1096,7 @@ dependencies = [
  "eew-detect",
  "eew-domain",
  "eew-ingest",
+ "eew-station",
  "miniseed-rs",
  "proptest",
  "same-file",

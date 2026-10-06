@@ -233,6 +233,10 @@
 //! It permits at most two intervals, 16,384 frames, 32,768 records, 16,384 samples
 //! per record and 128 MiB. Output is atomic, outside Git and no-clobber. It
 //! authorizes no registered trial, physical/vector Gate A, tuning or selection.
+//! `event-rich-physical-station-input-development-check` accepts the same bounded
+//! arguments and wraps that exact export with a real StationProcessor input-mask
+//! check. Its engineering probe hashes consumed values and emits no candidates
+//! or picks; it does not select or evaluate a detector on natural data.
 //! Configuration/runner/result generation /2 explicitly selects the versioned
 //! CompleteAnchorV4 corrector, which admits positive sub-Nyquist sensitivity
 //! anchors outside the target band and a bounded two-zero/five-pole family.
@@ -552,6 +556,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-physical-detector-input-development-export") => {
             event_rich::export_physical_development(std::env::args().skip(2))
+        }
+        Some("event-rich-physical-station-input-development-check") => {
+            event_rich::check_physical_station_input(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }
