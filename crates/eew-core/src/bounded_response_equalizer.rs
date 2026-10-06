@@ -18,6 +18,8 @@ pub const BOUNDED_FULL_RESPONSE_IDENTITY: &str =
     "eew-core/bounded-rational-fir-full-response-correction/1";
 pub const BOUNDED_FULL_RESPONSE_COMPLETE_ANCHOR_IDENTITY: &str =
     "eew-core/bounded-rational-fir-full-response-correction/2";
+pub const BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY: &str =
+    "eew-core/bounded-rational-fir-full-response-correction/3";
 pub const BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY: &str =
     "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+lfilter/1.18.0";
 pub const BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY: &str =
@@ -329,18 +331,25 @@ impl ResponseContext<'_> {
 pub(crate) fn design_bounded_full_response(
     request: BoundedResponseDesignRequest<'_>,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
-    design_bounded_full_response_scoped(request, false)
+    design_bounded_full_response_scoped(request, false, false)
 }
 
 pub(crate) fn design_bounded_full_response_v2(
     request: BoundedResponseDesignRequest<'_>,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
-    design_bounded_full_response_scoped(request, true)
+    design_bounded_full_response_scoped(request, true, false)
+}
+
+pub(crate) fn design_bounded_full_response_v3(
+    request: BoundedResponseDesignRequest<'_>,
+) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    design_bounded_full_response_scoped(request, true, true)
 }
 
 fn design_bounded_full_response_scoped(
     request: BoundedResponseDesignRequest<'_>,
     complete_anchor: bool,
+    compensated: bool,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
     let BoundedResponseDesignRequest {
         config,
@@ -487,7 +496,7 @@ fn design_bounded_full_response_scoped(
         base_sections: &base_sections,
         target_sections: &target_sections,
     };
-    let (gram, vector) = build_normal_system(&context)?;
+    let (gram, vector) = build_normal_system(&context, compensated)?;
     let mut selected = None;
     for tap_count in TAP_COUNTS {
         for ridge_exponent in RIDGE_EXPONENTS {
@@ -558,7 +567,9 @@ fn design_bounded_full_response_scoped(
         return Err(BoundedResponseCorrectionRejection::ArithmeticOverflow);
     }
     Ok(BoundedFullResponseCorrectionDesign {
-        identity: if complete_anchor {
+        identity: if compensated {
+            BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY
+        } else if complete_anchor {
             BOUNDED_FULL_RESPONSE_COMPLETE_ANCHOR_IDENTITY
         } else {
             BOUNDED_FULL_RESPONSE_IDENTITY
@@ -1111,9 +1122,12 @@ fn frequency_at(low: f64, high: f64, point: usize, points: usize) -> f64 {
 
 fn build_normal_system(
     context: &ResponseContext<'_>,
+    compensated: bool,
 ) -> Result<(Vec<f64>, Vec<f64>), BoundedResponseCorrectionRejection> {
     let mut gram = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS * FULL_RESPONSE_MAX_TAPS];
     let mut vector = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS];
+    let mut gram_errors = vec![0.0_f64; gram.len()];
+    let mut vector_errors = vec![0.0_f64; vector.len()];
     for point in 0..FULL_RESPONSE_DESIGN_POINTS {
         let frequency_hz = frequency_at(
             context.passband_low_hz,
@@ -1139,26 +1153,55 @@ fn build_normal_system(
         for row in 0..FULL_RESPONSE_MAX_TAPS {
             let row_angle = omega * bounded_index_as_f64(row);
             let (row_sine, row_cosine) = row_angle.sin_cos();
-            vector[row] += q_conjugate_target
+            let term = q_conjugate_target
                 .multiply(Complex::new(row_cosine, row_sine))
                 .real;
+            if compensated {
+                compensated_add(&mut vector[row], &mut vector_errors[row], term);
+            } else {
+                vector[row] += term;
+            }
             for column in 0..FULL_RESPONSE_MAX_TAPS {
-                gram[row * FULL_RESPONSE_MAX_TAPS + column] += q_magnitude_squared
+                let index = row * FULL_RESPONSE_MAX_TAPS + column;
+                let term = q_magnitude_squared
                     * (omega * (bounded_index_as_f64(row) - bounded_index_as_f64(column))).cos();
+                if compensated {
+                    compensated_add(&mut gram[index], &mut gram_errors[index], term);
+                } else {
+                    gram[index] += term;
+                }
             }
         }
     }
     let divisor = 2.0 * bounded_index_as_f64(FULL_RESPONSE_DESIGN_POINTS);
-    for value in &mut gram {
+    for (value, error) in gram.iter_mut().zip(gram_errors) {
+        if compensated {
+            *value += error;
+        }
         *value /= divisor;
     }
-    for value in &mut vector {
+    for (value, error) in vector.iter_mut().zip(vector_errors) {
+        if compensated {
+            *value += error;
+        }
         *value /= divisor;
     }
     if gram.iter().chain(&vector).any(|value| !value.is_finite()) {
         return Err(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse);
     }
     Ok((gram, vector))
+}
+
+/// Neumaier accumulation; retain the rounding residual even when the new term
+/// has greater magnitude than the running sum. Used only by equalizer /3.
+fn compensated_add(sum: &mut f64, error: &mut f64, term: f64) {
+    let next = *sum + term;
+    *error += if sum.abs() >= term.abs() {
+        (*sum - next) + term
+    } else {
+        (term - next) + *sum
+    };
+    *sum = next;
 }
 
 fn solve_candidate(
@@ -1509,6 +1552,18 @@ fn combined_hash(sos: ContentHash, fir: ContentHash) -> ContentHash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compensated_accumulation_retains_small_terms_across_cancellation() {
+        for terms in [[1.0e16, 1.0, -1.0e16], [1.0, 1.0e16, -1.0e16]] {
+            let mut sum = 0.0;
+            let mut error = 0.0;
+            for term in terms {
+                compensated_add(&mut sum, &mut error, term);
+            }
+            assert_eq!(sum + error, 1.0);
+        }
+    }
 
     #[test]
     fn registered_linear_system_failures_are_typed() {

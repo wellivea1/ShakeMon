@@ -94,7 +94,7 @@ def test_expansion_retains_values_basis_resets_and_signed_zero() -> None:
     assert document == before
 
 
-@pytest.mark.parametrize("generation", [1, 2, 3, 4])
+@pytest.mark.parametrize("generation", [1, 2, 3, 4, 5])
 def test_released_generations_and_unavailable_states_remain_readable(
     generation: int,
 ) -> None:

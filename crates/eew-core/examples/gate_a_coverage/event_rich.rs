@@ -885,7 +885,7 @@ fn execute_interval(
     );
     if physical_development::uses_complete_anchor(context.configuration) {
         pipeline_config = pipeline_config.with_response_correction_profile(
-            eew_core::ResponseCorrectionProfile::CompleteAnchorV4,
+            physical_development::response_profile(context.configuration),
         );
     }
     let plan = plan_causal_archive_replay(all_records, CausalArchiveReplayLimits::default())?;
@@ -904,9 +904,7 @@ fn execute_interval(
             .configuration
             .candidate_valid_sample_floor_per_station,
         Some((interval.start_unix_nanos, interval.end_exclusive_unix_nanos)),
-        if physical_development::identities(context.configuration)
-            == physical_development::CONFIGURATION_IDENTITIES_V4
-        {
+        if physical_development::uses_admitted_continuity(context.configuration) {
             CandidateSegmentProfile::AdmittedPrecisionContinuityV2
         } else {
             CandidateSegmentProfile::ExactReportedTimeV1
@@ -2631,6 +2629,12 @@ mod tests {
         check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V4)
     }
 
+    #[test]
+    fn physical_development_export_v5_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V5)
+    }
+
     fn check_physical_development_export(
         identity: (&str, &str, &str),
     ) -> Result<(), Box<dyn Error>> {
@@ -2675,7 +2679,7 @@ mod tests {
             let bytes = fs::read(&output)?;
             let result: serde_json::Value = serde_json::from_slice(&bytes)?;
             assert_eq!(result["schema_version"], identity.2);
-            if identity == physical_development::CONFIGURATION_IDENTITIES_V4 {
+            if physical_development::uses_admitted_continuity(&configuration) {
                 assert_eq!(
                     result["readiness_segment_profile"],
                     "admitted_precision_continuity_v2"
@@ -2684,11 +2688,23 @@ mod tests {
                 assert!(result.get("readiness_segment_profile").is_none());
             }
             if identity != physical_development::CONFIGURATION_IDENTITIES {
-                assert_eq!(result["response_correction_profile"], "complete_anchor_v4");
+                let (profile, correction_identity) =
+                    if identity == physical_development::CONFIGURATION_IDENTITIES_V5 {
+                        (
+                            "compensated_anchor_v5",
+                            eew_core::CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
+                        )
+                    } else {
+                        (
+                            "complete_anchor_v4",
+                            eew_core::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
+                        )
+                    };
+                assert_eq!(result["response_correction_profile"], profile);
                 assert_eq!(
                     result["frames"][0]["processing"]["component_coherence"]["orientation_window"]
                         ["resampling_window"]["correction_window"]["correction_identity"],
-                    eew_core::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY
+                    correction_identity
                 );
             } else {
                 assert!(result.get("response_correction_profile").is_none());

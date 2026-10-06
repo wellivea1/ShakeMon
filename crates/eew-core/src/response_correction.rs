@@ -28,7 +28,8 @@ use crate::{
     PhysicalSampleState, PhysicalUnit, RateContinuity, ResponseContinuity, SampleContinuity,
     SecondOrderSectionCoefficients, SessionContinuity, WaveformHealthLevel,
     bounded_response_equalizer::{
-        BoundedResponseDesignRequest, design_bounded_full_response, design_bounded_full_response_v2,
+        BoundedResponseDesignRequest, design_bounded_full_response,
+        design_bounded_full_response_v2, design_bounded_full_response_v3,
     },
 };
 
@@ -36,6 +37,8 @@ pub const CAUSAL_RESPONSE_CORRECTION_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/3";
 pub const CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/4";
+pub const CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY: &str =
+    "eew-core/causal-sensitivity-anchored-pz-correction/5";
 
 /// Explicit admission generation; existing constructors retain released v3.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -45,6 +48,8 @@ pub enum ResponseCorrectionProfile {
     LegacyV3,
     /// Finite positive sub-Nyquist sensitivity anchors and bounded 2/5 roots.
     CompleteAnchorV4,
+    /// Complete anchors with compensated normal-system accumulation.
+    CompensatedAnchorV5,
 }
 
 impl ResponseCorrectionProfile {
@@ -58,6 +63,7 @@ impl ResponseCorrectionProfile {
         match self {
             Self::LegacyV3 => CAUSAL_RESPONSE_CORRECTION_IDENTITY,
             Self::CompleteAnchorV4 => CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
+            Self::CompensatedAnchorV5 => CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
         }
     }
 
@@ -65,6 +71,7 @@ impl ResponseCorrectionProfile {
         match self {
             Self::LegacyV3 => "eew.causal-response-correction-channel.summary/3",
             Self::CompleteAnchorV4 => "eew.causal-response-correction-channel.summary/4",
+            Self::CompensatedAnchorV5 => "eew.causal-response-correction-channel.summary/5",
         }
     }
 
@@ -72,6 +79,9 @@ impl ResponseCorrectionProfile {
         match self {
             Self::LegacyV3 => "eew.causal-response-correction-component-window.summary/3",
             Self::CompleteAnchorV4 => "eew.causal-response-correction-component-window.summary/4",
+            Self::CompensatedAnchorV5 => {
+                "eew.causal-response-correction-component-window.summary/5"
+            }
         }
     }
 }
@@ -536,10 +546,14 @@ impl CausalResponseCorrectionDesign {
                 normalization_factor,
                 declared_correction_seconds: digital_chain.declared_correction_seconds,
             };
-            let full = if profile.is_legacy() {
-                design_bounded_full_response(request)
-            } else {
-                design_bounded_full_response_v2(request)
+            let full = match profile {
+                ResponseCorrectionProfile::LegacyV3 => design_bounded_full_response(request),
+                ResponseCorrectionProfile::CompleteAnchorV4 => {
+                    design_bounded_full_response_v2(request)
+                }
+                ResponseCorrectionProfile::CompensatedAnchorV5 => {
+                    design_bounded_full_response_v3(request)
+                }
             }
             .map_err(|detail| {
                 ResponseCorrectionUnavailableReason::BoundedFullResponseRejected { detail }
@@ -3828,6 +3842,80 @@ mod tests {
         full_response_streaming_check(
             &odd_full_response_stationxml(),
             ResponseCorrectionProfile::CompleteAnchorV4,
+        )
+    }
+
+    #[test]
+    fn compensated_anchor_v5_matches_augmented_qr_reference() -> Result<(), Box<dyn Error>> {
+        #[derive(serde::Deserialize)]
+        struct Reference {
+            absolute_coefficient_tolerance: f64,
+            families: Vec<Family>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Family {
+            family: String,
+            selected_tap_count: usize,
+            selected_ridge_exponent: u32,
+            qr_coefficients: Vec<f64>,
+        }
+        let reference: Reference = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/compensated-response-reference/v1/reference.json"
+        ))?;
+        assert_eq!(reference.absolute_coefficient_tolerance, 1.0e-8);
+        for (family, document, _, _) in bounded_root_family_stationxmls() {
+            let expected = reference
+                .families
+                .iter()
+                .find(|row| row.family == family)
+                .ok_or("missing QR reference family")?;
+            let snapshot = admitted_response(&document)?;
+            let response = snapshot.catalog().epochs()[0]
+                .instrument_response()
+                .ok_or("missing fixture response")?;
+            let design = CausalResponseCorrectionDesign::for_response_with_profile(
+                test_config()?,
+                100.0,
+                1.0,
+                response,
+                ResponseCorrectionProfile::CompensatedAnchorV5,
+            )
+            .map_err(|reason| format!("compensated fixture rejected: {reason:?}"))?;
+            let ResponseCorrectionImplementation::BoundedFull { design: full } =
+                design.implementation
+            else {
+                return Err("fixture did not select bounded correction".into());
+            };
+            assert_eq!(
+                full.identity,
+                "eew-core/bounded-rational-fir-full-response-correction/3"
+            );
+            assert_eq!(full.selected_tap_count, expected.selected_tap_count);
+            assert_eq!(
+                full.selected_ridge_exponent,
+                expected.selected_ridge_exponent
+            );
+            assert_eq!(full.residual_fir_taps.len(), expected.qr_coefficients.len());
+            let maximum = full
+                .residual_fir_taps
+                .iter()
+                .zip(&expected.qr_coefficients)
+                .map(|(actual, expected)| (actual - expected).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                maximum <= reference.absolute_coefficient_tolerance,
+                "{family} compensated coefficients differ from QR by {maximum:.17e}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compensated_anchor_v5_streams_reuses_design_and_resets_sample_state()
+    -> Result<(), Box<dyn Error>> {
+        full_response_streaming_check(
+            &odd_full_response_stationxml(),
+            ResponseCorrectionProfile::CompensatedAnchorV5,
         )
     }
 

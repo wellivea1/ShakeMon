@@ -246,6 +246,9 @@
 //! readiness segments, including precision-bounded reported phase changes.
 //! Older generations retain their exact reported-time segmentation. The edge
 //! guard and sample floor are unchanged; this does not qualify the full path.
+//! Generation /5 explicitly selects CompensatedAnchorV5 and equalizer /3,
+//! which compensate normal-system sums. Generations /1–/4 retain their prior
+//! arithmetic. The target, candidate registry and acceptance limits stay fixed.
 //! The optional final run ID selects one of the configuration's declared
 //! isolated or combined station orders. Omission preserves the original ordinal
 //! run and released output layout; undeclared IDs fail before payload admission.

@@ -421,6 +421,7 @@ pub use replay::{
     verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
 };
 pub use response_correction::{
+    CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
     CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY, CAUSAL_RESPONSE_CORRECTION_IDENTITY,
     CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY, CausalResponseCorrectionAnalyzer,
     CausalResponseCorrectionAvailability, CausalResponseCorrectionBasis,

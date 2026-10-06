@@ -31,11 +31,18 @@ pub(super) const CONFIGURATION_IDENTITIES_V4: (&str, &str, &str) = (
     "eew-core/physical-detector-input-development/4",
     "eew.physical-detector-input-development-production/4",
 );
+pub(super) const CONFIGURATION_IDENTITIES_V5: (&str, &str, &str) = (
+    "eew.physical-detector-input-development-run-configuration/5",
+    "eew-core/physical-detector-input-development/5",
+    "eew.physical-detector-input-development-production/5",
+);
 
 pub(super) fn identities(
     configuration: &EventRichConfiguration,
 ) -> (&'static str, &'static str, &'static str) {
-    if configuration.schema_version == CONFIGURATION_IDENTITIES_V4.0 {
+    if configuration.schema_version == CONFIGURATION_IDENTITIES_V5.0 {
+        CONFIGURATION_IDENTITIES_V5
+    } else if configuration.schema_version == CONFIGURATION_IDENTITIES_V4.0 {
         CONFIGURATION_IDENTITIES_V4
     } else if configuration.schema_version == CONFIGURATION_IDENTITIES_V3.0 {
         CONFIGURATION_IDENTITIES_V3
@@ -55,10 +62,27 @@ pub(super) fn uses_complete_anchor(configuration: &EventRichConfiguration) -> bo
     identities(configuration) != CONFIGURATION_IDENTITIES
 }
 
+pub(super) fn response_profile(
+    configuration: &EventRichConfiguration,
+) -> eew_core::ResponseCorrectionProfile {
+    match identities(configuration) {
+        CONFIGURATION_IDENTITIES => eew_core::ResponseCorrectionProfile::LegacyV3,
+        CONFIGURATION_IDENTITIES_V5 => eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
+        _ => eew_core::ResponseCorrectionProfile::CompleteAnchorV4,
+    }
+}
+
+pub(super) fn uses_admitted_continuity(configuration: &EventRichConfiguration) -> bool {
+    matches!(
+        identities(configuration),
+        CONFIGURATION_IDENTITIES_V4 | CONFIGURATION_IDENTITIES_V5
+    )
+}
+
 fn uses_compact_bases(configuration: &EventRichConfiguration) -> bool {
     matches!(
         identities(configuration),
-        CONFIGURATION_IDENTITIES_V3 | CONFIGURATION_IDENTITIES_V4
+        CONFIGURATION_IDENTITIES_V3 | CONFIGURATION_IDENTITIES_V4 | CONFIGURATION_IDENTITIES_V5
     )
 }
 
@@ -150,9 +174,9 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         "qualification":"exact Rust production values and unavailable states for engineering reference checks; no physical/vector Gate A, detector/picker accuracy or operational qualification"});
     if uses_complete_anchor(&configuration) {
         result["response_correction_profile"] =
-            serde_json::to_value(eew_core::ResponseCorrectionProfile::CompleteAnchorV4)?;
+            serde_json::to_value(response_profile(&configuration))?;
     }
-    if identity == CONFIGURATION_IDENTITIES_V4 {
+    if uses_admitted_continuity(&configuration) {
         result["readiness_segment_profile"] = json!("admitted_precision_continuity_v2");
     }
     if uses_compact_bases(&configuration) {
