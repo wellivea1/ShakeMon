@@ -1849,8 +1849,35 @@ fn complete_anchor_v4_product_late_record_preserves_gap_and_recovered_state()
 }
 
 #[test]
-fn complete_anchor_v4_product_capacity_failures_poison_and_replay_recovers()
+fn complete_anchor_v4_product_assembly_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>>
+{
+    complete_anchor_capacity_recovery("assembly")
+}
+
+#[test]
+fn complete_anchor_v4_product_health_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>> {
+    complete_anchor_capacity_recovery("health")
+}
+
+#[test]
+fn complete_anchor_v4_product_correction_capacity_failure_and_recovery()
 -> Result<(), Box<dyn Error>> {
+    complete_anchor_capacity_recovery("correction")
+}
+
+#[test]
+fn complete_anchor_v4_product_resampling_capacity_failure_and_recovery()
+-> Result<(), Box<dyn Error>> {
+    complete_anchor_capacity_recovery("resampling")
+}
+
+#[test]
+fn complete_anchor_v4_product_coherence_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>>
+{
+    complete_anchor_capacity_recovery("coherence")
+}
+
+fn complete_anchor_capacity_recovery(stage: &str) -> Result<(), Box<dyn Error>> {
     let metadata_a = complete_anchor_metadata("ODD01")?;
     let metadata_b = complete_anchor_metadata("ODD02")?;
     let waveform = source_waveform(8_000);
@@ -1884,13 +1911,7 @@ fn complete_anchor_v4_product_capacity_failures_poison_and_replay_recovers()
         h.noise_quiet_ratio(),
         h.noise_adaptation_limit_ratio(),
     )?;
-    for stage in [
-        "assembly",
-        "health",
-        "correction",
-        "resampling",
-        "coherence",
-    ] {
+    {
         // Constrain one test resource, preserving the production passband,
         // anchor profile, warmup, deadlines and all other stage bounds.
         let config = DetectorInputPipelineConfig::new(

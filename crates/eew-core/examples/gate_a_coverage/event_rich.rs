@@ -2610,12 +2610,31 @@ mod tests {
     #[test]
     fn physical_development_export_retains_values_lineage_and_explicit_claim_limits()
     -> Result<(), Box<dyn Error>> {
-        for identity in [
-            physical_development::CONFIGURATION_IDENTITIES,
-            physical_development::CONFIGURATION_IDENTITIES_V2,
-            physical_development::CONFIGURATION_IDENTITIES_V3,
-            physical_development::CONFIGURATION_IDENTITIES_V4,
-        ] {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES)
+    }
+
+    #[test]
+    fn physical_development_export_v2_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V2)
+    }
+
+    #[test]
+    fn physical_development_export_v3_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V3)
+    }
+
+    #[test]
+    fn physical_development_export_v4_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V4)
+    }
+
+    fn check_physical_development_export(
+        identity: (&str, &str, &str),
+    ) -> Result<(), Box<dyn Error>> {
+        {
             let fixture = synthetic_stage_two_fixture()?;
             let mut configuration: EventRichConfiguration =
                 serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
@@ -2708,60 +2727,6 @@ mod tests {
             assert_eq!(checked, result);
             assert!(physical_development::export(arguments.clone().into_iter()).is_err());
             assert_eq!(fs::read(&output)?, bytes);
-            // The exact declared runs share one pinned configuration/request,
-            // allowing natural isolated/combined comparisons without inventing
-            // a second pipeline or rewriting an acquisition declaration.
-            for run in &configuration.required_runs {
-                let selected_output = fixture
-                    ._directory
-                    .path()
-                    .join(format!("{}.json", run.run_id));
-                let mut selected_arguments = arguments.clone();
-                selected_arguments[6] = selected_output.display().to_string();
-                selected_arguments.push(run.run_id.clone());
-                physical_development::export(selected_arguments.into_iter())?;
-                let selected: serde_json::Value =
-                    serde_json::from_slice(&fs::read(&selected_output)?)?;
-                assert_eq!(
-                    selected["station_order"],
-                    serde_json::to_value(&run.station_order)?
-                );
-                assert!(
-                    !selected["frames"]
-                        .as_array()
-                        .ok_or("selected frames")?
-                        .is_empty()
-                );
-                for record in selected["records"]
-                    .as_object()
-                    .ok_or("selected records")?
-                    .values()
-                {
-                    let fdsn = stage_two::registered_fdsn(
-                        record["normalization"]["canonical_source"]
-                            .as_str()
-                            .ok_or("source")?,
-                    )?;
-                    assert!(
-                        run.station_order
-                            .iter()
-                            .any(|station| fdsn.split('.').nth(1) == Some(station.as_str()))
-                    );
-                }
-                assert_eq!(selected["warning_capability"], false);
-            }
-            let undeclared_output = fixture._directory.path().join("undeclared-run.json");
-            let mut undeclared_arguments = arguments.clone();
-            undeclared_arguments[6] = undeclared_output.display().to_string();
-            undeclared_arguments.push("undeclared".to_owned());
-            assert!(
-                physical_development::export(undeclared_arguments.into_iter())
-                    .unwrap_err()
-                    .to_string()
-                    .contains("not declared")
-            );
-            assert!(!undeclared_output.exists());
-            assert_eq!(fs::read(&output)?, bytes);
             arguments[6] = fixture
                 ._directory
                 .path()
@@ -2806,6 +2771,111 @@ mod tests {
         configuration.claim_limits.detector_threshold_tuning = false;
         configuration.stations[0].streams[0].fdsn = "CI.OTHER.--.HNZ".to_owned();
         assert!(validate_configuration_scoped(&configuration, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn physical_development_declared_first_isolated() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("AAA_isolated", &["AAA"])
+    }
+
+    #[test]
+    fn physical_development_declared_second_isolated() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("BBB_isolated", &["BBB"])
+    }
+
+    #[test]
+    fn physical_development_declared_forward_order() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("AAA_then_BBB", &["AAA", "BBB"])
+    }
+
+    #[test]
+    fn physical_development_declared_reverse_order() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("BBB_then_AAA", &["BBB", "AAA"])
+    }
+
+    #[test]
+    fn physical_development_undeclared_run_refused_before_output() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("undeclared", &[])
+    }
+
+    fn check_physical_development_declared_run(
+        run_id: &str,
+        expected: &[&str],
+    ) -> Result<(), Box<dyn Error>> {
+        let fixture = synthetic_stage_two_fixture()?;
+        let mut configuration: EventRichConfiguration =
+            serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+        let identity = physical_development::CONFIGURATION_IDENTITIES_V4;
+        configuration.schema_version = identity.0.to_owned();
+        configuration.runner_identity = identity.1.to_owned();
+        configuration.result_schema = identity.2.to_owned();
+        configuration.intervals.truncate(1);
+        configuration.intervals[0].end_exclusive_unix_nanos =
+            configuration.intervals[0].start_unix_nanos + 120_000_000_000;
+        for station in &mut configuration.stations {
+            for stream in &mut station.streams {
+                stream.objects.truncate(1);
+            }
+        }
+        let configuration_bytes = serde_json::to_vec(&configuration)?;
+        fs::write(&fixture.configuration_path, &configuration_bytes)?;
+        let request = serde_json::json!({"schema_version":"eew.scedc-corpus-plan.request/1","stage":"gate_a_development",
+            "plan_id":configuration.corpus.plan_id,"days":["2017-010"],
+            "stations":configuration.stations.iter().map(|s| serde_json::json!({"station":s.station_id,
+                "location":s.streams[0].fdsn.split('.').nth(2),"split_role":"development",
+                "channels":s.streams.iter().map(|stream|stream.fdsn.split('.').nth(3)).collect::<Vec<_>>() })).collect::<Vec<_>>()});
+        let request_bytes = serde_json::to_vec(&request)?;
+        let request_path = fixture._directory.path().join("request.json");
+        fs::write(&request_path, &request_bytes)?;
+        let output = fixture._directory.path().join("selected.json");
+        let arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            sha256_hex(&configuration_bytes),
+            request_path.display().to_string(),
+            sha256_hex(&request_bytes),
+            output.display().to_string(),
+            run_id.to_owned(),
+        ];
+        if expected.is_empty() {
+            assert!(
+                physical_development::export(arguments.into_iter())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not declared")
+            );
+            assert!(!output.exists());
+            return Ok(());
+        }
+        physical_development::export(arguments.into_iter())?;
+        let selected: serde_json::Value = serde_json::from_slice(&fs::read(&output)?)?;
+        assert_eq!(selected["station_order"], serde_json::to_value(expected)?);
+        assert!(
+            !selected["frames"]
+                .as_array()
+                .ok_or("selected frames")?
+                .is_empty()
+        );
+        for record in selected["records"]
+            .as_object()
+            .ok_or("selected records")?
+            .values()
+        {
+            let fdsn = stage_two::registered_fdsn(
+                record["normalization"]["canonical_source"]
+                    .as_str()
+                    .ok_or("source")?,
+            )?;
+            assert!(
+                expected
+                    .iter()
+                    .any(|station| fdsn.split('.').nth(1) == Some(*station))
+            );
+        }
+        assert_eq!(selected["warning_capability"], false);
+        assert_eq!(selected["scientific_qualification"], false);
         Ok(())
     }
 
