@@ -132,7 +132,14 @@ pub struct BackendService {
     lifecycle: Option<crate::lifecycle::BackendLifecycle>,
     decisions: Option<crate::decision::BackendDecision>,
     lifecycle_view_stamp: Option<(eew_core::EventLifecycleLedgerHead, bool, bool, BackendMode)>,
+    decision_view_stamp: Option<(
+        eew_core::DecisionLifecycleLedgerHead,
+        bool,
+        bool,
+        BackendMode,
+    )>,
     lifecycle_projection_clock: Arc<dyn Clock>,
+    owner_view_context: Option<(Sequence, u64, u32, u32)>,
 }
 
 impl BackendService {
@@ -148,6 +155,12 @@ impl BackendService {
             return Err(crate::decision::BackendDecisionError::ModeMismatch);
         }
         self.decisions = Some(decisions);
+        if let Err(error) = self.publish_lifecycle_view() {
+            self.decisions.take();
+            return Err(crate::decision::BackendDecisionError::Publication {
+                reason: error.to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -408,6 +421,8 @@ impl BackendService {
             lifecycle: None,
             decisions: None,
             lifecycle_view_stamp: None,
+            decision_view_stamp: None,
+            owner_view_context: None,
             lifecycle_projection_clock: Arc::new(SystemClock::new()),
         };
         // The input link, before anything derived from it. A client connecting
@@ -474,6 +489,7 @@ impl BackendService {
                 crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
                 crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
                 crate::lifecycle::LIFECYCLE_VIEW_SCHEMA.to_owned(),
+                crate::decision::DECISION_VIEW_SCHEMA.to_owned(),
                 eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned(),
                 eew_products::site::SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
             ],
@@ -1029,6 +1045,8 @@ impl BackendService {
         self.completed_order.clear();
         self.pending_resnapshot = true;
         self.lifecycle_view_stamp = None;
+        self.decision_view_stamp = None;
+        self.owner_view_context = None;
         self.publish_lifecycle_view()?;
         Ok(())
     }
@@ -1100,7 +1118,7 @@ impl BackendService {
             coalesced_from_sequence: None,
             changes,
         };
-        if self.lifecycle.is_some() {
+        if self.lifecycle.is_some() || self.decisions.is_some() {
             let bytes = serde_json::to_vec(&delta).map_err(|error| error.to_string())?;
             if !bytes
                 .len()
@@ -1672,7 +1690,16 @@ mod tests {
             }
         })
         .await??;
-        assert_eq!(service.snapshot().products, products);
+        let scientific = |items: Vec<eew_protocol::ProductEnvelope>| {
+            items
+                .into_iter()
+                .filter(|item| item.payload_schema_version != crate::decision::DECISION_VIEW_SCHEMA)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            scientific(service.snapshot().products),
+            scientific(products)
+        );
         service.mode = BackendMode::ArchiveReplay;
         assert!(matches!(
             service.submit_decision(tests::issue()),

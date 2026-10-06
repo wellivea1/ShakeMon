@@ -2,12 +2,12 @@
 //! delivery. Immutable commits and acknowledgement records precede cache adoption.
 
 use eew_capture::ImmutableObjectWriter;
+pub use eew_core::DecisionLifecycleRecord;
 use eew_core::{
     Clock, DecisionLifecycleCommand, DecisionLifecycleCommitReceipt, DecisionLifecycleLedger,
     DecisionLifecycleLedgerConfig, DecisionLifecycleLedgerError, DecisionLifecycleLedgerHead,
     DecisionLifecycleLedgerLimits, DecisionLifecycleLedgerSnapshot, DecisionLifecycleLedgerWorker,
     DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleProducer,
-    DecisionLifecycleRecord,
 };
 use eew_domain::{ContentHash, EvidenceClass};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,9 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::oneshot;
+
+mod view;
+pub use view::{DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -96,6 +99,8 @@ pub enum BackendDecisionError {
     Closed,
     #[error("backend decision is not configured for the current mode")]
     ModeMismatch,
+    #[error("backend decision publication: {reason}")]
+    Publication { reason: String },
 }
 fn storage_io(operation: &'static str, source: std::io::Error) -> DecisionLifecycleLedgerError {
     DecisionLifecycleLedgerError::Io { operation, source }

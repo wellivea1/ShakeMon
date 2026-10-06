@@ -1,0 +1,175 @@
+//! Typed recorded decisions; the client does not evaluate policy or clocks.
+
+use eew_backend::decision::{DecisionLifecycleRecord, DecisionView};
+use eew_protocol::ProductEnvelope;
+
+#[derive(Clone, Debug)]
+pub struct DecisionProjection {
+    pub view: DecisionView,
+    pub records: Vec<DecisionLifecycleRecord>,
+}
+pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, ()> {
+    let view: DecisionView = serde_json::from_value(envelope.payload.clone()).map_err(|_| ())?;
+    let owner = view.recorded_owner().map_err(|_| ())?;
+    let records = owner
+        .as_ref()
+        .map_or_else(Vec::new, |owner| owner.records().cloned().collect());
+    Ok(DecisionProjection { view, records })
+}
+
+#[cfg(test)]
+pub(crate) fn envelopes_for_tests() -> Vec<ProductEnvelope> {
+    use eew_backend::decision::{BackendDecision, BackendDecisionSettings};
+    use eew_core::{
+        DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
+        DecisionPolicyClass, DecisionTargetRef, ManualClock,
+    };
+    use eew_domain::{
+        ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp,
+    };
+    use eew_protocol::{
+        BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let temp = tempfile::TempDir::new().expect("fixture");
+        let digest = |value| ContentHash::from_bytes([value; 32]);
+        let now = ProtocolTimestamp::parse("2026-08-20T00:00:00Z").expect("UTC");
+        let clock = std::sync::Arc::new(ManualClock::new(
+            ServerReceiptTimestamp::new(now.utc()),
+            MonotonicTimestamp::from_nanos(10),
+        ));
+        let settings = BackendDecisionSettings {
+            evidence_class: EvidenceClass::SyntheticFaultInjection,
+            producer: DecisionLifecycleProducer {
+                software_sha256: digest(3),
+                configuration_sha256: digest(4),
+            },
+            max_decisions: 8,
+            max_targets: 4,
+            max_evidence_refs: 4,
+            max_event_refs: 4,
+            max_commits: 32,
+            max_storage_bytes: 1_048_576,
+        };
+        let mut manager = BackendDecision::open_or_create(
+            temp.path().join("decisions"),
+            settings,
+            digest(1),
+            digest(2),
+            clock,
+        )
+        .expect("owner");
+        manager
+            .submit(DecisionLifecycleCommand::Issue(DecisionDraft {
+                basis: DecisionBasis {
+                    policy_sha256: digest(5),
+                    evaluation_sha256: digest(6),
+                    policy_class: DecisionPolicyClass::Human,
+                    targets: vec![DecisionTargetRef {
+                        identity_sha256: digest(7),
+                        snapshot_sha256: digest(8),
+                    }],
+                    evidence_refs: vec![digest(9)],
+                    event_refs: vec![],
+                },
+                level: 2,
+                lease: DurationNanos::from_nanos(1000),
+            }))
+            .expect("issue");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if manager.poll().expect("poll").is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("bounded fixture");
+        let producer = ProducerIdentity {
+            component: "eew-backend".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build", "test").expect("id"),
+                commit_sha: "0".repeat(40),
+                version: "test".to_owned(),
+                target: "test".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: Sha256Hex::from_content_hash(digest(4)),
+        };
+        let limits = Limits {
+            maximum_message_bytes: 16_777_216,
+            maximum_snapshot_products: 10_000,
+            maximum_delta_changes: 1024,
+            maximum_waveform_viewport_samples: 262_144,
+            journal_capacity: 100_000,
+            maximum_monitored_sites: 32,
+        };
+        let mut service = eew_backend::BackendService::new(
+            "service.decision",
+            "epoch.decision",
+            producer,
+            now,
+            limits,
+        )
+        .expect("service");
+        service.attach_decisions(manager).expect("attach");
+        let mut envelopes = service.snapshot().products;
+        envelopes.retain(|envelope| {
+            envelope.payload_schema_version == eew_backend::decision::DECISION_VIEW_SCHEMA
+        });
+        service.close_decisions().await.expect("close");
+        envelopes
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::projection::Projected;
+
+    #[test]
+    fn decision_projection_preserves_records_and_refuses_corruption_or_qualification_inflation() {
+        let envelopes = envelopes_for_tests();
+        let valid = Projected::from_envelopes(&envelopes);
+        assert_eq!(valid.decision_views().len(), 1);
+        assert_eq!(valid.decision_views()[0].records.len(), 1);
+        let owner = valid.decision_views()[0]
+            .view
+            .recorded_owner()
+            .expect("valid")
+            .expect("owner");
+        assert_eq!(
+            valid.decision_views()[0].records,
+            owner.records().cloned().collect::<Vec<_>>()
+        );
+        assert!(valid.hypocenter().is_none());
+        assert!(valid.grid().is_none());
+        for (field, value) in [
+            ("host_utc_qualified", serde_json::json!(true)),
+            ("data_age_nanos", serde_json::json!(0)),
+            ("current_leases_evaluated", serde_json::json!(true)),
+            ("policy_references_verified", serde_json::json!(true)),
+            ("scientific_policy_available", serde_json::json!(true)),
+            ("warning_capability", serde_json::json!(true)),
+            ("protective_action_capability", serde_json::json!(true)),
+            ("scope", serde_json::json!("mode_mismatch")),
+            (
+                "checkpoint_sha256",
+                serde_json::to_value(eew_domain::ContentHash::from_bytes([0; 32])).expect("hash"),
+            ),
+        ] {
+            let mut bad = envelopes.clone();
+            bad[0].payload[field] = value;
+            let rejected = Projected::from_envelopes(&bad);
+            assert!(rejected.decision_views().is_empty(), "{field}");
+            assert_eq!(rejected.undecodable.len(), 1, "{field}");
+            assert!(rejected.ledger[0].decode_failed);
+            assert!(rejected.hypocenter().is_none());
+        }
+    }
+}

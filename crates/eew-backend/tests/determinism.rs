@@ -22,8 +22,10 @@ use sha2::{Digest, Sha256};
 const EXPECTED_JOURNAL_SHA256: &str =
     "f58226db7acf004e67ace0aae8d0d67d4cd96e6999481b07f61f9b81cd5fdd31";
 
-/// The final snapshot now advertises the acknowledged lifecycle payload.
+/// The final snapshot advertises acknowledged event and decision payloads.
 const EXPECTED_FINAL_SNAPSHOT_SHA256: &str =
+    "0ca2071c83092504fbe3372404deeb5b58fa9b46ddd4a2d1851eaa87ae8295c7";
+const EXPECTED_PRE_DECISION_SNAPSHOT_SHA256: &str =
     "820c09d340d88d7bee7b22e7b5be3ed3697b017f752f8cf01d47e9aed8426570";
 /// Removing only that capability must reproduce the previous fixture exactly.
 const EXPECTED_PRE_LIFECYCLE_SNAPSHOT_SHA256: &str =
@@ -91,6 +93,18 @@ fn play_through() -> Result<(String, String), Box<dyn Error>> {
     final_state.message_id = id("message.pinned")?;
     snapshot.update(serde_json::to_vec(&final_state)?);
     let mut previous = final_state;
+    previous
+        .capabilities
+        .product_schema_versions
+        .retain(|schema| schema != eew_backend::decision::DECISION_VIEW_SCHEMA);
+    let mut previous_decision_hash = Sha256::new();
+    previous_decision_hash.update(b"eew.bundled-scenario.final-snapshot/3\0");
+    previous_decision_hash.update(serde_json::to_vec(&previous)?);
+    assert_eq!(
+        hex(&previous_decision_hash.finalize()),
+        EXPECTED_PRE_DECISION_SNAPSHOT_SHA256,
+        "the previous fixture must differ only by decision payload advertisement"
+    );
     previous
         .capabilities
         .product_schema_versions

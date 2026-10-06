@@ -139,6 +139,44 @@ mod tests {
         assert_eq!(projected.lifecycle_views()[0].rows[0].event_sequence, 1);
     }
 
+    #[test]
+    fn acknowledged_decision_state_provenance_and_limits_reach_accessibility_tree() {
+        let projected = crate::projection::Projected::from_envelopes(
+            &crate::projection::decision_envelopes_for_tests(),
+        );
+        let update = tree_of(|ui| views::decision_details(ui, &projected));
+        let text = readable(&update);
+        for expected in [
+            "local decision lifecycle",
+            "scientific policy",
+            "notifications unavailable",
+            "unverified",
+            "unqualified",
+            "decision 1",
+            "revision 1",
+            "active",
+            "issue",
+            "policy ordinal",
+            "evaluation",
+            "target",
+            "snapshot",
+            "expiry",
+            "clock epoch",
+            "acknowledged commit",
+            "evidence",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(projected.hypocenter().is_none());
+        assert_eq!(
+            projected.decision_views()[0].records[0]
+                .identity
+                .decision_id
+                .sequence,
+            1
+        );
+    }
+
     /// Nodes of an interactive role, as `(role, label)`.
     fn controls(update: &accesskit::TreeUpdate) -> Vec<(accesskit::Role, String)> {
         update

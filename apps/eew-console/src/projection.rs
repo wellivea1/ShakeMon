@@ -12,6 +12,11 @@
 
 use eew_backend::WaveformViewport;
 use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
+
+mod decision;
+pub use decision::DecisionProjection;
+#[cfg(test)]
+pub(crate) use decision::envelopes_for_tests as decision_envelopes_for_tests;
 use eew_products::{
     arrival::ArrivalField,
     detection::DetectionCandidate,
@@ -150,6 +155,7 @@ pub struct Projected {
     detections: Vec<StationProduct<DetectionCandidate>>,
     picks: Vec<StationProduct<PhasePick>>,
     lifecycle_views: Vec<LifecycleProjection>,
+    decision_views: Vec<DecisionProjection>,
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     hypocenter: Option<GeoPoint>,
@@ -352,6 +358,18 @@ impl Projected {
                 self.lifecycle_views
                     .push(LifecycleProjection { view, rows });
             }
+            EnvelopeKind::DiagnosticEvent
+                if envelope.payload_schema_version
+                    == eew_backend::decision::DECISION_VIEW_SCHEMA =>
+            {
+                match decision::project(envelope) {
+                    Ok(projection) => self.decision_views.push(projection),
+                    Err(()) => {
+                        self.undecodable.push(envelope.product_kind);
+                        return false;
+                    }
+                }
+            }
             EnvelopeKind::DetectionObservation => {
                 let candidate = decode!(DetectionCandidate);
                 if candidate.schema_version != envelope.payload_schema_version
@@ -526,6 +544,11 @@ impl Projected {
     #[must_use]
     pub fn lifecycle_views(&self) -> &[LifecycleProjection] {
         &self.lifecycle_views
+    }
+
+    #[must_use]
+    pub fn decision_views(&self) -> &[DecisionProjection] {
+        &self.decision_views
     }
 
     /// Products that are current: active or final.

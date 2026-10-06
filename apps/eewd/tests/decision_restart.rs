@@ -112,6 +112,77 @@ fn authored_decision_expires_without_a_console_and_restarts_without_another_issu
     let head = await_ack(&mut daemon, &root, 3)?;
     let registration = fs::read(root.join("registration.json"))?;
     let registration_hash = ContentHash::from_bytes(Sha256::digest(&registration).into());
+    // Reconnect after no-console expiry and read the complete acknowledged view.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let published = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                #[cfg(windows)]
+                let mut stream =
+                    tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint)?;
+                #[cfg(not(windows))]
+                let mut stream = tokio::net::UnixStream::connect(&endpoint).await?;
+                let hello = eew_backend::client_hello(
+                    "console.decision-test",
+                    eew_protocol::BuildIdentity {
+                        build_id: eew_protocol::OpaqueId::new("build", "test")?,
+                        commit_sha: "0".repeat(40),
+                        version: "test".to_owned(),
+                        target: "test".to_owned(),
+                        dirty: false,
+                    },
+                    eew_protocol::ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                    u64::from(eew_backend::DEFAULT_MAX_FRAME_BYTES),
+                )?;
+                eew_backend::write_frame(
+                    &mut stream,
+                    &eew_protocol::LogicalMessage::ClientHello(Box::new(hello)),
+                    eew_backend::DEFAULT_MAX_FRAME_BYTES,
+                )
+                .await?;
+                let _: eew_protocol::LogicalMessage =
+                    eew_backend::read_frame(&mut stream, eew_backend::DEFAULT_MAX_FRAME_BYTES)
+                        .await?;
+                let snapshot: eew_protocol::LogicalMessage =
+                    eew_backend::read_frame(&mut stream, eew_backend::DEFAULT_MAX_FRAME_BYTES)
+                        .await?;
+                let eew_protocol::LogicalMessage::Snapshot(snapshot) = snapshot else {
+                    return Err::<_, Box<dyn Error>>("snapshot".into());
+                };
+                let envelope = snapshot
+                    .products
+                    .iter()
+                    .find(|product| {
+                        product.payload_schema_version
+                            == eew_backend::decision::DECISION_VIEW_SCHEMA
+                    })
+                    .ok_or("decision view")?;
+                let view: eew_backend::decision::DecisionView =
+                    serde_json::from_value(envelope.payload.clone())?;
+                if view.acknowledged_head == head {
+                    return Ok::<_, Box<dyn Error>>(view);
+                }
+                drop(stream);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    })??;
+    assert_eq!(published.registration_sha256, registration_hash);
+    assert_eq!(published.acknowledged_head, head);
+    assert_eq!(
+        published
+            .recorded_owner()?
+            .ok_or("owner")?
+            .records()
+            .next()
+            .ok_or("decision")?
+            .state,
+        DecisionLifecycleState::Expired
+    );
+    assert!(!published.warning_capability);
     let registered: serde_json::Value = serde_json::from_slice(&registration)?;
     let binary = fs::read(env!("CARGO_BIN_EXE_eewd"))?;
     assert_eq!(

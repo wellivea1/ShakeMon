@@ -45,9 +45,9 @@ not yet implemented as an authoritative end-to-end system.
   retain revision batches and checkpoints, with anchored deterministic replay,
   bounded storage and acknowledgement-before-receipt worker delivery. Explicit
   daemon ownership preserves registered history across restart; read-only CLI
-  inspection verifies independently retained anchors. Client projection,
-  reference-content verification, scientific policy evaluation, hysteresis and
-  notifications remain open.
+  inspection verifies independently retained anchors. The console displays a
+  complete acknowledged decision view. Reference-content verification, scientific
+  policy evaluation, hysteresis and notifications remain open.
 
 These are component, development transport, synthetic/fault, or explicitly historical replay results.
 They establish no detector accuracy, warning-time, provider availability, or
@@ -131,7 +131,7 @@ the same root without `--lifecycle-demo` to retain its history without adding a 
 
 To retain separate local-decision bookkeeping, add `--decision-root PRIVATE_ROOT`
 to `eewd --serve`. Its root must be separate from event roots and predecessors,
-with an existing parent. New unregistered directories are refused. The decision
+with an existing parent. Existing unregistered directories are refused. The decision
 ledger is bounded at 4,096 commits / 1 GiB; control records have separate bounds.
 Capacity exhaustion is explicit, and decision continuation remains unfinished.
 The offline daemon retains synthetic/fault evidence and enables no scientific
@@ -148,8 +148,13 @@ The daemon logs the registration hash and an acknowledged sequence/commit hash
 for independently retained inspection anchors. Enable informational logs with
 `RUST_LOG=info` if your environment filters that record. Expiry runs without a console.
 Stop the daemon before inspection; restart the same root without `--decision-demo`
-to verify its history without issuing another decision. Decision records are
-currently available through the CLI; console projection remains unfinished.
+to verify its history without issuing another decision. The console's Products
+view shows decision identity, revision/action/cause, policy/evaluation/target
+references, recorded clocks and storage/lease-clock degradation. Each diagnostic
+delta and reconnect snapshot preserves the complete acknowledged owner checkpoint,
+including terminal and pruned state. Mode-incompatible or oversized records show
+explicit unavailability; a bounded view can recover when publication space returns.
+These rows contain no scientific policy evaluation or notification delivery state.
 
 ~~~text
 cargo run -p eewctl -- decision inspect --root PRIVATE_ROOT --registration-sha256 RETAINED_REGISTRATION_SHA256 --acknowledged-sequence RETAINED_SEQUENCE --acknowledged-commit-sha256 RETAINED_COMMIT_SHA256 --json

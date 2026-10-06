@@ -276,6 +276,8 @@ pub fn products(
     ui.add_space(rhythm::SECTION_GAP);
     lifecycle_details(ui, projected);
     ui.add_space(rhythm::SECTION_GAP);
+    decision_details(ui, projected);
+    ui.add_space(rhythm::SECTION_GAP);
     product_ledger(ui, projected);
 }
 
@@ -356,6 +358,113 @@ pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
                     }
                     for reference in &row.evidence_refs {
                         ui.label(format!("Evidence {reference}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
+    use eew_backend::decision::DecisionViewScope;
+    section(ui, "Local decision lifecycle");
+    note(
+        ui,
+        "Recorded bookkeeping. Scientific policy and notifications unavailable. Policy references are unverified; data age and host UTC quality are unqualified. Recorded leases have no client countdown.",
+    );
+    if projected.decision_views().is_empty() {
+        note(ui, "No decision owner view has been published.");
+    }
+    for projection in projected.decision_views() {
+        let view = &projection.view;
+        ui.label(format!(
+            "Decision authority {}; evidence {:?}; acknowledged commit {}",
+            view.authority_sha256.to_hex(),
+            view.current_writer.evidence_class,
+            view.acknowledged_head.sequence
+        ));
+        ui.label(format!(
+            "Registration {}; checkpoint {}",
+            view.registration_sha256.to_hex(),
+            view.checkpoint_sha256.to_hex()
+        ));
+        if view.storage_faulted {
+            note(
+                ui,
+                "Decision storage degraded: showing the last acknowledged state; verified reopen is required.",
+            );
+        }
+        if view.lease_clock_faulted {
+            note(
+                ui,
+                "Decision lease clock degraded: deadlines remain as recorded; expiry processing is unavailable.",
+            );
+        }
+        match view.scope {
+            DecisionViewScope::ModeMismatch => note(
+                ui,
+                "Decision records are unavailable in the current session mode.",
+            ),
+            DecisionViewScope::PublicationBound => note(
+                ui,
+                "Decision records exceed the configured publication bounds and are unavailable.",
+            ),
+            DecisionViewScope::Admitted => {
+                if projection.records.is_empty() {
+                    note(
+                        ui,
+                        "No decision records are retained in the current owner cache.",
+                    );
+                }
+                for record in &projection.records {
+                    ui.separator();
+                    ui.label(format!(
+                        "Decision {} / revision {} — {:?} ({:?}); cause {:?}",
+                        record.identity.decision_id.sequence,
+                        record.identity.revision,
+                        record.state,
+                        record.action,
+                        record.cause
+                    ));
+                    if let Some(previous) = record.supersedes_revision {
+                        ui.label(format!("Supersedes revision {previous}"));
+                    }
+                    ui.label(format!(
+                        "Policy class {:?}; level {} (policy ordinal)",
+                        record.basis.policy_class, record.level
+                    ));
+                    ui.label(format!(
+                        "Policy {}; evaluation {}",
+                        record.basis.policy_sha256.to_hex(),
+                        record.basis.evaluation_sha256.to_hex()
+                    ));
+                    ui.label(format!(
+                        "Reported host UTC {}; clock epoch {}",
+                        eew_protocol::ProtocolTimestamp::from_utc(record.generated_at_utc.utc()),
+                        record.clock_epoch_sha256.to_hex()
+                    ));
+                    ui.label(format!(
+                        "Recorded monotonic generation {} ns; expiry {} ns",
+                        record.generated_at_monotonic.nanos(),
+                        record.expires_at_monotonic.nanos()
+                    ));
+                    for target in &record.basis.targets {
+                        ui.label(format!(
+                            "Target {}; snapshot {}",
+                            target.identity_sha256.to_hex(),
+                            target.snapshot_sha256.to_hex()
+                        ));
+                    }
+                    for evidence in &record.basis.evidence_refs {
+                        ui.label(format!("Evidence {}", evidence.to_hex()));
+                    }
+                    for event in &record.basis.event_refs {
+                        ui.label(format!(
+                            "Event reference authority {}; event {} / revision {}",
+                            event.event_id.authority_sha256.to_hex(),
+                            event.event_id.sequence,
+                            event.revision
+                        ));
                     }
                 }
             }

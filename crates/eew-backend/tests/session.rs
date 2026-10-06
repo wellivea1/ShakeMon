@@ -290,6 +290,26 @@ async fn decision_expiry_is_committed_while_a_client_frame_is_incomplete()
         root.join("ledger/commit-00000000000000000004.json"),
     )?)?;
     assert_eq!(commit["revisions"][0]["state"], "expired");
+    let expiry: LogicalMessage = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES),
+    )
+    .await??;
+    let LogicalMessage::Delta(expiry) = expiry else {
+        return Err("decision expiry delta before completing the frame".into());
+    };
+    let projected: eew_backend::decision::DecisionView =
+        serde_json::from_value(expiry.changes[0].product.payload.clone())?;
+    assert_eq!(
+        projected
+            .recorded_owner()?
+            .ok_or("owner")?
+            .records()
+            .next()
+            .ok_or("decision")?
+            .state,
+        DecisionLifecycleState::Expired
+    );
     client.write_all(&header[2..]).await?;
     client.write_all(&body).await?;
     let response: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
@@ -298,7 +318,15 @@ async fn decision_expiry_is_committed_while_a_client_frame_is_incomplete()
     assert!(matches!(snapshot, LogicalMessage::Snapshot(_)));
     let (served, current) = server.await??;
     assert_eq!(served, Served::Resnapshot);
-    assert_eq!(current, products);
+    let scientific = |items: Vec<eew_protocol::ProductEnvelope>| {
+        items
+            .into_iter()
+            .filter(|item| {
+                item.payload_schema_version != eew_backend::decision::DECISION_VIEW_SCHEMA
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scientific(current), scientific(products));
     Ok(())
 }
 
