@@ -72,6 +72,26 @@ impl Archive {
         ordinal: u64,
     ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let bytes = record_bytes(station, channel, first_sample_index, samples)?;
+        self.admit(
+            metadata,
+            station,
+            channel,
+            (first_sample_index, samples.len()),
+            &bytes,
+            ordinal,
+        )
+    }
+
+    fn admit(
+        &self,
+        metadata: &AdmittedStationXmlSnapshot,
+        station: &str,
+        channel: &str,
+        sample_span: (usize, usize),
+        bytes: &[u8],
+        ordinal: u64,
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
+        let (first_sample_index, sample_count) = sample_span;
         let origin = ArchiveOrigin {
             provider: "test-archive".to_owned(),
             endpoint: "test-bucket".to_owned(),
@@ -81,14 +101,14 @@ impl Archive {
             // identity -- correctly.
             object_key: format!(
                 "{station}-{channel}-{first_sample_index}-{}.ms",
-                samples.len()
+                sample_count
             ),
             receipt_sha256: "a".repeat(64),
         };
         Ok(Arc::new(normalize_archive_record(
             &self.writer,
             &origin,
-            &bytes,
+            bytes,
             ordinal,
             MiniSeedLimits::default(),
             &[metadata],
@@ -390,6 +410,7 @@ struct ValidityProbe {
     observed_bits: Rc<RefCell<Vec<u64>>>,
     seen: u64,
     last_reset: ResetReason,
+    emissions: Option<Vec<(u64, u64)>>,
 }
 
 impl CandidateDetector for ValidityProbe {
@@ -407,8 +428,16 @@ impl CandidateDetector for ValidityProbe {
     }
     fn observe(&mut self, value: f64, _eligibility: Eligibility) -> Step {
         self.observed_bits.borrow_mut().push(value.to_bits());
-        let candidate = (self.seen == 0).then_some(Onset {
-            first_crossing_index: 0,
+        let crossing = self.emissions.as_ref().map_or_else(
+            || (self.seen == 0).then_some(0),
+            |emissions| {
+                emissions
+                    .iter()
+                    .find_map(|&(emitted, crossing)| (self.seen == emitted).then_some(crossing))
+            },
+        );
+        let candidate = crossing.map(|first_crossing_index| Onset {
+            first_crossing_index,
             first_crossing_value: 1.0,
             peak_value: 1.0,
             threshold: 0.5,
@@ -464,6 +493,298 @@ fn validity_frames(warmup_nanos: u64) -> Result<Vec<DetectorInputFrame>, Box<dyn
     )
 }
 
+/// Actual miniSEED 2 records with a 1 us Blockette 1001 quantum, reproducing
+/// the retained DJJ 8.394/8.396 ms phase changes without changing sample values.
+fn precision_frames(
+    phases: &[i8],
+    config: DetectorInputPipelineConfig,
+    traces: &[Vec<i32>; 3],
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    precision_frames_from(0, phases, config, traces)
+}
+
+fn precision_frames_from(
+    first_window: usize,
+    phases: &[i8],
+    config: DetectorInputPipelineConfig,
+    traces: &[Vec<i32>; 3],
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    let archive = Archive::new()?;
+    let metadata = snapshot(STATION)?;
+    let clock = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    );
+    let mut pipeline = DetectorInputPipeline::new(config);
+    let mut produced = Vec::new();
+    let mut ordinal = 0;
+    for (window, &phase) in phases.iter().enumerate() {
+        let first = window * SAMPLES_PER_SECOND;
+        for (channel, trace) in CHANNELS.iter().zip(traces) {
+            let mut start = start_time(first + first_window * SAMPLES_PER_SECOND)?;
+            start.nanosecond = 8_300_000;
+            let record = MseedRecord::new()
+                .with_nslc(NETWORK, STATION, LOCATION, channel)
+                .with_start_time(start)
+                .with_sample_rate(RATE_HZ)
+                .with_encoding(EncodingFormat::Int32)
+                .with_samples(Samples::Int(
+                    trace[first..first + SAMPLES_PER_SECOND].to_vec(),
+                ))
+                .with_record_length(1_024)
+                .with_timing_quality(100);
+            let mut bytes = encode(&record)?;
+            // Encoder's fixed 1000 -> 1001 layout, also used by core's
+            // admitted microsecond-precision reference fixture.
+            assert_eq!(&bytes[56..58], &1_001_u16.to_be_bytes());
+            bytes[61] = phase.to_be_bytes()[0];
+            let normalized = archive.admit(
+                &metadata,
+                STATION,
+                channel,
+                (first, SAMPLES_PER_SECOND),
+                &bytes,
+                ordinal,
+            )?;
+            ordinal += 1;
+            produced.extend(pipeline.ingest(&normalized, &clock)?.into_frames());
+            clock.advance(DurationNanos::from_nanos(1))?;
+        }
+        clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
+        produced.extend(pipeline.advance(&clock)?);
+    }
+    clock.advance(DurationNanos::from_nanos(500_000_000))?;
+    produced.extend(pipeline.finish(&clock)?);
+    assert!(!pipeline.is_poisoned());
+    Ok(produced)
+}
+
+fn source_times(frames: &[DetectorInputFrame]) -> Result<Vec<UtcTimestamp>, Box<dyn Error>> {
+    let mut times = Vec::new();
+    for frame in frames {
+        if let Some(canonical) = frame.canonical()
+            && let Some(first) = canonical.validity().valid_from_output_sample_index
+        {
+            let start = canonical.output_start_utc().ok_or("missing source time")?;
+            for index in first..canonical.values().len() {
+                times.push(UtcTimestamp::from_unix_nanos(
+                    start.unix_nanos() + i64::try_from(index)? * 20_000_000,
+                )?);
+            }
+        }
+    }
+    Ok(times)
+}
+
+#[test]
+fn precision_admitted_phases_keep_state_and_original_crossing_times() -> Result<(), Box<dyn Error>>
+{
+    let phases = [94, 94, 94, 94, 94, 96, 94, 94, 94, 94];
+    let frames = precision_frames(&phases, pipeline_config()?, &waveform(1_000, 1_000))?;
+    assert_eq!(frames.len(), phases.len());
+    let times = source_times(&frames)?;
+    let initial = frames[..5]
+        .iter()
+        .filter_map(DetectorInputFrame::canonical)
+        .map(|samples| samples.validity().valid_sample_count)
+        .sum::<usize>();
+    let initial = u64::try_from(initial)?;
+    let emissions = vec![(initial + 5, initial + 3), (initial + 51, initial + 49)];
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let mut config = StationProcessorConfig::unselected();
+    config.refinement.post_seconds = 3.0;
+    let mut processor = StationProcessor::new(config, |_| {
+        Ok(ValidityProbe {
+            observed_bits: observed.clone(),
+            seen: 0,
+            last_reset: ResetReason::FirstObservation,
+            emissions: Some(emissions.clone()),
+        })
+    })?;
+    let clock = manual_clock()?;
+    let mut candidates = Vec::new();
+    let mut admissions = Vec::new();
+    for frame in &frames {
+        let outcome = processor.observe(frame, &clock)?;
+        assert!(
+            outcome
+                .resets()
+                .iter()
+                .all(|reason| *reason == FrameResetReason::FirstFrame)
+        );
+        candidates.extend(outcome.candidates().to_vec());
+        admissions.extend(outcome.precision_continuity().cloned());
+    }
+    assert_eq!(processor.statistics().precision_continuations, 2);
+    assert_eq!(
+        admissions.iter().map(|a| a.delta_nanos).collect::<Vec<_>>(),
+        [2_000, -2_000]
+    );
+    for admission in &admissions {
+        assert_eq!(admission.allowance_nanos, 2_001);
+        assert_eq!(admission.ambiguity_period_nanos, 10_000_000);
+        assert_eq!(
+            admission.current_window_index,
+            admission.previous_window_index + 1
+        );
+        assert_eq!(
+            admission.current_start_utc.unix_nanos() - admission.previous_end_utc.unix_nanos(),
+            i64::try_from(admission.delta_nanos)?
+        );
+    }
+    assert_eq!(candidates.len(), emissions.len());
+    for (candidate, &(latest, crossing)) in candidates.iter().zip(&emissions) {
+        assert_eq!(candidate.first_sample_utc, times[0]);
+        assert_eq!(candidate.latest_sample_utc, times[usize::try_from(latest)?]);
+        assert_eq!(
+            candidate.first_crossing_utc,
+            times[usize::try_from(crossing)?]
+        );
+        candidate.validate()?;
+    }
+    let expected = frames
+        .iter()
+        .filter_map(DetectorInputFrame::canonical)
+        .flat_map(|samples| {
+            samples.values()[samples
+                .validity()
+                .valid_from_output_sample_index
+                .unwrap_or(samples.values().len())..]
+                .iter()
+                .map(|v| v.z_up.to_bits())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(*observed.borrow(), expected);
+    Ok(())
+}
+
+#[test]
+fn precision_does_not_bridge_skipped_repeated_or_changed_basis_frames() -> Result<(), Box<dyn Error>>
+{
+    let phases = [94, 94, 94, 94, 94, 96, 94, 94, 94, 94];
+    let frames = precision_frames(&phases, pipeline_config()?, &waveform(1_000, 1_000))?;
+    let base = pipeline_config()?;
+    let different = DetectorInputPipelineConfig::new(
+        base.component_assembly(),
+        base.waveform_health(),
+        eew_core::CausalPassbandConfig::new(0.6, 20.0, 1_000_000, 64, 4_096)?,
+        base.resampling(),
+        base.orientation(),
+        base.component_coherence(),
+    );
+    let changed = precision_frames(&phases, different, &waveform(1_000, 1_000))?;
+    let restarted = precision_frames_from(5, &[94; 3], pipeline_config()?, &waveform(300, 300))?;
+    for (current, expected_reason) in [
+        (&frames[6], FrameResetReason::TimeDiscontinuity),
+        (&frames[4], FrameResetReason::TimeDiscontinuity),
+        (&changed[5], FrameResetReason::ProcessingBasisChanged),
+        (&restarted[0], FrameResetReason::UpstreamDiscontinuity),
+    ] {
+        let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), |_| {
+            Ok(ValidityProbe {
+                observed_bits: Rc::new(RefCell::new(Vec::new())),
+                seen: 0,
+                last_reset: ResetReason::FirstObservation,
+                emissions: None,
+            })
+        })?;
+        let clock = manual_clock()?;
+        processor.observe(&frames[4], &clock)?;
+        let outcome = processor.observe(current, &clock)?;
+        assert!(outcome.resets().contains(&expected_reason));
+        assert!(outcome.precision_continuity().is_none());
+        assert_eq!(processor.statistics().precision_continuations, 0);
+        let samples = current.canonical().ok_or("missing canonical")?;
+        let first = samples
+            .validity()
+            .valid_from_output_sample_index
+            .ok_or("missing valid suffix")?;
+        assert_eq!(
+            outcome.candidates()[0].first_sample_utc,
+            UtcTimestamp::from_unix_nanos(
+                samples
+                    .output_start_utc()
+                    .ok_or("missing start")?
+                    .unix_nanos()
+                    + i64::try_from(first)? * 20_000_000,
+            )?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn precision_admitted_candidate_and_pick_utc_follow_each_source_frame() -> Result<(), Box<dyn Error>>
+{
+    let reference = precision_frames(
+        &[94; 30],
+        pipeline_config()?,
+        &waveform(3_000, WARMUP_SAMPLES),
+    )?;
+    let phases = (0..30)
+        .map(|index| if index % 2 == 0 { 94 } else { 96 })
+        .collect::<Vec<_>>();
+    let shifted = precision_frames(
+        &phases,
+        pipeline_config()?,
+        &waveform(3_000, WARMUP_SAMPLES),
+    )?;
+    let reference_times = source_times(&reference)?;
+    let shifted_times = source_times(&shifted)?;
+    assert_eq!(reference_times.len(), shifted_times.len());
+    let run = |frames: &[DetectorInputFrame]| -> Result<_, Box<dyn Error>> {
+        let mut processor = processor()?;
+        let clock = manual_clock()?;
+        let mut candidates = Vec::new();
+        let mut picks = Vec::new();
+        for frame in frames {
+            let outcome = processor.observe(frame, &clock)?;
+            assert!(
+                !outcome
+                    .resets()
+                    .contains(&FrameResetReason::TimeDiscontinuity)
+            );
+            candidates.extend(outcome.candidates().to_vec());
+            picks.extend(outcome.picks().to_vec());
+        }
+        Ok((candidates, picks))
+    };
+    let (reference_candidates, reference_picks) = run(&reference)?;
+    let (shifted_candidates, shifted_picks) = run(&shifted)?;
+    assert!(!reference_candidates.is_empty() && !reference_picks.is_empty());
+    assert_eq!(reference_candidates.len(), shifted_candidates.len());
+    assert_eq!(reference_picks.len(), shifted_picks.len());
+    let mapped = |time| -> Result<_, Box<dyn Error>> {
+        Ok(shifted_times[reference_times
+            .iter()
+            .position(|&value| value == time)
+            .ok_or("missing source ordinal")?])
+    };
+    let mut changed_times = 0;
+    for (a, b) in reference_candidates.iter().zip(&shifted_candidates) {
+        assert_eq!(b.first_sample_utc, mapped(a.first_sample_utc)?);
+        assert_eq!(b.first_crossing_utc, mapped(a.first_crossing_utc)?);
+        assert_eq!(b.latest_sample_utc, mapped(a.latest_sample_utc)?);
+        assert_eq!(
+            a.characteristic_value.to_bits(),
+            b.characteristic_value.to_bits()
+        );
+        changed_times += usize::from(a.first_crossing_utc != b.first_crossing_utc);
+        b.validate()?;
+    }
+    for (a, b) in reference_picks.iter().zip(&shifted_picks) {
+        assert_eq!(b.onset_utc, mapped(a.onset_utc)?);
+        assert_eq!(a.family, b.family);
+        changed_times += usize::from(a.onset_utc != b.onset_utc);
+        b.validate()?;
+    }
+    assert!(
+        changed_times > 0,
+        "the fixture must exercise shifted product timestamps"
+    );
+    Ok(())
+}
+
 #[test]
 fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
 -> Result<(), Box<dyn Error>> {
@@ -474,6 +795,7 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
             observed_bits: observed.clone(),
             seen: 0,
             last_reset: ResetReason::FirstObservation,
+            emissions: None,
         })
     })?;
     let clock = manual_clock()?;
@@ -515,8 +837,8 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
         u64::try_from(expected.len())?
     );
     let stats = processor.statistics();
-    assert_eq!(stats.processor_identity, "eew-station/frame-to-pick/2");
-    assert_eq!(stats.schema_version, "eew.station-processor.statistics/2");
+    assert_eq!(stats.processor_identity, "eew-station/frame-to-pick/3");
+    assert_eq!(stats.schema_version, "eew.station-processor.statistics/3");
     assert_eq!(stats.frames_without_valid_canonical_samples, invalid_frames);
     let total = produced
         .iter()
@@ -539,7 +861,7 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
         candidate
             .lineage
             .pipeline_identity
-            .contains("eew-station/frame-to-pick/2")
+            .contains("eew-station/frame-to-pick/3")
     );
     candidate
         .timing
@@ -608,6 +930,7 @@ fn canonical_validity_gaps_discard_pending_history_and_match_fresh_suffix()
                     observed_bits: observed.clone(),
                     seen: 0,
                     last_reset: ResetReason::FirstObservation,
+                    emissions: None,
                 })
             })
         };

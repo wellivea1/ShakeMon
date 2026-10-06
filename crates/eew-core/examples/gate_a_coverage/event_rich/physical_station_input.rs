@@ -130,7 +130,8 @@ pub(super) fn check(
         }
         let window = &frame.component_window().summary().window_timing_basis;
         checked_frames.push(json!({"group":frame.component_window().summary().group,
-            "window_index":window.window_index,"expected_values":count,"observed_values":actual.count-before}));
+            "window_index":window.window_index,"expected_values":count,"observed_values":actual.count-before,
+            "precision_continuity":outcome.precision_continuity()}));
     }
     let statistics = processor.statistics();
     if statistics.samples_observed != expected_count
