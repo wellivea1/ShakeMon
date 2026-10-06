@@ -24,6 +24,9 @@ use eew_protocol::{
 };
 use sha2::{Digest, Sha256};
 
+mod decision;
+pub use decision::DecisionOptions;
+
 /// Bounds this backend will not exceed, stated to every client that connects.
 const LIMITS: Limits = Limits {
     maximum_message_bytes: 16_777_216,
@@ -58,7 +61,9 @@ pub async fn run(
     lifecycle_root: Option<PathBuf>,
     lifecycle_predecessors: Vec<PathBuf>,
     lifecycle_demo: bool,
+    decisions: DecisionOptions,
 ) -> Result<()> {
+    decisions.validate(lifecycle_root.as_deref(), &lifecycle_predecessors)?;
     if lifecycle_demo {
         anyhow::ensure!(
             lifecycle_root.as_ref().is_some_and(|root| !root.exists())
@@ -132,6 +137,7 @@ pub async fn run(
             "backend lifecycle registration and recovery admitted"
         );
     }
+    decisions.attach(&mut service).await?;
     tracing::info!(
         monitored_site_persistence = if service.site_registry().persistence_configured() {
             "explicit_local_file"

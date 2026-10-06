@@ -43,9 +43,11 @@ not yet implemented as an authoritative end-to-end system.
   issue/update/escalate/downgrade, target-set changes, cancellation and expiry.
   Caller-owned policy/evaluation references retain provenance. Immutable commits
   retain revision batches and checkpoints, with anchored deterministic replay,
-  bounded storage and acknowledgement-before-receipt worker delivery. Registered
-  backend integration, reference-content verification, scientific policy
-  evaluation, hysteresis and notifications remain open.
+  bounded storage and acknowledgement-before-receipt worker delivery. Explicit
+  daemon ownership preserves registered history across restart; read-only CLI
+  inspection verifies independently retained anchors. Client projection,
+  reference-content verification, scientific policy evaluation, hysteresis and
+  notifications remain open.
 
 These are component, development transport, synthetic/fault, or explicitly historical replay results.
 They establish no detector accuracy, warning-time, provider availability, or
@@ -126,6 +128,40 @@ The explicit demo refuses existing roots and predecessor chains. Its record
 expires in the background without a connected UI and remains visible on reconnect.
 It uses synthetic/fault evidence with no waveform or scientific source. Restart
 the same root without `--lifecycle-demo` to retain its history without adding a birth.
+
+To retain separate local-decision bookkeeping, add `--decision-root PRIVATE_ROOT`
+to `eewd --serve`. Its root must be separate from event roots and predecessors,
+with an existing parent. New unregistered directories are refused. The decision
+ledger is bounded at 4,096 commits / 1 GiB; control records have separate bounds.
+Capacity exhaustion is explicit, and decision continuation remains unfinished.
+The offline daemon retains synthetic/fault evidence and enables no scientific
+policy, notification or protective action.
+
+For one project-authored decision with a two-second lease, choose a new absent
+root and preserve the structured startup output outside that root:
+
+~~~text
+cargo run -p eewd -- --serve --decision-root PRIVATE_NEW_DECISION_ROOT --decision-demo
+~~~
+
+The daemon logs the registration hash and an acknowledged sequence/commit hash
+for independently retained inspection anchors. Enable informational logs with
+`RUST_LOG=info` if your environment filters that record. Expiry runs without a console.
+Stop the daemon before inspection; restart the same root without `--decision-demo`
+to verify its history without issuing another decision. Decision records are
+currently available through the CLI; console projection remains unfinished.
+
+~~~text
+cargo run -p eewctl -- decision inspect --root PRIVATE_ROOT --registration-sha256 RETAINED_REGISTRATION_SHA256 --acknowledged-sequence RETAINED_SEQUENCE --acknowledged-commit-sha256 RETAINED_COMMIT_SHA256 --json
+~~~
+
+This clock-free command reports recorded decisions, provenance references,
+acknowledged/verified heads, checkpoint identity and any unacknowledged tail.
+It preserves bytes and recorded leases, including at full capacity. It does not
+verify referenced policy/scientific content or adopt a later tail. The startup
+anchors protect the prefix they identify; retain newer acknowledged anchors
+separately when stronger rollback detection is needed. Hashes are integrity
+anchors, not signatures. Windows directory/power-loss qualification remains open.
 
 A stopped registered lifecycle root, including one at capacity, can be inspected
 without clock recovery or new acknowledgement. Supply the registration hash and

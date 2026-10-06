@@ -79,6 +79,8 @@ struct Cli {
         conflicts_with = "lifecycle_predecessor_root"
     )]
     lifecycle_demo: bool,
+    #[command(flatten)]
+    decisions: serve::DecisionOptions,
 }
 
 fn main() -> ExitCode {
@@ -153,6 +155,7 @@ async fn run(cli: Cli) -> Result<()> {
             cli.lifecycle_root.clone(),
             cli.lifecycle_predecessor_root.clone(),
             cli.lifecycle_demo,
+            cli.decisions,
         )
         .await;
     }
@@ -322,6 +325,38 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn decision_flags_require_the_offline_server_and_explicit_root() {
+        for arguments in [
+            vec!["eewd", "--decision-root", "private"],
+            vec!["eewd", "--serve", "--decision-demo"],
+            vec!["eewd", "--development-capture", "--decision-demo"],
+            vec!["eewd", "--dry-run", "--decision-demo"],
+            vec!["eewd", "--serve", "--dry-run", "--decision-root", "private"],
+            vec![
+                "eewd",
+                "--development-capture",
+                "--decision-root",
+                "private",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(arguments.clone()).is_err(),
+                "{arguments:?}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--decision-root",
+                "private",
+                "--decision-demo"
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn schema_three_dry_run_prepares_topology_and_non_dry_run_requires_injected_transport()

@@ -1,0 +1,228 @@
+//! Actual offline daemon ownership, expiry, restart and configuration refusal.
+
+use eew_backend::decision::BackendDecision;
+use eew_core::{DecisionLifecycleLedgerHead, DecisionLifecycleState, DecisionRevisionCause};
+use eew_domain::{ContentHash, EvidenceClass};
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _stop = self.0.kill();
+        let _wait = self.0.wait();
+    }
+}
+fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eewd"));
+    command.stdin(Stdio::null());
+    command.env("RUST_LOG", "info");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+fn endpoint(temp: &Path) -> Result<String, Box<dyn Error>> {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    #[cfg(windows)]
+    {
+        let _directory = temp;
+        Ok(format!(
+            r"\\.\pipe\eew-decision-test-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(temp
+            .join(format!("decision-{nonce}.sock"))
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+fn start(root: &Path, endpoint: &str, demo: bool) -> Result<Daemon, Box<dyn Error>> {
+    let mut command = command();
+    command
+        .args(["--serve", "--endpoint", endpoint, "--decision-root"])
+        .arg(root)
+        .stdout(fs::File::create(root.parent().ok_or("root parent")?.join(
+            if demo {
+                "decision-demo.jsonl"
+            } else {
+                "decision-restart.jsonl"
+            },
+        ))?)
+        .stderr(Stdio::piped());
+    if demo {
+        command.arg("--decision-demo");
+    }
+    Ok(Daemon(command.spawn()?))
+}
+fn await_ack(
+    daemon: &mut Daemon,
+    root: &Path,
+    ordinal: usize,
+) -> Result<DecisionLifecycleLedgerHead, Box<dyn Error>> {
+    let until = Instant::now() + Duration::from_secs(15);
+    let path = root.join(format!("ack-{ordinal:04}.json"));
+    loop {
+        if let Some(status) = daemon.0.try_wait()? {
+            return Err(format!("daemon exited before decision acknowledgement: {status}").into());
+        }
+        if path.exists() {
+            let ack: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            return Ok(serde_json::from_value(ack["head"].clone())?);
+        }
+        if Instant::now() >= until {
+            return Err("decision acknowledgement timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+type RetainedFiles = Vec<(PathBuf, Vec<u8>)>;
+fn retained(root: &Path) -> Result<RetainedFiles, Box<dyn Error>> {
+    let mut result = Vec::new();
+    for directory in [root.to_owned(), root.join("ledger")] {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() && entry.file_name() != ".eew-local-decision.lock" {
+                result.push((entry.path(), fs::read(entry.path())?));
+            }
+        }
+    }
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
+}
+
+#[test]
+fn authored_decision_expires_without_a_console_and_restarts_without_another_issue()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempfile::TempDir::new()?;
+    let root = temp.path().join("decisions");
+    let endpoint = endpoint(temp.path())?;
+    let mut daemon = start(&root, &endpoint, true)?;
+    let head = await_ack(&mut daemon, &root, 3)?;
+    let registration = fs::read(root.join("registration.json"))?;
+    let registration_hash = ContentHash::from_bytes(Sha256::digest(&registration).into());
+    let registered: serde_json::Value = serde_json::from_slice(&registration)?;
+    let binary = fs::read(env!("CARGO_BIN_EXE_eewd"))?;
+    assert_eq!(
+        registered["settings"]["producer"]["software_sha256"],
+        serde_json::json!(Sha256::digest(binary).to_vec())
+    );
+    assert_eq!(
+        registered["schema_version"],
+        "eew.backend-decision.registration/1"
+    );
+    drop(daemon);
+    let startup = fs::read_to_string(temp.path().join("decision-demo.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .find(|record| record["fields"]["registration_sha256"].is_string())
+        .ok_or("startup anchors")?;
+    assert_eq!(
+        startup["fields"]["registration_sha256"],
+        registration_hash.to_hex()
+    );
+    let retained_startup_head = DecisionLifecycleLedgerHead {
+        sequence: startup["fields"]["acknowledged_sequence"]
+            .as_u64()
+            .ok_or("startup sequence")?,
+        commit_sha256: ContentHash::from_hex(
+            startup["fields"]["acknowledged_commit_sha256"]
+                .as_str()
+                .ok_or("startup hash")?,
+        )?,
+    };
+    let old = retained(&root)?;
+    let snapshot = BackendDecision::read_snapshot(&root, registration_hash, retained_startup_head)?;
+    assert_eq!(snapshot.acknowledged_head(), head);
+    let owner = snapshot.ledger().owner();
+    assert_eq!(
+        owner.evidence_class(),
+        EvidenceClass::SyntheticFaultInjection
+    );
+    let record = owner.records().next().ok_or("decision")?.clone();
+    assert_eq!(owner.records().len(), 1);
+    assert_eq!(record.identity.decision_id.sequence, 1);
+    assert_eq!(record.identity.revision, 2);
+    assert_eq!(record.state, DecisionLifecycleState::Expired);
+    assert_eq!(record.cause, DecisionRevisionCause::LeaseExpired);
+    assert!(record.basis.event_refs.is_empty());
+    let issue_commit: serde_json::Value = serde_json::from_slice(&fs::read(
+        root.join("ledger/commit-00000000000000000003.json"),
+    )?)?;
+    let issued: eew_core::DecisionLifecycleRecord =
+        serde_json::from_value(issue_commit["revisions"][0].clone())?;
+    assert_eq!(
+        issued.expires_at_monotonic.nanos() - issued.generated_at_monotonic.nanos(),
+        2_000_000_000
+    );
+    assert!(record.generated_at_monotonic >= issued.expires_at_monotonic);
+    assert_eq!(record.basis, issued.basis);
+    let authority = owner.authority_sha256();
+    drop(snapshot);
+    let refused = command()
+        .args(["--serve", "--endpoint", &endpoint, "--decision-root"])
+        .arg(&root)
+        .arg("--decision-demo")
+        .output()?;
+    assert!(!refused.status.success());
+    assert_eq!(retained(&root)?, old);
+    #[cfg(not(windows))]
+    if Path::new(&endpoint).exists() {
+        fs::remove_file(&endpoint)?;
+    }
+    let mut restarted = start(&root, &endpoint, false)?;
+    let recovered = await_ack(&mut restarted, &root, 4)?;
+    assert_eq!(recovered.sequence, head.sequence + 1);
+    drop(restarted);
+    let snapshot = BackendDecision::read_snapshot(&root, registration_hash, recovered)?;
+    assert_eq!(snapshot.ledger().owner().authority_sha256(), authority);
+    assert_eq!(snapshot.ledger().owner().records().next(), Some(&record));
+    for (path, bytes) in old {
+        assert_eq!(fs::read(path)?, bytes);
+    }
+    assert_eq!(fs::read(root.join("registration.json"))?, registration);
+    Ok(())
+}
+
+#[test]
+fn overlapping_storage_and_unregistered_demo_roots_fail_before_creation()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempfile::TempDir::new()?;
+    let endpoint = endpoint(temp.path())?;
+    let absent = temp.path().join("same");
+    let alias = temp.path().join(".").join("same");
+    let refused = command()
+        .args(["--serve", "--endpoint", &endpoint, "--lifecycle-root"])
+        .arg(&absent)
+        .arg("--decision-root")
+        .arg(&alias)
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("separate and non-nested"));
+    assert!(!absent.exists());
+    let existing = temp.path().join("unregistered");
+    fs::create_dir(&existing)?;
+    fs::write(existing.join("owned.txt"), b"pre-existing bytes")?;
+    let refused = command()
+        .args(["--serve", "--endpoint", &endpoint, "--decision-root"])
+        .arg(&existing)
+        .arg("--decision-demo")
+        .output()?;
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(existing.join("owned.txt"))?, b"pre-existing bytes");
+    assert_eq!(fs::read_dir(&existing)?.count(), 1);
+    Ok(())
+}

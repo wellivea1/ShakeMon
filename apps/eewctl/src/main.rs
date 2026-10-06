@@ -73,6 +73,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect stopped decision storage from independently retained anchors.
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCommand,
+    },
     /// Inspect or explicitly continue stopped lifecycle storage from retained anchors.
     Lifecycle {
         #[command(subcommand)]
@@ -128,6 +133,29 @@ enum LifecycleCommand {
         #[arg(long)]
         configuration_sha256: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum DecisionCommand {
+    /// Verify recorded decisions without clock recovery, acknowledgement or writes.
+    Inspect {
+        #[command(flatten)]
+        source: DecisionSource,
+    },
+}
+#[derive(Debug, clap::Args)]
+struct DecisionSource {
+    #[arg(long)]
+    root: PathBuf,
+    /// Registration hash retained outside the inspected root.
+    #[arg(long)]
+    registration_sha256: String,
+    /// Sequence of an independently retained acknowledged head.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    acknowledged_sequence: u64,
+    /// Commit hash of that independently retained acknowledged head.
+    #[arg(long)]
+    acknowledged_commit_sha256: String,
 }
 
 #[derive(Debug, clap::Args)]
@@ -591,6 +619,56 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
+        Command::Decision {
+            command: DecisionCommand::Inspect { source },
+        } => {
+            let anchor = eew_core::DecisionLifecycleLedgerHead {
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
+            };
+            let snapshot = eew_backend::decision::BackendDecision::read_snapshot(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
+                anchor,
+            )?;
+            let owner = snapshot.ledger().owner();
+            let checkpoint = owner.checkpoint_bytes()?;
+            let records = owner.records().collect::<Vec<_>>();
+            let output = serde_json::json!({
+                "schema_version": "eewctl.decision-snapshot/1",
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_recorded_state",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": owner.authority_sha256(),
+                "evidence_class": owner.evidence_class(),
+                "supplied_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(&checkpoint).into()),
+                "stored_ledger_bytes": snapshot.ledger().stored_bytes(),
+                "uncommitted_temporaries": snapshot.ledger().uncommitted_temporaries(),
+                "records_as_recorded": records,
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "policy_references_verified": false,
+                "scientific_policy_available": false,
+                "read_only": true,
+                "warning_capability": false,
+                "protective_action_capability": false,
+                "qualification": "verified recorded state; no current lease, reference-content, adoption or power-loss qualification",
+            });
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; decision recorded head {}; acknowledged head {}; {} recorded decisions; unacknowledged tail: {}; current leases unevaluated",
+                    snapshot.ledger().head().sequence,
+                    snapshot.acknowledged_head().sequence,
+                    records.len(),
+                    snapshot.has_unacknowledged_tail(),
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
         Command::Lifecycle {
             command: LifecycleCommand::Inspect { source },
         } => {
