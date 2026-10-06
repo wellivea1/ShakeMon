@@ -23,7 +23,8 @@ pub const DECISION_LIFECYCLE_RECORD_SCHEMA: &str = "eew.local-decision.revision/
 pub const DECISION_LIFECYCLE_CHECKPOINT_SCHEMA: &str = "eew.local-decision.checkpoint/1";
 pub const MAX_DECISION_LIFECYCLE_CHECKPOINT_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionLifecycleLimits {
     max_decisions: usize,
     max_targets: usize,
@@ -51,6 +52,26 @@ impl DecisionLifecycleLimits {
             max_evidence_refs,
             max_event_refs,
         })
+    }
+
+    pub(crate) fn check_command_bounds(
+        self,
+        command: &DecisionLifecycleCommand,
+    ) -> Result<(), DecisionLifecycleError> {
+        let basis = match command {
+            DecisionLifecycleCommand::Issue(draft)
+            | DecisionLifecycleCommand::Revise { draft, .. } => Some(&draft.basis),
+            DecisionLifecycleCommand::Cancel { basis, .. } => Some(basis),
+            _ => None,
+        };
+        if basis.is_some_and(|basis| {
+            basis.targets.len() > self.max_targets
+                || basis.evidence_refs.len() > self.max_evidence_refs
+                || basis.event_refs.len() > self.max_event_refs
+        }) {
+            return Err(DecisionLifecycleError::CapacityExceeded);
+        }
+        Ok(())
     }
 }
 

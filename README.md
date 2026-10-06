@@ -41,9 +41,11 @@ not yet implemented as an authoritative end-to-end system.
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
 - A separate bounded Rust local-decision lifecycle component with revisioned
   issue/update/escalate/downgrade, target-set changes, cancellation and expiry.
-  Caller-owned policy/evaluation references retain provenance; checkpoint and
-  clock-recovery tests preserve identity. Decision persistence/backend delivery,
-  scientific policy evaluation, hysteresis and notifications remain open.
+  Caller-owned policy/evaluation references retain provenance. Immutable commits
+  retain revision batches and checkpoints, with anchored deterministic replay,
+  bounded storage and acknowledgement-before-receipt worker delivery. Registered
+  backend integration, reference-content verification, scientific policy
+  evaluation, hysteresis and notifications remain open.
 
 These are component, development transport, synthetic/fault, or explicitly historical replay results.
 They establish no detector accuracy, warning-time, provider availability, or

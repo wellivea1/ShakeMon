@@ -32,6 +32,7 @@ mod coverage_watermark;
 #[cfg(test)]
 mod coverage_watermark_tests;
 mod decision_lifecycle;
+mod decision_lifecycle_ledger;
 mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
@@ -259,6 +260,13 @@ pub use decision_lifecycle::{
     DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleRecord, DecisionLifecycleRef,
     DecisionLifecycleState, DecisionPolicyClass, DecisionRevisionCause, DecisionTargetRef,
     LifecycleDecisionId, MAX_DECISION_LIFECYCLE_CHECKPOINT_BYTES,
+};
+pub use decision_lifecycle_ledger::{
+    DECISION_LIFECYCLE_LEDGER_SCHEMA, DecisionLifecycleCommitReceipt, DecisionLifecycleLedger,
+    DecisionLifecycleLedgerClient, DecisionLifecycleLedgerConfig, DecisionLifecycleLedgerError,
+    DecisionLifecycleLedgerFlushBoundary, DecisionLifecycleLedgerHead,
+    DecisionLifecycleLedgerLimits, DecisionLifecycleLedgerSnapshot, DecisionLifecycleLedgerWorker,
+    DecisionLifecycleProducer, MAX_DECISION_LIFECYCLE_COMMIT_BYTES,
 };
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
