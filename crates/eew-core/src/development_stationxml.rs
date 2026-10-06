@@ -160,7 +160,7 @@ impl DevelopmentStationXmlConfig {
             parser,
         )?
         .with_repeated_utf8_charset()?
-        .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV3)?;
+        .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV4)?;
         Ok(ValidatedDevelopmentStationXml {
             registry,
             profile,

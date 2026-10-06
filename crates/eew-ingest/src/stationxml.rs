@@ -38,6 +38,7 @@ const STATIONXML_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1";
 const SUPPORTED_STATIONXML_SCHEMA_VERSIONS: [&str; 2] = ["1.1", "1.2"];
 const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/2";
 const PROVIDER_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/3";
+const COUNT_UNIT_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/4";
 
 /// Versioned admission semantics; released v2 parsing remains available.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -46,6 +47,8 @@ pub enum StationXmlAdmissionProfile {
     LegacyV2,
     /// ASCII-compatible bytes, FDSN UTC for zone-free date-times, exact wide epochs.
     ProviderV3,
+    /// Provider v3 conventions plus explicit count/COUNTS spelling normalization.
+    ProviderV4,
 }
 
 impl StationXmlAdmissionProfile {
@@ -54,12 +57,14 @@ impl StationXmlAdmissionProfile {
         match self {
             Self::LegacyV2 => PARSER_IDENTITY,
             Self::ProviderV3 => PROVIDER_PARSER_IDENTITY,
+            Self::ProviderV4 => COUNT_UNIT_PARSER_IDENTITY,
         }
     }
     pub fn from_parser_identity(value: &str) -> Result<Self, StationXmlError> {
         match value {
             PARSER_IDENTITY => Ok(Self::LegacyV2),
             PROVIDER_PARSER_IDENTITY => Ok(Self::ProviderV3),
+            COUNT_UNIT_PARSER_IDENTITY => Ok(Self::ProviderV4),
             _ => Err(StationXmlError::InvalidMetadata {
                 field: "parser_identity",
                 reason: "unsupported StationXML admission identity",
@@ -1157,7 +1162,7 @@ fn preflight_document(
                     let encoding = encoding.map_err(|error| invalid_xml(error.to_string()))?;
                     let ascii = encoding.as_ref().eq_ignore_ascii_case(b"ascii")
                         || encoding.as_ref().eq_ignore_ascii_case(b"us-ascii");
-                    if profile == StationXmlAdmissionProfile::ProviderV3
+                    if profile != StationXmlAdmissionProfile::LegacyV2
                         && ascii
                         && document.is_ascii()
                     {
@@ -1414,7 +1419,7 @@ fn validate_explicit_timestamp(
     value: &str,
     profile: StationXmlAdmissionProfile,
 ) -> Result<bool, StationXmlError> {
-    if profile == StationXmlAdmissionProfile::ProviderV3 {
+    if profile != StationXmlAdmissionProfile::LegacyV2 {
         // No precision truncation or ambiguous leap-second folding.
         if value.as_bytes().get(17..19) == Some(b"60")
             || (value.as_bytes().get(19) == Some(&b'.')
@@ -1426,7 +1431,7 @@ fn validate_explicit_timestamp(
     if OffsetDateTime::parse(value, &Rfc3339).is_ok() {
         return Ok(false);
     }
-    if profile == StationXmlAdmissionProfile::ProviderV3
+    if profile != StationXmlAdmissionProfile::LegacyV2
         && OffsetDateTime::parse(&format!("{value}Z"), &Rfc3339).is_ok()
     {
         return Ok(true);
@@ -1704,7 +1709,7 @@ fn build_snapshot(
         document_source: inventory.source,
         document_sender: inventory.sender,
         document_created_utc: created,
-        admission_conventions: (profile == StationXmlAdmissionProfile::ProviderV3)
+        admission_conventions: (profile != StationXmlAdmissionProfile::LegacyV2)
             .then_some(conventions),
         counts,
         catalog: ChannelEpochCatalog { epochs },
@@ -2118,11 +2123,11 @@ fn analyze_response(
         issues.insert(StationXmlSupportIssue::MissingSensitivity);
     }
     let input_units = sensitivity
-        .map(|value| normalized_unit(&value.input_units, "sensitivity input units"))
+        .map(|value| normalized_unit(&value.input_units, "sensitivity input units", profile))
         .transpose()?
         .flatten();
     let output_units = sensitivity
-        .map(|value| normalized_unit(&value.output_units, "sensitivity output units"))
+        .map(|value| normalized_unit(&value.output_units, "sensitivity output units", profile))
         .transpose()?
         .flatten();
     if sensitivity.is_some()
@@ -2143,8 +2148,8 @@ fn analyze_response(
     for stage in stages {
         match stage.resolved_units() {
             Some((input, output)) => {
-                let input = normalized_unit(input, "response-stage input units")?;
-                let output = normalized_unit(output, "response-stage output units")?;
+                let input = normalized_unit(input, "response-stage input units", profile)?;
+                let output = normalized_unit(output, "response-stage output units", profile)?;
                 if input.is_none() || output.is_none() {
                     issues.insert(StationXmlSupportIssue::MissingStageUnits);
                     stage_units.push(None);
@@ -2225,8 +2230,16 @@ fn retain_instrument_response(
             Ok(AdmittedInstrumentSensitivity {
                 value: value.value,
                 frequency_hz: value.frequency,
-                input_units: normalized_unit(&value.input_units, "sensitivity input units")?,
-                output_units: normalized_unit(&value.output_units, "sensitivity output units")?,
+                input_units: normalized_unit(
+                    &value.input_units,
+                    "sensitivity input units",
+                    profile,
+                )?,
+                output_units: normalized_unit(
+                    &value.output_units,
+                    "sensitivity output units",
+                    profile,
+                )?,
             })
         })
         .transpose()?;
@@ -2234,7 +2247,7 @@ fn retain_instrument_response(
     source_stages.sort_by_key(|stage| stage.number);
     let stages = source_stages
         .into_iter()
-        .map(retain_response_stage)
+        .map(|stage| retain_response_stage(stage, profile))
         .collect::<Result<Vec<_>, _>>()?;
     let retained_model_sha256 = retained_response_model_hash(
         snapshot_sha256,
@@ -2263,15 +2276,18 @@ fn transforms_signal(stage: &ResponseStage) -> bool {
     stage.poles_zeros.is_some() || stage.coefficients.is_some() || stage.fir.is_some()
 }
 
-fn retain_response_stage(stage: &ResponseStage) -> Result<AdmittedResponseStage, StationXmlError> {
+fn retain_response_stage(
+    stage: &ResponseStage,
+    profile: StationXmlAdmissionProfile,
+) -> Result<AdmittedResponseStage, StationXmlError> {
     let serialized = serde_json::to_vec(stage).map_err(|_| StationXmlError::InvalidMetadata {
         field: "response stage",
         reason: "validated response stage could not be deterministically serialized",
     })?;
     let (input_units, output_units) = if let Some((input, output)) = stage.resolved_units() {
         (
-            normalized_unit(input, "response-stage input units")?,
-            normalized_unit(output, "response-stage output units")?,
+            normalized_unit(input, "response-stage input units", profile)?,
+            normalized_unit(output, "response-stage output units", profile)?,
         )
     } else {
         (None, None)
@@ -2541,7 +2557,11 @@ fn validate_response_stage(stage: &ResponseStage) -> Result<(), StationXmlError>
     Ok(())
 }
 
-fn normalized_unit(units: &Units, field: &'static str) -> Result<Option<String>, StationXmlError> {
+fn normalized_unit(
+    units: &Units,
+    field: &'static str,
+    profile: StationXmlAdmissionProfile,
+) -> Result<Option<String>, StationXmlError> {
     if units.name.is_empty() {
         return Ok(None);
     }
@@ -2554,7 +2574,15 @@ fn normalized_unit(units: &Units, field: &'static str) -> Result<Option<String>,
             reason: "unit name must be bounded trimmed printable ASCII",
         });
     }
-    Ok(Some(units.name.to_ascii_uppercase()))
+    // FDSN recommends singular `count` for digital counts. Existing profiles
+    // retain their original uppercase spelling and calibration verdicts. The
+    // new identity maps only the explicitly declared singular spelling to our
+    // existing canonical COUNTS unit; no missing or scaled unit is inferred.
+    let mut unit = units.name.to_ascii_uppercase();
+    if profile == StationXmlAdmissionProfile::ProviderV4 && unit == "COUNT" {
+        unit = "COUNTS".to_owned();
+    }
+    Ok(Some(unit))
 }
 
 fn content_hash(bytes: &[u8]) -> ContentHash {
@@ -2573,6 +2601,7 @@ fn epoch_hash(
     hasher.update(match profile {
         StationXmlAdmissionProfile::LegacyV2 => b"stationxml-channel-epoch-v1\0",
         StationXmlAdmissionProfile::ProviderV3 => b"stationxml-channel-epoch-v2\0",
+        StationXmlAdmissionProfile::ProviderV4 => b"stationxml-channel-epoch-v3\0",
     });
     hasher.update(snapshot.as_bytes());
     hasher.update(source.canonical().as_bytes());
@@ -2747,6 +2776,109 @@ mod tests {
             CalibrationSupport::Unsupported(issues)
                 if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_v4_normalizes_declared_count_units_without_reinterpreting_old_profiles()
+    -> Result<(), Box<dyn Error>> {
+        let response = GAIN_ONLY_MIDDLE_STAGE_RESPONSE.replace(
+            "<OutputUnits><Name>COUNTS</Name></OutputUnits>\n      <CfTransferFunctionType>",
+            "<OutputUnits><Name>count</Name></OutputUnits>\n      <CfTransferFunctionType>",
+        );
+        let bytes = document(&channel("2024-01-01T00:00:00Z", None, &response));
+        let metadata_provenance = provenance()?;
+        let read = |profile| {
+            admit_stationxml(
+                &bytes,
+                metadata_provenance.clone().with_admission_profile(profile),
+                StationXmlLimits::default(),
+            )
+        };
+        let current = read(StationXmlAdmissionProfile::ProviderV4)?;
+        assert_eq!(current.raw_document(), bytes);
+        assert_eq!(current.raw_sha256(), content_hash(&bytes));
+        let epoch = &current.catalog().epochs()[0];
+        assert_eq!(
+            epoch.calibration_support(),
+            &CalibrationSupport::CompleteResponse
+        );
+        let model = epoch.instrument_response().ok_or("missing model")?;
+        assert_eq!(model.parser_identity(), COUNT_UNIT_PARSER_IDENTITY);
+        assert_eq!(model.stages()[2].output_units(), Some("COUNTS"));
+        for profile in [
+            StationXmlAdmissionProfile::LegacyV2,
+            StationXmlAdmissionProfile::ProviderV3,
+        ] {
+            let old = read(profile)?;
+            let old_epoch = &old.catalog().epochs()[0];
+            assert!(
+                matches!(old_epoch.calibration_support(), CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch))
+            );
+            let old_model = old_epoch.instrument_response().ok_or("missing old model")?;
+            assert_eq!(old_model.stages()[2].output_units(), Some("COUNT"));
+            assert_eq!(
+                old_model.decoded_response_sha256(),
+                model.decoded_response_sha256()
+            );
+            assert_ne!(
+                old_model.retained_model_sha256(),
+                model.retained_model_sha256()
+            );
+            assert_ne!(old_epoch.epoch_sha256(), epoch.epoch_sha256());
+            assert_eq!(old.raw_sha256(), current.raw_sha256());
+            assert_eq!(
+                StationXmlAdmissionProfile::from_parser_identity(profile.parser_identity())?,
+                profile
+            );
+        }
+        assert_eq!(
+            StationXmlAdmissionProfile::from_parser_identity(model.parser_identity())?,
+            StationXmlAdmissionProfile::ProviderV4
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_v4_count_alias_does_not_infer_missing_scaled_or_different_units()
+    -> Result<(), Box<dyn Error>> {
+        let metadata_provenance = provenance()?;
+        let read = |response: &str| {
+            admit_stationxml(
+                &document(&channel("2024-01-01T00:00:00Z", None, response)),
+                metadata_provenance
+                    .clone()
+                    .with_admission_profile(StationXmlAdmissionProfile::ProviderV4),
+                StationXmlLimits::default(),
+            )
+        };
+        for unit in ["count", "Count", "COUNT", "counts", "COUNTS"] {
+            let snapshot = read(&GAIN_ONLY_MIDDLE_STAGE_RESPONSE.replace("COUNTS", unit))?;
+            let epoch = &snapshot.catalog().epochs()[0];
+            assert_eq!(epoch.output_units(), Some("COUNTS"));
+            assert_eq!(
+                epoch.calibration_support(),
+                &CalibrationSupport::CompleteResponse
+            );
+        }
+        for unit in ["", "MCOUNT", "COUNT/S", "COUNTS/S", "COUNTER", "V"] {
+            let snapshot = read(&GAIN_ONLY_MIDDLE_STAGE_RESPONSE.replace("COUNTS", unit))?;
+            assert!(
+                matches!(snapshot.catalog().epochs()[0].calibration_support(), CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::OutputUnitsAreNotCounts))
+            );
+        }
+        let mismatched = GAIN_ONLY_MIDDLE_STAGE_RESPONSE
+            .replace(
+                "<Coefficients>\n      <InputUnits><Name>V</Name></InputUnits>",
+                "<Coefficients>\n      <InputUnits><Name>PA</Name></InputUnits>",
+            )
+            .replace("COUNTS", "count");
+        assert!(
+            matches!(read(&mismatched)?.catalog().epochs()[0].calibration_support(), CalibrationSupport::Unsupported(issues)
+            if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch))
+        );
         Ok(())
     }
 
@@ -3780,7 +3912,7 @@ mod tests {
         ) {
             let outcome = std::panic::catch_unwind(|| {
                 if let Ok(provenance) = provenance() {
-                    for profile in [StationXmlAdmissionProfile::LegacyV2, StationXmlAdmissionProfile::ProviderV3] {
+                    for profile in [StationXmlAdmissionProfile::LegacyV2, StationXmlAdmissionProfile::ProviderV3, StationXmlAdmissionProfile::ProviderV4] {
                         let _admission = admit_stationxml(&bytes, provenance.clone().with_admission_profile(profile), StationXmlLimits::default());
                     }
                 }

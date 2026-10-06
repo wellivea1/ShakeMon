@@ -78,7 +78,48 @@ fn parser_generations_reopen_exactly_and_cannot_relabel_existing_content()
             .unix_nanos(),
         16_756_761_599_000_000_000
     );
-    assert_eq!(store.verify_all()?.snapshot_count, 2);
+    let count_text = stationxml("4").replace("COUNTS", "count");
+    let count_candidate = admit_stationxml(
+        count_text.as_bytes(),
+        legacy
+            .provenance()
+            .clone()
+            .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV4),
+        StationXmlLimits::default(),
+    )?;
+    let count_receipt = store.persist_snapshot(&count_candidate)?;
+    let count_manifest = fs::read(directory.path().join(&count_receipt.manifest_file))?;
+    let count_loaded = store.load_snapshot(count_candidate.raw_sha256())?;
+    assert_eq!(count_loaded.snapshot().catalog(), count_candidate.catalog());
+    assert_eq!(
+        count_loaded.snapshot().raw_document(),
+        count_text.as_bytes()
+    );
+    assert_eq!(
+        count_loaded.snapshot().catalog().epochs()[0].output_units(),
+        Some("COUNTS")
+    );
+    assert_eq!(
+        count_loaded.snapshot().provenance().parser_identity(),
+        "stationxml-rs/0.2.4+eew-preflight/4"
+    );
+    let count_as_old = admit_stationxml(
+        count_text.as_bytes(),
+        legacy
+            .provenance()
+            .clone()
+            .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV3),
+        StationXmlLimits::default(),
+    )?;
+    assert!(matches!(
+        store.ensure_snapshot_content(&count_as_old),
+        Err(StationXmlStoreError::ImmutableConflict { .. })
+    ));
+    assert_eq!(
+        fs::read(directory.path().join(&count_receipt.manifest_file))?,
+        count_manifest
+    );
+    assert_eq!(store.verify_all()?.snapshot_count, 3);
     Ok(())
 }
 

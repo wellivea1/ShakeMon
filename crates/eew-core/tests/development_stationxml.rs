@@ -38,6 +38,22 @@ fn metadata_profile_derives_exact_sources_without_io_and_rejects_ambiguous_activ
         "network=FR&station=ABJF&location=00&channel=HHZ&level=response&includerestricted=false"
     ));
     assert_eq!(profile.maximum_attempts(), 2);
+    let current_identity = profile
+        .profile()
+        .clone()
+        .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV4)?;
+    let previous_identity = profile
+        .profile()
+        .clone()
+        .with_admission_profile(eew_ingest::StationXmlAdmissionProfile::ProviderV3)?;
+    assert_eq!(
+        profile.profile().profile_identity_sha256(),
+        current_identity.profile_identity_sha256()
+    );
+    assert_ne!(
+        profile.profile().profile_identity_sha256(),
+        previous_identity.profile_identity_sha256()
+    );
     assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
     for invalid in [
         text.replace("schema_version = 4", "schema_version = 3"),

@@ -395,6 +395,7 @@ enum SeedLinkProtocolCli {
 enum StationXmlAdmissionCli {
     LegacyV2,
     ProviderV3,
+    ProviderV4,
 }
 
 impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
@@ -402,6 +403,7 @@ impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
         match value {
             StationXmlAdmissionCli::LegacyV2 => Self::LegacyV2,
             StationXmlAdmissionCli::ProviderV3 => Self::ProviderV3,
+            StationXmlAdmissionCli::ProviderV4 => Self::ProviderV4,
         }
     }
 }
@@ -1040,7 +1042,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 &[&metadata],
             )?;
             let output = WaveformNormalizationOutput {
-                schema_version: if *stationxml_admission == StationXmlAdmissionCli::ProviderV3 {
+                schema_version: if *stationxml_admission != StationXmlAdmissionCli::LegacyV2 {
                     "eewctl.waveform.normalize/3"
                 } else {
                     "eewctl.waveform.normalize/2"
@@ -1422,7 +1424,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.unavailable_windows == 0
                 });
             let output = ComponentAssemblyOutput {
-                schema_version: if *stationxml_admission == StationXmlAdmissionCli::ProviderV3 {
+                schema_version: if *stationxml_admission != StationXmlAdmissionCli::LegacyV2 {
                     "eewctl.waveform.assemble/13"
                 } else {
                     "eewctl.waveform.assemble/12"

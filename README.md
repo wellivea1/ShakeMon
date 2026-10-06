@@ -279,15 +279,20 @@ an unresolved worker remains a failure. Waveform receipt-clock quality and data
 age remain unqualified. Metadata freshness describes time since retrieval,
 not the provider's inventory accuracy. Scientific live processing remains open.
 
-Development refresh uses the versioned `provider-v3` StationXML admission profile.
+Development refresh uses the versioned `provider-v4` StationXML admission profile.
 It accepts ASCII declarations only when the original bytes are all ASCII, records
 timezone-free full date-times as UTC under the FDSN convention, and preserves exact
 metadata epochs through year 9999. Epoch nanoseconds outside the signed 64-bit
 range serialize as decimal strings. Sample and receipt clocks keep their existing
 bounds. Original XML bytes, selected parser identity and admission conventions
 remain traceable; unsupported calibration stays explicitly unavailable.
+This profile also normalizes explicitly declared `count` and `counts` to the
+existing canonical digital-count unit. It does not infer missing units or change
+unit scales. Original unit spellings remain in the retained XML and decoded
+response identity; normalized response models carry the new parser identity.
 Offline `waveform normalize` and `waveform assemble` select this profile with
-`--stationxml-admission provider-v3`; their default remains `legacy-v2`. Existing
+`--stationxml-admission provider-v4`; their default remains `legacy-v2`.
+`provider-v3` retains its original unit interpretation. Existing
 stored snapshots reopen with their recorded parser version. Rejected metadata
 preserves raw capture and the admission failure evidence.
 
