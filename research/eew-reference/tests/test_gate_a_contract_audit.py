@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
+from eew_reference.canonical import canonical_sha256
 from eew_reference.gate_a_contract_audit import (
     AUDIT_IDENTITY,
+    HASH_DOMAIN,
     SCHEMA_VERSION,
     build_audit,
     serialized_audit,
 )
+from public_audit_conformance import assert_audit_conformance
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 FIXTURE = (
@@ -27,15 +33,58 @@ def _families() -> list[dict[str, Any]]:
     return cast(list[dict[str, Any]], result["families"])
 
 
-def test_audit_is_deterministic_and_matches_committed_fixture() -> None:
+def test_audit_is_deterministic_and_conforms_to_committed_fixture() -> None:
     first = serialized_audit()
     second = serialized_audit()
     assert first == second
-    assert first == FIXTURE.read_bytes()
+    assert_audit_conformance(
+        first,
+        FIXTURE,
+        "4e6555f8d2b819baeffbe7db1cab1d425b6b3465d94ebb9575c5ebc18a830a7c",
+        HASH_DOMAIN,
+    )
     parsed = json.loads(first)
     assert parsed["schema_version"] == SCHEMA_VERSION
     assert parsed["audit_identity"] == AUDIT_IDENTITY
     assert len(parsed["deterministic_summary_sha256"]) == 64
+
+
+def test_portable_conformance_rejects_changed_metadata_coefficients_and_fixture(
+    tmp_path: Path,
+) -> None:
+    frozen_sha = "4e6555f8d2b819baeffbe7db1cab1d425b6b3465d94ebb9575c5ebc18a830a7c"
+
+    def encoded(result: dict[str, Any]) -> bytes:
+        result["deterministic_summary_sha256"] = "0" * 64
+        result["deterministic_summary_sha256"] = hashlib.sha256(
+            HASH_DOMAIN + canonical_sha256(result).encode("ascii")
+        ).hexdigest()
+        return (json.dumps(result, indent=2, sort_keys=True) + "\n").encode()
+
+    small_delta = json.loads(FIXTURE.read_bytes())
+    small_delta["families"][0]["cross_language_vector"]["resampled_output"][0] += 1e-15
+    small_delta["families"][0]["cases"]["passband"]["production_output_sha256"] = (
+        "1" * 64
+    )
+    changed = encoded(small_delta)
+    assert changed != FIXTURE.read_bytes()
+    assert_audit_conformance(changed, FIXTURE, frozen_sha, HASH_DOMAIN)
+
+    wrong_config = json.loads(FIXTURE.read_bytes())
+    wrong_config["configuration"]["high_pass_hz"] += 1e-13
+    wrong_coefficient = json.loads(FIXTURE.read_bytes())
+    wrong_coefficient["families"][0]["residual_fir_taps"][0] += 1e-4
+    wrong_verdict = json.loads(FIXTURE.read_bytes())
+    wrong_verdict["families"][0]["cases"]["low_transition"]["comparisons"][
+        "registered"
+    ]["verdict"] = "pass"
+    for mutated in [wrong_config, wrong_coefficient, wrong_verdict]:
+        with pytest.raises(AssertionError):
+            assert_audit_conformance(encoded(mutated), FIXTURE, frozen_sha, HASH_DOMAIN)
+    tampered = tmp_path / "reference.json"
+    tampered.write_bytes(FIXTURE.read_bytes() + b" ")
+    with pytest.raises(AssertionError):
+        assert_audit_conformance(changed, tampered, frozen_sha, HASH_DOMAIN)
 
 
 def test_prefilter_alone_reproduces_a_frozen_low_transition_failure() -> None:

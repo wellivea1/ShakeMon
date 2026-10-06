@@ -570,3 +570,20 @@ warning capability, protected comparison, or operational qualification.
   private objects outside Git after separate authorization; nothing in the
   synthetic result establishes real waveform accuracy, detector behavior, or
   warning capability.
+
+## Public audit fixture conformance across platforms
+
+The ADR-0050 and EXP-0011 public synthetic artifacts remain immutable and
+retain their original file and summary hashes. EXP-0011 binds that exact
+committed predecessor file, rather than hashing a newly calculated artifact
+whose floating-point bytes can differ between platform math libraries.
+Reads remain bounded and refuse a changed source hash.
+
+Tests keep exact same-runtime repeatability, frozen-file integrity, configuration,
+registration, metadata and categorical verdicts. Cross-platform calculations
+use the existing Rust coefficient, whole-vector, geometry and state boundaries;
+other derived values use the existing 5e-9 + 5e-12 * abs(reference) fixture
+convention. Calculated sample-bit digests describe the actual local values and
+the generated summary digest is verified. The byte-exact CLI check remains
+distinct from numerical conformance. No fixture is regenerated in place and
+no registered natural/protected scientific criterion or production DSP changes.
