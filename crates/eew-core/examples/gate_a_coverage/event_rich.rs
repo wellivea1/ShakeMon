@@ -869,7 +869,7 @@ fn execute_interval(
             .map(|registration| registration.expected)
             .collect(),
     )?;
-    let pipeline_config = DetectorInputPipelineConfig::new(
+    let mut pipeline_config = DetectorInputPipelineConfig::new(
         ComponentAssemblyConfig::new(250_000_000, 512, 2_048, 64, 32, 128, 512)?,
         WaveformHealthConfig::default(),
         CausalPassbandConfig::new(0.5, 20.0, 1_000_000, 64, 4_096)?,
@@ -883,6 +883,11 @@ fn execute_interval(
         CanonicalOrientationConfig::bounded(),
         ComponentCoherenceConfig::new(2, 32, 32, 4_096)?,
     );
+    if context.configuration.schema_version == physical_development::CONFIGURATION_IDENTITIES_V2.0 {
+        pipeline_config = pipeline_config.with_response_correction_profile(
+            eew_core::ResponseCorrectionProfile::CompleteAnchorV4,
+        );
+    }
     let plan = plan_causal_archive_replay(all_records, CausalArchiveReplayLimits::default())?;
     let execution = run_coverage_watermark_replay(
         plan,
@@ -1386,7 +1391,7 @@ fn load_physical_development_configuration(
     validate_configuration_with_identities(
         &configuration,
         true,
-        physical_development::CONFIGURATION_IDENTITIES,
+        physical_development::identities(&configuration),
     )?;
     Ok((configuration, observed))
 }
@@ -2598,99 +2603,116 @@ mod tests {
     #[test]
     fn physical_development_export_retains_values_lineage_and_explicit_claim_limits()
     -> Result<(), Box<dyn Error>> {
-        let fixture = synthetic_stage_two_fixture()?;
-        let mut configuration: EventRichConfiguration =
-            serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
-        configuration.schema_version = physical_development::CONFIGURATION_IDENTITIES.0.to_owned();
-        configuration.runner_identity = physical_development::CONFIGURATION_IDENTITIES.1.to_owned();
-        configuration.result_schema = physical_development::CONFIGURATION_IDENTITIES.2.to_owned();
-        configuration.intervals.truncate(1);
-        configuration.intervals[0].end_exclusive_unix_nanos =
-            configuration.intervals[0].start_unix_nanos + 120_000_000_000;
-        for station in &mut configuration.stations {
-            for stream in &mut station.streams {
-                stream.objects.truncate(1);
+        for identity in [
+            physical_development::CONFIGURATION_IDENTITIES,
+            physical_development::CONFIGURATION_IDENTITIES_V2,
+        ] {
+            let fixture = synthetic_stage_two_fixture()?;
+            let mut configuration: EventRichConfiguration =
+                serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+            configuration.schema_version = identity.0.to_owned();
+            configuration.runner_identity = identity.1.to_owned();
+            configuration.result_schema = identity.2.to_owned();
+            configuration.intervals.truncate(1);
+            configuration.intervals[0].end_exclusive_unix_nanos =
+                configuration.intervals[0].start_unix_nanos + 120_000_000_000;
+            for station in &mut configuration.stations {
+                for stream in &mut station.streams {
+                    stream.objects.truncate(1);
+                }
             }
-        }
-        let configuration_bytes = serde_json::to_vec(&configuration)?;
-        fs::write(&fixture.configuration_path, &configuration_bytes)?;
-        let request = serde_json::json!({"schema_version":"eew.scedc-corpus-plan.request/1","stage":"gate_a_development",
+            assert!(validate_configuration(&configuration).is_err());
+            assert!(validate_configuration_scoped(&configuration, true).is_err());
+            let configuration_bytes = serde_json::to_vec(&configuration)?;
+            fs::write(&fixture.configuration_path, &configuration_bytes)?;
+            let request = serde_json::json!({"schema_version":"eew.scedc-corpus-plan.request/1","stage":"gate_a_development",
             "plan_id":configuration.corpus.plan_id,"days":["2017-010"],
             "stations":configuration.stations.iter().map(|s| serde_json::json!({"station":s.station_id,
                 "location":s.streams[0].fdsn.split('.').nth(2),"split_role":"development",
                 "channels":s.streams.iter().map(|stream|stream.fdsn.split('.').nth(3)).collect::<Vec<_>>() })).collect::<Vec<_>>()});
-        let request_path = fixture._directory.path().join("development-request.json");
-        let request_bytes = serde_json::to_vec(&request)?;
-        fs::write(&request_path, &request_bytes)?;
-        let output = fixture._directory.path().join("physical-development.json");
-        let mut arguments = vec![
-            fixture.object_root.display().to_string(),
-            fixture.receipt_path.display().to_string(),
-            fixture.configuration_path.display().to_string(),
-            sha256_hex(&configuration_bytes),
-            request_path.display().to_string(),
-            sha256_hex(&request_bytes),
-            output.display().to_string(),
-        ];
-        physical_development::export(arguments.clone().into_iter())?;
-        let bytes = fs::read(&output)?;
-        let result: serde_json::Value = serde_json::from_slice(&bytes)?;
-        assert_eq!(result["scientific_qualification"], false);
-        assert_eq!(result["stage_two_authorized"], false);
-        assert_eq!(result["warning_capability"], false);
-        assert_eq!(result["protected_access"], false);
-        let frames = result["frames"].as_array().ok_or("missing frames")?;
-        assert!(!frames.is_empty());
-        assert!(frames.iter().any(|frame| !frame["canonical"].is_null()));
-        let records = result["records"].as_object().ok_or("missing records")?;
-        assert!(!records.is_empty());
-        for frame in frames {
-            for slice in frame["slices"].as_array().ok_or("missing slices")? {
-                let record = records
-                    .get(
-                        slice["record_reference_sha256"]
-                            .as_str()
-                            .ok_or("missing reference")?,
-                    )
-                    .ok_or("lost owner")?;
+            let request_path = fixture._directory.path().join("development-request.json");
+            let request_bytes = serde_json::to_vec(&request)?;
+            fs::write(&request_path, &request_bytes)?;
+            let output = fixture._directory.path().join("physical-development.json");
+            let mut arguments = vec![
+                fixture.object_root.display().to_string(),
+                fixture.receipt_path.display().to_string(),
+                fixture.configuration_path.display().to_string(),
+                sha256_hex(&configuration_bytes),
+                request_path.display().to_string(),
+                sha256_hex(&request_bytes),
+                output.display().to_string(),
+            ];
+            physical_development::export(arguments.clone().into_iter())?;
+            let bytes = fs::read(&output)?;
+            let result: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(result["schema_version"], identity.2);
+            if identity == physical_development::CONFIGURATION_IDENTITIES_V2 {
+                assert_eq!(result["response_correction_profile"], "complete_anchor_v4");
                 assert_eq!(
-                    slice["raw_record_sha256"],
-                    record["normalization"]["miniseed_payload_sha256"]
+                    result["frames"][0]["response_correction"]["correction_identity"],
+                    eew_core::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY
                 );
-                assert!(record["archive_origin"]["record_ordinal"].is_u64());
+            } else {
+                assert!(result.get("response_correction_profile").is_none());
             }
-            assert_eq!(
-                frame["response_correction"],
-                frame["resampling"]["correction_window"]
+            assert_eq!(result["scientific_qualification"], false);
+            assert_eq!(result["stage_two_authorized"], false);
+            assert_eq!(result["warning_capability"], false);
+            assert_eq!(result["protected_access"], false);
+            let frames = result["frames"].as_array().ok_or("missing frames")?;
+            assert!(!frames.is_empty());
+            assert!(frames.iter().any(|frame| !frame["canonical"].is_null()));
+            let records = result["records"].as_object().ok_or("missing records")?;
+            assert!(!records.is_empty());
+            for frame in frames {
+                for slice in frame["slices"].as_array().ok_or("missing slices")? {
+                    let record = records
+                        .get(
+                            slice["record_reference_sha256"]
+                                .as_str()
+                                .ok_or("missing reference")?,
+                        )
+                        .ok_or("lost owner")?;
+                    assert_eq!(
+                        slice["raw_record_sha256"],
+                        record["normalization"]["miniseed_payload_sha256"]
+                    );
+                    assert!(record["archive_origin"]["record_ordinal"].is_u64());
+                }
+                assert_eq!(
+                    frame["response_correction"],
+                    frame["resampling"]["correction_window"]
+                );
+            }
+            let mut checked = result.clone();
+            stage_two::canonicalize_archive_sha256_fields(&mut checked)?;
+            assert_eq!(checked, result);
+            assert!(physical_development::export(arguments.clone().into_iter()).is_err());
+            assert_eq!(fs::read(&output)?, bytes);
+            arguments[6] = fixture
+                ._directory
+                .path()
+                .join("refused.json")
+                .display()
+                .to_string();
+            arguments[3] = "0".repeat(64);
+            assert!(physical_development::export(arguments.clone().into_iter()).is_err());
+            assert!(!Path::new(&arguments[6]).exists());
+            arguments[3] = sha256_hex(&configuration_bytes);
+            let mut protected = request;
+            protected["stations"][0]["split_role"] = serde_json::json!("protected");
+            let protected_bytes = serde_json::to_vec(&protected)?;
+            fs::write(&request_path, &protected_bytes)?;
+            arguments[5] = sha256_hex(&protected_bytes);
+            assert!(
+                physical_development::export(arguments.into_iter())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("protected")
             );
+            assert_eq!(fs::read(&output)?, bytes);
         }
-        let mut checked = result.clone();
-        stage_two::canonicalize_archive_sha256_fields(&mut checked)?;
-        assert_eq!(checked, result);
-        assert!(physical_development::export(arguments.clone().into_iter()).is_err());
-        assert_eq!(fs::read(&output)?, bytes);
-        arguments[6] = fixture
-            ._directory
-            .path()
-            .join("refused.json")
-            .display()
-            .to_string();
-        arguments[3] = "0".repeat(64);
-        assert!(physical_development::export(arguments.clone().into_iter()).is_err());
-        assert!(!Path::new(&arguments[6]).exists());
-        arguments[3] = sha256_hex(&configuration_bytes);
-        let mut protected = request;
-        protected["stations"][0]["split_role"] = serde_json::json!("protected");
-        let protected_bytes = serde_json::to_vec(&protected)?;
-        fs::write(&request_path, &protected_bytes)?;
-        arguments[5] = sha256_hex(&protected_bytes);
-        assert!(
-            physical_development::export(arguments.into_iter())
-                .unwrap_err()
-                .to_string()
-                .contains("protected")
-        );
-        assert_eq!(fs::read(&output)?, bytes);
         Ok(())
     }
 

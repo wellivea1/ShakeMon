@@ -27,11 +27,54 @@ use crate::{
     InstrumentSensitivityBasis, MetadataContinuity, NonPhysicalReason, NormalizedWaveformRecord,
     PhysicalSampleState, PhysicalUnit, RateContinuity, ResponseContinuity, SampleContinuity,
     SecondOrderSectionCoefficients, SessionContinuity, WaveformHealthLevel,
-    bounded_response_equalizer::{BoundedResponseDesignRequest, design_bounded_full_response},
+    bounded_response_equalizer::{
+        BoundedResponseDesignRequest, design_bounded_full_response, design_bounded_full_response_v2,
+    },
 };
 
 pub const CAUSAL_RESPONSE_CORRECTION_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/3";
+pub const CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY: &str =
+    "eew-core/causal-sensitivity-anchored-pz-correction/4";
+
+/// Explicit admission generation; existing constructors retain released v3.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseCorrectionProfile {
+    #[default]
+    LegacyV3,
+    /// Finite positive sub-Nyquist sensitivity anchors and bounded 2/5 roots.
+    CompleteAnchorV4,
+}
+
+impl ResponseCorrectionProfile {
+    #[must_use]
+    pub const fn is_legacy(&self) -> bool {
+        matches!(self, Self::LegacyV3)
+    }
+
+    #[must_use]
+    pub const fn identity(self) -> &'static str {
+        match self {
+            Self::LegacyV3 => CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+            Self::CompleteAnchorV4 => CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
+        }
+    }
+
+    const fn channel_schema(self) -> &'static str {
+        match self {
+            Self::LegacyV3 => "eew.causal-response-correction-channel.summary/3",
+            Self::CompleteAnchorV4 => "eew.causal-response-correction-channel.summary/4",
+        }
+    }
+
+    const fn window_schema(self) -> &'static str {
+        match self {
+            Self::LegacyV3 => "eew.causal-response-correction-component-window.summary/3",
+            Self::CompleteAnchorV4 => "eew.causal-response-correction-component-window.summary/4",
+        }
+    }
+}
 pub const CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY: &str =
     "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+lfilter+sosfreqz/1.18.0";
 pub const RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES: usize = 0;
@@ -256,6 +299,22 @@ impl CausalResponseCorrectionDesign {
         sensitivity_frequency_hz: f64,
         response: &AdmittedInstrumentResponse,
     ) -> Result<Self, ResponseCorrectionUnavailableReason> {
+        Self::for_response_with_profile(
+            config,
+            sample_rate_hz,
+            sensitivity_frequency_hz,
+            response,
+            ResponseCorrectionProfile::LegacyV3,
+        )
+    }
+
+    pub fn for_response_with_profile(
+        config: CausalPassbandConfig,
+        sample_rate_hz: f64,
+        sensitivity_frequency_hz: f64,
+        response: &AdmittedInstrumentResponse,
+        profile: ResponseCorrectionProfile,
+    ) -> Result<Self, ResponseCorrectionUnavailableReason> {
         let passband = CausalPassbandDesign::for_sample_rate(config, sample_rate_hz)
             .map_err(ResponseCorrectionUnavailableReason::PassbandUnavailable)?;
         if !sensitivity_frequency_hz.is_finite() || sensitivity_frequency_hz <= 0.0 {
@@ -275,8 +334,9 @@ impl CausalResponseCorrectionDesign {
                 },
             );
         }
-        if sensitivity_frequency_hz < config.high_pass_hz()
-            || sensitivity_frequency_hz > config.low_pass_hz()
+        if profile.is_legacy()
+            && (sensitivity_frequency_hz < config.high_pass_hz()
+                || sensitivity_frequency_hz > config.low_pass_hz())
         {
             return Err(
                 ResponseCorrectionUnavailableReason::SensitivityFrequencyOutsidePassband {
@@ -390,7 +450,8 @@ impl CausalResponseCorrectionDesign {
             && zeros
                 .iter()
                 .all(|root| root.real() == 0.0 && root.imaginary() == 0.0);
-        let bounded_full = matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6));
+        let bounded_full = matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6))
+            || (!profile.is_legacy() && zeros.len() == 2 && poles.len() == 5);
         if !legacy_narrow && !bounded_full {
             if zeros.len() == 2 && poles.len() == 2 {
                 return Err(ResponseCorrectionUnavailableReason::NonOriginSensorZero {
@@ -464,7 +525,7 @@ impl CausalResponseCorrectionDesign {
             .map_err(|rejection| {
                 ResponseCorrectionUnavailableReason::DigitalChainNotPassbandEquivalent { rejection }
             })?;
-            let full = design_bounded_full_response(BoundedResponseDesignRequest {
+            let request = BoundedResponseDesignRequest {
                 config,
                 sample_rate_hz,
                 sensitivity_frequency_hz,
@@ -474,7 +535,12 @@ impl CausalResponseCorrectionDesign {
                 poles,
                 normalization_factor,
                 declared_correction_seconds: digital_chain.declared_correction_seconds,
-            })
+            };
+            let full = if profile.is_legacy() {
+                design_bounded_full_response(request)
+            } else {
+                design_bounded_full_response_v2(request)
+            }
             .map_err(|detail| {
                 ResponseCorrectionUnavailableReason::BoundedFullResponseRejected { detail }
             })?;
@@ -1048,6 +1114,7 @@ pub enum CausalResponseCorrectionError {
 #[derive(Clone, Debug)]
 pub struct CausalResponseCorrectionAnalyzer {
     config: CausalPassbandConfig,
+    profile: ResponseCorrectionProfile,
     streams: BTreeMap<StreamKey, StreamCorrectionState>,
     counters: Counters,
 }
@@ -1055,8 +1122,14 @@ pub struct CausalResponseCorrectionAnalyzer {
 impl CausalResponseCorrectionAnalyzer {
     #[must_use]
     pub fn new(config: CausalPassbandConfig) -> Self {
+        Self::with_profile(config, ResponseCorrectionProfile::LegacyV3)
+    }
+
+    #[must_use]
+    pub fn with_profile(config: CausalPassbandConfig, profile: ResponseCorrectionProfile) -> Self {
         Self {
             config,
+            profile,
             streams: BTreeMap::new(),
             counters: Counters::default(),
         }
@@ -1228,8 +1301,8 @@ impl CausalResponseCorrectionAnalyzer {
             .collect();
         bump(&mut self.counters.input_windows)?;
         let summary = CausalResponseCorrectionComponentWindowSummary {
-            schema_version: "eew.causal-response-correction-component-window.summary/3",
-            correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+            schema_version: self.profile.window_schema(),
+            correction_identity: self.profile.identity(),
             config: self.config,
             health_assessed_window: health.clone(),
             channels: channel_summaries,
@@ -1245,7 +1318,11 @@ impl CausalResponseCorrectionAnalyzer {
             passband_limited: true,
             experimental: true,
             warning_capability: false,
-            qualification: "bounded causal passband-limited correction for registered legacy two-zero/two-pole and ADR-0038 full-response subsets only; not generic evalresp equivalence, scientific accuracy, or operational qualification",
+            qualification: if self.profile.is_legacy() {
+                "bounded causal passband-limited correction for registered legacy two-zero/two-pole and ADR-0038 full-response subsets only; not generic evalresp equivalence, scientific accuracy, or operational qualification"
+            } else {
+                "versioned complete-anchor correction including bounded two-zero/five-pole responses; unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
+            },
         };
         Ok(CausalResponseCorrectionComponentWindow { channels, summary })
     }
@@ -1282,6 +1359,7 @@ impl CausalResponseCorrectionAnalyzer {
             bump(&mut self.counters.input_records)?;
             bump(&mut self.counters.unavailable_records)?;
             return Ok(unavailable_channel(
+                self.profile,
                 record,
                 health,
                 continuity,
@@ -1314,6 +1392,7 @@ impl CausalResponseCorrectionAnalyzer {
                 bump(&mut self.counters.input_records)?;
                 bump(&mut self.counters.unavailable_records)?;
                 return Ok(unavailable_channel(
+                    self.profile,
                     record,
                     health,
                     continuity,
@@ -1332,6 +1411,7 @@ impl CausalResponseCorrectionAnalyzer {
                 bump(&mut self.counters.input_records)?;
                 bump(&mut self.counters.unavailable_records)?;
                 return Ok(unavailable_channel(
+                    self.profile,
                     record,
                     health,
                     continuity,
@@ -1382,11 +1462,12 @@ impl CausalResponseCorrectionAnalyzer {
                 if response.sensitivity().is_none() {
                     Err(ResponseCorrectionUnavailableReason::MissingInstrumentSensitivity)
                 } else {
-                    CausalResponseCorrectionDesign::for_response(
+                    CausalResponseCorrectionDesign::for_response_with_profile(
                         self.config,
                         sample_rate_hz,
                         physical.basis().sensitivity_frequency_hz(),
                         response,
+                        self.profile,
                     )
                 }
             } else {
@@ -1405,6 +1486,7 @@ impl CausalResponseCorrectionAnalyzer {
                 bump(&mut self.counters.input_records)?;
                 bump(&mut self.counters.unavailable_records)?;
                 return Ok(unavailable_channel(
+                    self.profile,
                     record,
                     health,
                     continuity,
@@ -1496,7 +1578,7 @@ impl CausalResponseCorrectionAnalyzer {
             unit: physical.unit(),
             values: output,
             basis: CausalResponseCorrectionBasis {
-                method_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+                method_identity: self.profile.identity(),
                 independent_reference_identity: CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY,
                 config: self.config,
                 design: design.clone(),
@@ -1533,8 +1615,8 @@ impl CausalResponseCorrectionAnalyzer {
                 .map_err(|_| CausalResponseCorrectionError::SampleArithmeticOverflow)?,
         )?;
         let summary = CausalResponseCorrectionChannelSummary {
-            schema_version: "eew.causal-response-correction-channel.summary/3",
-            correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+            schema_version: self.profile.channel_schema(),
+            correction_identity: self.profile.identity(),
             capture_record_id: record.capture().record_id.clone(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
@@ -1558,7 +1640,11 @@ impl CausalResponseCorrectionAnalyzer {
             passband_limited: true,
             experimental: true,
             warning_capability: false,
-            qualification: "causal sensitivity-anchored response correction for a registered legacy narrow or ADR-0038 bounded full-response subset; passband limited and experimental",
+            qualification: if self.profile.is_legacy() {
+                "causal sensitivity-anchored response correction for a registered legacy narrow or ADR-0038 bounded full-response subset; passband limited and experimental"
+            } else {
+                "versioned complete-anchor causal correction with a bounded two-zero/five-pole extension; passband limited and experimental"
+            },
         };
         Ok(CausalResponseCorrectionChannel {
             summary,
@@ -1583,6 +1669,7 @@ impl CausalResponseCorrectionAnalyzer {
 }
 
 fn unavailable_channel(
+    profile: ResponseCorrectionProfile,
     record: &NormalizedWaveformRecord,
     health: &crate::ChannelWaveformHealthSummary,
     continuity: ResponseCorrectionContinuity,
@@ -1592,8 +1679,8 @@ fn unavailable_channel(
 ) -> CausalResponseCorrectionChannel {
     CausalResponseCorrectionChannel {
         summary: CausalResponseCorrectionChannelSummary {
-            schema_version: "eew.causal-response-correction-channel.summary/3",
-            correction_identity: CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+            schema_version: profile.channel_schema(),
+            correction_identity: profile.identity(),
             capture_record_id: record.capture().record_id.clone(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
@@ -2752,6 +2839,116 @@ mod tests {
         Ok(())
     }
 
+    fn odd_full_response_stationxml() -> String {
+        bounded_full_response_stationxml()
+            .replace("<Frequency>1</Frequency>", "<Frequency>0.03</Frequency>")
+            .replace(
+                "<Zero number=\"2\"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>",
+                "",
+            )
+            .replace(
+                "<Zero number=\"3\"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>",
+                "",
+            )
+            .replace(
+                "<Pole number=\"3\"><Real>-0.03</Real><Imaginary>0</Imaginary></Pole>",
+                "",
+            )
+            .replace(
+                "<Pole number=\"2\"><Real>-0.02</Real>",
+                "<Pole number=\"2\"><Real>-20</Real>",
+            )
+    }
+
+    #[test]
+    fn complete_anchor_v4_supports_odd_roots_and_preserves_legacy_refusals()
+    -> Result<(), Box<dyn Error>> {
+        let document = odd_full_response_stationxml();
+        let snapshot = admitted_response(&document)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(test_config()?, 100.0, 0.03, response),
+            Err(ResponseCorrectionUnavailableReason::SensitivityFrequencyOutsidePassband { .. })
+        ));
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response(test_config()?, 100.0, 1.0, response),
+            Err(ResponseCorrectionUnavailableReason::UnsupportedRootCardinality { .. })
+        ));
+        let design = CausalResponseCorrectionDesign::for_response_with_profile(
+            test_config()?,
+            100.0,
+            0.03,
+            response,
+            ResponseCorrectionProfile::CompleteAnchorV4,
+        )
+        .map_err(|reason| format!("odd fixture rejected: {reason:?}"))?;
+        let ResponseCorrectionImplementation::BoundedFull { design: full } = design.implementation
+        else {
+            return Err("odd fixture did not use full correction".into());
+        };
+        assert_eq!(
+            full.identity,
+            "eew-core/bounded-rational-fir-full-response-correction/2"
+        );
+        assert_eq!(full.analog_poles.len(), 5);
+        assert_eq!(full.analog_zeros.len(), 2);
+        assert_eq!(full.sos_sections.len(), 4);
+        for frequency in [0.0, -1.0, f64::NAN, 50.0, 51.0] {
+            assert!(
+                CausalResponseCorrectionDesign::for_response_with_profile(
+                    test_config()?,
+                    100.0,
+                    frequency,
+                    response,
+                    ResponseCorrectionProfile::CompleteAnchorV4
+                )
+                .is_err()
+            );
+        }
+        let invalid_pair =
+            document.replace("<Imaginary>70</Imaginary>", "<Imaginary>71</Imaginary>");
+        let snapshot = admitted_response(&invalid_pair)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response_with_profile(
+                test_config()?,
+                100.0,
+                0.03,
+                response,
+                ResponseCorrectionProfile::CompleteAnchorV4
+            ),
+            Err(
+                ResponseCorrectionUnavailableReason::BoundedFullResponseRejected {
+                    detail: BoundedResponseCorrectionRejection::NonConjugateRoots { .. }
+                }
+            )
+        ));
+        let invalid = document.replace("<Real>-20</Real>", "<Real>20</Real>");
+        let snapshot = admitted_response(&invalid)?;
+        let response = snapshot.catalog().epochs()[0]
+            .instrument_response()
+            .ok_or("missing response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response_with_profile(
+                test_config()?,
+                100.0,
+                0.03,
+                response,
+                ResponseCorrectionProfile::CompleteAnchorV4
+            ),
+            Err(
+                ResponseCorrectionUnavailableReason::BoundedFullResponseRejected {
+                    detail: BoundedResponseCorrectionRejection::InvalidRoot { .. }
+                }
+            )
+        ));
+        Ok(())
+    }
+
     #[test]
     fn bounded_full_response_selects_registered_candidate_for_project_fixture()
     -> Result<(), Box<dyn Error>> {
@@ -3616,7 +3813,26 @@ mod tests {
     #[test]
     fn bounded_full_response_streams_reuses_design_and_resets_sample_state()
     -> Result<(), Box<dyn Error>> {
-        let snapshot = admitted_response(&bounded_full_response_stationxml())?;
+        full_response_streaming_check(
+            &bounded_full_response_stationxml(),
+            ResponseCorrectionProfile::LegacyV3,
+        )
+    }
+
+    #[test]
+    fn complete_anchor_v4_streams_reuses_design_and_resets_sample_state()
+    -> Result<(), Box<dyn Error>> {
+        full_response_streaming_check(
+            &odd_full_response_stationxml(),
+            ResponseCorrectionProfile::CompleteAnchorV4,
+        )
+    }
+
+    fn full_response_streaming_check(
+        document: &str,
+        profile: ResponseCorrectionProfile,
+    ) -> Result<(), Box<dyn Error>> {
+        let snapshot = admitted_response(document)?;
         let input = |offset: usize| {
             (0..100)
                 .map(|index| {
@@ -3640,7 +3856,7 @@ mod tests {
         let first_health = health.assess_window(&first_window)?;
         let second_health = health.assess_window(&second_window)?;
         let gap_health = health.assess_window(&gap_window)?;
-        let mut analyzer = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        let mut analyzer = CausalResponseCorrectionAnalyzer::with_profile(test_config()?, profile);
         let first_corrected = analyzer.process_window(&first_window, &first_health)?;
         let second_corrected = analyzer.process_window(&second_window, &second_health)?;
         let gap_corrected = analyzer.process_window(&gap_window, &gap_health)?;

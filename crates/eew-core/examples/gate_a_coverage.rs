@@ -233,6 +233,11 @@
 //! It permits at most two intervals, 16,384 frames, 32,768 records, 16,384 samples
 //! per record and 128 MiB. Output is atomic, outside Git and no-clobber. It
 //! authorizes no registered trial, physical/vector Gate A, tuning or selection.
+//! Configuration/runner/result generation /2 explicitly selects the versioned
+//! CompleteAnchorV4 corrector, which admits positive sub-Nyquist sensitivity
+//! anchors outside the target band and a bounded two-zero/five-pole family.
+//! Generation /1 retains LegacyV3 and its prior bytes/refusals. Both generations
+//! retain the same target, limits, clocks and scientific qualification boundary.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;

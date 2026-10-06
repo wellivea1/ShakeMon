@@ -26,8 +26,8 @@ use crate::{
     ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceError,
     ComponentCoherenceStatistics, ComponentCoherenceWindow, ComponentCoherenceWindowSummary,
     ComponentGroupKey, ComponentInputObservation, ComponentReleasePolicy, NormalizedWaveformRecord,
-    PhysicalUnit, WaveformHealthAnalyzer, WaveformHealthConfig, WaveformHealthError,
-    WaveformHealthStatistics, WindowIndex,
+    PhysicalUnit, ResponseCorrectionProfile, WaveformHealthAnalyzer, WaveformHealthConfig,
+    WaveformHealthError, WaveformHealthStatistics, WindowIndex,
 };
 
 /// Stable identity for the first product-owned detector-input composition.
@@ -39,6 +39,8 @@ pub struct DetectorInputPipelineConfig {
     component_assembly: ComponentAssemblyConfig,
     waveform_health: WaveformHealthConfig,
     response_correction: CausalPassbandConfig,
+    #[serde(skip_serializing_if = "ResponseCorrectionProfile::is_legacy")]
+    response_correction_profile: ResponseCorrectionProfile,
     resampling: CausalResamplingConfig,
     orientation: CanonicalOrientationConfig,
     component_coherence: ComponentCoherenceConfig,
@@ -58,6 +60,7 @@ impl DetectorInputPipelineConfig {
             component_assembly,
             waveform_health,
             response_correction,
+            response_correction_profile: ResponseCorrectionProfile::LegacyV3,
             resampling,
             orientation,
             component_coherence,
@@ -77,6 +80,20 @@ impl DetectorInputPipelineConfig {
     #[must_use]
     pub const fn response_correction(self) -> CausalPassbandConfig {
         self.response_correction
+    }
+
+    #[must_use]
+    pub const fn with_response_correction_profile(
+        mut self,
+        profile: ResponseCorrectionProfile,
+    ) -> Self {
+        self.response_correction_profile = profile;
+        self
+    }
+
+    #[must_use]
+    pub const fn response_correction_profile(self) -> ResponseCorrectionProfile {
+        self.response_correction_profile
     }
 
     #[must_use]
@@ -448,7 +465,10 @@ impl DetectorInputPipeline {
                 release_policy,
             ),
             health: WaveformHealthAnalyzer::new(config.waveform_health()),
-            correction: CausalResponseCorrectionAnalyzer::new(config.response_correction()),
+            correction: CausalResponseCorrectionAnalyzer::with_profile(
+                config.response_correction(),
+                config.response_correction_profile(),
+            ),
             resampling: CausalResamplingAnalyzer::new(config.resampling()),
             orientation: CanonicalOrientationAnalyzer::new(config.orientation()),
             coherence: ComponentCoherenceAnalyzer::new(config.component_coherence()),

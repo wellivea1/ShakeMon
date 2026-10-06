@@ -16,6 +16,21 @@ pub(super) const CONFIGURATION_IDENTITIES: (&str, &str, &str) = (
     "eew-core/physical-detector-input-development/1",
     "eew.physical-detector-input-development-production/1",
 );
+pub(super) const CONFIGURATION_IDENTITIES_V2: (&str, &str, &str) = (
+    "eew.physical-detector-input-development-run-configuration/2",
+    "eew-core/physical-detector-input-development/2",
+    "eew.physical-detector-input-development-production/2",
+);
+
+pub(super) fn identities(
+    configuration: &EventRichConfiguration,
+) -> (&'static str, &'static str, &'static str) {
+    if configuration.schema_version == CONFIGURATION_IDENTITIES_V2.0 {
+        CONFIGURATION_IDENTITIES_V2
+    } else {
+        CONFIGURATION_IDENTITIES
+    }
+}
 const MAX_BYTES: usize = 128 * 1_048_576;
 const MAX_FRAMES: usize = 16_384;
 const MAX_RECORDS: usize = 32_768;
@@ -82,7 +97,8 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         export.charge(&value)?;
         intervals.push(value);
     }
-    let mut result = json!({"schema_version":CONFIGURATION_IDENTITIES.2,"exporter_identity":CONFIGURATION_IDENTITIES.1,
+    let identity = identities(&configuration);
+    let mut result = json!({"schema_version":identity.2,"exporter_identity":identity.1,
         "development_only":true,"registered_experiment_run":false,"stage_two_authorized":false,
         "evidence_class":configuration.evidence_class,"configuration_sha256":configuration_sha256,
         "development_request_sha256":fields[5],"receipt_sha256":configuration.corpus.acquisition_receipt_sha256,
@@ -96,6 +112,10 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         "detector_or_picker_selection":false,"human_review":false,"warning_capability":false,
         "public_redistribution_authorized":false,"scientific_qualification":false,
         "qualification":"exact Rust production values and unavailable states for engineering reference checks; no physical/vector Gate A, detector/picker accuracy or operational qualification"});
+    if identity == CONFIGURATION_IDENTITIES_V2 {
+        result["response_correction_profile"] =
+            serde_json::to_value(eew_core::ResponseCorrectionProfile::CompleteAnchorV4)?;
+    }
     canonicalize_archive_sha256_fields(&mut result)?;
     let mut bytes = serde_json::to_vec(&result)?;
     bytes.push(b'\n');
