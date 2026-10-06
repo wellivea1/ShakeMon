@@ -151,7 +151,7 @@ pub async fn run(
             loop {
                 tokio::select! {
                     result = &mut accepting => break result,
-                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() => {
+                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() => {
                         if let Err(error) = service.drive_lifecycle() {
                             tracing::warn!(%error, "lifecycle publication could not advance");
                         }

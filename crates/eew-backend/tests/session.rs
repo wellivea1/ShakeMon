@@ -177,6 +177,131 @@ async fn lifecycle_expiry_crosses_an_idle_partial_frame_without_losing_header_by
     Ok(())
 }
 
+#[tokio::test]
+async fn decision_expiry_is_committed_while_a_client_frame_is_incomplete()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::decision::{BackendDecision, BackendDecisionSettings};
+    use eew_core::{
+        DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
+        DecisionLifecycleState, DecisionPolicyClass, DecisionTargetRef,
+    };
+    use eew_domain::{ContentHash, DurationNanos, EvidenceClass};
+    use tokio::io::AsyncWriteExt;
+    let digest = |value| ContentHash::from_bytes([value; 32]);
+    let temp = tempfile::TempDir::new()?;
+    let root = temp.path().join("decisions");
+    let manual = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(origin()?.utc()),
+        MonotonicTimestamp::from_nanos(10),
+    ));
+    let mut manager = BackendDecision::open_or_create(
+        &root,
+        BackendDecisionSettings {
+            evidence_class: EvidenceClass::SyntheticFaultInjection,
+            producer: DecisionLifecycleProducer {
+                software_sha256: digest(3),
+                configuration_sha256: digest(4),
+            },
+            max_decisions: 4,
+            max_targets: 4,
+            max_evidence_refs: 4,
+            max_event_refs: 0,
+            max_commits: 16,
+            max_storage_bytes: 1_048_576,
+        },
+        digest(1),
+        digest(2),
+        manual.clone(),
+    )?;
+    manager.submit(DecisionLifecycleCommand::Issue(DecisionDraft {
+        basis: DecisionBasis {
+            policy_sha256: digest(5),
+            evaluation_sha256: digest(6),
+            policy_class: DecisionPolicyClass::Human,
+            targets: vec![DecisionTargetRef {
+                identity_sha256: digest(7),
+                snapshot_sha256: digest(8),
+            }],
+            evidence_refs: vec![digest(9)],
+            event_refs: vec![],
+        },
+        level: 2,
+        lease: DurationNanos::from_nanos(100),
+    }))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if manager.poll()?.is_some() {
+                return Ok::<_, eew_backend::decision::BackendDecisionError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await??;
+    let mut service = service()?;
+    assert!(service.lifecycle().is_none());
+    service.attach_decisions(manager)?;
+    let products = service.snapshot().products;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let body = serde_json::to_vec(&LogicalMessage::Command(Box::new(command(
+        "decision.partial",
+        CommandType::RequestResnapshot,
+        CommandArguments::default(),
+    )?)))?;
+    let header = u32::try_from(body.len())?.to_be_bytes();
+    client.write_all(&header[..2]).await?;
+    let server = tokio::spawn(async move {
+        let served = session.serve_next(&mut service).await?;
+        // The ordinary service poll adopts the already persisted expiry receipt.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                service.drive_lifecycle()?;
+                if service.decisions().is_some_and(|owner| {
+                    owner
+                        .records()
+                        .all(|record| record.state == DecisionLifecycleState::Expired)
+                }) {
+                    return Ok::<_, eew_backend::BackendError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .map_err(|_| SessionError::Timeout {
+            operation: "adopting decision expiry",
+        })??;
+        let current = service.snapshot().products;
+        service
+            .close_decisions()
+            .await
+            .map_err(|error| SessionError::Backend(error.into()))?;
+        Ok::<_, SessionError>((served, current))
+    });
+    manual.advance(DurationNanos::from_nanos(200))?;
+    // Observe the durable expiry before delivering the remaining frame bytes.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !root.join("ack-0003.json").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let commit: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        root.join("ledger/commit-00000000000000000004.json"),
+    )?)?;
+    assert_eq!(commit["revisions"][0]["state"], "expired");
+    client.write_all(&header[2..]).await?;
+    client.write_all(&body).await?;
+    let response: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(response, LogicalMessage::CommandResult(_)));
+    let snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(snapshot, LogicalMessage::Snapshot(_)));
+    let (served, current) = server.await??;
+    assert_eq!(served, Served::Resnapshot);
+    assert_eq!(current, products);
+    Ok(())
+}
+
 fn service() -> Result<BackendService, Box<dyn Error>> {
     let clock = Arc::new(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(origin()?.unix_nanos())?),

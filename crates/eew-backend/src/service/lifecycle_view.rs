@@ -21,6 +21,9 @@ impl BackendService {
     /// Drive the retained owner independently of the UI; return a complete view
     /// only after acknowledgement, or when degradation/admission changes.
     pub fn drive_lifecycle(&mut self) -> Result<Option<Delta>, BackendError> {
+        // Both owners remain live during paused, absent and partially framed
+        // client sessions. Decision storage is independent of event projection.
+        let _receipt = self.drive_decisions()?;
         let Some(manager) = self.lifecycle.as_mut() else {
             return Ok(None);
         };

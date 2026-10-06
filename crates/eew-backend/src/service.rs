@@ -130,11 +130,76 @@ pub struct BackendService {
     /// reconnect sees one coherent state.
     sites: crate::site::SiteRegistry,
     lifecycle: Option<crate::lifecycle::BackendLifecycle>,
+    decisions: Option<crate::decision::BackendDecision>,
     lifecycle_view_stamp: Option<(eew_core::EventLifecycleLedgerHead, bool, bool, BackendMode)>,
     lifecycle_projection_clock: Arc<dyn Clock>,
 }
 
 impl BackendService {
+    /// Attach a separately registered decision authority. This does not publish
+    /// warnings, evaluate scientific policy or grant an action capability.
+    pub fn attach_decisions(
+        &mut self,
+        decisions: crate::decision::BackendDecision,
+    ) -> Result<(), crate::decision::BackendDecisionError> {
+        if self.decisions.is_some()
+            || !self.lifecycle_class_matches(decisions.settings().evidence_class)
+        {
+            return Err(crate::decision::BackendDecisionError::ModeMismatch);
+        }
+        self.decisions = Some(decisions);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn decisions(&self) -> Option<&crate::decision::BackendDecision> {
+        self.decisions.as_ref()
+    }
+
+    /// Trusted local producer surface, independent of client commands/events.
+    pub fn submit_decision(
+        &mut self,
+        command: eew_core::DecisionLifecycleCommand,
+    ) -> Result<(), crate::decision::BackendDecisionError> {
+        let class = self
+            .decisions
+            .as_ref()
+            .ok_or(crate::decision::BackendDecisionError::ModeMismatch)?
+            .settings()
+            .evidence_class;
+        if !self.lifecycle_class_matches(class) {
+            return Err(crate::decision::BackendDecisionError::ModeMismatch);
+        }
+        self.decisions
+            .as_mut()
+            .ok_or(crate::decision::BackendDecisionError::ModeMismatch)?
+            .submit(command)
+    }
+
+    /// Drive accepted storage and lease expiry independently of UI lifetime and
+    /// replay position. A mode change blocks new producer actions while the
+    /// retained owner still expires its accepted decisions.
+    pub fn drive_decisions(
+        &mut self,
+    ) -> Result<
+        Option<eew_core::DecisionLifecycleCommitReceipt>,
+        crate::decision::BackendDecisionError,
+    > {
+        let Some(manager) = self.decisions.as_mut() else {
+            return Ok(None);
+        };
+        let receipt = manager.poll()?;
+        manager.submit_expiry_if_due()?;
+        Ok(receipt)
+    }
+
+    pub async fn close_decisions(&mut self) -> Result<(), crate::decision::BackendDecisionError> {
+        if let Some(manager) = self.decisions.take() {
+            manager.close().await?;
+        }
+        Ok(())
+    }
+
     /// Attach a recovered authority without deriving source products.
     pub fn attach_lifecycle(
         &mut self,
@@ -341,6 +406,7 @@ impl BackendService {
             pending_resnapshot: false,
             sites,
             lifecycle: None,
+            decisions: None,
             lifecycle_view_stamp: None,
             lifecycle_projection_clock: Arc::new(SystemClock::new()),
         };
@@ -1545,6 +1611,107 @@ mod tests {
         assert_eq!(scientific(current), scientific(products));
         service.close_lifecycle().await?;
         assert!(service.lifecycle().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decisions_are_separately_owned_mode_gated_and_expire_without_event_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::BackendError;
+        use crate::decision::{BackendDecision, BackendDecisionError, tests};
+        use eew_core::{
+            DecisionLifecycleState, EventBirth, EventLifecycleCommand, EventLifecycleState,
+        };
+        use eew_domain::DurationNanos;
+        use eew_protocol::BackendMode;
+        let temp = tempfile::TempDir::new()?;
+        let manual = tests::clock(10)?;
+        let mut service = service();
+        let mut events = crate::lifecycle::BackendLifecycle::open_or_create(
+            temp.path().join("events"),
+            crate::lifecycle::tests::settings(),
+            tests::digest(1),
+            tests::digest(2),
+            manual.clone(),
+        )?;
+        events.submit(EventLifecycleCommand::Birth(EventBirth {
+            evidence_refs: vec![tests::digest(5)],
+            lease: DurationNanos::from_nanos(1_000),
+        }))?;
+        let issued = crate::lifecycle::tests::completed(&mut events).await?;
+        events.submit(EventLifecycleCommand::Transition {
+            expected: issued.revisions[0].identity,
+            state: EventLifecycleState::Active,
+        })?;
+        crate::lifecycle::tests::completed(&mut events).await?;
+        service.attach_lifecycle(events)?;
+        let event = service
+            .lifecycle()
+            .ok_or("events")?
+            .records()
+            .next()
+            .ok_or("event")?
+            .clone();
+        let products = service.snapshot().products;
+        let decisions = BackendDecision::open_or_create(
+            temp.path().join("decisions"),
+            tests::settings(),
+            tests::digest(1),
+            tests::digest(2),
+            manual.clone(),
+        )?;
+        service.attach_decisions(decisions)?;
+        service.submit_decision(tests::issue())?;
+        assert_eq!(service.decisions().ok_or("decisions")?.records().len(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if service.drive_decisions()?.is_some() {
+                    return Ok::<_, BackendDecisionError>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+        assert_eq!(service.snapshot().products, products);
+        service.mode = BackendMode::ArchiveReplay;
+        assert!(matches!(
+            service.submit_decision(tests::issue()),
+            Err(BackendDecisionError::ModeMismatch)
+        ));
+        manual.advance(DurationNanos::from_nanos(200))?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                service.drive_lifecycle()?;
+                if service.decisions().is_some_and(|owner| {
+                    owner
+                        .records()
+                        .all(|record| record.state == DecisionLifecycleState::Expired)
+                }) {
+                    return Ok::<_, BackendError>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+        assert_eq!(
+            service.lifecycle().ok_or("events")?.records().next(),
+            Some(&event)
+        );
+        assert_eq!(event.state, EventLifecycleState::Active);
+        service.close_decisions().await?;
+        assert!(service.decisions().is_none());
+        service.close_lifecycle().await?;
+        let manager = BackendDecision::open_or_create(
+            temp.path().join("wrong-mode"),
+            tests::settings(),
+            tests::digest(1),
+            tests::digest(2),
+            tests::clock(10)?,
+        )?;
+        assert!(matches!(
+            service.attach_decisions(manager),
+            Err(BackendDecisionError::ModeMismatch)
+        ));
         Ok(())
     }
 

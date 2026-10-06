@@ -17,6 +17,7 @@
 //! carries the qualification.
 
 pub mod archive;
+pub mod decision;
 pub mod demo_session;
 pub mod demo_stations;
 pub mod detection;
@@ -105,6 +106,8 @@ pub enum BackendError {
     StreamEpochExhausted,
     #[error("lifecycle: {reason}")]
     Lifecycle { reason: String },
+    #[error("decision lifecycle: {reason}")]
+    Decision { reason: String },
     #[error("lifecycle publication exceeds the configured message/product bounds")]
     LifecyclePublicationBound,
 }
@@ -112,6 +115,14 @@ pub enum BackendError {
 impl From<crate::lifecycle::BackendLifecycleError> for BackendError {
     fn from(error: crate::lifecycle::BackendLifecycleError) -> Self {
         Self::Lifecycle {
+            reason: error.to_string(),
+        }
+    }
+}
+
+impl From<crate::decision::BackendDecisionError> for BackendError {
+    fn from(error: crate::decision::BackendDecisionError) -> Self {
+        Self::Decision {
             reason: error.to_string(),
         }
     }

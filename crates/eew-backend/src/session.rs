@@ -93,7 +93,7 @@ where
                     result = &mut reading => break result.map_err(|_| SessionError::Timeout {
                         operation: "waiting for the client hello",
                     })??,
-                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() => {
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() => {
                         service.drive_lifecycle()?;
                     }
                 }
@@ -253,7 +253,7 @@ where
             loop {
                 tokio::select! {
                     result = &mut reading => break result,
-                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() => {
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() => {
                         if let Some(delta) = service.drive_lifecycle()? {
                             send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta).await?;
                         }
