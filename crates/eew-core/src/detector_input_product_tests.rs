@@ -1275,13 +1275,15 @@ fn complete_anchor_metadata(station: &str) -> Result<AdmittedStationXmlSnapshot,
     )?)
 }
 
-fn complete_anchor_config() -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
-    Ok(pipeline_config()?
-        .with_response_correction_profile(ResponseCorrectionProfile::CompleteAnchorV4))
+fn complete_anchor_config(
+    profile: ResponseCorrectionProfile,
+) -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
+    Ok(pipeline_config()?.with_response_correction_profile(profile))
 }
 
 fn run_complete_anchor(
     records: &[Arc<NormalizedWaveformRecord>],
+    profile: ResponseCorrectionProfile,
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let clock = manual_clock()?;
     let origin = records
@@ -1289,7 +1291,7 @@ fn run_complete_anchor(
         .map(|r| r.admitted_miniseed().start_time_utc())
         .min()
         .ok_or("empty complete-anchor stream")?;
-    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config()?);
+    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config(profile)?);
     let mut frames = drive_complete_anchor(&mut pipeline, records, &clock, origin)?;
     frames.extend(pipeline.finish(&clock)?);
     assert!(!pipeline.is_poisoned());
@@ -1324,7 +1326,11 @@ fn drive_complete_anchor(
     Ok(frames)
 }
 
-fn assert_complete_anchor_has_valid_output(frames: &[DetectorInputFrame]) {
+fn assert_complete_anchor_has_valid_output(
+    frames: &[DetectorInputFrame],
+    profile: ResponseCorrectionProfile,
+) {
+    assert!(!profile.is_legacy(), "complete-anchor fixture profile");
     assert!(!frames.is_empty());
     let mut valid = 0;
     for frame in frames {
@@ -1334,7 +1340,30 @@ fn assert_complete_anchor_has_valid_output(frames: &[DetectorInputFrame]) {
                 .expect("complete-anchor corrected samples");
             assert_eq!(
                 samples.basis().method_identity,
-                crate::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY
+                match profile {
+                    ResponseCorrectionProfile::CompleteAnchorV4 =>
+                        crate::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
+                    ResponseCorrectionProfile::CompensatedAnchorV5 =>
+                        crate::CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
+                    ResponseCorrectionProfile::LegacyV3 =>
+                        crate::CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+                }
+            );
+            let design = match &samples.basis().design.implementation {
+                crate::ResponseCorrectionImplementation::BoundedFull { design } => Some(design),
+                _ => None,
+            }
+            .expect("complete-anchor fixture must use bounded full correction");
+            assert_eq!(
+                design.identity,
+                match profile {
+                    ResponseCorrectionProfile::CompleteAnchorV4 =>
+                        "eew-core/bounded-rational-fir-full-response-correction/2",
+                    ResponseCorrectionProfile::CompensatedAnchorV5 =>
+                        "eew-core/bounded-rational-fir-full-response-correction/3",
+                    ResponseCorrectionProfile::LegacyV3 =>
+                        "eew-core/bounded-rational-fir-full-response-correction/1",
+                }
             );
             assert_eq!(
                 channel
@@ -1364,6 +1393,7 @@ fn assert_complete_anchor_has_valid_output(frames: &[DetectorInputFrame]) {
 
 fn run_complete_anchor_watermark(
     records: &[Arc<NormalizedWaveformRecord>],
+    profile: ResponseCorrectionProfile,
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let writer = CaptureWriter::new(Arc::new(FilesystemCaptureStorage::new(
@@ -1425,7 +1455,7 @@ fn run_complete_anchor_watermark(
     let result = run_coverage_watermark_replay(
         plan_causal_archive_replay(archived, limits)?,
         ExpectedStreamRegistry::new(declared.into_values().collect())?,
-        complete_anchor_config()?,
+        complete_anchor_config(profile)?,
         limits,
     )?;
     assert_eq!(result.summary().unregistered_records, 0);
@@ -1510,9 +1540,9 @@ fn assert_complete_anchor_products_match(
     }
 }
 
-#[test]
-fn complete_anchor_v4_product_packetization_preserves_values_times_and_validity()
--> Result<(), Box<dyn Error>> {
+fn check_complete_anchor_packetization(
+    profile: ResponseCorrectionProfile,
+) -> Result<(), Box<dyn Error>> {
     let metadata = complete_anchor_metadata("ODD01")?;
     let waveform = source_waveform(4_000);
     let plans = [
@@ -1524,8 +1554,8 @@ fn complete_anchor_v4_product_packetization_preserves_values_times_and_validity(
     let mut baseline: Option<Vec<DetectorInputFrame>> = None;
     for plan in plans {
         let records = records_for_plan(&metadata, "ODD01", &waveform, &plan, "session-a", 1)?;
-        let frames = run_complete_anchor_watermark(&records)?;
-        assert_complete_anchor_has_valid_output(&frames);
+        let frames = run_complete_anchor_watermark(&records, profile)?;
+        assert_complete_anchor_has_valid_output(&frames, profile);
         if let Some(expected) = &baseline {
             assert_complete_anchor_products_match(
                 &station_frames(expected, "ODD01"),
@@ -1543,9 +1573,9 @@ fn complete_anchor_v4_product_packetization_preserves_values_times_and_validity(
     Ok(())
 }
 
-#[test]
-fn complete_anchor_v4_product_station_order_and_interleaving_are_invariant()
--> Result<(), Box<dyn Error>> {
+fn check_complete_anchor_station_order(
+    profile: ResponseCorrectionProfile,
+) -> Result<(), Box<dyn Error>> {
     let a = complete_anchor_metadata("ODD01")?;
     let b = complete_anchor_metadata("ODD02")?;
     let waveform = source_waveform(4_000);
@@ -1553,10 +1583,10 @@ fn complete_anchor_v4_product_station_order_and_interleaving_are_invariant()
     let plan = vec![100; 40];
     let one = records_for_plan(&a, "ODD01", &waveform, &plan, "session-a", 1)?;
     let two = records_for_plan(&b, "ODD02", &opposite, &plan, "session-b", 1_000)?;
-    let alone_one = run_complete_anchor(&one)?;
-    let alone_two = run_complete_anchor(&two)?;
-    assert_complete_anchor_has_valid_output(&alone_one);
-    assert_complete_anchor_has_valid_output(&alone_two);
+    let alone_one = run_complete_anchor(&one, profile)?;
+    let alone_two = run_complete_anchor(&two, profile)?;
+    assert_complete_anchor_has_valid_output(&alone_one, profile);
+    assert_complete_anchor_has_valid_output(&alone_two, profile);
     assert!(
         canonical_run(&alone_one, "ODD01")?
             .values
@@ -1573,7 +1603,7 @@ fn complete_anchor_v4_product_station_order_and_interleaving_are_invariant()
                 [a.clone(), b.clone()]
             });
         }
-        let frames = run_complete_anchor(&mixed)?;
+        let frames = run_complete_anchor(&mixed, profile)?;
         assert_complete_anchor_products_match(
             &station_frames(&alone_one, "ODD01"),
             &station_frames(&frames, "ODD01"),
@@ -1586,8 +1616,7 @@ fn complete_anchor_v4_product_station_order_and_interleaving_are_invariant()
     Ok(())
 }
 
-#[test]
-fn complete_anchor_v4_product_prefix_is_unchanged_by_later_input() -> Result<(), Box<dyn Error>> {
+fn check_complete_anchor_prefix(profile: ResponseCorrectionProfile) -> Result<(), Box<dyn Error>> {
     let metadata = complete_anchor_metadata("ODD01")?;
     let waveform = source_waveform(8_000);
     let records = records_for_plan(
@@ -1598,9 +1627,9 @@ fn complete_anchor_v4_product_prefix_is_unchanged_by_later_input() -> Result<(),
         "session-a",
         1,
     )?;
-    let prefix = run_complete_anchor(&records[..40 * CHANNELS.len()])?;
-    let whole = run_complete_anchor(&records)?;
-    assert_complete_anchor_has_valid_output(&prefix);
+    let prefix = run_complete_anchor(&records[..40 * CHANNELS.len()], profile)?;
+    let whole = run_complete_anchor(&records, profile)?;
+    assert_complete_anchor_has_valid_output(&prefix, profile);
     assert!(whole.len() > prefix.len());
     assert_complete_anchor_products_match(
         &station_frames(&prefix, "ODD01"),
@@ -1609,9 +1638,7 @@ fn complete_anchor_v4_product_prefix_is_unchanged_by_later_input() -> Result<(),
     Ok(())
 }
 
-#[test]
-fn complete_anchor_v4_product_gap_restarts_all_stages_and_matches_fresh_state()
--> Result<(), Box<dyn Error>> {
+fn check_complete_anchor_gap(profile: ResponseCorrectionProfile) -> Result<(), Box<dyn Error>> {
     let metadata = complete_anchor_metadata("ODD01")?;
     let waveform = source_waveform(9_000);
     let mut records =
@@ -1625,8 +1652,8 @@ fn complete_anchor_v4_product_gap_restarts_all_stages_and_matches_fresh_state()
         1_000,
     )?;
     records.extend(tail.iter().cloned());
-    let gap = run_complete_anchor(&records)?;
-    let fresh = run_complete_anchor(&tail)?;
+    let gap = run_complete_anchor(&records, profile)?;
+    let fresh = run_complete_anchor(&tail, profile)?;
     let fresh_frames = station_frames(&fresh, "ODD01");
     let start = fresh_frames[0]
         .component_window()
@@ -1644,16 +1671,19 @@ fn complete_anchor_v4_product_gap_restarts_all_stages_and_matches_fresh_state()
         })
         .collect::<Vec<_>>();
     assert!(all_channels_have_gap_reset(gap_tail[0]));
-    assert_complete_anchor_has_valid_output(&fresh);
+    assert_complete_anchor_has_valid_output(&fresh, profile);
     assert_complete_anchor_products_match(&gap_tail, &fresh_frames);
-    let control = run_complete_anchor(&records_for_plan(
-        &metadata,
-        "ODD01",
-        &waveform,
-        &vec![100; 90],
-        "session-a",
-        2_000,
-    )?)?;
+    let control = run_complete_anchor(
+        &records_for_plan(
+            &metadata,
+            "ODD01",
+            &waveform,
+            &vec![100; 90],
+            "session-a",
+            2_000,
+        )?,
+        profile,
+    )?;
     let control_tail = station_frames(&control, "ODD01")
         .into_iter()
         .filter(|f| {
@@ -1677,9 +1707,9 @@ fn complete_anchor_v4_product_gap_restarts_all_stages_and_matches_fresh_state()
     Ok(())
 }
 
-#[test]
-fn complete_anchor_v4_product_cold_restart_discards_state_and_warmup() -> Result<(), Box<dyn Error>>
-{
+fn check_complete_anchor_cold_restart(
+    profile: ResponseCorrectionProfile,
+) -> Result<(), Box<dyn Error>> {
     let metadata = complete_anchor_metadata("ODD01")?;
     let waveform = source_waveform(8_000);
     let records = records_for_plan(
@@ -1691,17 +1721,17 @@ fn complete_anchor_v4_product_cold_restart_discards_state_and_warmup() -> Result
         1,
     )?;
     let split = 40 * CHANNELS.len();
-    let before = run_complete_anchor(&records[..split])?;
-    assert_complete_anchor_has_valid_output(&before);
+    let before = run_complete_anchor(&records[..split], profile)?;
+    assert_complete_anchor_has_valid_output(&before, profile);
     let clock = manual_clock()?;
     let origin = records[0].admitted_miniseed().start_time_utc();
-    let mut first = DetectorInputPipeline::new(complete_anchor_config()?);
+    let mut first = DetectorInputPipeline::new(complete_anchor_config(profile)?);
     let mut restarted_frames =
         drive_complete_anchor(&mut first, &records[..split], &clock, origin)?;
     restarted_frames.extend(first.finish(&clock)?);
     assert!(!first.is_poisoned());
     drop(first);
-    let mut second = DetectorInputPipeline::new(complete_anchor_config()?);
+    let mut second = DetectorInputPipeline::new(complete_anchor_config(profile)?);
     restarted_frames.extend(drive_complete_anchor(
         &mut second,
         &records[split..],
@@ -1711,8 +1741,8 @@ fn complete_anchor_v4_product_cold_restart_discards_state_and_warmup() -> Result
     restarted_frames.extend(second.finish(&clock)?);
     assert!(!second.is_poisoned());
     let restarted = &restarted_frames[before.len()..];
-    let fresh = run_complete_anchor(&records[split..])?;
-    assert_complete_anchor_has_valid_output(restarted);
+    let fresh = run_complete_anchor(&records[split..], profile)?;
+    assert_complete_anchor_has_valid_output(restarted, profile);
     assert_complete_anchor_products_match(
         &station_frames(restarted, "ODD01"),
         &station_frames(&fresh, "ODD01"),
@@ -1725,7 +1755,7 @@ fn complete_anchor_v4_product_cold_restart_discards_state_and_warmup() -> Result
             .valid_from_output_sample_index
             .is_none()
     );
-    let whole = run_complete_anchor(&records)?;
+    let whole = run_complete_anchor(&records, profile)?;
     let whole_tail = station_frames(&whole[before.len()..], "ODD01");
     assert!(
         station_frames(restarted, "ODD01")
@@ -1743,9 +1773,9 @@ fn complete_anchor_v4_product_cold_restart_discards_state_and_warmup() -> Result
     Ok(())
 }
 
-#[test]
-fn complete_anchor_v4_product_duplicate_does_not_advance_running_state()
--> Result<(), Box<dyn Error>> {
+fn check_complete_anchor_duplicate(
+    profile: ResponseCorrectionProfile,
+) -> Result<(), Box<dyn Error>> {
     let metadata = complete_anchor_metadata("ODD01")?;
     let records = records_for_plan(
         &metadata,
@@ -1755,11 +1785,11 @@ fn complete_anchor_v4_product_duplicate_does_not_advance_running_state()
         "session-a",
         1,
     )?;
-    let clean = run_complete_anchor(&records)?;
-    assert_complete_anchor_has_valid_output(&clean);
+    let clean = run_complete_anchor(&records, profile)?;
+    assert_complete_anchor_has_valid_output(&clean, profile);
     let clock = manual_clock()?;
     let origin = records[0].admitted_miniseed().start_time_utc();
-    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config()?);
+    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config(profile)?);
     let split = 35 * CHANNELS.len() + 1;
     let mut frames = drive_complete_anchor(&mut pipeline, &records[..split], &clock, origin)?;
     let result = pipeline.ingest(&records[split - 1], &clock)?;
@@ -1784,9 +1814,9 @@ fn complete_anchor_v4_product_duplicate_does_not_advance_running_state()
     Ok(())
 }
 
-#[test]
-fn complete_anchor_v4_product_late_record_preserves_gap_and_recovered_state()
--> Result<(), Box<dyn Error>> {
+fn check_complete_anchor_late_record(
+    profile: ResponseCorrectionProfile,
+) -> Result<(), Box<dyn Error>> {
     let metadata = complete_anchor_metadata("ODD01")?;
     let all = records_for_plan(
         &metadata,
@@ -1803,7 +1833,7 @@ fn complete_anchor_v4_product_late_record_preserves_gap_and_recovered_state()
         .chain(&all[missing + CHANNELS.len()..])
         .cloned()
         .collect::<Vec<_>>();
-    let clean = run_complete_anchor(&present)?;
+    let clean = run_complete_anchor(&present, profile)?;
     // An entirely absent interval creates no pending window in the deadline
     // owner. Its next observed interval must expose a reset, never bridge it.
     assert!(clean.iter().any(
@@ -1818,10 +1848,11 @@ fn complete_anchor_v4_product_late_record_preserves_gap_and_recovered_state()
             .filter(|f| f.canonical().is_some())
             .cloned()
             .collect::<Vec<_>>(),
+        profile,
     );
     let clock = manual_clock()?;
     let origin = all[0].admitted_miniseed().start_time_utc();
-    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config()?);
+    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config(profile)?);
     let split = 35 * CHANNELS.len();
     let mut frames = drive_complete_anchor(&mut pipeline, &present[..split], &clock, origin)?;
     for record in &all[missing..missing + CHANNELS.len()] {
@@ -1851,33 +1882,36 @@ fn complete_anchor_v4_product_late_record_preserves_gap_and_recovered_state()
 #[test]
 fn complete_anchor_v4_product_assembly_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>>
 {
-    complete_anchor_capacity_recovery("assembly")
+    complete_anchor_capacity_recovery("assembly", ResponseCorrectionProfile::CompleteAnchorV4)
 }
 
 #[test]
 fn complete_anchor_v4_product_health_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>> {
-    complete_anchor_capacity_recovery("health")
+    complete_anchor_capacity_recovery("health", ResponseCorrectionProfile::CompleteAnchorV4)
 }
 
 #[test]
 fn complete_anchor_v4_product_correction_capacity_failure_and_recovery()
 -> Result<(), Box<dyn Error>> {
-    complete_anchor_capacity_recovery("correction")
+    complete_anchor_capacity_recovery("correction", ResponseCorrectionProfile::CompleteAnchorV4)
 }
 
 #[test]
 fn complete_anchor_v4_product_resampling_capacity_failure_and_recovery()
 -> Result<(), Box<dyn Error>> {
-    complete_anchor_capacity_recovery("resampling")
+    complete_anchor_capacity_recovery("resampling", ResponseCorrectionProfile::CompleteAnchorV4)
 }
 
 #[test]
 fn complete_anchor_v4_product_coherence_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>>
 {
-    complete_anchor_capacity_recovery("coherence")
+    complete_anchor_capacity_recovery("coherence", ResponseCorrectionProfile::CompleteAnchorV4)
 }
 
-fn complete_anchor_capacity_recovery(stage: &str) -> Result<(), Box<dyn Error>> {
+fn complete_anchor_capacity_recovery(
+    stage: &str,
+    profile: ResponseCorrectionProfile,
+) -> Result<(), Box<dyn Error>> {
     let metadata_a = complete_anchor_metadata("ODD01")?;
     let metadata_b = complete_anchor_metadata("ODD02")?;
     let waveform = source_waveform(8_000);
@@ -1893,9 +1927,9 @@ fn complete_anchor_capacity_recovery(stage: &str) -> Result<(), Box<dyn Error>> 
         .map(|second| (second * 100, 100))
         .collect::<Vec<_>>();
     let two = records_at_spans(&metadata_b, "ODD02", &waveform, &spans, "session-b", 10_000)?;
-    let fresh = run_complete_anchor(&two)?;
-    assert_complete_anchor_has_valid_output(&fresh);
-    let base = complete_anchor_config()?;
+    let fresh = run_complete_anchor(&two, profile)?;
+    assert_complete_anchor_has_valid_output(&fresh, profile);
+    let base = complete_anchor_config(profile)?;
     let h = base.waveform_health();
     let constrained_health = WaveformHealthConfig::new(
         4,
@@ -1942,12 +1976,12 @@ fn complete_anchor_capacity_recovery(stage: &str) -> Result<(), Box<dyn Error>> 
                 base.component_coherence()
             },
         )
-        .with_response_correction_profile(ResponseCorrectionProfile::CompleteAnchorV4);
+        .with_response_correction_profile(profile);
         let clock = manual_clock()?;
         let origin = one[0].admitted_miniseed().start_time_utc();
         let mut pipeline = DetectorInputPipeline::new(config);
         let prior = drive_complete_anchor(&mut pipeline, &one, &clock, origin)?;
-        assert_complete_anchor_has_valid_output(&prior);
+        assert_complete_anchor_has_valid_output(&prior, profile);
         let error = drive_complete_anchor(&mut pipeline, &two, &clock, origin)
             .expect_err("constrained stage must reject the second station");
         let error = error
@@ -2014,8 +2048,8 @@ fn complete_anchor_capacity_recovery(stage: &str) -> Result<(), Box<dyn Error>> 
         drop(pipeline);
         // Restore the original declared bounded fixture configuration and replay
         // the retained records in a newly constructed owner, as required.
-        let replay = run_complete_anchor(&two)?;
-        assert_complete_anchor_has_valid_output(&replay);
+        let replay = run_complete_anchor(&two, profile)?;
+        assert_complete_anchor_has_valid_output(&replay, profile);
         assert_complete_anchor_products_match(
             &fresh.iter().collect::<Vec<_>>(),
             &replay.iter().collect::<Vec<_>>(),
@@ -2165,4 +2199,115 @@ fn canonical_orientation_follows_metadata_geometry_not_the_channel_code()
         "canonical orientation under a metadata-consistent component permutation",
     );
     Ok(())
+}
+
+#[test]
+fn complete_anchor_v4_product_packetization_preserves_values_times_and_validity()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_packetization(ResponseCorrectionProfile::CompleteAnchorV4)
+}
+
+#[test]
+fn complete_anchor_v5_product_packetization_preserves_values_times_and_validity()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_packetization(ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v4_product_station_order_and_interleaving_are_invariant()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_station_order(ResponseCorrectionProfile::CompleteAnchorV4)
+}
+
+#[test]
+fn complete_anchor_v5_product_station_order_and_interleaving_are_invariant()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_station_order(ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v4_product_prefix_is_unchanged_by_later_input() -> Result<(), Box<dyn Error>> {
+    check_complete_anchor_prefix(ResponseCorrectionProfile::CompleteAnchorV4)
+}
+
+#[test]
+fn complete_anchor_v5_product_prefix_is_unchanged_by_later_input() -> Result<(), Box<dyn Error>> {
+    check_complete_anchor_prefix(ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v4_product_gap_restarts_all_stages_and_matches_fresh_state()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_gap(ResponseCorrectionProfile::CompleteAnchorV4)
+}
+
+#[test]
+fn complete_anchor_v5_product_gap_restarts_all_stages_and_matches_fresh_state()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_gap(ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v4_product_cold_restart_discards_state_and_warmup() -> Result<(), Box<dyn Error>>
+{
+    check_complete_anchor_cold_restart(ResponseCorrectionProfile::CompleteAnchorV4)
+}
+
+#[test]
+fn complete_anchor_v5_product_cold_restart_discards_state_and_warmup() -> Result<(), Box<dyn Error>>
+{
+    check_complete_anchor_cold_restart(ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v4_product_duplicate_does_not_advance_running_state()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_duplicate(ResponseCorrectionProfile::CompleteAnchorV4)
+}
+
+#[test]
+fn complete_anchor_v5_product_duplicate_does_not_advance_running_state()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_duplicate(ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v4_product_late_record_preserves_gap_and_recovered_state()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_late_record(ResponseCorrectionProfile::CompleteAnchorV4)
+}
+
+#[test]
+fn complete_anchor_v5_product_late_record_preserves_gap_and_recovered_state()
+-> Result<(), Box<dyn Error>> {
+    check_complete_anchor_late_record(ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v5_product_assembly_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>>
+{
+    complete_anchor_capacity_recovery("assembly", ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v5_product_health_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>> {
+    complete_anchor_capacity_recovery("health", ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v5_product_correction_capacity_failure_and_recovery()
+-> Result<(), Box<dyn Error>> {
+    complete_anchor_capacity_recovery("correction", ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v5_product_resampling_capacity_failure_and_recovery()
+-> Result<(), Box<dyn Error>> {
+    complete_anchor_capacity_recovery("resampling", ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+#[test]
+fn complete_anchor_v5_product_coherence_capacity_failure_and_recovery() -> Result<(), Box<dyn Error>>
+{
+    complete_anchor_capacity_recovery("coherence", ResponseCorrectionProfile::CompensatedAnchorV5)
 }
