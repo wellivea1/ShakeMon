@@ -2084,6 +2084,9 @@ fn bump_by(value: &mut u64, amount: u64) -> Result<(), CausalResponseCorrectionE
 }
 
 #[cfg(test)]
+pub(crate) use tests::odd_full_response_stationxml as odd_response_test_fixture;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -2839,7 +2842,7 @@ mod tests {
         Ok(())
     }
 
-    fn odd_full_response_stationxml() -> String {
+    pub(crate) fn odd_full_response_stationxml() -> String {
         bounded_full_response_stationxml()
             .replace("<Frequency>1</Frequency>", "<Frequency>0.03</Frequency>")
             .replace(
