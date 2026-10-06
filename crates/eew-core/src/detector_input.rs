@@ -19,7 +19,8 @@ use crate::{
     CanonicalOrientationError, CanonicalOrientationStatistics, CanonicalOrientationValidity,
     CanonicalZneSamples, CausalPassbandConfig, CausalResamplingAnalyzer,
     CausalResamplingComponentWindow, CausalResamplingConfig, CausalResamplingError,
-    CausalResamplingStatistics, CausalResponseCorrectionAnalyzer, CausalResponseCorrectionError,
+    CausalResamplingStatistics, CausalResponseCorrectionAnalyzer,
+    CausalResponseCorrectionComponentWindow, CausalResponseCorrectionError,
     CausalResponseCorrectionStatistics, Clock, ClockError, ClockReading, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
     ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceError,
@@ -214,6 +215,7 @@ pub struct DetectorInputFrameSummary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectorInputFrame {
     component_window: AssembledComponentWindow,
+    response_correction: CausalResponseCorrectionComponentWindow,
     resampling: CausalResamplingComponentWindow,
     orientation: CanonicalOrientationComponentWindow,
     component_coherence: ComponentCoherenceWindow,
@@ -229,6 +231,12 @@ impl DetectorInputFrame {
     #[must_use]
     pub const fn component_window(&self) -> &AssembledComponentWindow {
         &self.component_window
+    }
+
+    /// Exact corrected inputs consumed by the resampler, without recomputation.
+    #[must_use]
+    pub const fn response_correction(&self) -> &CausalResponseCorrectionComponentWindow {
+        &self.response_correction
     }
 
     #[must_use]
@@ -355,6 +363,7 @@ struct Counters {
 
 struct ProcessedWindow {
     component_window: AssembledComponentWindow,
+    response_correction: CausalResponseCorrectionComponentWindow,
     resampling: CausalResamplingComponentWindow,
     orientation: CanonicalOrientationComponentWindow,
     component_coherence: ComponentCoherenceWindow,
@@ -635,6 +644,7 @@ impl DetectorInputPipeline {
 
             processed.push(ProcessedWindow {
                 component_window: window,
+                response_correction: corrected,
                 resampling,
                 orientation,
                 component_coherence,
@@ -710,6 +720,7 @@ impl DetectorInputPipeline {
             };
             frames.push(DetectorInputFrame {
                 component_window: window.component_window,
+                response_correction: window.response_correction,
                 resampling: window.resampling,
                 orientation: window.orientation,
                 component_coherence: window.component_coherence,

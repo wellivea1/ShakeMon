@@ -170,6 +170,31 @@ fn canonical_run(
         assert!(frame.summary().causal);
         assert!(frame.summary().original_records_retained);
         assert!(!frame.summary().sample_values_displayed);
+        assert_eq!(
+            frame.response_correction().summary(),
+            &frame.resampling().summary().correction_window
+        );
+        for channel in frame.response_correction().channels() {
+            let resampled = frame
+                .resampling()
+                .channels()
+                .iter()
+                .find(|input| {
+                    input.summary().canonical_source == channel.summary().canonical_source
+                })
+                .ok_or("missing retained corrected channel")?;
+            assert_eq!(
+                channel.summary().output_response_corrected_value_sha256,
+                resampled.summary().input_response_corrected_value_sha256
+            );
+            assert_eq!(
+                channel.corrected().map(|values| values.values().len()),
+                channel
+                    .summary()
+                    .corrected_values_retained
+                    .then_some(channel.summary().output_sample_count)
+            );
+        }
 
         let Some(canonical) = frame.canonical() else {
             continue;

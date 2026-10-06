@@ -114,20 +114,35 @@ where
     encoded.serialize(serializer)
 }
 
-fn canonicalize_sha256_fields(value: &mut serde_json::Value) -> Result<(), String> {
+pub(super) fn canonicalize_sha256_fields(value: &mut serde_json::Value) -> Result<(), String> {
+    canonicalize_fields_scoped(value, false)
+}
+
+/// Archive normalization carries an empty transport-capture manifest marker.
+/// Preserve that exact unavailable value; all other hash fields stay strict.
+pub(super) fn canonicalize_archive_sha256_fields(
+    value: &mut serde_json::Value,
+) -> Result<(), String> {
+    canonicalize_fields_scoped(value, true)
+}
+
+fn canonicalize_fields_scoped(value: &mut serde_json::Value, archive: bool) -> Result<(), String> {
     match value {
         serde_json::Value::Object(fields) => {
             for (name, value) in fields {
                 if name.ends_with("_sha256") {
-                    canonicalize_sha256_value(value)?;
+                    if !(archive && name == "capture_manifest_sha256" && value.as_str() == Some(""))
+                    {
+                        canonicalize_sha256_value(value)?;
+                    }
                 } else {
-                    canonicalize_sha256_fields(value)?;
+                    canonicalize_fields_scoped(value, archive)?;
                 }
             }
         }
         serde_json::Value::Array(values) => {
             for value in values {
-                canonicalize_sha256_fields(value)?;
+                canonicalize_fields_scoped(value, archive)?;
             }
         }
         _ => {}
@@ -836,7 +851,7 @@ fn semantic_alignment_timing(
     })
 }
 
-fn registered_fdsn(canonical_source: &str) -> Result<String, Box<dyn Error>> {
+pub(super) fn registered_fdsn(canonical_source: &str) -> Result<String, Box<dyn Error>> {
     let source = canonical_source
         .strip_prefix("FDSN:")
         .ok_or("Stage-2 production stream identity has no FDSN prefix")?;

@@ -213,6 +213,26 @@
 //! a provider, and does not constitute a registered EXP-0018 execution.
 //! Development defaults to the versioned first-sample anchor; zero_state retains
 //! the previous development baseline without changing its frozen experiment.
+//!
+//! The separate physical development exporter retains admitted bits, scalar
+//! values, exact corrected/resampled/canonical series, metadata, slice owners,
+//! validity and unavailable states through the picker-consumed production path:
+//!
+//! ```text
+//! event-rich-physical-detector-input-development-export <object-root> <receipt-json> \
+//!   <physical-configuration-json> <configuration-sha256> \
+//!   <development-request-json> <development-request-sha256> <new-absolute-result-json>
+//! ```
+//!
+//! Its distinct configuration uses schema
+//! `eew.physical-detector-input-development-run-configuration/1`, runner
+//! `eew-core/physical-detector-input-development/1` and result
+//! `eew.physical-detector-input-development-production/1`. It reuses the bounded
+//! native 100 Hz/target 50 Hz three-component configuration fields, ordinary
+//! development request/receipt checks and coverage-watermark production replay.
+//! It permits at most two intervals, 16,384 frames, 32,768 records, 16,384 samples
+//! per record and 128 MiB. Output is atomic, outside Git and no-clobber. It
+//! authorizes no registered trial, physical/vector Gate A, tuning or selection.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -501,6 +521,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-qualified-count-candidate-development") => {
             event_rich::export_qualified_count_candidate_development(std::env::args().skip(2))
+        }
+        Some("event-rich-physical-detector-input-development-export") => {
+            event_rich::export_physical_development(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }
