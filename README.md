@@ -39,6 +39,11 @@ not yet implemented as an authoritative end-to-end system.
   expiry while the console is disconnected.
 - Explicit finite development provider capture with original bytes, read-back,
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
+- A separate bounded Rust local-decision lifecycle component with revisioned
+  issue/update/escalate/downgrade, target-set changes, cancellation and expiry.
+  Caller-owned policy/evaluation references retain provenance; checkpoint and
+  clock-recovery tests preserve identity. Decision persistence/backend delivery,
+  scientific policy evaluation, hysteresis and notifications remain open.
 
 These are component, development transport, synthetic/fault, or explicitly historical replay results.
 They establish no detector accuracy, warning-time, provider availability, or

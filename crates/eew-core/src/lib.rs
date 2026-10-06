@@ -31,6 +31,7 @@ mod coverage_frontier;
 mod coverage_watermark;
 #[cfg(test)]
 mod coverage_watermark_tests;
+mod decision_lifecycle;
 mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
@@ -251,6 +252,13 @@ pub use coverage_watermark::{
     CoverageWatermarkError, CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary,
     CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,
     run_coverage_watermark_replay,
+};
+pub use decision_lifecycle::{
+    DECISION_LIFECYCLE_CHECKPOINT_SCHEMA, DECISION_LIFECYCLE_RECORD_SCHEMA, DecisionAction,
+    DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleError,
+    DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleRecord, DecisionLifecycleRef,
+    DecisionLifecycleState, DecisionPolicyClass, DecisionRevisionCause, DecisionTargetRef,
+    LifecycleDecisionId, MAX_DECISION_LIFECYCLE_CHECKPOINT_BYTES,
 };
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
