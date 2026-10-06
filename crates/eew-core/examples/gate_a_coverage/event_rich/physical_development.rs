@@ -21,11 +21,18 @@ pub(super) const CONFIGURATION_IDENTITIES_V2: (&str, &str, &str) = (
     "eew-core/physical-detector-input-development/2",
     "eew.physical-detector-input-development-production/2",
 );
+pub(super) const CONFIGURATION_IDENTITIES_V3: (&str, &str, &str) = (
+    "eew.physical-detector-input-development-run-configuration/3",
+    "eew-core/physical-detector-input-development/3",
+    "eew.physical-detector-input-development-production/3",
+);
 
 pub(super) fn identities(
     configuration: &EventRichConfiguration,
 ) -> (&'static str, &'static str, &'static str) {
-    if configuration.schema_version == CONFIGURATION_IDENTITIES_V2.0 {
+    if configuration.schema_version == CONFIGURATION_IDENTITIES_V3.0 {
+        CONFIGURATION_IDENTITIES_V3
+    } else if configuration.schema_version == CONFIGURATION_IDENTITIES_V2.0 {
         CONFIGURATION_IDENTITIES_V2
     } else {
         CONFIGURATION_IDENTITIES
@@ -35,6 +42,11 @@ const MAX_BYTES: usize = 128 * 1_048_576;
 const MAX_FRAMES: usize = 16_384;
 const MAX_RECORDS: usize = 32_768;
 const MAX_RECORD_SAMPLES: usize = 16_384;
+const MAX_BASES: usize = MAX_FRAMES * 3;
+
+pub(super) fn uses_complete_anchor(configuration: &EventRichConfiguration) -> bool {
+    identities(configuration) != CONFIGURATION_IDENTITIES
+}
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
@@ -112,9 +124,17 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
         "detector_or_picker_selection":false,"human_review":false,"warning_capability":false,
         "public_redistribution_authorized":false,"scientific_qualification":false,
         "qualification":"exact Rust production values and unavailable states for engineering reference checks; no physical/vector Gate A, detector/picker accuracy or operational qualification"});
-    if identity == CONFIGURATION_IDENTITIES_V2 {
+    if uses_complete_anchor(&configuration) {
         result["response_correction_profile"] =
             serde_json::to_value(eew_core::ResponseCorrectionProfile::CompleteAnchorV4)?;
+    }
+    if identity == CONFIGURATION_IDENTITIES_V3 {
+        result["corrected_bases"] = serde_json::to_value(export.corrected_bases)?;
+        result["resampled_bases"] = serde_json::to_value(export.resampled_bases)?;
+        result["maximum_bases_per_stage"] = json!(MAX_BASES);
+        result["frame_summary_layout"] = json!(
+            "processing.component_coherence.orientation_window.resampling_window.correction_window.health_assessed_window.component_window; channel summaries keyed by canonical_source within their stage; shared bases referenced by stage SHA-256"
+        );
     }
     canonicalize_archive_sha256_fields(&mut result)?;
     let mut bytes = serde_json::to_vec(&result)?;
@@ -131,8 +151,137 @@ struct Values {
     metadata: BTreeMap<String, Value>,
     frames: Vec<Value>,
     bytes: usize,
+    corrected_bases: BTreeMap<String, Value>,
+    resampled_bases: BTreeMap<String, Value>,
 }
 impl Values {
+    fn corrected_basis(&mut self, basis: Value) -> Result<String, Box<dyn Error>> {
+        let key = basis_key(b"eew-physical-development-corrected-basis-v1\0", &basis)?;
+        if !self.corrected_bases.contains_key(&key) {
+            if self.corrected_bases.len() >= MAX_BASES {
+                return Err("physical corrected basis count bound exceeded".into());
+            }
+            self.charge(&basis)?;
+            self.corrected_bases.insert(key.clone(), basis);
+        }
+        Ok(key)
+    }
+
+    fn resampled_basis(&mut self, mut basis: Value) -> Result<String, Box<dyn Error>> {
+        let fields = basis
+            .as_object_mut()
+            .ok_or("resampled basis is not an object")?;
+        let input = fields
+            .remove("input_basis")
+            .ok_or("resampled input basis absent")?;
+        fields.insert(
+            "input_basis_reference_sha256".to_owned(),
+            json!(self.corrected_basis(input)?),
+        );
+        let key = basis_key(b"eew-physical-development-resampled-basis-v1\0", &basis)?;
+        if !self.resampled_bases.contains_key(&key) {
+            if self.resampled_bases.len() >= MAX_BASES {
+                return Err("physical resampled basis count bound exceeded".into());
+            }
+            self.charge(&basis)?;
+            self.resampled_bases.insert(key.clone(), basis);
+        }
+        Ok(key)
+    }
+
+    fn compact_frame(&mut self, frame: &mut Value) -> Result<(), Box<dyn Error>> {
+        for (field, path) in [
+            (
+                "orientation",
+                "/processing/component_coherence/orientation_window",
+            ),
+            (
+                "resampling",
+                "/processing/component_coherence/orientation_window/resampling_window",
+            ),
+            (
+                "response_correction",
+                "/processing/component_coherence/orientation_window/resampling_window/correction_window",
+            ),
+            (
+                "component_window",
+                "/processing/component_coherence/orientation_window/resampling_window/correction_window/health_assessed_window/component_window",
+            ),
+        ] {
+            if frame.get(field) != frame.pointer(path) || frame.get(field).is_none() {
+                return Err("physical duplicated summary disagrees with processing owner".into());
+            }
+            frame
+                .as_object_mut()
+                .ok_or("frame is not an object")?
+                .remove(field);
+        }
+        for stage in ["corrected_channels", "resampled_channels"] {
+            let owner_path = if stage == "corrected_channels" {
+                "/processing/component_coherence/orientation_window/resampling_window/correction_window/channels"
+            } else {
+                "/processing/component_coherence/orientation_window/resampling_window/channels"
+            };
+            let owned = frame
+                .pointer(owner_path)
+                .and_then(Value::as_array)
+                .ok_or("physical owned channel summaries absent")?
+                .clone();
+            for channel in frame[stage]
+                .as_array_mut()
+                .ok_or("physical channel array absent")?
+            {
+                let fields = channel.as_object_mut().ok_or("channel is not an object")?;
+                let summary = fields
+                    .remove("summary")
+                    .ok_or("physical channel summary absent")?;
+                let matching = owned
+                    .iter()
+                    .filter(|item| item["canonical_source"] == summary["canonical_source"])
+                    .collect::<Vec<_>>();
+                if summary["canonical_source"].as_str().is_none()
+                    || matching.len() != 1
+                    || matching[0] != &summary
+                {
+                    return Err("physical channel summary disagrees with processing owner".into());
+                }
+                fields.insert(
+                    "canonical_source".to_owned(),
+                    summary["canonical_source"].clone(),
+                );
+                if let Some(samples) = fields.get_mut("samples").and_then(Value::as_object_mut) {
+                    let basis = samples
+                        .remove("basis")
+                        .ok_or("physical sample basis absent")?;
+                    let key = if stage == "corrected_channels" {
+                        self.corrected_basis(basis)?
+                    } else {
+                        self.resampled_basis(basis)?
+                    };
+                    samples.insert("basis_reference_sha256".to_owned(), json!(key));
+                }
+            }
+        }
+        if !frame["canonical"].is_null() {
+            for input in frame["canonical"]["basis"]["inputs"]
+                .as_array_mut()
+                .ok_or("canonical inputs absent")?
+            {
+                let fields = input
+                    .as_object_mut()
+                    .ok_or("canonical input is not an object")?;
+                let basis = fields
+                    .remove("resampling_basis")
+                    .ok_or("canonical resampling basis absent")?;
+                fields.insert(
+                    "resampling_basis_reference_sha256".to_owned(),
+                    json!(self.resampled_basis(basis)?),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn charge(&mut self, value: &Value) -> Result<(), Box<dyn Error>> {
         self.bytes = self
             .bytes
@@ -246,10 +395,19 @@ impl Values {
             "resampling":frame.resampling().summary(),"resampled_channels":resampled,
             "orientation":frame.orientation().summary(),"canonical":canonical});
         canonicalize_archive_sha256_fields(&mut value)?;
+        if identities(configuration) == CONFIGURATION_IDENTITIES_V3 {
+            self.compact_frame(&mut value)?;
+        }
         self.charge(&value)?;
         self.frames.push(value);
         Ok(())
     }
+}
+
+fn basis_key(domain: &[u8], basis: &Value) -> Result<String, Box<dyn Error>> {
+    let mut bytes = domain.to_vec();
+    bytes.extend(serde_json::to_vec(basis)?);
+    Ok(sha256_hex(&bytes))
 }
 
 fn sample_bits(samples: &MiniSeedSamples) -> Value {
@@ -267,6 +425,68 @@ fn sample_bits(samples: &MiniSeedSamples) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_encoding_retains_exact_bases_and_refuses_divergent_summaries()
+    -> Result<(), Box<dyn Error>> {
+        let corrected_basis = json!({"method_identity":"correction/4","gain":-0.0});
+        let resampled_basis =
+            json!({"method_identity":"resampling/2","input_basis":corrected_basis});
+        let channel = json!({"canonical_source":"FDSN:XX_TEST__H_H_Z","availability":"available"});
+        let component = json!({"phase_nanos":8394000,"originals_retained":true});
+        let correction =
+            json!({"channels":[channel],"health_assessed_window":{"component_window":component}});
+        let resampling = json!({"channels":[channel],"correction_window":correction});
+        let orientation = json!({"resampling_window":resampling});
+        let original = json!({"processing":{"component_coherence":{"orientation_window":orientation}},
+            "component_window":component,"response_correction":correction,"resampling":resampling,"orientation":orientation,
+            "corrected_channels":[{"summary":channel,"samples":{"unit":"metres_per_second","values":[-0.0,1.0],"basis":corrected_basis}}],
+            "resampled_channels":[{"summary":channel,"samples":{"unit":"metres_per_second","values":[-0.0],"basis":resampled_basis}}],
+            "canonical":{"basis":{"inputs":[{"resampling_basis":resampled_basis}]},"values":[[-0.0,1.0,2.0]]}});
+        let mut values = Values::default();
+        let mut compact = original.clone();
+        values.compact_frame(&mut compact)?;
+        assert_eq!(compact["processing"], original["processing"]);
+        assert!(compact.get("response_correction").is_none());
+        assert_eq!(
+            compact["corrected_channels"][0]["samples"]["values"],
+            original["corrected_channels"][0]["samples"]["values"]
+        );
+        let key = compact["corrected_channels"][0]["samples"]["basis_reference_sha256"]
+            .as_str()
+            .ok_or("missing corrected reference")?;
+        assert_eq!(values.corrected_bases[key], corrected_basis);
+        let reference = compact["resampled_channels"][0]["samples"]["basis_reference_sha256"]
+            .as_str()
+            .ok_or("missing resampled reference")?;
+        let mut reconstructed = values.resampled_bases[reference].clone();
+        let key = reconstructed
+            .as_object_mut()
+            .ok_or("basis object")?
+            .remove("input_basis_reference_sha256")
+            .ok_or("input reference")?;
+        reconstructed["input_basis"] =
+            values.corrected_bases[key.as_str().ok_or("reference string")?].clone();
+        assert_eq!(reconstructed, resampled_basis);
+        assert_eq!(
+            compact["canonical"]["basis"]["inputs"][0]["resampling_basis_reference_sha256"],
+            reference
+        );
+        assert_eq!(values.corrected_bases.len(), 1);
+        assert_eq!(values.resampled_bases.len(), 1);
+        let mut mismatch = original.clone();
+        mismatch["orientation"]["unexpected"] = json!(true);
+        assert!(Values::default().compact_frame(&mut mismatch).is_err());
+        let mut mismatch = original;
+        mismatch["corrected_channels"][0]["summary"]["unexpected"] = json!(true);
+        assert!(Values::default().compact_frame(&mut mismatch).is_err());
+        let mut exhausted = Values {
+            bytes: MAX_BYTES,
+            ..Values::default()
+        };
+        assert!(exhausted.corrected_basis(corrected_basis).is_err());
+        assert!(exhausted.corrected_bases.is_empty());
+        Ok(())
+    }
     #[test]
     fn archive_capture_absence_is_preserved_without_weakening_other_hashes() {
         let mut marker = json!({"normalization":{"capture_manifest_sha256":""}});

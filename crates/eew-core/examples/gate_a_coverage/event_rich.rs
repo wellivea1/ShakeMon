@@ -883,7 +883,7 @@ fn execute_interval(
         CanonicalOrientationConfig::bounded(),
         ComponentCoherenceConfig::new(2, 32, 32, 4_096)?,
     );
-    if context.configuration.schema_version == physical_development::CONFIGURATION_IDENTITIES_V2.0 {
+    if physical_development::uses_complete_anchor(context.configuration) {
         pipeline_config = pipeline_config.with_response_correction_profile(
             eew_core::ResponseCorrectionProfile::CompleteAnchorV4,
         );
@@ -2606,6 +2606,7 @@ mod tests {
         for identity in [
             physical_development::CONFIGURATION_IDENTITIES,
             physical_development::CONFIGURATION_IDENTITIES_V2,
+            physical_development::CONFIGURATION_IDENTITIES_V3,
         ] {
             let fixture = synthetic_stage_two_fixture()?;
             let mut configuration: EventRichConfiguration =
@@ -2647,10 +2648,11 @@ mod tests {
             let bytes = fs::read(&output)?;
             let result: serde_json::Value = serde_json::from_slice(&bytes)?;
             assert_eq!(result["schema_version"], identity.2);
-            if identity == physical_development::CONFIGURATION_IDENTITIES_V2 {
+            if identity != physical_development::CONFIGURATION_IDENTITIES {
                 assert_eq!(result["response_correction_profile"], "complete_anchor_v4");
                 assert_eq!(
-                    result["frames"][0]["response_correction"]["correction_identity"],
+                    result["frames"][0]["processing"]["component_coherence"]["orientation_window"]
+                        ["resampling_window"]["correction_window"]["correction_identity"],
                     eew_core::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY
                 );
             } else {
@@ -2681,8 +2683,8 @@ mod tests {
                     assert!(record["archive_origin"]["record_ordinal"].is_u64());
                 }
                 assert_eq!(
-                    frame["response_correction"],
-                    frame["resampling"]["correction_window"]
+                    frame["processing"]["component_coherence"]["orientation_window"]["resampling_window"]["correction_window"]["channels"].as_array().ok_or("missing owned channels")?.len(),
+                    frame["corrected_channels"].as_array().ok_or("missing data channels")?.len()
                 );
             }
             let mut checked = result.clone();

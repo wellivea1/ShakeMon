@@ -238,6 +238,10 @@
 //! anchors outside the target band and a bounded two-zero/five-pole family.
 //! Generation /1 retains LegacyV3 and its prior bytes/refusals. Both generations
 //! retain the same target, limits, clocks and scientific qualification boundary.
+//! Generation /3 retains the /2 numerical path and stores one full processing
+//! summary per frame with shared corrected/resampled bases. The offline
+//! eew_reference.physical_development reader reconstructs the /2 frame structure
+//! without changing any values, clocks, validity, unavailable states or lineage.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
