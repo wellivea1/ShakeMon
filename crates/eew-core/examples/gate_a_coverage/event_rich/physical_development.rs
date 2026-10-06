@@ -64,11 +64,12 @@ fn uses_compact_bases(configuration: &EventRichConfiguration) -> bool {
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
-    if fields.len() != 7 {
+    if !(7..=8).contains(&fields.len()) {
         return Err(concat!(
             "usage: gate_a_coverage event-rich-physical-detector-input-development-export ",
             "<object-root> <receipt-json> <configuration-json> <configuration-sha256> ",
-            "<development-request-json> <development-request-sha256> <new-absolute-result-json>"
+            "<development-request-json> <development-request-sha256> <new-absolute-result-json> ",
+            "[declared-run-id]"
         )
         .into());
     }
@@ -83,19 +84,28 @@ pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<
     }
     let (configuration, configuration_sha256) =
         load_physical_development_configuration(&PathBuf::from(&fields[2]), &fields[3])?;
+    let selected_run = if let Some(run_id) = fields.get(7) {
+        configuration
+            .required_runs
+            .iter()
+            .find(|candidate| candidate.run_id == *run_id)
+            .ok_or_else(|| format!("physical development run id {run_id:?} is not declared"))?
+            .clone()
+    } else {
+        ConfiguredRun {
+            run_id: "development_ordinal_station_order".to_owned(),
+            station_order: configuration
+                .stations
+                .iter()
+                .map(|s| s.station_id.clone())
+                .collect(),
+        }
+    };
     if configuration.intervals.len() > 2 {
         return Err("physical development export permits at most two intervals".into());
     }
     development_request::verify(&PathBuf::from(&fields[4]), &fields[5], &configuration)?;
     let receipt = verify_event_rich_receipt(&PathBuf::from(&fields[1]), &configuration)?;
-    let selected_run = ConfiguredRun {
-        run_id: "development_ordinal_station_order".to_owned(),
-        station_order: configuration
-            .stations
-            .iter()
-            .map(|s| s.station_id.clone())
-            .collect(),
-    };
     let selected_stations = selected_run
         .station_order
         .iter()

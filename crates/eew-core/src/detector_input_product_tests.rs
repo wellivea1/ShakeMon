@@ -22,11 +22,12 @@ use crate::{
     ArchiveOrigin, CanonicalOrientationConfig, CanonicalZneVector, CausalArchiveReplayLimits,
     CausalResamplingConfig, Clock, ComponentAssemblyConfig, ComponentCoherenceConfig,
     ComponentCoherenceContinuity, ComponentInputDisposition, ComponentRole, DetectorInputFrame,
-    DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputTimingError, ExpectedStream,
-    ExpectedStreamIdentity, ExpectedStreamRegistry, HealthContinuity, HealthResetReason,
-    ManualClock, NormalizedWaveformRecord, PhysicalUnit, ResamplingContinuity,
-    ResamplingResetReason, ResponseCorrectionContinuity, ResponseCorrectionProfile,
-    ResponseCorrectionResetReason, SampleContinuity, SessionContinuity, WaveformHealthConfig,
+    DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
+    DetectorInputTimingError, ExpectedStream, ExpectedStreamIdentity, ExpectedStreamRegistry,
+    HealthContinuity, HealthResetReason, ManualClock, NormalizedWaveformRecord, PhysicalUnit,
+    ResamplingContinuity, ResamplingResetReason, ResponseCorrectionContinuity,
+    ResponseCorrectionProfile, ResponseCorrectionResetReason, SampleContinuity, SessionContinuity,
+    WaveformHealthConfig,
     chain_invariance_tests::{
         CHANNELS, filter_config, normalized_record, snapshot, source_waveform,
     },
@@ -1449,12 +1450,16 @@ fn assert_complete_anchor_products_match(
         {
             assert_eq!(a.summary().canonical_source, b.summary().canonical_source);
             assert_eq!(a.summary().validity, b.summary().validity);
-            let a = a.corrected().expect("left corrected");
-            let b = b.corrected().expect("right corrected");
-            assert_eq!(a.unit(), b.unit());
+            assert_eq!(a.summary().availability, b.summary().availability);
             assert_eq!(
-                a.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                b.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                a.corrected().map(|s| (
+                    s.unit(),
+                    s.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                )),
+                b.corrected().map(|s| (
+                    s.unit(),
+                    s.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                ))
             );
         }
         for (a, b) in left
@@ -1465,16 +1470,28 @@ fn assert_complete_anchor_products_match(
         {
             assert_eq!(a.summary().canonical_source, b.summary().canonical_source);
             assert_eq!(a.summary().validity, b.summary().validity);
-            let a = a.resampled().expect("left resampled");
-            let b = b.resampled().expect("right resampled");
+            assert_eq!(a.summary().availability, b.summary().availability);
             assert_eq!(
-                (a.output_start_utc(), a.output_end_exclusive_utc(), a.unit()),
-                (b.output_start_utc(), b.output_end_exclusive_utc(), b.unit())
+                a.resampled().map(|s| (
+                    s.output_start_utc(),
+                    s.output_end_exclusive_utc(),
+                    s.unit(),
+                    s.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                )),
+                b.resampled().map(|s| (
+                    s.output_start_utc(),
+                    s.output_end_exclusive_utc(),
+                    s.unit(),
+                    s.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                ))
             );
-            assert_eq!(
-                a.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                b.values().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-            );
+        }
+        assert_eq!(
+            left.orientation().summary().availability,
+            right.orientation().summary().availability
+        );
+        if left.canonical().is_none() && right.canonical().is_none() {
+            continue;
         }
         let a = left.canonical().expect("left canonical");
         let b = right.canonical().expect("right canonical");
@@ -1723,6 +1740,266 @@ fn complete_anchor_v4_product_cold_restart_discards_state_and_warmup() -> Result
                 .any(|(a, b)| a.z_up.to_bits() != b.z_up.to_bits())),
         "restart/fresh equality was vacuous: continuous history had no effect"
     );
+    Ok(())
+}
+
+#[test]
+fn complete_anchor_v4_product_duplicate_does_not_advance_running_state()
+-> Result<(), Box<dyn Error>> {
+    let metadata = complete_anchor_metadata("ODD01")?;
+    let records = records_for_plan(
+        &metadata,
+        "ODD01",
+        &source_waveform(4_000),
+        &vec![100; 40],
+        "session-a",
+        1,
+    )?;
+    let clean = run_complete_anchor(&records)?;
+    assert_complete_anchor_has_valid_output(&clean);
+    let clock = manual_clock()?;
+    let origin = records[0].admitted_miniseed().start_time_utc();
+    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config()?);
+    let split = 35 * CHANNELS.len() + 1;
+    let mut frames = drive_complete_anchor(&mut pipeline, &records[..split], &clock, origin)?;
+    let result = pipeline.ingest(&records[split - 1], &clock)?;
+    assert_eq!(
+        result.observation().disposition,
+        ComponentInputDisposition::Duplicate
+    );
+    frames.extend(result.into_frames());
+    frames.extend(drive_complete_anchor(
+        &mut pipeline,
+        &records[split..],
+        &clock,
+        origin,
+    )?);
+    frames.extend(pipeline.finish(&clock)?);
+    assert!(!pipeline.is_poisoned());
+    assert_eq!(pipeline.statistics().hard_failures, 0);
+    assert_complete_anchor_products_match(
+        &clean.iter().collect::<Vec<_>>(),
+        &frames.iter().collect::<Vec<_>>(),
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_anchor_v4_product_late_record_preserves_gap_and_recovered_state()
+-> Result<(), Box<dyn Error>> {
+    let metadata = complete_anchor_metadata("ODD01")?;
+    let all = records_for_plan(
+        &metadata,
+        "ODD01",
+        &source_waveform(4_000),
+        &vec![100; 40],
+        "session-a",
+        1,
+    )?;
+    // Keep one complete, unseen interval outstanding until its gap has closed.
+    let missing = 3 * CHANNELS.len();
+    let present = all[..missing]
+        .iter()
+        .chain(&all[missing + CHANNELS.len()..])
+        .cloned()
+        .collect::<Vec<_>>();
+    let clean = run_complete_anchor(&present)?;
+    // An entirely absent interval creates no pending window in the deadline
+    // owner. Its next observed interval must expose a reset, never bridge it.
+    assert!(clean.iter().any(
+        |f| f.response_correction().channels().iter().any(|c| matches!(
+            c.summary().continuity,
+            ResponseCorrectionContinuity::Reset { .. }
+        ))
+    ));
+    assert_complete_anchor_has_valid_output(
+        &clean
+            .iter()
+            .filter(|f| f.canonical().is_some())
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let clock = manual_clock()?;
+    let origin = all[0].admitted_miniseed().start_time_utc();
+    let mut pipeline = DetectorInputPipeline::new(complete_anchor_config()?);
+    let split = 35 * CHANNELS.len();
+    let mut frames = drive_complete_anchor(&mut pipeline, &present[..split], &clock, origin)?;
+    for record in &all[missing..missing + CHANNELS.len()] {
+        let result = pipeline.ingest(record, &clock)?;
+        assert!(matches!(
+            result.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        frames.extend(result.into_frames());
+    }
+    frames.extend(drive_complete_anchor(
+        &mut pipeline,
+        &present[split..],
+        &clock,
+        origin,
+    )?);
+    frames.extend(pipeline.finish(&clock)?);
+    assert!(!pipeline.is_poisoned());
+    assert_eq!(pipeline.statistics().hard_failures, 0);
+    assert_complete_anchor_products_match(
+        &clean.iter().collect::<Vec<_>>(),
+        &frames.iter().collect::<Vec<_>>(),
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_anchor_v4_product_capacity_failures_poison_and_replay_recovers()
+-> Result<(), Box<dyn Error>> {
+    let metadata_a = complete_anchor_metadata("ODD01")?;
+    let metadata_b = complete_anchor_metadata("ODD02")?;
+    let waveform = source_waveform(8_000);
+    let one = records_for_plan(
+        &metadata_a,
+        "ODD01",
+        &waveform[..4_000],
+        &vec![100; 40],
+        "session-a",
+        1,
+    )?;
+    let spans = (40..80)
+        .map(|second| (second * 100, 100))
+        .collect::<Vec<_>>();
+    let two = records_at_spans(&metadata_b, "ODD02", &waveform, &spans, "session-b", 10_000)?;
+    let fresh = run_complete_anchor(&two)?;
+    assert_complete_anchor_has_valid_output(&fresh);
+    let base = complete_anchor_config()?;
+    let h = base.waveform_health();
+    let constrained_health = WaveformHealthConfig::new(
+        4,
+        h.clipping_min_duration_nanos(),
+        h.stuck_min_duration_nanos(),
+        h.spike_window_duration_nanos(),
+        h.spike_max_duration_nanos(),
+        h.spike_mad_multiplier(),
+        h.noise_baseline_min_records(),
+        h.noise_baseline_max_records(),
+        h.noise_warmup_duration_nanos(),
+        h.noise_elevated_ratio(),
+        h.noise_quiet_ratio(),
+        h.noise_adaptation_limit_ratio(),
+    )?;
+    for stage in [
+        "assembly",
+        "health",
+        "correction",
+        "resampling",
+        "coherence",
+    ] {
+        // Constrain one test resource, preserving the production passband,
+        // anchor profile, warmup, deadlines and all other stage bounds.
+        let config = DetectorInputPipelineConfig::new(
+            if stage == "assembly" {
+                ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 1, 128, 512)?
+            } else {
+                base.component_assembly()
+            },
+            if stage == "health" {
+                constrained_health
+            } else {
+                h
+            },
+            if stage == "correction" {
+                crate::CausalPassbandConfig::new(0.5, 20.0, 100_000_000, 4, 4_096)?
+            } else {
+                base.response_correction()
+            },
+            if stage == "resampling" {
+                CausalResamplingConfig::new(50, 64, 4, 4_096, 4_096)?
+            } else {
+                base.resampling()
+            },
+            base.orientation(),
+            if stage == "coherence" {
+                ComponentCoherenceConfig::new(2, 32, 1, 4_096)?
+            } else {
+                base.component_coherence()
+            },
+        )
+        .with_response_correction_profile(ResponseCorrectionProfile::CompleteAnchorV4);
+        let clock = manual_clock()?;
+        let origin = one[0].admitted_miniseed().start_time_utc();
+        let mut pipeline = DetectorInputPipeline::new(config);
+        let prior = drive_complete_anchor(&mut pipeline, &one, &clock, origin)?;
+        assert_complete_anchor_has_valid_output(&prior);
+        let error = drive_complete_anchor(&mut pipeline, &two, &clock, origin)
+            .expect_err("constrained stage must reject the second station");
+        let error = error
+            .downcast_ref::<DetectorInputPipelineError>()
+            .ok_or("failure was not a pipeline error")?;
+        let matched = matches!(
+            (stage, error),
+            (
+                "assembly",
+                DetectorInputPipelineError::ComponentAssembly(
+                    crate::ComponentAssemblyError::TrackedGroupCapacityExceeded { capacity: 1 },
+                ),
+            ) | (
+                "health",
+                DetectorInputPipelineError::WaveformHealth(
+                    crate::WaveformHealthError::TrackedStreamCapacityExceeded { capacity: 4 },
+                ),
+            ) | (
+                "correction",
+                DetectorInputPipelineError::ResponseCorrection(
+                    crate::CausalResponseCorrectionError::TrackedStreamCapacityExceeded {
+                        capacity: 4,
+                    },
+                ),
+            ) | (
+                "resampling",
+                DetectorInputPipelineError::Resampling(
+                    crate::CausalResamplingError::TrackedStreamCapacityExceeded { capacity: 4 },
+                ),
+            ) | (
+                "coherence",
+                DetectorInputPipelineError::ComponentCoherence(
+                    crate::ComponentCoherenceError::TrackedGroupCapacityExceeded { capacity: 1 },
+                ),
+            )
+        );
+        assert!(matched, "{stage}: unexpected failure {error:?}");
+        let statistics = pipeline.statistics();
+        assert!(statistics.poisoned);
+        assert_eq!(statistics.hard_failures, 1);
+        // The failing stage rolls back its own partial insertion; the composed
+        // owner fails closed rather than exposing advanced upstream history.
+        match stage {
+            "health" => assert_eq!(statistics.waveform_health.tracked_streams, 3),
+            "correction" => assert_eq!(statistics.response_correction.tracked_streams, 3),
+            "resampling" => assert_eq!(statistics.resampling.tracked_streams, 3),
+            "coherence" => assert_eq!(statistics.component_coherence.tracked_groups, 1),
+            _ => {}
+        }
+        let frozen = serde_json::to_value(statistics)?;
+        assert!(matches!(
+            pipeline.ingest(&two[0], &clock),
+            Err(DetectorInputPipelineError::Poisoned)
+        ));
+        assert!(matches!(
+            pipeline.advance(&clock),
+            Err(DetectorInputPipelineError::Poisoned)
+        ));
+        assert!(matches!(
+            pipeline.finish(&clock),
+            Err(DetectorInputPipelineError::Poisoned)
+        ));
+        assert_eq!(serde_json::to_value(pipeline.statistics())?, frozen);
+        drop(pipeline);
+        // Restore the original declared bounded fixture configuration and replay
+        // the retained records in a newly constructed owner, as required.
+        let replay = run_complete_anchor(&two)?;
+        assert_complete_anchor_has_valid_output(&replay);
+        assert_complete_anchor_products_match(
+            &fresh.iter().collect::<Vec<_>>(),
+            &replay.iter().collect::<Vec<_>>(),
+        );
+    }
     Ok(())
 }
 

@@ -2708,6 +2708,60 @@ mod tests {
             assert_eq!(checked, result);
             assert!(physical_development::export(arguments.clone().into_iter()).is_err());
             assert_eq!(fs::read(&output)?, bytes);
+            // The exact declared runs share one pinned configuration/request,
+            // allowing natural isolated/combined comparisons without inventing
+            // a second pipeline or rewriting an acquisition declaration.
+            for run in &configuration.required_runs {
+                let selected_output = fixture
+                    ._directory
+                    .path()
+                    .join(format!("{}.json", run.run_id));
+                let mut selected_arguments = arguments.clone();
+                selected_arguments[6] = selected_output.display().to_string();
+                selected_arguments.push(run.run_id.clone());
+                physical_development::export(selected_arguments.into_iter())?;
+                let selected: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&selected_output)?)?;
+                assert_eq!(
+                    selected["station_order"],
+                    serde_json::to_value(&run.station_order)?
+                );
+                assert!(
+                    !selected["frames"]
+                        .as_array()
+                        .ok_or("selected frames")?
+                        .is_empty()
+                );
+                for record in selected["records"]
+                    .as_object()
+                    .ok_or("selected records")?
+                    .values()
+                {
+                    let fdsn = stage_two::registered_fdsn(
+                        record["normalization"]["canonical_source"]
+                            .as_str()
+                            .ok_or("source")?,
+                    )?;
+                    assert!(
+                        run.station_order
+                            .iter()
+                            .any(|station| fdsn.split('.').nth(1) == Some(station.as_str()))
+                    );
+                }
+                assert_eq!(selected["warning_capability"], false);
+            }
+            let undeclared_output = fixture._directory.path().join("undeclared-run.json");
+            let mut undeclared_arguments = arguments.clone();
+            undeclared_arguments[6] = undeclared_output.display().to_string();
+            undeclared_arguments.push("undeclared".to_owned());
+            assert!(
+                physical_development::export(undeclared_arguments.into_iter())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not declared")
+            );
+            assert!(!undeclared_output.exists());
+            assert_eq!(fs::read(&output)?, bytes);
             arguments[6] = fixture
                 ._directory
                 .path()

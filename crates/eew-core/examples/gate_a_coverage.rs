@@ -221,7 +221,7 @@
 //! ```text
 //! event-rich-physical-detector-input-development-export <object-root> <receipt-json> \
 //!   <physical-configuration-json> <configuration-sha256> \
-//!   <development-request-json> <development-request-sha256> <new-absolute-result-json>
+//!   <development-request-json> <development-request-sha256> <new-absolute-result-json> [declared-run-id]
 //! ```
 //!
 //! Its distinct configuration uses schema
@@ -246,6 +246,9 @@
 //! readiness segments, including precision-bounded reported phase changes.
 //! Older generations retain their exact reported-time segmentation. The edge
 //! guard and sample floor are unchanged; this does not qualify the full path.
+//! The optional final run ID selects one of the configuration's declared
+//! isolated or combined station orders. Omission preserves the original ordinal
+//! run and released output layout; undeclared IDs fail before payload admission.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
