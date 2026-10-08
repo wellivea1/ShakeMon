@@ -131,6 +131,9 @@ jobs:
           task_tmp_dir="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
           printf 'TMPDIR=%s/\n' "$task_tmp_dir" >> "$GITHUB_ENV"
       - name: Run deterministic workspace tests
+        env:
+          # nextest executes each test from its package directory.
+          EEW_BUNDLED_DEMO_TRACE_PATH: ${{ github.workspace }}/target/validation/bundled-demo-playback.json
         run: cargo nextest run --workspace --all-features --profile ci
       - name: Run documentation tests
         run: cargo test --workspace --doc
@@ -142,6 +145,14 @@ jobs:
         with:
           name: nextest-junit-${{ matrix.os }}
           path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Retain synthetic demo fingerprint trace
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bundled-demo-playback-${{ matrix.os }}
+          path: target/validation/bundled-demo-playback.json
           if-no-files-found: warn
           retention-days: 14
 
