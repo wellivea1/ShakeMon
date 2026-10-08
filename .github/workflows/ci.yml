@@ -106,6 +106,10 @@ jobs:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      # Full parser-corpus checks must not compete with other heavy tests.
+      # Preserve the existing 60-second per-test deadline and complete corpus.
+      NEXTEST_TEST_THREADS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -120,6 +124,12 @@ jobs:
         run: rustup toolchain install 1.97.0 --profile minimal
       - name: Install pinned nextest
         run: cargo install cargo-nextest --version 0.9.143 --locked
+      - name: Select physical macOS temporary directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          task_tmp_dir="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+          printf 'TMPDIR=%s/\n' "$task_tmp_dir" >> "$GITHUB_ENV"
       - name: Run deterministic workspace tests
         run: cargo nextest run --workspace --all-features --profile ci
       - name: Run documentation tests
@@ -154,7 +164,9 @@ jobs:
   fuzz-sanitizer-linux:
     name: fuzz-sanitizer-linux (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Retain all 100,000 cases: this target reached only ~19,000 before the
+    # previous job limit canceled it. Other target budgets stay unchanged.
+    timeout-minutes: ${{ matrix.target == 'context_package' && 120 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -215,6 +227,8 @@ jobs:
     name: coverage-linux
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      NEXTEST_TEST_THREADS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
