@@ -69,6 +69,13 @@ fn policy() -> Option<ContextAdmissionPolicy> {
 }
 
 fn expand_directive(data: &[u8]) -> Option<Vec<u8>> {
+    expand_directive_with_fixture(data, || serde_json::from_slice(PACKAGE).ok())
+}
+
+fn expand_directive_with_fixture(
+    data: &[u8],
+    decode_fixture: impl FnOnce() -> Option<Value>,
+) -> Option<Vec<u8>> {
     if let Some(decoded) = exact_repeat_fuzz::decode_exact_repeat_seed(
         data,
         b"context-package-repeat:",
@@ -83,7 +90,21 @@ fn expand_directive(data: &[u8]) -> Option<Vec<u8>> {
     if directive == b"valid-package" {
         return Some(PACKAGE.to_vec());
     }
-    let mut value: Value = serde_json::from_slice(PACKAGE).ok()?;
+    // Ordinary fuzz inputs are passed to the production decoder by the caller.
+    // Only authored mutation directives need the large bundled fixture tree.
+    if !matches!(
+        directive,
+        b"count-drift"
+            | b"skipped-index"
+            | b"out-of-bounds"
+            | b"open-ring"
+            | b"third-coordinate"
+            | b"unknown-field"
+            | b"unsupported-schema"
+    ) {
+        return None;
+    }
+    let mut value = decode_fixture()?;
     match directive {
         b"count-drift" => value["counts"]["points"] = json!(14_086),
         b"skipped-index" => {
@@ -123,6 +144,37 @@ mod tests {
         for input in [&[][..], b"{", b"\0\xff", b"context-package-repeat:"] {
             exercise_fuzz_input(input);
         }
+    }
+
+    #[test]
+    fn raw_payloads_and_unknown_directives_do_not_decode_the_bundled_fixture() {
+        for input in [
+            PACKAGE,
+            b"{}".as_slice(),
+            b"{",
+            b"\0\xff",
+            b"valid-package\0",
+            b"count-drift-extra\n",
+            b"context-package-repeat:20:2097152",
+        ] {
+            let mut fixture_decoded = false;
+            assert!(
+                expand_directive_with_fixture(input, || {
+                    fixture_decoded = true;
+                    None
+                })
+                .is_none()
+            );
+            assert!(
+                !fixture_decoded,
+                "raw payloads must not decode the bundled fixture"
+            );
+        }
+        // A complete valid raw package still exercises the actual admission,
+        // integrity and package parser, independently of directive expansion.
+        exercise_fuzz_input(PACKAGE);
+        decode_with_rehashed_manifest(PACKAGE, &policy().expect("compiled package policy"))
+            .expect("valid raw package must remain admitted");
     }
 
     #[test]
