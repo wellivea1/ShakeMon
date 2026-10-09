@@ -148,7 +148,7 @@ enum DecisionCommand {
     VerifyContent {
         #[command(flatten)]
         source: DecisionSource,
-        /// Existing local directory of <lowercase SHA256>.bin artifact files.
+        /// Existing local directory of `<lowercase SHA256>.bin` artifact files.
         #[arg(long)]
         artifact_root: PathBuf,
         /// Bound distinct content hashes plus logical target/event references.
