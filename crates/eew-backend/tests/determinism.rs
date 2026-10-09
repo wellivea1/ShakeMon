@@ -3,9 +3,11 @@
 //!
 //! Determinism is claimed all over this project; this is where the demo's copy
 //! of the claim is actually checked. Two runs are hashed and compared, and the
-//! hashes are pinned to constants — so a change that alters what the demo
-//! publishes has to change these lines too, and cannot slip through as
-//! "probably fine".
+//! original Windows/MSVC hashes remain pinned. Every platform compares the
+//! complete published structure to that frozen trace, using the established
+//! product reference bound only for explicitly calculated numbers. Native
+//! transcendental functions can differ by a few ULP across platforms; structure,
+//! metadata, categorical decisions and same-runtime repeatability stay exact.
 //!
 //! The pinned values are not a scientific result. They are a fingerprint of a
 //! fixture, and their only job is to make an unintended change loud.
@@ -18,7 +20,13 @@ use eew_protocol::{
 };
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[path = "support/bundled_demo_reference.rs"]
+mod bundled_demo_reference;
+
+const WINDOWS_REFERENCE: &str =
+    include_str!("../../../tests/fixtures/bundled-demo-fingerprint/v3/windows-msvc.json");
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Fingerprints {
     journal: String,
     final_snapshot: String,
@@ -26,7 +34,7 @@ struct Fingerprints {
     pre_lifecycle_snapshot: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Playback {
     fingerprints: Fingerprints,
     // Retain the exact serialized strings used by the hashers. Parsing numbers
@@ -179,6 +187,40 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn reference_playback() -> Result<Playback, Box<dyn Error>> {
+    assert_eq!(
+        hex(&Sha256::digest(WINDOWS_REFERENCE.as_bytes())),
+        "003497a4958630e5de3c8a57fe41dc65c67ada0f0d45492e6904a9cb8effd30d",
+        "the exact authored reference trace changed"
+    );
+    let trace: serde_json::Value = serde_json::from_str(WINDOWS_REFERENCE)?;
+    Ok(serde_json::from_value(trace["playback"].clone())?)
+}
+
+fn compare_playback(reference: &Playback, actual: &Playback) -> Result<(), Box<dyn Error>> {
+    if reference.journal.len() != actual.journal.len() {
+        return Err("demo journal length differs".into());
+    }
+    for (expected, actual) in reference.journal.iter().zip(&actual.journal).chain([
+        (&reference.final_snapshot, &actual.final_snapshot),
+        (
+            &reference.pre_decision_snapshot,
+            &actual.pre_decision_snapshot,
+        ),
+        (
+            &reference.pre_lifecycle_snapshot,
+            &actual.pre_lifecycle_snapshot,
+        ),
+    ]) {
+        bundled_demo_reference::compare(
+            &serde_json::from_str(expected)?,
+            &serde_json::from_str(actual)?,
+        )
+        .map_err(|error| -> Box<dyn Error> { error.into() })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn two_runs_of_the_bundled_scenario_agree() -> Result<(), Box<dyn Error>> {
     let first = play_through()?;
@@ -191,14 +233,38 @@ fn two_runs_of_the_bundled_scenario_agree() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn the_bundled_scenario_matches_its_pinned_hashes() -> Result<(), Box<dyn Error>> {
+fn the_bundled_scenario_matches_its_pinned_reference() -> Result<(), Box<dyn Error>> {
     let playback = play_through()?;
     if let Some(path) = std::env::var_os("EEW_BUNDLED_DEMO_TRACE_PATH") {
         // Export before any assertion so every fingerprint and product survives
         // a mismatch. This path is test-only and contains the authored demo.
         write_trace(Path::new(&path), &playback)?;
     }
-    let fingerprints = playback.fingerprints;
+    let reference = reference_playback()?;
+    compare_playback(&reference, &playback)?;
+    if let Some(path) = std::env::var_os("EEW_BUNDLED_DEMO_COMPARE_TRACE_PATH") {
+        // Additional engineering check on a retained native trace. It never
+        // replaces the actual runtime comparison above or the pinned checks.
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        compare_playback(
+            &reference,
+            &serde_json::from_value(trace["playback"].clone())?,
+        )?;
+    }
+    // The fixture producer was explicitly Windows/MSVC. Every platform checks
+    // the immutable original pins; that platform also checks its live bytes.
+    assert_pinned_fingerprints(&reference.fingerprints);
+    if cfg!(all(
+        target_os = "windows",
+        target_arch = "x86_64",
+        target_env = "msvc"
+    )) {
+        assert_pinned_fingerprints(&playback.fingerprints);
+    }
+    Ok(())
+}
+
+fn assert_pinned_fingerprints(fingerprints: &Fingerprints) {
     assert_eq!(
         fingerprints.pre_decision_snapshot, EXPECTED_PRE_DECISION_SNAPSHOT_SHA256,
         "the previous fixture must differ only by decision payload advertisement"
@@ -215,7 +281,6 @@ fn the_bundled_scenario_matches_its_pinned_hashes() -> Result<(), Box<dyn Error>
         fingerprints.final_snapshot, EXPECTED_FINAL_SNAPSHOT_SHA256,
         "the demo's final state changed; update EXPECTED_FINAL_SNAPSHOT_SHA256 deliberately"
     );
-    Ok(())
 }
 
 #[test]
