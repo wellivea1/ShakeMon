@@ -21,6 +21,9 @@ pub struct DecisionOptions {
     /// Explicit private decision registration/ledger root for the offline backend.
     #[arg(long, requires = "serve", conflicts_with_all = ["development_capture", "dry_run"])]
     pub decision_root: Option<PathBuf>,
+    /// Retained decision predecessor roots in oldest-to-newest order (at most seven).
+    #[arg(long, requires = "decision_root", conflicts_with_all = ["decision_demo", "development_capture", "dry_run"])]
+    pub decision_predecessor_root: Vec<PathBuf>,
     /// Issue one authored synthetic bookkeeping decision with a two-second lease.
     /// Requires a new absent root; no scientific policy or notification is enabled.
     #[arg(long, requires = "decision_root", conflicts_with_all = ["development_capture", "dry_run"])]
@@ -38,23 +41,45 @@ impl DecisionOptions {
                 "authored decision demo requires a new absent root"
             );
         }
+        anyhow::ensure!(
+            self.decision_predecessor_root.len()
+                < usize::from(eew_core::MAX_DECISION_LIFECYCLE_JOURNALS),
+            "too many decision predecessor roots"
+        );
         let Some(root) = &self.decision_root else {
+            anyhow::ensure!(
+                self.decision_predecessor_root.is_empty(),
+                "decision predecessors require a decision root"
+            );
             return Ok(());
         };
-        let root = intended_path(root)?;
+        let roots = std::iter::once(root)
+            .chain(&self.decision_predecessor_root)
+            .map(|root| intended_path(root))
+            .collect::<Result<Vec<_>>>()?;
+        for (index, root) in roots.iter().enumerate() {
+            for other in &roots[..index] {
+                anyhow::ensure!(
+                    !within(root, other) && !within(other, root),
+                    "decision storage roots must be separate and non-nested"
+                );
+            }
+        }
         anyhow::ensure!(
             predecessors.len() < usize::from(eew_core::MAX_EVENT_LIFECYCLE_JOURNALS),
             "too many event predecessor roots"
         );
-        for other in event_root
-            .into_iter()
-            .chain(predecessors.iter().map(PathBuf::as_path))
-        {
-            let other = intended_path(other)?;
-            anyhow::ensure!(
-                !within(&root, &other) && !within(&other, &root),
-                "decision and event storage roots must be separate and non-nested"
-            );
+        for root in &roots {
+            for other in event_root
+                .into_iter()
+                .chain(predecessors.iter().map(PathBuf::as_path))
+            {
+                let other = intended_path(other)?;
+                anyhow::ensure!(
+                    !within(root, &other) && !within(&other, root),
+                    "decision and event storage roots must be separate and non-nested"
+                );
+            }
         }
         Ok(())
     }
@@ -64,6 +89,7 @@ impl DecisionOptions {
             return Ok(());
         };
         let demo = self.decision_demo;
+        let predecessors = self.decision_predecessor_root;
         let authority = content_hash(runtime_identity("decision-authority").as_bytes());
         let epoch = content_hash(runtime_identity("decision-clock-epoch").as_bytes());
         let mut manager = tokio::task::spawn_blocking(move || -> Result<BackendDecision> {
@@ -91,12 +117,13 @@ impl DecisionOptions {
                 settings.max_storage_bytes,
                 demo.then_some("eewd.authored-decision-demo/1; two-second bookkeeping lease"),
             ))?);
-            BackendDecision::open_or_create(
+            BackendDecision::open_or_create_with_predecessors(
                 root,
                 settings,
                 authority,
                 epoch,
                 Arc::new(eew_core::SystemClock::new()),
+                &predecessors,
             )
             .map_err(Into::into)
         })
@@ -182,16 +209,19 @@ mod tests {
         let options = DecisionOptions {
             decision_root: Some(events.join("decisions")),
             decision_demo: false,
+            decision_predecessor_root: vec![],
         };
         assert!(options.validate(Some(&events), &[]).is_err());
         let alias = DecisionOptions {
             decision_root: Some(temp.path().join(".").join("events")),
             decision_demo: false,
+            decision_predecessor_root: vec![],
         };
         assert!(alias.validate(None, std::slice::from_ref(&events)).is_err());
         let separate = DecisionOptions {
             decision_root: Some(temp.path().join("decisions")),
             decision_demo: false,
+            decision_predecessor_root: vec![],
         };
         separate.validate(Some(&events), &[])?;
         assert!(!separate.decision_root.as_ref().context("root")?.exists());
@@ -201,10 +231,37 @@ mod tests {
             let alias = DecisionOptions {
                 decision_root: Some(temp.path().join("NEWROOT")),
                 decision_demo: false,
+                decision_predecessor_root: vec![],
             };
             assert!(alias.validate(Some(&absent), &[]).is_err());
             assert!(!absent.exists());
         }
+        Ok(())
+    }
+    #[test]
+    fn decision_predecessors_refuse_aliases_overlap_and_excess_before_creation() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let parent = temp.path().join("parent");
+        std::fs::create_dir(&parent)?;
+        let mut options = DecisionOptions {
+            decision_root: Some(temp.path().join("child")),
+            decision_demo: false,
+            decision_predecessor_root: vec![parent.clone()],
+        };
+        options.validate(None, &[])?;
+        assert!(options.validate(Some(&parent), &[]).is_err());
+        assert!(
+            options
+                .validate(None, std::slice::from_ref(&parent))
+                .is_err()
+        );
+        options
+            .decision_predecessor_root
+            .push(temp.path().join(".").join("parent"));
+        assert!(options.validate(None, &[]).is_err());
+        options.decision_predecessor_root = vec![parent; 8];
+        assert!(options.validate(None, &[]).is_err());
+        assert!(!options.decision_root.as_ref().context("root")?.exists());
         Ok(())
     }
 }

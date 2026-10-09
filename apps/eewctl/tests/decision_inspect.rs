@@ -479,3 +479,122 @@ async fn cli_refuses_corrupt_history_and_active_writer_without_success_output()
     assert_eq!(retained(&fixture.root())?, original);
     Ok(())
 }
+
+fn stopped_command(
+    root: &Path,
+    registration: ContentHash,
+    head: DecisionLifecycleLedgerHead,
+    operation: &str,
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eewctl"));
+    command
+        .stdin(Stdio::null())
+        .args([
+            "--json",
+            "--config",
+            "missing.toml",
+            "decision",
+            operation,
+            "--root",
+        ])
+        .arg(root)
+        .args([
+            "--registration-sha256",
+            &registration.to_hex(),
+            "--acknowledged-sequence",
+            &head.sequence.to_string(),
+            "--acknowledged-commit-sha256",
+            &head.commit_sha256.to_hex(),
+        ]);
+    command
+}
+
+#[tokio::test]
+async fn continuation_cli_retains_full_history_and_audits_predecessor_bytes()
+-> Result<(), Box<dyn Error>> {
+    let fixture = full_fixture_with_content(true).await?;
+    let original = retained(&fixture.root())?;
+    let child = fixture.temp.path().join("successor");
+    let mut continuation = stopped_command(
+        &fixture.root(),
+        fixture.registration,
+        fixture.before,
+        "continue",
+    );
+    continuation.arg("--destination").arg(&child).args([
+        "--software-sha256",
+        &reference_digest(3, true).to_hex(),
+        "--configuration-sha256",
+        &reference_digest(4, true).to_hex(),
+    ]);
+    let result = continuation.output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(output["schema_version"], "eewctl.decision-continuation/1");
+    assert_eq!(output["generation"], 1);
+    assert_eq!(
+        output["checkpoint_sha256"],
+        serde_json::to_value(fixture.checkpoint)?
+    );
+    assert_eq!(output["source_closed_for_continuation"], true);
+    assert_eq!(output["clock_recovery_applied"], false);
+    assert_eq!(output["warning_capability"], false);
+    let registration: ContentHash = serde_json::from_value(output["registration_sha256"].clone())?;
+    let head: DecisionLifecycleLedgerHead =
+        serde_json::from_value(output["acknowledged_head"].clone())?;
+    for (path, bytes) in &original {
+        assert_eq!(fs::read(path)?, *bytes);
+    }
+    let source_after = retained(&fixture.root())?;
+    let child_before = retained(&child)?;
+    let retry = continuation.output()?;
+    assert!(retry.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&retry.stdout)?, output);
+    let refusal = stopped_command(&child, registration, head, "inspect").output()?;
+    assert!(!refusal.status.success());
+    assert!(refusal.stdout.is_empty());
+    let inspected = stopped_command(&child, registration, head, "inspect")
+        .arg("--predecessor-root")
+        .arg(fixture.root())
+        .output()?;
+    assert!(inspected.status.success());
+    let inspected: Value = serde_json::from_slice(&inspected.stdout)?;
+    assert_eq!(inspected["schema_version"], "eewctl.decision-snapshot/2");
+    assert_eq!(inspected["generation"], 1);
+    assert_eq!(inspected["checkpoint_sha256"], output["checkpoint_sha256"]);
+    let mut audit = stopped_command(&child, registration, head, "verify-content");
+    audit
+        .arg("--predecessor-root")
+        .arg(fixture.root())
+        .arg("--artifact-root")
+        .arg(fixture.temp.path().join("artifacts"));
+    let result = audit.output()?;
+    assert!(result.status.success());
+    let result: Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(
+        result["schema_version"],
+        "eewctl.decision-content-verification/2"
+    );
+    assert_eq!(result["reference_content"]["retained_commits"], 4);
+    assert_eq!(result["reference_content"]["retained_journals"], 2);
+    assert_eq!(
+        result["reference_content"]["all_content_digests_match"],
+        true
+    );
+    assert_eq!(retained(&fixture.root())?, source_after);
+    assert_eq!(retained(&child)?, child_before);
+    fs::write(
+        fixture
+            .root()
+            .join("ledger/commit-00000000000000000001.json"),
+        b"corrupt old journal",
+    )?;
+    let corrupt = audit.output()?;
+    assert!(!corrupt.status.success());
+    assert!(corrupt.stdout.is_empty());
+    Ok(())
+}

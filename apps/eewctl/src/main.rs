@@ -139,6 +139,20 @@ enum LifecycleCommand {
 
 #[derive(Debug, Subcommand)]
 enum DecisionCommand {
+    /// Seal a verified stopped journal and preserve its exact state in a successor.
+    Continue {
+        #[command(flatten)]
+        source: DecisionSource,
+        /// New root, or the exact registered destination of an interrupted handoff.
+        #[arg(long)]
+        destination: PathBuf,
+        /// Caller-declared software identity for the successor genesis.
+        #[arg(long)]
+        software_sha256: String,
+        /// Caller-declared configuration identity for the successor genesis.
+        #[arg(long)]
+        configuration_sha256: String,
+    },
     /// Verify recorded decisions without clock recovery, acknowledgement or writes.
     Inspect {
         #[command(flatten)]
@@ -176,6 +190,9 @@ struct DecisionSource {
     /// Commit hash of that independently retained acknowledged head.
     #[arg(long)]
     acknowledged_commit_sha256: String,
+    /// Retained decision predecessor roots, repeated oldest-to-newest (at most seven).
+    #[arg(long)]
+    predecessor_root: Vec<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -669,16 +686,17 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 sequence: source.acknowledged_sequence,
                 commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
             };
-            let snapshot = eew_backend::decision::BackendDecision::read_snapshot(
+            let snapshot = eew_backend::decision::BackendDecision::read_snapshot_with_predecessors(
                 &source.root,
                 ContentHash::from_hex(&source.registration_sha256)?,
                 anchor,
+                &source.predecessor_root,
             )?;
             let owner = snapshot.ledger().owner();
             let checkpoint = owner.checkpoint_bytes()?;
             let records = owner.records().collect::<Vec<_>>();
-            let output = serde_json::json!({
-                "schema_version": "eewctl.decision-snapshot/1",
+            let mut output = serde_json::json!({
+                "schema_version": if snapshot.ledger().generation() > 0 || snapshot.ledger().closed_for_continuation() { "eewctl.decision-snapshot/2" } else { "eewctl.decision-snapshot/1" },
                 "release_stage": RELEASE_STAGE_ID,
                 "status": "verified_recorded_state",
                 "registration_sha256": snapshot.registration_sha256(),
@@ -701,6 +719,15 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 "protective_action_capability": false,
                 "qualification": "verified recorded state; no current lease, reference-content, adoption or power-loss qualification",
             });
+            if snapshot.ledger().generation() > 0 || snapshot.ledger().closed_for_continuation() {
+                output["generation"] = snapshot.ledger().generation().into();
+                output["closed_for_continuation"] =
+                    snapshot.ledger().closed_for_continuation().into();
+                output["successor_head"] =
+                    serde_json::to_value(snapshot.ledger().successor_head())?;
+                output["successor_registration_sha256"] =
+                    serde_json::to_value(snapshot.ledger().successor_registration_sha256())?;
+            }
             write_output(cli.json, &output, || {
                 format!(
                     "{RELEASE_STAGE_LABEL}; decision recorded head {}; acknowledged head {}; {} recorded decisions; unacknowledged tail: {}; current leases unevaluated",
@@ -708,6 +735,67 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     snapshot.acknowledged_head().sequence,
                     records.len(),
                     snapshot.has_unacknowledged_tail(),
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
+        Command::Decision {
+            command:
+                DecisionCommand::Continue {
+                    source,
+                    destination,
+                    software_sha256,
+                    configuration_sha256,
+                },
+        } => {
+            let anchor = eew_core::DecisionLifecycleLedgerHead {
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
+            };
+            let producer = eew_core::DecisionLifecycleProducer {
+                software_sha256: ContentHash::from_hex(software_sha256)?,
+                configuration_sha256: ContentHash::from_hex(configuration_sha256)?,
+            };
+            let snapshot = eew_backend::decision::BackendDecision::continue_registered(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
+                anchor,
+                &source.predecessor_root,
+                destination,
+                producer,
+            )?;
+            let output = serde_json::json!({
+                "schema_version": "eewctl.decision-continuation/1",
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_continuation",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": snapshot.ledger().owner().authority_sha256(),
+                "evidence_class": snapshot.ledger().owner().evidence_class(),
+                "caller_declared_producer": producer,
+                "source_registration_sha256": ContentHash::from_hex(&source.registration_sha256)?,
+                "source_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "generation": snapshot.ledger().generation(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(snapshot.ledger().owner().checkpoint_bytes()?).into()),
+                "source_closed_for_continuation": true,
+                "records_as_recorded": snapshot.ledger().owner().records().collect::<Vec<_>>(),
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "read_only": false,
+                "warning_capability": false,
+                "protective_action_capability": false,
+                "scientific_policy_available": false,
+                "qualification": "retain successor registration/head anchors independently; writer startup requires the retained predecessor chain and clock recovery; no power-loss qualification",
+            });
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; verified decision continuation generation {}; successor registration {}; acknowledged head {}:{}; retain these anchors independently; recorded leases unevaluated",
+                    snapshot.ledger().generation(),
+                    snapshot.registration_sha256().to_hex(),
+                    snapshot.acknowledged_head().sequence,
+                    snapshot.acknowledged_head().commit_sha256.to_hex()
                 )
             })?;
             Ok(CommandStatus::Success)
@@ -2005,7 +2093,7 @@ fn human_doctor(report: &eew_core::DoctorReport) -> String {
     );
     for check in &report.checks {
         output.push_str(&format!(
-            "\n- {}: {:?} — {}",
+            "\n- {}: {:?} â€” {}",
             check.name, check.status, check.detail
         ));
     }

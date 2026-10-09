@@ -24,6 +24,8 @@ use thiserror::Error;
 #[cfg(test)]
 mod tests;
 
+pub const DECISION_REFERENCE_CHAIN_CONTENT_SCHEMA: &str = "eew.local-decision.reference-content/2";
+
 pub const DECISION_REFERENCE_CONTENT_SCHEMA: &str = "eew.local-decision.reference-content/1";
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -99,6 +101,10 @@ pub enum DecisionReferenceContentStatus {
 pub struct DecisionReferenceContentResult {
     pub sha256: ContentHash,
     pub roles: BTreeSet<DecisionReferenceRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_journal_generation: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_journal_generation: Option<u8>,
     pub first_commit_sequence: u64,
     pub last_commit_sequence: u64,
     /// Producer fields, submitted bases and emitted revision bases; repeated
@@ -115,6 +121,8 @@ pub struct DecisionReferenceContentReport {
     pub scope: &'static str,
     pub limits: DecisionReferenceContentLimits,
     pub retained_commits: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_journals: Option<usize>,
     pub all_content_digests_match: bool,
     pub total_content_bytes_read: u64,
     pub references: Vec<DecisionReferenceContentResult>,
@@ -145,6 +153,7 @@ impl Inventory {
         sha256: ContentHash,
         role: DecisionReferenceRole,
         sequence: u64,
+        generation: Option<u8>,
         limits: DecisionReferenceContentLimits,
     ) -> Result<(), DecisionReferenceContentError> {
         let row = self
@@ -153,6 +162,8 @@ impl Inventory {
             .or_insert_with(|| DecisionReferenceContentResult {
                 sha256,
                 roles: BTreeSet::new(),
+                first_journal_generation: generation,
+                last_journal_generation: generation,
                 first_commit_sequence: sequence,
                 last_commit_sequence: sequence,
                 recorded_occurrences: 0,
@@ -162,6 +173,7 @@ impl Inventory {
             });
         row.roles.insert(role);
         row.last_commit_sequence = sequence;
+        row.last_journal_generation = generation;
         row.recorded_occurrences += 1;
         self.check_bound(limits)
     }
@@ -169,18 +181,21 @@ impl Inventory {
         &mut self,
         basis: &DecisionBasis,
         sequence: u64,
+        generation: Option<u8>,
         limits: DecisionReferenceContentLimits,
     ) -> Result<(), DecisionReferenceContentError> {
         self.add(
             basis.policy_sha256,
             DecisionReferenceRole::Policy,
             sequence,
+            generation,
             limits,
         )?;
         self.add(
             basis.evaluation_sha256,
             DecisionReferenceRole::Evaluation,
             sequence,
+            generation,
             limits,
         )?;
         for target in &basis.targets {
@@ -189,11 +204,18 @@ impl Inventory {
                 target.snapshot_sha256,
                 DecisionReferenceRole::TargetSnapshot,
                 sequence,
+                generation,
                 limits,
             )?;
         }
         for evidence in &basis.evidence_refs {
-            self.add(*evidence, DecisionReferenceRole::Evidence, sequence, limits)?;
+            self.add(
+                *evidence,
+                DecisionReferenceRole::Evidence,
+                sequence,
+                generation,
+                limits,
+            )?;
         }
         for event in &basis.event_refs {
             self.events.insert(*event);
@@ -216,12 +238,67 @@ impl DecisionLifecycleLedgerSnapshot {
     ) -> Result<DecisionReferenceContentReport, DecisionReferenceContentError> {
         self.verify_reference_content_started(artifact_root, limits, Instant::now())
     }
+    /// Audit every retained journal under its held writer lock. Omitting a
+    /// predecessor from a continued journal is an error, never a partial success.
+    pub fn verify_reference_content_with_predecessors(
+        &self,
+        artifact_root: &Path,
+        limits: DecisionReferenceContentLimits,
+        predecessors: &[&Self],
+    ) -> Result<DecisionReferenceContentReport, DecisionReferenceContentError> {
+        self.verify_reference_content_scoped(artifact_root, limits, Instant::now(), predecessors)
+    }
     fn verify_reference_content_started(
         &self,
         artifact_root: &Path,
         limits: DecisionReferenceContentLimits,
         started: Instant,
     ) -> Result<DecisionReferenceContentReport, DecisionReferenceContentError> {
+        self.verify_reference_content_scoped(artifact_root, limits, started, &[])
+    }
+    fn verify_reference_content_scoped(
+        &self,
+        artifact_root: &Path,
+        limits: DecisionReferenceContentLimits,
+        started: Instant,
+        predecessors: &[&Self],
+    ) -> Result<DecisionReferenceContentReport, DecisionReferenceContentError> {
+        if predecessors.len() != usize::from(self.generation) {
+            return Err(DecisionLifecycleLedgerError::PredecessorRequired.into());
+        }
+        let journals = predecessors
+            .iter()
+            .copied()
+            .chain(std::iter::once(self))
+            .collect::<Vec<_>>();
+        for (generation, journal) in journals.iter().enumerate() {
+            if usize::from(journal.generation) != generation {
+                return Err(DecisionLifecycleLedgerError::Integrity.into());
+            }
+            if let Some(parent) = generation
+                .checked_sub(1)
+                .and_then(|index| journals.get(index))
+            {
+                super::continuation::validate_successor(
+                    parent,
+                    journal.config,
+                    parent.head,
+                    hash(
+                        &parent
+                            .owner
+                            .checkpoint_bytes()
+                            .map_err(DecisionLifecycleLedgerError::from)?,
+                    ),
+                    *journal
+                        .heads
+                        .first()
+                        .ok_or(DecisionLifecycleLedgerError::Integrity)?,
+                    parent
+                        .successor_registration_sha256()
+                        .ok_or(DecisionLifecycleLedgerError::Integrity)?,
+                )?;
+            }
+        }
         let metadata = fs::symlink_metadata(artifact_root)
             .map_err(|_| DecisionReferenceContentError::RootIo)?;
         if !metadata.file_type().is_dir() {
@@ -232,42 +309,47 @@ impl DecisionLifecycleLedgerSnapshot {
             .map_err(|_| DecisionReferenceContentError::RootIo)?;
         let expired = || started.elapsed() >= Duration::from_millis(limits.deadline_millis);
         let mut inventory = Inventory::default();
-        for head in &self.heads {
-            if expired() {
-                return Err(DecisionReferenceContentError::InventoryDeadline);
-            }
-            let bytes = read_commit(&self.root.join(name(head.sequence)))?;
-            if hash(&bytes) != head.commit_sha256 {
-                return Err(DecisionLifecycleLedgerError::Integrity.into());
-            }
-            let commit: Commit =
-                serde_json::from_slice(&bytes).map_err(DecisionLifecycleLedgerError::from)?;
-            inventory.add(
-                commit.producer.software_sha256,
-                DecisionReferenceRole::ProducerSoftware,
-                head.sequence,
-                limits,
-            )?;
-            inventory.add(
-                commit.producer.configuration_sha256,
-                DecisionReferenceRole::ProducerConfiguration,
-                head.sequence,
-                limits,
-            )?;
-            if let Operation::Command { command, .. } = &commit.operation {
-                match command {
-                    DecisionLifecycleCommand::Issue(draft)
-                    | DecisionLifecycleCommand::Revise { draft, .. } => {
-                        inventory.basis(&draft.basis, head.sequence, limits)?
-                    }
-                    DecisionLifecycleCommand::Cancel { basis, .. } => {
-                        inventory.basis(basis, head.sequence, limits)?
-                    }
-                    _ => {}
+        for journal in &journals {
+            let generation = (journals.len() > 1).then_some(journal.generation);
+            for head in &journal.heads {
+                if expired() {
+                    return Err(DecisionReferenceContentError::InventoryDeadline);
                 }
-            }
-            for revision in &commit.revisions {
-                inventory.basis(&revision.basis, head.sequence, limits)?;
+                let bytes = read_commit(&journal.root.join(name(head.sequence)))?;
+                if hash(&bytes) != head.commit_sha256 {
+                    return Err(DecisionLifecycleLedgerError::Integrity.into());
+                }
+                let commit: Commit =
+                    serde_json::from_slice(&bytes).map_err(DecisionLifecycleLedgerError::from)?;
+                inventory.add(
+                    commit.producer.software_sha256,
+                    DecisionReferenceRole::ProducerSoftware,
+                    head.sequence,
+                    generation,
+                    limits,
+                )?;
+                inventory.add(
+                    commit.producer.configuration_sha256,
+                    DecisionReferenceRole::ProducerConfiguration,
+                    head.sequence,
+                    generation,
+                    limits,
+                )?;
+                if let Operation::Command { command, .. } = &commit.operation {
+                    match command {
+                        DecisionLifecycleCommand::Issue(draft)
+                        | DecisionLifecycleCommand::Revise { draft, .. } => {
+                            inventory.basis(&draft.basis, head.sequence, generation, limits)?
+                        }
+                        DecisionLifecycleCommand::Cancel { basis, .. } => {
+                            inventory.basis(basis, head.sequence, generation, limits)?
+                        }
+                        _ => {}
+                    }
+                }
+                for revision in &commit.revisions {
+                    inventory.basis(&revision.basis, head.sequence, generation, limits)?;
+                }
             }
         }
         let mut bytes_read = 0;
@@ -287,11 +369,20 @@ impl DecisionLifecycleLedgerSnapshot {
             references.push(row);
         }
         Ok(DecisionReferenceContentReport {
-            schema_version: DECISION_REFERENCE_CONTENT_SCHEMA,
+            schema_version: if journals.len() > 1 {
+                DECISION_REFERENCE_CHAIN_CONTENT_SCHEMA
+            } else {
+                DECISION_REFERENCE_CONTENT_SCHEMA
+            },
             content_hash_profile: "raw-sha256-bytes/1",
-            scope: "all_replay_verified_retained_commits_including_pruned_history_and_verified_tail",
+            scope: if journals.len() > 1 {
+                "all_replay_verified_retained_journals_including_pruned_history_and_verified_tail"
+            } else {
+                "all_replay_verified_retained_commits_including_pruned_history_and_verified_tail"
+            },
             limits,
-            retained_commits: self.heads.len(),
+            retained_commits: journals.iter().map(|journal| journal.heads.len()).sum(),
+            retained_journals: (journals.len() > 1).then_some(journals.len()),
             all_content_digests_match: references
                 .iter()
                 .all(|row| row.status == DecisionReferenceContentStatus::Matched),

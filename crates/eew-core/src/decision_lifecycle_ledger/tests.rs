@@ -701,3 +701,268 @@ fn per_object_byte_bound_refuses_oversized_input_before_decode() -> Result<(), B
     ));
     Ok(())
 }
+
+#[test]
+fn full_journal_continues_without_namespace_allocator_or_checkpoint_reset()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("original");
+    let successor = temp.path().join("successor");
+    let mut config = config()?;
+    config.storage_limits = DecisionLifecycleLedgerLimits::new(2, 4 * 1024 * 1024)?;
+    let mut ledger = DecisionLifecycleLedger::create(&root, config, digest(2))?;
+    let birth_receipt = ledger.apply(issue(), &clock(10)?)?;
+    let before = ledger.owner().checkpoint_bytes()?;
+    let original = files(&root)?;
+    drop(ledger);
+    let mut parent = DecisionLifecycleLedger::read_snapshot(&root, config, birth_receipt.head)?;
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    assert!(parent.closed_for_continuation());
+    let snapshot = DecisionLifecycleLedger::finish_registered_continuation(
+        &successor,
+        &parent,
+        &plan,
+        digest(40),
+    )?;
+    assert_eq!(snapshot.owner().checkpoint_bytes()?, before);
+    assert_eq!(snapshot.generation(), 1);
+    let (mut next, recovery) = snapshot.into_writer(digest(2), &clock(10)?)?;
+    assert!(recovery.is_none());
+    let new_birth = next.apply(issue(), &clock(10)?)?;
+    assert_eq!(
+        new_birth.revisions[0].identity.decision_id.authority_sha256,
+        digest(1)
+    );
+    assert_eq!(new_birth.revisions[0].identity.decision_id.sequence, 2);
+    drop(next);
+    for (name, bytes) in original {
+        assert_eq!(fs::read(root.join(name))?, bytes);
+    }
+    assert!(matches!(
+        DecisionLifecycleLedger::read_snapshot(&successor, config, plan.head()),
+        Err(DecisionLifecycleLedgerError::PredecessorRequired)
+    ));
+    let reopened = DecisionLifecycleLedger::read_continued_snapshot(
+        &successor,
+        config,
+        plan.head(),
+        &parent,
+        digest(40),
+    )?;
+    assert_eq!(reopened.head(), new_birth.head);
+    drop(reopened);
+    drop(parent);
+    assert!(matches!(
+        DecisionLifecycleLedger::open(&root, config, birth_receipt.head, digest(9), &clock(1)?),
+        Err(DecisionLifecycleLedgerError::Sealed)
+    ));
+    Ok(())
+}
+
+#[test]
+fn continuation_intent_retry_and_new_clock_recovery_preserve_history() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new()?;
+    let root = temp.path().join("original");
+    let successor = temp.path().join("successor");
+    let config = config()?;
+    let mut ledger = DecisionLifecycleLedger::create(&root, config, digest(2))?;
+    let receipt = ledger.apply(issue(), &clock(10)?)?;
+    drop(ledger);
+    fs::create_dir(root.join(continuation::DIRECTORY))?;
+    fs::write(
+        root.join(continuation::DIRECTORY)
+            .join(".eew-object-interrupted.tmp"),
+        b"partial",
+    )?;
+    let mut parent = DecisionLifecycleLedger::read_snapshot(&root, config, receipt.head)?;
+    assert!(parent.closed_for_continuation());
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    parent.seal_continuation(&plan, digest(40))?;
+    assert!(parent.seal_continuation(&plan, digest(41)).is_err());
+    let child = DecisionLifecycleLedger::finish_registered_continuation(
+        &successor,
+        &parent,
+        &plan,
+        digest(40),
+    )?;
+    let (mut child, recovery) = child.into_writer(digest(9), &clock(1)?)?;
+    assert_eq!(
+        recovery.ok_or("recovery")?.revisions[0].cause,
+        DecisionRevisionCause::ClockEpochChanged
+    );
+    let next = child.apply(issue(), &clock(1)?)?;
+    assert_eq!(next.revisions[0].identity.decision_id.sequence, 2);
+    assert_eq!(
+        fs::read(
+            root.join(continuation::DIRECTORY)
+                .join(".eew-object-interrupted.tmp")
+        )?,
+        b"partial"
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_or_excessive_continuation_controls_close_without_writing() -> Result<(), Box<dyn Error>>
+{
+    for defect in ["unknown", "oversized", "too_many", "seal_binding"] {
+        let temp = TempDir::new()?;
+        let root = temp.path().join("ledger");
+        let ledger = DecisionLifecycleLedger::create(&root, config()?, digest(2))?;
+        let head = ledger.head().ok_or("head")?;
+        drop(ledger);
+        let mut snapshot = DecisionLifecycleLedger::read_snapshot(&root, config()?, head)?;
+        let plan = snapshot.plan_continuation(config()?.producer)?;
+        let directory = root.join("continuation");
+        match defect {
+            "seal_binding" => {
+                snapshot.seal_continuation(&plan, digest(40))?;
+                let path = directory.join("seal.json");
+                let mut seal: continuation::Seal = serde_json::from_slice(&fs::read(&path)?)?;
+                seal.successor_registration_sha256 = digest(99);
+                fs::write(path, serde_json::to_vec(&seal)?)?;
+            }
+            _ => {
+                fs::create_dir(&directory)?;
+                match defect {
+                    "unknown" => fs::write(directory.join("unexpected.json"), b"unknown")?,
+                    "oversized" => {
+                        fs::write(directory.join(".eew-object-large.tmp"), vec![0; 4097])?
+                    }
+                    "too_many" => {
+                        for index in 0..17 {
+                            fs::write(
+                                directory.join(format!(".eew-object-{index}.tmp")),
+                                b"partial",
+                            )?;
+                        }
+                    }
+                    _ => return Err("defect".into()),
+                }
+            }
+        }
+        let original = files(&directory)?;
+        assert!(
+            snapshot.seal_continuation(&plan, digest(40)).is_err(),
+            "{defect}"
+        );
+        assert!(
+            snapshot.into_writer(digest(9), &clock(1)?).is_err(),
+            "{defect}"
+        );
+        assert_eq!(files(&directory)?, original);
+        assert!(!root.join(name(2)).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn continuation_preserves_revisions_policy_targets_and_pruned_allocator()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("original");
+    let config = config()?;
+    let clock = clock(10)?;
+    let mut ledger = DecisionLifecycleLedger::create(&root, config, digest(2))?;
+    let first = ledger.apply(issue(), &clock)?.revisions[0].clone();
+    let cancelled = ledger.apply(
+        DecisionLifecycleCommand::Cancel {
+            expected: first.identity,
+            basis: first.basis,
+        },
+        &clock,
+    )?;
+    ledger.apply(
+        DecisionLifecycleCommand::PruneTerminal {
+            expected: cancelled.revisions[0].identity,
+        },
+        &clock,
+    )?;
+    let second = ledger.apply(issue(), &clock)?.revisions[0].clone();
+    let second = ledger
+        .apply(
+            DecisionLifecycleCommand::Revise {
+                expected: second.identity,
+                action: DecisionAction::Escalate,
+                draft: draft(3, &[8]),
+            },
+            &clock,
+        )?
+        .revisions[0]
+        .clone();
+    let head = ledger.head().ok_or("head")?;
+    let checkpoint = ledger.owner().checkpoint_bytes()?;
+    drop(ledger);
+    let mut parent = DecisionLifecycleLedger::read_snapshot(&root, config, head)?;
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    let child = DecisionLifecycleLedger::finish_registered_continuation(
+        temp.path().join("successor"),
+        &parent,
+        &plan,
+        digest(40),
+    )?;
+    assert_eq!(child.owner().checkpoint_bytes()?, checkpoint);
+    let (mut child, recovery) = child.into_writer(digest(2), &clock)?;
+    assert!(recovery.is_none());
+    let revised = child
+        .apply(
+            DecisionLifecycleCommand::Revise {
+                expected: second.identity,
+                action: DecisionAction::ExpandTargets,
+                draft: draft(3, &[8, 9]),
+            },
+            &clock,
+        )?
+        .revisions[0]
+        .clone();
+    assert_eq!(revised.identity.decision_id, second.identity.decision_id);
+    assert_eq!(revised.identity.revision, second.identity.revision + 1);
+    assert_eq!(revised.basis.policy_sha256, second.basis.policy_sha256);
+    assert_eq!(revised.basis.targets.len(), 2);
+    let third = child.apply(issue(), &clock)?;
+    assert_eq!(third.revisions[0].identity.decision_id.sequence, 3);
+    assert_eq!(
+        third.revisions[0].identity.decision_id.authority_sha256,
+        digest(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn saturated_byte_quota_has_separate_bounded_seal_controls() -> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path().join("ledger");
+    let mut config = config()?;
+    config.storage_limits = DecisionLifecycleLedgerLimits::new(64, 4096)?;
+    let ledger = DecisionLifecycleLedger::create(&root, config, digest(2))?;
+    let head = ledger.head().ok_or("head")?;
+    let checkpoint = ledger.owner().checkpoint_bytes()?;
+    drop(ledger);
+    let committed = fs::metadata(root.join(name(1)))?.len();
+    fs::write(
+        root.join(".eew-object-retained.tmp"),
+        vec![0; usize::try_from(4096 - committed)?],
+    )?;
+    let original = files(&root)?;
+    let mut parent = DecisionLifecycleLedger::read_snapshot(&root, config, head)?;
+    assert_eq!(parent.stored_bytes(), 4096);
+    let plan = parent.plan_continuation(config.producer)?;
+    parent.seal_continuation(&plan, digest(40))?;
+    assert!(parent.stored_bytes() > 4096);
+    assert!(parent.stored_bytes() <= 4096 + 69632);
+    let child = DecisionLifecycleLedger::finish_registered_continuation(
+        temp.path().join("child"),
+        &parent,
+        &plan,
+        digest(40),
+    )?;
+    assert_eq!(child.owner().checkpoint_bytes()?, checkpoint);
+    for (name, bytes) in original {
+        assert_eq!(fs::read(root.join(name))?, bytes);
+    }
+    Ok(())
+}

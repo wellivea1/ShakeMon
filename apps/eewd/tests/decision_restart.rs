@@ -297,3 +297,80 @@ fn overlapping_storage_and_unregistered_demo_roots_fail_before_creation()
     assert_eq!(fs::read_dir(&existing)?.count(), 1);
     Ok(())
 }
+
+#[test]
+fn continued_daemon_requires_predecessor_and_acknowledges_new_epoch_before_adoption()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempfile::TempDir::new()?;
+    let root = temp.path().join("decisions");
+    let child = temp.path().join("successor");
+    let first_endpoint = endpoint(temp.path())?;
+    let mut daemon = start(&root, &first_endpoint, true)?;
+    let head = await_ack(&mut daemon, &root, 2)?;
+    drop(daemon);
+    let registration_bytes = fs::read(root.join("registration.json"))?;
+    let registration = ContentHash::from_bytes(Sha256::digest(&registration_bytes).into());
+    let settings: eew_backend::decision::BackendDecisionSettings = serde_json::from_value(
+        serde_json::from_slice::<serde_json::Value>(&registration_bytes)?["settings"].clone(),
+    )?;
+    let snapshot = BackendDecision::continue_registered(
+        &root,
+        registration,
+        head,
+        &[],
+        &child,
+        settings.producer,
+    )?;
+    let successor_registration = snapshot.registration_sha256();
+    let record = snapshot
+        .ledger()
+        .owner()
+        .records()
+        .next()
+        .ok_or("record")?
+        .clone();
+    assert_eq!(record.state, DecisionLifecycleState::Active);
+    drop(snapshot);
+    let original = retained(&root)?;
+    let successor_before = retained(&child)?;
+    let next_endpoint = endpoint(temp.path())?;
+    let refused = command()
+        .args(["--serve", "--endpoint", &next_endpoint, "--decision-root"])
+        .arg(&child)
+        .output()?;
+    assert!(!refused.status.success());
+    assert_eq!(retained(&child)?, successor_before);
+    let process = command()
+        .args(["--serve", "--endpoint", &next_endpoint, "--decision-root"])
+        .arg(&child)
+        .arg("--decision-predecessor-root")
+        .arg(&root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut daemon = Daemon(process);
+    let recovered = await_ack(&mut daemon, &child, 1)?;
+    assert_eq!(recovered.sequence, 2);
+    drop(daemon);
+    let snapshot = BackendDecision::read_snapshot_with_predecessors(
+        &child,
+        successor_registration,
+        recovered,
+        std::slice::from_ref(&root),
+    )?;
+    let expired = snapshot
+        .ledger()
+        .owner()
+        .records()
+        .next()
+        .ok_or("expired")?;
+    assert_eq!(expired.identity.decision_id, record.identity.decision_id);
+    assert_eq!(expired.identity.revision, record.identity.revision + 1);
+    assert_eq!(expired.cause, DecisionRevisionCause::ClockEpochChanged);
+    assert_eq!(expired.state, DecisionLifecycleState::Expired);
+    assert_eq!(expired.basis, record.basis);
+    for (path, bytes) in original {
+        assert_eq!(fs::read(path)?, bytes);
+    }
+    Ok(())
+}

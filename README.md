@@ -201,6 +201,40 @@ declared content digests match; inventory/root/anchor errors refuse before a
 success report. Use stopped, locally trusted storage; this command supplies no
 hostile-filesystem, current-lease, signature, warning or protective-action gate.
 
+A stopped registered decision root can explicitly continue into a new bounded
+journal, including when the old journal is full:
+
+~~~text
+cargo run -p eewctl -- decision continue --root PRIVATE_OLD_ROOT --registration-sha256 RETAINED_REGISTRATION_SHA256 --acknowledged-sequence RETAINED_SEQUENCE --acknowledged-commit-sha256 RETAINED_COMMIT_SHA256 --destination PRIVATE_NEW_ROOT --software-sha256 CALLER_SOFTWARE_SHA256 --configuration-sha256 CALLER_CONFIGURATION_SHA256 --json
+~~~
+
+Retain the returned successor registration/head anchors independently. The source
+is sealed against further writes or clock recovery; its existing bytes remain.
+The successor inherits the exact verified checkpoint, namespace, decision
+allocator, revisions, provenance, class and limits. Local commit numbering starts
+at one. A verified later tail is carried explicitly without rewriting old
+acknowledgements. Interrupted handoffs can retry only the matching registered
+destination. This operation reads no clock and does not evaluate recorded leases.
+
+Supply `--predecessor-root` once per retained decision root in oldest-to-newest
+order to `decision inspect`, `decision verify-content` and further `decision
+continue` operations. Daemon startup uses `--decision-predecessor-root` in that
+same order alongside `--decision-root`; recovery is acknowledged before adoption.
+All predecessor registrations, commits, acknowledgements and seals are verified.
+Missing, corrupt, reordered or conflicting predecessors refuse startup/inspection.
+Decision and event roots and their predecessor roots must remain separate.
+Chains stop at eight journals; per-journal quotas remain unchanged. The dedicated
+seal controls permit one 4-KiB seal and at most sixteen 4-KiB temporaries, separate
+from a saturated journal's data quota. No history is deleted or compacted.
+
+Reference verification covers every retained predecessor and current journal
+under their writer locks, including pruned history and all producer versions.
+Its continued report uses schema /2 with first/last journal generations as well
+as local commit sequences; distinct artifacts are read once within the existing
+whole-audit budgets. Original uncontinued /1 output remains supported. Continuation
+adds process-recovery evidence, with Windows directory/power-loss and custody
+qualification still open.
+
 A stopped registered lifecycle root, including one at capacity, can be inspected
 without clock recovery or new acknowledgement. Supply the registration hash and
 an acknowledged head from your independently retained trusted records:
@@ -300,8 +334,8 @@ queue. They keep that snapshot across refreshes; failed retrieval never extends
 its monotonic freshness deadline. Missing or stale metadata leaves raw capture
 intact and normalization explicitly unavailable.
 
-Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
-per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
+Metadata profiles allow 1â€“4 requests, at most 1 MiB per document and 1â€“20 seconds
+per request. Refresh intervals are 10â€“300 seconds; stale cutoffs range from the
 refresh interval to 600 seconds. Metadata and per-record normalization receipts
 have separate bounded storage reservations. The run adds `metadata-start.json`,
 `stationxml/`, `normalization/`, and `metadata-result.json`; normalized receipts

@@ -458,3 +458,89 @@ fn reference_file_symlinks_are_not_followed() -> Result<(), Box<dyn Error>> {
     assert!(!report.all_content_digests_match);
     Ok(())
 }
+
+#[test]
+fn continued_content_audit_covers_pruned_predecessors_and_requires_complete_chain()
+-> Result<(), Box<dyn Error>> {
+    let mut fixture = fixture()?;
+    let producer = producer("successor", &mut fixture.contents);
+    for (digest, bytes) in &fixture.contents {
+        fs::write(
+            fixture.artifacts.join(format!("{}.bin", digest.to_hex())),
+            bytes,
+        )?;
+    }
+    let mut parent = fixture.snapshot;
+    let plan = parent.plan_continuation(producer)?;
+    let registration = hash(b"successor registration");
+    parent.seal_continuation(&plan, registration)?;
+    let child = DecisionLifecycleLedger::finish_registered_continuation(
+        fixture._temp.path().join("successor"),
+        &parent,
+        &plan,
+        registration,
+    )?;
+    assert_eq!(child.owner().records().count(), 0);
+    assert!(matches!(
+        child.verify_reference_content(&fixture.artifacts, limits()?),
+        Err(DecisionReferenceContentError::Ledger(
+            DecisionLifecycleLedgerError::PredecessorRequired
+        ))
+    ));
+    let report = child.verify_reference_content_with_predecessors(
+        &fixture.artifacts,
+        limits()?,
+        &[&parent],
+    )?;
+    assert_eq!(
+        report.schema_version,
+        DECISION_REFERENCE_CHAIN_CONTENT_SCHEMA
+    );
+    assert_eq!(report.retained_commits, 10);
+    assert_eq!(report.retained_journals, Some(2));
+    assert_eq!(report.references.len(), 14);
+    assert!(report.all_content_digests_match);
+    let old_policy = report
+        .references
+        .iter()
+        .find(|row| row.sha256 == hash(b"policy-old"))
+        .ok_or("old policy")?;
+    assert_eq!(old_policy.first_journal_generation, Some(0));
+    assert_eq!(old_policy.last_journal_generation, Some(0));
+    let successor = report
+        .references
+        .iter()
+        .find(|row| row.sha256 == producer.software_sha256)
+        .ok_or("software")?;
+    assert_eq!(successor.first_journal_generation, Some(1));
+    assert_eq!(successor.first_commit_sequence, 1);
+    let missing = fixture
+        .artifacts
+        .join(format!("{}.bin", hash(b"policy-old").to_hex()));
+    fs::remove_file(&missing)?;
+    let report = child.verify_reference_content_with_predecessors(
+        &fixture.artifacts,
+        limits()?,
+        &[&parent],
+    )?;
+    assert!(!report.all_content_digests_match);
+    assert_eq!(
+        report
+            .references
+            .iter()
+            .find(|row| row.sha256 == hash(b"policy-old"))
+            .ok_or("missing")?
+            .status,
+        DecisionReferenceContentStatus::Missing
+    );
+    fs::write(
+        fixture.root.join(super::super::name(1)),
+        b"corrupt predecessor",
+    )?;
+    assert!(
+        child
+            .verify_reference_content_with_predecessors(&fixture.artifacts, limits()?, &[&parent])
+            .is_err()
+    );
+    Ok(())
+}

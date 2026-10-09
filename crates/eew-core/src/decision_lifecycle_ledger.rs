@@ -24,15 +24,19 @@ use crate::{
 };
 
 mod content;
+mod continuation;
+pub use continuation::DecisionLifecycleContinuationPlan;
 #[cfg(test)]
 mod tests;
 pub use content::{
-    DECISION_REFERENCE_CONTENT_SCHEMA, DecisionReferenceContentError,
-    DecisionReferenceContentLimits, DecisionReferenceContentReport, DecisionReferenceContentResult,
-    DecisionReferenceContentStatus, DecisionReferenceRole,
+    DECISION_REFERENCE_CHAIN_CONTENT_SCHEMA, DECISION_REFERENCE_CONTENT_SCHEMA,
+    DecisionReferenceContentError, DecisionReferenceContentLimits, DecisionReferenceContentReport,
+    DecisionReferenceContentResult, DecisionReferenceContentStatus, DecisionReferenceRole,
 };
 
 pub const DECISION_LIFECYCLE_LEDGER_SCHEMA: &str = "eew.local-decision.commit/1";
+pub const DECISION_LIFECYCLE_CONTINUATION_SCHEMA: &str = "eew.local-decision.commit/2";
+pub const MAX_DECISION_LIFECYCLE_JOURNALS: u8 = 8;
 pub const MAX_DECISION_LIFECYCLE_COMMIT_BYTES: usize = 16 * 1024 * 1024;
 const LOCK_NAME: &str = ".eew-local-decision.lock";
 const MAX_UNCOMMITTED_TEMPORARIES: usize = 16;
@@ -113,6 +117,10 @@ pub enum DecisionLifecycleLedgerError {
     Locked,
     #[error("decision ledger write outcome requires verified reopen")]
     NeedsRecovery,
+    #[error("decision journal is closed for continuation")]
+    Sealed,
+    #[error("continued decision journal requires its verified predecessor")]
+    PredecessorRequired,
     #[error("decision ledger queue is full (capacity {capacity})")]
     QueueFull { capacity: usize },
     #[error("decision ledger worker is closed")]
@@ -134,6 +142,10 @@ pub enum DecisionLifecycleLedgerError {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Operation {
+    Continuation {
+        predecessor_head: DecisionLifecycleLedgerHead,
+        predecessor_checkpoint_sha256: ContentHash,
+    },
     Genesis {
         clock_epoch_sha256: ContentHash,
     },
@@ -215,6 +227,7 @@ pub struct DecisionLifecycleLedger {
     needs_recovery: bool,
     uncommitted_temporaries: usize,
     writer: Box<dyn CommitWriter>,
+    schema: &'static str,
 }
 
 /// Replay-verified recorded state with its continuous writer lock. Inspection
@@ -228,12 +241,39 @@ pub struct DecisionLifecycleLedgerSnapshot {
     heads: Vec<DecisionLifecycleLedgerHead>,
     stored_bytes: u64,
     uncommitted_temporaries: usize,
+    schema: &'static str,
+    continuation: continuation::SealState,
+    generation: u8,
 }
 impl DecisionLifecycleLedgerSnapshot {
     #[must_use]
     pub fn with_producer(mut self, producer: DecisionLifecycleProducer) -> Self {
         self.config.producer = producer;
         self
+    }
+    #[must_use]
+    pub const fn generation(&self) -> u8 {
+        self.generation
+    }
+    #[must_use]
+    pub const fn closed_for_continuation(&self) -> bool {
+        self.continuation.closed
+    }
+
+    #[must_use]
+    pub fn successor_head(&self) -> Option<DecisionLifecycleLedgerHead> {
+        self.continuation
+            .seal
+            .as_ref()
+            .map(|seal| seal.successor_head)
+    }
+
+    #[must_use]
+    pub fn successor_registration_sha256(&self) -> Option<ContentHash> {
+        self.continuation
+            .seal
+            .as_ref()
+            .map(|seal| seal.successor_registration_sha256)
     }
     #[must_use]
     pub fn owner(&self) -> &DecisionLifecycleOwner {
@@ -271,25 +311,41 @@ impl DecisionLifecycleLedgerSnapshot {
         ),
         DecisionLifecycleLedgerError,
     > {
+        let actual = continuation::read_seal(&self.root)?;
+        actual.validate(self.head, hash(&self.owner.checkpoint_bytes()?))?;
+        if actual.closed {
+            return Err(DecisionLifecycleLedgerError::Sealed);
+        }
+        let Self {
+            root,
+            config,
+            _lock: lock,
+            owner,
+            head,
+            uncommitted_temporaries,
+            schema,
+            ..
+        } = self;
         let at = clock.now().map_err(DecisionLifecycleError::from)?;
-        let before = self.owner.checkpoint_bytes()?;
-        let (next, revisions) = DecisionLifecycleOwner::restore_checkpoint(
+        let before = owner.checkpoint_bytes()?;
+        let (recovered, revisions) = DecisionLifecycleOwner::restore_checkpoint(
             &before,
-            self.config.lifecycle_limits,
+            config.lifecycle_limits,
             clock_epoch_sha256,
             &RecordedClock(at),
         )?;
         let mut ledger = DecisionLifecycleLedger {
-            root: self.root,
-            _lock: self._lock,
-            config: self.config,
-            owner: self.owner,
-            head: Some(self.head),
+            root,
+            _lock: lock,
+            config,
+            owner,
+            head: Some(head),
             needs_recovery: false,
-            uncommitted_temporaries: self.uncommitted_temporaries,
+            uncommitted_temporaries,
             writer: Box::new(FileCommitWriter),
+            schema,
         };
-        let receipt = if next.checkpoint_bytes()? == before {
+        let receipt = if before == recovered.checkpoint_bytes()? {
             None
         } else {
             Some(ledger.persist(
@@ -297,7 +353,7 @@ impl DecisionLifecycleLedgerSnapshot {
                     clock_epoch_sha256,
                     at,
                 },
-                next,
+                recovered,
                 revisions,
             )?)
         };
@@ -423,6 +479,7 @@ impl DecisionLifecycleLedger {
             needs_recovery: false,
             uncommitted_temporaries: inventory.temporaries,
             writer: Box::new(FileCommitWriter),
+            schema: DECISION_LIFECYCLE_LEDGER_SCHEMA,
         };
         ledger.persist(
             Operation::Genesis {
@@ -439,7 +496,32 @@ impl DecisionLifecycleLedger {
         config: DecisionLifecycleLedgerConfig,
         anchor: DecisionLifecycleLedgerHead,
     ) -> Result<DecisionLifecycleLedgerSnapshot, DecisionLifecycleLedgerError> {
-        let root = resolve_directory(&root.into())?;
+        Self::read_snapshot_scoped(root, config, anchor, None)
+    }
+
+    pub fn read_continued_snapshot(
+        root: impl Into<PathBuf>,
+        config: DecisionLifecycleLedgerConfig,
+        anchor: DecisionLifecycleLedgerHead,
+        predecessor: &DecisionLifecycleLedgerSnapshot,
+        registration_sha256: ContentHash,
+    ) -> Result<DecisionLifecycleLedgerSnapshot, DecisionLifecycleLedgerError> {
+        Self::read_snapshot_scoped(
+            root,
+            config,
+            anchor,
+            Some((predecessor, registration_sha256)),
+        )
+    }
+
+    fn read_snapshot_scoped(
+        root: impl Into<PathBuf>,
+        config: DecisionLifecycleLedgerConfig,
+        anchor: DecisionLifecycleLedgerHead,
+        predecessor: Option<(&DecisionLifecycleLedgerSnapshot, ContentHash)>,
+    ) -> Result<DecisionLifecycleLedgerSnapshot, DecisionLifecycleLedgerError> {
+        let root = root.into();
+        let root = resolve_directory(&root)?;
         check_regular_file(&root.join(LOCK_NAME))?;
         let lock = OpenOptions::new()
             .read(true)
@@ -452,11 +534,13 @@ impl DecisionLifecycleLedger {
         if inventory.commits.is_empty() {
             return Err(DecisionLifecycleLedgerError::InvalidData("missing genesis"));
         }
-        let limits_sha256 = hash(&serde_json::to_vec(&config.lifecycle_limits)?);
         let mut owner: Option<DecisionLifecycleOwner> = None;
         let mut head: Option<DecisionLifecycleLedgerHead> = None;
         let mut heads = Vec::with_capacity(inventory.commits.len());
         let mut anchor_seen = false;
+        let mut schema = DECISION_LIFECYCLE_LEDGER_SCHEMA;
+        let mut generation = 0;
+        let limits_sha256 = hash(&serde_json::to_vec(&config.lifecycle_limits)?);
         for (index, file_name) in inventory.commits.iter().enumerate() {
             let sequence =
                 u64::try_from(index + 1).map_err(|_| DecisionLifecycleLedgerError::Capacity)?;
@@ -465,8 +549,19 @@ impl DecisionLifecycleLedger {
             }
             let bytes = read_commit(&root.join(file_name))?;
             let commit: Commit = serde_json::from_slice(&bytes)?;
+            if sequence == 1 {
+                schema = match (&commit.operation, commit.schema_version.as_str()) {
+                    (Operation::Genesis { .. }, DECISION_LIFECYCLE_LEDGER_SCHEMA) => {
+                        DECISION_LIFECYCLE_LEDGER_SCHEMA
+                    }
+                    (Operation::Continuation { .. }, DECISION_LIFECYCLE_CONTINUATION_SCHEMA) => {
+                        DECISION_LIFECYCLE_CONTINUATION_SCHEMA
+                    }
+                    _ => return Err(DecisionLifecycleLedgerError::Integrity),
+                };
+            }
             if serde_json::to_vec(&commit)? != bytes
-                || commit.schema_version != DECISION_LIFECYCLE_LEDGER_SCHEMA
+                || commit.schema_version != schema
                 || commit.sequence != sequence
                 || commit.previous_commit_sha256 != head.map(|head| head.commit_sha256)
                 || commit.authority_sha256 != config.authority_sha256
@@ -476,15 +571,43 @@ impl DecisionLifecycleLedger {
                 return Err(DecisionLifecycleLedgerError::Integrity);
             }
             let (next, revisions) = match &commit.operation {
-                Operation::Genesis { clock_epoch_sha256 } if sequence == 1 => (
-                    DecisionLifecycleOwner::new(
-                        config.authority_sha256,
-                        *clock_epoch_sha256,
-                        config.evidence_class,
-                        config.lifecycle_limits,
-                    ),
-                    vec![],
-                ),
+                Operation::Continuation {
+                    predecessor_head,
+                    predecessor_checkpoint_sha256,
+                } if sequence == 1 => {
+                    let (parent, binding) =
+                        predecessor.ok_or(DecisionLifecycleLedgerError::PredecessorRequired)?;
+                    generation = parent
+                        .generation
+                        .checked_add(1)
+                        .filter(|value| *value < MAX_DECISION_LIFECYCLE_JOURNALS)
+                        .ok_or(DecisionLifecycleLedgerError::Capacity)?;
+                    continuation::validate_successor(
+                        parent,
+                        config,
+                        *predecessor_head,
+                        *predecessor_checkpoint_sha256,
+                        DecisionLifecycleLedgerHead {
+                            sequence,
+                            commit_sha256: hash(&bytes),
+                        },
+                        binding,
+                    )?;
+                    (parent.owner.clone(), Vec::new())
+                }
+                Operation::Genesis { clock_epoch_sha256 }
+                    if sequence == 1 && predecessor.is_none() =>
+                {
+                    (
+                        DecisionLifecycleOwner::new(
+                            config.authority_sha256,
+                            *clock_epoch_sha256,
+                            config.evidence_class,
+                            config.lifecycle_limits,
+                        ),
+                        Vec::new(),
+                    )
+                }
                 Operation::Command { command, at } => {
                     config.lifecycle_limits.check_command_bounds(command)?;
                     let mut next =
@@ -527,31 +650,45 @@ impl DecisionLifecycleLedger {
                 sequence,
                 commit_sha256: hash(&bytes),
             };
+            heads.push(current);
             if anchor.sequence == sequence {
                 if anchor != current {
                     return Err(DecisionLifecycleLedgerError::Integrity);
                 }
                 anchor_seen = true;
             }
-            heads.push(current);
             owner = Some(next);
             head = Some(current);
         }
         if !anchor_seen {
             return Err(DecisionLifecycleLedgerError::Integrity);
         }
+        let owner = owner.ok_or(DecisionLifecycleLedgerError::InvalidData("missing owner"))?;
+        let head = head.ok_or(DecisionLifecycleLedgerError::InvalidData("missing head"))?;
+        let continuation = continuation::read_seal(&root)?;
+        continuation.validate(head, hash(&owner.checkpoint_bytes()?))?;
         Ok(DecisionLifecycleLedgerSnapshot {
             root,
-            _lock: lock,
             config,
-            owner: owner.ok_or(DecisionLifecycleLedgerError::InvalidData("missing owner"))?,
-            head: head.ok_or(DecisionLifecycleLedgerError::InvalidData("missing head"))?,
+            _lock: lock,
+            owner,
+            head,
             heads,
-            stored_bytes: inventory.total_bytes,
+            stored_bytes: inventory
+                .total_bytes
+                .checked_add(continuation.stored_bytes)
+                .ok_or(DecisionLifecycleLedgerError::Capacity)?,
             uncommitted_temporaries: inventory.temporaries,
+            schema,
+            continuation,
+            generation,
         })
     }
 
+    /// Verifies every retained commit, then durably records clock recovery before
+    /// returning usable state. Supply the last acknowledged head retained outside
+    /// this directory. It may be an acknowledged ancestor of the current tail;
+    /// a valid later commit can recover an acknowledgement lost after promotion.
     pub fn open(
         root: impl Into<PathBuf>,
         config: DecisionLifecycleLedgerConfig,
@@ -606,13 +743,16 @@ impl DecisionLifecycleLedger {
         if self.needs_recovery {
             return Err(DecisionLifecycleLedgerError::NeedsRecovery);
         }
+        if continuation::read_seal(&self.root)?.closed {
+            return Err(DecisionLifecycleLedgerError::Sealed);
+        }
         let sequence = self
             .head
             .map_or(Some(1), |head| head.sequence.checked_add(1))
             .ok_or(DecisionLifecycleLedgerError::Capacity)?;
         let checkpoint = next.checkpoint_bytes()?;
         let commit = Commit {
-            schema_version: DECISION_LIFECYCLE_LEDGER_SCHEMA.to_owned(),
+            schema_version: self.schema.to_owned(),
             sequence,
             previous_commit_sha256: self.head.map(|head| head.commit_sha256),
             authority_sha256: self.config.authority_sha256,
@@ -818,7 +958,7 @@ fn inventory(
     };
     let entries = fs::read_dir(root).map_err(|source| io("read ledger inventory", source))?;
     for (index, entry) in entries.enumerate() {
-        if index > limits.max_commits + MAX_UNCOMMITTED_TEMPORARIES {
+        if index > limits.max_commits + MAX_UNCOMMITTED_TEMPORARIES + 1 {
             return Err(DecisionLifecycleLedgerError::Capacity);
         }
         let entry = entry.map_err(|source| io("read ledger entry", source))?;
@@ -826,6 +966,10 @@ fn inventory(
             .file_name()
             .into_string()
             .map_err(|_| DecisionLifecycleLedgerError::InvalidData("object name UTF-8"))?;
+        if name == continuation::DIRECTORY {
+            let _bounded_control = continuation::read_seal(root)?;
+            continue;
+        }
         let size = check_regular_file(&entry.path())?;
         if size > MAX_DECISION_LIFECYCLE_COMMIT_BYTES as u64 {
             return Err(DecisionLifecycleLedgerError::Capacity);

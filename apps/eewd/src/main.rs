@@ -329,6 +329,16 @@ mod tests {
     #[test]
     fn decision_flags_require_the_offline_server_and_explicit_root() {
         for arguments in [
+            vec!["eewd", "--serve", "--decision-predecessor-root", "old"],
+            vec![
+                "eewd",
+                "--serve",
+                "--decision-root",
+                "new",
+                "--decision-demo",
+                "--decision-predecessor-root",
+                "old",
+            ],
             vec!["eewd", "--decision-root", "private"],
             vec!["eewd", "--serve", "--decision-demo"],
             vec!["eewd", "--development-capture", "--decision-demo"],

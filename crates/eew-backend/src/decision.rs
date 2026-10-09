@@ -20,6 +20,7 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+mod continuation;
 mod view;
 pub use view::{DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope};
 
@@ -27,6 +28,7 @@ pub use view::{DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionVie
 pub(crate) mod tests;
 
 pub const BACKEND_DECISION_REGISTRATION_SCHEMA: &str = "eew.backend-decision.registration/1";
+pub const BACKEND_DECISION_CONTINUATION_SCHEMA: &str = "eew.backend-decision.registration/2";
 const ACK_SCHEMA: &str = "eew.backend-decision.acknowledgement/1";
 const MAX_CONTROL_BYTES: u64 = 16_384;
 const MAX_CONTROL_TEMPORARIES: usize = 16;
@@ -75,6 +77,8 @@ struct Registration {
     genesis_epoch_sha256: ContentHash,
     settings: BackendDecisionSettings,
     genesis: DecisionLifecycleLedgerHead,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation: Option<continuation::Predecessor>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -152,14 +156,29 @@ fn read_registration(root: &Path) -> Result<Registration, BackendDecisionError> 
     let registration: Registration =
         serde_json::from_slice(&bytes).map_err(|_| BackendDecisionError::InvalidControl)?;
     if serde_json::to_vec(&registration).map_err(|_| BackendDecisionError::InvalidControl)? != bytes
-        || registration.schema_version != BACKEND_DECISION_REGISTRATION_SCHEMA
-        || registration.genesis
-            != DecisionLifecycleLedger::expected_genesis_head(
-                registration
+        || match (
+            &registration.continuation,
+            registration.schema_version.as_str(),
+        ) {
+            (None, BACKEND_DECISION_REGISTRATION_SCHEMA) => {
+                registration.genesis
+                    != DecisionLifecycleLedger::expected_genesis_head(
+                        registration
+                            .settings
+                            .config(registration.authority_sha256)?,
+                        registration.genesis_epoch_sha256,
+                    )?
+            }
+            (Some(previous), BACKEND_DECISION_CONTINUATION_SCHEMA) => {
+                let _bounded = registration
                     .settings
-                    .config(registration.authority_sha256)?,
-                registration.genesis_epoch_sha256,
-            )?
+                    .config(registration.authority_sha256)?;
+                registration.genesis.sequence != 1
+                    || previous.generation == 0
+                    || previous.generation >= eew_core::MAX_DECISION_LIFECYCLE_JOURNALS
+            }
+            _ => true,
+        }
     {
         return Err(BackendDecisionError::InvalidControl);
     }
@@ -303,8 +322,27 @@ pub struct BackendDecisionSnapshot {
     ledger: DecisionLifecycleLedgerSnapshot,
     registration_sha256: ContentHash,
     acknowledged_head: DecisionLifecycleLedgerHead,
+    authority_sha256: ContentHash,
+    root: PathBuf,
+    registration: Registration,
+    predecessors: Vec<BackendDecisionSnapshot>,
 }
 impl BackendDecisionSnapshot {
+    pub fn verify_reference_content(
+        &self,
+        artifact_root: &Path,
+        limits: eew_core::DecisionReferenceContentLimits,
+    ) -> Result<eew_core::DecisionReferenceContentReport, eew_core::DecisionReferenceContentError>
+    {
+        let previous = self
+            .predecessors
+            .iter()
+            .map(|snapshot| &snapshot.ledger)
+            .collect::<Vec<_>>();
+        self.ledger
+            .verify_reference_content_with_predecessors(artifact_root, limits, &previous)
+    }
+
     #[must_use]
     pub fn ledger(&self) -> &DecisionLifecycleLedgerSnapshot {
         &self.ledger
@@ -322,28 +360,14 @@ impl BackendDecisionSnapshot {
         self.ledger.head() != self.acknowledged_head
     }
 }
-fn read_registered_snapshot(
-    root: &Path,
-    registration: &Registration,
-    required_head: Option<DecisionLifecycleLedgerHead>,
-) -> Result<BackendDecisionSnapshot, BackendDecisionError> {
-    let (store, heads) = read_anchors(root, registration, required_head)?;
-    let ledger = DecisionLifecycleLedger::read_snapshot(
-        root.join("ledger"),
-        registration
-            .settings
-            .config(registration.authority_sha256)?,
-        store.head,
-    )?;
+fn check_acknowledgements(
+    ledger: &DecisionLifecycleLedgerSnapshot,
+    heads: &[DecisionLifecycleLedgerHead],
+) -> Result<(), BackendDecisionError> {
     if !heads.iter().all(|head| ledger.contains_head(*head)) {
         return Err(BackendDecisionError::InvalidControl);
     }
-    store.check_retained()?;
-    Ok(BackendDecisionSnapshot {
-        ledger,
-        registration_sha256: store.registration_sha256,
-        acknowledged_head: store.head,
-    })
+    Ok(())
 }
 
 pub struct BackendDecision {
@@ -366,26 +390,36 @@ impl BackendDecision {
         registration_sha256: ContentHash,
         acknowledged_head: DecisionLifecycleLedgerHead,
     ) -> Result<BackendDecisionSnapshot, BackendDecisionError> {
-        let root = resolve_root(&root.into())?;
-        let registration = read_registration(&root)?;
-        if control_hash(
-            &serde_json::to_vec(&registration).map_err(DecisionLifecycleLedgerError::from)?,
-        ) != registration_sha256
-        {
-            return Err(BackendDecisionError::InvalidControl);
-        }
-        read_registered_snapshot(&root, &registration, Some(acknowledged_head))
+        Self::read_snapshot_with_predecessors(root, registration_sha256, acknowledged_head, &[])
     }
 
-    /// Blocking startup for a dedicated locally trusted root. Bootstrap identity
-    /// is used only for a new registration. Existing roots retain their namespace
-    /// and fixed limits/class; compatible producer identities may change.
+    /// Blocking initialization; call on a storage thread before attaching it.
+    /// Registration is retained before genesis. An interrupted registered
+    /// initialization may finish, but existing commits are never reinitialized.
     pub fn open_or_create(
         root: impl Into<PathBuf>,
         settings: BackendDecisionSettings,
         bootstrap_authority: ContentHash,
         clock_epoch: ContentHash,
         clock: Arc<dyn Clock>,
+    ) -> Result<Self, BackendDecisionError> {
+        Self::open_or_create_with_predecessors(
+            root,
+            settings,
+            bootstrap_authority,
+            clock_epoch,
+            clock,
+            &[],
+        )
+    }
+
+    pub fn open_or_create_with_predecessors(
+        root: impl Into<PathBuf>,
+        settings: BackendDecisionSettings,
+        bootstrap_authority: ContentHash,
+        clock_epoch: ContentHash,
+        clock: Arc<dyn Clock>,
+        predecessors: &[PathBuf],
     ) -> Result<Self, BackendDecisionError> {
         let mut root = root.into();
         let bootstrap_config = settings.config(bootstrap_authority)?;
@@ -399,6 +433,9 @@ impl BackendDecision {
             }
             registration
         } else {
+            if !predecessors.is_empty() {
+                return Err(DecisionLifecycleLedgerError::PredecessorRequired.into());
+            }
             let registration = Registration {
                 schema_version: BACKEND_DECISION_REGISTRATION_SCHEMA.to_owned(),
                 authority_sha256: bootstrap_authority,
@@ -408,6 +445,7 @@ impl BackendDecision {
                     bootstrap_config,
                     clock_epoch,
                 )?,
+                continuation: None,
             };
             fs::create_dir(&root)
                 .map_err(|source| storage_io("create decision control root", source))?;
@@ -420,28 +458,12 @@ impl BackendDecision {
             registration
         };
         let (mut store, _) = read_anchors(&root, &registration, None)?;
-        if !root
-            .join("ledger/commit-00000000000000000001.json")
-            .exists()
-        {
-            if !store.acknowledgements.is_empty() {
-                return Err(BackendDecisionError::InvalidControl);
-            }
-            let ledger = DecisionLifecycleLedger::finish_registered_creation(
-                root.join("ledger"),
-                registration
-                    .settings
-                    .config(registration.authority_sha256)?,
-                registration.genesis_epoch_sha256,
-                registration.genesis,
-            )?;
-            drop(ledger);
-        }
-        let snapshot = read_registered_snapshot(&root, &registration, None)?;
+        let (ancestors, snapshot) =
+            continuation::load_for_startup(&root, &registration, predecessors)?;
         let (ledger, _) = snapshot
-            .ledger
             .with_producer(settings.producer)
             .into_writer(clock_epoch, clock.as_ref())?;
+        drop(ancestors);
         let head = ledger.head().ok_or(BackendDecisionError::InvalidControl)?;
         store.acknowledge(head)?;
         let owner = ledger.owner().clone();
@@ -466,6 +488,7 @@ impl BackendDecision {
             lease_clock_faulted: false,
         })
     }
+
     #[must_use]
     pub fn settings(&self) -> &BackendDecisionSettings {
         &self.settings

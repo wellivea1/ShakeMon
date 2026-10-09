@@ -17,14 +17,13 @@ pub(super) fn run(
         sequence: source.acknowledged_sequence,
         commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
     };
-    let snapshot = BackendDecision::read_snapshot(
+    let snapshot = BackendDecision::read_snapshot_with_predecessors(
         &source.root,
         ContentHash::from_hex(&source.registration_sha256)?,
         anchor,
+        &source.predecessor_root,
     )?;
-    let report = snapshot
-        .ledger()
-        .verify_reference_content(artifact_root, limits)?;
+    let report = snapshot.verify_reference_content(artifact_root, limits)?;
     let verified = report.all_content_digests_match;
     let matched = report
         .references
@@ -32,7 +31,7 @@ pub(super) fn run(
         .filter(|row| row.status == eew_core::DecisionReferenceContentStatus::Matched)
         .count();
     let output = serde_json::json!({
-        "schema_version": "eewctl.decision-content-verification/1",
+        "schema_version": if snapshot.ledger().generation() > 0 { "eewctl.decision-content-verification/2" } else { "eewctl.decision-content-verification/1" },
         "release_stage": RELEASE_STAGE_ID,
         "status": if verified {"all_declared_content_bytes_match"} else {"content_verification_incomplete"},
         "registration_sha256": snapshot.registration_sha256(),
