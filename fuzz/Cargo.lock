@@ -220,6 +220,7 @@ dependencies = [
  "eew-domain",
  "eew-products",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
