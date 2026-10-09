@@ -41,7 +41,9 @@ use eew_ingest::{
     AdmittedStationXmlSnapshot, MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance,
     admit_stationxml,
 };
-use eew_station::{FrameResetReason, StationError, StationProcessor, StationProcessorConfig};
+use eew_station::{
+    FrameOutcome, FrameResetReason, StationError, StationProcessor, StationProcessorConfig,
+};
 use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
 
 const NETWORK: &str = "XF";
@@ -1832,6 +1834,146 @@ fn failed_rate_readmission_preserves_the_previous_pending_state() -> Result<(), 
 }
 
 #[test]
+fn later_waveform_input_preserves_complete_emitted_candidates_and_picks()
+-> Result<(), Box<dyn Error>> {
+    let metadata = snapshot(STATION)?;
+    let whole = waveform(3_000, WARMUP_SAMPLES);
+    let short = whole.clone().map(|mut values| {
+        values.truncate(2_200);
+        values
+    });
+    let config = pipeline_config()?
+        .with_response_correction_profile(ResponseCorrectionProfile::CompensatedAnchorV5);
+    let prefix = frames_for_config(
+        &Archive::new()?,
+        &[(&metadata, STATION)],
+        &short,
+        100,
+        config,
+    )?;
+    let extended = frames_for_config(
+        &Archive::new()?,
+        &[(&metadata, STATION)],
+        &whole,
+        100,
+        config,
+    )?;
+    assert!(extended.len() > prefix.len());
+    let good = manual_clock()?;
+    let mut prefix_processor = processor()?;
+    let mut extended_processor = processor()?;
+    let mut candidate_count = 0;
+    let mut pick_count = 0;
+    for (short_frame, long_frame) in prefix.iter().zip(&extended) {
+        let expected = prefix_processor.observe(short_frame, &good)?;
+        let actual = extended_processor.observe(long_frame, &good)?;
+        candidate_count += expected.candidates().len();
+        pick_count += expected.picks().len();
+        assert!(expected.candidates().iter().all(|candidate| {
+            candidate
+                .lineage
+                .pipeline_identity
+                .contains("causal-sensitivity-anchored-pz-correction/5")
+        }));
+        assert_eq!(
+            actual, expected,
+            "later source input changed an emitted product"
+        );
+    }
+    assert!(
+        candidate_count > 0 && pick_count > 0,
+        "prefix must emit actual classical products"
+    );
+    assert_eq!(
+        prefix_processor.statistics(),
+        extended_processor.statistics()
+    );
+    for frame in &extended[prefix.len()..] {
+        extended_processor.observe(frame, &good)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn station_reordering_preserves_complete_products_and_pending_state() -> Result<(), Box<dyn Error>>
+{
+    let first = snapshot(STATION)?;
+    let second = snapshot("ADP02")?;
+    let produced = frames_for_config(
+        &Archive::new()?,
+        &[(&first, STATION), (&second, "ADP02")],
+        &waveform(3_000, WARMUP_SAMPLES),
+        100,
+        pipeline_config()?
+            .with_response_correction_profile(ResponseCorrectionProfile::CompensatedAnchorV5),
+    )?;
+    let good = manual_clock()?;
+    let collect = |order: Vec<&DetectorInputFrame>| -> Result<Vec<FrameOutcome>, Box<dyn Error>> {
+        let mut processor = processor()?;
+        Ok(order
+            .into_iter()
+            .map(|frame| processor.observe(frame, &good))
+            .collect::<Result<_, _>>()?)
+    };
+    for station in [STATION, "ADP02"] {
+        let own = produced
+            .iter()
+            .filter(|frame| frame.component_window().summary().group.station() == station)
+            .collect::<Vec<_>>();
+        let isolated = collect(own)?;
+        assert!(
+            isolated
+                .iter()
+                .flat_map(FrameOutcome::candidates)
+                .all(|candidate| candidate
+                    .lineage
+                    .pipeline_identity
+                    .contains("causal-sensitivity-anchored-pz-correction/5"))
+        );
+        assert!(
+            isolated
+                .iter()
+                .any(|outcome| !outcome.candidates().is_empty())
+        );
+        assert!(isolated.iter().any(|outcome| !outcome.picks().is_empty()));
+        let mut expected_statistics = None;
+        for other_first in [false, true] {
+            let mut ordered = produced.iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|frame| {
+                let wanted = frame.component_window().summary().group.station() == station;
+                (
+                    frame
+                        .component_window()
+                        .summary()
+                        .window_timing_basis
+                        .window_index,
+                    wanted == other_first,
+                )
+            });
+            let mut processor = processor()?;
+            let mut observed = Vec::new();
+            for frame in ordered {
+                let outcome = processor.observe(frame, &good)?;
+                if frame.component_window().summary().group.station() == station {
+                    observed.push(outcome);
+                }
+            }
+            assert_eq!(
+                observed, isolated,
+                "station {station} changed under reordered neighbors"
+            );
+            let statistics = processor.statistics();
+            if let Some(expected) = &expected_statistics {
+                assert_eq!(&statistics, expected);
+            } else {
+                expected_statistics = Some(statistics);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn legal_packetizations_of_one_signal_produce_the_same_picks() -> Result<(), Box<dyn Error>> {
     // Section 8.3's packetization property, at the seam rather than inside the
     // waveform chain. The chain already proves the *frames* are invariant; what
@@ -1842,35 +1984,94 @@ fn legal_packetizations_of_one_signal_produce_the_same_picks() -> Result<(), Box
     let metadata = snapshot(STATION)?;
     let traces = waveform(3_000, WARMUP_SAMPLES);
 
-    let mut runs = Vec::new();
-    for window_samples in [50_usize, 100, 250] {
-        // A fresh archive per run. The capture writer files records by
-        // provider, endpoint and ordinal, and every run restarts its ordinals
-        // -- so sharing one archive asks it to store two different payloads
-        // under one identity, which it refuses. Correctly.
-        let archive = Archive::new()?;
-        let produced = frames(&archive, &metadata, &traces, window_samples)?;
-        let mut processor = processor()?;
-        let clock = manual_clock()?;
-        let mut onsets = Vec::new();
-        for frame in &produced {
-            for pick in processor.observe(frame, &clock)?.picks() {
-                onsets.push((pick.family, pick.onset_utc, pick.polarity));
+    for (profile, expected_identity) in [
+        (
+            ResponseCorrectionProfile::LegacyV3,
+            "causal-sensitivity-anchored-pz-correction/3",
+        ),
+        (
+            ResponseCorrectionProfile::CompensatedAnchorV5,
+            "causal-sensitivity-anchored-pz-correction/5",
+        ),
+    ] {
+        let mut runs = Vec::new();
+        for window_samples in [50_usize, 100, 250] {
+            // A fresh archive per run. The capture writer files records by
+            // provider, endpoint and ordinal, and every run restarts its ordinals
+            // -- so sharing one archive asks it to store two different payloads
+            // under one identity, which it refuses. Correctly.
+            let archive = Archive::new()?;
+            let produced = frames_for_config(
+                &archive,
+                &[(&metadata, STATION)],
+                &traces,
+                window_samples,
+                pipeline_config()?.with_response_correction_profile(profile),
+            )?;
+            let mut processor = processor()?;
+            let clock = manual_clock()?;
+            let mut onsets = Vec::new();
+            let mut candidates = Vec::new();
+            for frame in &produced {
+                let outcome = processor.observe(frame, &clock)?;
+                for candidate in outcome.candidates() {
+                    candidate.validate()?;
+                    assert!(
+                        candidate
+                            .lineage
+                            .pipeline_identity
+                            .contains(expected_identity)
+                    );
+                    let mut scientific = serde_json::to_value(candidate)?;
+                    // Packet sizes change capture records and upstream receipt/compute
+                    // boundaries. Retain those on actual products and validate timing;
+                    // exclude only these transport clocks and raw capture reference
+                    // from the scientific packetization comparison.
+                    for key in [
+                        "created_at_utc",
+                        "created_at_monotonic",
+                        "latency",
+                        "timing",
+                    ] {
+                        scientific
+                            .as_object_mut()
+                            .ok_or("candidate is not an object")?
+                            .remove(key)
+                            .ok_or("missing candidate clock field")?;
+                    }
+                    scientific["lineage"]["source_reference"] = serde_json::Value::Null;
+                    candidates.push(serde_json::to_string(&scientific)?);
+                }
+                for pick in outcome.picks() {
+                    pick.validate()?;
+                    let mut scientific = serde_json::to_value(pick)?;
+                    scientific
+                        .as_object_mut()
+                        .ok_or("pick is not an object")?
+                        .remove("timing")
+                        .ok_or("missing pick timing field")?;
+                    onsets.push(serde_json::to_string(&scientific)?);
+                }
             }
+            assert!(
+                !onsets.is_empty(),
+                "packetization of {window_samples} produced no pick"
+            );
+            assert!(!candidates.is_empty(), "packetization must emit candidates");
+            runs.push((window_samples, candidates, onsets));
         }
-        assert!(
-            !onsets.is_empty(),
-            "packetization of {window_samples} produced no pick"
-        );
-        runs.push((window_samples, onsets));
-    }
 
-    let (first_size, first) = runs.first().ok_or("no runs")?;
-    for (size, onsets) in runs.iter().skip(1) {
-        assert_eq!(
-            onsets, first,
-            "packetization {size} disagreed with {first_size} about the picks"
-        );
+        let (first_size, first_candidates, first) = runs.first().ok_or("no runs")?;
+        for (size, candidates, onsets) in runs.iter().skip(1) {
+            assert_eq!(
+                candidates, first_candidates,
+                "packetization {size} changed scientific candidate fields"
+            );
+            assert_eq!(
+                onsets, first,
+                "packetization {size} disagreed with {first_size} about the picks"
+            );
+        }
     }
     Ok(())
 }
