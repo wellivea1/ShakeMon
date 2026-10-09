@@ -87,18 +87,31 @@ fn uses_compact_bases(configuration: &EventRichConfiguration) -> bool {
 }
 
 pub(super) fn export(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
-    export_impl(arguments, false)
+    export_impl(arguments, ExportMode::Values)
 }
 
 pub(super) fn export_with_station_check(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
-    export_impl(arguments, true)
+    export_impl(arguments, ExportMode::InputCheck)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ExportMode {
+    Values,
+    InputCheck,
+    Products,
+}
+
+pub(super) fn export_station_products(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    export_impl(arguments, ExportMode::Products)
 }
 
 fn export_impl(
     arguments: impl Iterator<Item = String>,
-    check_station_input: bool,
+    mode: ExportMode,
 ) -> Result<(), Box<dyn Error>> {
     let fields = arguments.collect::<Vec<_>>();
     if !(7..=8).contains(&fields.len()) {
@@ -121,6 +134,11 @@ fn export_impl(
     }
     let (configuration, configuration_sha256) =
         load_physical_development_configuration(&PathBuf::from(&fields[2]), &fields[3])?;
+    if mode == ExportMode::Products && identities(&configuration) != CONFIGURATION_IDENTITIES_V5 {
+        return Err(
+            "physical station products require explicit development configuration /5".into(),
+        );
+    }
     let selected_run = if let Some(run_id) = fields.get(7) {
         configuration
             .required_runs
@@ -160,12 +178,19 @@ fn export_impl(
     let mut export = Values::default();
     let mut intervals = Vec::new();
     let mut station_checks = Vec::new();
+    let mut station_products = Vec::new();
     for interval in &configuration.intervals {
         let execution = execute_interval(&context, interval, &mut registrations)?;
-        if check_station_input {
+        if mode == ExportMode::InputCheck {
             station_checks.push(super::physical_station_input::check(
                 &execution.frames,
                 &interval.interval_id,
+            )?);
+        }
+        if mode == ExportMode::Products {
+            station_products.push(super::physical_station_products::census(
+                &execution.frames,
+                interval,
             )?);
         }
         let first_frame = export.frames.len();
@@ -208,7 +233,7 @@ fn export_impl(
         );
     }
     canonicalize_archive_sha256_fields(&mut result)?;
-    if check_station_input {
+    if mode == ExportMode::InputCheck {
         result = json!({
             "schema_version":"eew.physical-station-input-development-check/1",
             "physical_export":result,"station_input_checks":station_checks,
@@ -217,6 +242,17 @@ fn export_impl(
             "development_only":true,"pass":true,"human_review":false,
             "network_access":false,"protected_access":false,"warning_capability":false,
             "scientific_qualification":false
+        });
+    }
+    if mode == ExportMode::Products {
+        result = json!({
+            "schema_version":"eew.physical-station-products-development/1",
+            "physical_export":result,"station_product_census":station_products,
+            "development_only":true,"registered_experiment_run":false,
+            "network_access":false,"protected_access":false,"human_review":false,
+            "detector_threshold_tuning":false,"detector_or_picker_selection":false,
+            "scientific_qualification":false,"warning_capability":false,
+            "public_redistribution_authorized":false
         });
     }
     let mut bytes = serde_json::to_vec(&result)?;

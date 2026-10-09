@@ -17,6 +17,8 @@ mod observed_profile_qualified_reference;
 mod physical_development;
 #[path = "event_rich/physical_station_input.rs"]
 mod physical_station_input;
+#[path = "event_rich/physical_station_products.rs"]
+mod physical_station_products;
 #[path = "event_rich/public_typed_fixture.rs"]
 mod public_typed_fixture;
 #[path = "event_rich/qualified_admitted_reference.rs"]
@@ -198,6 +200,12 @@ pub(super) fn export_physical_development(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     physical_development::export(arguments)
+}
+
+pub(super) fn export_physical_station_products(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    physical_development::export_station_products(arguments)
 }
 
 pub(super) fn check_physical_station_input(
@@ -2646,7 +2654,7 @@ mod tests {
     fn check_physical_development_export(
         identity: (&str, &str, &str),
     ) -> Result<(), Box<dyn Error>> {
-        check_physical_development_export_mode(identity, false)
+        check_physical_development_export_mode(identity, PhysicalExportTestMode::Values)
     }
 
     #[test]
@@ -2654,19 +2662,37 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         check_physical_development_export_mode(
             physical_development::CONFIGURATION_IDENTITIES_V5,
-            true,
+            PhysicalExportTestMode::InputCheck,
         )
+    }
+
+    #[test]
+    fn physical_station_products_preserve_export_products_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V5,
+            PhysicalExportTestMode::Products,
+        )
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum PhysicalExportTestMode {
+        Values,
+        InputCheck,
+        Products,
     }
 
     fn check_physical_development_export_mode(
         identity: (&str, &str, &str),
-        check_station: bool,
+        mode: PhysicalExportTestMode,
     ) -> Result<(), Box<dyn Error>> {
-        let run_export = |arguments: std::vec::IntoIter<String>| {
-            if check_station {
+        let run_export = |arguments: std::vec::IntoIter<String>| match mode {
+            PhysicalExportTestMode::Values => physical_development::export(arguments),
+            PhysicalExportTestMode::InputCheck => {
                 physical_development::export_with_station_check(arguments)
-            } else {
-                physical_development::export(arguments)
+            }
+            PhysicalExportTestMode::Products => {
+                physical_development::export_station_products(arguments)
             }
         };
         {
@@ -2709,7 +2735,7 @@ mod tests {
             run_export(arguments.clone().into_iter())?;
             let bytes = fs::read(&output)?;
             let mut result: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if check_station {
+            if mode == PhysicalExportTestMode::InputCheck {
                 assert_eq!(
                     result["schema_version"],
                     "eew.physical-station-input-development-check/1"
@@ -2738,6 +2764,45 @@ mod tests {
                 assert_eq!(checks[0]["statistics"]["candidates"], 0);
                 assert_eq!(checks[0]["statistics"]["picks"], 0);
                 result = result["physical_export"].take();
+            }
+            if mode == PhysicalExportTestMode::Products {
+                check_physical_station_product_result(&result)?;
+                result = result["physical_export"].take();
+                let mut baseline_arguments = arguments.clone();
+                baseline_arguments[6] = fixture
+                    ._directory
+                    .path()
+                    .join("values-baseline.json")
+                    .display()
+                    .to_string();
+                physical_development::export(baseline_arguments.into_iter())?;
+                let baseline: serde_json::Value = serde_json::from_slice(&fs::read(
+                    fixture._directory.path().join("values-baseline.json"),
+                )?)?;
+                assert_eq!(result, baseline);
+                let mut unsupported = configuration.clone();
+                let previous = physical_development::CONFIGURATION_IDENTITIES_V4;
+                unsupported.schema_version = previous.0.to_owned();
+                unsupported.runner_identity = previous.1.to_owned();
+                unsupported.result_schema = previous.2.to_owned();
+                let unsupported_bytes = serde_json::to_vec(&unsupported)?;
+                fs::write(&fixture.configuration_path, &unsupported_bytes)?;
+                let mut unsupported_arguments = arguments.clone();
+                unsupported_arguments[3] = sha256_hex(&unsupported_bytes);
+                unsupported_arguments[6] = fixture
+                    ._directory
+                    .path()
+                    .join("unsupported.json")
+                    .display()
+                    .to_string();
+                assert!(
+                    run_export(unsupported_arguments.into_iter())
+                        .unwrap_err()
+                        .to_string()
+                        .contains("configuration /5")
+                );
+                assert!(!fixture._directory.path().join("unsupported.json").exists());
+                fs::write(&fixture.configuration_path, &configuration_bytes)?;
             }
             assert_eq!(result["schema_version"], identity.2);
             if physical_development::uses_admitted_continuity(&configuration) {
@@ -2827,6 +2892,124 @@ mod tests {
             );
             assert_eq!(fs::read(&output)?, bytes);
         }
+        Ok(())
+    }
+
+    fn check_physical_station_product_result(
+        result: &serde_json::Value,
+    ) -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            result["schema_version"],
+            "eew.physical-station-products-development/1"
+        );
+        for flag in [
+            "network_access",
+            "protected_access",
+            "human_review",
+            "detector_threshold_tuning",
+            "detector_or_picker_selection",
+            "scientific_qualification",
+            "warning_capability",
+            "public_redistribution_authorized",
+        ] {
+            assert_eq!(result[flag], false);
+        }
+        let census = result["station_product_census"]
+            .as_array()
+            .ok_or("missing census")?;
+        assert_eq!(census.len(), 1);
+        let census = &census[0];
+        assert_eq!(
+            census["consumer_identity"],
+            eew_station::STATION_PROCESSOR_IDENTITY
+        );
+        assert_eq!(census["declined_pick_reasons_available"], false);
+        assert_eq!(
+            census["method_noise_learning_and_warmup_ranges_available"],
+            false
+        );
+        let methods = census["methods"].as_array().ok_or("missing methods")?;
+        assert_eq!(methods.len(), 2);
+        let producer_frames = result["physical_export"]["frames"]
+            .as_array()
+            .ok_or("missing producer frames")?;
+        let mut total_candidates = 0;
+        for method in methods {
+            let configurations = method["factory_configurations_by_canonical_rate"]
+                .as_object()
+                .ok_or("missing configurations")?;
+            assert_eq!(configurations.len(), 1);
+            let config = configurations.get("50").ok_or("missing canonical rate")?;
+            let rows = method["frames"]
+                .as_array()
+                .ok_or("missing station frames")?;
+            assert_eq!(rows.len(), producer_frames.len());
+            let mut candidates = std::collections::BTreeSet::new();
+            let mut picks = 0_u64;
+            let mut offered = 0_u64;
+            let mut declined = 0_u64;
+            for (ordinal, row) in rows.iter().enumerate() {
+                assert_eq!(row["interval_frame_ordinal"], ordinal);
+                offered += row["valid_values_offered"]
+                    .as_u64()
+                    .ok_or("missing offered count")?;
+                declined += row["declined_picks"]
+                    .as_u64()
+                    .ok_or("missing decline count")?;
+                for candidate in row["candidates"].as_array().ok_or("missing candidates")? {
+                    assert_eq!(candidate["review_status"], "unreviewed");
+                    let product = &candidate["product"];
+                    assert_eq!(
+                        product["detector"]["configuration_sha256"],
+                        config["station_configuration_sha256"]
+                    );
+                    assert_eq!(product["detector"]["detector"], config["detector"]);
+                    assert_eq!(
+                        product["detector"]["detector_version"],
+                        config["detector_version"]
+                    );
+                    assert_eq!(product["lineage"]["sample_rate_hz"], 50.0);
+                    assert!(
+                        candidates.insert(
+                            product["candidate_id"]
+                                .as_str()
+                                .ok_or("missing candidate identity")?
+                                .to_owned()
+                        )
+                    );
+                }
+                for pick in row["picks"].as_array().ok_or("missing picks")? {
+                    assert_eq!(pick["review_status"], "unreviewed");
+                    let product = &pick["product"];
+                    assert!(
+                        candidates.contains(
+                            product["candidate_id"]
+                                .as_str()
+                                .ok_or("missing pick owner")?
+                        )
+                    );
+                    assert_eq!(product["confidence"]["score"], 0.0);
+                    assert_eq!(
+                        product["confidence"]["calibration_version"],
+                        serde_json::Value::Null
+                    );
+                    assert_eq!(product["experimental"], true);
+                    assert_eq!(product["warning_capability"], false);
+                    picks += 1;
+                }
+            }
+            assert!(offered > 0);
+            assert_eq!(method["statistics"]["frames_observed"], rows.len());
+            assert_eq!(method["statistics"]["samples_observed"], offered);
+            assert_eq!(method["statistics"]["candidates"], candidates.len());
+            assert_eq!(method["statistics"]["picks"], picks);
+            assert_eq!(method["statistics"]["declined_picks"], declined);
+            total_candidates += candidates.len();
+        }
+        assert!(
+            total_candidates > 0,
+            "the complete-product check must emit candidates"
+        );
         Ok(())
     }
 
