@@ -55,20 +55,30 @@ network run synthetic or bypass a production activation check.
 
 - Choose the smallest usable change that advances the requested capability.
   Reuse existing adapters, schemas, fixtures, and reference tools.
-- Keep dependency order for consuming scientific results. A blocked scientific
-  promotion does not block unrelated integration or development diagnosis.
-- Run focused checks while editing. Run the configured full aggregate once per
-  integrated code merge candidate, then repeat only for relevant changes or
-  failures. Documentation-only changes need link, consistency, and diff checks.
+- Promotion follows scientific dependency order. Development integration may
+  consume explicitly labelled authored, external-reference, or unselected inputs;
+  no performance claim may rely on an unvalidated upstream result.
+- Run focused tests and relevant Clippy checks for touched packages and consumers
+  while editing. Run the full aggregate at an integrated feature/milestone exit,
+  before PR readiness, merge or release, and after relevant cross-cutting changes.
+  A draft increment does not require another aggregate. Repeat only for relevant
+  changes or failures. Documentation needs link, consistency, and diff checks.
 - cargo xtask completion-status assesses the whole roadmap. Its incomplete
   exit status is expected during development and does not fail a completed task.
 - Add a regression for a consequential defect. Do not create a verifier,
   schema, sanitizer campaign, or generic framework without a concrete gap.
+- Add an intermediate schema, identity wrapper or CLI only for a real consumer.
+  Prefer existing product provenance and original config/model byte identities;
+  every released format carries a continuing reader obligation.
+- Extend lifecycle, ledger, audit, host or registration machinery only for a
+  demonstrated defect or a consuming feature. Keep existing readers and controls.
 - Use an ADR only for a durable decision with material alternatives. Routine
   fixes, retries, output encoding, and debug storage choices need no ADR.
-- Record ordinary changes in the commit/PR. Update STATUS once per task and
-  affected completion rows when their state or remaining work changes. Create
-  one report for a material scientific gate; link it instead of copying history.
+- Record ordinary increments in commits. Batch publication around coherent
+  feature milestones. Update STATUS at delivery/milestone or when a blocker
+  changes; update completion rows when state, evidence or remaining work changes
+  materially. Keep GOAL_PROMPT stable, with no cursor or chronology. Create one
+  report for a material scientific evaluation; routine work needs no report.
 - Preserve pre-existing work. Commit only coherent changes belonging to this
   task; do not force unrelated pending code into a documentation commit.
 - Maintain already authorized capture and integrity monitoring without expanding
