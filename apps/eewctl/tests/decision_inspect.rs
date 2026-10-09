@@ -10,6 +10,7 @@ use eew_domain::{
     UtcTimestamp,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     fs,
@@ -35,12 +36,35 @@ impl Fixture {
     }
 }
 async fn full_fixture() -> Result<Fixture, Box<dyn Error>> {
+    full_fixture_with_content(false).await
+}
+fn content_bytes(value: u8) -> Vec<u8> {
+    format!("decision-content-fixture-{value}").into_bytes()
+}
+fn reference_digest(value: u8, content: bool) -> ContentHash {
+    if content {
+        ContentHash::from_bytes(Sha256::digest(content_bytes(value)).into())
+    } else {
+        digest(value)
+    }
+}
+async fn full_fixture_with_content(content: bool) -> Result<Fixture, Box<dyn Error>> {
     let temp = TempDir::new()?;
+    if content {
+        let artifacts = temp.path().join("artifacts");
+        fs::create_dir(&artifacts)?;
+        for value in [3, 4, 5, 6, 8, 9] {
+            fs::write(
+                artifacts.join(format!("{}.bin", reference_digest(value, true).to_hex())),
+                content_bytes(value),
+            )?;
+        }
+    }
     let settings = BackendDecisionSettings {
         evidence_class: EvidenceClass::SyntheticFaultInjection,
         producer: DecisionLifecycleProducer {
-            software_sha256: digest(3),
-            configuration_sha256: digest(4),
+            software_sha256: reference_digest(3, content),
+            configuration_sha256: reference_digest(4, content),
         },
         max_decisions: 4,
         max_targets: 4,
@@ -64,14 +88,14 @@ async fn full_fixture() -> Result<Fixture, Box<dyn Error>> {
     let registration = manager.registration_sha256();
     manager.submit(DecisionLifecycleCommand::Issue(DecisionDraft {
         basis: DecisionBasis {
-            policy_sha256: digest(5),
-            evaluation_sha256: digest(6),
+            policy_sha256: reference_digest(5, content),
+            evaluation_sha256: reference_digest(6, content),
             policy_class: DecisionPolicyClass::Human,
             targets: vec![DecisionTargetRef {
-                identity_sha256: digest(7),
-                snapshot_sha256: digest(8),
+                identity_sha256: reference_digest(7, content),
+                snapshot_sha256: reference_digest(8, content),
             }],
-            evidence_refs: vec![digest(9)],
+            evidence_refs: vec![reference_digest(9, content)],
             event_refs: vec![],
         },
         level: 1,
@@ -96,6 +120,195 @@ async fn full_fixture() -> Result<Fixture, Box<dyn Error>> {
     })
 }
 type RetainedFiles = Vec<(PathBuf, Vec<u8>)>;
+fn verify_content(
+    fixture: &Fixture,
+    anchor: DecisionLifecycleLedgerHead,
+    json: bool,
+    extra: &[&str],
+) -> Result<Output, Box<dyn Error>> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eewctl"));
+    command
+        .current_dir(fixture.temp.path())
+        .stdin(Stdio::null())
+        .args([
+            "--config",
+            "missing.toml",
+            "decision",
+            "verify-content",
+            "--root",
+        ])
+        .arg(fixture.root())
+        .args([
+            "--registration-sha256",
+            &fixture.registration.to_hex(),
+            "--acknowledged-sequence",
+            &anchor.sequence.to_string(),
+            "--acknowledged-commit-sha256",
+            &anchor.commit_sha256.to_hex(),
+            "--artifact-root",
+        ])
+        .arg(fixture.temp.path().join("artifacts"))
+        .args(extra);
+    if json {
+        command.arg("--json");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    Ok(command.output()?)
+}
+
+#[tokio::test]
+async fn content_cli_matches_all_declared_bytes_and_retains_unqualified_logical_identity()
+-> Result<(), Box<dyn Error>> {
+    let fixture = full_fixture_with_content(true).await?;
+    let original = retained(&fixture.root())?;
+    let output = verify_content(&fixture, fixture.head, true, &[])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        result["schema_version"],
+        "eewctl.decision-content-verification/1"
+    );
+    assert_eq!(result["status"], "all_declared_content_bytes_match");
+    assert_eq!(
+        result["reference_content"]["all_content_digests_match"],
+        true
+    );
+    assert_eq!(
+        result["reference_content"]["references"]
+            .as_array()
+            .ok_or("references")?
+            .len(),
+        6
+    );
+    assert_eq!(
+        result["reference_content"]["unverified_target_identities"],
+        serde_json::to_value(vec![reference_digest(7, true)])?
+    );
+    assert_eq!(
+        result["acknowledged_head"],
+        serde_json::to_value(fixture.head)?
+    );
+    for flag in [
+        "reference_custody_verified",
+        "policy_validity_verified",
+        "clock_recovery_applied",
+        "current_leases_evaluated",
+        "scientific_policy_available",
+        "warning_capability",
+        "protective_action_capability",
+    ] {
+        assert_eq!(result[flag], false, "{flag}");
+    }
+    assert_eq!(result["read_only"], true);
+    assert!(
+        !String::from_utf8_lossy(&output.stdout)
+            .contains(&fixture.temp.path().display().to_string())
+    );
+    assert_eq!(retained(&fixture.root())?, original);
+    let text = verify_content(&fixture, fixture.head, false, &[])?;
+    assert!(text.status.success());
+    assert!(String::from_utf8_lossy(&text.stdout).contains("6/6 declared artifact digests match"));
+    let bad_limits = verify_content(
+        &fixture,
+        fixture.head,
+        true,
+        &["--max-unique-references", "0"],
+    )?;
+    assert!(!bad_limits.status.success() && bad_limits.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bad_limits.stderr)?["status"],
+        "error"
+    );
+    assert_eq!(retained(&fixture.root())?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn content_cli_reports_each_missing_or_mismatched_artifact_and_fails()
+-> Result<(), Box<dyn Error>> {
+    let fixture = full_fixture_with_content(true).await?;
+    let artifacts = fixture.temp.path().join("artifacts");
+    fs::write(
+        artifacts.join(format!("{}.bin", reference_digest(5, true).to_hex())),
+        b"tampered policy",
+    )?;
+    fs::remove_file(artifacts.join(format!("{}.bin", reference_digest(6, true).to_hex())))?;
+    let original = retained(&fixture.root())?;
+    let output = verify_content(&fixture, fixture.head, true, &[])?;
+    assert!(!output.status.success());
+    assert!(output.stderr.is_empty());
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["status"], "content_verification_incomplete");
+    let references = result["reference_content"]["references"]
+        .as_array()
+        .ok_or("references")?;
+    assert_eq!(references.len(), 6);
+    for (value, status) in [(5, "hash_mismatch"), (6, "missing")] {
+        let expected = serde_json::to_value(reference_digest(value, true))?;
+        assert_eq!(
+            references
+                .iter()
+                .find(|row| row["sha256"] == expected)
+                .ok_or("record")?["status"],
+            status
+        );
+    }
+    assert_eq!(
+        result["reference_content"]["all_content_digests_match"],
+        false
+    );
+    assert_eq!(retained(&fixture.root())?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn content_cli_checks_verified_tail_without_acknowledgement_or_adoption()
+-> Result<(), Box<dyn Error>> {
+    let fixture = full_fixture_with_content(true).await?;
+    fs::remove_file(fixture.root().join("ack-0002.json"))?;
+    let original = retained(&fixture.root())?;
+    let output = verify_content(&fixture, fixture.before, true, &[])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["has_unacknowledged_tail"], true);
+    assert_eq!(
+        result["acknowledged_head"],
+        serde_json::to_value(fixture.before)?
+    );
+    assert_eq!(result["verified_head"], serde_json::to_value(fixture.head)?);
+    assert_eq!(
+        result["reference_content"]["all_content_digests_match"],
+        true
+    );
+    assert!(
+        result["reference_content"]["scope"]
+            .as_str()
+            .ok_or("scope")?
+            .contains("verified_tail")
+    );
+    assert_eq!(retained(&fixture.root())?, original);
+    let corrupt_anchor = DecisionLifecycleLedgerHead {
+        commit_sha256: digest(99),
+        ..fixture.before
+    };
+    let failed = verify_content(&fixture, corrupt_anchor, true, &[])?;
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert_eq!(retained(&fixture.root())?, original);
+    Ok(())
+}
+
 fn retained(root: &Path) -> Result<RetainedFiles, Box<dyn Error>> {
     let mut files = Vec::new();
     for directory in [root.to_owned(), root.join("ledger")] {

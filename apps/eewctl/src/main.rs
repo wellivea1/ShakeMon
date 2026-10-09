@@ -52,6 +52,8 @@ const FIXTURE_BYTES: &[u8] = include_bytes!("../../../tests/fixtures/synthetic-t
 const FIXTURE_UTC_NANOS: i64 = 1_800_000_000_000_000_000;
 const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
 
+mod decision_content;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "eewctl",
@@ -141,6 +143,24 @@ enum DecisionCommand {
     Inspect {
         #[command(flatten)]
         source: DecisionSource,
+    },
+    /// Verify declared raw-SHA-256 artifact bytes for all retained decision history.
+    VerifyContent {
+        #[command(flatten)]
+        source: DecisionSource,
+        /// Existing local directory of <lowercase SHA256>.bin artifact files.
+        #[arg(long)]
+        artifact_root: PathBuf,
+        /// Bound distinct content hashes plus logical target/event references.
+        #[arg(long, default_value_t = 16384)]
+        max_unique_references: usize,
+        #[arg(long, default_value_t = 134217728)]
+        max_object_bytes: u64,
+        #[arg(long, default_value_t = 536870912)]
+        max_total_content_bytes: u64,
+        /// Cooperative local-read deadline; does not cancel blocking filesystem I/O.
+        #[arg(long, default_value_t = 60000)]
+        deadline_millis: u64,
     },
 }
 #[derive(Debug, clap::Args)]
@@ -621,6 +641,27 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
+        Command::Decision {
+            command:
+                DecisionCommand::VerifyContent {
+                    source,
+                    artifact_root,
+                    max_unique_references,
+                    max_object_bytes,
+                    max_total_content_bytes,
+                    deadline_millis,
+                },
+        } => decision_content::run(
+            cli.json,
+            source,
+            artifact_root,
+            eew_core::DecisionReferenceContentLimits::new(
+                *max_unique_references,
+                *max_object_bytes,
+                *max_total_content_bytes,
+                *deadline_millis,
+            )?,
+        ),
         Command::Decision {
             command: DecisionCommand::Inspect { source },
         } => {

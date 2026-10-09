@@ -174,6 +174,33 @@ anchors protect the prefix they identify; retain newer acknowledged anchors
 separately when stronger rollback detection is needed. Hashes are integrity
 anchors, not signatures. Windows directory/power-loss qualification remains open.
 
+To check the bytes behind recorded references, use the separate read-only command:
+
+~~~text
+cargo run -p eewctl -- decision verify-content --root PRIVATE_ROOT --registration-sha256 RETAINED_REGISTRATION_SHA256 --acknowledged-sequence RETAINED_SEQUENCE --acknowledged-commit-sha256 RETAINED_COMMIT_SHA256 --artifact-root LOCAL_ARTIFACT_ROOT --json
+~~~
+
+The caller declares a raw SHA-256 content profile: the existing artifact directory
+contains files named `<lowercase SHA256>.bin`, whose exact bytes have that digest.
+The command verifies software/configuration, policy/evaluation, target snapshot
+and evidence hashes across every retained replay-verified commit, including
+pruned decisions, earlier producers and any verified unacknowledged tail. It
+never acknowledges that tail. Logical target identities and event revisions
+remain explicitly unverified. Files are read without rewriting or acquisition.
+Byte matches establish neither custody nor schema, scientific or policy validity.
+
+Defaults bound distinct content/target/event references to 16,384, each artifact
+to 128 MiB and total artifact bytes read to 512 MiB. `--max-unique-references`,
+`--max-object-bytes`, `--max-total-content-bytes` and `--deadline-millis` adjust
+those bounds within supported limits. The default 60-second cooperative deadline
+is checked between local reads; it cannot cancel a blocking filesystem call.
+Ledger replay keeps its separate existing storage bounds. Missing, corrupt,
+nonregular, oversized, unreadable or changed artifacts and exhausted limits are
+explicit failures. A complete per-artifact report exits nonzero unless all
+declared content digests match; inventory/root/anchor errors refuse before a
+success report. Use stopped, locally trusted storage; this command supplies no
+hostile-filesystem, current-lease, signature, warning or protective-action gate.
+
 A stopped registered lifecycle root, including one at capacity, can be inspected
 without clock recovery or new acknowledgement. Supply the registration hash and
 an acknowledged head from your independently retained trusted records:

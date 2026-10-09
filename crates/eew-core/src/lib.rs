@@ -262,11 +262,14 @@ pub use decision_lifecycle::{
     LifecycleDecisionId, MAX_DECISION_LIFECYCLE_CHECKPOINT_BYTES,
 };
 pub use decision_lifecycle_ledger::{
-    DECISION_LIFECYCLE_LEDGER_SCHEMA, DecisionLifecycleCommitReceipt, DecisionLifecycleLedger,
-    DecisionLifecycleLedgerClient, DecisionLifecycleLedgerConfig, DecisionLifecycleLedgerError,
+    DECISION_LIFECYCLE_LEDGER_SCHEMA, DECISION_REFERENCE_CONTENT_SCHEMA,
+    DecisionLifecycleCommitReceipt, DecisionLifecycleLedger, DecisionLifecycleLedgerClient,
+    DecisionLifecycleLedgerConfig, DecisionLifecycleLedgerError,
     DecisionLifecycleLedgerFlushBoundary, DecisionLifecycleLedgerHead,
     DecisionLifecycleLedgerLimits, DecisionLifecycleLedgerSnapshot, DecisionLifecycleLedgerWorker,
-    DecisionLifecycleProducer, MAX_DECISION_LIFECYCLE_COMMIT_BYTES,
+    DecisionLifecycleProducer, DecisionReferenceContentError, DecisionReferenceContentLimits,
+    DecisionReferenceContentReport, DecisionReferenceContentResult, DecisionReferenceContentStatus,
+    DecisionReferenceRole, MAX_DECISION_LIFECYCLE_COMMIT_BYTES,
 };
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,

@@ -23,8 +23,14 @@ use crate::{
     DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleRecord,
 };
 
+mod content;
 #[cfg(test)]
 mod tests;
+pub use content::{
+    DECISION_REFERENCE_CONTENT_SCHEMA, DecisionReferenceContentError,
+    DecisionReferenceContentLimits, DecisionReferenceContentReport, DecisionReferenceContentResult,
+    DecisionReferenceContentStatus, DecisionReferenceRole,
+};
 
 pub const DECISION_LIFECYCLE_LEDGER_SCHEMA: &str = "eew.local-decision.commit/1";
 pub const MAX_DECISION_LIFECYCLE_COMMIT_BYTES: usize = 16 * 1024 * 1024;
