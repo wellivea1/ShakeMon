@@ -105,7 +105,9 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Windows completed every Rust test but reached 45 minutes during doctests.
+    # Preserve the complete suite and its existing per-test/collector deadlines.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
     env:
       # Full parser-corpus checks must not compete with other heavy tests.
       # Preserve the existing 60-second per-test deadline and complete corpus.
