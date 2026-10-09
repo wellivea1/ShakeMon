@@ -17,12 +17,20 @@ struct Trace {
 
 #[derive(Debug)]
 struct Probe {
+    rate_hz: f64,
     trace: Rc<RefCell<Trace>>,
     seen: u64,
     reset: ResetReason,
 }
 
 impl CandidateDetector for Probe {
+    fn configuration(&self) -> Result<eew_detect::DetectorConfiguration, serde_json::Error> {
+        Ok(eew_detect::DetectorConfiguration {
+            sample_rate_hz: self.rate_hz,
+            parameters: json!({"emits_candidates": false}),
+        })
+    }
+
     fn detector(&self) -> &'static str {
         "engineering-canonical-consumption-probe"
     }
@@ -73,8 +81,9 @@ pub(super) fn check(
     interval_id: &str,
 ) -> Result<Value, Box<dyn Error>> {
     let trace = Rc::new(RefCell::new(Trace::default()));
-    let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), |_| {
+    let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), |rate_hz| {
         Ok(Probe {
+            rate_hz,
             trace: trace.clone(),
             seen: 0,
             reset: ResetReason::FirstObservation,

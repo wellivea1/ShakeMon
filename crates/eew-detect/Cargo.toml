@@ -11,10 +11,8 @@ description = "Causal single-station detection records and bounded candidate det
 eew-domain.workspace = true
 eew-products.workspace = true
 serde.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

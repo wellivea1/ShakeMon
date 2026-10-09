@@ -15,7 +15,12 @@
 //! accuracy. No threshold here was selected against data, and every record the
 //! adapter emits says so.
 
-use std::{cell::RefCell, error::Error, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    error::Error,
+    rc::Rc,
+    sync::Arc,
+};
 
 use eew_capture::{CaptureWriter, FilesystemCaptureStorage};
 use eew_core::{
@@ -407,6 +412,8 @@ fn processor() -> Result<Processor, Box<dyn Error>> {
 /// after each reset, so timestamps and discarded pending state are observable.
 #[derive(Debug)]
 struct ValidityProbe {
+    rate_hz: f64,
+    configuration_error: bool,
     observed_bits: Rc<RefCell<Vec<u64>>>,
     seen: u64,
     last_reset: ResetReason,
@@ -414,6 +421,18 @@ struct ValidityProbe {
 }
 
 impl CandidateDetector for ValidityProbe {
+    fn configuration(&self) -> Result<eew_detect::DetectorConfiguration, serde_json::Error> {
+        if self.configuration_error {
+            return Err(<serde_json::Error as serde::ser::Error>::custom(
+                "authored configuration failure",
+            ));
+        }
+        Ok(eew_detect::DetectorConfiguration {
+            sample_rate_hz: self.rate_hz,
+            parameters: serde_json::json!({"emissions": self.emissions}),
+        })
+    }
+
     fn detector(&self) -> &'static str {
         "authored-validity-probe"
     }
@@ -593,8 +612,10 @@ fn precision_admitted_phases_keep_state_and_original_crossing_times() -> Result<
     let observed = Rc::new(RefCell::new(Vec::new()));
     let mut config = StationProcessorConfig::unselected();
     config.refinement.post_seconds = 3.0;
-    let mut processor = StationProcessor::new(config, |_| {
+    let mut processor = StationProcessor::new(config, |rate_hz| {
         Ok(ValidityProbe {
+            rate_hz,
+            configuration_error: false,
             observed_bits: observed.clone(),
             seen: 0,
             last_reset: ResetReason::FirstObservation,
@@ -680,14 +701,17 @@ fn precision_does_not_bridge_skipped_repeated_or_changed_basis_frames() -> Resul
         (&changed[5], FrameResetReason::ProcessingBasisChanged),
         (&restarted[0], FrameResetReason::UpstreamDiscontinuity),
     ] {
-        let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), |_| {
-            Ok(ValidityProbe {
-                observed_bits: Rc::new(RefCell::new(Vec::new())),
-                seen: 0,
-                last_reset: ResetReason::FirstObservation,
-                emissions: None,
-            })
-        })?;
+        let mut processor =
+            StationProcessor::new(StationProcessorConfig::unselected(), |rate_hz| {
+                Ok(ValidityProbe {
+                    rate_hz,
+                    configuration_error: false,
+                    observed_bits: Rc::new(RefCell::new(Vec::new())),
+                    seen: 0,
+                    last_reset: ResetReason::FirstObservation,
+                    emissions: None,
+                })
+            })?;
         let clock = manual_clock()?;
         processor.observe(&frames[4], &clock)?;
         let outcome = processor.observe(current, &clock)?;
@@ -790,8 +814,10 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
 -> Result<(), Box<dyn Error>> {
     let produced = validity_frames(2_450_000_000)?;
     let observed = Rc::new(RefCell::new(Vec::new()));
-    let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), |_| {
+    let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), |rate_hz| {
         Ok(ValidityProbe {
+            rate_hz,
+            configuration_error: false,
             observed_bits: observed.clone(),
             seen: 0,
             last_reset: ResetReason::FirstObservation,
@@ -837,8 +863,8 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
         u64::try_from(expected.len())?
     );
     let stats = processor.statistics();
-    assert_eq!(stats.processor_identity, "eew-station/frame-to-pick/3");
-    assert_eq!(stats.schema_version, "eew.station-processor.statistics/3");
+    assert_eq!(stats.processor_identity, "eew-station/frame-to-pick/4");
+    assert_eq!(stats.schema_version, "eew.station-processor.statistics/4");
     assert_eq!(stats.frames_without_valid_canonical_samples, invalid_frames);
     let total = produced
         .iter()
@@ -861,7 +887,7 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
         candidate
             .lineage
             .pipeline_identity
-            .contains("eew-station/frame-to-pick/3")
+            .contains("eew-station/frame-to-pick/4")
     );
     candidate
         .timing
@@ -925,8 +951,10 @@ fn canonical_validity_gaps_discard_pending_history_and_match_fresh_suffix()
             let mut config = StationProcessorConfig::unselected();
             // Keep the first candidate pending beyond this one-second frame.
             config.refinement.post_seconds = 3.0;
-            StationProcessor::new(config, move |_| {
+            StationProcessor::new(config, move |rate_hz| {
                 Ok(ValidityProbe {
+                    rate_hz,
+                    configuration_error: false,
                     observed_bits: observed.clone(),
                     seen: 0,
                     last_reset: ResetReason::FirstObservation,
@@ -1041,6 +1069,13 @@ fn a_frame_reaches_the_detector_and_produces_a_candidate() -> Result<(), Box<dyn
         !candidates.is_empty(),
         "a clear arrival produced no candidate; the seam is not carrying samples"
     );
+    for candidate in &candidates {
+        let detector = build_detector(candidate.lineage.sample_rate_hz)?;
+        assert_eq!(
+            candidate.detector.configuration_sha256,
+            StationProcessorConfig::unselected().configuration_identity(&detector)?
+        );
+    }
     let statistics = processor.statistics();
     assert!(statistics.samples_observed > 0);
     assert_eq!(statistics.tracked_stations, 1);
@@ -1408,6 +1443,223 @@ fn an_unusable_configuration_is_refused_before_any_frame_is_read() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn configuration_failure_and_wrong_factory_rate_consume_no_samples() -> Result<(), Box<dyn Error>> {
+    let produced = validity_frames(1_000_000)?;
+    let frame = produced
+        .iter()
+        .find(|frame| {
+            frame
+                .canonical()
+                .is_some_and(|samples| samples.validity().valid_sample_count > 0)
+        })
+        .ok_or("no valid frame")?;
+    for configuration_error in [true, false] {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let mut processor =
+            StationProcessor::new(StationProcessorConfig::unselected(), |rate_hz| {
+                Ok(ValidityProbe {
+                    rate_hz: if configuration_error {
+                        rate_hz
+                    } else {
+                        rate_hz + 50.0
+                    },
+                    configuration_error,
+                    observed_bits: observed.clone(),
+                    seen: 0,
+                    last_reset: ResetReason::FirstObservation,
+                    emissions: None,
+                })
+            })?;
+        let error = processor
+            .observe(frame, &manual_clock()?)
+            .expect_err("invalid configuration");
+        if configuration_error {
+            assert!(matches!(error, StationError::IdentitySerialization { .. }));
+        } else {
+            assert!(matches!(error, StationError::UnusableDetector { .. }));
+        }
+        assert!(observed.borrow().is_empty());
+        assert_eq!(processor.statistics().tracked_stations, 0);
+        assert_eq!(processor.statistics().samples_observed, 0);
+        assert_eq!(processor.statistics().pending_candidates, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rate_change_rebuilds_detector_and_refinement_like_a_fresh_processor()
+-> Result<(), Box<dyn Error>> {
+    let metadata = snapshot(STATION)?;
+    let traces = waveform(3_000, WARMUP_SAMPLES);
+    let initial = frames(&Archive::new()?, &metadata, &traces, 100)?;
+    let base = pipeline_config()?;
+    let config = DetectorInputPipelineConfig::new(
+        base.component_assembly(),
+        base.waveform_health(),
+        eew_core::CausalPassbandConfig::new(0.5, 20.0, 1_000_000, 64, 4_096)?,
+        CausalResamplingConfig::new(100, 64, 32, 4_096, 4_096)?,
+        base.orientation(),
+        base.component_coherence(),
+    );
+    let changed = frames_for_config(
+        &Archive::new()?,
+        &[(&metadata, STATION)],
+        &traces,
+        100,
+        config,
+    )?;
+    let rates = Rc::new(RefCell::new(Vec::new()));
+    let mut recovered = StationProcessor::new(StationProcessorConfig::unselected(), |rate_hz| {
+        rates.borrow_mut().push(rate_hz);
+        build_detector(rate_hz)
+    })?;
+    let clock = manual_clock()?;
+    let initial = initial
+        .iter()
+        .find(|frame| {
+            frame
+                .canonical()
+                .is_some_and(|samples| samples.validity().valid_sample_count > 0)
+        })
+        .ok_or("no initial valid frame")?;
+    recovered.observe(initial, &clock)?;
+    let mut fresh = processor()?;
+    let mut candidates = 0;
+    let mut picks = 0;
+    let mut reset_seen = false;
+    let mut last_reset = FrameResetReason::FirstFrame;
+    for frame in &changed {
+        let actual = recovered.observe(frame, &clock)?;
+        let reference = fresh.observe(frame, &clock)?;
+        reset_seen |= actual
+            .resets()
+            .contains(&FrameResetReason::SampleRateChanged);
+        if let Some(reason) = actual.resets().last() {
+            last_reset = *reason;
+        }
+        // A prior stream has its actual rate/validity reset provenance. Bind
+        // that field to the recorded outcome; compare every other field to
+        // the cold processor, including complete timing and configuration.
+        let mut expected = reference.candidates().to_vec();
+        for candidate in &mut expected {
+            candidate.lineage.reset_reasons = vec![last_reset.as_str().to_owned()];
+        }
+        assert_eq!(actual.candidates(), expected);
+        assert_eq!(actual.picks(), reference.picks());
+        candidates += actual.candidates().len();
+        picks += actual.picks().len();
+    }
+    assert_eq!(*rates.borrow(), vec![50.0, 100.0]);
+    assert!(reset_seen);
+    assert!(
+        candidates > 0,
+        "rate comparison must produce a real classical candidate"
+    );
+    assert!(
+        picks > 0,
+        "rate comparison must consume the rebuilt refinement state"
+    );
+    assert_eq!(
+        recovered.statistics().pending_candidates,
+        fresh.statistics().pending_candidates
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_rate_readmission_preserves_the_previous_pending_state() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot(STATION)?;
+    let traces = waveform(1_000, 1_000);
+    let old = frames(&Archive::new()?, &metadata, &traces, 100)?;
+    let base = pipeline_config()?;
+    let changed = frames_for_config(
+        &Archive::new()?,
+        &[(&metadata, STATION)],
+        &traces,
+        100,
+        DetectorInputPipelineConfig::new(
+            base.component_assembly(),
+            base.waveform_health(),
+            eew_core::CausalPassbandConfig::new(0.5, 20.0, 1_000_000, 64, 4_096)?,
+            CausalResamplingConfig::new(100, 64, 32, 4_096, 4_096)?,
+            base.orientation(),
+            base.component_coherence(),
+        ),
+    )?;
+    let first = old
+        .iter()
+        .position(|frame| {
+            frame
+                .canonical()
+                .is_some_and(|samples| samples.validity().valid_sample_count > 0)
+        })
+        .ok_or("no initial frame")?;
+    let attempted = changed
+        .iter()
+        .find(|frame| {
+            frame
+                .canonical()
+                .is_some_and(|samples| samples.validity().valid_sample_count > 0)
+        })
+        .ok_or("no changed frame")?;
+    let fail = Rc::new(Cell::new(false));
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let config = {
+        let mut config = StationProcessorConfig::unselected();
+        config.refinement.post_seconds = 2.0;
+        config
+    };
+    let make = |trace: Rc<RefCell<Vec<u64>>>| {
+        let fail = fail.clone();
+        StationProcessor::new(config.clone(), move |rate_hz| {
+            Ok(ValidityProbe {
+                rate_hz,
+                configuration_error: fail.get() && rate_hz == 100.0,
+                observed_bits: trace.clone(),
+                seen: 0,
+                last_reset: ResetReason::FirstObservation,
+                emissions: None,
+            })
+        })
+    };
+    let mut processor = make(observed.clone())?;
+    let control_bits = Rc::new(RefCell::new(Vec::new()));
+    let mut control = make(control_bits.clone())?;
+    let clock = manual_clock()?;
+    assert_eq!(
+        processor.observe(&old[first], &clock)?,
+        control.observe(&old[first], &clock)?
+    );
+    assert_eq!(processor.statistics().pending_candidates, 1);
+    let before = processor.statistics();
+    let bits = observed.borrow().clone();
+    fail.set(true);
+    assert!(matches!(
+        processor.observe(attempted, &clock),
+        Err(StationError::IdentitySerialization { .. })
+    ));
+    assert_eq!(*observed.borrow(), bits);
+    assert_eq!(
+        processor.statistics().samples_observed,
+        before.samples_observed
+    );
+    assert_eq!(
+        processor.statistics().pending_candidates,
+        before.pending_candidates
+    );
+    assert_eq!(
+        processor.observe(&old[first + 1], &clock)?,
+        control.observe(&old[first + 1], &clock)?
+    );
+    assert_eq!(*observed.borrow(), *control_bits.borrow());
+    assert_eq!(
+        processor.statistics().pending_candidates,
+        control.statistics().pending_candidates
+    );
+    Ok(())
 }
 
 #[test]

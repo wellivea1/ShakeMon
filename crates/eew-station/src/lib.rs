@@ -77,7 +77,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Stable identity of this adapter.
-pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/3";
+pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/4";
 
 /// Compiled ceiling on stations one processor tracks at once.
 pub const MAX_TRACKED_STATIONS: usize = 4_096;
@@ -88,7 +88,7 @@ pub const MAX_TRACKED_STATIONS: usize = 4_096;
 pub const MAX_PENDING_CANDIDATES: usize = 8;
 
 /// Caller-owned configuration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StationProcessorConfig {
     pub refinement: refine::Config,
     /// Rolling span the polarization covariance is measured over.
@@ -122,6 +122,11 @@ impl StationProcessorConfig {
     /// Returns [`StationError`] when a bound is outside its compiled ceiling or
     /// a threshold set could not separate anything.
     pub fn validate(&self) -> Result<(), StationError> {
+        self.refinement.validate().map_err(|error| {
+            StationError::UnusableRefinementConfiguration {
+                detail: error.to_string(),
+            }
+        })?;
         if !(1..=MAX_TRACKED_STATIONS).contains(&self.max_tracked_stations) {
             return Err(StationError::InvalidBound {
                 bound: "max_tracked_stations",
@@ -153,11 +158,70 @@ impl StationProcessorConfig {
             })?;
         Ok(())
     }
+
+    /// Binds all adapter settings and the instantiated detector's parameters,
+    /// rate and method versions under the explicit /4 configuration domain.
+    ///
+    /// # Errors
+    /// Returns an error for unusable adapter settings or serialization failure.
+    pub fn configuration_identity(
+        &self,
+        detector: &dyn CandidateDetector,
+    ) -> Result<String, StationError> {
+        self.validate()?;
+        let configuration =
+            detector
+                .configuration()
+                .map_err(|error| StationError::IdentitySerialization {
+                    message: error.to_string(),
+                })?;
+        self.configuration_identity_from(detector, &configuration)
+    }
+
+    fn configuration_identity_from(
+        &self,
+        detector: &dyn CandidateDetector,
+        configuration: &eew_detect::DetectorConfiguration,
+    ) -> Result<String, StationError> {
+        if !configuration.sample_rate_hz.is_finite() || configuration.sample_rate_hz <= 0.0 {
+            return Err(StationError::UnusableDetector {
+                rate_hz: configuration.sample_rate_hz,
+                detail: "declared detector rate is unusable".to_owned(),
+            });
+        }
+        let rendered = serde_json::to_vec(&(
+            self,
+            (
+                detector.detector(),
+                detector.detector_version(),
+                detector.threshold_basis(),
+                detector.threshold_version(),
+            ),
+            (
+                p_pick::PICKER,
+                p_pick::PICKER_VERSION,
+                s_pick::PICKER,
+                s_pick::PICKER_VERSION,
+            ),
+            (refine::METHOD, refine::METHOD_VERSION),
+            configuration,
+        ))
+        .map_err(|error| StationError::IdentitySerialization {
+            message: error.to_string(),
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"eew-station-configuration-v4\0");
+        hash_identity_text(&mut hasher, STATION_PROCESSOR_IDENTITY)?;
+        hasher.update(rendered);
+        Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
+    }
 }
 
 /// Why the processor refused.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum StationError {
+    #[error("refinement configuration is unusable: {detail}")]
+    UnusableRefinementConfiguration { detail: String },
     #[error("{bound} is {actual}; 1..={maximum} is required")]
     InvalidBound {
         bound: &'static str,
@@ -457,6 +521,7 @@ impl EnergyRing {
 /// One station's causal state.
 #[derive(Debug)]
 struct StationState<D> {
+    configuration_sha256: String,
     detector: D,
     refinement: RefinementWindow,
     covariance: Covariance,
@@ -511,7 +576,7 @@ where
             make_detector,
             stations: BTreeMap::new(),
             counters: StationProcessorStatistics {
-                schema_version: "eew.station-processor.statistics/3",
+                schema_version: "eew.station-processor.statistics/4",
                 processor_identity: STATION_PROCESSOR_IDENTITY,
                 ..StationProcessorStatistics::default()
             },
@@ -658,6 +723,12 @@ where
             // pending arrival history may cross it.
             if valid_from > 0 && station.state_start_utc.is_some() {
                 reasons.push(FrameResetReason::InvalidCanonicalSamples);
+            }
+            if reasons.contains(&FrameResetReason::SampleRateChanged) {
+                // Rebuild every rate-derived window/coefficient before consuming
+                // a sample. Failed admission leaves the previous state intact.
+                let detector = (self.make_detector)(f64::from(rate_hz))?;
+                *station = StationState::new(detector, &self.config, f64::from(rate_hz))?;
             }
             if reasons.is_empty()
                 && let (Some(expected), Some(previous)) =
@@ -851,7 +922,7 @@ where
             detector: DetectorIdentity {
                 detector: station.detector.detector().to_owned(),
                 detector_version: station.detector.detector_version().to_owned(),
-                configuration_sha256: configuration_identity(&self.config)?,
+                configuration_sha256: station.configuration_sha256.clone(),
                 threshold_version: station.detector.threshold_version().to_owned(),
                 threshold_basis: Some(station.detector.threshold_basis()),
             },
@@ -1140,6 +1211,22 @@ impl<D: CandidateDetector> StationState<D> {
         config: &StationProcessorConfig,
         rate_hz: f64,
     ) -> Result<Self, StationError> {
+        let configuration =
+            detector
+                .configuration()
+                .map_err(|error| StationError::IdentitySerialization {
+                    message: error.to_string(),
+                })?;
+        if configuration.sample_rate_hz != rate_hz {
+            return Err(StationError::UnusableDetector {
+                rate_hz,
+                detail: format!(
+                    "detector was instantiated at {} Hz",
+                    configuration.sample_rate_hz
+                ),
+            });
+        }
+        let configuration_sha256 = config.configuration_identity_from(&detector, &configuration)?;
         let refinement = RefinementWindow::new(&config.refinement, rate_hz).map_err(|error| {
             StationError::UnusableRefinementWindow {
                 rate_hz,
@@ -1156,6 +1243,7 @@ impl<D: CandidateDetector> StationState<D> {
         let capacity = refinement.capacity();
         Ok(Self {
             detector,
+            configuration_sha256,
             refinement,
             covariance,
             energy: EnergyRing::new(capacity),
@@ -1552,18 +1640,6 @@ fn hash_identity_text(hasher: &mut Sha256, value: &str) -> Result<(), StationErr
     hasher.update(length.to_le_bytes());
     hasher.update(value.as_bytes());
     Ok(())
-}
-
-fn configuration_identity(config: &StationProcessorConfig) -> Result<String, StationError> {
-    let rendered = serde_json::to_vec(&(&config.p_thresholds, config.polarization_seconds))
-        .map_err(|error| StationError::IdentitySerialization {
-            message: error.to_string(),
-        })?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"eew-station-configuration-v3\0");
-    hash_identity_text(&mut hasher, STATION_PROCESSOR_IDENTITY)?;
-    hasher.update(rendered);
-    Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
 }
 
 fn bump(value: &mut u64) -> Result<(), StationError> {

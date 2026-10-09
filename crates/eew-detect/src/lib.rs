@@ -44,7 +44,9 @@ pub use candidate::{
     DETECTION_CANDIDATE_SCHEMA_V2, DetectionCandidate, DetectorIdentity, Eligibility,
     EligibilityReason, InputCondition, InputLineage, StreamIdentity,
 };
-pub use detector::{CandidateDetector, Onset, Phase, ResetReason, Step, ThresholdBasis};
+pub use detector::{
+    CandidateDetector, DetectorConfiguration, Onset, Phase, ResetReason, Step, ThresholdBasis,
+};
 pub use p_pick::{
     ArrivalHistory, FirstMotion, Outcome as POutcome, Rejected as PRejected, Support as PSupport,
 };
