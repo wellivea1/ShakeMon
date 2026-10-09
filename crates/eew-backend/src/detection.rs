@@ -72,6 +72,13 @@ pub struct BarrierReasonCount {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DetectionRunSummary {
     pub schema_version: &'static str,
+    /// Actual explicit input selection; absent on the unchanged legacy summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_processing: Option<crate::historical::HistoricalStationProcessing>,
+    /// Frames actually offered to StationProcessor, including unavailable ones.
+    /// Pipeline emissions can include a final frame not returned by the runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_consumed: Option<u64>,
     pub runner_identity: &'static str,
     /// True only when the ADR-0041 runner completed successfully.
     pub scientific_path_available: bool,
@@ -127,6 +134,7 @@ pub struct DetectionRunSummary {
 
 #[derive(Clone, Debug)]
 struct RunContext {
+    station_processing: Option<crate::historical::HistoricalStationProcessing>,
     records_admitted: u64,
     records_refused: u64,
     records_normalized: u64,
@@ -166,7 +174,9 @@ impl DetectionRun {
         Self {
             scheduled: Vec::new(),
             summary: DetectionRunSummary {
-                schema_version: "eew.detection-run.summary/2",
+                schema_version: summary_schema(context.station_processing),
+                station_processing: context.station_processing,
+                frames_consumed: context.station_processing.map(|_| 0),
                 runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
                 scientific_path_available: false,
                 scientific_path_unavailable_reason: Some(reason),
@@ -318,10 +328,11 @@ pub fn run(
     let records_refused = u64::try_from(archive.refused_count()).unwrap_or(u64::MAX);
     let records_beyond_limit = archive.records_beyond_detection_limit();
     let records_not_normalized = archive.records_not_normalized();
-    let config = detector_input_config()?;
+    let config = detector_input_config(descriptor.station_processing)?;
     let configuration_sha256 = hash_configuration(&config)?;
     let records_normalized = u64::try_from(records.len()).unwrap_or(u64::MAX);
     let mut context = RunContext {
+        station_processing: descriptor.station_processing,
         records_admitted,
         records_refused,
         records_normalized,
@@ -463,7 +474,11 @@ pub fn run(
     Ok(DetectionRun {
         scheduled,
         summary: DetectionRunSummary {
-            schema_version: "eew.detection-run.summary/2",
+            schema_version: summary_schema(context.station_processing),
+            station_processing: context.station_processing,
+            frames_consumed: context
+                .station_processing
+                .map(|_| u64::try_from(result.frames().len()).unwrap_or(u64::MAX)),
             runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
             scientific_path_available: true,
             scientific_path_unavailable_reason: None,
@@ -626,15 +641,34 @@ fn offset_ns(session_start_nanos: i64, instant_nanos: i64) -> u64 {
     u64::try_from(instant_nanos.saturating_sub(session_start_nanos)).unwrap_or(0)
 }
 
-fn detector_input_config() -> Result<eew_core::DetectorInputPipelineConfig, BackendError> {
+fn summary_schema(
+    selection: Option<crate::historical::HistoricalStationProcessing>,
+) -> &'static str {
+    if selection.is_some() {
+        "eew.detection-run.summary/3"
+    } else {
+        "eew.detection-run.summary/2"
+    }
+}
+
+fn detector_input_config(
+    selection: Option<crate::historical::HistoricalStationProcessing>,
+) -> Result<eew_core::DetectorInputPipelineConfig, BackendError> {
     let invalid = |error: &dyn std::fmt::Display| BackendError::HistoricalSessionInvalid {
         reason: format!("the detector-input configuration is unusable: {error}"),
     };
-    Ok(eew_core::DetectorInputPipelineConfig::new(
+    // Explicit /5 uses the same bounded assembly configuration as the admitted
+    // physical development consumer. Released sessions keep their old limits.
+    let (maximum_pending_records, maximum_pending_windows) = if selection.is_some() {
+        (512, 2_048)
+    } else {
+        (64, 256)
+    };
+    let config = eew_core::DetectorInputPipelineConfig::new(
         eew_core::ComponentAssemblyConfig::new(
             eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
-            64,
-            256,
+            maximum_pending_records,
+            maximum_pending_windows,
             64,
             32,
             128,
@@ -649,5 +683,12 @@ fn detector_input_config() -> Result<eew_core::DetectorInputPipelineConfig, Back
         eew_core::CanonicalOrientationConfig::bounded(),
         eew_core::ComponentCoherenceConfig::new(2, 32, 32, 4_096)
             .map_err(|error| invalid(&error))?,
-    ))
+    );
+    Ok(if selection.is_some() {
+        config.with_response_correction_profile(
+            eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
+        )
+    } else {
+        config
+    })
 }

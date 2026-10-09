@@ -760,6 +760,47 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         );
     }
     live_shadow(ui, projected, backend);
+    if let Some(summary) = projected
+        .session()
+        .and_then(|session| session.get("scientific_run"))
+        && summary
+            .get("station_processing")
+            .and_then(serde_json::Value::as_str)
+            == Some("compensated_anchor_v5_development")
+    {
+        section(ui, "Historical station processing");
+        theme::card(ui, |ui| {
+            field(ui, "Input profile", "Compensated development");
+            if summary
+                .get("scientific_path_available")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                field(ui, "Representation", "0.5–20 Hz; 50 Hz canonical Z/N/E");
+                for (label, key) in [
+                    ("Frames consumed", "frames_consumed"),
+                    ("Candidates", "candidates"),
+                    ("Picks", "picks"),
+                ] {
+                    if let Some(value) = summary.get(key).and_then(serde_json::Value::as_u64) {
+                        field(ui, label, &value.to_string());
+                    }
+                }
+            } else {
+                field(ui, "Processing", "Unavailable for this session");
+                if let Some(reason) = summary
+                    .get("scientific_path_unavailable_reason")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    note(ui, reason);
+                }
+            }
+            note(
+                ui,
+                "Unselected detector/picker thresholds. Admission covers only the declared development inputs. Historical availability; clock accuracy unknown.",
+            );
+        });
+    }
     let undrawn = projected.undrawn().len();
     if undrawn > 0 {
         // A kind this console holds but has no view for. Distinct from the

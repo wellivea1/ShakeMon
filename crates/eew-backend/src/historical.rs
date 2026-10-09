@@ -30,6 +30,8 @@ pub const HISTORICAL_SESSION_SCHEMA: &str = "eew.historical-session/2";
 pub const HISTORICAL_SESSION_SCHEMA_V3: &str = "eew.historical-session/3";
 /// Explicit optional development source fitting and modeled availability.
 pub const HISTORICAL_SESSION_SCHEMA_V4: &str = "eew.historical-session/4";
+/// Explicit selection of the compensated development station-processing path.
+pub const HISTORICAL_SESSION_SCHEMA_V5: &str = "eew.historical-session/5";
 /// The independently versioned stream-registry contract carried by schema 2.
 pub const HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA: &str =
     "eew.historical-session.expected-stream-registry/1";
@@ -176,6 +178,9 @@ pub enum HistoricalStreamRequirement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoricalSession {
+    /// Absent descriptors preserve the released legacy processing path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_processing: Option<HistoricalStationProcessing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_development: Option<crate::source::HistoricalSourceConfig>,
     pub schema_version: String,
@@ -221,6 +226,15 @@ pub struct HistoricalSession {
     /// like its own source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_source_url: Option<String>,
+}
+
+/// Input processing selection, independent of detector threshold selection.
+/// Development admission is limited to the declared epochs, units and rates;
+/// selecting this path does not qualify another instrument or any warning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalStationProcessing {
+    CompensatedAnchorV5Development,
 }
 
 /// A validated descriptor registry and the exact core registry it authorizes.
@@ -526,13 +540,15 @@ pub struct ExternalReference {
 /// that will be worked around.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SessionError {
-    #[error("development source configuration requires historical-session schema 4")]
+    #[error("development source configuration requires historical-session schema 4 or 5")]
     SourceRequiresSchema4,
+    #[error("explicit station processing requires historical-session schema 5")]
+    StationProcessingRequiresSchema5,
     #[error("invalid development source configuration: {reason}")]
     InvalidSourceConfig { reason: String },
     #[error("session schema {observed} is not supported")]
     UnsupportedSchema { observed: String },
-    #[error("external STP phase references require historical-session schema 3 or 4")]
+    #[error("external STP phase references require historical-session schema 3, 4 or 5")]
     ExternalPhasesRequireSchema3,
     #[error("external STP reference {path} is invalid: {reason}")]
     InvalidExternalPhases {
@@ -687,13 +703,22 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
             | HISTORICAL_SESSION_SCHEMA
             | HISTORICAL_SESSION_SCHEMA_V3
             | HISTORICAL_SESSION_SCHEMA_V4
+            | HISTORICAL_SESSION_SCHEMA_V5
     ) {
         return Err(SessionError::UnsupportedSchema {
             observed: descriptor.schema_version.clone(),
         });
     }
+    if descriptor.station_processing.is_some()
+        && descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V5
+    {
+        return Err(SessionError::StationProcessingRequiresSchema5);
+    }
     if let Some(config) = &descriptor.source_development {
-        if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V4 {
+        if !matches!(
+            descriptor.schema_version.as_str(),
+            HISTORICAL_SESSION_SCHEMA_V4 | HISTORICAL_SESSION_SCHEMA_V5
+        ) {
             return Err(SessionError::SourceRequiresSchema4);
         }
         config
@@ -749,7 +774,9 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
         if reference.kind == ReferenceKind::ExternalStpPhases
             && !matches!(
                 descriptor.schema_version.as_str(),
-                HISTORICAL_SESSION_SCHEMA_V3 | HISTORICAL_SESSION_SCHEMA_V4
+                HISTORICAL_SESSION_SCHEMA_V3
+                    | HISTORICAL_SESSION_SCHEMA_V4
+                    | HISTORICAL_SESSION_SCHEMA_V5
             )
         {
             return Err(SessionError::ExternalPhasesRequireSchema3);
@@ -993,6 +1020,7 @@ mod tests {
 
     fn session(files: Vec<FileReference>, channels: Vec<String>) -> HistoricalSession {
         HistoricalSession {
+            station_processing: None,
             source_development: None,
             schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
             session_id: "session.test".to_owned(),

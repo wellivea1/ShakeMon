@@ -242,6 +242,7 @@ mod tests {
 
     fn descriptor() -> crate::historical::HistoricalSession {
         crate::historical::HistoricalSession {
+            station_processing: None,
             source_development: None,
             schema_version: crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
             session_id: "session.test".to_owned(),

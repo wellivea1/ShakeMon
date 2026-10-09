@@ -19,9 +19,9 @@ use std::{
 
 use eew_backend::{
     BackendService, FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA,
-    HISTORICAL_SESSION_SCHEMA, HistoricalComponentRole, HistoricalExpectedStream,
-    HistoricalExpectedStreamRegistry, HistoricalSession, HistoricalStreamRequirement,
-    HistoricalTimingBasis, ReferenceKind,
+    HISTORICAL_SESSION_SCHEMA, HISTORICAL_SESSION_SCHEMA_V5, HistoricalComponentRole,
+    HistoricalExpectedStream, HistoricalExpectedStreamRegistry, HistoricalSession,
+    HistoricalStationProcessing, HistoricalStreamRequirement, HistoricalTimingBasis, ReferenceKind,
 };
 use eew_domain::{
     EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
@@ -304,6 +304,7 @@ fn write_session_with_epoch(
     });
 
     let descriptor = HistoricalSession {
+        station_processing: None,
         source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
         session_id: "session.detection.publication".to_owned(),
@@ -500,6 +501,8 @@ fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), B
         summary.metadata_refusals
     );
     assert!(summary.scientific_path_available);
+    assert_eq!(summary.schema_version, "eew.detection-run.summary/2");
+    assert_eq!(summary.station_processing, None);
     assert_eq!(
         summary.runner_identity,
         eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY
@@ -548,6 +551,237 @@ fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), B
             .contains(&scratch.directory.display().to_string()),
         "the published scientific summary leaked its local fixture path"
     );
+    Ok(())
+}
+
+#[test]
+fn explicit_compensated_processing_reaches_actual_products_and_repeats()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-detection-publication-compensated")?;
+    let descriptor = write_session(&scratch, true)?;
+    let mut legacy = service()?;
+    open(&mut legacy, &descriptor)?;
+    let legacy_hash = legacy
+        .detection_summary()
+        .ok_or("missing legacy summary")?
+        .configuration_sha256
+        .clone();
+    let mut selected: HistoricalSession = serde_json::from_slice(&fs::read(&descriptor)?)?;
+    assert!(
+        !serde_json::to_value(&selected)?
+            .as_object()
+            .ok_or("not an object")?
+            .contains_key("station_processing")
+    );
+    selected.schema_version = HISTORICAL_SESSION_SCHEMA_V5.to_owned();
+    fs::write(&descriptor, serde_json::to_vec_pretty(&selected)?)?;
+    let mut default_v5 = service()?;
+    open(&mut default_v5, &descriptor)?;
+    let default_summary = default_v5
+        .detection_summary()
+        .ok_or("missing schema-5 legacy summary")?;
+    assert_eq!(
+        default_summary.schema_version,
+        "eew.detection-run.summary/2"
+    );
+    assert_eq!(default_summary.station_processing, None);
+    assert_eq!(default_summary.configuration_sha256, legacy_hash);
+    selected.station_processing = Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
+    fs::write(&descriptor, serde_json::to_vec_pretty(&selected)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &descriptor)?;
+    let summary = backend
+        .detection_summary()
+        .ok_or("missing selected summary")?;
+    assert!(summary.scientific_path_available);
+    assert_eq!(summary.schema_version, "eew.detection-run.summary/3");
+    assert_eq!(summary.station_processing, selected.station_processing);
+    assert_ne!(summary.configuration_sha256, legacy_hash);
+    assert!(summary.frames_available > 0);
+    assert!(summary.candidates > 0);
+    let epoch = seek_to(
+        &mut backend,
+        &epoch,
+        u64::try_from(TOTAL_SECONDS)? * 1_000_000_000,
+    )?;
+    let first = scientific_products(&backend)?;
+    for product in backend.store().products() {
+        if product.product_kind == ProductKind::DetectionObservation {
+            let candidate: eew_products::detection::DetectionCandidate =
+                serde_json::from_value(product.payload.clone())?;
+            candidate.validate()?;
+            assert!(candidate.lineage.response_corrected);
+            assert!(candidate.lineage.canonical_orientation);
+            assert!(candidate.lineage.pipeline_identity.contains("/5"));
+            assert_eq!(candidate.lineage.sample_rate_hz, 50.0);
+            assert_eq!(
+                candidate.detector.threshold_basis,
+                Some(eew_products::detection::ThresholdBasis::Unselected)
+            );
+            assert!(!candidate.warning_capability);
+        }
+    }
+    let epoch = seek_to(&mut backend, &epoch, 0)?;
+    seek_to_end(&mut backend, &epoch)?;
+    assert_eq!(first, scientific_products(&backend)?);
+    for schema in [
+        eew_backend::HISTORICAL_SESSION_SCHEMA_V1,
+        HISTORICAL_SESSION_SCHEMA,
+        eew_backend::HISTORICAL_SESSION_SCHEMA_V3,
+        eew_backend::HISTORICAL_SESSION_SCHEMA_V4,
+    ] {
+        let mut invalid = selected.clone();
+        invalid.schema_version = schema.to_owned();
+        assert!(matches!(
+            eew_backend::historical::verify(invalid),
+            Err(eew_backend::historical::SessionError::StationProcessingRequiresSchema5)
+        ));
+    }
+    selected.expected_stream_registry = None;
+    fs::write(&descriptor, serde_json::to_vec_pretty(&selected)?)?;
+    let mut unavailable = service()?;
+    open(&mut unavailable, &descriptor)?;
+    let summary = unavailable
+        .detection_summary()
+        .ok_or("missing refused processing summary")?;
+    assert!(!summary.scientific_path_available);
+    assert!(summary.scientific_path_unavailable_reason.is_some());
+    assert_eq!(summary.station_processing, selected.station_processing);
+    assert_eq!(summary.frames_consumed, Some(0));
+    assert!(!summary.warning_capability);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicitly supplied hash-bound permitted development contexts; no acquisition"]
+fn compensated_backend_consumes_retained_natural_contexts() -> Result<(), Box<dyn Error>> {
+    let cases: serde_json::Value = serde_json::from_slice(&fs::read(std::env::var(
+        "EEW_COMPENSATED_DEVELOPMENT_CASES",
+    )?)?)?;
+    let mut results = Vec::new();
+    let cases = cases.as_array().ok_or("cases must be an array")?;
+    assert_eq!(
+        cases.len(),
+        4,
+        "this check requires the four declared contexts"
+    );
+    for case in cases {
+        let mut verified = eew_backend::historical::verify_file_path(Path::new(
+            case["descriptor"].as_str().ok_or("missing descriptor")?,
+        ))?;
+        let descriptor = verified.descriptor().clone();
+        assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
+        assert_eq!(
+            descriptor.station_processing,
+            Some(HistoricalStationProcessing::CompensatedAnchorV5Development)
+        );
+        let archive = eew_backend::read_session(&mut verified)?;
+        let mut backend = service()?;
+        let run = eew_backend::detection::run(
+            &backend.snapshot().products[0].producer,
+            ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+                descriptor.start_unix_nanos,
+            )?),
+            &descriptor,
+            &archive,
+        )?;
+        let summary = run.summary();
+        if let Ok(path) = std::env::var("EEW_COMPENSATED_DEVELOPMENT_RESULT") {
+            let records: Vec<_> = archive.normalized().iter().map(|record| {
+                let admitted = record.admitted_miniseed();
+                serde_json::json!({"source": record.summary().canonical_source, "sha256": admitted.raw_sha256(), "start": admitted.start_time_utc(), "end": admitted.expected_next_sample_time_utc()})
+            }).collect();
+            fs::write(
+                Path::new(&path).with_file_name(format!(
+                    "{}-consumption.json",
+                    case["name"].as_str().ok_or("missing context name")?
+                )),
+                serde_json::to_vec_pretty(
+                    &serde_json::json!({"summary":summary,"records":records}),
+                )?,
+            )?;
+        }
+        assert!(
+            summary.scientific_path_available,
+            "{:?}",
+            summary.scientific_path_unavailable_reason
+        );
+        assert!(summary.metadata_refusals.is_empty());
+        assert_eq!(summary.records_refused, 0);
+        assert_eq!(summary.records_not_normalized, 0);
+        assert_eq!(summary.records_beyond_limit, 0);
+        assert_eq!(
+            summary.frames_consumed,
+            Some(case["frames"].as_u64().ok_or("missing frame reference")?)
+        );
+        assert_eq!(
+            summary.frames_emitted,
+            case["pipeline_frames"]
+                .as_u64()
+                .ok_or("missing pipeline frame reference")?
+        );
+        assert_eq!(
+            summary.candidates,
+            case["candidates"]
+                .as_u64()
+                .ok_or("missing candidate reference")?
+        );
+        assert_eq!(
+            summary.picks,
+            case["picks"].as_u64().ok_or("missing pick reference")?
+        );
+        let mut candidate_onsets = Vec::new();
+        let mut pick_onsets = Vec::new();
+        for product in run.scheduled() {
+            match product.envelope.product_kind {
+                ProductKind::DetectionObservation => {
+                    let candidate: eew_products::detection::DetectionCandidate =
+                        serde_json::from_value(product.envelope.payload.clone())?;
+                    candidate.validate()?;
+                    candidate_onsets.push(serde_json::json!([
+                        candidate.first_crossing_utc,
+                        candidate.stream.canonical_source
+                    ]));
+                    assert_eq!(
+                        candidate.detector.configuration_sha256,
+                        case["station_configuration_sha256"]
+                            .as_str()
+                            .ok_or("missing station configuration pin")?
+                    );
+                    assert!(candidate.lineage.pipeline_identity.contains(
+                        eew_core::ResponseCorrectionProfile::CompensatedAnchorV5.identity()
+                    ));
+                    assert_eq!(candidate.lineage.sample_rate_hz, 50.0);
+                    assert!(
+                        candidate.lineage.response_corrected
+                            && candidate.lineage.canonical_orientation
+                    );
+                    assert_eq!(
+                        candidate.detector.threshold_basis,
+                        Some(eew_products::detection::ThresholdBasis::Unselected)
+                    );
+                    assert!(!candidate.warning_capability);
+                }
+                ProductKind::PhasePick => {
+                    let pick: eew_products::phase_pick::PhasePick =
+                        serde_json::from_value(product.envelope.payload.clone())?;
+                    pick.validate()?;
+                    pick_onsets.push(serde_json::json!([pick.onset_utc, pick.family]));
+                    assert!(!pick.warning_capability);
+                }
+                _ => return Err("unexpected station product".into()),
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(candidate_onsets)?,
+            case["candidate_onsets"]
+        );
+        assert_eq!(serde_json::to_value(pick_onsets)?, case["pick_onsets"]);
+        results.push(serde_json::json!({"context": case["name"], "summary": summary}));
+    }
+    if let Ok(path) = std::env::var("EEW_COMPENSATED_DEVELOPMENT_RESULT") {
+        fs::write(path, serde_json::to_vec_pretty(&results)?)?;
+    }
     Ok(())
 }
 

@@ -120,6 +120,18 @@ Provider phase-row coordinates do not supply station geometry. These retrospecti
 references establish neither system picking nor receipt/availability timing.
 Waveform-only schemas 1 and 2 remain readable and schema 2 remains the default.
 
+Historical-session schema 5 permits explicit development station processing:
+set `"station_processing": "compensated_anchor_v5_development"` on the descriptor.
+This selects the existing compensated response profile, 0.5–20 Hz causal band,
+50 Hz resampling, canonical Z/N/E validity and the admitted development assembly
+limits. The backend records the actual selection and configuration hash in
+`eew.detection-run.summary/3`; the console shows the profile and any processing
+refusal. Detector and picker thresholds remain unselected. Admission covers
+the declared GSC/PASC/DJJ epochs, response families, 100 Hz integer inputs and
+Windows MSVC checks; selection alone qualifies no other input, accuracy or warning.
+Omitting the setting preserves legacy processing and summary schema 2, including
+on schema-5 descriptors. Schema 5 also accepts the schema-3/4 input extensions.
+
 Historical-session schema 4 adds an optional `source_development` configuration.
 It fits available exact `P`/`S` onsets against StationXML receiver geometry, without
 using provider event grouping, source coordinates, quality scores or catalogue

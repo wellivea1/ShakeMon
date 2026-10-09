@@ -181,6 +181,7 @@ fn fixture(
     }
     let descriptor = HistoricalSession {
         schema_version: eew_backend::historical::HISTORICAL_SESSION_SCHEMA_V4.to_owned(),
+        station_processing: None,
         source_development: Some(config),
         session_id: "source.authored".to_owned(),
         evidence_class: "synthetic_fault_injection".to_owned(),
