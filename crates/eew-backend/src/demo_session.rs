@@ -121,6 +121,7 @@ pub fn write(directory: &Path) -> Result<WrittenSession, DemoError> {
     written.push(metadata_path);
 
     let descriptor = HistoricalSession {
+        source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
         session_id: "demo.synthetic.local".to_owned(),
         // What it actually is. A synthetic fixture that reached a report

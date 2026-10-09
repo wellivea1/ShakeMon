@@ -790,9 +790,49 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
 
     section(ui, "Event hypotheses");
     theme::card(ui, |ui| {
-        ui.horizontal(|ui| chip(ui, "none published", Tone::Quiet));
+        if let Some(summary) = projected
+            .session()
+            .and_then(|session| session.get("source_development"))
+        {
+            for (label, key) in [
+                ("Admitted external references", "admitted_observations"),
+                (
+                    "References without metadata support",
+                    "metadata_unavailable",
+                ),
+                ("Unsupported phases", "unsupported_phase"),
+                (
+                    "References outside fitting scope",
+                    "out_of_scope_observations",
+                ),
+            ] {
+                field(
+                    ui,
+                    label,
+                    &summary
+                        .get(key)
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or_else(|| format::UNAVAILABLE.to_owned(), |count| count.to_string()),
+                );
+            }
+        }
+        if projected.hypotheses().is_empty() {
+            ui.horizontal(|ui| chip(ui, "none current", Tone::Quiet));
+        }
+        for hypothesis in projected.hypotheses() {
+            field(ui, "Hypothesis", &hypothesis.hypothesis_id);
+            field(
+                ui,
+                "Assigned phase references",
+                &hypothesis.assigned_pick_ids.len().to_string(),
+            );
+            field(ui, "State", &format!("{:?}", hypothesis.lifecycle));
+        }
         ui.add_space(rhythm::LABEL_GAP);
-        note(ui, "The detector and event association are not built.");
+        note(
+            ui,
+            "Development hypotheses remain uncalibrated; external phase references are distinct from system picks.",
+        );
     });
 
     section(ui, "Geographic products");
@@ -816,6 +856,55 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             None => field(ui, "Hypocentre", format::UNAVAILABLE),
         }
     });
+    if !projected.source_estimates().is_empty() {
+        section(ui, "Development source estimates");
+        note(
+            ui,
+            "Diamonds mark point estimates. Arrival bands show declared velocity sensitivity; source and clock uncertainty are excluded. They have no calibrated coverage or warning countdown.",
+        );
+        for source in projected.source_estimates() {
+            theme::card(ui, |ui| {
+                field(ui, "Source", &source.product_id);
+                field(ui, "Revision", &source.revision.to_string());
+                field(
+                    ui,
+                    "Origin relative to session",
+                    &format!("{:.3} s", source.origin_time.nominal_s),
+                );
+                field(
+                    ui,
+                    "Calibrated origin interval",
+                    if source.origin_time.earliest_s.is_none() {
+                        format::UNAVAILABLE
+                    } else {
+                        "See source product"
+                    },
+                );
+                if let Some(point) = source.geometry.hypocenter() {
+                    field(ui, "Latitude", &format::coordinate(point.latitude_deg()));
+                    field(ui, "Longitude", &format::coordinate(point.longitude_deg()));
+                    field(
+                        ui,
+                        "Assumed depth",
+                        &format::distance_km(Some(point.depth_km())),
+                    );
+                } else {
+                    field(ui, "Location", format::UNAVAILABLE);
+                }
+                field(
+                    ui,
+                    "Calibrated horizontal uncertainty",
+                    &format::distance_km(source.horizontal_uncertainty_km),
+                );
+                field(
+                    ui,
+                    "Calibrated depth uncertainty",
+                    &format::distance_km(source.depth_uncertainty_km),
+                );
+                note(ui, &source.qualification);
+            });
+        }
+    }
 
     section(ui, "Dominant surface");
     theme::card(ui, |ui| match projected.dominant_motion() {
@@ -1224,8 +1313,8 @@ pub fn external_reference(ui: &mut Ui, projected: &Projected) {
         }
         note(
             ui,
-            "Supplied with the historical session. This system produced no \
-             detection, and nothing here was estimated by it.",
+            "Supplied with the historical session. Nothing on this reference card \
+             was estimated by this system. Development hypotheses appear separately.",
         );
     });
 }

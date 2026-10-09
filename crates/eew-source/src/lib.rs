@@ -1,0 +1,471 @@
+//! Scoped development association and fixed-depth point-source fitting.
+//!
+//! Consensus maximizes distinct station support, then minimizes arrival residual
+//! RMS under the declared constant-velocity reference. It is deterministic and
+//! bounded, not probabilistic or calibrated. Provider event IDs, header origin,
+//! geometry and quality scores are deliberately absent from the fit interface.
+//! Event identities and lifecycle remain the consuming backend owner's job.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use eew_domain::UtcTimestamp;
+use eew_products::{
+    arrival::{Phase, VelocityModel},
+    geometry::{GeoPoint, great_circle_km},
+    grid::Grid,
+};
+use serde::{Deserialize, Serialize};
+
+/// Explicit development model, scope, support and work limits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceConfig {
+    pub model: VelocityModel,
+    pub grid: Grid,
+    pub fixed_depth_km: f64,
+    pub residual_tolerance_s: f64,
+    pub minimum_stations: usize,
+    pub maximum_hypotheses: usize,
+    pub maximum_observations: usize,
+    pub maximum_distance_km: f64,
+    pub refinement_rounds: u32,
+    pub maximum_evaluations: u64,
+}
+
+impl SourceConfig {
+    /// Validate deserialized values before any search/allocation.
+    pub fn validate(&self) -> Result<(), SourceError> {
+        let grid = &self.grid;
+        Grid::new(
+            grid.grid_id.clone(),
+            grid.min_latitude_deg(),
+            grid.max_latitude_deg(),
+            grid.min_longitude_deg(),
+            grid.max_longitude_deg(),
+            grid.rows(),
+            grid.columns(),
+        )
+        .map_err(|_| SourceError::InvalidConfig("grid"))?;
+        VelocityModel::new(
+            &self.model.model_id,
+            self.model.velocity(Phase::P),
+            self.model.velocity(Phase::S),
+            self.model.fractional_uncertainty(),
+        )
+        .map_err(|_| SourceError::InvalidConfig("velocity model"))?;
+        if grid.crs != "EPSG:4326"
+            || grid.grid_id.is_empty()
+            || grid.grid_id.len() > 128
+            || self.model.model_id.is_empty()
+            || self.model.model_id.len() > 128
+            || self.model.velocity(Phase::S) < 0.1
+            || self.model.velocity(Phase::P) > 50.0
+            || grid.rows() < 2
+            || grid.columns() < 2
+            || grid.cell_count() > 4096
+            || !(0.0..=80.0).contains(&self.fixed_depth_km)
+            || !(0.000001..=10.0).contains(&self.residual_tolerance_s)
+            || !(4..=64).contains(&self.minimum_stations)
+            || !(1..=8).contains(&self.maximum_hypotheses)
+            || !(self.minimum_stations..=256).contains(&self.maximum_observations)
+            || !(1.0..=1000.0).contains(&self.maximum_distance_km)
+            || self.refinement_rounds > 6
+            || !(1..=10_000_000).contains(&self.maximum_evaluations)
+        {
+            return Err(SourceError::InvalidConfig("scope/support/work limits"));
+        }
+        Ok(())
+    }
+
+    fn contains(&self, point: &GeoPoint) -> bool {
+        (self.grid.min_latitude_deg()..=self.grid.max_latitude_deg())
+            .contains(&point.latitude_deg())
+            && (self.grid.min_longitude_deg()..=self.grid.max_longitude_deg())
+                .contains(&point.longitude_deg())
+    }
+}
+
+/// Only the actual onset, phase and admitted receiver geometry enter the fit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observation {
+    pub id: String,
+    /// Network/station identity, not a channel count masquerading as station support.
+    pub station_id: String,
+    pub onset_utc: UtcTimestamp,
+    pub phase: Phase,
+    pub receiver: GeoPoint,
+}
+
+/// A deterministic fit; calibrated uncertainty is unavailable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocatedHypothesis {
+    pub hypocenter: GeoPoint,
+    pub origin_utc: UtcTimestamp,
+    pub observation_ids: Vec<String>,
+    pub residual_seconds: Vec<(String, f64)>,
+    pub distinct_stations: usize,
+    pub rms_seconds: f64,
+    pub azimuthal_gap_degrees: f64,
+    pub near_scope_boundary: bool,
+    pub search_scale_km: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssociationResult {
+    pub hypotheses: Vec<LocatedHypothesis>,
+    pub unassigned_ids: Vec<String>,
+    pub out_of_scope_ids: Vec<String>,
+    pub evaluations: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum SourceError {
+    #[error("invalid source configuration: {0}")]
+    InvalidConfig(&'static str),
+    #[error("invalid source observation: {0}")]
+    InvalidObservation(&'static str),
+    #[error("source observation/work capacity exceeded")]
+    CapacityExceeded,
+    #[error("source time calculation is outside the supported range")]
+    TimeRange,
+}
+
+#[derive(Clone)]
+struct Candidate {
+    position: GeoPoint,
+    origin_relative_s: f64,
+    indices: Vec<usize>,
+    stations: usize,
+    rms: f64,
+}
+
+fn better(candidate: &Candidate, previous: &Candidate) -> bool {
+    candidate.stations > previous.stations
+        || (candidate.stations == previous.stations
+            && (candidate.indices.len() > previous.indices.len()
+                || (candidate.indices.len() == previous.indices.len()
+                    && candidate.rms.total_cmp(&previous.rms).is_lt())))
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "validated observation span is at most one hour, below exact f64 integer nanoseconds"
+)]
+fn relative_seconds(time: UtcTimestamp, anchor: UtcTimestamp) -> f64 {
+    (time.unix_nanos() - anchor.unix_nanos()) as f64 / 1_000_000_000.0
+}
+
+fn consensus(
+    position: GeoPoint,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+) -> Result<Option<Candidate>, SourceError> {
+    let mut origins = Vec::new();
+    for (index, observation) in observations.iter().enumerate() {
+        *evaluations = evaluations
+            .checked_add(1)
+            .ok_or(SourceError::CapacityExceeded)?;
+        if *evaluations > config.maximum_evaluations {
+            return Err(SourceError::CapacityExceeded);
+        }
+        if great_circle_km(&position, &observation.receiver) > config.maximum_distance_km {
+            continue;
+        }
+        let travel =
+            config
+                .model
+                .travel_time_s(observation.phase, &position, &observation.receiver);
+        let inferred = relative_seconds(observation.onset_utc, anchor) - travel;
+        if !inferred.is_finite() {
+            return Err(SourceError::InvalidObservation("non-finite travel time"));
+        }
+        origins.push((inferred, index));
+    }
+    origins.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| observations[a.1].id.cmp(&observations[b.1].id))
+    });
+    let mut best = None;
+    for start in 0..origins.len() {
+        let end = origins.partition_point(|entry| {
+            entry.0 <= origins[start].0 + 2.0 * config.residual_tolerance_s
+        });
+        let middle = (origins[start].0 + origins[end - 1].0) / 2.0;
+        let mut chosen: BTreeMap<(&str, &str), (f64, usize)> = BTreeMap::new();
+        for &(origin, index) in &origins[start..end] {
+            let observation = observations[index];
+            let key = (observation.station_id.as_str(), observation.phase.label());
+            let replace = chosen
+                .get(&key)
+                .is_none_or(|previous| (origin - middle).abs() < (previous.0 - middle).abs());
+            if replace {
+                chosen.insert(key, (origin, index));
+            }
+        }
+        let mut selected: Vec<_> = chosen.into_values().collect();
+        loop {
+            let stations = selected
+                .iter()
+                .map(|&(_, index)| observations[index].station_id.as_str())
+                .collect::<BTreeSet<_>>()
+                .len();
+            if stations < config.minimum_stations {
+                break;
+            }
+            let origin =
+                selected.iter().map(|&(origin, _)| origin).sum::<f64>() / count_f64(selected.len());
+            let Some((worst, residual)) = selected
+                .iter()
+                .enumerate()
+                .map(|(i, &(value, _))| (i, (value - origin).abs()))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+            else {
+                break;
+            };
+            if residual > config.residual_tolerance_s {
+                selected.remove(worst);
+                continue;
+            }
+            let rms = (selected
+                .iter()
+                .map(|&(value, _)| (value - origin).powi(2))
+                .sum::<f64>()
+                / count_f64(selected.len()))
+            .sqrt();
+            let candidate = Candidate {
+                position,
+                origin_relative_s: origin,
+                indices: selected.iter().map(|&(_, i)| i).collect(),
+                stations,
+                rms,
+            };
+            if best.as_ref().is_none_or(|old| better(&candidate, old)) {
+                best = Some(candidate);
+            }
+            break;
+        }
+    }
+    Ok(best)
+}
+
+fn count_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+fn search(
+    grid: &Grid,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+) -> Result<Option<Candidate>, SourceError> {
+    let mut best = None;
+    for point in grid
+        .cell_centers()
+        .map_err(|_| SourceError::InvalidConfig("grid centers"))?
+    {
+        let position = GeoPoint::new(
+            point.latitude_deg(),
+            point.longitude_deg(),
+            config.fixed_depth_km,
+        )
+        .map_err(|_| SourceError::InvalidConfig("source geometry"))?;
+        if let Some(candidate) = consensus(position, observations, anchor, config, evaluations)?
+            && best.as_ref().is_none_or(|old| better(&candidate, old))
+        {
+            best = Some(candidate);
+        }
+    }
+    Ok(best)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rounded relative time is explicitly bounded to 1e14 ns and converted with checked UTC addition"
+)]
+fn origin_timestamp(anchor: UtcTimestamp, seconds: f64) -> Result<UtcTimestamp, SourceError> {
+    let nanos = (seconds * 1_000_000_000.0).round();
+    if !nanos.is_finite() || nanos.abs() > 100_000_000_000_000.0 {
+        return Err(SourceError::TimeRange);
+    }
+    let value = anchor
+        .unix_nanos()
+        .checked_add(nanos as i64)
+        .ok_or(SourceError::TimeRange)?;
+    UtcTimestamp::from_unix_nanos(value).map_err(|_| SourceError::TimeRange)
+}
+
+fn azimuthal_gap(position: &GeoPoint, observations: &[&Observation], indices: &[usize]) -> f64 {
+    let mut stations = BTreeMap::new();
+    for &index in indices {
+        let observation = observations[index];
+        let receiver = &observation.receiver;
+        let delta = (receiver.longitude_deg() - position.longitude_deg()).to_radians();
+        let a = position.latitude_deg().to_radians();
+        let b = receiver.latitude_deg().to_radians();
+        let bearing = (delta.sin() * b.cos())
+            .atan2(a.cos() * b.sin() - a.sin() * b.cos() * delta.cos())
+            .to_degrees()
+            .rem_euclid(360.0);
+        stations.insert(&observation.station_id, bearing);
+    }
+    let mut bearings: Vec<_> = stations.into_values().collect();
+    bearings.sort_by(f64::total_cmp);
+    let Some(first) = bearings.first() else {
+        return 360.0;
+    };
+    let Some(last) = bearings.last() else {
+        return 360.0;
+    };
+    bearings
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .fold(first + 360.0 - last, f64::max)
+}
+
+/// Associate the currently available observations into several independent fits.
+/// No provider event grouping or source parameters are accepted by this API.
+///
+/// # Errors
+/// Invalid configuration/identity/time or exceeded work returns no partial result.
+pub fn associate(
+    observations: &[Observation],
+    config: &SourceConfig,
+) -> Result<AssociationResult, SourceError> {
+    config.validate()?;
+    if observations.len() > config.maximum_observations {
+        return Err(SourceError::CapacityExceeded);
+    }
+    let mut ids = BTreeSet::new();
+    let mut available = Vec::new();
+    let mut out_of_scope_ids = Vec::new();
+    for observation in observations {
+        if observation.id.is_empty()
+            || observation.id.len() > 256
+            || observation.station_id.is_empty()
+            || observation.station_id.len() > 256
+            || !ids.insert(&observation.id)
+        {
+            return Err(SourceError::InvalidObservation(
+                "empty/overbound/duplicate identity",
+            ));
+        }
+        GeoPoint::new(
+            observation.receiver.latitude_deg(),
+            observation.receiver.longitude_deg(),
+            observation.receiver.depth_km(),
+        )
+        .map_err(|_| SourceError::InvalidObservation("receiver geometry"))?;
+        if !(-5.0..=10.0).contains(&observation.receiver.depth_km())
+            || !config.contains(&observation.receiver)
+        {
+            out_of_scope_ids.push(observation.id.clone());
+        } else {
+            available.push(observation);
+        }
+    }
+    available.sort_by(|a, b| a.id.cmp(&b.id));
+    out_of_scope_ids.sort();
+    let mut result = AssociationResult {
+        hypotheses: Vec::new(),
+        unassigned_ids: Vec::new(),
+        out_of_scope_ids,
+        evaluations: 0,
+    };
+    let Some(anchor) = available.iter().map(|obs| obs.onset_utc).min() else {
+        return Ok(result);
+    };
+    if available
+        .iter()
+        .any(|obs| obs.onset_utc.unix_nanos() - anchor.unix_nanos() > 3_600_000_000_000)
+    {
+        return Err(SourceError::TimeRange);
+    }
+    while result.hypotheses.len() < config.maximum_hypotheses
+        && available.len() >= config.minimum_stations
+    {
+        let Some(mut best) = search(
+            &config.grid,
+            &available,
+            anchor,
+            config,
+            &mut result.evaluations,
+        )?
+        else {
+            break;
+        };
+        let mut lat_step = (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
+            / f64::from(config.grid.rows());
+        let mut lon_step = (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
+            / f64::from(config.grid.columns());
+        for _ in 0..config.refinement_rounds {
+            let grid = Grid::new(
+                "source-refinement",
+                (best.position.latitude_deg() - lat_step).max(config.grid.min_latitude_deg()),
+                (best.position.latitude_deg() + lat_step).min(config.grid.max_latitude_deg()),
+                (best.position.longitude_deg() - lon_step).max(config.grid.min_longitude_deg()),
+                (best.position.longitude_deg() + lon_step).min(config.grid.max_longitude_deg()),
+                11,
+                11,
+            )
+            .map_err(|_| SourceError::InvalidConfig("refinement grid"))?;
+            if let Some(refined) =
+                search(&grid, &available, anchor, config, &mut result.evaluations)?
+                && better(&refined, &best)
+            {
+                best = refined;
+            }
+            lat_step *= 2.0 / 11.0;
+            lon_step *= 2.0 / 11.0;
+        }
+        let selected: BTreeSet<_> = best.indices.iter().copied().collect();
+        let origin_utc = origin_timestamp(anchor, best.origin_relative_s)?;
+        let mut residual_seconds = Vec::new();
+        for &index in &best.indices {
+            let observation = available[index];
+            residual_seconds.push((
+                observation.id.clone(),
+                relative_seconds(observation.onset_utc, anchor)
+                    - best.origin_relative_s
+                    - config.model.travel_time_s(
+                        observation.phase,
+                        &best.position,
+                        &observation.receiver,
+                    ),
+            ));
+        }
+        residual_seconds.sort_by(|a, b| a.0.cmp(&b.0));
+        let near_scope_boundary = (best.position.latitude_deg() - config.grid.min_latitude_deg())
+            .min(config.grid.max_latitude_deg() - best.position.latitude_deg())
+            < lat_step
+            || (best.position.longitude_deg() - config.grid.min_longitude_deg())
+                .min(config.grid.max_longitude_deg() - best.position.longitude_deg())
+                < lon_step;
+        let corner = GeoPoint::new(
+            (best.position.latitude_deg() + lat_step).min(90.0),
+            (best.position.longitude_deg() + lon_step).min(180.0),
+            config.fixed_depth_km,
+        )
+        .map_err(|_| SourceError::InvalidConfig("search scale"))?;
+        result.hypotheses.push(LocatedHypothesis {
+            hypocenter: best.position,
+            origin_utc,
+            observation_ids: residual_seconds.iter().map(|(id, _)| id.clone()).collect(),
+            residual_seconds,
+            distinct_stations: best.stations,
+            rms_seconds: best.rms,
+            azimuthal_gap_degrees: azimuthal_gap(&best.position, &available, &best.indices),
+            near_scope_boundary,
+            search_scale_km: great_circle_km(&best.position, &corner),
+        });
+        available = available
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, obs)| (!selected.contains(&i)).then_some(obs))
+            .collect();
+    }
+    result.unassigned_ids = available.iter().map(|obs| obs.id.clone()).collect();
+    Ok(result)
+}

@@ -1,8 +1,9 @@
 # Experimental EEW Groundwork
 
 A Rust foundation for an experimental earthquake early warning platform. The
-current application supports bounded development acquisition, verified historical waveform playback and
-engineering tests of station detection and picking. It does not issue earthquake
+current application supports bounded development acquisition, verified historical waveform playback,
+development association/location from external phase references, and engineering
+tests of station detection and picking. It does not issue earthquake
 warnings and is not qualified for safety decisions. Use official native alerts
 as the primary source where available.
 
@@ -40,9 +41,13 @@ excluded-sample accounting.
   immutable revision/checkpoint commits and verifies them by replay on recovery.
   Explicit continuation preserves the verified checkpoint and event namespace
   across up to eight retained journals. Receipts expose the file/directory flush boundary; power-loss qualification,
-  scientific association and source products remain open. The backend publishes
+  live scientific association and source qualification remain open. The backend publishes
   acknowledged bookkeeping state to the console's lifecycle panel and processes
   expiry while the console is disconnected.
+- Opt-in historical multi-hypothesis association, fixed-depth source fitting,
+  and conditional P/S arrival products from external phase references. The Rust
+  producer drives revisions, split/merge, withdrawal and modeled lease expiry;
+  the console retains separate sources and shows unknown calibrated uncertainty.
 - Explicit finite development provider capture with original bytes, read-back,
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
 - A separate bounded Rust local-decision lifecycle component with revisioned
@@ -112,9 +117,46 @@ offset. The archive resolves each observation against admitted StationXML epochs
 and retains missing/ambiguous epoch and out-of-session refusals. External phase
 sources can have metadata support independently of the waveform channel list.
 Provider phase-row coordinates do not supply station geometry. These retrospective
-references establish neither system picking nor receipt/availability timing;
-association and source producers remain pending. Waveform-only schemas 1 and 2
-remain readable and schema 2 remains the default.
+references establish neither system picking nor receipt/availability timing.
+Waveform-only schemas 1 and 2 remain readable and schema 2 remains the default.
+
+Historical-session schema 4 adds an optional `source_development` configuration.
+It fits available exact `P`/`S` onsets against StationXML receiver geometry, without
+using provider event grouping, source coordinates, quality scores or catalogue
+parameters as inferred answers. Availability is onset plus the declared delay;
+this is a retrospective modeled schedule, not captured latency. The bounded
+constant-velocity search maximizes distinct station support, then observation
+support, then minimizes residual RMS. Depth is assumed; probabilities, calibrated
+origin/location coverage and magnitude are unavailable. Poor station geometry or
+a fit at the search boundary retains a tentative source without arrival fields.
+
+Set the following object on a permitted schema-4 descriptor, then open that
+descriptor with the existing historical session action. These values are an
+authored development example, not a selected Southern California model:
+
+~~~json
+"source_development": {
+  "fitting": {
+    "model": {"model_id": "uncalibrated-constant-development/1", "p_velocity_km_s": 6.0, "s_velocity_km_s": 3.5, "fractional_uncertainty": 0.1},
+    "grid": {"grid_id": "development-scope", "crs": "EPSG:4326", "min_latitude_deg": 34.5, "max_latitude_deg": 35.5, "min_longitude_deg": -118.5, "max_longitude_deg": -117.5, "rows": 21, "columns": 21},
+    "fixed_depth_km": 10.0, "residual_tolerance_s": 0.3,
+    "minimum_stations": 4, "maximum_hypotheses": 4, "maximum_observations": 64,
+    "maximum_distance_km": 200.0, "refinement_rounds": 3, "maximum_evaluations": 2000000
+  },
+  "availability_delay_nanos": 200000000, "observation_window_nanos": 30000000000,
+  "event_lease_nanos": 10000000000, "maximum_updates": 64, "maximum_total_evaluations": 20000000
+}
+~~~
+
+Source schema 2 preserves unknown origin/location uncertainty as null; the schema-1
+reader remains. Arrival bands show only declared velocity sensitivity conditional
+on the point estimate, excluding source and clock uncertainty. They establish no
+calibrated arrival coverage or warning countdown. The producer records original
+phase, metadata snapshot/epoch and interpreted configuration identities. Work,
+observation, event-owner or preparation-deadline exhaustion refuses the complete
+session before adoption. No source is inferred with fewer than four distinct
+supported stations. Regional calibration, natural multi-station accuracy,
+global fallback and qualified system detection remain open.
 
 For explicit lifecycle persistence, add `--lifecycle-root <private-new-directory>`
 to `eewd --serve`. The offline backend retains registration and acknowledgement
@@ -458,6 +500,7 @@ upgrade rewrites immutable input evidence.
 | crates/eew-capture | Immutable capture, manifests, integrity, run and exposure ledgers |
 | crates/eew-core | Configuration, orchestration, replay, causal processing, capture composition |
 | crates/eew-products | Shared versioned scientific product contracts |
+| crates/eew-source | Scoped development phase association and fixed-depth point-source fitting |
 | crates/eew-detect | Candidate detection, onset refinement, P/S engineering components |
 | crates/eew-station | Detector-input integration and station-product envelopes |
 | crates/eew-backend | Historical sessions, product state, journal, waveform viewports |

@@ -107,6 +107,7 @@ fn write_session_with(
     });
 
     let descriptor = HistoricalSession {
+        source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
         session_id: "session.test.replay".to_owned(),
         evidence_class: "synthetic_fault_injection".to_owned(),

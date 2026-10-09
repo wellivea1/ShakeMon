@@ -551,7 +551,7 @@ fn fixture_station_timing(
     })
 }
 
-fn lineage(kind: LineageKind, id: &str) -> Result<LineageReference, BackendError> {
+pub(crate) fn lineage(kind: LineageKind, id: &str) -> Result<LineageReference, BackendError> {
     Ok(LineageReference {
         kind,
         id: identity(id)?,
@@ -563,7 +563,7 @@ fn lineage(kind: LineageKind, id: &str) -> Result<LineageReference, BackendError
     clippy::too_many_arguments,
     reason = "an envelope has this many fields; a builder would hide which are required"
 )]
-fn envelope(
+pub(crate) fn envelope(
     producer: &ProducerIdentity,
     origin: ProtocolTimestamp,
     product_id: &str,

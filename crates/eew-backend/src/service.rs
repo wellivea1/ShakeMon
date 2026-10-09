@@ -477,7 +477,7 @@ impl BackendService {
     /// What this backend offers.
     #[must_use]
     pub fn capabilities(&self) -> Capabilities {
-        Capabilities {
+        let mut capabilities = Capabilities {
             protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
             product_schema_versions: vec![
                 "eew.product.service-health/1".to_owned(),
@@ -514,7 +514,18 @@ impl BackendService {
             ],
             modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
+        };
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.verified.descriptor().source_development.is_some())
+        {
+            capabilities.product_schema_versions.extend([
+                eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned(),
+                "eew.product.event-hypothesis/1".to_owned(),
+            ]);
         }
+        capabilities
     }
 
     /// The clock as the client should see it.
@@ -958,7 +969,14 @@ impl BackendService {
                 .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
                 .collect()
         } else {
-            self.detections_through(target)
+            // Replaying earlier revisions after a later revision has been held
+            // is stale, not idempotent. Resets replay the complete prefix;
+            // forward movement publishes only the newly available interval.
+            self.archive_detections
+                .iter()
+                .filter(|scheduled| scheduled.at_ns > self.position_ns && scheduled.at_ns <= target)
+                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+                .collect()
         };
         self.position_ns = target;
         self.publish(due)
@@ -1187,10 +1205,12 @@ impl BackendService {
         let detection =
             crate::detection::run(&self.producer, session_origin, &descriptor, &archive)
                 .map_err(|error| error.to_string())?;
+        let source = crate::source::run(&self.producer, &descriptor, &archive)
+            .map_err(|error| error.to_string())?;
         // The session is published as a product so a console can show what is
         // open, what it was verified against, and what it actually held --
         // including the records that would not admit.
-        let envelope = crate::scenario::session_envelope(
+        let mut envelope = crate::scenario::session_envelope(
             &self.producer,
             session_origin,
             &descriptor,
@@ -1199,6 +1219,10 @@ impl BackendService {
             detection.summary(),
         )
         .map_err(|error| error.to_string())?;
+        if source.summary.enabled {
+            envelope.payload["source_development"] =
+                serde_json::to_value(&source.summary).map_err(|error| error.to_string())?;
+        }
 
         // The reviewed reference, when the session supplies one, goes out in
         // the same batch as the session itself. Publishing it later would let a
@@ -1245,6 +1269,8 @@ impl BackendService {
         self.archive_baseline = archive_baseline;
         self.detection_summary = Some(detection.summary().clone());
         self.archive_detections = detection.scheduled().to_vec();
+        self.archive_detections.extend(source.scheduled);
+        self.archive_detections.sort_by_key(|product| product.at_ns);
         self.origin = session_origin;
         self.rate = Rate::ORIGINAL;
         self.revise_feed(&health)

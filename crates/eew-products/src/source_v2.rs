@@ -1,0 +1,138 @@
+//! Source estimates whose calibrated uncertainty may be unavailable.
+//! Schema 1 remains unchanged; unknown intervals are never encoded as zero.
+use crate::{
+    ProductError,
+    geometry::GeoPoint,
+    source::{LifecycleState, MagnitudeEstimate, SourceGeometry},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginTimeEstimate {
+    pub nominal_s: f64,
+    pub earliest_s: Option<f64>,
+    pub latest_s: Option<f64>,
+}
+
+impl OriginTimeEstimate {
+    pub fn validate(&self) -> Result<(), ProductError> {
+        if !self.nominal_s.is_finite() {
+            return Err(ProductError::invalid("origin time", "must be finite"));
+        }
+        match (self.earliest_s, self.latest_s) {
+            (None, None) => Ok(()),
+            (Some(a), Some(b))
+                if a.is_finite() && b.is_finite() && a <= self.nominal_s && self.nominal_s <= b =>
+            {
+                Ok(())
+            }
+            _ => Err(ProductError::invalid(
+                "origin interval",
+                "must be absent or a finite bracketing pair",
+            )),
+        }
+    }
+}
+
+/// Immutable revision with explicit unknown calibrated origin/location coverage.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRevisionV2 {
+    pub schema_version: String,
+    pub product_id: String,
+    pub revision: u32,
+    pub geometry: SourceGeometry,
+    pub effective_time_s: f64,
+    pub generated_time_s: f64,
+    pub origin_time: OriginTimeEstimate,
+    pub horizontal_uncertainty_km: Option<f64>,
+    pub depth_uncertainty_km: Option<f64>,
+    pub magnitude: MagnitudeEstimate,
+    pub lifecycle: LifecycleState,
+    pub evidence_class: String,
+    pub supersedes_revision: Option<u32>,
+    pub expiry_time_s: Option<f64>,
+    pub model_hashes: Vec<(String, String)>,
+    pub input_observation_ids: Vec<String>,
+    /// Meaning of unavailable uncertainty, fixed depth and input assumptions.
+    pub qualification: String,
+}
+
+impl SourceRevisionV2 {
+    pub const SCHEMA: &'static str = "eew.product.source-revision/2";
+    pub fn validate(&self) -> Result<(), ProductError> {
+        if self.schema_version != Self::SCHEMA
+            || self.revision == 0
+            || self.product_id.is_empty()
+            || !self.effective_time_s.is_finite()
+            || !self.generated_time_s.is_finite()
+            || self.qualification.is_empty()
+            || self.evidence_class.is_empty()
+            || self.expiry_time_s.is_some_and(|value| !value.is_finite())
+            || self
+                .supersedes_revision
+                .is_some_and(|value| value >= self.revision)
+            || [self.horizontal_uncertainty_km, self.depth_uncertainty_km]
+                .iter()
+                .flatten()
+                .any(|value| !value.is_finite() || *value < 0.0)
+        {
+            return Err(ProductError::invalid(
+                "source revision/2",
+                "invalid identity, time or uncertainty",
+            ));
+        }
+        if let Some(point) = self.geometry.hypocenter() {
+            GeoPoint::new(
+                point.latitude_deg(),
+                point.longitude_deg(),
+                point.depth_km(),
+            )?;
+        }
+        self.origin_time.validate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OriginTimeEstimate;
+
+    #[test]
+    fn unknown_origin_interval_round_trips_without_zero_coverage() {
+        let unknown = OriginTimeEstimate {
+            nominal_s: 4.0,
+            earliest_s: None,
+            latest_s: None,
+        };
+        assert!(unknown.validate().is_ok());
+        let value = serde_json::to_value(&unknown).expect("serializable");
+        assert!(value["earliest_s"].is_null());
+        assert!(value["latest_s"].is_null());
+        assert_eq!(
+            serde_json::from_value::<OriginTimeEstimate>(value).expect("readable"),
+            unknown
+        );
+    }
+
+    #[test]
+    fn origin_interval_requires_both_finite_bounds_bracketing_nominal() {
+        for (nominal, earliest, latest) in [
+            (4.0, Some(3.0), None),
+            (4.0, None, Some(5.0)),
+            (4.0, Some(5.0), Some(6.0)),
+            (4.0, Some(3.0), Some(f64::INFINITY)),
+            (f64::NAN, None, None),
+        ] {
+            assert!(
+                OriginTimeEstimate {
+                    nominal_s: nominal,
+                    earliest_s: earliest,
+                    latest_s: latest
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
+}

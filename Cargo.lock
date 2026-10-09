@@ -1040,6 +1040,7 @@ dependencies = [
  "eew-ingest",
  "eew-products",
  "eew-protocol",
+ "eew-source",
  "eew-station",
  "miniseed-rs",
  "serde",
@@ -1190,6 +1191,17 @@ dependencies = [
  "sha2",
  "thiserror 2.0.20",
  "time",
+]
+
+[[package]]
+name = "eew-source"
+version = "0.1.0"
+dependencies = [
+ "eew-domain",
+ "eew-products",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

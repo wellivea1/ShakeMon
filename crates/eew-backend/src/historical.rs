@@ -28,6 +28,8 @@ pub const HISTORICAL_SESSION_SCHEMA_V1: &str = "eew.historical-session/1";
 pub const HISTORICAL_SESSION_SCHEMA: &str = "eew.historical-session/2";
 /// Descriptor extension permitting hash-bound external STP phases.
 pub const HISTORICAL_SESSION_SCHEMA_V3: &str = "eew.historical-session/3";
+/// Explicit optional development source fitting and modeled availability.
+pub const HISTORICAL_SESSION_SCHEMA_V4: &str = "eew.historical-session/4";
 /// The independently versioned stream-registry contract carried by schema 2.
 pub const HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA: &str =
     "eew.historical-session.expected-stream-registry/1";
@@ -174,6 +176,8 @@ pub enum HistoricalStreamRequirement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoricalSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_development: Option<crate::source::HistoricalSourceConfig>,
     pub schema_version: String,
     /// Stable identity for this session.
     pub session_id: String,
@@ -522,9 +526,13 @@ pub struct ExternalReference {
 /// that will be worked around.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SessionError {
+    #[error("development source configuration requires historical-session schema 4")]
+    SourceRequiresSchema4,
+    #[error("invalid development source configuration: {reason}")]
+    InvalidSourceConfig { reason: String },
     #[error("session schema {observed} is not supported")]
     UnsupportedSchema { observed: String },
-    #[error("external STP phase references require historical-session schema 3")]
+    #[error("external STP phase references require historical-session schema 3 or 4")]
     ExternalPhasesRequireSchema3,
     #[error("external STP reference {path} is invalid: {reason}")]
     InvalidExternalPhases {
@@ -675,11 +683,24 @@ impl VerifiedFile {
 pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionError> {
     if !matches!(
         descriptor.schema_version.as_str(),
-        HISTORICAL_SESSION_SCHEMA_V1 | HISTORICAL_SESSION_SCHEMA | HISTORICAL_SESSION_SCHEMA_V3
+        HISTORICAL_SESSION_SCHEMA_V1
+            | HISTORICAL_SESSION_SCHEMA
+            | HISTORICAL_SESSION_SCHEMA_V3
+            | HISTORICAL_SESSION_SCHEMA_V4
     ) {
         return Err(SessionError::UnsupportedSchema {
             observed: descriptor.schema_version.clone(),
         });
+    }
+    if let Some(config) = &descriptor.source_development {
+        if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V4 {
+            return Err(SessionError::SourceRequiresSchema4);
+        }
+        config
+            .validate()
+            .map_err(|reason| SessionError::InvalidSourceConfig {
+                reason: reason.to_string(),
+            })?;
     }
     if descriptor.channels.is_empty() {
         return Err(SessionError::NoChannels);
@@ -726,7 +747,10 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     let mut path_set = BTreeSet::new();
     for reference in &descriptor.files {
         if reference.kind == ReferenceKind::ExternalStpPhases
-            && descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V3
+            && !matches!(
+                descriptor.schema_version.as_str(),
+                HISTORICAL_SESSION_SCHEMA_V3 | HISTORICAL_SESSION_SCHEMA_V4
+            )
         {
             return Err(SessionError::ExternalPhasesRequireSchema3);
         }
@@ -969,6 +993,7 @@ mod tests {
 
     fn session(files: Vec<FileReference>, channels: Vec<String>) -> HistoricalSession {
         HistoricalSession {
+            source_development: None,
             schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
             session_id: "session.test".to_owned(),
             evidence_class: "historical_scientific_replay".to_owned(),

@@ -465,6 +465,8 @@ pub fn client_hello(
             "eew.product.service-health/1".to_owned(),
             "eew.product.station-observation/1".to_owned(),
             "eew.product.source-revision/1".to_owned(),
+            eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned(),
+            "eew.product.event-hypothesis/1".to_owned(),
             "eew.product.arrival-field/1".to_owned(),
             "eew.product.ground-motion-grid/1".to_owned(),
             crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),

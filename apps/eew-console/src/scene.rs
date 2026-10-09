@@ -19,7 +19,7 @@ use eew_viz::{
     layout::Rect,
     marks::{SITE_SELECTED_RADIUS_PX, push_pin, push_rupture, push_site_marker, push_stations},
     ramp::Measure,
-    raster::{Point, Scene},
+    raster::{Command, Point, Scene},
     tokens::neutral,
 };
 
@@ -272,11 +272,14 @@ pub fn build_layers(
         );
     }
     let arrivals = projected.arrival_fields();
-    let field_for = |phase: Phase| arrivals.iter().copied().find(|field| field.phase == phase);
     if options.layers.is_on(Layer::Bands) {
         // S before P, so the nearer front draws over the farther band.
         for phase in [Phase::S, Phase::P] {
-            if let Some(field) = field_for(phase) {
+            for field in arrivals
+                .iter()
+                .copied()
+                .filter(|field| field.phase == phase)
+            {
                 push_arrival_band(&mut marks, &projection, field, clock_s);
             }
         }
@@ -285,10 +288,34 @@ pub fn build_layers(
         push_rupture(&mut marks, &projection, projected.patches(), clock_s);
     }
     for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
-        if options.layers.is_on(layer)
-            && let Some(field) = field_for(phase)
-        {
-            push_arrival_front(&mut marks, &projection, field, clock_s);
+        if options.layers.is_on(layer) {
+            for field in arrivals
+                .iter()
+                .copied()
+                .filter(|field| field.phase == phase)
+            {
+                push_arrival_front(&mut marks, &projection, field, clock_s);
+            }
+        }
+    }
+    for source in projected.source_estimates() {
+        if let Some(hypocenter) = source.geometry.hypocenter() {
+            let point = projection.project_point(hypocenter);
+            // A diamond distinguishes an inferred point estimate from stations,
+            // monitored sites and the user's inspector pin. It asserts no area
+            // of calibrated location coverage.
+            marks.push(Command::Polyline {
+                points: vec![
+                    Point::new(point.x, point.y - 7.0),
+                    Point::new(point.x + 7.0, point.y),
+                    Point::new(point.x, point.y + 7.0),
+                    Point::new(point.x - 7.0, point.y),
+                    Point::new(point.x, point.y - 7.0),
+                ],
+                colour: neutral::TEXT_PRIMARY,
+                width: 2.0,
+                dash: None,
+            });
         }
     }
     if options.layers.is_on(Layer::Stations) {
@@ -433,6 +460,11 @@ pub fn context_label_avoidance(
     }
     if let Some(hypocenter) = projected.hypocenter() {
         reserve(projection.project_point(hypocenter), 12.0);
+    }
+    for source in projected.source_estimates() {
+        if let Some(hypocenter) = source.geometry.hypocenter() {
+            reserve(projection.project_point(hypocenter), 12.0);
+        }
     }
     if let Some(point) = pinned {
         reserve(point, 12.0);
@@ -642,5 +674,99 @@ mod tests {
         let with_context = camera_status_text_with_context(&projected, Some(&camera), None, true);
         assert!(with_context.contains("offline cartographic context active"));
         assert!(!with_context.contains("no basemap"));
+    }
+
+    #[test]
+    fn every_concurrent_arrival_field_contributes_geometry() {
+        use eew_products::{
+            arrival::{ArrivalFieldRequest, Phase, VelocityModel, point_source_arrival_field},
+            geometry::GeoPoint,
+            grid::Grid,
+        };
+        let producer_template = crate::projection::bundled_envelopes_for_tests(40_000_000_000)
+            .into_iter()
+            .next()
+            .expect("template");
+        let grid = Grid::new("authored", 34.0, 36.0, -119.0, -117.0, 24, 24).expect("grid");
+        let model = VelocityModel::new("authored", 6.0, 3.5, 0.1).expect("model");
+        let mut envelopes = Vec::new();
+        for (i, lat) in [34.6, 35.4].into_iter().enumerate() {
+            for phase in [Phase::P, Phase::S] {
+                let field = point_source_arrival_field(
+                    ArrivalFieldRequest {
+                        product_id: format!("arrival.{i}.{}", phase.label()),
+                        source_revision_id: format!("source.{i}:1"),
+                        phase,
+                        origin_time_s: 0.0,
+                        model: &model,
+                        grid: &grid,
+                        evidence_class: "synthetic_fault_injection".to_owned(),
+                    },
+                    &GeoPoint::new(lat, -118.0, 10.0).expect("source"),
+                )
+                .expect("arrival");
+                let mut envelope = producer_template.clone();
+                envelope.product_id =
+                    eew_protocol::OpaqueId::new("test", &field.product_id).expect("id");
+                envelope.product_kind = eew_protocol::ProductKind::ArrivalField;
+                envelope.payload_schema_version = "eew.product.arrival-field/1".to_owned();
+                envelope.payload = serde_json::to_value(field).expect("payload");
+                envelope.lifecycle = eew_protocol::Lifecycle::Active;
+                envelopes.push(envelope);
+            }
+        }
+        let projected = Projected::from_envelopes(&envelopes);
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0)
+            .expect("camera")
+            .expect("arrival grid");
+        let projection = map_projection(&projected, Some(&camera)).expect("projection");
+        let mut layers = LayerSet::default();
+        for layer in [
+            eew_viz::layers::Layer::Graticule,
+            eew_viz::layers::Layer::Stations,
+            eew_viz::layers::Layer::Rupture,
+            eew_viz::layers::Layer::Field,
+        ] {
+            if layers.is_on(layer) {
+                layers.toggle(layer);
+            }
+        }
+        let mut expected = eew_viz::raster::Scene::new(800, 600, neutral::CANVAS);
+        for phase in [Phase::S, Phase::P] {
+            for field in projected
+                .arrival_fields()
+                .into_iter()
+                .filter(|field| field.phase == phase)
+            {
+                eew_viz::contours::push_arrival_band(&mut expected, &projection, field, 10.0);
+            }
+        }
+        for phase in [Phase::P, Phase::S] {
+            for field in projected
+                .arrival_fields()
+                .into_iter()
+                .filter(|field| field.phase == phase)
+            {
+                eew_viz::contours::push_arrival_front(&mut expected, &projection, field, 10.0);
+            }
+        }
+        assert!(!expected.commands().is_empty());
+        let scene = build(
+            &projected,
+            Some(&camera),
+            viewport,
+            10.0,
+            SceneOptions {
+                measure: Measure::Pga,
+                layers: &layers,
+                pinned: None,
+                selected_site_id: None,
+            },
+        );
+        assert!(
+            scene.commands() == expected.commands(),
+            "a concurrent phase surface was omitted"
+        );
     }
 }

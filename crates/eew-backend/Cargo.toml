@@ -18,6 +18,7 @@ eew-domain.workspace = true
 eew-ingest.workspace = true
 eew-products.workspace = true
 eew-protocol.workspace = true
+eew-source.workspace = true
 eew-station.workspace = true
 # The encoder is a real dependency, not a test one: the synthetic session a
 # tester is handed is written by this crate, and the suite opens what it writes.

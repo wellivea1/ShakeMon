@@ -101,6 +101,13 @@ impl VelocityModel {
     pub const fn fractional_uncertainty(&self) -> f64 {
         self.fractional_uncertainty
     }
+
+    /// Nominal constant-velocity duration shared by source fitting and arrivals.
+    /// This reference calculation does not represent regional crustal structure.
+    #[must_use]
+    pub fn travel_time_s(&self, phase: Phase, source: &GeoPoint, receiver: &GeoPoint) -> f64 {
+        slant_distance_km(source, receiver) / self.velocity(phase)
+    }
 }
 
 /// An arrival-time field with earliest, nominal, and latest surfaces.
@@ -258,7 +265,7 @@ pub fn point_source_arrival_field(
     request: ArrivalFieldRequest<'_>,
     hypocenter: &GeoPoint,
 ) -> Result<ArrivalField, ProductError> {
-    let (nominal_velocity, fast, slow) = request.velocities();
+    let (_, fast, slow) = request.velocities();
     let centers = request.grid.cell_centers()?;
 
     let mut earliest = Vec::with_capacity(centers.len());
@@ -268,7 +275,9 @@ pub fn point_source_arrival_field(
     for site in &centers {
         let distance = slant_distance_km(hypocenter, site);
         earliest.push(request.origin_time_s + distance / fast);
-        nominal.push(request.origin_time_s + distance / nominal_velocity);
+        nominal.push(
+            request.origin_time_s + request.model.travel_time_s(request.phase, hypocenter, site),
+        );
         latest.push(request.origin_time_s + distance / slow);
     }
 

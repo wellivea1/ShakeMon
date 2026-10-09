@@ -1261,9 +1261,8 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     note(
         ui,
         if projected.session().is_some() {
-            "This run publishes no station state. The detector that would \
-             produce it is not built, so the table is empty because nothing \
-             computed it rather than because the archive holds nothing."
+            "This run publishes no station-state product. Station detections, \
+             phase picks and source estimates have separate product views."
         } else {
             "These are fixture values from the bundled scenario. \
              No instrument produced them."

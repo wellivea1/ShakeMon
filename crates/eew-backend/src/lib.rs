@@ -31,6 +31,7 @@ pub mod scenario;
 pub mod service;
 pub mod session;
 pub mod site;
+pub mod source;
 pub mod waveform;
 
 use eew_protocol::{BackendPublicationError, IdentityError, JournalError, OpaqueId, StoreError};
@@ -48,9 +49,9 @@ pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
 pub use historical::{
     ExternalReference, FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA,
     HISTORICAL_SESSION_SCHEMA, HISTORICAL_SESSION_SCHEMA_V1, HISTORICAL_SESSION_SCHEMA_V3,
-    HistoricalComponentRole, HistoricalExpectedStream, HistoricalExpectedStreamRegistry,
-    HistoricalSession, HistoricalStreamRequirement, HistoricalTimingBasis, ReferenceKind,
-    ScientificRegistryError, VerifiedFile, VerifiedSession,
+    HISTORICAL_SESSION_SCHEMA_V4, HistoricalComponentRole, HistoricalExpectedStream,
+    HistoricalExpectedStreamRegistry, HistoricalSession, HistoricalStreamRequirement,
+    HistoricalTimingBasis, ReferenceKind, ScientificRegistryError, VerifiedFile, VerifiedSession,
 };
 pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};
 pub use service::{BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION};

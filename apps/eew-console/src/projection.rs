@@ -159,6 +159,8 @@ pub struct Projected {
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     hypocenter: Option<GeoPoint>,
+    source_estimates: Vec<eew_products::source_v2::SourceRevisionV2>,
+    hypotheses: Vec<eew_products::source::EventHypothesis>,
     /// Waveform viewports, by the channel they carry.
     viewports: std::collections::BTreeMap<String, WaveformViewport>,
     /// The open historical session, when one has been published.
@@ -248,7 +250,9 @@ impl Projected {
 
         match envelope.product_kind {
             EnvelopeKind::ArrivalField => {
-                self.arrival_fields.push(decode!(ArrivalField));
+                let field = decode!(ArrivalField);
+                self.grid.get_or_insert_with(|| field.grid.clone());
+                self.arrival_fields.push(field);
             }
             EnvelopeKind::GroundMotionGrid => {
                 let motion = decode!(GroundMotionGrid);
@@ -270,7 +274,24 @@ impl Projected {
             EnvelopeKind::HistoricalSession => {
                 self.session = Some(envelope.payload.clone());
             }
+            EnvelopeKind::EventHypothesis
+                if envelope.payload_schema_version == "eew.product.event-hypothesis/1" =>
+            {
+                self.hypotheses
+                    .push(decode!(eew_products::source::EventHypothesis));
+            }
             EnvelopeKind::SourceRevision => {
+                if envelope.payload_schema_version
+                    == eew_products::source_v2::SourceRevisionV2::SCHEMA
+                {
+                    let source = decode!(eew_products::source_v2::SourceRevisionV2);
+                    if source.validate().is_err() {
+                        self.undecodable.push(envelope.product_kind);
+                        return false;
+                    }
+                    self.source_estimates.push(source);
+                    return true;
+                }
                 let source = decode!(SourceRevision);
                 // Which kind of source this is comes from its own geometry,
                 // not from where it arrived or what it is called. An external
@@ -433,6 +454,10 @@ impl Projected {
         // itself because a delta arrived in a different sequence.
         self.arrival_fields
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
+        self.source_estimates
+            .sort_by(|left, right| left.product_id.cmp(&right.product_id));
+        self.hypotheses
+            .sort_by(|left, right| left.hypothesis_id.cmp(&right.hypothesis_id));
         self.stations
             .sort_by(|left, right| left.station_id.cmp(&right.station_id));
         self.motions
@@ -758,6 +783,15 @@ impl Projected {
     #[must_use]
     pub const fn hypocenter(&self) -> Option<&GeoPoint> {
         self.hypocenter.as_ref()
+    }
+
+    #[must_use]
+    pub fn source_estimates(&self) -> &[eew_products::source_v2::SourceRevisionV2] {
+        &self.source_estimates
+    }
+    #[must_use]
+    pub fn hypotheses(&self) -> &[eew_products::source::EventHypothesis] {
+        &self.hypotheses
     }
 
     /// The reviewed catalogue entry, when the session supplied one.
@@ -1148,6 +1182,65 @@ mod tests {
         OpaqueId, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity, ProductEnvelope, ProductKind,
         ProtocolTimestamp, Revision, Sha256Hex, SitePersistencePolicy, SitePrivacyPolicy,
     };
+
+    fn development_source(product_id: &str) -> ProductEnvelope {
+        let mut envelope = envelope(
+            product_id,
+            ProductKind::SourceRevision,
+            Lifecycle::Active,
+            serde_json::json!({
+                "schema_version":"eew.product.source-revision/2", "product_id":product_id, "revision":1,
+                "geometry":{"representation":"point_source","hypocenter":{"latitude_deg":35.0,"longitude_deg":-118.0,"depth_km":10.0}},
+                "effective_time_s":4.0, "generated_time_s":4.0,
+                "origin_time":{"nominal_s":0.1,"earliest_s":null,"latest_s":null},
+                "horizontal_uncertainty_km":null,"depth_uncertainty_km":null,
+                "magnitude":{"state":"unavailable"},"lifecycle":"growing","evidence_class":"synthetic_fault_injection",
+                "supersedes_revision":null,"expiry_time_s":15.0,"model_hashes":[],"input_observation_ids":["phase.a"],
+                "qualification":"authored development; fixed depth; calibrated uncertainty unknown"
+            }),
+        );
+        envelope.payload_schema_version =
+            eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned();
+        envelope
+    }
+
+    #[test]
+    fn plural_source_estimates_preserve_unknown_uncertainty_and_withdrawals() {
+        let first = development_source("source.a");
+        let second = development_source("source.b");
+        let projected = Projected::from_envelopes(&[second.clone(), first.clone()]);
+        assert_eq!(projected.source_estimates().len(), 2);
+        assert_eq!(projected.source_estimates()[0].product_id, "source.a");
+        assert!(projected.hypocenter().is_none());
+        assert!(projected.external_reference().is_none());
+        assert!(
+            projected.source_estimates().iter().all(
+                |p| p.horizontal_uncertainty_km.is_none() && p.origin_time.earliest_s.is_none()
+            )
+        );
+        let mut withdrawn = first;
+        withdrawn.lifecycle = Lifecycle::Expired;
+        withdrawn.status_reason = Some("lease expired".to_owned());
+        let projected = Projected::from_envelopes(&[withdrawn, second]);
+        assert_eq!(projected.source_estimates().len(), 1);
+        assert_eq!(projected.ledger.len(), 2);
+        assert!(!projected.ledger[0].drawn);
+    }
+
+    #[test]
+    fn source_estimate_refuses_invalid_coordinates_and_invented_partial_interval() {
+        for (path, value) in [
+            ("/geometry/hypocenter/latitude_deg", serde_json::json!(95.0)),
+            ("/origin_time/earliest_s", serde_json::json!(0.0)),
+        ] {
+            let mut invalid = development_source("source.invalid");
+            *invalid.payload.pointer_mut(path).expect("fixture field") = value;
+            let projected = Projected::from_envelopes(&[invalid]);
+            assert!(projected.source_estimates().is_empty());
+            assert_eq!(projected.undecodable, vec![ProductKind::SourceRevision]);
+            assert!(projected.ledger[0].decode_failed);
+        }
+    }
 
     #[test]
     fn lifecycle_projection_refuses_corrupt_or_overqualified_views_without_geography() {

@@ -14,6 +14,7 @@ members = [
   "crates/eew-map-context",
   "crates/eew-products",
   "crates/eew-protocol",
+  "crates/eew-source",
   "crates/eew-station",
   "crates/eew-viz",
   "xtask",
@@ -38,6 +39,7 @@ eew-ingest = { version = "=0.1.0", path = "crates/eew-ingest" }
 eew-map-context = { version = "=0.1.0", path = "crates/eew-map-context" }
 eew-products = { version = "=0.1.0", path = "crates/eew-products" }
 eew-protocol = { version = "=0.1.0", path = "crates/eew-protocol" }
+eew-source = { version = "=0.1.0", path = "crates/eew-source" }
 eew-station = { version = "=0.1.0", path = "crates/eew-station" }
 eew-viz = { version = "=0.1.0", path = "crates/eew-viz" }
 flate2 = { version = "=1.1.9", default-features = false, features = ["miniz_oxide"] }

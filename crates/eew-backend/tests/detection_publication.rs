@@ -304,6 +304,7 @@ fn write_session_with_epoch(
     });
 
     let descriptor = HistoricalSession {
+        source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
         session_id: "session.detection.publication".to_owned(),
         evidence_class: "synthetic_fault_injection".to_owned(),
