@@ -208,6 +208,12 @@ pub(super) fn export_physical_station_products(
     physical_development::export_station_products(arguments)
 }
 
+pub(super) fn export_physical_station_diagnostics(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    physical_development::export_station_diagnostics(arguments)
+}
+
 pub(super) fn check_physical_station_input(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
@@ -2675,11 +2681,21 @@ mod tests {
         )
     }
 
+    #[test]
+    fn physical_station_diagnostics_preserve_products_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V5,
+            PhysicalExportTestMode::Diagnostics,
+        )
+    }
+
     #[derive(Clone, Copy, PartialEq)]
     enum PhysicalExportTestMode {
         Values,
         InputCheck,
         Products,
+        Diagnostics,
     }
 
     fn check_physical_development_export_mode(
@@ -2693,6 +2709,9 @@ mod tests {
             }
             PhysicalExportTestMode::Products => {
                 physical_development::export_station_products(arguments)
+            }
+            PhysicalExportTestMode::Diagnostics => {
+                physical_development::export_station_diagnostics(arguments)
             }
         };
         {
@@ -2765,8 +2784,14 @@ mod tests {
                 assert_eq!(checks[0]["statistics"]["picks"], 0);
                 result = result["physical_export"].take();
             }
-            if mode == PhysicalExportTestMode::Products {
-                check_physical_station_product_result(&result)?;
+            if matches!(
+                mode,
+                PhysicalExportTestMode::Products | PhysicalExportTestMode::Diagnostics
+            ) {
+                check_physical_station_product_result(
+                    &result,
+                    mode == PhysicalExportTestMode::Diagnostics,
+                )?;
                 result = result["physical_export"].take();
                 let mut baseline_arguments = arguments.clone();
                 baseline_arguments[6] = fixture
@@ -2897,10 +2922,15 @@ mod tests {
 
     fn check_physical_station_product_result(
         result: &serde_json::Value,
+        diagnostics_enabled: bool,
     ) -> Result<(), Box<dyn Error>> {
         assert_eq!(
             result["schema_version"],
-            "eew.physical-station-products-development/1"
+            if diagnostics_enabled {
+                "eew.physical-station-products-development/2"
+            } else {
+                "eew.physical-station-products-development/1"
+            }
         );
         for flag in [
             "network_access",
@@ -2923,10 +2953,13 @@ mod tests {
             census["consumer_identity"],
             eew_station::STATION_PROCESSOR_IDENTITY
         );
-        assert_eq!(census["declined_pick_reasons_available"], false);
+        assert_eq!(
+            census["declined_pick_reasons_available"],
+            diagnostics_enabled
+        );
         assert_eq!(
             census["method_noise_learning_and_warmup_ranges_available"],
-            false
+            diagnostics_enabled
         );
         let methods = census["methods"].as_array().ok_or("missing methods")?;
         assert_eq!(methods.len(), 2);
@@ -2956,6 +2989,47 @@ mod tests {
                 declined += row["declined_picks"]
                     .as_u64()
                     .ok_or("missing decline count")?;
+                if diagnostics_enabled {
+                    let diagnostics = &row["station_frame_diagnostics"];
+                    assert_eq!(
+                        diagnostics["schema_version"],
+                        eew_station::STATION_FRAME_DIAGNOSTICS_SCHEMA
+                    );
+                    assert_eq!(
+                        diagnostics["declined_picks"]
+                            .as_array()
+                            .ok_or("missing individual declines")?
+                            .len() as u64,
+                        row["declined_picks"].as_u64().ok_or("missing declines")?
+                    );
+                    let mut count = 0;
+                    let mut previous_end = None;
+                    for range in diagnostics["method_ranges"]
+                        .as_array()
+                        .ok_or("missing observations")?
+                    {
+                        let start = range["first_canonical_sample_index"]
+                            .as_u64()
+                            .ok_or("missing start")?;
+                        let end = range["end_canonical_sample_index_exclusive"]
+                            .as_u64()
+                            .ok_or("missing end")?;
+                        assert!(end > start);
+                        if let Some(previous) = previous_end {
+                            assert_eq!(start, previous);
+                        }
+                        previous_end = Some(end);
+                        count += end - start;
+                    }
+                    assert_eq!(
+                        count,
+                        row["valid_values_offered"]
+                            .as_u64()
+                            .ok_or("missing supplied count")?
+                    );
+                } else {
+                    assert!(row.get("station_frame_diagnostics").is_none());
+                }
                 for candidate in row["candidates"].as_array().ok_or("missing candidates")? {
                     assert_eq!(candidate["review_status"], "unreviewed");
                     let product = &candidate["product"];

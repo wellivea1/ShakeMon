@@ -34,8 +34,15 @@
 //! on one station and a pick is a refined arrival time on one station, and
 //! neither is an event.
 
+mod diagnostics;
 pub mod envelope;
 mod qualified_count;
+
+pub use diagnostics::{
+    DeclinedPick, DeferredPick, DetectorObservationRange, DetectorSampleObservation,
+    DiscardedPendingCandidate, PickRefusal, RefusalNumericBits, STATION_FRAME_DIAGNOSTICS_SCHEMA,
+    StationFrameDiagnostics,
+};
 
 pub use qualified_count::{
     QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY,
@@ -329,6 +336,7 @@ pub struct FrameOutcome {
     picks: Vec<PhasePick>,
     resets: Vec<FrameResetReason>,
     precision_continuity: Option<PrecisionContinuityAdmission>,
+    diagnostics: Option<StationFrameDiagnostics>,
 }
 
 /// Exact reported times and the allowance used for a nonzero continuous boundary.
@@ -367,6 +375,19 @@ impl FrameOutcome {
     #[must_use]
     pub const fn precision_continuity(&self) -> Option<&PrecisionContinuityAdmission> {
         self.precision_continuity.as_ref()
+    }
+
+    /// Present only for [`StationProcessor::observe_with_diagnostics`].
+    #[must_use]
+    pub const fn diagnostics(&self) -> Option<&StationFrameDiagnostics> {
+        self.diagnostics.as_ref()
+    }
+
+    fn with_diagnostics(enabled: bool) -> Self {
+        Self {
+            diagnostics: enabled.then(StationFrameDiagnostics::default),
+            ..Self::default()
+        }
     }
 }
 
@@ -610,6 +631,29 @@ where
         frame: &DetectorInputFrame,
         clock: &dyn Clock,
     ) -> Result<FrameOutcome, StationError> {
+        self.observe_impl(frame, clock, false)
+    }
+
+    /// Consumes the same frame with bounded actual method/disposition records.
+    /// Diagnostic work is included in adapter compute time. Scientific settings,
+    /// state transitions and product formats are unchanged.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::observe`], with the same rollback.
+    pub fn observe_with_diagnostics(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+    ) -> Result<FrameOutcome, StationError> {
+        self.observe_impl(frame, clock, true)
+    }
+
+    fn observe_impl(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+        diagnostics_enabled: bool,
+    ) -> Result<FrameOutcome, StationError> {
         // Reject a contradictory upstream timeline before advancing any
         // station state or counter.
         let frame_timing = frame.timing_breakdown()?;
@@ -637,7 +681,7 @@ where
         let group = frame.component_window().summary().group.clone();
         let prior = self.stations.get(&group).cloned();
         let counters = self.counters.clone();
-        match self.observe_inner(frame, clock, frame_timing, started) {
+        match self.observe_inner(frame, clock, frame_timing, started, diagnostics_enabled) {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 match prior {
@@ -660,6 +704,7 @@ where
         clock: &dyn Clock,
         frame_timing: DetectorInputTimingBreakdown,
         started: ClockReading,
+        diagnostics_enabled: bool,
     ) -> Result<FrameOutcome, StationError> {
         bump(&mut self.counters.frames_observed)?;
         let summary = frame.component_window().summary();
@@ -667,8 +712,9 @@ where
 
         let Some(canonical) = frame.canonical() else {
             bump(&mut self.counters.frames_without_canonical_output)?;
-            let mut outcome = FrameOutcome::default();
+            let mut outcome = FrameOutcome::with_diagnostics(diagnostics_enabled);
             if let Some(station) = self.stations.get_mut(&group) {
+                station.record_pending_discard(&mut outcome, FrameResetReason::NoCanonicalOutput);
                 station.reset(FrameResetReason::NoCanonicalOutput);
                 outcome.resets.push(FrameResetReason::NoCanonicalOutput);
                 bump(&mut self.counters.resets)?;
@@ -677,7 +723,7 @@ where
         };
         let Some(start_utc) = canonical.output_start_utc() else {
             bump(&mut self.counters.frames_without_canonical_output)?;
-            return Ok(FrameOutcome::default());
+            return Ok(FrameOutcome::with_diagnostics(diagnostics_enabled));
         };
         let basis = canonical.basis();
         let rate_hz = basis.target_sample_rate_hz;
@@ -699,10 +745,14 @@ where
             .ok_or(StationError::CounterOverflow)?;
         if valid_values.is_empty() {
             bump(&mut self.counters.frames_without_valid_canonical_samples)?;
-            let mut outcome = FrameOutcome::default();
+            let mut outcome = FrameOutcome::with_diagnostics(diagnostics_enabled);
             if let Some(station) = self.stations.get_mut(&group)
                 && station.state_start_utc.is_some()
             {
+                station.record_pending_discard(
+                    &mut outcome,
+                    FrameResetReason::InvalidCanonicalSamples,
+                );
                 station.reset(FrameResetReason::InvalidCanonicalSamples);
                 outcome
                     .resets
@@ -745,7 +795,7 @@ where
         // Reasons are collected before any sample is consumed, so a frame that
         // both resets and produces a candidate reports the reset that preceded
         // the candidate rather than one discovered afterwards.
-        let mut outcome = FrameOutcome::default();
+        let mut outcome = FrameOutcome::with_diagnostics(diagnostics_enabled);
         {
             let station = self
                 .stations
@@ -762,6 +812,7 @@ where
                 // Rebuild every rate-derived window/coefficient before consuming
                 // a sample. Failed admission leaves the previous state intact.
                 let detector = (self.make_detector)(f64::from(rate_hz))?;
+                station.record_pending_discard(&mut outcome, FrameResetReason::SampleRateChanged);
                 *station = StationState::new(detector, &self.config, f64::from(rate_hz))?;
             }
             if reasons.is_empty()
@@ -774,6 +825,7 @@ where
                 bump(&mut self.counters.precision_continuations)?;
             }
             for reason in reasons {
+                station.record_pending_discard(&mut outcome, reason);
                 station.reset(reason);
                 outcome.resets.push(reason);
                 bump(&mut self.counters.resets)?;
@@ -817,7 +869,33 @@ where
                         .north
                         .mul_add(vector.north, vector.east * vector.east),
                 );
+                let before = outcome.diagnostics.as_ref().map(|_| {
+                    (
+                        station.detector.phase(),
+                        station.detector.characteristic_value().is_some(),
+                        station.detector.samples_seen(),
+                    )
+                });
                 let step = station.detector.observe(vector.z_up, eligibility);
+                if let (Some(diagnostics), Some((phase_before, available_before, samples_before))) =
+                    (outcome.diagnostics.as_mut(), before)
+                {
+                    diagnostics.record_sample(
+                        valid_from + offset,
+                        DetectorSampleObservation {
+                            phase_before,
+                            phase_after: step.phase,
+                            characteristic_available_before: available_before,
+                            characteristic_available_after: station
+                                .detector
+                                .characteristic_value()
+                                .is_some(),
+                            noise_updated: step.noise_updated,
+                            sample_count_advanced: station.detector.samples_seen() > samples_before,
+                            eligibility,
+                        },
+                    );
+                }
                 if let Some(onset) = step.candidate {
                     crossings.push(TimedCrossing {
                         onset,
@@ -854,7 +932,7 @@ where
             bump(&mut self.counters.candidates)?;
         }
 
-        outcome.picks = self.refine_pending(&group)?;
+        outcome.picks = self.refine_pending(&group, outcome.diagnostics.as_mut())?;
         let completed = clock.now()?;
         if completed.utc.utc() < started.utc.utc() {
             return Err(StationTimingError::UtcBoundaryReversed {
@@ -1020,6 +1098,7 @@ where
     fn refine_pending(
         &mut self,
         group: &ComponentGroupKey,
+        mut diagnostics: Option<&mut StationFrameDiagnostics>,
     ) -> Result<Vec<PhasePick>, StationError> {
         let mut picks = Vec::new();
         let mut still_pending = Vec::new();
@@ -1031,9 +1110,15 @@ where
             let refinement = station
                 .refinement
                 .refine(&self.config.refinement, candidate.first_crossing_index);
-            if let Err(refine::Refused::WindowIncomplete { .. }) = refinement {
+            if let Err(refusal @ refine::Refused::WindowIncomplete { .. }) = refinement {
                 // Not a decision yet. The observation wait has not elapsed, and
                 // saying how much is left is more useful than a guess.
+                if let Some(diagnostics) = diagnostics.as_mut() {
+                    diagnostics.deferred_picks.push(DeferredPick {
+                        candidate_id: candidate.candidate_id.clone(),
+                        refusal,
+                    });
+                }
                 still_pending.push(candidate);
                 continue;
             }
@@ -1073,7 +1158,7 @@ where
                 first_motion,
             );
             match determination {
-                Some(determination) => {
+                Ok(determination) => {
                     let onset_utc = station
                         .energy
                         .time_at(determination.refinement.onset_index)?;
@@ -1087,7 +1172,12 @@ where
                         previous_onset_index: determination.refinement.onset_index,
                     };
                 }
-                None => {
+                Err(refusal) => {
+                    if let Some(diagnostics) = diagnostics.as_mut() {
+                        diagnostics
+                            .declined_picks
+                            .push(DeclinedPick::new(candidate.candidate_id, refusal));
+                    }
                     self.counters.declined_picks = self.counters.declined_picks.saturating_add(1);
                 }
             }
@@ -1123,7 +1213,7 @@ struct Determination {
 /// evidence, and never as a second opinion on an arrival the P path judged on
 /// its merits.
 ///
-/// Returning `None` is a complete answer: the arrival was real enough to
+/// Returning a typed refusal is a complete answer: the arrival was real enough to
 /// produce a candidate, and neither path can name it.
 fn determine(
     config: &StationProcessorConfig,
@@ -1135,7 +1225,7 @@ fn determine(
     refinement: Result<Refinement, refine::Refused>,
     evolution: AmplitudeEvolution,
     first_motion: Option<FirstMotion>,
-) -> Option<Determination> {
+) -> Result<Determination, PickRefusal> {
     let p = p_pick::assess(
         &config.p_thresholds,
         true,
@@ -1147,8 +1237,12 @@ fn determine(
     );
     match p {
         p_pick::Outcome::P(support) | p_pick::Outcome::Indeterminate(support) => {
-            let family = p_pick::family_of(&p)?;
-            Some(Determination {
+            let family = if matches!(p, p_pick::Outcome::P(_)) {
+                PhaseFamily::P
+            } else {
+                PhaseFamily::Indeterminate
+            };
+            Ok(Determination {
                 family,
                 picker: p_pick::PICKER,
                 picker_version: p_pick::PICKER_VERSION,
@@ -1160,7 +1254,9 @@ fn determine(
                 threshold_version: config.p_thresholds.version.clone(),
             })
         }
-        p_pick::Outcome::Rejected(p_pick::Rejected::NotFirstArrival { .. }) => {
+        p_pick::Outcome::Rejected(p_pick::Rejected::NotFirstArrival {
+            previous_onset_index,
+        }) => {
             let s = s_pick::assess(
                 &config.s_thresholds,
                 true,
@@ -1170,10 +1266,19 @@ fn determine(
             );
             let support = match &s {
                 s_pick::Outcome::S(support) | s_pick::Outcome::Indeterminate(support) => *support,
-                s_pick::Outcome::Rejected(_) => return None,
+                s_pick::Outcome::Rejected(reason) => {
+                    return Err(PickRefusal::S {
+                        previous_onset_index,
+                        reason: *reason,
+                    });
+                }
             };
-            Some(Determination {
-                family: s_pick::family_of(&s)?,
+            Ok(Determination {
+                family: if matches!(s, s_pick::Outcome::S(_)) {
+                    PhaseFamily::S
+                } else {
+                    PhaseFamily::Indeterminate
+                },
                 picker: s_pick::PICKER,
                 picker_version: s_pick::PICKER_VERSION,
                 refinement: support.refinement,
@@ -1186,7 +1291,7 @@ fn determine(
                 threshold_version: config.s_thresholds.version.clone(),
             })
         }
-        p_pick::Outcome::Rejected(_) => None,
+        p_pick::Outcome::Rejected(reason) => Err(PickRefusal::P { reason }),
     }
 }
 
@@ -1247,6 +1352,21 @@ fn build_pick(
 }
 
 impl<D: CandidateDetector> StationState<D> {
+    fn record_pending_discard(&self, outcome: &mut FrameOutcome, reason: FrameResetReason) {
+        if let Some(diagnostics) = outcome.diagnostics.as_mut() {
+            diagnostics
+                .discarded_pending_candidates
+                .extend(
+                    self.pending
+                        .iter()
+                        .map(|candidate| DiscardedPendingCandidate {
+                            candidate_id: candidate.candidate_id.clone(),
+                            reset_reason: reason,
+                        }),
+                );
+        }
+    }
+
     fn new(
         detector: D,
         config: &StationProcessorConfig,
@@ -1693,6 +1813,177 @@ mod tests {
     use super::{EnergyRing, StationError, candidate_identity, precision_limits};
     use eew_detect::StreamIdentity;
     use eew_domain::UtcTimestamp;
+
+    #[test]
+    fn determination_retains_actual_terminal_paths_and_all_supported_families() {
+        use super::{PickRefusal, StationProcessorConfig, determine};
+        use eew_detect::{
+            AmplitudeEvolution, ArrivalHistory, p_pick,
+            pick::{OnsetQuality, PhaseFamily},
+            polarization::Polarization,
+            refine::{Refinement, Refused},
+            s_pick,
+        };
+        let config = StationProcessorConfig::unselected();
+        let vertical = Polarization {
+            rectilinearity: 0.99,
+            horizontality: 0.0,
+            horizontal_energy_fraction: 0.0,
+        };
+        let horizontal = Polarization {
+            rectilinearity: 0.99,
+            horizontality: 1.0,
+            horizontal_energy_fraction: 1.0,
+        };
+        let refinement = Refinement {
+            onset_index: 100,
+            shift_samples: 0,
+            quality: OnsetQuality::Impulsive,
+            observation_wait_samples: 10,
+            variance_ratio: 10.0,
+        };
+        let later = ArrivalHistory::Subsequent {
+            previous_onset_index: 42,
+        };
+        for (history, polarization, evolution, family) in [
+            (
+                ArrivalHistory::First,
+                vertical,
+                AmplitudeEvolution {
+                    horizontal_growth: 1.0,
+                    vertical_growth: 8.0,
+                },
+                PhaseFamily::P,
+            ),
+            (
+                ArrivalHistory::First,
+                horizontal,
+                AmplitudeEvolution {
+                    horizontal_growth: 8.0,
+                    vertical_growth: 1.0,
+                },
+                PhaseFamily::Indeterminate,
+            ),
+            (
+                later,
+                horizontal,
+                AmplitudeEvolution {
+                    horizontal_growth: 8.0,
+                    vertical_growth: 1.0,
+                },
+                PhaseFamily::S,
+            ),
+            (
+                later,
+                vertical,
+                AmplitudeEvolution {
+                    horizontal_growth: 2.0,
+                    vertical_growth: 8.0,
+                },
+                PhaseFamily::Indeterminate,
+            ),
+        ] {
+            assert_eq!(
+                determine(
+                    &config,
+                    history,
+                    Ok(polarization),
+                    Ok(refinement),
+                    evolution,
+                    None
+                )
+                .expect("authored supported determination")
+                .family,
+                family
+            );
+        }
+        let evolution = AmplitudeEvolution {
+            horizontal_growth: 8.0,
+            vertical_growth: 1.0,
+        };
+        assert_eq!(
+            determine(
+                &config,
+                ArrivalHistory::First,
+                Ok(vertical),
+                Err(Refused::MinimumAtWindowEdge),
+                evolution,
+                None
+            ),
+            Err(PickRefusal::P {
+                reason: p_pick::Rejected::OnsetNotRefined {
+                    detail: Refused::MinimumAtWindowEdge
+                }
+            })
+        );
+        assert_eq!(
+            determine(
+                &config,
+                later,
+                Ok(vertical),
+                Err(Refused::MinimumAtWindowEdge),
+                evolution,
+                None
+            ),
+            Err(PickRefusal::S {
+                previous_onset_index: 42,
+                reason: s_pick::Rejected::OnsetNotRefined {
+                    detail: Refused::MinimumAtWindowEdge
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn terminal_refusal_json_retains_nonfinite_and_signed_zero_measurement_bits() {
+        use super::{DeclinedPick, PickRefusal};
+        use eew_detect::{p_pick, refine::Refused, s_pick};
+        let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+        for measured in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, nan] {
+            for refusal in [
+                PickRefusal::P {
+                    reason: p_pick::Rejected::NoArrival {
+                        measured,
+                        required: 2.0,
+                    },
+                },
+                PickRefusal::S {
+                    previous_onset_index: 42,
+                    reason: s_pick::Rejected::NoArrival {
+                        measured,
+                        required: 2.0,
+                    },
+                },
+                PickRefusal::P {
+                    reason: p_pick::Rejected::OnsetNotRefined {
+                        detail: Refused::InsufficientSeparation {
+                            ratio: measured,
+                            required: 2.0,
+                        },
+                    },
+                },
+                PickRefusal::S {
+                    previous_onset_index: 42,
+                    reason: s_pick::Rejected::OnsetNotRefined {
+                        detail: Refused::InsufficientSeparation {
+                            ratio: measured,
+                            required: 2.0,
+                        },
+                    },
+                },
+            ] {
+                let record = DeclinedPick::new("candidate".to_owned(), refusal);
+                let value = serde_json::to_value(&record).expect("lossless diagnostic projection");
+                assert_eq!(record.numeric_f64_bits.len(), 2);
+                assert_eq!(record.numeric_f64_bits[0].bits_le, measured.to_le_bytes());
+                assert_eq!(
+                    value["numeric_f64_bits"][0]["bits_le"],
+                    serde_json::json!(measured.to_le_bytes())
+                );
+                assert_eq!(record.numeric_f64_bits[1].bits_le, 2.0_f64.to_le_bytes());
+            }
+        }
+    }
 
     #[test]
     fn precision_limits_refuse_zero_quanta_excess_residual_and_half_sample_ambiguity() {

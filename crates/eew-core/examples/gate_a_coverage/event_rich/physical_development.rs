@@ -101,12 +101,19 @@ enum ExportMode {
     Values,
     InputCheck,
     Products,
+    Diagnostics,
 }
 
 pub(super) fn export_station_products(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     export_impl(arguments, ExportMode::Products)
+}
+
+pub(super) fn export_station_diagnostics(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    export_impl(arguments, ExportMode::Diagnostics)
 }
 
 fn export_impl(
@@ -134,7 +141,9 @@ fn export_impl(
     }
     let (configuration, configuration_sha256) =
         load_physical_development_configuration(&PathBuf::from(&fields[2]), &fields[3])?;
-    if mode == ExportMode::Products && identities(&configuration) != CONFIGURATION_IDENTITIES_V5 {
+    if matches!(mode, ExportMode::Products | ExportMode::Diagnostics)
+        && identities(&configuration) != CONFIGURATION_IDENTITIES_V5
+    {
         return Err(
             "physical station products require explicit development configuration /5".into(),
         );
@@ -187,10 +196,11 @@ fn export_impl(
                 &interval.interval_id,
             )?);
         }
-        if mode == ExportMode::Products {
+        if matches!(mode, ExportMode::Products | ExportMode::Diagnostics) {
             station_products.push(super::physical_station_products::census(
                 &execution.frames,
                 interval,
+                mode == ExportMode::Diagnostics,
             )?);
         }
         let first_frame = export.frames.len();
@@ -244,9 +254,9 @@ fn export_impl(
             "scientific_qualification":false
         });
     }
-    if mode == ExportMode::Products {
+    if matches!(mode, ExportMode::Products | ExportMode::Diagnostics) {
         result = json!({
-            "schema_version":"eew.physical-station-products-development/1",
+            "schema_version":if mode == ExportMode::Diagnostics { "eew.physical-station-products-development/2" } else { "eew.physical-station-products-development/1" },
             "physical_export":result,"station_product_census":station_products,
             "development_only":true,"registered_experiment_run":false,
             "network_access":false,"protected_access":false,"human_review":false,

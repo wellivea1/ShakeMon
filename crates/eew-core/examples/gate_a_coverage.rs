@@ -238,12 +238,21 @@
 //! check. Its engineering probe hashes consumed values and emits no candidates
 //! or picks; it does not select or evaluate a detector on natural data.
 //! `event-rich-physical-station-products-development` takes the same arguments
-//! under explicit configuration /5. It feeds all admitted physical frames to
+//! as the physical export. `event-rich-physical-station-diagnostics-development`
+//! also takes these arguments and returns a /2 wrapper with opt-in actual
+//! detector state ranges, noise updates, typed pick rejections, refinement waits
+//! and pending candidates discarded by resets. Ranges are half-open original
+//! canonical array indices. Numeric rejection fields retain exact f64 bits,
+//! including nonfinite values. These are observed algorithm states, with no
+//! selected/calibrated readiness, phase truth or latency claim. The original
+//! /1 products mode remains available with its unchanged output contract.
+//!
+//! Both products modes require explicit configuration /5 and feed all admitted physical frames to
 //! independent StationProcessor owners with fixed unselected recursive STA/LTA
 //! and Baer-Kradolfer configurations. Complete products, parent-frame references,
 //! cumulative/per-frame statistics, resets and precision receipts are retained.
 //! Whole-record padding is marked separately from the requested interval.
-//! Individual declined-pick reasons and method noise/warmup ranges are unavailable;
+//! In the /1 products mode, individual declined-pick reasons and method noise/warmup ranges are unavailable;
 //! no labels or readiness denominators are inferred. Any scientific error refuses
 //! the complete output. Synthetic processing clocks establish no warning latency.
 //! Existing value exports and input probes retain their earlier formats/behavior.
@@ -570,6 +579,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-physical-station-products-development") => {
             event_rich::export_physical_station_products(std::env::args().skip(2))
+        }
+        Some("event-rich-physical-station-diagnostics-development") => {
+            event_rich::export_physical_station_diagnostics(std::env::args().skip(2))
         }
         Some("event-rich-physical-station-input-development-check") => {
             event_rich::check_physical_station_input(std::env::args().skip(2))

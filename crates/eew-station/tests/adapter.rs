@@ -411,6 +411,270 @@ fn processor() -> Result<Processor, Box<dyn Error>> {
     )?)
 }
 
+#[test]
+fn opt_in_diagnostics_match_both_actual_detectors_without_changing_products()
+-> Result<(), Box<dyn Error>> {
+    let produced = frames(
+        &Archive::new()?,
+        &snapshot(STATION)?,
+        &waveform(4_000, WARMUP_SAMPLES),
+        100,
+    )?;
+    check_actual_diagnostics(&produced, build_detector)?;
+    check_actual_diagnostics(&produced, |rate_hz| {
+        eew_detect::baer_kradolfer::Detector::new(
+            eew_detect::baer_kradolfer::Config::unselected(),
+            rate_hz,
+        )
+        .map_err(|error| StationError::UnusableDetector {
+            rate_hz,
+            detail: error.to_string(),
+        })
+    })
+}
+
+fn check_actual_diagnostics<D: CandidateDetector + Clone>(
+    produced: &[DetectorInputFrame],
+    make: fn(f64) -> Result<D, StationError>,
+) -> Result<(), Box<dyn Error>> {
+    let config = StationProcessorConfig::unselected();
+    let mut normal = StationProcessor::new(config.clone(), make)?;
+    let mut observed = StationProcessor::new(config, make)?;
+    let mut direct = make(50.0)?;
+    let clock = manual_clock()?;
+    let mut warmup = 0;
+    let mut noise_updates = 0;
+    let mut candidates = 0;
+    let mut picks = 0;
+    let mut terminals = std::collections::BTreeSet::new();
+    let mut owners = std::collections::BTreeSet::new();
+    for frame in produced {
+        let expected = normal.observe(frame, &clock)?;
+        let before = observed.statistics();
+        let actual = observed.observe_with_diagnostics(frame, &clock)?;
+        assert!(expected.diagnostics().is_none());
+        assert_eq!(actual.candidates(), expected.candidates());
+        assert_eq!(actual.picks(), expected.picks());
+        assert_eq!(actual.resets(), expected.resets());
+        assert_eq!(
+            actual.precision_continuity(),
+            expected.precision_continuity()
+        );
+        assert_eq!(normal.statistics(), observed.statistics());
+        let diagnostic = actual.diagnostics().ok_or("missing opt-in diagnostic")?;
+        assert_eq!(
+            diagnostic.schema_version,
+            eew_station::STATION_FRAME_DIAGNOSTICS_SCHEMA
+        );
+        for reason in actual.resets() {
+            direct.reset(reason.detector_reason());
+        }
+        let mut expected_reports = Vec::new();
+        if let Some(samples) = frame.canonical() {
+            let first = samples
+                .validity()
+                .valid_from_output_sample_index
+                .unwrap_or(samples.values().len());
+            let eligibility = match frame.component_window().summary().eligibility {
+                eew_core::ComponentEligibility::Eligible => Eligibility::Eligible,
+                eew_core::ComponentEligibility::Degraded => Eligibility::DetectOnly,
+                eew_core::ComponentEligibility::Ineligible => Eligibility::Excluded,
+            };
+            for (index, vector) in samples.values().iter().enumerate().skip(first) {
+                let phase_before = direct.phase();
+                let available_before = direct.characteristic_value().is_some();
+                let seen_before = direct.samples_seen();
+                let step = direct.observe(vector.z_up, eligibility);
+                expected_reports.push((
+                    index,
+                    eew_station::DetectorSampleObservation {
+                        phase_before,
+                        phase_after: step.phase,
+                        characteristic_available_before: available_before,
+                        characteristic_available_after: direct.characteristic_value().is_some(),
+                        noise_updated: step.noise_updated,
+                        sample_count_advanced: direct.samples_seen() > seen_before,
+                        eligibility,
+                    },
+                ));
+                warmup += usize::from(step.phase == Phase::Warmup);
+                noise_updates += usize::from(step.noise_updated);
+            }
+        }
+        let expanded = diagnostic
+            .method_ranges
+            .iter()
+            .flat_map(|range| {
+                assert!(
+                    range.first_canonical_sample_index < range.end_canonical_sample_index_exclusive
+                );
+                (range.first_canonical_sample_index..range.end_canonical_sample_index_exclusive)
+                    .map(|index| (index, range.observation))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(expanded, expected_reports);
+        owners.extend(
+            actual
+                .candidates()
+                .iter()
+                .map(|candidate| candidate.candidate_id.clone()),
+        );
+        for candidate in &diagnostic.deferred_picks {
+            assert!(owners.contains(&candidate.candidate_id));
+            assert!(!terminals.contains(&candidate.candidate_id));
+            assert!(matches!(
+                candidate.refusal,
+                eew_detect::refine::Refused::WindowIncomplete { .. }
+            ));
+        }
+        for identity in actual
+            .picks()
+            .iter()
+            .map(|pick| &pick.candidate_id)
+            .chain(
+                diagnostic
+                    .declined_picks
+                    .iter()
+                    .map(|decline| &decline.candidate_id),
+            )
+            .chain(
+                diagnostic
+                    .discarded_pending_candidates
+                    .iter()
+                    .map(|discard| &discard.candidate_id),
+            )
+        {
+            assert!(owners.contains(identity));
+            assert!(
+                terminals.insert(identity.clone()),
+                "duplicate terminal disposition"
+            );
+        }
+        assert_eq!(
+            diagnostic.declined_picks.len() as u64,
+            observed.statistics().declined_picks - before.declined_picks
+        );
+        assert_eq!(
+            owners.len() - terminals.len(),
+            observed.statistics().pending_candidates
+        );
+        candidates += actual.candidates().len();
+        picks += actual.picks().len();
+    }
+    assert!(warmup > 0 && noise_updates > 0 && candidates > 0 && picks > 0);
+    Ok(())
+}
+
+#[test]
+fn opt_in_diagnostic_failure_rolls_back_and_retries_complete_outcomes() -> Result<(), Box<dyn Error>>
+{
+    let produced = frames(
+        &Archive::new()?,
+        &snapshot(STATION)?,
+        &waveform(3_000, WARMUP_SAMPLES),
+        100,
+    )?;
+    let clock = manual_clock()?;
+    let mut reference = processor()?;
+    let mut recovered = processor()?;
+    let mut failed = false;
+    for frame in &produced {
+        let expected = reference.observe_with_diagnostics(frame, &clock)?;
+        if !failed && !expected.picks().is_empty() {
+            let before = recovered.statistics();
+            let bad = SequenceClock {
+                readings: Mutex::new(VecDeque::from([
+                    Ok(clock.now()?),
+                    Err(ClockError::Poisoned),
+                ])),
+            };
+            assert!(matches!(
+                recovered.observe_with_diagnostics(frame, &bad),
+                Err(StationError::Clock(ClockError::Poisoned))
+            ));
+            assert_eq!(recovered.statistics(), before);
+            failed = true;
+        }
+        assert_eq!(recovered.observe_with_diagnostics(frame, &clock)?, expected);
+        assert_eq!(recovered.statistics(), reference.statistics());
+    }
+    assert!(failed, "actual refined-pick frame required");
+    Ok(())
+}
+
+#[test]
+fn opt_in_diagnostics_record_pending_work_discarded_by_invalid_input() -> Result<(), Box<dyn Error>>
+{
+    let warm = validity_frames(2_450_000_000)?;
+    let ready = validity_frames(1_000_000)?;
+    let invalid = warm
+        .iter()
+        .find(|frame| {
+            frame.canonical().is_some_and(|samples| {
+                samples.validity().valid_sample_count == 0
+                    && ready.iter().any(|prior| {
+                        prior.canonical().is_some_and(|p| {
+                            p.validity().valid_sample_count > 0
+                                && p.output_end_exclusive_utc() == samples.output_start_utc()
+                        })
+                    })
+            })
+        })
+        .ok_or("no invalid frame with usable prior")?;
+    let start = invalid
+        .canonical()
+        .ok_or("no canonical")?
+        .output_start_utc();
+    let prior = ready
+        .iter()
+        .find(|frame| {
+            frame.canonical().is_some_and(|samples| {
+                samples.validity().valid_sample_count > 0
+                    && samples.output_end_exclusive_utc() == start
+            })
+        })
+        .ok_or("no prior")?;
+    let mut config = StationProcessorConfig::unselected();
+    config.refinement.post_seconds = 2.0;
+    let mut processor = StationProcessor::new(config, |rate_hz| {
+        Ok(ValidityProbe {
+            rate_hz,
+            configuration_error: false,
+            observed_bits: Rc::new(RefCell::new(Vec::new())),
+            seen: 0,
+            last_reset: ResetReason::FirstObservation,
+            emissions: Some(vec![(0, 0)]),
+        })
+    })?;
+    let clock = manual_clock()?;
+    let first = processor.observe_with_diagnostics(prior, &clock)?;
+    assert_eq!(first.candidates().len(), 1);
+    assert_eq!(processor.statistics().pending_candidates, 1);
+    assert_eq!(
+        first
+            .diagnostics()
+            .ok_or("diagnostic absent")?
+            .deferred_picks
+            .len(),
+        1
+    );
+    let second = processor.observe_with_diagnostics(invalid, &clock)?;
+    let diagnostic = second.diagnostics().ok_or("diagnostic absent")?;
+    assert_eq!(diagnostic.discarded_pending_candidates.len(), 1);
+    assert_eq!(
+        diagnostic.discarded_pending_candidates[0].candidate_id,
+        first.candidates()[0].candidate_id
+    );
+    assert_eq!(
+        diagnostic.discarded_pending_candidates[0].reset_reason,
+        FrameResetReason::InvalidCanonicalSamples
+    );
+    assert!(diagnostic.method_ranges.is_empty() && diagnostic.declined_picks.is_empty());
+    assert_eq!(processor.statistics().pending_candidates, 0);
+    assert_eq!(processor.statistics().declined_picks, 0);
+    Ok(())
+}
+
 /// Authored seam probe: record every value actually consumed and emit once
 /// after each reset, so timestamps and discarded pending state are observable.
 #[derive(Clone, Debug)]
