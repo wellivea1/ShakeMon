@@ -263,42 +263,7 @@ impl DecisionLifecycleLedgerSnapshot {
         started: Instant,
         predecessors: &[&Self],
     ) -> Result<DecisionReferenceContentReport, DecisionReferenceContentError> {
-        if predecessors.len() != usize::from(self.generation) {
-            return Err(DecisionLifecycleLedgerError::PredecessorRequired.into());
-        }
-        let journals = predecessors
-            .iter()
-            .copied()
-            .chain(std::iter::once(self))
-            .collect::<Vec<_>>();
-        for (generation, journal) in journals.iter().enumerate() {
-            if usize::from(journal.generation) != generation {
-                return Err(DecisionLifecycleLedgerError::Integrity.into());
-            }
-            if let Some(parent) = generation
-                .checked_sub(1)
-                .and_then(|index| journals.get(index))
-            {
-                super::continuation::validate_successor(
-                    parent,
-                    journal.config,
-                    parent.head,
-                    hash(
-                        &parent
-                            .owner
-                            .checkpoint_bytes()
-                            .map_err(DecisionLifecycleLedgerError::from)?,
-                    ),
-                    *journal
-                        .heads
-                        .first()
-                        .ok_or(DecisionLifecycleLedgerError::Integrity)?,
-                    parent
-                        .successor_registration_sha256()
-                        .ok_or(DecisionLifecycleLedgerError::Integrity)?,
-                )?;
-            }
-        }
+        let journals = self.retained_journals(predecessors)?;
         let metadata = fs::symlink_metadata(artifact_root)
             .map_err(|_| DecisionReferenceContentError::RootIo)?;
         if !metadata.file_type().is_dir() {

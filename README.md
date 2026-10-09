@@ -201,6 +201,41 @@ declared content digests match; inventory/root/anchor errors refuse before a
 success report. Use stopped, locally trusted storage; this command supplies no
 hostile-filesystem, current-lease, signature, warning or protective-action gate.
 
+To resolve the event identities named by decisions, supply the independently
+anchored stopped event history as well:
+
+~~~text
+cargo run -p eewctl -- decision verify-events --root PRIVATE_DECISION_ROOT --registration-sha256 RETAINED_DECISION_REGISTRATION_SHA256 --acknowledged-sequence RETAINED_DECISION_SEQUENCE --acknowledged-commit-sha256 RETAINED_DECISION_COMMIT_SHA256 --event-root PRIVATE_EVENT_ROOT --event-registration-sha256 RETAINED_EVENT_REGISTRATION_SHA256 --event-acknowledged-sequence RETAINED_EVENT_SEQUENCE --event-acknowledged-commit-sha256 RETAINED_EVENT_COMMIT_SHA256 --json
+~~~
+
+This reads every retained decision command/revision basis and resolves each
+unique event reference against exact emitted event revisions, including pruned
+state and both continuation chains. Repeated `--predecessor-root` and
+`--event-predecessor-root` locate their respective chains oldest-to-newest.
+All retained journal locks stay held throughout the check. Each match identifies
+the original event commit/generation, producer, revision schema, recorded state,
+clock epoch and raw SHA-256 of the released canonical record serialization.
+That serialization profile is project-owned JSON, not JSON Canonicalization Scheme.
+
+References outside the supplied event authority and missing revisions are
+explicit unresolved results and cause a nonzero exit. Changed or unavailable
+history, invalid anchors, incomplete chains and exhausted limits refuse before
+output. Matched revisions in verified unacknowledged tails remain separately
+marked, including tails in predecessor journals; a successor does not rewrite or
+retroactively acknowledge them. The check reads no current clock and adopts no
+state. A basis without event references reports `no_event_references_recorded`,
+which supports direct observed motion without inventing an associated event.
+
+Defaults bound unique event references to 4,096, binding work to a cooperative
+60-second deadline after both bounded histories have replayed, and complete
+JSON output to 16 MiB before anything is printed. `--max-unique-event-refs`,
+`--deadline-millis` and `--max-output-bytes` adjust these within supported limits
+(16,384 references, 300 seconds and 64 MiB). Blocking filesystem calls have no
+hard cancellation guarantee. Event/decision evidence classes stay explicit.
+Event identity/schema matching establishes neither scientific source or policy
+validity nor custody, current leases, referenced evidence content or warning
+capability. The original inspectors and byte-only content profile remain available.
+
 A stopped registered decision root can explicitly continue into a new bounded
 journal, including when the old journal is full:
 

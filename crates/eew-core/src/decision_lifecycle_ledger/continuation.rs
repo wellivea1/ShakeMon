@@ -125,6 +125,49 @@ impl DecisionLifecycleContinuationPlan {
 }
 
 impl DecisionLifecycleLedgerSnapshot {
+    pub(super) fn retained_journals<'a>(
+        &'a self,
+        predecessors: &[&'a Self],
+    ) -> Result<Vec<&'a Self>, DecisionLifecycleLedgerError> {
+        if predecessors.len() != usize::from(self.generation) {
+            return Err(DecisionLifecycleLedgerError::PredecessorRequired);
+        }
+        let journals = predecessors
+            .iter()
+            .copied()
+            .chain(std::iter::once(self))
+            .collect::<Vec<_>>();
+        for (generation, journal) in journals.iter().enumerate() {
+            if usize::from(journal.generation) != generation {
+                return Err(DecisionLifecycleLedgerError::Integrity);
+            }
+            if let Some(parent) = generation
+                .checked_sub(1)
+                .and_then(|index| journals.get(index))
+            {
+                super::continuation::validate_successor(
+                    parent,
+                    journal.config,
+                    parent.head,
+                    hash(
+                        &parent
+                            .owner
+                            .checkpoint_bytes()
+                            .map_err(DecisionLifecycleLedgerError::from)?,
+                    ),
+                    *journal
+                        .heads
+                        .first()
+                        .ok_or(DecisionLifecycleLedgerError::Integrity)?,
+                    parent
+                        .successor_registration_sha256()
+                        .ok_or(DecisionLifecycleLedgerError::Integrity)?,
+                )?;
+            }
+        }
+        Ok(journals)
+    }
+
     fn refresh_continuation(&mut self) -> Result<(), DecisionLifecycleLedgerError> {
         let next = read_seal(&self.root)?;
         self.stored_bytes = self

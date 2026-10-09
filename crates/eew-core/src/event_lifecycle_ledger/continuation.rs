@@ -125,6 +125,49 @@ impl EventLifecycleContinuationPlan {
 }
 
 impl EventLifecycleLedgerSnapshot {
+    pub(crate) fn retained_journals<'a>(
+        &'a self,
+        predecessors: &[&'a Self],
+    ) -> Result<Vec<&'a Self>, EventLifecycleLedgerError> {
+        if predecessors.len() != usize::from(self.generation) {
+            return Err(EventLifecycleLedgerError::PredecessorRequired);
+        }
+        let journals = predecessors
+            .iter()
+            .copied()
+            .chain(std::iter::once(self))
+            .collect::<Vec<_>>();
+        for (generation, journal) in journals.iter().enumerate() {
+            if usize::from(journal.generation) != generation {
+                return Err(EventLifecycleLedgerError::Integrity);
+            }
+            if let Some(parent) = generation
+                .checked_sub(1)
+                .and_then(|index| journals.get(index))
+            {
+                validate_successor(
+                    parent,
+                    journal.config,
+                    parent.head,
+                    hash(
+                        &parent
+                            .owner
+                            .checkpoint_bytes()
+                            .map_err(EventLifecycleLedgerError::from)?,
+                    ),
+                    *journal
+                        .heads
+                        .first()
+                        .ok_or(EventLifecycleLedgerError::Integrity)?,
+                    parent
+                        .successor_registration_sha256()
+                        .ok_or(EventLifecycleLedgerError::Integrity)?,
+                )?;
+            }
+        }
+        Ok(journals)
+    }
+
     fn refresh_continuation(&mut self) -> Result<(), EventLifecycleLedgerError> {
         let next = read_seal(&self.root)?;
         self.stored_bytes = self

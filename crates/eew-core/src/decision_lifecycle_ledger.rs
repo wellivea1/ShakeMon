@@ -25,7 +25,13 @@ use crate::{
 
 mod content;
 mod continuation;
+mod events;
 pub use continuation::DecisionLifecycleContinuationPlan;
+pub use events::{
+    DECISION_EVENT_BINDING_SCHEMA, DecisionEventBindingError, DecisionEventBindingLimits,
+    DecisionEventBindingReport, DecisionEventBindingResult, DecisionEventBindingStatus,
+    DecisionEventRevisionMatch, DecisionReferencePosition,
+};
 #[cfg(test)]
 mod tests;
 pub use content::{

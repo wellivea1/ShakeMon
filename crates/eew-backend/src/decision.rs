@@ -328,6 +328,30 @@ pub struct BackendDecisionSnapshot {
     predecessors: Vec<BackendDecisionSnapshot>,
 }
 impl BackendDecisionSnapshot {
+    #[must_use]
+    pub fn has_retained_unacknowledged_tail(&self) -> bool {
+        self.predecessors
+            .iter()
+            .chain(std::iter::once(self))
+            .any(Self::has_unacknowledged_tail)
+    }
+
+    /// Exact identity binding to complete stopped event history, not source/policy qualification.
+    pub fn verify_event_references(
+        &self,
+        events: &crate::lifecycle::BackendLifecycleSnapshot,
+        limits: eew_core::DecisionEventBindingLimits,
+    ) -> Result<eew_core::DecisionEventBindingReport, eew_core::DecisionEventBindingError> {
+        let previous = self
+            .predecessors
+            .iter()
+            .map(|snapshot| &snapshot.ledger)
+            .collect::<Vec<_>>();
+        let event_journals = events.retained_event_journals().collect::<Vec<_>>();
+        self.ledger
+            .verify_event_references(&previous, &event_journals, limits)
+    }
+
     pub fn verify_reference_content(
         &self,
         artifact_root: &Path,

@@ -75,6 +75,7 @@ fn wrap(
         acknowledged_head: store.head,
         root: root.to_owned(),
         registration: registration.clone(),
+        predecessors: Vec::new(),
     }
 }
 
@@ -232,13 +233,15 @@ impl BackendLifecycle {
         let root = resolve_root(&root.into())?;
         let registration = read_registration(&root)?;
         let previous = ancestors(predecessors, &registration)?;
-        read_level(
+        let mut snapshot = read_level(
             &root,
             &registration,
             registration_sha256,
             Some(acknowledged_head),
             previous.last(),
-        )
+        )?;
+        snapshot.predecessors = previous;
+        Ok(snapshot)
     }
 
     /// Explicitly register and finish a stopped root's handoff. No clock is read;
@@ -336,8 +339,21 @@ impl BackendLifecycle {
             )?;
             let (store, heads) = read_anchors(&destination, &registration, None)?;
             check_acknowledgements(&ledger, &heads)?;
-            return Ok(wrap(&destination, &registration, &store, ledger));
+            return Ok(retain_parent(
+                wrap(&destination, &registration, &store, ledger),
+                parent,
+            ));
         }
-        read_level(&destination, &registration, binding, None, Some(&parent))
+        let snapshot = read_level(&destination, &registration, binding, None, Some(&parent))?;
+        Ok(retain_parent(snapshot, parent))
     }
+}
+
+fn retain_parent(
+    mut snapshot: BackendLifecycleSnapshot,
+    mut parent: BackendLifecycleSnapshot,
+) -> BackendLifecycleSnapshot {
+    snapshot.predecessors = std::mem::take(&mut parent.predecessors);
+    snapshot.predecessors.push(parent);
+    snapshot
 }

@@ -53,6 +53,7 @@ const FIXTURE_UTC_NANOS: i64 = 1_800_000_000_000_000_000;
 const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
 
 mod decision_content;
+mod decision_events;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -139,6 +140,21 @@ enum LifecycleCommand {
 
 #[derive(Debug, Subcommand)]
 enum DecisionCommand {
+    /// Bind all retained decision event references to anchored retained event revisions.
+    VerifyEvents {
+        #[command(flatten)]
+        source: DecisionSource,
+        #[command(flatten)]
+        events: decision_events::EventSource,
+        #[arg(long, default_value_t = 4096)]
+        max_unique_event_refs: usize,
+        /// Cooperative deadline for binding after both chains have been replayed.
+        #[arg(long, default_value_t = 60000)]
+        deadline_millis: u64,
+        /// Bound the complete JSON result before any output is written.
+        #[arg(long, default_value_t = 16777216, value_parser = clap::value_parser!(u64).range(4096..=67108864))]
+        max_output_bytes: u64,
+    },
     /// Seal a verified stopped journal and preserve its exact state in a successor.
     Continue {
         #[command(flatten)]
@@ -658,6 +674,22 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
+        Command::Decision {
+            command:
+                DecisionCommand::VerifyEvents {
+                    source,
+                    events,
+                    max_unique_event_refs,
+                    deadline_millis,
+                    max_output_bytes,
+                },
+        } => decision_events::run(
+            cli.json,
+            source,
+            events,
+            eew_core::DecisionEventBindingLimits::new(*max_unique_event_refs, *deadline_millis)?,
+            *max_output_bytes,
+        ),
         Command::Decision {
             command:
                 DecisionCommand::VerifyContent {

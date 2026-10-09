@@ -389,6 +389,25 @@ async fn retained_chain_is_bounded_and_wrong_order_or_missing_seal_is_refused()
         ))
     ));
     assert!(!overflow.exists());
+    let snapshot = BackendLifecycle::read_snapshot_with_predecessors(
+        &root,
+        registration,
+        head,
+        &predecessors,
+    )?;
+    assert_eq!(snapshot.retained_event_journals().count(), 8);
+    let first = read_registration(&predecessors[0])?;
+    assert!(matches!(
+        BackendLifecycle::read_snapshot(
+            &predecessors[0],
+            control_hash(&fs::read(predecessors[0].join("registration.json"))?),
+            first.genesis
+        ),
+        Err(BackendLifecycleError::Ledger(
+            EventLifecycleLedgerError::Locked
+        ))
+    ));
+    drop(snapshot);
     let mut wrong_order = predecessors.clone();
     wrong_order.reverse();
     assert!(

@@ -271,9 +271,27 @@ pub struct BackendLifecycleSnapshot {
     acknowledged_head: EventLifecycleLedgerHead,
     root: PathBuf,
     registration: Registration,
+    predecessors: Vec<BackendLifecycleSnapshot>,
 }
 
 impl BackendLifecycleSnapshot {
+    #[must_use]
+    pub fn has_retained_unacknowledged_tail(&self) -> bool {
+        self.predecessors
+            .iter()
+            .chain(std::iter::once(self))
+            .any(Self::has_unacknowledged_tail)
+    }
+
+    pub(crate) fn retained_event_journals(
+        &self,
+    ) -> impl Iterator<Item = (&EventLifecycleLedgerSnapshot, EventLifecycleLedgerHead)> + '_ {
+        self.predecessors
+            .iter()
+            .chain(std::iter::once(self))
+            .map(|snapshot| (&snapshot.ledger, snapshot.acknowledged_head))
+    }
+
     #[must_use]
     pub fn ledger(&self) -> &EventLifecycleLedgerSnapshot {
         &self.ledger

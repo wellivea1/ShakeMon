@@ -254,7 +254,33 @@ pub struct EventLifecycleLedgerSnapshot {
     generation: u8,
 }
 
+pub(crate) struct RetainedEventRevisionBatch {
+    pub head: EventLifecycleLedgerHead,
+    pub producer: EventLifecycleProducer,
+    pub revisions: Vec<EventLifecycleRecord>,
+}
+
 impl EventLifecycleLedgerSnapshot {
+    /// Reread batches against the already replay-verified raw commit identities.
+    /// Only a single bounded commit/batch is materialized at each iterator step.
+    pub(crate) fn retained_revision_batches(
+        &self,
+    ) -> impl Iterator<Item = Result<RetainedEventRevisionBatch, EventLifecycleLedgerError>> + '_
+    {
+        self.heads.iter().map(|head| {
+            let bytes = read_commit(&self.root.join(name(head.sequence)))?;
+            if hash(&bytes) != head.commit_sha256 {
+                return Err(EventLifecycleLedgerError::Integrity);
+            }
+            let commit: Commit = serde_json::from_slice(&bytes)?;
+            Ok(RetainedEventRevisionBatch {
+                head: *head,
+                producer: commit.producer,
+                revisions: commit.revisions,
+            })
+        })
+    }
+
     /// Producer content identities remain explicitly caller supplied.
     #[must_use]
     pub fn with_producer(mut self, producer: EventLifecycleProducer) -> Self {
