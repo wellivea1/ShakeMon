@@ -2093,7 +2093,7 @@ fn human_doctor(report: &eew_core::DoctorReport) -> String {
     );
     for check in &report.checks {
         output.push_str(&format!(
-            "\n- {}: {:?} â€” {}",
+            "\n- {}: {:?} — {}",
             check.name, check.status, check.detail
         ));
     }

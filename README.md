@@ -334,8 +334,8 @@ queue. They keep that snapshot across refreshes; failed retrieval never extends
 its monotonic freshness deadline. Missing or stale metadata leaves raw capture
 intact and normalization explicitly unavailable.
 
-Metadata profiles allow 1â€“4 requests, at most 1 MiB per document and 1â€“20 seconds
-per request. Refresh intervals are 10â€“300 seconds; stale cutoffs range from the
+Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
+per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
 refresh interval to 600 seconds. Metadata and per-record normalization receipts
 have separate bounded storage reservations. The run adds `metadata-start.json`,
 `stationxml/`, `normalization/`, and `metadata-result.json`; normalized receipts
