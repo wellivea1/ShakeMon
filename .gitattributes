@@ -24,6 +24,8 @@
 /tests/fixtures/stationxml-xsd-reference/** text eol=lf
 /tests/fixtures/france-fdsn-metadata/** binary
 /tests/fixtures/provider-audit/** binary
+# STP reference IDs bind original bytes, including the authored CRLF case.
+/tests/fixtures/stp-phase-reference/*.phase binary
 /fuzz/corpus/** binary
 /tests/fixtures/console-golden/** binary
 

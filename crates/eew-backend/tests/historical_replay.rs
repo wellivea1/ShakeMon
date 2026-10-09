@@ -265,6 +265,58 @@ fn a_verified_session_opens_and_publishes_what_it_holds() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn external_phase_session_opens_through_backend_without_manufacturing_a_source()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("external-phases-command")?;
+    let path = write_session(&scratch)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V3.to_owned();
+    let row = "XF TEST HHZ 00 34.0 -118.0 100.0 P c. i 0.8 3.0 0.072";
+    let bytes = format!("700001 eq l 2017/1/10,00:00:00.003 34.0 -118.0 10.0 1.2 l 1.0\n{row}\n");
+    let phase_path = scratch.directory.join("authored.phase");
+    fs::write(&phase_path, bytes.as_bytes())?;
+    descriptor.files.push(FileReference {
+        kind: ReferenceKind::ExternalStpPhases,
+        path: phase_path,
+        sha256: hex(&Sha256::digest(bytes.as_bytes())),
+        canonical_source: None,
+    });
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut service = service()?;
+    let outcome = service.handle(&command(
+        "c.open.phase",
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..CommandArguments::default()
+        },
+    )?)?;
+    assert_eq!(outcome.result.status, CommandStatus::Completed);
+    let open = service.session().ok_or("session was not retained")?;
+    assert_eq!(open.archive.external_phases().len(), 1);
+    let input = &open.archive.external_phases()[0];
+    assert_eq!(
+        input.observation.arrival_utc.unix_nanos(),
+        ORIGIN_NANOS + 75_000_000
+    );
+    // The fixture's intentionally inadmissible metadata still opens counts;
+    // its phase cannot become a scientifically supported input.
+    assert_eq!(
+        input.support,
+        eew_backend::external_phase::ExternalPhaseSupport::MissingMetadataEpoch
+    );
+    assert!(!service.store().products().iter().any(|product| matches!(
+        product.product_kind,
+        ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
+    )));
+    let diagnostics = serde_json::to_string(&eew_backend::bundle(&service))?;
+    assert!(!diagnostics.contains(row));
+    assert!(!diagnostics.contains("700001"));
+    assert!(diagnostics.contains("external_stp_phases"));
+    Ok(())
+}
+
+#[test]
 fn a_viewport_over_synthetic_valid_records_is_bounded_and_says_what_it_is()
 -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("viewport")?;

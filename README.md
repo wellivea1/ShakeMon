@@ -105,6 +105,17 @@ matching metadata/provenance. The repository contains no general provider
 waveform corpus. A station candidate or phase pick is not an associated event.
 Use eewd or eewctl with --help for their command-line options.
 
+Historical-session schema 3 additionally accepts SHA-256-pinned
+`external_stp_phases` file references. The bounded Rust reader retains original
+provider rows, detailed phase/quality and exact phase-header origin plus decimal
+offset. The archive resolves each observation against admitted StationXML epochs
+and retains missing/ambiguous epoch and out-of-session refusals. External phase
+sources can have metadata support independently of the waveform channel list.
+Provider phase-row coordinates do not supply station geometry. These retrospective
+references establish neither system picking nor receipt/availability timing;
+association and source producers remain pending. Waveform-only schemas 1 and 2
+remain readable and schema 2 remains the default.
+
 For explicit lifecycle persistence, add `--lifecycle-root <private-new-directory>`
 to `eewd --serve`. The offline backend retains registration and acknowledgement
 anchors separately from its immutable lifecycle ledger, and verifies them on

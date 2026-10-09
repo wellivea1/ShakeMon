@@ -29,6 +29,7 @@ pub const MAX_RECORDS_PER_OBJECT: usize = 200_000;
 /// What was read, and what could not be.
 #[derive(Clone, Debug, Default)]
 pub struct ArchiveRead {
+    external_phases: Vec<crate::external_phase::HistoricalPhaseInput>,
     /// Runs by canonical source, in file order.
     runs: BTreeMap<String, Vec<SampleRun>>,
     /// The same records, normalized against the session's own StationXML.
@@ -52,6 +53,13 @@ pub struct ArchiveRead {
 }
 
 impl ArchiveRead {
+    /// External uncertain references and exact metadata admission/refusal.
+    /// Retrospective onset times imply no receipt or availability clock.
+    #[must_use]
+    pub fn external_phases(&self) -> &[crate::external_phase::HistoricalPhaseInput] {
+        &self.external_phases
+    }
+
     /// The normalized records, for the detector path.
     #[must_use]
     pub fn normalized(&self) -> &[std::sync::Arc<eew_core::NormalizedWaveformRecord>] {
@@ -156,6 +164,13 @@ pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, Backen
         // file's verified bytes can be taken exactly once.
         if file.reference.kind == ReferenceKind::StationMetadata {
             continue;
+        }
+        if let Some(phases) = file.external_phases() {
+            read.external_phases.extend(crate::external_phase::resolve(
+                &descriptor,
+                phases,
+                &metadata.snapshots,
+            ));
         }
         let bytes =
             file.take_verified_bytes()

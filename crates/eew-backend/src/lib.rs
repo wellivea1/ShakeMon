@@ -22,6 +22,7 @@ pub mod demo_session;
 pub mod demo_stations;
 pub mod detection;
 pub mod diagnostics;
+pub mod external_phase;
 pub mod feed;
 pub mod frame;
 pub mod historical;
@@ -46,10 +47,10 @@ pub use feed::{
 pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
 pub use historical::{
     ExternalReference, FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA,
-    HISTORICAL_SESSION_SCHEMA, HISTORICAL_SESSION_SCHEMA_V1, HistoricalComponentRole,
-    HistoricalExpectedStream, HistoricalExpectedStreamRegistry, HistoricalSession,
-    HistoricalStreamRequirement, HistoricalTimingBasis, ReferenceKind, ScientificRegistryError,
-    VerifiedFile, VerifiedSession,
+    HISTORICAL_SESSION_SCHEMA, HISTORICAL_SESSION_SCHEMA_V1, HISTORICAL_SESSION_SCHEMA_V3,
+    HistoricalComponentRole, HistoricalExpectedStream, HistoricalExpectedStreamRegistry,
+    HistoricalSession, HistoricalStreamRequirement, HistoricalTimingBasis, ReferenceKind,
+    ScientificRegistryError, VerifiedFile, VerifiedSession,
 };
 pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};
 pub use service::{BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION};

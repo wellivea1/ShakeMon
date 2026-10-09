@@ -24,8 +24,10 @@ use sha2::{Digest, Sha256};
 
 /// The legacy descriptor schema, retained for waveform-only H1 sessions.
 pub const HISTORICAL_SESSION_SCHEMA_V1: &str = "eew.historical-session/1";
-/// The current descriptor schema, which can declare an ADR-0041 stream registry.
+/// Default waveform descriptor, with an optional ADR-0041 stream registry.
 pub const HISTORICAL_SESSION_SCHEMA: &str = "eew.historical-session/2";
+/// Descriptor extension permitting hash-bound external STP phases.
+pub const HISTORICAL_SESSION_SCHEMA_V3: &str = "eew.historical-session/3";
 /// The independently versioned stream-registry contract carried by schema 2.
 pub const HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA: &str =
     "eew.historical-session.expected-stream-registry/1";
@@ -54,6 +56,8 @@ pub enum ReferenceKind {
     StationMetadata,
     /// A capture receipt or ledger from this project's own acquisition.
     CaptureReceipt,
+    /// Retrospective SCEDC STP phase references, not system picks or arrival clocks.
+    ExternalStpPhases,
 }
 
 /// One file the session depends on.
@@ -520,6 +524,15 @@ pub struct ExternalReference {
 pub enum SessionError {
     #[error("session schema {observed} is not supported")]
     UnsupportedSchema { observed: String },
+    #[error("external STP phase references require historical-session schema 3")]
+    ExternalPhasesRequireSchema3,
+    #[error("external STP reference {path} is invalid: {reason}")]
+    InvalidExternalPhases {
+        path: PathBuf,
+        reason: eew_ingest::stp_phase::StpPhaseError,
+    },
+    #[error("the session has {observed} external phase observations, over {maximum}")]
+    TooManyExternalPhases { observed: usize, maximum: usize },
     #[error("the session names no channels")]
     NoChannels,
     #[error("the session names no files")]
@@ -594,6 +607,7 @@ pub struct VerifiedFile {
     pub reference: FileReference,
     pub size_bytes: u64,
     verified_bytes: Option<Vec<u8>>,
+    external_phases: Option<eew_ingest::stp_phase::StpPhaseFile>,
 }
 
 impl VerifiedSession {
@@ -639,6 +653,13 @@ impl VerifiedSession {
 }
 
 impl VerifiedFile {
+    /// Complete parsed references over these exact verified bytes.
+    /// No availability clock or scientific selection is inferred.
+    #[must_use]
+    pub const fn external_phases(&self) -> Option<&eew_ingest::stp_phase::StpPhaseFile> {
+        self.external_phases.as_ref()
+    }
+
     pub(crate) fn take_verified_bytes(&mut self) -> Option<Vec<u8>> {
         self.verified_bytes.take()
     }
@@ -654,7 +675,7 @@ impl VerifiedFile {
 pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionError> {
     if !matches!(
         descriptor.schema_version.as_str(),
-        HISTORICAL_SESSION_SCHEMA_V1 | HISTORICAL_SESSION_SCHEMA
+        HISTORICAL_SESSION_SCHEMA_V1 | HISTORICAL_SESSION_SCHEMA | HISTORICAL_SESSION_SCHEMA_V3
     ) {
         return Err(SessionError::UnsupportedSchema {
             observed: descriptor.schema_version.clone(),
@@ -704,6 +725,11 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     }
     let mut path_set = BTreeSet::new();
     for reference in &descriptor.files {
+        if reference.kind == ReferenceKind::ExternalStpPhases
+            && descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V3
+        {
+            return Err(SessionError::ExternalPhasesRequireSchema3);
+        }
         if !path_set.insert(reference.path.clone()) {
             return Err(SessionError::DuplicateFile {
                 path: reference.path.clone(),
@@ -721,7 +747,12 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
                     path: reference.path.clone(),
                 });
             }
-            (ReferenceKind::StationMetadata | ReferenceKind::CaptureReceipt, Some(_)) => {
+            (
+                ReferenceKind::StationMetadata
+                | ReferenceKind::CaptureReceipt
+                | ReferenceKind::ExternalStpPhases,
+                Some(_),
+            ) => {
                 return Err(SessionError::UnexpectedFileSource {
                     path: reference.path.clone(),
                 });
@@ -756,8 +787,19 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
 
     let mut verified = Vec::with_capacity(descriptor.files.len());
     let mut total_bytes = 0_u64;
+    let mut phase_observations = 0_usize;
     for reference in &descriptor.files {
         let file = verify_file(reference)?;
+        phase_observations = phase_observations.saturating_add(
+            file.external_phases()
+                .map_or(0, |phases| phases.observations.len()),
+        );
+        if phase_observations > eew_ingest::stp_phase::MAX_STP_PHASE_OBSERVATIONS {
+            return Err(SessionError::TooManyExternalPhases {
+                observed: phase_observations,
+                maximum: eew_ingest::stp_phase::MAX_STP_PHASE_OBSERVATIONS,
+            });
+        }
         total_bytes = total_bytes.saturating_add(file.size_bytes);
         if total_bytes > MAX_TOTAL_REFERENCED_BYTES {
             return Err(SessionError::TotalFilesTooLarge {
@@ -817,20 +859,25 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
         path: reference.path.clone(),
     })?;
     let size_bytes = metadata.len();
-    if size_bytes > MAX_REFERENCED_FILE_BYTES {
+    let maximum = if reference.kind == ReferenceKind::ExternalStpPhases {
+        u64::try_from(eew_ingest::stp_phase::MAX_STP_PHASE_BYTES).unwrap_or(u64::MAX)
+    } else {
+        MAX_REFERENCED_FILE_BYTES
+    };
+    if size_bytes > maximum {
         return Err(SessionError::FileTooLarge {
             path: reference.path.clone(),
             observed: size_bytes,
-            maximum: MAX_REFERENCED_FILE_BYTES,
+            maximum,
         });
     }
-    let bytes = read_bounded(&reference.path, MAX_REFERENCED_FILE_BYTES)?;
+    let bytes = read_bounded(&reference.path, maximum)?;
     let observed_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if observed_size > MAX_REFERENCED_FILE_BYTES {
+    if observed_size > maximum {
         return Err(SessionError::FileTooLarge {
             path: reference.path.clone(),
             observed: observed_size,
-            maximum: MAX_REFERENCED_FILE_BYTES,
+            maximum,
         });
     }
     let observed = hex(&Sha256::digest(&bytes));
@@ -841,10 +888,23 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
             observed,
         });
     }
+    let external_phases = if reference.kind == ReferenceKind::ExternalStpPhases {
+        Some(
+            eew_ingest::stp_phase::parse_stp_phase(&bytes).map_err(|reason| {
+                SessionError::InvalidExternalPhases {
+                    path: reference.path.clone(),
+                    reason,
+                }
+            })?,
+        )
+    } else {
+        None
+    };
     Ok(VerifiedFile {
         reference: reference.clone(),
         size_bytes: observed_size,
         verified_bytes: Some(bytes),
+        external_phases,
     })
 }
 
