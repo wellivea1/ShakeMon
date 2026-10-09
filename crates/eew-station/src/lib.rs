@@ -49,8 +49,9 @@ pub use qualified_count::{
 use std::collections::BTreeMap;
 
 use eew_core::{
-    CanonicalOrientationBasis, Clock, ClockError, ComponentEligibility, ComponentGroupKey,
-    DetectorInputFrame, DetectorInputTimingError, PhysicalUnit, ResamplingContinuity,
+    CanonicalOrientationBasis, Clock, ClockError, ClockReading, ComponentEligibility,
+    ComponentGroupKey, DetectorInputFrame, DetectorInputTimingBreakdown, DetectorInputTimingError,
+    PhysicalUnit, ResamplingContinuity,
 };
 use eew_detect::{
     AmplitudeEvolution, ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
@@ -77,7 +78,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Stable identity of this adapter.
-pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/4";
+pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/5";
 
 /// Compiled ceiling on stations one processor tracks at once.
 pub const MAX_TRACKED_STATIONS: usize = 4_096;
@@ -519,7 +520,7 @@ impl EnergyRing {
 }
 
 /// One station's causal state.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StationState<D> {
     configuration_sha256: String,
     detector: D,
@@ -553,6 +554,8 @@ struct StationState<D> {
 /// actually arrive at. A detector constructed once at a rate chosen in advance
 /// would be running windows of the wrong length the moment a stream resampled
 /// to something else, and nothing would say so.
+/// Detector clones must retain independent scientific state. One affected
+/// station and the counters are snapshotted so a failed frame can be retried.
 #[derive(Debug)]
 pub struct StationProcessor<D, F> {
     config: StationProcessorConfig,
@@ -563,7 +566,7 @@ pub struct StationProcessor<D, F> {
 
 impl<D, F> StationProcessor<D, F>
 where
-    D: CandidateDetector,
+    D: CandidateDetector + Clone,
     F: Fn(f64) -> Result<D, StationError>,
 {
     /// # Errors
@@ -576,7 +579,7 @@ where
             make_detector,
             stations: BTreeMap::new(),
             counters: StationProcessorStatistics {
-                schema_version: "eew.station-processor.statistics/4",
+                schema_version: "eew.station-processor.statistics/5",
                 processor_identity: STATION_PROCESSOR_IDENTITY,
                 ..StationProcessorStatistics::default()
             },
@@ -627,6 +630,37 @@ where
             }
             .into());
         }
+        // This path touches only the frame's group; never copy or restore
+        // unrelated stations. Snapshot work belongs inside adapter compute time.
+        // Retain a bounded pre-frame snapshot through
+        // candidate/refinement and final clock/timing validation.
+        let group = frame.component_window().summary().group.clone();
+        let prior = self.stations.get(&group).cloned();
+        let counters = self.counters.clone();
+        match self.observe_inner(frame, clock, frame_timing, started) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                match prior {
+                    Some(station) => {
+                        self.stations.insert(group, station);
+                    }
+                    None => {
+                        self.stations.remove(&group);
+                    }
+                }
+                self.counters = counters;
+                Err(error)
+            }
+        }
+    }
+
+    fn observe_inner(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+        frame_timing: DetectorInputTimingBreakdown,
+        started: ClockReading,
+    ) -> Result<FrameOutcome, StationError> {
         bump(&mut self.counters.frames_observed)?;
         let summary = frame.component_window().summary();
         let group = summary.group.clone();
@@ -822,6 +856,13 @@ where
 
         outcome.picks = self.refine_pending(&group)?;
         let completed = clock.now()?;
+        if completed.utc.utc() < started.utc.utc() {
+            return Err(StationTimingError::UtcBoundaryReversed {
+                earlier: "adapter_started_at",
+                later: "product_created_at",
+            }
+            .into());
+        }
         let processing_timing = StationProcessingTiming::from_boundaries(
             StationUtcBoundaries {
                 preprocessing_started_at: frame_timing.processing_started_at_utc,

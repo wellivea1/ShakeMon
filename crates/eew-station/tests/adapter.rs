@@ -17,17 +17,18 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     error::Error,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use eew_capture::{CaptureWriter, FilesystemCaptureStorage};
 use eew_core::{
-    ArchiveOrigin, CanonicalOrientationConfig, CausalResamplingConfig, ComponentAssemblyConfig,
-    ComponentCoherenceConfig, DetectorInputFrame, DetectorInputPipeline,
-    DetectorInputPipelineConfig, ManualClock, NormalizedWaveformRecord, ResponseCorrectionProfile,
-    WaveformHealthConfig, normalize_archive_record,
+    ArchiveOrigin, CanonicalOrientationConfig, CausalResamplingConfig, Clock, ClockError,
+    ClockReading, ComponentAssemblyConfig, ComponentCoherenceConfig, DetectorInputFrame,
+    DetectorInputPipeline, DetectorInputPipelineConfig, ManualClock, NormalizedWaveformRecord,
+    ResponseCorrectionProfile, WaveformHealthConfig, normalize_archive_record,
 };
 use eew_detect::{
     CandidateDetector, Onset, Phase, ResetReason, StationTimingError, Step, ThresholdBasis,
@@ -410,7 +411,7 @@ fn processor() -> Result<Processor, Box<dyn Error>> {
 
 /// Authored seam probe: record every value actually consumed and emit once
 /// after each reset, so timestamps and discarded pending state are observable.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ValidityProbe {
     rate_hz: f64,
     configuration_error: bool,
@@ -863,8 +864,8 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
         u64::try_from(expected.len())?
     );
     let stats = processor.statistics();
-    assert_eq!(stats.processor_identity, "eew-station/frame-to-pick/4");
-    assert_eq!(stats.schema_version, "eew.station-processor.statistics/4");
+    assert_eq!(stats.processor_identity, "eew-station/frame-to-pick/5");
+    assert_eq!(stats.schema_version, "eew.station-processor.statistics/5");
     assert_eq!(stats.frames_without_valid_canonical_samples, invalid_frames);
     let total = produced
         .iter()
@@ -887,7 +888,7 @@ fn canonical_invalid_samples_never_reach_detector_and_valid_suffix_keeps_utc()
         candidate
             .lineage
             .pipeline_identity
-            .contains("eew-station/frame-to-pick/4")
+            .contains("eew-station/frame-to-pick/5")
     );
     candidate
         .timing
@@ -1043,6 +1044,174 @@ fn a_clock_behind_the_frame_fails_before_station_state_advances() -> Result<(), 
     let statistics = processor.statistics();
     assert_eq!(statistics.frames_observed, 0);
     assert_eq!(statistics.tracked_stations, 0);
+    Ok(())
+}
+
+struct SequenceClock {
+    readings: Mutex<VecDeque<Result<ClockReading, ClockError>>>,
+}
+
+impl Clock for SequenceClock {
+    fn now(&self) -> Result<ClockReading, ClockError> {
+        self.readings
+            .lock()
+            .map_err(|_| ClockError::Poisoned)?
+            .pop_front()
+            .ok_or(ClockError::Poisoned)?
+    }
+}
+
+#[test]
+fn late_clock_failure_rolls_back_refinement_and_retries_exactly() -> Result<(), Box<dyn Error>> {
+    let metadata = snapshot(STATION)?;
+    let neighbor = snapshot("ADP02")?;
+    let produced = frames_for(
+        &Archive::new()?,
+        &[(&metadata, STATION), (&neighbor, "ADP02")],
+        &waveform(3_000, WARMUP_SAMPLES),
+        100,
+    )?;
+    let good = manual_clock()?;
+    let mut control = processor()?;
+    let mut prefix = Vec::new();
+    let mut target = None;
+    for (index, frame) in produced.iter().enumerate() {
+        let outcome = control.observe(frame, &good)?;
+        if !outcome.picks().is_empty() {
+            target = Some((index, outcome));
+            break;
+        }
+        prefix.push(outcome);
+    }
+    let (index, reference) = target.ok_or("fixture must complete an actual classical pick")?;
+    let mut recovered = processor()?;
+    for (frame, expected) in produced.iter().zip(&prefix) {
+        assert_eq!(recovered.observe(frame, &good)?, *expected);
+    }
+    let before = recovered.statistics();
+    assert!(before.samples_observed > 0);
+    let clock = SequenceClock {
+        readings: Mutex::new(VecDeque::from([Ok(good.now()?), Err(ClockError::Poisoned)])),
+    };
+    assert!(matches!(
+        recovered.observe(&produced[index], &clock),
+        Err(StationError::Clock(ClockError::Poisoned))
+    ));
+    assert_eq!(recovered.statistics(), before);
+    assert_eq!(recovered.observe(&produced[index], &good)?, reference);
+    assert_eq!(recovered.statistics(), control.statistics());
+    for frame in &produced[index + 1..] {
+        assert_eq!(
+            recovered.observe(frame, &good)?,
+            control.observe(frame, &good)?
+        );
+    }
+    assert_eq!(recovered.statistics(), control.statistics());
+    Ok(())
+}
+
+#[test]
+fn late_timing_failures_remove_new_station_state_and_allow_exact_retry()
+-> Result<(), Box<dyn Error>> {
+    let metadata = snapshot(STATION)?;
+    let produced = frames(&Archive::new()?, &metadata, &waveform(300, 200), 100)?;
+    let frame = produced
+        .iter()
+        .find(|frame| {
+            frame
+                .canonical()
+                .is_some_and(|samples| samples.validity().valid_sample_count > 0)
+        })
+        .ok_or("no valid frame")?;
+    let good = manual_clock()?;
+    let started = good.now()?;
+    let timing = frame.timing_breakdown()?;
+    for completion in [
+        Err(ClockError::Poisoned),
+        Ok(ClockReading {
+            utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                started.utc.utc().unix_nanos() - 1,
+            )?),
+            monotonic: started.monotonic,
+        }),
+        Ok(ClockReading {
+            utc: started.utc,
+            monotonic: MonotonicTimestamp::from_nanos(started.monotonic.nanos() - 1),
+        }),
+        Ok(ClockReading {
+            utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                timing.processing_completed_at_utc.unix_nanos() - 1,
+            )?),
+            monotonic: started.monotonic,
+        }),
+    ] {
+        let mut recovered = processor()?;
+        let before = recovered.statistics();
+        let clock = SequenceClock {
+            readings: Mutex::new(VecDeque::from([Ok(started), completion])),
+        };
+        assert!(matches!(
+            recovered.observe(frame, &clock),
+            Err(StationError::Clock(_) | StationError::StationTiming(_))
+        ));
+        assert_eq!(recovered.statistics(), before);
+        let mut control = processor()?;
+        assert_eq!(
+            recovered.observe(frame, &good)?,
+            control.observe(frame, &good)?
+        );
+        assert_eq!(recovered.statistics(), control.statistics());
+    }
+    Ok(())
+}
+
+#[test]
+fn pending_capacity_failure_rolls_back_the_entire_frame() -> Result<(), Box<dyn Error>> {
+    let produced = validity_frames(1_000_000)?;
+    let frame = produced
+        .iter()
+        .find(|frame| {
+            frame
+                .canonical()
+                .is_some_and(|samples| samples.validity().valid_sample_count > 2)
+        })
+        .ok_or("no valid frame")?;
+    let excess = Rc::new(Cell::new(true));
+    let mut config = StationProcessorConfig::unselected();
+    config.max_pending_candidates = 1;
+    config.refinement.post_seconds = 2.0;
+    let make = || {
+        let excess = excess.clone();
+        StationProcessor::new(config.clone(), move |rate_hz| {
+            Ok(ValidityProbe {
+                rate_hz,
+                configuration_error: false,
+                observed_bits: Rc::new(RefCell::new(Vec::new())),
+                seen: 0,
+                last_reset: ResetReason::FirstObservation,
+                emissions: Some(if excess.get() {
+                    vec![(0, 0), (1, 1)]
+                } else {
+                    vec![(0, 0)]
+                }),
+            })
+        })
+    };
+    let mut recovered = make()?;
+    let before = recovered.statistics();
+    let good = manual_clock()?;
+    assert!(matches!(
+        recovered.observe(frame, &good),
+        Err(StationError::PendingCapacityExceeded { capacity: 1, .. })
+    ));
+    assert_eq!(recovered.statistics(), before);
+    excess.set(false);
+    let mut control = make()?;
+    let actual = recovered.observe(frame, &good)?;
+    assert_eq!(actual, control.observe(frame, &good)?);
+    assert_eq!(actual.candidates().len(), 1);
+    assert_eq!(recovered.statistics().pending_candidates, 1);
+    assert_eq!(recovered.statistics(), control.statistics());
     Ok(())
 }
 

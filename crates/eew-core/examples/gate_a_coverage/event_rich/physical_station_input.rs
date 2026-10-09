@@ -15,7 +15,7 @@ struct Trace {
     hash: Sha256,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Probe {
     rate_hz: f64,
     trace: Rc<RefCell<Trace>>,

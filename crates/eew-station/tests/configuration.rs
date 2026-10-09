@@ -15,9 +15,11 @@ fn every_adapter_setting_changes_the_configuration_identity() -> Result<(), Box<
     let detector = StaLtaDetector::new(StaLtaConfig::unselected(), 50.0)?;
     let original = base.configuration_identity(&detector)?;
     assert_eq!(
-        original, "0f0de353a114b0a0d674fbfb7ca81e6406a15e23ece769a2d0c40457b0e56586",
-        "the /4 encoding of the unselected STA/LTA instance at 50 Hz changed"
+        original, "2472998246568f5914c80ae6ff407e51ca8d65842b00103488bc9386eca915f9",
+        "the configuration-v4 encoding for the /5 processor at 50 Hz changed"
     );
+    // The /4 processor's 0f0de353... reference remains frozen in its report.
+    // The encoding is unchanged; its bound compiled processor identity is /5.
     assert_eq!(original, base.clone().configuration_identity(&detector)?);
     let changes: &[AdapterMutation] = &[
         ("refinement pre", |c| c.refinement.pre_seconds = 1.1),

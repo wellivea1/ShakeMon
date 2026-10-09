@@ -2714,7 +2714,7 @@ mod tests {
                     result["schema_version"],
                     "eew.physical-station-input-development-check/1"
                 );
-                assert_eq!(result["consumer_identity"], "eew-station/frame-to-pick/4");
+                assert_eq!(result["consumer_identity"], "eew-station/frame-to-pick/5");
                 assert_eq!(result["pass"], true);
                 assert_eq!(result["scientific_qualification"], false);
                 assert_eq!(result["warning_capability"], false);
