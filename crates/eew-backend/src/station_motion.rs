@@ -10,10 +10,12 @@ use eew_products::{
         MotionInput, MotionMeasurement, MotionPeaks, STATION_MOTION_SCHEMA,
         StationMotionObservation,
     },
+    intensity::{WORDEN_BILINEAR_ID, worden_bilinear_coefficients},
+    station_intensity::{STATION_MMI_SCHEMA, StationMmiObservation},
 };
 use eew_protocol::{
-    Lifecycle, LineageKind, Operation, ProducerIdentity, ProductKind, ProtocolTimestamp, Revision,
-    Sha256Hex,
+    Lifecycle, LineageKind, Operation, ProducerIdentity, ProductEnvelope, ProductKind,
+    ProtocolTimestamp, Revision, Sha256Hex,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,6 +27,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoricalMotionConfig {
+    #[serde(skip_serializing_if = "is_false")]
+    pub mmi_development: bool,
     pub maximum_groups: usize,
     pub maximum_products: usize,
     pub expiry_nanos: i64,
@@ -33,11 +37,25 @@ pub struct HistoricalMotionConfig {
 impl Default for HistoricalMotionConfig {
     fn default() -> Self {
         Self {
+            mmi_development: false,
             maximum_groups: 128,
             maximum_products: 20_000,
             expiry_nanos: 30_000_000_000,
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct MmiRunSummary {
+    pub window_products: u64,
+    pub expiry_products: u64,
+    pub pga_available: u64,
+    pub pgv_available: u64,
+    pub qualification: &'static str,
 }
 
 impl HistoricalMotionConfig {
@@ -54,6 +72,8 @@ impl HistoricalMotionConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct MotionRunSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmi: Option<MmiRunSummary>,
     pub enabled: bool,
     pub upstream_available: bool,
     pub unavailable_reason: Option<String>,
@@ -88,6 +108,10 @@ fn configuration_hash(
     hash.update(serde_json::to_vec(config).map_err(failed)?);
     hash.update(pipeline.as_bytes());
     hash.update(StationMotionObserver::kernel_identity().as_bytes());
+    if config.mmi_development {
+        hash.update(WORDEN_BILINEAR_ID.as_bytes());
+        hash.update(mmi_coefficient_hash().as_bytes());
+    }
     Ok(ContentHash::from_bytes(hash.finalize().into()))
 }
 
@@ -99,6 +123,10 @@ impl MotionRunSummary {
     ) -> Result<Self, BackendError> {
         config.validate().map_err(failed)?;
         Ok(Self {
+            mmi: config.mmi_development.then(|| MmiRunSummary {
+                qualification: eew_products::station_intensity::QUALIFICATION,
+                ..MmiRunSummary::default()
+            }),
             enabled: true,
             upstream_available: false,
             unavailable_reason: Some(reason),
@@ -211,7 +239,15 @@ impl Publisher {
             .and_then(|n| u64::try_from(n).ok())
             .ok_or_else(|| failed("availability before session"))?;
         let mut scheduled = self.expire_due(Some(offset))?;
-        if self.summary.products >= u64::try_from(self.config.maximum_products).map_err(failed)? {
+        let new_products = if self.config.mmi_development { 2 } else { 1 };
+        if self
+            .summary
+            .products
+            .checked_add(new_products)
+            .is_none_or(|total| {
+                total > u64::try_from(self.config.maximum_products).unwrap_or(u64::MAX)
+            })
+        {
             return Err(failed(
                 "complete run exceeded the motion product limit; no prefix is adopted",
             ));
@@ -384,6 +420,79 @@ impl Publisher {
         }
         self.summary.pga_available += u64::from(value.pga.peaks.is_some());
         self.summary.pgv_available += u64::from(value.pgv.peaks.is_some());
+        self.schedule_expiry(&envelope, offset)?;
+        let mmi = if self.config.mmi_development {
+            Some(self.mmi_product(&envelope, value, offset)?)
+        } else {
+            None
+        };
+        scheduled.push(ScheduledProduct {
+            at_ns: offset,
+            operation: Operation::Upsert,
+            envelope,
+        });
+        if let Some(product) = mmi {
+            self.schedule_expiry(&product.envelope, offset)?;
+            self.summary.products += 1;
+            scheduled.push(product);
+        }
+        Ok(scheduled)
+    }
+
+    fn mmi_product(
+        &mut self,
+        parent: &ProductEnvelope,
+        motion: StationMotionObservation,
+        offset: u64,
+    ) -> Result<ScheduledProduct, BackendError> {
+        let id = format!("station-mmi.{}", parent.product_id.as_str());
+        let payload_hash = ContentHash::from_bytes(
+            Sha256::digest(serde_json::to_vec(&parent.payload).map_err(failed)?).into(),
+        );
+        let model_hash = mmi_coefficient_hash();
+        let value = StationMmiObservation::from_motion(
+            id.clone(),
+            motion,
+            parent.revision.get(),
+            payload_hash.to_hex(),
+            model_hash.to_hex(),
+        )
+        .map_err(failed)?;
+        let mut producer = self.producer.clone();
+        producer.component = "eew-backend/station-intensity".to_owned();
+        let mut input = crate::scenario::lineage(LineageKind::Product, parent.product_id.as_str())?;
+        input.sha256 = Some(Sha256Hex::parse(&payload_hash.to_hex()).map_err(failed)?);
+        let mut model = crate::scenario::lineage(LineageKind::Model, WORDEN_BILINEAR_ID)?;
+        model.sha256 = Some(Sha256Hex::parse(&model_hash.to_hex()).map_err(failed)?);
+        let mut envelope = crate::scenario::envelope(
+            &producer,
+            parent.created_utc,
+            &id,
+            ProductKind::StationGroundMotion,
+            STATION_MMI_SCHEMA,
+            parent.revision,
+            Lifecycle::Active,
+            vec![input, model],
+            serde_json::to_value(&value).map_err(failed)?,
+        )?;
+        envelope.expiry_utc = parent.expiry_utc;
+        if let Some(summary) = self.summary.mmi.as_mut() {
+            summary.window_products += 1;
+            summary.pga_available += u64::from(value.pga.estimate.is_some());
+            summary.pgv_available += u64::from(value.pgv.estimate.is_some());
+        }
+        Ok(ScheduledProduct {
+            at_ns: offset,
+            operation: Operation::Upsert,
+            envelope,
+        })
+    }
+
+    fn schedule_expiry(
+        &mut self,
+        envelope: &ProductEnvelope,
+        offset: u64,
+    ) -> Result<(), BackendError> {
         let expiry_ns = offset
             .checked_add(u64::try_from(self.config.expiry_nanos).map_err(failed)?)
             .ok_or_else(|| failed("expiry offset overflow"))?;
@@ -395,8 +504,14 @@ impl Publisher {
         expired.lifecycle = Lifecycle::Expired;
         expired.created_utc = expired.expiry_utc.ok_or_else(|| failed("missing expiry"))?;
         expired.effective_utc = expired.created_utc;
-        expired.status_reason =
-            Some("modeled station motion lease expired without a newer window".to_owned());
+        expired.status_reason = Some(
+            if envelope.payload_schema_version == STATION_MMI_SCHEMA {
+                "modeled station MMI lease expired without a newer window"
+            } else {
+                "modeled station motion lease expired without a newer window"
+            }
+            .to_owned(),
+        );
         let _old = self.pending_expiry.insert(
             expired.product_id.as_str().to_owned(),
             ScheduledProduct {
@@ -405,12 +520,7 @@ impl Publisher {
                 envelope: expired,
             },
         );
-        scheduled.push(ScheduledProduct {
-            at_ns: offset,
-            operation: Operation::Upsert,
-            envelope,
-        });
-        Ok(scheduled)
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Result<Vec<ScheduledProduct>, BackendError> {
@@ -434,13 +544,27 @@ impl Publisher {
             if let Some(event) = self.pending_expiry.remove(&id) {
                 let _old = self.revisions.insert(id, event.envelope.revision.get());
                 self.summary.products += 1;
-                self.summary.expiry_products += 1;
+                if event.envelope.payload_schema_version == STATION_MMI_SCHEMA {
+                    if let Some(summary) = self.summary.mmi.as_mut() {
+                        summary.expiry_products += 1;
+                    }
+                } else {
+                    self.summary.expiry_products += 1;
+                }
                 scheduled.push(event);
             }
         }
         scheduled.sort_by_key(|event| event.at_ns);
         Ok(scheduled)
     }
+}
+
+fn mmi_coefficient_hash() -> ContentHash {
+    let mut hash = Sha256::new();
+    for coefficient in worden_bilinear_coefficients().into_iter().flatten() {
+        hash.update(coefficient.to_le_bytes());
+    }
+    ContentHash::from_bytes(hash.finalize().into())
 }
 
 fn enum_label(value: &impl Serialize) -> Result<String, BackendError> {
@@ -478,4 +602,34 @@ fn measurement(value: &eew_core::WindowMotion) -> Result<MotionMeasurement, Back
         sigma_ln: None,
         uncertainty_basis: None,
     })
+}
+
+#[cfg(test)]
+mod mmi_tests {
+    use super::*;
+
+    #[test]
+    fn coefficient_bits_and_legacy_default_configuration_are_pinned() -> Result<(), BackendError> {
+        assert_eq!(
+            mmi_coefficient_hash().to_hex(),
+            eew_products::intensity::WORDEN_BILINEAR_COEFFICIENT_BITS_SHA256
+        );
+        let default = HistoricalMotionConfig::default();
+        assert_eq!(
+            serde_json::to_value(&default).map_err(failed)?,
+            serde_json::json!({"maximum_groups":128,"maximum_products":20000,"expiry_nanos":30000000000_i64})
+        );
+        let pipeline = "33313de296d49ed45b7d38b8d3c3baaf3de77d671d5cd4fd25a24ad4a58989cb";
+        assert_eq!(
+            configuration_hash(&default, pipeline)?.to_hex(),
+            "99888731e5c39844aff4a6b019231a0d1a4faae993657df57f3b1e33bf9c130a"
+        );
+        let mut enabled = default;
+        enabled.mmi_development = true;
+        assert_ne!(
+            configuration_hash(&enabled, pipeline)?,
+            configuration_hash(&HistoricalMotionConfig::default(), pipeline)?
+        );
+        Ok(())
+    }
 }

@@ -538,6 +538,22 @@ impl BackendService {
             capabilities
                 .product_schema_versions
                 .push(eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned());
+            if self
+                .session
+                .as_ref()
+                .and_then(|session| {
+                    session
+                        .verified
+                        .descriptor()
+                        .station_motion_development
+                        .as_ref()
+                })
+                .is_some_and(|config| config.mmi_development)
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::station_intensity::STATION_MMI_SCHEMA.to_owned());
+            }
         }
         capabilities
     }

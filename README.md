@@ -218,6 +218,21 @@ measured latency. Maximum groups/products and lease expiry are bounded in the
 optional configuration; exhaustion refuses the complete session before adoption.
 Each station group has stable revisions and explicit renewal/expiry operations.
 
+For source-independent development MMI inspection, set
+`station_motion_development.mmi_development: true` in the schema-6 descriptor.
+Omission preserves existing motion behavior and configuration identities. The
+Rust producer applies the existing Worden bilinear relation separately to PGA
+and PGV, using the maximum absolute canonical horizontal component and explicit
+SI-to-centimeter conversion. Original motion revisions, native/converted methods,
+valid windows, delays, quality and coefficient identities remain inspectable.
+Zero horizontal amplitude, unavailable history and known clipping have explicit
+unavailable conversions. Range clamps are reported. Published conversion scatter
+is relation scatter only; total uncertainty and applicability to these short
+0.5–20 Hz windows remain unknown. This is causal conversion inspection, with no
+fusion, spatial field, finalized JMA, damage, warning or measured-latency claim.
+The derived products renew and expire alongside their motion inputs; complete-run
+limits count both products before adoption. Released observation readers remain.
+
 For explicit lifecycle persistence, add `--lifecycle-root <private-new-directory>`
 to `eewd --serve`. The offline backend retains registration and acknowledgement
 anchors separately from its immutable lifecycle ledger, and verifies them on

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from scipy.signal import lfilter  # type: ignore[import-untyped]
 
-from eew_reference.station_motion import compare_consumed_frames
+from eew_reference.station_motion import check_station_mmi, compare_consumed_frames
 
 
 def captured() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -119,3 +119,73 @@ def test_reference_rejects_bridging_gap_and_fabricated_uncertainty() -> None:
     value["products"][-1]["pga"]["sigma_ln"] = 0.0
     with pytest.raises(ValueError, match="unknown uncertainty"):
         compare_consumed_frames(value, frozen)
+
+
+def mmi_capture() -> dict[str, Any]:
+    return {
+        "context": "authored_mmi",
+        "products": [
+            {
+                "envelope": {
+                    "payload_schema_version": "eew.product.station-mmi/1",
+                    "payload": {
+                        "scale": "MMI",
+                        "processing_status": "causal_finite_window_development",
+                        "input_motion": {
+                            "clipped": None,
+                            "pga": {
+                                "peaks": {
+                                    "north": 0.05,
+                                    "east": 0.1,
+                                    "horizontal_vector": 0.1118,
+                                }
+                            },
+                            "pgv": {"peaks": None},
+                        },
+                        "pga": {
+                            "input_horizontal_amplitude_si": 0.1,
+                            "total_sigma_mmi": None,
+                            "unavailable_reason": None,
+                            "estimate": {
+                                "value": 3.33,
+                                "sigma": 0.66,
+                                "clipped": False,
+                                "basis": "pga",
+                            },
+                        },
+                        "pgv": {
+                            "input_horizontal_amplitude_si": None,
+                            "total_sigma_mmi": None,
+                            "unavailable_reason": "conversion_warmup",
+                            "estimate": None,
+                        },
+                    },
+                }
+            }
+        ],
+    }
+
+
+def test_mmi_reference_rejects_wrong_si_conversion_and_vector_substitution() -> None:
+    value = mmi_capture()
+    assert check_station_mmi(value)["conversions_checked"] == 1
+    value["products"][0]["envelope"]["payload"]["pga"]["estimate"]["value"] = 1.0
+    with pytest.raises(ValueError, match="SI scaling"):
+        check_station_mmi(value)
+    value = mmi_capture()
+    value["products"][0]["envelope"]["payload"]["pga"][
+        "input_horizontal_amplitude_si"
+    ] = 0.1118
+    with pytest.raises(ValueError, match="horizontal input"):
+        check_station_mmi(value)
+
+
+def test_mmi_reference_keeps_unknown_total_and_refuses_clipped_intensity() -> None:
+    value = mmi_capture()
+    value["products"][0]["envelope"]["payload"]["pga"]["total_sigma_mmi"] = 0.66
+    with pytest.raises(ValueError, match="unknown total"):
+        check_station_mmi(value)
+    value = mmi_capture()
+    value["products"][0]["envelope"]["payload"]["input_motion"]["clipped"] = True
+    with pytest.raises(ValueError, match="unsupported conversion"):
+        check_station_mmi(value)

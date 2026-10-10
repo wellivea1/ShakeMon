@@ -1311,6 +1311,7 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
             Some(frames_by_station.values().sum())
         );
         let mut assessments = [0_usize; 3];
+        let mut mmi_products = 0_u64;
         let mut motion_stations = BTreeSet::new();
         for product in run.scheduled() {
             if product.envelope.product_kind == ProductKind::PhasePick {
@@ -1325,6 +1326,8 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
                 assessments[index] += 1;
             } else if product.envelope.product_kind == ProductKind::StationGroundMotion
                 && product.operation == eew_protocol::Operation::Upsert
+                && product.envelope.payload_schema_version
+                    == eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
             {
                 let value: StationMotionObservation =
                     serde_json::from_value(product.envelope.payload.clone())?;
@@ -1334,7 +1337,40 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
                 if value.pga.peaks.is_some() && value.pgv.peaks.is_some() {
                     let _new = motion_stations.insert(value.station_id);
                 }
+            } else if product.envelope.payload_schema_version
+                == eew_products::station_intensity::STATION_MMI_SCHEMA
+                && product.operation == eew_protocol::Operation::Upsert
+            {
+                let value: eew_products::station_intensity::StationMmiObservation =
+                    serde_json::from_value(product.envelope.payload.clone())?;
+                value.validate()?;
+                mmi_products += 1;
             }
+        }
+        if descriptor
+            .station_motion_development
+            .as_ref()
+            .is_some_and(|config| config.mmi_development)
+        {
+            assert_eq!(
+                mmi_products,
+                summary.frames_consumed.ok_or("consumed frames")?
+            );
+            let expected = case["expected"]
+                .as_object()
+                .ok_or("MMI expected original census")?;
+            assert_eq!(summary.frames_consumed, expected["frames"].as_u64());
+            assert_eq!(
+                summary.candidates,
+                expected["candidates"].as_u64().ok_or("candidates")?
+            );
+            assert_eq!(summary.picks, expected["picks"].as_u64().ok_or("picks")?);
+            assert_eq!(
+                serde_json::json!({"p":assessments[0],"s":assessments[1],"indeterminate":assessments[2]}),
+                expected["original_assessments"]
+            );
+        } else {
+            assert_eq!(mmi_products, 0);
         }
         assert_eq!(
             assessments.iter().sum::<usize>(),
@@ -1385,6 +1421,7 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
                     product.envelope.product_kind,
                     ProductKind::DetectionObservation | ProductKind::PhasePick
                 )
+                || product.envelope.payload_schema_version == eew_products::station_intensity::STATION_MMI_SCHEMA
             })
             .map(|product| {
                 serde_json::json!({"at_ns":product.at_ns,"operation":product.operation,"envelope":product.envelope})
@@ -1713,6 +1750,176 @@ fn invalid_motion_mode_capacity_or_work_keeps_the_previous_session() -> Result<(
         assert_eq!(before.stream_epoch, after.stream_epoch);
         assert_eq!(before.products, after.products);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn station_mmi_consumes_exact_motion_revisions_without_sources_and_recovers_over_frames()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::{
+        ClientSession, DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame,
+    };
+    use eew_products::station_intensity::{STATION_MMI_SCHEMA, StationMmiObservation};
+    use eew_protocol::{ClientReducer, LogicalMessage};
+    use sha2::{Digest, Sha256};
+    let scratch = Scratch::new("station-mmi")?;
+    let path = write_system_source_session(&scratch, false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.system_source_development = None;
+    descriptor.source_development = None;
+    // Keep the authored replay clock running past the final data window so
+    // the actual renewable leases can elapse; a paused 60-second replay cannot
+    // expire an observation whose recorded deadline is later than 60 seconds.
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig {
+            mmi_development: true,
+            ..eew_backend::station_motion::HistoricalMotionConfig::default()
+        });
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    assert!(
+        !backend
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == STATION_MMI_SCHEMA)
+    );
+    let epoch = open(&mut backend, &path)?;
+    assert!(
+        backend
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == STATION_MMI_SCHEMA)
+    );
+    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
+    let products = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        .cloned()
+        .collect::<Vec<_>>();
+    let children = products
+        .iter()
+        .filter(|p| p.payload_schema_version == STATION_MMI_SCHEMA)
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 6);
+    let mut available = [false, false];
+    for child in &children {
+        let value: StationMmiObservation = serde_json::from_value(child.payload.clone())?;
+        value.validate()?;
+        assert_eq!(child.producer.component, "eew-backend/station-intensity");
+        assert_eq!(value.observation_id, child.product_id.as_str());
+        let parent = products
+            .iter()
+            .find(|parent| parent.product_id.as_str() == value.input_motion.observation_id)
+            .ok_or("missing parent motion")?;
+        assert_eq!(value.input_motion_revision, parent.revision.get());
+        assert_eq!(child.expiry_utc, parent.expiry_utc);
+        assert_eq!(child.created_utc, parent.created_utc);
+        assert_eq!(
+            value.input_motion_payload_sha256,
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&parent.payload)?))
+        );
+        assert_eq!(
+            serde_json::from_value::<eew_products::ground_motion_v2::StationMotionObservation>(
+                parent.payload.clone()
+            )?,
+            value.input_motion
+        );
+        assert_eq!(value.pga.total_sigma_mmi, None);
+        assert_eq!(value.pgv.total_sigma_mmi, None);
+        available[0] |= value.pga.estimate.is_some();
+        available[1] |= value.pgv.estimate.is_some();
+    }
+    assert!(available.iter().all(|available| *available));
+    for id in ["mmi.first", "mmi.reconnected"] {
+        let (server, mut stream) = tokio::io::duplex(1 << 20);
+        let hello = client_hello(
+            id,
+            products[0].producer.build.clone(),
+            ProtocolTimestamp::parse("2026-10-10T00:00:00Z")?,
+            1 << 20,
+        )?;
+        write_frame(
+            &mut stream,
+            &LogicalMessage::ClientHello(Box::new(hello)),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await?;
+        let connection = ClientSession::handshake(server, &mut backend).await?;
+        assert!(matches!(
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
+            LogicalMessage::ServerHello(_)
+        ));
+        let LogicalMessage::Snapshot(snapshot) =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+        else {
+            return Err("MMI snapshot missing".into());
+        };
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        let received = reducer.current_of_kind(ProductKind::StationGroundMotion);
+        assert_eq!(received.len(), products.len());
+        for (actual, original) in received.iter().zip(&products) {
+            let wire: eew_protocol::ProductEnvelope =
+                serde_json::from_slice(&serde_json::to_vec(original)?)?;
+            assert_eq!(*actual, &wire);
+            if actual.payload_schema_version == STATION_MMI_SCHEMA {
+                serde_json::from_value::<StationMmiObservation>(actual.payload.clone())?
+                    .validate()?;
+            }
+        }
+        drop(connection);
+    }
+    let epoch = seek_to(&mut backend, &epoch, 8_000_000_000)?;
+    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    let repeated = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(products, repeated);
+    let before = backend.snapshot();
+    descriptor
+        .station_motion_development
+        .as_mut()
+        .ok_or("motion")?
+        .maximum_products = 1;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    assert!(open(&mut backend, &path).is_err());
+    let mut after = backend.snapshot();
+    // Snapshot message IDs are freshly allocated transport identities, not
+    // session state. All retained state must still match after refusal.
+    after.message_id = before.message_id.clone();
+    assert!(
+        after == before,
+        "refused MMI preparation changed retained snapshot state"
+    );
+    seek_to(&mut backend, &epoch, 120_000_000_000)?;
+    let remaining = backend
+        .store()
+        .products()
+        .iter()
+        .filter(|p| p.product_kind == ProductKind::StationGroundMotion && p.lifecycle.is_current())
+        .map(|p| {
+            (
+                p.product_id.as_str().to_owned(),
+                p.revision.get(),
+                p.expiry_utc.map(|time| time.unix_nanos()),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        remaining.is_empty(),
+        "unexpired products: {remaining:?}; replay clock {:?}",
+        backend.snapshot().clock
+    );
     Ok(())
 }
 

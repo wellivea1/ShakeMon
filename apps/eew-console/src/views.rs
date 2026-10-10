@@ -1150,6 +1150,7 @@ fn product_card(
 pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     station_detection_history(ui, projected);
     station_motion_observations(ui, projected, clock_s);
+    station_mmi_observations(ui, projected, clock_s);
     let stations = projected.stations();
     if stations.is_empty() {
         if projected.station_motion().is_empty() {
@@ -1431,6 +1432,127 @@ fn motion_value(value: &eew_products::ground_motion_v2::MotionMeasurement) -> St
                 peaks.three_component_vector, value.units
             )
         },
+    )
+}
+
+fn station_mmi_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if projected.station_mmi().is_empty() {
+        return;
+    }
+    section(ui, "Development station MMI");
+    note(
+        ui,
+        "Causal finite-window conversion inspection in 0.5–20 Hz. PGA and PGV bases remain separate. Total uncertainty and applicability are unknown. This is not finalized JMA intensity or a spatial field.",
+    );
+    for item in projected.station_mmi() {
+        let value = &item.payload;
+        let motion = &value.input_motion;
+        egui::CollapsingHeader::new(format!(
+            "{} {} · MMI from PGA {} · from PGV {}",
+            motion.station_id,
+            motion.component_group,
+            mmi_value(&value.pga),
+            mmi_value(&value.pgv)
+        ))
+        .id_salt(item.product_id.as_str())
+        .default_open(true)
+        .show(ui, |ui| {
+            field(ui, "Revision", &item.revision.get().to_string());
+            field(ui, "Producer", &item.producer);
+            field(ui, "Available UTC", &motion_utc(motion.available_at_utc));
+            field(ui, "Input motion", &motion.observation_id);
+            field(
+                ui,
+                "Input revision",
+                &value.input_motion_revision.to_string(),
+            );
+            field(
+                ui,
+                "Input payload SHA-256",
+                &value.input_motion_payload_sha256,
+            );
+            field(ui, "Model", &value.model_id);
+            field(
+                ui,
+                "Coefficient bits SHA-256",
+                &value.model_coefficient_bits_sha256,
+            );
+            field(ui, "Component", &value.component_definition);
+            field(ui, "Processing status", &value.processing_status);
+            field(
+                ui,
+                "Total uncertainty",
+                "Unknown; conversion scatter alone is not total uncertainty",
+            );
+            field(ui, "Quality", &motion.quality);
+            field(ui, "Source-clock accuracy", &motion.source_clock_accuracy);
+            for (name, converted, input) in [
+                ("PGA", &value.pga, &motion.pga),
+                ("PGV", &value.pgv, &motion.pgv),
+            ] {
+                field(ui, name, &mmi_value(converted));
+                field(ui, "Amplitude processing", &input.method);
+                if let Some(amplitude) = converted.input_horizontal_amplitude_si {
+                    field(
+                        ui,
+                        "Horizontal amplitude",
+                        &format!("{amplitude:.6e} {}", input.units),
+                    );
+                }
+                if let Some(estimate) = &converted.estimate {
+                    field(
+                        ui,
+                        "Published conversion scatter",
+                        &format!("sigma MMI {:.2}; relation only", estimate.sigma),
+                    );
+                    field(
+                        ui,
+                        "Relation range clamp",
+                        if estimate.clipped {
+                            "Applied (MMI 1–10)"
+                        } else {
+                            "Not applied"
+                        },
+                    );
+                }
+                if let (Some(start), Some(end)) = (
+                    input.valid_grid_start_utc,
+                    input.valid_grid_end_exclusive_utc,
+                ) {
+                    field(
+                        ui,
+                        "Valid computation-grid window",
+                        &format!("{} — {}", motion_utc(start), motion_utc(end)),
+                    );
+                    field(
+                        ui,
+                        "Grid data age",
+                        &format::age(motion_grid_age(motion.session_start_utc, end, clock_s)),
+                    );
+                }
+                field(
+                    ui,
+                    "Conversion signal delay",
+                    &format!(
+                        "{:.3} s",
+                        std::time::Duration::from_nanos(input.conversion_delay_nanos).as_secs_f64()
+                    ),
+                );
+            }
+            note(ui, &value.qualification);
+        });
+    }
+}
+
+fn mmi_value(value: &eew_products::station_intensity::StationMmiMeasure) -> String {
+    value.estimate.as_ref().map_or_else(
+        || {
+            value
+                .unavailable_reason
+                .clone()
+                .unwrap_or_else(|| "Unavailable".to_owned())
+        },
+        |estimate| format!("{:.2}", estimate.value),
     )
 }
 

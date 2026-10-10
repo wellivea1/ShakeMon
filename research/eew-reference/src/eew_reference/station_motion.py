@@ -14,6 +14,8 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.signal import lfilter  # type: ignore[import-untyped]
 
+from .intensity import mmi_from_pga, mmi_from_pgv
+
 
 def coefficients(integrate: bool) -> NDArray[np.float64]:
     """Return the entire causal, odd antisymmetric FIR, including its delay."""
@@ -292,5 +294,68 @@ def compare_consumed_frames(
         "claim_limit": (
             "historical numerical conformance only; no calibrated "
             "uncertainty, broadband accuracy or measured latency"
+        ),
+    }
+
+
+def check_station_mmi(captured: dict[str, Any]) -> dict[str, Any]:
+    """Compare emitted finite-window conversions with the offline scalar owner."""
+    checked = 0
+    unavailable = 0
+    maximum_error = 0.0
+    for product in captured["products"]:
+        envelope = product["envelope"]
+        if envelope["payload_schema_version"] != "eew.product.station-mmi/1":
+            continue
+        value = envelope["payload"]
+        motion = value["input_motion"]
+        if (
+            value["scale"] != "MMI"
+            or value["processing_status"] != "causal_finite_window_development"
+        ):
+            raise ValueError("MMI scale or causal scope differs")
+        for name, convert in [("pga", mmi_from_pga), ("pgv", mmi_from_pgv)]:
+            input_measure = motion[name]
+            output = value[name]
+            peaks = input_measure["peaks"]
+            amplitude = None if peaks is None else max(peaks["north"], peaks["east"])
+            if (
+                amplitude != output["input_horizontal_amplitude_si"]
+                or output["total_sigma_mmi"] is not None
+            ):
+                raise ValueError(
+                    "horizontal input or unknown total uncertainty differs"
+                )
+            estimate = output["estimate"]
+            if amplitude is None or amplitude <= 0.0 or motion["clipped"] is True:
+                if estimate is not None or not output["unavailable_reason"]:
+                    raise ValueError("unsupported conversion became an intensity")
+                unavailable += 1
+                continue
+            if estimate is None or output["unavailable_reason"] is not None:
+                raise ValueError("positive eligible input lost its conversion")
+            expected = convert(amplitude * 100.0)
+            error = abs(expected.value - estimate["value"])
+            if (
+                error > 1e-12
+                or estimate["clipped"] != expected.clipped
+                or estimate["sigma"] != expected.sigma
+                or estimate["basis"] != name
+            ):
+                raise ValueError(
+                    "SI scaling, scalar relation or separate conversion scatter differs"
+                )
+            maximum_error = max(maximum_error, error)
+            checked += 1
+    if checked == 0:
+        raise ValueError("no emitted positive MMI conversions checked")
+    return {
+        "context": captured["context"],
+        "conversions_checked": checked,
+        "unavailable_checked": unavailable,
+        "maximum_absolute_difference": maximum_error,
+        "claim_limit": (
+            "development scalar arithmetic conformance only; no calibrated MMI, "
+            "regional applicability, source fusion, JMA or latency claim"
         ),
     }

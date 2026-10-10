@@ -31,6 +31,7 @@ pub mod rupture;
 pub mod site;
 pub mod source;
 pub mod source_v2;
+pub mod station_intensity;
 pub mod timing;
 
 use thiserror::Error;

@@ -28,6 +28,7 @@ use eew_products::{
     rupture::FaultPatch,
     site::{SITE_IMPACT_UNAVAILABLE_SCHEMA, SiteImpactUnavailable},
     source::{SourceGeometry, SourceRevision},
+    station_intensity::{STATION_MMI_SCHEMA, StationMmiObservation},
 };
 use eew_protocol::{
     Lifecycle, MONITORED_SITE_STATE_SCHEMA, MonitoredSite, OpaqueId, ProductEnvelope,
@@ -154,6 +155,7 @@ pub struct Projected {
     motions: Vec<GroundMotionGrid>,
     stations: Vec<StationObservation>,
     station_motion: Vec<StationProduct<StationMotionObservation>>,
+    station_mmi: Vec<StationProduct<StationMmiObservation>>,
     detections: Vec<StationProduct<DetectionCandidate>>,
     picks: Vec<StationProduct<PhasePick>>,
     lifecycle_views: Vec<LifecycleProjection>,
@@ -260,6 +262,19 @@ impl Projected {
                 let motion = decode!(GroundMotionGrid);
                 self.grid.get_or_insert_with(|| motion.grid.clone());
                 self.motions.push(motion);
+            }
+            EnvelopeKind::StationGroundMotion
+                if envelope.payload_schema_version == STATION_MMI_SCHEMA =>
+            {
+                let mmi = decode!(StationMmiObservation);
+                if mmi.validate().is_err()
+                    || mmi.observation_id != envelope.product_id.as_str()
+                    || mmi.input_motion.available_at_utc != envelope.created_utc.utc()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.station_mmi.push(StationProduct::of(envelope, mmi));
             }
             EnvelopeKind::StationGroundMotion
                 if envelope.payload_schema_version == STATION_MOTION_SCHEMA =>
@@ -466,6 +481,8 @@ impl Projected {
 
     /// Orders the typed products and settles the map extent.
     fn finish(mut self) -> Self {
+        self.station_mmi
+            .sort_by(|left, right| left.product_id.cmp(&right.product_id));
         // Arrival fields in a stable display order, so a map does not reorder
         // itself because a delta arrived in a different sequence.
         self.arrival_fields
@@ -681,6 +698,11 @@ impl Projected {
     #[must_use]
     pub fn station_motion(&self) -> &[StationProduct<StationMotionObservation>] {
         &self.station_motion
+    }
+
+    #[must_use]
+    pub fn station_mmi(&self) -> &[StationProduct<StationMmiObservation>] {
+        &self.station_mmi
     }
 
     /// Station detections and picks the map holds no geometry for.
@@ -1344,8 +1366,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn motion_v2_keeps_observed_zero_unknown_uncertainty_and_refuses_invalid_or_unknown_payloads() {
+    fn motion_fixture() -> ProductEnvelope {
         let mut item = envelope(
             "motion.1",
             ProductKind::StationGroundMotion,
@@ -1372,7 +1393,13 @@ mod tests {
             "sample_rate_hz":50,"passband_hz":[0.5,20.0],"core_signal_group_delay_nanos":0,"instrument_residual_delay_nanos":null,
             "source_clock_accuracy":"unknown","quality":"unknown","amplitude_recommendation":"downweight","clipped":null,"conversion_reset":"initial",
             "experimental":true,"warning_capability":false,"qualification":"Authored decoder fixture; no scientific qualification"});
-        let view = Projected::from_envelopes(&[item.clone()]);
+        item
+    }
+
+    #[test]
+    fn motion_v2_keeps_observed_zero_unknown_uncertainty_and_refuses_invalid_or_unknown_payloads() {
+        let item = motion_fixture();
+        let view = Projected::from_envelopes(std::slice::from_ref(&item));
         assert_eq!(view.station_motion().len(), 1);
         assert!(view.stations().is_empty());
         assert_eq!(view.station_motion()[0].payload.pga.sigma_ln, None);
@@ -1447,6 +1474,87 @@ mod tests {
         let view = Projected::from_envelopes(&[expired]);
         assert!(view.station_motion().is_empty());
         assert_eq!(view.ledger[0].lifecycle, Lifecycle::Expired);
+    }
+
+    #[test]
+    fn station_mmi_is_accessible_separate_and_rejects_false_uncertainty_and_stale_values() {
+        use eew_products::{
+            ground_motion_v2::StationMotionObservation,
+            station_intensity::{STATION_MMI_SCHEMA, StationMmiObservation},
+        };
+        let mut parent = motion_fixture();
+        parent.payload["pga"]["peaks"] = serde_json::json!({"z_up":10.0,"north":0.5,"east":1.0,"horizontal_vector":1.118033988749895,"three_component_vector":10.062305898749054});
+        let motion: StationMotionObservation =
+            serde_json::from_value(parent.payload.clone()).unwrap();
+        let value = StationMmiObservation::from_motion(
+            "mmi.1".to_owned(),
+            motion,
+            1,
+            "f".repeat(64),
+            eew_products::intensity::WORDEN_BILINEAR_COEFFICIENT_BITS_SHA256.to_owned(),
+        )
+        .unwrap();
+        let mut item = envelope(
+            "mmi.1",
+            ProductKind::StationGroundMotion,
+            Lifecycle::Active,
+            serde_json::to_value(&value).unwrap(),
+        );
+        item.payload_schema_version = STATION_MMI_SCHEMA.to_owned();
+        let projected = Projected::from_envelopes(&[parent, item.clone()]);
+        assert_eq!(projected.station_motion().len(), 1);
+        assert_eq!(projected.station_mmi().len(), 1);
+        assert!(projected.motions().is_empty());
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1800.0, 4000.0));
+                    crate::views::stations(ui, &projected, 0.0);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                text = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, node)| [node.label(), node.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        for expected in [
+            "development station mmi",
+            "published conversion scatter",
+            "relation only",
+            "total uncertainty",
+            "conversion_warmup",
+            "not finalized jma",
+            "maximum_of_absolute_canonical_north_and_east_peaks",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        for (pointer, new_value) in [
+            ("/scale", serde_json::json!("JMA")),
+            ("/pga/total_sigma_mmi", serde_json::json!(0.66)),
+            ("/pga/estimate/value", serde_json::json!(9.0)),
+        ] {
+            let mut corrupt = item.clone();
+            *corrupt.payload.pointer_mut(pointer).unwrap() = new_value;
+            let rejected = Projected::from_envelopes(&[corrupt]);
+            assert!(rejected.station_mmi().is_empty());
+            assert!(rejected.ledger[0].decode_failed);
+        }
+        item.lifecycle = Lifecycle::Expired;
+        item.status_reason = Some("lease expired".to_owned());
+        let expired = Projected::from_envelopes(&[item]);
+        assert!(expired.station_mmi().is_empty());
+        assert_eq!(expired.ledger[0].lifecycle, Lifecycle::Expired);
     }
 
     /// The same envelope with a chosen revision and producing component.
