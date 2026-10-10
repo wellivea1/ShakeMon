@@ -193,98 +193,21 @@ impl StationMotionObserver {
         frame: &DetectorInputFrame,
     ) -> Result<StationMotionFrame, StationMotionError> {
         let group = &frame.component_window().summary().group;
-        let Some(canonical) = frame.canonical() else {
-            self.reset(group);
-            return Ok(StationMotionFrame::unavailable(
-                MotionUnavailable::CanonicalInputUnavailable,
-                MotionReset::InputUnavailable,
-            ));
-        };
-        let passband = frame.response_correction().summary().config;
-        if !matches!(
-            canonical.unit(),
-            PhysicalUnit::MetresPerSecond | PhysicalUnit::MetresPerSecondSquared
-        ) || canonical.basis().target_sample_rate_hz != MOTION_SAMPLE_RATE_HZ
-            || !canonical.basis().response_removed
-            || frame.response_correction().summary().correction_identity
-                != ResponseCorrectionProfile::CompensatedAnchorV5.identity()
-            || passband.high_pass_hz() != 0.5
-            || passband.low_pass_hz() != 20.0
-        {
-            self.reset(group);
-            return Ok(StationMotionFrame::unavailable(
-                MotionUnavailable::UnsupportedBasis,
-                MotionReset::InputUnavailable,
-            ));
-        }
-        if frame
-            .response_correction()
-            .summary()
-            .health_assessed_window
-            .station_health
-            .amplitude_recommendation
-            == HealthUseRecommendation::Exclude
-        {
-            self.reset(group);
-            return Ok(StationMotionFrame::unavailable(
-                MotionUnavailable::AmplitudeExcluded,
-                MotionReset::AmplitudeExcluded,
-            ));
-        }
-        let Some(first) = canonical.validity().valid_from_output_sample_index else {
-            self.reset(group);
-            return Ok(StationMotionFrame::unavailable(
-                MotionUnavailable::NoValidSamples,
-                MotionReset::InputUnavailable,
-            ));
-        };
-        let values = canonical.values();
-        let start = canonical
-            .output_start_utc()
-            .ok_or(StationMotionError::InvalidGrid)?;
-        let end = canonical
-            .output_end_exclusive_utc()
-            .ok_or(StationMotionError::InvalidGrid)?;
-        if first >= values.len()
-            || canonical.validity().valid_sample_count != values.len() - first
-            || grid_time(start, values.len())? != end
-        {
-            return Err(StationMotionError::InvalidGrid);
-        }
-        for vector in &values[first..] {
-            if !vector.z_up.is_finite() || !vector.north.is_finite() || !vector.east.is_finite() {
-                return Err(StationMotionError::NonFinite);
+        let input = match admit_physical(frame)? {
+            PhysicalAdmission::Ready(input) => input,
+            PhysicalAdmission::Unavailable { reason, reset } => {
+                self.reset(group);
+                return Ok(StationMotionFrame::unavailable(reason, reset));
             }
-        }
-        let basis = serde_json::to_vec(&(
-            canonical.unit(),
-            canonical.basis().target_sample_rate_hz,
-            canonical.basis().signal_group_delay_nanos,
-            frame.summary().instrument_residual_delay_nanos,
-            frame.summary().pipeline_identity,
-            passband,
-            canonical.basis().config,
-            (
-                canonical.basis().input_grid_phase_nanos,
-                canonical.basis().output_grid_phase_nanos,
-                canonical.basis().timing_precision_basis,
-                canonical.basis().timing_quantum_nanos,
-            ),
-            canonical
-                .basis()
-                .inputs
-                .iter()
-                .map(|input| {
-                    (
-                        &input.canonical_source,
-                        input.metadata_epoch_sha256,
-                        input.response_sha256,
-                        input.direction_cosines_zne,
-                    )
-                })
-                .collect::<Vec<_>>(),
-        ))
-        .map_err(|error| StationMotionError::Basis(error.to_string()))?;
+        };
+        let PhysicalInput {
+            canonical,
+            first,
+            start,
+            end,
+            basis,
+        } = input;
+        let values = canonical.values();
         if !self.streams.contains_key(group) && self.streams.len() >= self.maximum_groups {
             return Err(StationMotionError::Capacity);
         }
@@ -382,6 +305,123 @@ impl StationMotionObserver {
     }
 }
 
+pub(crate) struct PhysicalInput<'a> {
+    pub canonical: &'a crate::CanonicalZneSamples,
+    pub first: usize,
+    pub start: UtcTimestamp,
+    pub end: UtcTimestamp,
+    pub basis: Vec<u8>,
+}
+
+pub(crate) enum PhysicalAdmission<'a> {
+    Ready(PhysicalInput<'a>),
+    Unavailable {
+        reason: MotionUnavailable,
+        reset: MotionReset,
+    },
+}
+
+/// Shared admission for the two actual finite-history physical consumers.
+pub(crate) fn admit_physical(
+    frame: &DetectorInputFrame,
+) -> Result<PhysicalAdmission<'_>, StationMotionError> {
+    let Some(canonical) = frame.canonical() else {
+        return Ok(PhysicalAdmission::Unavailable {
+            reason: MotionUnavailable::CanonicalInputUnavailable,
+            reset: MotionReset::InputUnavailable,
+        });
+    };
+    let passband = frame.response_correction().summary().config;
+    if !matches!(
+        canonical.unit(),
+        PhysicalUnit::MetresPerSecond | PhysicalUnit::MetresPerSecondSquared
+    ) || canonical.basis().target_sample_rate_hz != MOTION_SAMPLE_RATE_HZ
+        || !canonical.basis().response_removed
+        || frame.response_correction().summary().correction_identity
+            != ResponseCorrectionProfile::CompensatedAnchorV5.identity()
+        || passband.high_pass_hz() != 0.5
+        || passband.low_pass_hz() != 20.0
+    {
+        return Ok(PhysicalAdmission::Unavailable {
+            reason: MotionUnavailable::UnsupportedBasis,
+            reset: MotionReset::InputUnavailable,
+        });
+    }
+    if frame
+        .response_correction()
+        .summary()
+        .health_assessed_window
+        .station_health
+        .amplitude_recommendation
+        == HealthUseRecommendation::Exclude
+    {
+        return Ok(PhysicalAdmission::Unavailable {
+            reason: MotionUnavailable::AmplitudeExcluded,
+            reset: MotionReset::AmplitudeExcluded,
+        });
+    }
+    let Some(first) = canonical.validity().valid_from_output_sample_index else {
+        return Ok(PhysicalAdmission::Unavailable {
+            reason: MotionUnavailable::NoValidSamples,
+            reset: MotionReset::InputUnavailable,
+        });
+    };
+    let values = canonical.values();
+    let start = canonical
+        .output_start_utc()
+        .ok_or(StationMotionError::InvalidGrid)?;
+    let end = canonical
+        .output_end_exclusive_utc()
+        .ok_or(StationMotionError::InvalidGrid)?;
+    if first >= values.len()
+        || canonical.validity().valid_sample_count != values.len() - first
+        || grid_time(start, values.len())? != end
+    {
+        return Err(StationMotionError::InvalidGrid);
+    }
+    for vector in &values[first..] {
+        if !vector.z_up.is_finite() || !vector.north.is_finite() || !vector.east.is_finite() {
+            return Err(StationMotionError::NonFinite);
+        }
+    }
+    let basis = serde_json::to_vec(&(
+        canonical.unit(),
+        canonical.basis().target_sample_rate_hz,
+        canonical.basis().signal_group_delay_nanos,
+        frame.summary().instrument_residual_delay_nanos,
+        frame.summary().pipeline_identity,
+        passband,
+        canonical.basis().config,
+        (
+            canonical.basis().input_grid_phase_nanos,
+            canonical.basis().output_grid_phase_nanos,
+            canonical.basis().timing_precision_basis,
+            canonical.basis().timing_quantum_nanos,
+        ),
+        canonical
+            .basis()
+            .inputs
+            .iter()
+            .map(|input| {
+                (
+                    &input.canonical_source,
+                    input.metadata_epoch_sha256,
+                    input.response_sha256,
+                    input.direction_cosines_zne,
+                )
+            })
+            .collect::<Vec<_>>(),
+    ))
+    .map_err(|error| StationMotionError::Basis(error.to_string()))?;
+    Ok(PhysicalAdmission::Ready(PhysicalInput {
+        canonical,
+        first,
+        start,
+        end,
+        basis,
+    }))
+}
+
 fn continuity(
     previous: &Stream,
     basis: &[u8],
@@ -410,7 +450,10 @@ fn continuity(
     })
 }
 
-fn grid_time(start: UtcTimestamp, index: usize) -> Result<UtcTimestamp, StationMotionError> {
+pub(crate) fn grid_time(
+    start: UtcTimestamp,
+    index: usize,
+) -> Result<UtcTimestamp, StationMotionError> {
     let offset = i64::try_from(index)
         .ok()
         .and_then(|n| n.checked_mul(SAMPLE_NANOS))
@@ -422,7 +465,7 @@ fn grid_time(start: UtcTimestamp, index: usize) -> Result<UtcTimestamp, StationM
     UtcTimestamp::from_unix_nanos(nanos).map_err(|_| StationMotionError::InvalidGrid)
 }
 
-fn coefficient_hash(kernel: &[f64]) -> ContentHash {
+pub(crate) fn coefficient_hash(kernel: &[f64]) -> ContentHash {
     let mut hash = Sha256::new();
     for value in kernel {
         hash.update(value.to_bits().to_le_bytes());
@@ -430,7 +473,7 @@ fn coefficient_hash(kernel: &[f64]) -> ContentHash {
     ContentHash::from_bytes(hash.finalize().into())
 }
 
-fn convert(
+pub(crate) fn convert(
     history: &mut VecDeque<CanonicalZneVector>,
     vector: CanonicalZneVector,
     kernel: &[f64],

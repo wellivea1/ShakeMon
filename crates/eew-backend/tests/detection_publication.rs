@@ -638,7 +638,8 @@ fn open(service: &mut BackendService, descriptor: &Path) -> Result<String, Box<d
         .to_owned())
 }
 
-/// Seeks to the end of the session, so everything scheduled has been reached.
+/// Seeks to the end of the standard fixture. Extended descriptors must seek
+/// their own declared end explicitly.
 fn seek_to_end(service: &mut BackendService, epoch: &str) -> Result<(), Box<dyn Error>> {
     seek_to(
         service,
@@ -1384,7 +1385,8 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
             .ok_or("system config")?
             .indeterminate_phase = IndeterminatePhasePolicy::AssumeP;
         let assumed = eew_backend::source::run_system(&producer, &descriptor, &archive, &run)?;
-        let external = eew_backend::source::run(&producer, &descriptor, &archive)?;
+        let external =
+            eew_backend::source::run_with_detection(&producer, &descriptor, &archive, &run)?;
         for source in [&excluded, &assumed, &external] {
             assert!(
                 source.scheduled.is_empty(),
@@ -2385,5 +2387,164 @@ fn system_and_external_source_tracks_coexist_without_shared_ids() -> Result<(), 
             .count(),
         4
     );
+    Ok(())
+}
+
+#[test]
+fn provisional_local_magnitude_consumes_actual_waveforms_and_revises_source_without_renewing_lease()
+-> Result<(), Box<dyn Error>> {
+    use eew_products::local_magnitude::{
+        LOCAL_MAGNITUDE_SCALE, SOURCE_MAGNITUDE_SCHEMA, SourceMagnitudeObservation,
+    };
+    let scratch = Scratch::new("local-magnitude-waveform")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig {
+            local_magnitude_development: true,
+            ..Default::default()
+        });
+    descriptor
+        .system_source_development
+        .as_mut()
+        .ok_or("source config")?
+        .source
+        .maximum_updates = 1024;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    let middle_epoch = seek_to(&mut backend, &epoch, 26_000_000_000)?;
+    let before: Vec<_> = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == eew_products::source_v2::SourceRevisionV2::SCHEMA)
+        .cloned()
+        .collect();
+    let _epoch = seek_to(&mut backend, &middle_epoch, 27_000_000_000)?;
+    let products = backend.store().products();
+    let magnitudes: Vec<_> = products
+        .iter()
+        .filter(|p| p.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA)
+        .collect();
+    assert!(
+        !magnitudes.is_empty(),
+        "actual source must emit its magnitude availability"
+    );
+    let mut available = 0;
+    let mut fixed_leases = 0;
+    for old in &before {
+        if let Some(new) = products.iter().find(|p| {
+            p.product_id == old.product_id && p.payload_schema_version == old.payload_schema_version
+        }) && new.revision > old.revision
+            && new.payload["input_observation_ids"] == old.payload["input_observation_ids"]
+            && new.payload["geometry"] == old.payload["geometry"]
+            && new.payload["origin_time"] == old.payload["origin_time"]
+        {
+            assert_eq!(
+                new.expiry_utc, old.expiry_utc,
+                "waveform magnitude must not renew the source lease"
+            );
+            fixed_leases += 1;
+        }
+    }
+    assert!(
+        fixed_leases > 0,
+        "an actual waveform-driven source revision must be observed"
+    );
+
+    for product in magnitudes {
+        let value: SourceMagnitudeObservation = serde_json::from_value(product.payload.clone())?;
+        value.validate()?;
+        assert_eq!(
+            value.source_revision,
+            u32::try_from(product.revision.get())?
+        );
+        assert_eq!(value.total_sigma, None);
+        if value.estimate.value().is_some() {
+            available += 1;
+            assert_eq!(value.estimate.scale(), Some(LOCAL_MAGNITUDE_SCALE));
+            assert!(
+                value
+                    .stations
+                    .iter()
+                    .filter(|s| s.station_ml.is_some())
+                    .count()
+                    >= 2
+            );
+            assert!(value.stations.iter().all(|s| {
+                s.inputs
+                    .iter()
+                    .all(|i| i.available_at_unix_nanos <= value.available_at_unix_nanos)
+            }));
+        }
+        let parent = products
+            .iter()
+            .find(|p| p.product_id.as_str() == value.source_product_id)
+            .ok_or("source parent")?;
+        let source: eew_products::source_v2::SourceRevisionV2 =
+            serde_json::from_value(parent.payload.clone())?;
+        assert_eq!(source.magnitude, value.estimate);
+        assert_eq!(parent.expiry_utc, product.expiry_utc);
+        let parent_hash = Sha256Hex::parse(&format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&parent.payload)?)
+        ))?;
+        assert!(
+            product
+                .lineage
+                .iter()
+                .any(|reference| reference.sha256.as_ref() == Some(&parent_hash)),
+            "child must pin its actual source payload"
+        );
+    }
+    assert!(
+        available > 0,
+        "waveform-derived provisional ML must exist in the authored source case"
+    );
+    let selected: Vec<_> = products
+        .iter()
+        .filter(|p| p.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA)
+        .map(|p| (*p).clone())
+        .collect();
+    if let Ok(path) = std::env::var("EEW_LOCAL_MAGNITUDE_CLIENT_INPUT") {
+        fs::write(path, serde_json::to_vec(&selected)?)?;
+    }
+    let mut repeated = service()?;
+    let epoch = open(&mut repeated, &path)?;
+    let final_epoch = seek_to(&mut repeated, &epoch, 27_000_000_000)?;
+    let repeated_values: Vec<_> = repeated
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA)
+        .cloned()
+        .collect();
+    assert_eq!(
+        serde_json::to_value(selected)?,
+        serde_json::to_value(repeated_values)?,
+        "actual source magnitude replay must be deterministic"
+    );
+    let _end_epoch = seek_to(
+        &mut repeated,
+        &final_epoch,
+        u64::try_from(descriptor.end_exclusive_unix_nanos - descriptor.start_unix_nanos)?,
+    )?;
+    let terminal: Vec<_> = repeated
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA)
+        .collect();
+    assert!(!terminal.is_empty());
+    for product in terminal {
+        product.validate()?;
+        assert!(matches!(
+            product.lifecycle,
+            eew_protocol::Lifecycle::Expired | eew_protocol::Lifecycle::Cancelled
+        ));
+        assert!(product.status_reason.is_some());
+    }
     Ok(())
 }

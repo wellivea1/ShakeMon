@@ -53,6 +53,9 @@ use crate::{
     scenario::ScheduledProduct,
 };
 
+#[cfg(test)]
+mod magnitude_natural_tests;
+
 /// The most records one session contributes to a detection run.
 ///
 /// Below the archive runner's own ceiling on purpose. A session that would
@@ -157,9 +160,13 @@ struct RunContext {
 pub struct DetectionRun {
     scheduled: Vec<ScheduledProduct>,
     summary: DetectionRunSummary,
+    magnitude_windows: Vec<crate::station_motion::MagnitudeWaveformWindow>,
 }
 
 impl DetectionRun {
+    pub(crate) fn magnitude_windows(&self) -> &[crate::station_motion::MagnitudeWaveformWindow] {
+        &self.magnitude_windows
+    }
     /// Products in schedule order.
     #[must_use]
     pub fn scheduled(&self) -> &[ScheduledProduct] {
@@ -179,6 +186,7 @@ impl DetectionRun {
             summary.unavailable_reason = Some(reason.clone());
         }
         Self {
+            magnitude_windows: Vec::new(),
             scheduled: Vec::new(),
             summary: DetectionRunSummary {
                 station_motion: motion_summary,
@@ -532,7 +540,13 @@ pub fn run_with_frame_observer(
         .map(|group| group.maximum_component_availability_spread_nanos)
         .max()
         .unwrap_or(0);
+    let mut magnitude_windows = motion
+        .as_mut()
+        .map(|publisher| std::mem::take(&mut publisher.magnitude_windows))
+        .unwrap_or_default();
+    magnitude_windows.sort_by_key(|window| (window.at_ns, window.instrument_group));
     Ok(DetectionRun {
+        magnitude_windows,
         scheduled,
         summary: DetectionRunSummary {
             station_motion: motion.map(|publisher| publisher.summary),

@@ -554,6 +554,22 @@ impl BackendService {
                     .product_schema_versions
                     .push(eew_products::station_intensity::STATION_MMI_SCHEMA.to_owned());
             }
+            if self
+                .session
+                .as_ref()
+                .and_then(|session| {
+                    session
+                        .verified
+                        .descriptor()
+                        .station_motion_development
+                        .as_ref()
+                })
+                .is_some_and(|config| config.local_magnitude_development)
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA.to_owned());
+            }
         }
         capabilities
     }
@@ -1235,8 +1251,9 @@ impl BackendService {
         let detection =
             crate::detection::run(&self.producer, session_origin, &descriptor, &archive)
                 .map_err(|error| error.to_string())?;
-        let source = crate::source::run(&self.producer, &descriptor, &archive)
-            .map_err(|error| error.to_string())?;
+        let source =
+            crate::source::run_with_detection(&self.producer, &descriptor, &archive, &detection)
+                .map_err(|error| error.to_string())?;
         let system_source =
             crate::source::run_system(&self.producer, &descriptor, &archive, &detection)
                 .map_err(|error| error.to_string())?;

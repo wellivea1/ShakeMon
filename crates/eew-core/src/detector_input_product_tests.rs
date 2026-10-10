@@ -2362,3 +2362,47 @@ fn complete_anchor_v5_product_coherence_capacity_failure_and_recovery() -> Resul
 {
     complete_anchor_capacity_recovery("coherence", ResponseCorrectionProfile::CompensatedAnchorV5)
 }
+
+#[test]
+fn wood_anderson_uses_actual_frames_and_preserves_packetization_and_local_recovery()
+-> Result<(), Box<dyn Error>> {
+    let metadata = complete_anchor_metadata("ODD01")?;
+    let waveform = source_waveform(4_000);
+    let mut outputs = Vec::new();
+    for (plan, label) in [(&[100; 40][..], "wa-small"), (&[1_000; 4][..], "wa-large")] {
+        let records = records_for_plan(&metadata, "ODD01", &waveform, plan, label, 1)?;
+        let frames = run_complete_anchor_watermark(
+            &records,
+            ResponseCorrectionProfile::CompensatedAnchorV5,
+        )?;
+        let mut observer = crate::WoodAndersonObserver::new(1)?;
+        let result = frames
+            .iter()
+            .map(|frame| observer.observe(frame))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(result.iter().any(|output| !output.samples.is_empty()));
+        let valid = frames
+            .iter()
+            .filter(|f| {
+                f.canonical()
+                    .is_some_and(|v| v.validity().valid_sample_count > 0)
+            })
+            .collect::<Vec<_>>();
+        let mut one = crate::WoodAndersonObserver::new(1)?;
+        let _first = one.observe(valid[0])?;
+        let mut expected = one.clone();
+        assert!(matches!(
+            one.observe(valid[0]),
+            Err(crate::StationMotionError::Backwards { .. })
+        ));
+        assert_eq!(one.observe(valid[1])?, expected.observe(valid[1])?);
+        let gap = one.observe(valid[3])?;
+        let fresh = crate::WoodAndersonObserver::new(1)?.observe(valid[3])?;
+        assert_eq!(gap.reset, Some(crate::MotionReset::Gap));
+        assert_eq!(gap.samples, fresh.samples);
+        assert_eq!(gap.output_start_utc, fresh.output_start_utc);
+        outputs.push(result);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    Ok(())
+}

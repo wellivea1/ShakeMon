@@ -1151,6 +1151,7 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     station_detection_history(ui, projected);
     station_motion_observations(ui, projected, clock_s);
     station_mmi_observations(ui, projected, clock_s);
+    source_magnitude_observations(ui, projected, clock_s);
     let stations = projected.stations();
     if stations.is_empty() {
         if projected.station_motion().is_empty() {
@@ -1813,4 +1814,84 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     panels::separator(ui);
     ui.add_space(rhythm::CONTROL_GAP);
     note(ui, eew_viz::DISCLAIMER);
+}
+
+fn source_magnitude_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if projected.source_magnitudes().is_empty() {
+        return;
+    }
+    section(ui, "Provisional local magnitude");
+    note(
+        ui,
+        "Uncalibrated waveform-based ML. Conditional source windows and original scale remain visible. Total uncertainty and saturation qualification are unknown.",
+    );
+    for item in projected.source_magnitudes() {
+        let value = &item.payload;
+        let estimate = value.estimate.value().map_or_else(
+            || "unavailable".to_owned(),
+            |v| {
+                format!(
+                    "{v:.2} {}",
+                    value.estimate.scale().unwrap_or("unknown scale")
+                )
+            },
+        );
+        egui::CollapsingHeader::new(format!("{} · {}", value.source_product_id, estimate))
+            .id_salt(item.product_id.as_str())
+            .default_open(true)
+            .show(ui, |ui| {
+                field(ui, "Source revision", &value.source_revision.to_string());
+                field(ui, "Magnitude revision", &item.revision.to_string());
+                field(ui, "Lifecycle", &format!("{:?}", item.lifecycle));
+                field(ui, "Relation", &value.model_id);
+                field(ui, "Waveform processing", &value.waveform_model_id);
+                field(ui, "Total uncertainty", "unknown");
+                field(ui, "Combination", "mean of available horizontal component ML values at each site; median across distinct sites");
+                note(ui, "Overlapping windows remain correlated evidence. The causal waveform response has frequency-dependent phase delay. Known clipping is withheld. No Mw conversion or credible lower-bound claim.");
+                if let Some(reason) = &value.unavailable_reason {
+                    field(ui, "Availability", reason);
+                }
+                for station in &value.stations {
+                    field(ui, "Station", &station.station_id);
+                    field(ui, "Station ML", &station.station_ml.map_or_else(|| "unavailable".to_owned(), |v| format!("{v:.3}")));
+                    field(ui, "Hypocentral distance", &format!("{:.3} km", station.hypocentral_distance_km));
+                    let peak = |v: Option<f64>| v.map_or_else(|| "unavailable".to_owned(), |v| format!("{v:.6} mm"));
+                    field(ui, "North / east WA trace peaks", &format!("{} / {}", peak(station.north_peak_mm), peak(station.east_peak_mm)));
+                    field(ui, "Clipping", match station.clipped { Some(true) => "known clipping", Some(false) => "not detected", None => "unknown" });
+                    field(ui, "Valid samples", &station.valid_samples.to_string());
+                    field(ui, "Conditional P UTC", &magnitude_utc(Some(station.conditional_p_unix_nanos)));
+                    field(ui, "Observed output window UTC", &format!("{} to {}", magnitude_utc(station.signal_start_unix_nanos), magnitude_utc(station.signal_end_exclusive_unix_nanos)));
+                    if let Some(reason) = &station.unavailable_reason {
+                        field(ui, "Station availability", reason);
+                    }
+                    if let Some(last) = station.inputs.last() {
+                        field(ui, "Latest input available UTC", &magnitude_utc(Some(last.available_at_unix_nanos)));
+                        field(ui, "Input availability age", &format::age(magnitude_input_age(last.motion.session_start_utc, last.motion.available_at_utc, clock_s)));
+                        field(ui, "Source clock accuracy", &last.motion.source_clock_accuracy);
+                        field(ui, "Original motion revision", &format!("{} / {}", last.motion_product_id, last.motion_revision));
+                    }
+                }
+                note(ui, &value.qualification);
+            });
+    }
+}
+
+fn magnitude_utc(nanos: Option<i64>) -> String {
+    nanos
+        .and_then(|v| eew_domain::UtcTimestamp::from_unix_nanos(v).ok())
+        .map_or_else(|| "unavailable".to_owned(), motion_utc)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "display-only difference of validated UTC times; authoritative nanoseconds stay in the product"
+)]
+fn magnitude_input_age(
+    origin: eew_domain::UtcTimestamp,
+    available: eew_domain::UtcTimestamp,
+    clock_s: f64,
+) -> f64 {
+    let offset =
+        (i128::from(available.unix_nanos()) - i128::from(origin.unix_nanos())) as f64 / 1e9;
+    (clock_s - offset).max(0.0)
 }

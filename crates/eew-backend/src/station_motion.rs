@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use eew_core::{DetectorInputFrame, StationMotionObserver};
+use eew_core::{DetectorInputFrame, StationMotionObserver, WoodAndersonObserver};
 use eew_domain::{ContentHash, UtcTimestamp};
 use eew_products::{
     geometry::GeoPoint,
@@ -28,6 +28,8 @@ use crate::{
 #[serde(default, deny_unknown_fields)]
 pub struct HistoricalMotionConfig {
     #[serde(skip_serializing_if = "is_false")]
+    pub local_magnitude_development: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub mmi_development: bool,
     pub maximum_groups: usize,
     pub maximum_products: usize,
@@ -37,6 +39,7 @@ pub struct HistoricalMotionConfig {
 impl Default for HistoricalMotionConfig {
     fn default() -> Self {
         Self {
+            local_magnitude_development: false,
             mmi_development: false,
             maximum_groups: 128,
             maximum_products: 20_000,
@@ -58,6 +61,29 @@ pub struct MmiRunSummary {
     pub qualification: &'static str,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct WaveformMagnitudeSummary {
+    pub windows: u64,
+    pub samples: u64,
+    pub unavailable_windows: u64,
+    pub resets: u64,
+}
+
+/// Bounded internal waveform input; only support/peaks reach the magnitude
+/// product. The original motion product pins metadata, grids, units and quality.
+#[derive(Clone, Debug)]
+pub(crate) struct MagnitudeWaveformWindow {
+    pub site_id: String,
+    pub at_ns: u64,
+    pub instrument_group: ContentHash,
+    pub motion: StationMotionObservation,
+    pub motion_revision: u64,
+    pub motion_payload_sha256: ContentHash,
+    pub waveform: eew_core::WoodAndersonFrame,
+}
+
+const MAXIMUM_MAGNITUDE_SAMPLES: usize = 2_000_000;
+
 impl HistoricalMotionConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=2048).contains(&self.maximum_groups)
@@ -72,6 +98,8 @@ impl HistoricalMotionConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct MotionRunSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_magnitude: Option<WaveformMagnitudeSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmi: Option<MmiRunSummary>,
     pub enabled: bool,
@@ -112,6 +140,13 @@ fn configuration_hash(
         hash.update(WORDEN_BILINEAR_ID.as_bytes());
         hash.update(mmi_coefficient_hash().as_bytes());
     }
+    if config.local_magnitude_development {
+        hash.update(WoodAndersonObserver::kernel_identity().as_bytes());
+        for coefficient in eew_products::local_magnitude::LOCAL_MAGNITUDE_COEFFICIENTS {
+            hash.update(coefficient.to_bits().to_le_bytes());
+        }
+        hash.update(eew_products::local_magnitude::LOCAL_MAGNITUDE_ID.as_bytes());
+    }
     Ok(ContentHash::from_bytes(hash.finalize().into()))
 }
 
@@ -123,6 +158,9 @@ impl MotionRunSummary {
     ) -> Result<Self, BackendError> {
         config.validate().map_err(failed)?;
         Ok(Self {
+            local_magnitude: config
+                .local_magnitude_development
+                .then(WaveformMagnitudeSummary::default),
             mmi: config.mmi_development.then(|| MmiRunSummary {
                 qualification: eew_products::station_intensity::QUALIFICATION,
                 ..MmiRunSummary::default()
@@ -151,6 +189,9 @@ pub(crate) struct Publisher {
     producer: ProducerIdentity,
     namespace: ContentHash,
     observer: StationMotionObserver,
+    wood_anderson: Option<WoodAndersonObserver>,
+    pub magnitude_windows: Vec<MagnitudeWaveformWindow>,
+    magnitude_samples: usize,
     locations: BTreeMap<(String, ContentHash), GeoPoint>,
     revisions: BTreeMap<String, u64>,
     pending_expiry: BTreeMap<String, ScheduledProduct>,
@@ -217,6 +258,13 @@ impl Publisher {
             producer,
             namespace: ContentHash::from_bytes(namespace.finalize().into()),
             observer: StationMotionObserver::new(config.maximum_groups).map_err(failed)?,
+            wood_anderson: config
+                .local_magnitude_development
+                .then(|| WoodAndersonObserver::new(config.maximum_groups))
+                .transpose()
+                .map_err(failed)?,
+            magnitude_windows: Vec::new(),
+            magnitude_samples: 0,
             locations,
             revisions: BTreeMap::new(),
             pending_expiry: BTreeMap::new(),
@@ -420,6 +468,39 @@ impl Publisher {
         }
         self.summary.pga_available += u64::from(value.pga.peaks.is_some());
         self.summary.pgv_available += u64::from(value.pgv.peaks.is_some());
+        if let Some(observer) = self.wood_anderson.as_mut() {
+            let waveform = observer.observe(frame).map_err(failed)?;
+            self.magnitude_samples = self
+                .magnitude_samples
+                .checked_add(waveform.samples.len())
+                .ok_or_else(|| failed("magnitude sample counter overflow"))?;
+            if self.magnitude_samples > MAXIMUM_MAGNITUDE_SAMPLES
+                || self.magnitude_windows.len() >= self.config.maximum_products
+            {
+                return Err(failed(
+                    "complete waveform magnitude input exceeds its bounded window/sample capacity; no prefix is adopted",
+                ));
+            }
+            if let Some(summary) = self.summary.local_magnitude.as_mut() {
+                summary.windows += 1;
+                summary.samples += u64::try_from(waveform.samples.len()).map_err(failed)?;
+                summary.unavailable_windows += u64::from(waveform.unavailable.is_some());
+                summary.resets += u64::from(waveform.reset.is_some());
+            }
+            self.magnitude_windows.push(MagnitudeWaveformWindow {
+                site_id: format!("{}.{}", group.network(), group.station()),
+                at_ns: offset,
+                instrument_group: ContentHash::from_bytes(
+                    Sha256::digest(serde_json::to_vec(group).map_err(failed)?).into(),
+                ),
+                motion: value.clone(),
+                motion_revision: envelope.revision.get(),
+                motion_payload_sha256: ContentHash::from_bytes(
+                    Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(failed)?).into(),
+                ),
+                waveform,
+            });
+        }
         self.schedule_expiry(&envelope, offset)?;
         let mmi = if self.config.mmi_development {
             Some(self.mmi_product(&envelope, value, offset)?)

@@ -1,6 +1,7 @@
 //! Historical development source products from explicit references or system picks.
 //! Both retain their original evidence basis and availability clock. Provider
 //! header grouping/geometry never enters the fit; neither path qualifies warnings.
+mod magnitude;
 mod system;
 use crate::{
     BackendError,
@@ -142,6 +143,45 @@ fn configuration_hash(config: &HistoricalSourceConfig) -> ContentHash {
     ContentHash::from_bytes(hash.finalize().into())
 }
 
+fn magnitude_configuration_hash(
+    base: ContentHash,
+    descriptor: &HistoricalSession,
+    detection: Option<&crate::detection::DetectionRun>,
+) -> ContentHash {
+    if !magnitude::enabled(descriptor) {
+        return base;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"eew-source-local-magnitude-config/1\0");
+    hash.update(base.as_bytes());
+    hash.update(eew_core::WoodAndersonObserver::kernel_identity().as_bytes());
+    for coefficient in eew_products::local_magnitude::LOCAL_MAGNITUDE_COEFFICIENTS {
+        hash.update(coefficient.to_bits().to_le_bytes());
+    }
+    hash.update(eew_products::local_magnitude::LOCAL_MAGNITUDE_ID.as_bytes());
+    hash.update(eew_products::local_magnitude::AGGREGATION_ID.as_bytes());
+    hash.update(eew_products::local_magnitude::MAGNITUDE_WINDOW_NANOS.to_le_bytes());
+    hash.update(
+        u64::try_from(eew_products::local_magnitude::MINIMUM_MAGNITUDE_STATIONS)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for value in eew_products::local_magnitude::REQUEST_SCOPE
+        .into_iter()
+        .chain(eew_products::local_magnitude::DISTANCE_SCOPE_KM)
+    {
+        hash.update(value.to_bits().to_le_bytes());
+    }
+
+    if let Some(detection) = detection {
+        hash.update(detection.summary().configuration_sha256.as_bytes());
+    }
+    if let Some(config) = descriptor.station_motion_development.as_ref() {
+        hash.update(config.expiry_nanos.to_le_bytes());
+    }
+    ContentHash::from_bytes(hash.finalize().into())
+}
+
 struct Track {
     record: EventLifecycleRecord,
     fit: LocatedHypothesis,
@@ -222,6 +262,11 @@ impl InputProvenance {
 }
 
 struct Run<'a> {
+    magnitude: Option<magnitude::Inputs<'a>>,
+    magnitude_windows: &'a [crate::station_motion::MagnitudeWaveformWindow],
+    magnitude_records: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
+    pending_magnitudes: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
+    magnitude_revisions: usize,
     config: &'a HistoricalSourceConfig,
     descriptor: &'a HistoricalSession,
     producer: &'a ProducerIdentity,
@@ -293,6 +338,11 @@ impl<'a> Run<'a> {
             _ => EvidenceClass::HistoricalScientificReplay,
         };
         Ok(Self {
+            magnitude: None,
+            magnitude_windows: &[],
+            magnitude_records: BTreeMap::new(),
+            pending_magnitudes: BTreeMap::new(),
+            magnitude_revisions: 0,
             config,
             descriptor,
             producer,
@@ -319,6 +369,80 @@ impl<'a> Run<'a> {
                 },
             },
         })
+    }
+    fn enable_magnitude(&mut self, detection: &'a crate::detection::DetectionRun) {
+        self.magnitude_windows = detection.magnitude_windows();
+        self.magnitude = Some(magnitude::Inputs::new(self.magnitude_windows));
+    }
+    fn revise_magnitudes(&mut self, at: u64) -> Result<(), BackendError> {
+        let Some(inputs) = self.magnitude.as_mut() else {
+            return Ok(());
+        };
+        let mut changes = Vec::new();
+        for (&sequence, track) in &self.active {
+            let source_id = format!(
+                "event.{}.{}.source",
+                track.record.identity.event_id.authority_sha256.to_hex(),
+                sequence
+            );
+            let revision = u32::try_from(track.record.identity.revision).map_err(error)?;
+            let candidate = inputs.estimate(magnitude::Request {
+                descriptor: self.descriptor,
+                fit: &track.fit,
+                observations: &self.observations,
+                geometry_supported: track.fit.azimuthal_gap_degrees < 270.0
+                    && !track.fit.near_scope_boundary,
+                velocity_p: self.config.fitting.model.velocity(Phase::P),
+                source_id: &source_id,
+                revision,
+                at,
+            })?;
+            let mut old = self
+                .magnitude_records
+                .get(&sequence)
+                .cloned()
+                .ok_or_else(|| error("source lacks magnitude state"))?;
+            old.available_at_unix_nanos = candidate.available_at_unix_nanos;
+            if old != candidate {
+                changes.push((sequence, candidate));
+            }
+        }
+        for (sequence, mut candidate) in changes {
+            self.magnitude_revisions += 1;
+            if self.magnitude_revisions > self.config.maximum_updates {
+                return Err(error(
+                    "magnitude revision capacity exceeded; no prefix adopted",
+                ));
+            }
+            let track = &self.active[&sequence];
+            let fit = track.fit.clone();
+            let created = track.created_s;
+            let lease = track
+                .record
+                .expires_at_monotonic
+                .nanos()
+                .checked_sub(at)
+                .ok_or_else(|| error("magnitude attempted to renew expired source"))?;
+            let records = self
+                .owner
+                .apply(
+                    EventLifecycleCommand::Revise {
+                        expected: track.record.identity,
+                        evidence_refs: evidence(&fit)?,
+                        lease: DurationNanos::from_nanos(lease),
+                    },
+                    &self.clock(at)?,
+                )
+                .map_err(error)?;
+            for record in records {
+                candidate.source_revision =
+                    u32::try_from(record.identity.revision).map_err(error)?;
+                let _old = self.pending_magnitudes.insert(sequence, candidate.clone());
+                self.publish(record, fit.clone(), created, at)?;
+                self.output.summary.revisions += 1;
+            }
+        }
+        Ok(())
     }
     fn clock(&self, at: u64) -> Result<ManualClock, BackendError> {
         Ok(ManualClock::new(
@@ -362,11 +486,28 @@ impl<'a> Run<'a> {
             Lifecycle::Cancelled => Operation::Cancel,
             _ => Operation::Upsert,
         };
-        for mut old_ray in self
+        let reuse_rays = self.magnitude.is_some()
+            && !record.state.is_terminal()
+            && self
+                .active
+                .get(&record.identity.event_id.sequence)
+                .is_some_and(|old| {
+                    old.fit.hypocenter == fit.hypocenter
+                        && old.fit.origin_utc == fit.origin_utc
+                        && (old.fit.azimuthal_gap_degrees < 270.0 && !old.fit.near_scope_boundary)
+                            == (fit.azimuthal_gap_degrees < 270.0 && !fit.near_scope_boundary)
+                });
+        let old_rays = self
             .rays
             .remove(&record.identity.event_id.sequence)
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let mut retained_rays = Vec::new();
+        for mut old_ray in old_rays {
+            if reuse_rays {
+                retained_rays.push(old_ray);
+                continue;
+            }
+
             old_ray.revision = old_ray
                 .revision
                 .next()
@@ -441,6 +582,34 @@ impl<'a> Run<'a> {
             envelope: hypothesis,
         });
         let geometry_supported = fit.azimuthal_gap_degrees < 270.0 && !fit.near_scope_boundary;
+        let sequence = record.identity.event_id.sequence;
+        let magnitude = if let Some(inputs) = self.magnitude.as_mut() {
+            let mut value = if record.state.is_terminal() {
+                self.magnitude_records
+                    .get(&sequence)
+                    .cloned()
+                    .ok_or_else(|| error("terminal magnitude has no prior revision"))?
+            } else if let Some(value) = self.pending_magnitudes.remove(&sequence) {
+                value
+            } else {
+                inputs.estimate(magnitude::Request {
+                    descriptor: self.descriptor,
+                    fit: &fit,
+                    observations: &self.observations,
+                    geometry_supported,
+                    velocity_p: self.config.fitting.model.velocity(Phase::P),
+                    source_id: &format!("{id}.source"),
+                    revision,
+                    at,
+                })?
+            };
+            value.source_revision = revision;
+            value.available_at_unix_nanos = time.utc().unix_nanos();
+            let _old = self.magnitude_records.insert(sequence, value.clone());
+            Some(value)
+        } else {
+            None
+        };
         let source = SourceRevisionV2 {
             schema_version: SourceRevisionV2::SCHEMA.to_owned(),
             product_id: format!("{id}.source"),
@@ -461,7 +630,10 @@ impl<'a> Run<'a> {
             },
             horizontal_uncertainty_km: None,
             depth_uncertainty_km: None,
-            magnitude: MagnitudeEstimate::Unavailable,
+            magnitude: magnitude
+                .as_ref()
+                .map(|m| m.estimate.clone())
+                .unwrap_or(MagnitudeEstimate::Unavailable),
             lifecycle,
             evidence_class: self.descriptor.evidence_class.clone(),
             supersedes_revision: record
@@ -470,15 +642,42 @@ impl<'a> Run<'a> {
                 .transpose()
                 .map_err(error)?,
             expiry_time_s: Some(seconds(record.expires_at_monotonic.nanos())),
-            model_hashes: vec![(
-                "development-consumed-config/1".to_owned(),
-                self.config_hash.to_hex(),
-            )],
+            model_hashes: {
+                let mut models = vec![(
+                    "development-consumed-config/1".to_owned(),
+                    self.config_hash.to_hex(),
+                )];
+                if magnitude.is_some() {
+                    models.extend([
+                        (
+                            eew_products::local_magnitude::LOCAL_MAGNITUDE_ID.to_owned(),
+                            eew_products::local_magnitude::LOCAL_MAGNITUDE_COEFFICIENT_SHA256
+                                .to_owned(),
+                        ),
+                        (
+                            eew_core::WOOD_ANDERSON_ID.to_owned(),
+                            eew_core::WoodAndersonObserver::kernel_identity().to_hex(),
+                        ),
+                    ]);
+                }
+                models
+            },
             input_observation_ids: assigned_ids,
-            qualification: self.basis.qualification().to_owned(),
+            qualification: if magnitude.is_some() {
+                format!(
+                    "{}; {}",
+                    self.basis.qualification(),
+                    eew_products::local_magnitude::QUALIFICATION
+                )
+            } else {
+                self.basis.qualification().to_owned()
+            },
         };
         source.validate().map_err(error)?;
         let payload = serde_json::to_value(&source).map_err(error)?;
+        let source_payload_hash = ContentHash::from_bytes(
+            Sha256::digest(serde_json::to_vec(&payload).map_err(error)?).into(),
+        );
         let mut envelope = crate::scenario::envelope(
             self.producer,
             time,
@@ -499,8 +698,73 @@ impl<'a> Run<'a> {
             operation,
             envelope,
         });
+        if let Some(magnitude) = magnitude {
+            let mut producer = self.producer.clone();
+            producer.component = "eew-backend/development-local-magnitude".to_owned();
+            let mut source_reference = crate::scenario::lineage(
+                eew_protocol::LineageKind::Product,
+                &format!("{}:{revision}", source.product_id),
+            )?;
+            source_reference.sha256 =
+                Some(eew_protocol::Sha256Hex::parse(&source_payload_hash.to_hex()).map_err(error)?);
+            let mut child = crate::scenario::envelope(
+                &producer,
+                time,
+                &magnitude.product_id,
+                ProductKind::SourceRevision,
+                eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA,
+                Revision::new(u64::from(revision)).map_err(error)?,
+                protocol_lifecycle,
+                vec![
+                    source_reference,
+                    pinned_lineage(
+                        eew_protocol::LineageKind::Model,
+                        eew_products::local_magnitude::LOCAL_MAGNITUDE_ID,
+                        ContentHash::from_hex(
+                            eew_products::local_magnitude::LOCAL_MAGNITUDE_COEFFICIENT_SHA256,
+                        )
+                        .map_err(error)?,
+                    )?,
+                ],
+                serde_json::to_value(&magnitude).map_err(error)?,
+            )?;
+            child.expiry_utc = Some(expiry);
+            if record.state.is_terminal() {
+                child.status_reason = Some("development source withdrawn or expired".to_owned());
+            }
+            child.validate().map_err(error)?;
+            self.output.scheduled.push(ScheduledProduct {
+                at_ns: at,
+                operation,
+                envelope: child,
+            });
+        }
         let mut rays = Vec::new();
-        if geometry_supported && !record.state.is_terminal() {
+        if reuse_rays {
+            for mut ray in retained_rays {
+                ray.revision = ray
+                    .revision
+                    .next()
+                    .ok_or_else(|| error("arrival revision overflow"))?;
+                ray.created_utc = time;
+                ray.effective_utc = time;
+                ray.expiry_utc = Some(expiry);
+                ray.payload["source_revision_id"] =
+                    serde_json::json!(format!("{}:{revision}", source.product_id));
+                if let Some(reference) = ray.lineage.first_mut() {
+                    *reference = crate::scenario::lineage(
+                        eew_protocol::LineageKind::Product,
+                        &format!("{}:{revision}", source.product_id),
+                    )?;
+                }
+                rays.push(ray.clone());
+                self.output.scheduled.push(ScheduledProduct {
+                    at_ns: at,
+                    operation: Operation::Upsert,
+                    envelope: ray,
+                });
+            }
+        } else if geometry_supported && !record.state.is_terminal() {
             for phase in [Phase::P, Phase::S] {
                 let product_id = format!("{id}.arrival.{}.{revision}", phase.label());
                 let field = point_source_arrival_field(
@@ -547,6 +811,19 @@ impl<'a> Run<'a> {
                     envelope,
                 });
             }
+        }
+        if magnitude::enabled(self.descriptor)
+            && self.output.scheduled.len()
+                > self
+                    .descriptor
+                    .station_motion_development
+                    .as_ref()
+                    .ok_or_else(|| error("magnitude configuration missing"))?
+                    .maximum_products
+        {
+            return Err(error(
+                "complete source/magnitude run exceeded product capacity; no prefix adopted",
+            ));
         }
         if !rays.is_empty() {
             self.rays.insert(record.identity.event_id.sequence, rays);
@@ -774,11 +1051,30 @@ pub fn run(
     descriptor: &HistoricalSession,
     archive: &ArchiveRead,
 ) -> Result<SourceRun, BackendError> {
+    run_impl(producer, descriptor, archive, None)
+}
+/// Prepare external-phase sources with the actual waveform inputs consumed by
+/// the detection run. Required for opt-in development waveform magnitude.
+pub fn run_with_detection<'a>(
+    producer: &'a ProducerIdentity,
+    descriptor: &'a HistoricalSession,
+    archive: &ArchiveRead,
+    detection: &'a crate::detection::DetectionRun,
+) -> Result<SourceRun, BackendError> {
+    run_impl(producer, descriptor, archive, Some(detection))
+}
+fn run_impl<'a>(
+    producer: &'a ProducerIdentity,
+    descriptor: &'a HistoricalSession,
+    archive: &ArchiveRead,
+    detection: Option<&'a crate::detection::DetectionRun>,
+) -> Result<SourceRun, BackendError> {
     let Some(config) = descriptor.source_development.as_ref() else {
         return Ok(SourceRun::default());
     };
     config.validate().map_err(error)?;
-    let config_hash = configuration_hash(config);
+    let config_hash =
+        magnitude_configuration_hash(configuration_hash(config), descriptor, detection);
     let mut namespace = Sha256::new();
     namespace.update(b"eew-historical-source-authority/1\0");
     namespace.update(config_hash.as_bytes());
@@ -813,6 +1109,12 @@ pub fn run(
         config_hash,
         SourceBasis::ExternalReferences,
     )?;
+    if magnitude::enabled(descriptor) {
+        let detection = detection.ok_or_else(|| {
+            error("local magnitude requires actual detector-input waveform frames")
+        })?;
+        state.enable_magnitude(detection);
+    }
     let mut timeline: BTreeMap<u64, Vec<Observation>> = BTreeMap::new();
     for input in ordered {
         let ExternalPhaseSupport::Ready {
@@ -883,12 +1185,40 @@ fn execute_timeline(
     if timeline.len() > config.maximum_updates {
         return Err(error("historical update capacity exceeded"));
     }
+    let mut timeline = timeline;
+    if state.magnitude.is_some() {
+        let end = u64::try_from(
+            state.descriptor.end_exclusive_unix_nanos - state.descriptor.start_unix_nanos,
+        )
+        .map_err(error)?;
+        let expiry = u64::try_from(
+            state
+                .descriptor
+                .station_motion_development
+                .as_ref()
+                .ok_or_else(|| error("magnitude missing configuration"))?
+                .expiry_nanos,
+        )
+        .map_err(error)?;
+        for window in state.magnitude_windows {
+            if window.at_ns < end {
+                let _slot = timeline.entry(window.at_ns).or_default();
+            }
+            if let Some(deadline) = window.at_ns.checked_add(expiry).filter(|t| *t < end) {
+                let _slot = timeline.entry(deadline).or_default();
+            }
+        }
+    }
     let mut out_of_scope = BTreeSet::new();
     for (at, mut observations) in timeline {
         if started.elapsed() > Duration::from_secs(60) {
             return Err(error("historical source preparation deadline exceeded"));
         }
         state.expire_through(at)?;
+        if observations.is_empty() {
+            state.revise_magnitudes(at)?;
+            continue;
+        }
         let earliest = utc_at(origin, at)?
             .unix_nanos()
             .saturating_sub(i64::try_from(config.observation_window_nanos).map_err(error)?);
@@ -914,6 +1244,7 @@ fn execute_timeline(
         }
         out_of_scope.extend(result.out_of_scope_ids);
         state.revise(result.hypotheses, at)?;
+        state.revise_magnitudes(at)?;
         state.output.summary.updates += 1;
     }
     let end = u64::try_from(

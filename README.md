@@ -193,7 +193,7 @@ External and system source configurations can coexist as separate tracks with
 distinct producer/identities and input provenance. The same bounded Rust fitter,
 lifecycle and publisher serve both. The console shows the track basis and phase
 assumptions; unknown calibrated coverage and conditional arrival limits remain.
-Omitting the new configuration preserves schemas 1–5 behavior. Magnitude,
+Omitting the new configuration preserves schemas 1–5 behavior. Calibrated magnitude,
 regional calibration and operational qualification remain open.
 
 Schema 6 also accepts `station_motion_development: {}` with explicit compensated
@@ -232,6 +232,25 @@ is relation scatter only; total uncertainty and applicability to these short
 fusion, spatial field, finalized JMA, damage, warning or measured-latency claim.
 The derived products renew and expire alongside their motion inputs; complete-run
 limits count both products before adoption. Released observation readers remain.
+
+For waveform-based development local magnitude, set
+`station_motion_development.local_magnitude_development: true` in schema 6,
+with an existing external or system source configuration. The Rust consumer
+uses causal simulated Wood–Anderson horizontal trace amplitudes from the actual
+admitted physical waveform inputs. It applies the Hutton/Boore Southern California
+relation without station corrections, at 10–700 hypocentral kilometres and
+within the declared 32–36.5 N, 121–114 W, 0–20 km request box. This box does not
+establish calibrated coverage. The original development ML scale stays visible;
+no Mw conversion or known total uncertainty is supplied.
+
+Each source revision exposes per-site/component support, source-conditioned
+windows, original motion provenance, clipping and availability in the console.
+Overlapping windows remain correlated evidence. Known clipping, stale input,
+missing valid history, unknown timing alignment and ambiguous instruments are
+withheld. Magnitude-only updates preserve the source lease. The finite causal
+filter and admitted band are explicitly limited; magnitude accuracy, saturation,
+credible lower bounds, calibration and warning qualification remain open.
+Omitting the flag preserves existing configuration identities and behavior.
 
 For explicit lifecycle persistence, add `--lifecycle-root <private-new-directory>`
 to `eewd --serve`. The offline backend retains registration and acknowledgement

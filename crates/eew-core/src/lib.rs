@@ -74,6 +74,7 @@ mod station_motion;
 mod stationxml_refresh;
 mod stationxml_store;
 mod waveform_health;
+mod wood_anderson;
 
 pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
@@ -581,3 +582,7 @@ pub const RELEASE_STAGE_ID: &str = "r0_offline_research";
 
 /// Human-readable label for the currently authorized release stage.
 pub const RELEASE_STAGE_LABEL: &str = "R0 - offline research";
+
+pub use wood_anderson::{
+    WOOD_ANDERSON_HISTORY, WOOD_ANDERSON_ID, WoodAndersonFrame, WoodAndersonObserver,
+};

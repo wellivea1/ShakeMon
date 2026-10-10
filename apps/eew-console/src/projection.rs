@@ -164,6 +164,8 @@ pub struct Projected {
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     hypocenter: Option<GeoPoint>,
     source_estimates: Vec<eew_products::source_v2::SourceRevisionV2>,
+    source_magnitudes:
+        Vec<StationProduct<eew_products::local_magnitude::SourceMagnitudeObservation>>,
     hypotheses: Vec<eew_products::source::EventHypothesis>,
     /// Waveform viewports, by the channel they carry.
     viewports: std::collections::BTreeMap<String, WaveformViewport>,
@@ -310,6 +312,22 @@ impl Projected {
             {
                 self.hypotheses
                     .push(decode!(eew_products::source::EventHypothesis));
+            }
+            EnvelopeKind::SourceRevision
+                if envelope.payload_schema_version
+                    == eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA =>
+            {
+                let magnitude = decode!(eew_products::local_magnitude::SourceMagnitudeObservation);
+                if magnitude.validate().is_err()
+                    || magnitude.product_id != envelope.product_id.as_str()
+                    || u64::from(magnitude.source_revision) != envelope.revision.get()
+                    || magnitude.available_at_unix_nanos != envelope.created_utc.utc().unix_nanos()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.source_magnitudes
+                    .push(StationProduct::of(envelope, magnitude));
             }
             EnvelopeKind::SourceRevision => {
                 if envelope.payload_schema_version
@@ -487,6 +505,8 @@ impl Projected {
         // itself because a delta arrived in a different sequence.
         self.arrival_fields
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
+        self.source_magnitudes
+            .sort_by(|a, b| a.product_id.cmp(&b.product_id));
         self.source_estimates
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
         self.hypotheses
@@ -839,6 +859,12 @@ impl Projected {
         self.hypocenter.as_ref()
     }
 
+    #[must_use]
+    pub fn source_magnitudes(
+        &self,
+    ) -> &[StationProduct<eew_products::local_magnitude::SourceMagnitudeObservation>] {
+        &self.source_magnitudes
+    }
     #[must_use]
     pub fn source_estimates(&self) -> &[eew_products::source_v2::SourceRevisionV2] {
         &self.source_estimates
@@ -1555,6 +1581,73 @@ mod tests {
         let expired = Projected::from_envelopes(&[item]);
         assert!(expired.station_mmi().is_empty());
         assert_eq!(expired.ledger[0].lifecycle, Lifecycle::Expired);
+    }
+
+    #[test]
+    #[ignore = "requires actual authored backend magnitude envelopes; no acquisition"]
+    fn actual_source_magnitude_is_accessible_and_rejects_false_precision() {
+        let bytes =
+            std::fs::read(std::env::var("EEW_LOCAL_MAGNITUDE_CLIENT_INPUT").unwrap()).unwrap();
+        let products: Vec<ProductEnvelope> = serde_json::from_slice(&bytes).unwrap();
+        let mut item = products
+            .into_iter()
+            .find(|p| p.payload["estimate"]["value"].as_f64().is_some())
+            .expect("actual available magnitude");
+        let projected = Projected::from_envelopes(std::slice::from_ref(&item));
+        assert_eq!(projected.source_magnitudes().len(), 1);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1800.0, 8000.0));
+                    crate::views::stations(ui, &projected, 0.0);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                text = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, n)| [n.label(), n.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        for expected in [
+            "provisional local magnitude",
+            "ml_hutton_boore1987_development",
+            "total uncertainty",
+            "unknown",
+            "hypocentral distance",
+            "correlated evidence",
+            "source clock accuracy",
+            "frequency-dependent phase delay",
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        for (pointer, new_value) in [
+            ("/total_sigma", serde_json::json!(0.1)),
+            ("/estimate/value", serde_json::json!(99.0)),
+            ("/waveform_model_sha256", serde_json::json!("0".repeat(64))),
+        ] {
+            let mut corrupt = item.clone();
+            *corrupt.payload.pointer_mut(pointer).unwrap() = new_value;
+            let rejected = Projected::from_envelopes(&[corrupt]);
+            assert!(rejected.source_magnitudes().is_empty());
+            assert!(rejected.ledger[0].decode_failed);
+        }
+        item.lifecycle = Lifecycle::Expired;
+        item.status_reason = Some("lease expired".to_owned());
+        assert!(
+            Projected::from_envelopes(&[item])
+                .source_magnitudes()
+                .is_empty()
+        );
     }
 
     /// The same envelope with a chosen revision and producing component.

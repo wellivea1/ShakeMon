@@ -36,5 +36,5 @@ StationXML = "StationXML"
 # Exact binary64 reference values are hexadecimal data, not prose. Keep the
 # fixture's explanatory text checked and leave its immutable bit strings intact.
 [type.station-motion-reference]
-extend-glob = ["station-motion-conversion-reference.json"]
+extend-glob = ["station-motion-conversion-reference.json", "wood-anderson-reference.json"]
 extend-ignore-re = ['"[0-9a-f]{16}"']

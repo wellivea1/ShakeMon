@@ -90,6 +90,7 @@ impl SourceRevisionV2 {
                 point.depth_km(),
             )?;
         }
+        self.magnitude.validate()?;
         self.origin_time.validate()
     }
 }

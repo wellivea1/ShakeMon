@@ -177,7 +177,14 @@ pub fn run_system(
     let started = Instant::now();
     let mut hash = Sha256::new();
     hash.update(b"eew-system-source-consumed-config/1\0");
-    hash.update(configuration_hash(&config.source).as_bytes());
+    hash.update(
+        super::magnitude_configuration_hash(
+            configuration_hash(&config.source),
+            descriptor,
+            Some(detection),
+        )
+        .as_bytes(),
+    );
     hash.update([u8::from(
         config.indeterminate_phase == IndeterminatePhasePolicy::AssumeP,
     )]);
@@ -215,6 +222,9 @@ pub fn run_system(
             assume_indeterminate_p: config.indeterminate_phase == IndeterminatePhasePolicy::AssumeP,
         },
     )?;
+    if super::magnitude::enabled(descriptor) {
+        state.enable_magnitude(detection);
+    }
     let mut summary = SystemOnsetSummary {
         scientific_path_available: detection.summary().scientific_path_available,
         scientific_path_unavailable_reason: detection

@@ -26,6 +26,7 @@ pub mod grid;
 pub mod ground_motion;
 pub mod ground_motion_v2;
 pub mod intensity;
+pub mod local_magnitude;
 pub mod phase_pick;
 pub mod rupture;
 pub mod site;
