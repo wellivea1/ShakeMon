@@ -153,6 +153,7 @@ pub struct Projected {
     patches: Vec<FaultPatch>,
     arrival_fields: Vec<ArrivalField>,
     motions: Vec<GroundMotionGrid>,
+    direct_nowcasts: Vec<StationProduct<eew_products::direct_motion::DirectMotionNowcast>>,
     stations: Vec<StationObservation>,
     station_motion: Vec<StationProduct<StationMotionObservation>>,
     station_mmi: Vec<StationProduct<StationMmiObservation>>,
@@ -259,6 +260,23 @@ impl Projected {
                 let field = decode!(ArrivalField);
                 self.grid.get_or_insert_with(|| field.grid.clone());
                 self.arrival_fields.push(field);
+            }
+            EnvelopeKind::GroundMotionGrid
+                if envelope.payload_schema_version == eew_products::direct_motion::SCHEMA =>
+            {
+                let frame = decode!(eew_products::direct_motion::DirectMotionNowcast);
+                if frame.validate().is_err()
+                    || frame.product_id != envelope.product_id.as_str()
+                    || frame.revision != envelope.revision.get()
+                    || frame.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
+                    || frame.available_at_unix_nanos != envelope.created_utc.unix_nanos()
+                    || envelope.expiry_utc.map(|v| v.unix_nanos()) != Some(frame.expiry_unix_nanos)
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.direct_nowcasts
+                    .push(StationProduct::of(envelope, frame));
             }
             EnvelopeKind::GroundMotionGrid => {
                 let motion = decode!(GroundMotionGrid);
@@ -513,6 +531,8 @@ impl Projected {
             .sort_by(|left, right| left.hypothesis_id.cmp(&right.hypothesis_id));
         self.stations
             .sort_by(|left, right| left.station_id.cmp(&right.station_id));
+        self.direct_nowcasts
+            .sort_by(|a, b| a.product_id.cmp(&b.product_id));
         self.station_motion.sort_by(|left, right| {
             (
                 &left.payload.station_id,
@@ -700,8 +720,11 @@ impl Projected {
 
     /// The grid every drawn product is defined on.
     #[must_use]
-    pub const fn grid(&self) -> Option<&Grid> {
-        self.grid.as_ref()
+    pub fn grid(&self) -> Option<&Grid> {
+        self.direct_nowcasts
+            .first()
+            .map(|f| &f.payload.config.grid)
+            .or(self.grid.as_ref())
     }
 
     /// The fault discretization, when a source has published one.
@@ -850,7 +873,38 @@ impl Projected {
     /// The kind the map is painting, when there is one.
     #[must_use]
     pub fn dominant(&self) -> Option<ProductKind> {
-        self.motions.first().map(|motion| motion.product_kind)
+        if !self.direct_nowcasts.is_empty() {
+            Some(ProductKind::DirectObservedNowcast)
+        } else {
+            self.motions.first().map(|motion| motion.product_kind)
+        }
+    }
+
+    #[must_use]
+    pub fn direct_nowcasts(
+        &self,
+    ) -> &[StationProduct<eew_products::direct_motion::DirectMotionNowcast>] {
+        &self.direct_nowcasts
+    }
+    #[must_use]
+    pub fn direct_nowcast(
+        &self,
+        measure: eew_viz::ramp::Measure,
+    ) -> Option<&eew_products::direct_motion::DirectMotionNowcast> {
+        self.direct_nowcasts
+            .iter()
+            .find(|f| {
+                f.payload.measure
+                    == match measure {
+                        eew_viz::ramp::Measure::Pga => {
+                            eew_products::direct_motion::MotionMeasure::Pga
+                        }
+                        eew_viz::ramp::Measure::Pgv => {
+                            eew_products::direct_motion::MotionMeasure::Pgv
+                        }
+                    }
+            })
+            .map(|f| &f.payload)
     }
 
     /// The hypocentre, when a source has published one.
@@ -1420,6 +1474,213 @@ mod tests {
             "source_clock_accuracy":"unknown","quality":"unknown","amplitude_recommendation":"downweight","clipped":null,"conversion_reset":"initial",
             "experimental":true,"warning_capability":false,"qualification":"Authored decoder fixture; no scientific qualification"});
         item
+    }
+
+    #[test]
+    fn direct_motion_reader_map_inspector_and_accessibility_keep_zero_missing_and_unknown() {
+        use eew_products::direct_motion::{
+            self, DirectMotionNowcast, MotionMeasure, NowcastConfig, NowcastInput,
+        };
+        use eew_viz::{
+            inspect::{CellValue, Hold},
+            layout::Rect,
+            ramp::Measure,
+            raster::Command,
+        };
+        let mut parent = motion_fixture();
+        parent.payload["location"] =
+            serde_json::json!({"latitude_deg":35.0,"longitude_deg":-117.05,"depth_km":0.0});
+        let motion: eew_products::ground_motion_v2::StationMotionObservation =
+            serde_json::from_value(parent.payload.clone()).unwrap();
+        let now = parent.created_utc.unix_nanos();
+        let config = NowcastConfig {
+            grid: eew_products::grid::Grid::new("direct-fixture", 34.9, 35.1, -117.1, -116.9, 1, 2)
+                .unwrap(),
+            radius_km: 1.0,
+            decay_exponent: 1.2,
+            extrapolation_radius_km: 1.0,
+            maximum_data_age_nanos: 10_000_000_000,
+        };
+        let inputs = vec![NowcastInput {
+            site_id: "test.station".to_owned(),
+            motion,
+            revision: 1,
+            payload_sha256: "f".repeat(64),
+            expiry_unix_nanos: now + 10_000_000_000,
+        }];
+        let frame = DirectMotionNowcast {
+            schema_version: direct_motion::SCHEMA.to_owned(),
+            product_id: "direct.fixture".to_owned(),
+            revision: 1,
+            model_id: direct_motion::MODEL_ID.to_owned(),
+            configuration_sha256: "a".repeat(64),
+            cells: direct_motion::compute_cells(&config, MotionMeasure::Pga, now, &inputs, false)
+                .unwrap(),
+            config,
+            measure: MotionMeasure::Pga,
+            session_start_unix_nanos: now,
+            available_at_unix_nanos: now,
+            expiry_unix_nanos: now + 10_000_000_000,
+            inputs,
+            include_mmi: false,
+            mmi_coefficient_bits_sha256: None,
+            experimental: true,
+            warning_capability: false,
+            qualification: direct_motion::QUALIFICATION.to_owned(),
+        };
+        frame.validate().unwrap();
+        assert_eq!(frame.cells[0].value_si, Some(0.0));
+        assert_eq!(frame.cells[1].value_si, None);
+        let original = serde_json::to_value(&frame).unwrap();
+        let mut item = envelope(
+            "direct.fixture",
+            ProductKind::GroundMotionGrid,
+            Lifecycle::Active,
+            original.clone(),
+        );
+        item.payload_schema_version = direct_motion::SCHEMA.to_owned();
+        item.producer.configuration_sha256 = Sha256Hex::parse(&"a".repeat(64)).unwrap();
+        item.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(frame.expiry_unix_nanos).unwrap(),
+        ));
+        let projected = Projected::from_envelopes(std::slice::from_ref(&item));
+        assert_eq!(projected.direct_nowcasts().len(), 1);
+        assert!(projected.motions().is_empty());
+        let viewport = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let camera = crate::scene::fitted_camera(&projected, viewport, 1.0)
+            .unwrap()
+            .unwrap();
+        let layers = eew_viz::layers::LayerSet::default();
+        let options = crate::scene::SceneOptions {
+            measure: Measure::Pga,
+            layers: &layers,
+            pinned: None,
+            selected_site_id: None,
+        };
+        let scene = crate::scene::build(&projected, Some(&camera), viewport, 0.0, options);
+        assert_eq!(
+            scene
+                .commands()
+                .iter()
+                .filter(|c| matches!(c, Command::FilledRect { .. }))
+                .count(),
+            1
+        );
+        let expired = crate::scene::build(&projected, Some(&camera), viewport, 10.0, options);
+        assert!(
+            !expired
+                .commands()
+                .iter()
+                .any(|c| matches!(c, Command::FilledRect { .. }))
+        );
+        // A product occupies its native extent even under another grid's transform.
+        let outer =
+            eew_products::grid::Grid::new("outer", 34.5, 35.5, -117.5, -116.5, 4, 4).unwrap();
+        let outer_transform =
+            eew_viz::camera::DisplayTransform::fit_grid(&outer, viewport, 1.0).unwrap();
+        let mut native_scene =
+            eew_viz::raster::Scene::new(640, 480, eew_viz::tokens::neutral::CANVAS);
+        eew_viz::fields::push_direct_motion_nowcast(
+            &mut native_scene,
+            &outer_transform,
+            &frame,
+            0.0,
+            &eew_viz::fields::FieldOptions::default(),
+        );
+        let rectangle = native_scene
+            .commands()
+            .iter()
+            .find(|c| matches!(c, Command::FilledRect { .. }))
+            .unwrap();
+        let northwest = outer_transform.project(
+            frame.config.grid.max_latitude_deg(),
+            frame.config.grid.min_longitude_deg(),
+        );
+        if let Command::FilledRect {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } = rectangle
+        {
+            assert!((*x - northwest.x).abs() < 1e-5 && (*y - northwest.y).abs() < 1e-5);
+            assert!(
+                *width < outer_transform.content().width / 4.0
+                    && *height < outer_transform.content().height / 2.0
+            );
+        }
+        let transform = crate::scene::map_projection(&projected, Some(&camera)).unwrap();
+        let focus = crate::scene::Focus {
+            point: transform.project_point(&frame.config.grid.cell_center(0, 0).unwrap()),
+            hold: Hold::Pinned,
+        };
+        let inspection =
+            crate::scene::inspect(&projected, Some(&camera), 0.0, &focus, Measure::Pga).unwrap();
+        let row = inspection
+            .products
+            .iter()
+            .find(|r| r.kind == eew_products::ground_motion::ProductKind::DirectObservedNowcast)
+            .unwrap()
+            .availability
+            .present()
+            .unwrap();
+        assert_eq!(
+            row.value,
+            CellValue::ReportedUnknownUncertainty { value: 0.0 }
+        );
+        assert_eq!(row.units, "m/s^2");
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1800.0, 8000.0));
+                    crate::views::products(ui, &projected, 0.0, Measure::Pga, &layers);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                text = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, n)| [n.label(), n.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        assert!(text.contains("local envelope from station observations"));
+        assert!(text.contains("unknown spatial and total uncertainty"));
+        assert_eq!(
+            item.payload, original,
+            "display never mutates scientific values"
+        );
+        for (pointer, value) in [
+            ("/cells/0/value_si", serde_json::json!(1.0)),
+            ("/cells/0/total_sigma_ln", serde_json::json!(0.8)),
+            ("/cells/0/oldest_data_age_nanos", serde_json::json!(0)),
+            ("/warning_capability", serde_json::json!(true)),
+        ] {
+            let mut corrupt = item.clone();
+            *corrupt.payload.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                Projected::from_envelopes(&[corrupt])
+                    .direct_nowcasts()
+                    .is_empty(),
+                "{pointer}"
+            );
+        }
+        item.lifecycle = Lifecycle::Expired;
+        item.status_reason = Some("expired".to_owned());
+        assert!(
+            Projected::from_envelopes(&[item])
+                .direct_nowcasts()
+                .is_empty()
+        );
     }
 
     #[test]

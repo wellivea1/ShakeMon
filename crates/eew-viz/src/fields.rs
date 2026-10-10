@@ -105,6 +105,117 @@ pub const STALENESS_DESATURATION: f64 = 0.55;
 /// Chroma removed from an aging cell.
 pub const AGING_DESATURATION: f64 = 0.30;
 
+/// Draws backend-authored local envelopes without inventing known uncertainty.
+/// SI-to-centimetre scaling and display-age advancement are presentation only.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "display-only conversion of bounded UTC differences; original integers remain in the payload"
+)]
+pub fn push_direct_motion_nowcast(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    frame: &eew_products::direct_motion::DirectMotionNowcast,
+    clock_s: f64,
+    options: &FieldOptions,
+) {
+    use eew_products::direct_motion::MotionMeasure;
+    let northwest = projection.project(
+        frame.config.grid.max_latitude_deg(),
+        frame.config.grid.min_longitude_deg(),
+    );
+    let southeast = projection.project(
+        frame.config.grid.min_latitude_deg(),
+        frame.config.grid.max_longitude_deg(),
+    );
+    let width = (southeast.x - northwest.x) / narrow_u32(frame.config.grid.columns());
+    let height = (southeast.y - northwest.y) / narrow_u32(frame.config.grid.rows());
+    let measure = match frame.measure {
+        MotionMeasure::Pga => Measure::Pga,
+        MotionMeasure::Pgv => Measure::Pgv,
+    };
+    let expiry = (i128::from(frame.expiry_unix_nanos) - i128::from(frame.session_start_unix_nanos))
+        as f64
+        / 1e9;
+    if clock_s >= expiry {
+        return;
+    }
+    let available = (i128::from(frame.available_at_unix_nanos)
+        - i128::from(frame.session_start_unix_nanos)) as f64
+        / 1e9;
+    for row in 0..frame.config.grid.rows() {
+        for column in 0..frame.config.grid.columns() {
+            let index = (row as usize) * (frame.config.grid.columns() as usize) + (column as usize);
+            let Some(cell) = frame.cells.get(index) else {
+                continue;
+            };
+            let Some(value) = cell.value_si else {
+                continue;
+            };
+            let origin = Point::new(
+                northwest.x + narrow_u32(column) * width,
+                northwest.y + narrow_u32(row) * height,
+            );
+            let (position, _clamp) = ramp::normalise(measure, value * 100.0);
+            let mut colour = ramp::field_colour(position);
+            let age = cell.oldest_data_age_nanos.map_or(0.0, |v| v as f64 / 1e9)
+                + (clock_s - available).max(0.0);
+            let stale = options.show_age && age >= options.ages.stale_at_s;
+            let aging = options.show_age && !stale && age >= options.ages.fresh_below_s;
+            if stale {
+                colour = colour.desaturate(STALENESS_DESATURATION);
+            } else if aging {
+                colour = colour.desaturate(AGING_DESATURATION);
+            }
+            scene.push(Command::FilledRect {
+                x: origin.x,
+                y: origin.y,
+                width,
+                height,
+                colour,
+                alpha: FIELD_ALPHA,
+            });
+            if options.show_extrapolation && cell.extrapolated {
+                scene.push(Command::Hatch {
+                    x: origin.x,
+                    y: origin.y,
+                    width,
+                    height,
+                    colour: neutral::TEXT_SECONDARY,
+                    alpha: EXTRAPOLATION_ALPHA,
+                    pitch: EXTRAPOLATION_PITCH,
+                    rising: true,
+                });
+            }
+            if stale {
+                scene.push(Command::Hatch {
+                    x: origin.x,
+                    y: origin.y,
+                    width,
+                    height,
+                    colour: neutral::CANVAS,
+                    alpha: STALENESS_ALPHA,
+                    pitch: STALENESS_PITCH,
+                    rising: false,
+                });
+            }
+            if options.show_cell_boundaries && width.min(height) >= CELL_BOUNDARY_MIN_PX {
+                scene.push(Command::Polyline {
+                    points: vec![
+                        origin,
+                        Point::new(origin.x + width, origin.y),
+                        Point::new(origin.x + width, origin.y + height),
+                        Point::new(origin.x, origin.y + height),
+                        origin,
+                    ],
+                    colour: neutral::GRID_LINE,
+                    width: CELL_BOUNDARY_WIDTH_PX,
+                    dash: None,
+                });
+            }
+        }
+    }
+}
+
 /// Draws a ground-motion grid as coloured cells with honesty overlays.
 ///
 /// Cells whose quality is not `Ok` are deliberately not drawn at all. Painting

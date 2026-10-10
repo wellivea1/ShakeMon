@@ -21,6 +21,7 @@
 
 pub mod arrival;
 pub mod detection;
+pub mod direct_motion;
 pub mod geometry;
 pub mod grid;
 pub mod ground_motion;

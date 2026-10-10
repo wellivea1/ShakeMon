@@ -109,6 +109,8 @@ pub enum CellValue {
         /// Natural-log standard deviation.
         sigma_ln: f64,
     },
+    /// A reported value whose spatial uncertainty is unknown.
+    ReportedUnknownUncertainty { value: f64 },
     /// The product covers this cell but declines to report a value.
     Withheld {
         /// Why it declines.
@@ -121,7 +123,9 @@ impl CellValue {
     #[must_use]
     pub const fn value(self) -> Option<f64> {
         match self {
-            Self::Reported { value, .. } => Some(value),
+            Self::Reported { value, .. } | Self::ReportedUnknownUncertainty { value } => {
+                Some(value)
+            }
             Self::Withheld { .. } => None,
         }
     }
@@ -140,7 +144,7 @@ pub struct PresentRow {
     pub value: CellValue,
     /// How many observations contributed.
     pub support_count: u32,
-    /// Age of the newest contributing datum, in seconds.
+    /// Declared contributing data age, in seconds; nowcasts use the oldest contributor.
     pub age_s: f64,
     /// Whether the value is extrapolated beyond support.
     pub extrapolated: bool,
@@ -159,6 +163,8 @@ pub enum Availability {
     Present(Box<PresentRow>),
     /// No product of this kind exists. Shown, not omitted.
     NotProduced,
+    /// A product exists on a different native grid; no value is reported here.
+    DifferentGrid,
 }
 
 impl Availability {
@@ -171,7 +177,7 @@ impl Availability {
     pub fn present(&self) -> Option<&PresentRow> {
         match self {
             Self::Present(row) => Some(row),
-            Self::NotProduced => None,
+            Self::NotProduced | Self::DifferentGrid => None,
         }
     }
 }
@@ -320,6 +326,7 @@ pub fn probe(
     let arrivals = subject
         .arrivals
         .iter()
+        .filter(|field| same_geometry(&field.grid, subject.grid))
         .filter_map(|field| arrival_row(field, index, subject.clock_s, subject.patches))
         .collect();
 
@@ -342,6 +349,18 @@ pub fn probe(
         provenance,
         qualification,
     })
+}
+
+// No display-time resampling of scientific values. Identity may differ while
+// exact native cell geometry matches; resolution and bounds must agree.
+fn same_geometry(left: &Grid, right: &Grid) -> bool {
+    left.crs == right.crs
+        && left.rows() == right.rows()
+        && left.columns() == right.columns()
+        && left.min_latitude_deg() == right.min_latitude_deg()
+        && left.max_latitude_deg() == right.max_latitude_deg()
+        && left.min_longitude_deg() == right.min_longitude_deg()
+        && left.max_longitude_deg() == right.max_longitude_deg()
 }
 
 fn arrival_row(
@@ -383,7 +402,11 @@ fn product_rows(subject: &Subject<'_>, index: usize) -> Vec<ProductRow> {
                 .iter()
                 .find(|grid| grid.product_kind == *kind)
                 .map_or(Availability::NotProduced, |grid| {
-                    Availability::Present(Box::new(present_row(grid, index, subject.dominant)))
+                    if same_geometry(&grid.grid, subject.grid) {
+                        Availability::Present(Box::new(present_row(grid, index, subject.dominant)))
+                    } else {
+                        Availability::DifferentGrid
+                    }
                 });
             ProductRow {
                 kind: *kind,
@@ -478,6 +501,15 @@ fn provenance(subject: &Subject<'_>, index: usize) -> Vec<ProvenanceEntry> {
     ];
     for field in subject.arrivals {
         let phase = field.phase.label();
+        if !same_geometry(&field.grid, subject.grid) {
+            entries.push(ProvenanceEntry::plain(
+                &format!("{phase} native grid"),
+                format!(
+                    "{}: inspection unavailable at the selected cell; native geometry differs",
+                    field.grid.grid_id
+                ),
+            ));
+        }
         entries.push(ProvenanceEntry::plain(
             &format!("{phase} field"),
             field.product_id.clone(),
@@ -510,7 +542,9 @@ fn provenance(subject: &Subject<'_>, index: usize) -> Vec<ProvenanceEntry> {
                 revision.clone(),
             ));
         }
-        if let Some(support) = grid.support_count.get(index) {
+        if same_geometry(&grid.grid, subject.grid)
+            && let Some(support) = grid.support_count.get(index)
+        {
             entries.push(ProvenanceEntry::plain(
                 &format!("{} support at cell", grid.product_kind.label()),
                 support.to_string(),
@@ -628,6 +662,65 @@ mod tests {
             clock_s: 5.0,
             scenario: "test",
         }
+    }
+
+    #[test]
+    fn inspection_withholds_products_and_arrivals_on_other_native_grids() {
+        let grid = grid();
+        let native = Grid::new(
+            "other-native",
+            grid.min_latitude_deg(),
+            grid.max_latitude_deg(),
+            grid.min_longitude_deg(),
+            grid.max_longitude_deg(),
+            2,
+            2,
+        )
+        .unwrap();
+        let prediction = motion(&native, ProductKind::SourcePrediction, None);
+        let motions = [&prediction];
+        let field = ArrivalField {
+            schema_version: ArrivalField::SCHEMA.to_owned(),
+            product_id: "arrival.other".to_owned(),
+            source_revision_id: "source.1".to_owned(),
+            phase: Phase::P,
+            source_representation: "point".to_owned(),
+            velocity_model_id: "authored".to_owned(),
+            grid: native,
+            earliest_s: vec![1.0; 4],
+            nominal_s: vec![2.0; 4],
+            latest_s: vec![3.0; 4],
+            controlling_patch_id: vec![None; 4],
+            extrapolated: vec![false; 4],
+            evidence_class: "authored".to_owned(),
+        };
+        let fields = [&field];
+        let mut subject = subject(&grid, &motions, &[]);
+        subject.arrivals = &fields;
+        let inspection = probe(
+            &subject,
+            &projection(&grid),
+            Point::new(100.0, 100.0),
+            Hold::Pinned,
+        )
+        .unwrap();
+        assert!(inspection.arrivals.is_empty());
+        assert_eq!(
+            inspection.products[0].availability,
+            Availability::DifferentGrid
+        );
+        assert!(
+            inspection
+                .provenance
+                .iter()
+                .any(|p| p.value.contains("native geometry differs"))
+        );
+        assert!(
+            !inspection
+                .provenance
+                .iter()
+                .any(|p| p.name.contains("support at cell"))
+        );
     }
 
     #[test]

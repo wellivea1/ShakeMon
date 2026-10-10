@@ -1412,9 +1412,8 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
             assessments[1]
         );
         let references: Vec<_> = archive.external_phases().iter().map(|input|serde_json::json!({"reference_id":input.observation.reference_id,"event_id":input.event.event_id,"header_origin_utc":input.event.origin_utc,"header_raw_row":input.event.raw_row,"header_line_number":input.event.line_number,"canonical_source":input.observation.source.canonical(),"arrival_utc":input.observation.arrival_utc,"detailed_phase":input.observation.detailed_phase,"polarity":input.observation.polarity,"onset_code":input.observation.onset_code,"provider_quality":input.observation.provider_quality,"offset_seconds":input.observation.offset_seconds,"raw_row":input.observation.raw_row,"line_number":input.observation.line_number,"support":format!("{:?}",input.support),"raw_file_sha256":input.raw_file_sha256})).collect();
-        // The diagnostic compares onsets. Motion is validated above and counted
-        // in its typed summary; duplicating every frame's health/orientation
-        // trace here would needlessly expand this private inspection output.
+        // Keep onset diagnostics compact by default. An opted-in field diagnostic
+        // retains actual original motion envelopes for independent input checks.
         let products: Vec<_> = run
             .scheduled()
             .iter()
@@ -1424,6 +1423,7 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
                     ProductKind::DetectionObservation | ProductKind::PhasePick
                 )
                 || product.envelope.payload_schema_version == eew_products::station_intensity::STATION_MMI_SCHEMA
+                || (descriptor.station_motion_development.as_ref().is_some_and(|c|c.direct_nowcast.is_some()) && matches!(product.envelope.payload_schema_version.as_str(), eew_products::ground_motion_v2::STATION_MOTION_SCHEMA | eew_products::direct_motion::SCHEMA))
             })
             .map(|product| {
                 serde_json::json!({"at_ns":product.at_ns,"operation":product.operation,"envelope":product.envelope})
@@ -1693,6 +1693,146 @@ async fn station_motion_publishes_without_sources_and_preserves_replay_expiry_an
             .iter()
             .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
             .all(|p| !p.lifecycle.is_current())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_source()
+-> Result<(), Box<dyn Error>> {
+    use eew_products::direct_motion::{DirectMotionNowcast, NowcastConfig, SCHEMA};
+    let scratch = Scratch::new("direct-motion-independent")?;
+    let path = write_system_source_session(&scratch, false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.source_development = None;
+    descriptor.system_source_development = None;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig {
+            mmi_development: true,
+            direct_nowcast: Some(NowcastConfig {
+                grid: eew_products::grid::Grid::new(
+                    "authored-direct",
+                    33.7,
+                    34.3,
+                    -118.3,
+                    -117.7,
+                    4,
+                    4,
+                )?,
+                radius_km: 60.0,
+                decay_exponent: 1.2,
+                extrapolation_radius_km: 10.0,
+                maximum_data_age_nanos: 10_000_000_000,
+            }),
+            ..Default::default()
+        });
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    assert!(
+        backend
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|v| v == SCHEMA)
+    );
+    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
+    let products = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == SCHEMA)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(products.len(), 2);
+    for envelope in &products {
+        envelope.validate()?;
+        let frame: DirectMotionNowcast = serde_json::from_value(envelope.payload.clone())?;
+        frame.validate()?;
+        assert!(frame.revision > 1);
+        assert!(!frame.warning_capability);
+        assert!(frame.cells.iter().any(|c| c.value_si.is_some()));
+        assert!(frame.cells.iter().all(|c| c.total_sigma_ln.is_none()));
+        assert_eq!(
+            frame.available_at_unix_nanos,
+            envelope.created_utc.unix_nanos()
+        );
+        assert!(envelope.lineage.iter().all(|l| l.sha256.is_some()));
+    }
+    if let Ok(path) = std::env::var("EEW_DIRECT_MOTION_CLIENT_INPUT") {
+        fs::write(path, serde_json::to_vec(&products)?)?;
+    }
+    for client in ["direct.first", "direct.reconnected"] {
+        use eew_backend::{
+            ClientSession, DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame,
+        };
+        use eew_protocol::{ClientReducer, LogicalMessage};
+        let (server, mut stream) = tokio::io::duplex(1 << 20);
+        let hello = client_hello(
+            client,
+            products[0].producer.build.clone(),
+            ProtocolTimestamp::parse("2026-10-10T00:00:00Z")?,
+            1 << 20,
+        )?;
+        write_frame(
+            &mut stream,
+            &LogicalMessage::ClientHello(Box::new(hello)),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await?;
+        let connection = ClientSession::handshake(server, &mut backend).await?;
+        assert!(matches!(
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
+            LogicalMessage::ServerHello(_)
+        ));
+        let LogicalMessage::Snapshot(snapshot) =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+        else {
+            return Err("direct reconnect snapshot missing".into());
+        };
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        let recovered = reducer.current_of_kind(ProductKind::GroundMotionGrid);
+        assert_eq!(recovered.len(), 2);
+        for envelope in recovered {
+            let frame: DirectMotionNowcast = serde_json::from_value(envelope.payload.clone())?;
+            frame.validate()?;
+        }
+        drop(connection);
+    }
+    let epoch = seek_to(&mut backend, &epoch, 8_000_000_000)?;
+    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    let repeated = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == SCHEMA)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(products, repeated);
+    let epoch = seek_to(&mut backend, &epoch, 70_000_000_000)?;
+    for envelope in backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == SCHEMA && p.lifecycle.is_current())
+    {
+        let frame: DirectMotionNowcast = serde_json::from_value(envelope.payload.clone())?;
+        assert!(
+            frame.cells.iter().all(|c| c.value_si.is_none()),
+            "data-age deadline clears motion before raw lease expiry"
+        );
+    }
+    seek_to(&mut backend, &epoch, 120_000_000_000)?;
+    assert!(
+        backend
+            .store()
+            .products()
+            .into_iter()
+            .filter(|p| p.payload_schema_version == SCHEMA)
+            .all(|p| p.lifecycle == eew_protocol::Lifecycle::Expired)
     );
     Ok(())
 }

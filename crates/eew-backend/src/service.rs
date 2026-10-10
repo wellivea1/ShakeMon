@@ -571,6 +571,16 @@ impl BackendService {
                     .push(eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA.to_owned());
             }
         }
+        if self
+            .session
+            .as_ref()
+            .and_then(|s| s.verified.descriptor().station_motion_development.as_ref())
+            .is_some_and(|c| c.direct_nowcast.is_some())
+        {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::direct_motion::SCHEMA.to_owned());
+        }
         capabilities
     }
 

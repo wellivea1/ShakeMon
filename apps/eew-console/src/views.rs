@@ -272,6 +272,7 @@ pub fn products(
     }
 
     ui.add_space(rhythm::SECTION_GAP);
+    direct_nowcast_details(ui, projected);
     station_product_details(ui, projected);
     ui.add_space(rhythm::SECTION_GAP);
     lifecycle_details(ui, projected);
@@ -1067,11 +1068,14 @@ fn product_card(
         note(ui, Basis::for_product(kind).label());
         ui.add_space(rhythm::LABEL_GAP);
 
-        let Some(grid) = projected
+        let direct = (kind == ProductKind::DirectObservedNowcast)
+            .then(|| projected.direct_nowcast(measure))
+            .flatten();
+        let grid = projected
             .motions()
             .into_iter()
-            .find(|candidate| candidate.product_kind == kind)
-        else {
+            .find(|candidate| candidate.product_kind == kind);
+        if direct.is_none() && grid.is_none() {
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), height),
                 egui::Sense::hover(),
@@ -1135,6 +1139,32 @@ fn product_card(
         }
 
         ui.add_space(rhythm::LABEL_GAP);
+        if let Some(frame) = direct {
+            field(
+                ui,
+                "Measure",
+                &format!("{} {}", frame.measure.label(), frame.measure.units()),
+            );
+            field(
+                ui,
+                "Cells reported",
+                &format!(
+                    "{} / {}",
+                    frame.cells.iter().filter(|c| c.value_si.is_some()).count(),
+                    frame.cells.len()
+                ),
+            );
+            field(ui, "Model", &frame.model_id);
+            field(ui, "Uncertainty", "unknown spatial and total uncertainty");
+            note(
+                ui,
+                "Experimental local envelope; correlated windows; no warning capability.",
+            );
+            return;
+        }
+        let Some(grid) = grid else {
+            return;
+        };
         let supported = grid.supported_cell_count();
         let total = grid.grid.cell_count();
         field(ui, "Measure", &format!("{} {}", grid.measure, grid.units));
@@ -1144,6 +1174,45 @@ fn product_card(
             chip(ui, &grid.qualification.replace('_', " "), Tone::Warn);
         });
     });
+}
+
+/// Read-only original inputs and field diagnostics; the console computes no envelope.
+fn direct_nowcast_details(ui: &mut Ui, projected: &Projected) {
+    if projected.direct_nowcasts().is_empty() {
+        return;
+    }
+    section(ui, "Direct observed-motion nowcast provenance");
+    for product in projected.direct_nowcasts() {
+        let frame = &product.payload;
+        egui::CollapsingHeader::new(format!("{} · revision {}", frame.measure.label(), frame.revision))
+            .id_salt(&frame.product_id).show(ui, |ui| {
+                note(ui, &frame.qualification);
+                field(ui, "Configuration SHA-256", &frame.configuration_sha256);
+                field(ui, "Spatial operator", &format!("radius {} km; distance exponent {}; extrapolation beyond {} km", frame.config.radius_km, frame.config.decay_exponent, frame.config.extrapolation_radius_km));
+                field(ui, "Maximum data age", &format!("{} ns", frame.config.maximum_data_age_nanos));
+                field(ui, "Availability / expiry UTC ns", &format!("{} / {}", frame.available_at_unix_nanos, frame.expiry_unix_nanos));
+                for (index,input) in frame.inputs.iter().enumerate() {
+                    egui::CollapsingHeader::new(format!("Input {index}: {} revision {}", input.motion.observation_id, input.revision))
+                        .id_salt((&frame.product_id,index)).show(ui, |ui| {
+                            field(ui, "Original payload SHA-256", &input.payload_sha256);
+                            field(ui, "Site / component group", &format!("{} / {}",input.site_id,input.motion.component_group));
+                            field(ui, "Quality / clipping / clock accuracy", &format!("{} / {:?} / {}",input.motion.quality,input.motion.clipped,input.motion.source_clock_accuracy));
+                            // Full typed original input includes source, provider, epochs,
+                            // units, causal boundaries, delays and unavailable reasons.
+                            match serde_json::to_string_pretty(&input.motion) {
+                                Ok(text) => {ui.label(RichText::new(text).monospace());}
+                                Err(error) => note(ui,&error.to_string()),
+                            }
+                        });
+                }
+                egui::CollapsingHeader::new("Cell values, support and optional relation-only MMI")
+                    .id_salt((&frame.product_id,"cells")).show(ui,|ui| {
+                        for (index,cell) in frame.cells.iter().enumerate() {
+                            ui.label(format!("cell {index}: value SI {:?}; sigma ln unknown; contributing inputs {:?}; winning {:?}; oldest age ns {:?}; nearest km {:?}; clipping {:?}; extrapolated {}; MMI {:?} (conversion scatter only; total MMI sigma unknown)",cell.value_si,cell.contributing_inputs,cell.winning_input,cell.oldest_data_age_nanos,cell.nearest_eligible_input_km,cell.clipped,cell.extrapolated,cell.mmi));
+                        }
+                    });
+            });
+    }
 }
 
 /// Every station observation, section 8.1's observation surface.

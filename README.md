@@ -233,6 +233,47 @@ fusion, spatial field, finalized JMA, damage, warning or measured-latency claim.
 The derived products renew and expire alongside their motion inputs; complete-run
 limits count both products before adoption. Released observation readers remain.
 
+For an independent spatial development envelope, add an explicit
+`station_motion_development.direct_nowcast` object in schema 6. For example:
+
+~~~json
+{
+  "grid": {
+    "grid_id": "development-local-envelope", "crs": "EPSG:4326",
+    "min_latitude_deg": 33.5, "max_latitude_deg": 36.5,
+    "min_longitude_deg": -119.0, "max_longitude_deg": -114.5,
+    "rows": 4, "columns": 4
+  },
+  "radius_km": 60.0,
+  "decay_exponent": 1.2,
+  "extrapolation_radius_km": 20.0,
+  "maximum_data_age_nanos": 10000000000
+}
+~~~
+
+These example parameters are authored development choices. At each cell, the
+Rust producer takes the maximum eligible horizontal station amplitude times
+`max(surface_distance_km, 1)^(-decay_exponent)` inside the declared radius.
+PGA and PGV stay separate; source association is unnecessary. The /1 direct
+motion product preserves missing support, supported zero, winning/contributing
+inputs, original motion revisions and payload hashes, oldest contributing sample
+age, clipping assessment and unknown spatial/total uncertainty. Multiple eligible
+instrument groups at one station are withheld. Overlapping windows and nearby
+stations remain correlated; no independent weighting is implied.
+
+The backend coalesces simultaneous input changes, revises at sample-age deadlines,
+renews while input leases remain and expires explicitly. The console renders the
+actual field and exposes original inputs, parameters and cell diagnostics.
+Optional MMI uses the existing relation on each attenuated envelope separately;
+its scatter is conversion-only and total MMI uncertainty is unknown. The local
+operator is not JMA PLUM, calibrated spatial prediction, site amplification,
+source fusion, damage prediction or warning policy. Grid age is based on reported
+sample UTC; source-clock accuracy and measured latency remain unknown.
+Omission preserves existing behavior and configuration identities. Limits are
+128 inputs, 1,024 cells, declared age 1–600 s, radius 1–200 km, exponent 0–4,
+50 million preparation comparisons and a 120 s offline preparation deadline; the existing
+complete-run product cap also applies. Exhaustion refuses adoption of the run.
+
 For waveform-based development local magnitude, set
 `station_motion_development.local_magnitude_development: true` in schema 6,
 with an existing external or system source configuration. The Rust consumer

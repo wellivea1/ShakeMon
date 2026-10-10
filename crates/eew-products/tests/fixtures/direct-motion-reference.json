@@ -1,0 +1,28 @@
+{
+  "basis": "authored independent CPython math haversine and local envelope; no performance evidence",
+  "earth_radius_km": 6371.0088,
+  "station": [
+    35,
+    -117
+  ],
+  "horizontal_amplitude_si": 2,
+  "vertical_amplitude_si": 20,
+  "cells": [
+    {
+      "distance_km": 7.186075874263367,
+      "value_si": 0.1876030253107522
+    },
+    {
+      "distance_km": 7.186075874263367,
+      "value_si": 0.1876030253107522
+    },
+    {
+      "distance_km": 7.187839349122182,
+      "value_si": 0.18754779451018525
+    },
+    {
+      "distance_km": 7.187839349122182,
+      "value_si": 0.18754779451018525
+    }
+  ]
+}

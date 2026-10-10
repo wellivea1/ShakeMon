@@ -13,7 +13,7 @@ use eew_viz::{
     camera::{CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, MapCameraState},
     chrome::{ScaleBar, push_graticule, push_scale_bar},
     contours::{push_arrival_band, push_arrival_front},
-    fields::{FieldOptions, push_ground_motion_grid},
+    fields::{FieldOptions, push_direct_motion_nowcast, push_ground_motion_grid},
     inspect::{Hold, Inspection, Subject, probe},
     layers::{Layer, LayerSet},
     layout::Rect,
@@ -173,13 +173,21 @@ pub fn camera_status_text_with_context(
 
 /// Inspects a point on the map, or reports that there is nothing to inspect.
 #[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "UTC durations converted only for client display"
+)]
 pub fn inspect(
     projected: &Projected,
     camera: Option<&MapCameraState>,
     clock_s: f64,
     focus: &Focus,
+    measure: Measure,
 ) -> Option<Inspection> {
-    let grid = projected.grid()?;
+    let grid = projected
+        .direct_nowcast(measure)
+        .map(|f| &f.config.grid)
+        .or_else(|| projected.grid())?;
     let projection = map_projection(projected, camera)?;
     let arrivals = projected.arrival_fields();
     let motions = projected.motions();
@@ -194,7 +202,71 @@ pub fn inspect(
         clock_s,
         scenario: REPLAY_LABEL,
     };
-    probe(&subject, &projection, focus.point, focus.hold)
+    let mut inspection = probe(&subject, &projection, focus.point, focus.hold)?;
+    if let Some(frame) = projected.direct_nowcast(measure) {
+        use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
+        let cell = frame.cells.get(inspection.target.index)?;
+        let elapsed = clock_s
+            - (i128::from(frame.available_at_unix_nanos)
+                - i128::from(frame.session_start_unix_nanos)) as f64
+                / 1e9;
+        let expiry_s = (i128::from(frame.expiry_unix_nanos)
+            - i128::from(frame.session_start_unix_nanos)) as f64
+            / 1e9;
+        let value = if clock_s >= expiry_s {
+            None
+        } else {
+            cell.value_si
+        };
+        if let Some(row) = inspection
+            .products
+            .iter_mut()
+            .find(|r| r.kind == eew_products::ground_motion::ProductKind::DirectObservedNowcast)
+        {
+            row.availability = Availability::Present(Box::new(PresentRow {
+                product_id: frame.product_id.clone(),
+                measure: frame.measure.label().to_owned(),
+                units: frame.measure.units().to_owned(),
+                value: value.map_or(
+                    CellValue::Withheld {
+                        quality: eew_products::ground_motion::CellQuality::Missing,
+                    },
+                    |value| CellValue::ReportedUnknownUncertainty { value },
+                ),
+                support_count: u32::try_from(cell.contributing_inputs.len()).ok()?,
+                age_s: cell
+                    .oldest_data_age_nanos
+                    .map_or(f64::NAN, |age| age as f64 / 1e9 + elapsed.max(0.0)),
+                extrapolated: cell.extrapolated,
+                dominant: true,
+                qualification: frame.qualification.clone(),
+                review_only: false,
+            }));
+        }
+        inspection.qualification = frame.qualification.clone();
+        for (name, value) in [
+            ("Direct envelope revision", frame.revision.to_string()),
+            ("Direct envelope model", frame.model_id.clone()),
+            (
+                "Direct envelope configuration SHA-256",
+                frame.configuration_sha256.clone(),
+            ),
+            (
+                "Direct envelope support",
+                format!(
+                    "{} station contributors; oldest data age; correlated windows; unknown total uncertainty",
+                    cell.contributing_inputs.len()
+                ),
+            ),
+        ] {
+            inspection.provenance.push(ProvenanceEntry {
+                name: name.to_owned(),
+                value,
+                full: None,
+            });
+        }
+    }
+    Some(inspection)
 }
 
 /// Builds the scene for one replay instant.
@@ -253,23 +325,19 @@ pub fn build_layers(
     if options.layers.is_on(Layer::Graticule) {
         push_graticule(&mut surface, &projection, grid);
     }
-    if options.layers.is_on(Layer::Field)
-        && let Some(motion) = projected.dominant_motion()
-    {
-        push_ground_motion_grid(
-            &mut surface,
-            &projection,
-            motion,
-            options.measure,
-            &FieldOptions {
-                // The overlays are the field's own qualifications, so they are
-                // switched with the same control that asked for the field
-                // rather than living somewhere else.
-                show_extrapolation: options.layers.is_on(Layer::Extrapolation),
-                show_age: options.layers.is_on(Layer::Age),
-                ..FieldOptions::default()
-            },
-        );
+    if options.layers.is_on(Layer::Field) {
+        let fields = FieldOptions {
+            show_extrapolation: options.layers.is_on(Layer::Extrapolation),
+            show_age: options.layers.is_on(Layer::Age),
+            ..FieldOptions::default()
+        };
+        if let Some(frame) = projected.direct_nowcast(options.measure) {
+            push_direct_motion_nowcast(&mut surface, &projection, frame, clock_s, &fields);
+        } else if projected.direct_nowcasts().is_empty()
+            && let Some(motion) = projected.dominant_motion()
+        {
+            push_ground_motion_grid(&mut surface, &projection, motion, options.measure, &fields);
+        }
     }
     let arrivals = projected.arrival_fields();
     if options.layers.is_on(Layer::Bands) {

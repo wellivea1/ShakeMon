@@ -435,8 +435,14 @@ mod tests {
             ),
             hold: Hold::Pinned,
         };
-        let inspection = scene::inspect(&bundled, camera.as_ref(), 7.5, &focus)
-            .expect("a point inside the grid");
+        let inspection = scene::inspect(
+            &bundled,
+            camera.as_ref(),
+            7.5,
+            &focus,
+            eew_viz::ramp::Measure::Pga,
+        )
+        .expect("a point inside the grid");
 
         let update = tree_of(|ui| panels::inspector(ui, Some(&inspection), Measure::Pga));
         let text = readable(&update);

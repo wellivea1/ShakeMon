@@ -577,7 +577,10 @@ mod tests {
     fn the_field_section_reports_the_dominant_products_basis() {
         for (kind, expected) in [
             (ProductKind::SourcePrediction, Basis::Modelled),
-            (ProductKind::DirectObservedNowcast, Basis::Observed),
+            (
+                ProductKind::DirectObservedNowcast,
+                Basis::ObservationDerived,
+            ),
             (ProductKind::ObservationUpdated, Basis::Assimilated),
         ] {
             let legend = legend(Surface::Field(Measure::Pga), kind, &LayerSet::default());

@@ -849,6 +849,7 @@ impl Console {
             self.map_camera.as_ref(),
             self.clock_s(),
             &focus,
+            self.measure,
         )
     }
 
@@ -2252,7 +2253,22 @@ impl Console {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 // No product, no chip. An identity chip with nothing behind it
                 // would name a measure and a model the console was never sent.
-                if let Some(motion) = self.projected.dominant_motion() {
+                if self.projected.direct_nowcast(self.measure).is_some() {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(panels::MAP_SURFACE_KEY_W, panels::MAP_SURFACE_KEY_H),
+                        egui::Layout::top_down(egui::Align::RIGHT),
+                        |ui| {
+                            let map_legend = legend::legend(
+                                self.surface(),
+                                eew_products::ground_motion::ProductKind::DirectObservedNowcast,
+                                &self.layers,
+                            );
+                            panels::direct_motion_map_key(ui, &map_legend);
+                        },
+                    );
+                } else if self.projected.direct_nowcasts().is_empty()
+                    && let Some(motion) = self.projected.dominant_motion()
+                {
                     ui.allocate_ui_with_layout(
                         egui::vec2(panels::MAP_SURFACE_KEY_W, panels::MAP_SURFACE_KEY_H),
                         egui::Layout::top_down(egui::Align::RIGHT),

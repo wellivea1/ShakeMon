@@ -27,6 +27,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoricalMotionConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_nowcast: Option<eew_products::direct_motion::NowcastConfig>,
     #[serde(skip_serializing_if = "is_false")]
     pub local_magnitude_development: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -39,6 +41,7 @@ pub struct HistoricalMotionConfig {
 impl Default for HistoricalMotionConfig {
     fn default() -> Self {
         Self {
+            direct_nowcast: None,
             local_magnitude_development: false,
             mmi_development: false,
             maximum_groups: 128,
@@ -86,6 +89,9 @@ const MAXIMUM_MAGNITUDE_SAMPLES: usize = 2_000_000;
 
 impl HistoricalMotionConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(config) = &self.direct_nowcast {
+            config.validate().map_err(|e| e.to_string())?;
+        }
         if !(1..=2048).contains(&self.maximum_groups)
             || !(1..=50_000).contains(&self.maximum_products)
             || !(1_000_000_000..=600_000_000_000).contains(&self.expiry_nanos)
@@ -98,6 +104,8 @@ impl HistoricalMotionConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct MotionRunSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_nowcast: Option<crate::nowcast::NowcastSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_magnitude: Option<WaveformMagnitudeSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,6 +166,10 @@ impl MotionRunSummary {
     ) -> Result<Self, BackendError> {
         config.validate().map_err(failed)?;
         Ok(Self {
+            direct_nowcast: config
+                .direct_nowcast
+                .as_ref()
+                .map(|_| crate::nowcast::NowcastSummary::default()),
             local_magnitude: config
                 .local_magnitude_development
                 .then(WaveformMagnitudeSummary::default),

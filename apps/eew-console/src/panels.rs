@@ -455,7 +455,15 @@ fn product_row(ui: &mut Ui, row: &ProductRow) {
                         .color(paint(neutral::TEXT_DISABLED)),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    chip(ui, "not produced", Tone::Quiet);
+                    chip(
+                        ui,
+                        if row.availability == eew_viz::inspect::Availability::DifferentGrid {
+                            "unavailable at this cell: different native grid"
+                        } else {
+                            "not produced"
+                        },
+                        Tone::Quiet,
+                    );
                 });
             });
         });
@@ -506,6 +514,14 @@ fn product_row(ui: &mut Ui, row: &ProductRow) {
                     &format!("{value:.2} {}", present.units),
                 );
                 field(ui, "sigma ln", &format!("{sigma_ln:.2}"));
+            }
+            CellValue::ReportedUnknownUncertainty { value } => {
+                field(
+                    ui,
+                    &present.measure,
+                    &format!("{value:.2} {}", present.units),
+                );
+                field(ui, "sigma ln", "unknown");
             }
             CellValue::Withheld { quality } => {
                 field_coloured(
@@ -1022,6 +1038,15 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     }
 
     section(ui, "Dominant surface");
+    if let Some(product) = projected.direct_nowcasts().first() {
+        theme::card(ui, |ui| {
+            field(ui, "Basis", "Local envelope from station observations");
+            field(ui, "Model", &product.payload.model_id);
+            field(ui, "Uncertainty", "unknown spatial and total uncertainty");
+            note(ui, &product.payload.qualification);
+        });
+        return;
+    }
     theme::card(ui, |ui| match projected.dominant_motion() {
         Some(motion) => {
             ui.horizontal(|ui| {
@@ -1591,6 +1616,25 @@ fn north_up_mark(ui: &mut Ui) {
 /// frame-relative scaling. Identity and scale share one frame to reduce map
 /// occlusion and keep the qualification adjacent to what it qualifies.
 pub fn map_product_key(ui: &mut Ui, motion: &GroundMotionGrid, legend: &Legend) {
+    map_field_key(
+        ui,
+        motion.product_kind.label(),
+        &motion.qualification,
+        legend,
+    );
+}
+
+/// Identity and fixed scale for the actual source-independent envelope.
+pub fn direct_motion_map_key(ui: &mut Ui, legend: &Legend) {
+    map_field_key(
+        ui,
+        "Direct observed nowcast",
+        "experimental · uncertainty unknown",
+        legend,
+    );
+}
+
+fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) {
     let Some(section) = legend
         .sections
         .iter()
@@ -1626,14 +1670,12 @@ pub fn map_product_key(ui: &mut Ui, motion: &GroundMotionGrid, legend: &Legend) 
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.label(
-                                RichText::new(
-                                    motion.product_kind.label().replace('_', " ").to_uppercase(),
-                                )
-                                .size(theme::SMALL_PT)
-                                .color(paint(neutral::TEXT_PRIMARY)),
+                                RichText::new(kind.replace('_', " ").to_uppercase())
+                                    .size(theme::SMALL_PT)
+                                    .color(paint(neutral::TEXT_PRIMARY)),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                chip(ui, &motion.qualification.replace('_', " "), Tone::Warn);
+                                chip(ui, &qualification.replace('_', " "), Tone::Warn);
                             });
                         },
                     );

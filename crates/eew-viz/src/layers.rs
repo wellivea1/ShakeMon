@@ -21,6 +21,8 @@ pub enum Basis {
     Modelled,
     /// Measured at an instrument.
     Observed,
+    /// A local spatial envelope derived from instrument observations.
+    ObservationDerived,
     /// A model revised by observations.
     Assimilated,
     /// A drawing aid. Asserts nothing about the ground.
@@ -34,6 +36,7 @@ impl Basis {
         match self {
             Self::Modelled => "Model estimated",
             Self::Observed => "Measured at stations",
+            Self::ObservationDerived => "Local envelope from station observations",
             Self::Assimilated => "Model revised by observations",
             Self::Display => "Display aid",
         }
@@ -58,7 +61,7 @@ impl Basis {
     pub const fn for_product(kind: ProductKind) -> Self {
         match kind {
             ProductKind::SourcePrediction => Self::Modelled,
-            ProductKind::DirectObservedNowcast => Self::Observed,
+            ProductKind::DirectObservedNowcast => Self::ObservationDerived,
             // A fused product combines others; whatever it combined, the
             // result is a model that observations have informed.
             ProductKind::ObservationUpdated | ProductKind::Fused => Self::Assimilated,

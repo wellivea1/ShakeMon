@@ -545,6 +545,15 @@ pub fn run_with_frame_observer(
         .map(|publisher| std::mem::take(&mut publisher.magnitude_windows))
         .unwrap_or_default();
     magnitude_windows.sort_by_key(|window| (window.at_ns, window.instrument_group));
+    let (nowcast_products, nowcast_summary) =
+        crate::nowcast::run(producer, descriptor, &scheduled)?;
+    scheduled.extend(nowcast_products);
+    scheduled.sort_by_key(|product| product.at_ns);
+    if let Some(publisher) = motion.as_mut()
+        && publisher.summary.direct_nowcast.is_some()
+    {
+        publisher.summary.direct_nowcast = Some(nowcast_summary);
+    }
     Ok(DetectionRun {
         magnitude_windows,
         scheduled,
