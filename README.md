@@ -135,6 +135,22 @@ Windows MSVC checks; selection alone qualifies no other input, accuracy or warni
 Omitting the setting preserves legacy processing and summary schema 2, including
 on schema-5 descriptors. Schema 5 also accepts the schema-3/4 input extensions.
 
+An optional `ground_motion` inside either historical source configuration enables
+named original Boore–Atkinson (2008) reference scenarios for PGA, PGV and up to
+three published SA periods. It requires an explicit WNA active-crust region,
+fault style, grid (at most 256 cells), `point_surface_projection_scenario`
+distance basis and labelled uniform `reference_site` Vs30 scenario. The model
+accepts full Mw 5–8, distance below 200 km and Vs30 180–<1300 m/s; native ML,
+lower bounds, unknown geometry and incompatible inputs yield unavailable cells.
+The existing waveform ML estimate is retained unchanged, so it does not supply
+Mw for this model. Prediction children retain the original source revision,
+payload hash, lease and cancellation; the console shows native-grid medians,
+conditional model scatter and unknown total uncertainty. SA remains available
+in textual inspection. These whole-event GMRotI50 scenarios are separate from
+finite-window observed motion; the model and site response are unselected and
+uncalibrated. The released grid/1 reader remains available. See the exact fields and serialized
+parameter names in [FieldConfig](crates/eew-products/src/source_prediction.rs).
+
 Historical-session schema 4 adds an optional `source_development` configuration.
 It fits available exact `P`/`S` onsets against StationXML receiver geometry, without
 using provider event grouping, source coordinates, quality scores or catalogue

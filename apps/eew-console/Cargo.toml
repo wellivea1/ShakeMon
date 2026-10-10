@@ -43,6 +43,7 @@ wgpu = { version = "27.0.1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+eew-source.workspace = true
 eew-core.workspace = true
 tempfile.workspace = true
 # `a11y` reads the accessibility tree egui produces, so it names egui's roles.

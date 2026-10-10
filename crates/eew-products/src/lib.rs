@@ -32,6 +32,7 @@ pub mod phase_pick;
 pub mod rupture;
 pub mod site;
 pub mod source;
+pub mod source_prediction;
 pub mod source_v2;
 pub mod station_intensity;
 pub mod timing;

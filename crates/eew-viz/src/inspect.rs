@@ -353,7 +353,8 @@ pub fn probe(
 
 // No display-time resampling of scientific values. Identity may differ while
 // exact native cell geometry matches; resolution and bounds must agree.
-fn same_geometry(left: &Grid, right: &Grid) -> bool {
+#[must_use]
+pub fn same_geometry(left: &Grid, right: &Grid) -> bool {
     left.crs == right.crs
         && left.rows() == right.rows()
         && left.columns() == right.columns()

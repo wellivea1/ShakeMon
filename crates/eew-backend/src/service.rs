@@ -527,6 +527,21 @@ impl BackendService {
                 eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned(),
                 "eew.product.event-hypothesis/1".to_owned(),
             ]);
+            if self.session.as_ref().is_some_and(|session| {
+                let descriptor = session.verified.descriptor();
+                descriptor
+                    .source_development
+                    .as_ref()
+                    .is_some_and(|c| c.ground_motion.is_some())
+                    || descriptor
+                        .system_source_development
+                        .as_ref()
+                        .is_some_and(|c| c.source.ground_motion.is_some())
+            }) {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::source_prediction::FIELD_SCHEMA.to_owned());
+            }
         }
         if self.session.as_ref().is_some_and(|session| {
             session

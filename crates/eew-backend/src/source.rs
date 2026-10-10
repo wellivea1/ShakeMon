@@ -2,6 +2,7 @@
 //! Both retain their original evidence basis and availability clock. Provider
 //! header grouping/geometry never enters the fit; neither path qualifies warnings.
 mod magnitude;
+mod prediction;
 mod system;
 use crate::{
     BackendError,
@@ -42,6 +43,9 @@ const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fix
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoricalSourceConfig {
+    /// Opt-in named conditional reference model; native ML remains unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground_motion: Option<eew_products::source_prediction::FieldConfig>,
     pub fitting: SourceConfig,
     pub availability_delay_nanos: u64,
     pub observation_window_nanos: u64,
@@ -53,6 +57,11 @@ pub struct HistoricalSourceConfig {
 impl HistoricalSourceConfig {
     pub fn validate(&self) -> Result<(), eew_source::SourceError> {
         self.fitting.validate()?;
+        if let Some(config) = &self.ground_motion {
+            config.validate().map_err(|_| {
+                eew_source::SourceError::InvalidConfig("source prediction reference configuration")
+            })?;
+        }
         if self.fitting.maximum_observations > 64
             || self.availability_delay_nanos > 300_000_000_000
             || !(1_000_000_000..=3_600_000_000_000).contains(&self.observation_window_nanos)
@@ -693,11 +702,18 @@ impl<'a> Run<'a> {
         if record.state.is_terminal() {
             envelope.status_reason = Some("development source withdrawn or expired".to_owned());
         }
-        self.output.scheduled.push(ScheduledProduct {
+        let source_product = ScheduledProduct {
             at_ns: at,
             operation,
             envelope,
-        });
+        };
+        let predictions = if let Some(config) = &self.config.ground_motion {
+            prediction::children(&source_product, config, &source)?
+        } else {
+            Vec::new()
+        };
+        self.output.scheduled.push(source_product);
+        self.output.scheduled.extend(predictions);
         if let Some(magnitude) = magnitude {
             let mut producer = self.producer.clone();
             producer.component = "eew-backend/development-local-magnitude".to_owned();
@@ -1270,6 +1286,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let point = GeoPoint::new(35.0, -118.0, 10.0)?;
         let config = HistoricalSourceConfig {
+            ground_motion: None,
             fitting: SourceConfig {
                 model: eew_products::arrival::VelocityModel::new("authored", 6.0, 3.5, 0.1)?,
                 grid: eew_products::grid::Grid::new("authored", 34.0, 36.0, -119.0, -117.0, 5, 5)?,

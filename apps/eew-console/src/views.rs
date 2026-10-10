@@ -273,6 +273,7 @@ pub fn products(
 
     ui.add_space(rhythm::SECTION_GAP);
     direct_nowcast_details(ui, projected);
+    source_prediction_details(ui, projected);
     station_product_details(ui, projected);
     ui.add_space(rhythm::SECTION_GAP);
     lifecycle_details(ui, projected);
@@ -1071,11 +1072,14 @@ fn product_card(
         let direct = (kind == ProductKind::DirectObservedNowcast)
             .then(|| projected.direct_nowcast(measure))
             .flatten();
+        let source = (kind == ProductKind::SourcePrediction)
+            .then(|| projected.source_prediction(measure))
+            .flatten();
         let grid = projected
             .motions()
             .into_iter()
             .find(|candidate| candidate.product_kind == kind);
-        if direct.is_none() && grid.is_none() {
+        if direct.is_none() && source.is_none() && grid.is_none() {
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), height),
                 egui::Sense::hover(),
@@ -1099,24 +1103,20 @@ fn product_card(
             return;
         };
 
-        // The thumbnail is the same scene at a smaller viewport, so it cannot
-        // depict something the map would not.
+        // Each card paints its named product on that product's native grid.
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),
         );
         let viewport = VizRect::new(rect.min.x, rect.min.y, rect.width(), rect.height());
-        let thumbnail = crate::scene::build_fitted(
+        let thumbnail = crate::scene::build_product_preview(
             projected,
+            kind,
             viewport,
             ui.ctx().pixels_per_point(),
             clock_s,
-            crate::scene::SceneOptions {
-                measure,
-                layers,
-                pinned: None,
-                selected_site_id: None,
-            },
+            measure,
+            layers,
         );
         let accessible_thumbnail = match &thumbnail {
             Ok(_) => "Scientific product map thumbnail. Regional fitted display; no basemap; camera state is presentation only.".to_owned(),
@@ -1160,6 +1160,34 @@ fn product_card(
                 ui,
                 "Experimental local envelope; correlated windows; no warning capability.",
             );
+            return;
+        }
+        if let Some(source) = source {
+            field(
+                ui,
+                "Measure",
+                &format!("{:?} {}", source.measure, source.units),
+            );
+            field(
+                ui,
+                "Cells reported",
+                &format!(
+                    "{} / {}",
+                    source
+                        .cells
+                        .iter()
+                        .filter(|c| c.prediction.is_some())
+                        .count(),
+                    source.cells.len()
+                ),
+            );
+            field(ui, "Model", &source.config.model_id);
+            field(
+                ui,
+                "Uncertainty",
+                "conditional model scatter; total uncertainty unknown",
+            );
+            note(ui, &source.qualification);
             return;
         }
         let Some(grid) = grid else {
@@ -1209,6 +1237,36 @@ fn direct_nowcast_details(ui: &mut Ui, projected: &Projected) {
                     .id_salt((&frame.product_id,"cells")).show(ui,|ui| {
                         for (index,cell) in frame.cells.iter().enumerate() {
                             ui.label(format!("cell {index}: value SI {:?}; sigma ln unknown; contributing inputs {:?}; winning {:?}; oldest age ns {:?}; nearest km {:?}; clipping {:?}; extrapolated {}; MMI {:?} (conversion scatter only; total MMI sigma unknown)",cell.value_si,cell.contributing_inputs,cell.winning_input,cell.oldest_data_age_nanos,cell.nearest_eligible_input_km,cell.clipped,cell.extrapolated,cell.mmi));
+                        }
+                    });
+            });
+    }
+}
+
+/// Inspect original source, named reference assumptions and per-cell outcomes.
+fn source_prediction_details(ui: &mut Ui, projected: &Projected) {
+    if projected.source_predictions().is_empty() {
+        return;
+    }
+    section(ui, "Source prediction reference scenarios");
+    for product in projected.source_predictions() {
+        let field_product = &product.payload;
+        egui::CollapsingHeader::new(format!("{:?} · revision {}",field_product.measure,field_product.revision))
+            .id_salt(&field_product.product_id).show(ui,|ui| {
+                note(ui,&field_product.qualification);
+                field(ui,"Model",&field_product.config.model_id);
+                field(ui,"Component / units",&format!("{} / {}",field_product.component,field_product.units));
+                field(ui,"Source revision / payload SHA-256",&format!("{}:{} / {}",field_product.source.product_id,field_product.source.revision,field_product.source_payload_sha256));
+                field(ui,"Original magnitude",&format!("{:?}",field_product.source.magnitude));
+                field(ui,"Reference site scenario",&format!("{}; Vs30 {} m/s",field_product.config.reference_site.label,field_product.config.reference_site.vs30_mps));
+                field(ui,"Region / distance basis / fault style",&format!("{:?} / {:?} / {:?}",field_product.config.region,field_product.config.distance_basis,field_product.config.fault_style));
+                field(ui,"Configuration / coefficient bits SHA-256",&format!("{} / {}",field_product.configuration_sha256,field_product.coefficient_bits_sha256));
+                field(ui,"Source publication / expiry replay seconds",&format!("{} / {:?}",field_product.source.generated_time_s,field_product.source.expiry_time_s));
+                egui::CollapsingHeader::new("Native grid and conditional cell values")
+                    .id_salt((&field_product.product_id,"cells")).show(ui,|ui| {
+                        field(ui,"Grid",&format!("{}; {} rows × {} columns",field_product.config.grid.grid_id,field_product.config.grid.rows(),field_product.config.grid.columns()));
+                        for (index,cell) in field_product.cells.iter().enumerate() {
+                            ui.label(format!("cell {index}: point-projection distance km {:?}; unavailable {:?}; prediction {:?}; total uncertainty unknown",cell.point_surface_projection_distance_km,cell.unavailable_reason,cell.prediction));
                         }
                     });
             });

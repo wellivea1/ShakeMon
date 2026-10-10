@@ -13,7 +13,9 @@ use eew_viz::{
     camera::{CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, MapCameraState},
     chrome::{ScaleBar, push_graticule, push_scale_bar},
     contours::{push_arrival_band, push_arrival_front},
-    fields::{FieldOptions, push_direct_motion_nowcast, push_ground_motion_grid},
+    fields::{
+        FieldOptions, push_direct_motion_nowcast, push_ground_motion_grid, push_source_prediction,
+    },
     inspect::{Hold, Inspection, Subject, probe},
     layers::{Layer, LayerSet},
     layout::Rect,
@@ -70,6 +72,7 @@ impl ScientificLayers {
         &self.marks
     }
 
+    #[cfg(test)]
     fn into_scene(mut self) -> Scene {
         for command in self.marks.commands() {
             self.surface.push(command.clone());
@@ -266,6 +269,64 @@ pub fn inspect(
             });
         }
     }
+    if let Some(field) = projected.source_prediction(measure) {
+        use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
+        if projected.direct_nowcasts().is_empty() {
+            inspection.qualification = field.qualification.clone();
+        }
+        let compatible = eew_viz::inspect::same_geometry(grid, &field.config.grid);
+        if let Some(row) = inspection
+            .products
+            .iter_mut()
+            .find(|r| r.kind == eew_products::ground_motion::ProductKind::SourcePrediction)
+        {
+            row.availability = if compatible {
+                let cell = field.cells.get(inspection.target.index)?;
+                let current = clock_s >= field.source.generated_time_s
+                    && field.source.expiry_time_s.is_some_and(|t| clock_s < t);
+                let value = cell
+                    .prediction
+                    .as_ref()
+                    .filter(|_| current)
+                    .map(|p| p.median_si);
+                Availability::Present(Box::new(PresentRow {
+                    product_id: field.product_id.clone(),
+                    measure: format!("{:?}", field.measure),
+                    units: field.units.clone(),
+                    value: value.map_or(
+                        CellValue::Withheld {
+                            quality: eew_products::ground_motion::CellQuality::Missing,
+                        },
+                        |value| CellValue::ReportedUnknownUncertainty { value },
+                    ),
+                    support_count: 0,
+                    age_s: (clock_s - field.source.generated_time_s).max(0.0),
+                    extrapolated: true,
+                    dominant: projected.direct_nowcasts().is_empty(),
+                    qualification: format!(
+                        "{}; unavailable {:?}",
+                        field.qualification, cell.unavailable_reason
+                    ),
+                    review_only: false,
+                }))
+            } else {
+                Availability::DifferentGrid
+            };
+        }
+        inspection.provenance.push(ProvenanceEntry {
+            name: "Source prediction reference basis".to_owned(),
+            value: format!(
+                "{}; native source {}:{}; {:?}; Vs30 {} m/s ({})",
+                field.config.model_id,
+                field.source.product_id,
+                field.source.revision,
+                field.config.distance_basis,
+                field.config.reference_site.vs30_mps,
+                field.config.reference_site.label
+            ),
+            full: Some(field.qualification.clone()),
+        });
+    }
     Some(inspection)
 }
 
@@ -275,6 +336,7 @@ pub fn inspect(
 /// field, uncertainty bands, rupture, fronts, then stations. Observed values
 /// sit above every modelled surface.
 #[must_use]
+#[cfg(test)]
 pub fn build(
     projected: &Projected,
     camera: Option<&MapCameraState>,
@@ -288,7 +350,7 @@ pub fn build(
 /// Builds the two scientific paint groups around cartographic detail.
 ///
 /// This is presentation-only partitioning of one unchanged command order. The
-/// combined [`build`] output remains equivalent for deterministic raster tests
+/// combined test scene remains equivalent for deterministic raster tests
 /// and non-context surfaces.
 #[must_use]
 pub fn build_layers(
@@ -333,6 +395,10 @@ pub fn build_layers(
         };
         if let Some(frame) = projected.direct_nowcast(options.measure) {
             push_direct_motion_nowcast(&mut surface, &projection, frame, clock_s, &fields);
+        } else if projected.direct_nowcasts().is_empty()
+            && let Some(field) = projected.source_prediction(options.measure)
+        {
+            push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
         } else if projected.direct_nowcasts().is_empty()
             && let Some(motion) = projected.dominant_motion()
         {
@@ -418,26 +484,77 @@ pub fn build_layers(
     ScientificLayers { surface, marks }
 }
 
-/// Builds a fitted scene for secondary surfaces and deterministic tests.
-///
-/// The main map retains its camera in [`crate::Console`]. Product thumbnails
-/// have no independent interaction state, so explicitly fitting their own
-/// viewport is the correct presentation contract.
-pub fn build_fitted(
+/// Paints one named product on its own grid for comparison cards.
+pub fn build_product_preview(
     projected: &Projected,
+    kind: eew_products::ground_motion::ProductKind,
     viewport: Rect,
     dpi_scale: f32,
     clock_s: f64,
-    options: SceneOptions<'_>,
+    measure: Measure,
+    layers: &LayerSet,
 ) -> Result<Scene, CameraError> {
-    let camera = fitted_camera(projected, viewport, dpi_scale)?;
-    Ok(build(
-        projected,
-        camera.as_ref(),
-        viewport,
-        clock_s,
-        options,
-    ))
+    use eew_products::ground_motion::ProductKind;
+    let direct = (kind == ProductKind::DirectObservedNowcast)
+        .then(|| projected.direct_nowcast(measure))
+        .flatten();
+    let source = (kind == ProductKind::SourcePrediction)
+        .then(|| projected.source_prediction(measure))
+        .flatten();
+    let grid = projected
+        .motions()
+        .into_iter()
+        .find(|g| g.product_kind == kind);
+    let native_grid = direct
+        .map(|f| &f.config.grid)
+        .or_else(|| source.map(|f| &f.config.grid))
+        .or_else(|| grid.map(|g| &g.grid));
+    native_grid
+        .map(|native_grid| {
+            let camera =
+                eew_viz::camera::MapCameraState::fit_grid(native_grid, viewport, dpi_scale)?;
+            let transform = camera.display_transform(native_grid)?;
+            let mut picture = eew_viz::raster::Scene::new(
+                crate::scene::pixels(viewport.width),
+                crate::scene::pixels(viewport.height),
+                neutral::CANVAS,
+            );
+            let options = eew_viz::fields::FieldOptions {
+                show_extrapolation: layers.is_on(eew_viz::layers::Layer::Extrapolation),
+                show_age: layers.is_on(eew_viz::layers::Layer::Age),
+                ..Default::default()
+            };
+            if !layers.is_on(Layer::Field) {
+                return Ok(picture);
+            }
+            if let Some(frame) = direct {
+                eew_viz::fields::push_direct_motion_nowcast(
+                    &mut picture,
+                    &transform,
+                    frame,
+                    clock_s,
+                    &options,
+                );
+            } else if let Some(field) = source {
+                eew_viz::fields::push_source_prediction(
+                    &mut picture,
+                    &transform,
+                    field,
+                    clock_s,
+                    &options,
+                );
+            } else if let Some(grid) = grid {
+                eew_viz::fields::push_ground_motion_grid(
+                    &mut picture,
+                    &transform,
+                    grid,
+                    measure,
+                    &options,
+                );
+            }
+            Ok::<_, eew_viz::camera::CameraError>(picture)
+        })
+        .unwrap_or_else(|| Ok(eew_viz::raster::Scene::new(1, 1, neutral::CANVAS)))
 }
 
 /// Backend-owned site marker under a logical screen point.

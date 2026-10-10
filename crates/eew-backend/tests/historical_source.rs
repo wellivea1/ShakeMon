@@ -67,6 +67,7 @@ fn command(
 }
 fn config() -> Result<HistoricalSourceConfig, Box<dyn Error>> {
     Ok(HistoricalSourceConfig {
+        ground_motion: None,
         fitting: SourceConfig {
             model: VelocityModel::new("authored-constant-reference/1", 6.0, 3.5, 0.1)?,
             grid: Grid::new("source-authored", 34.5, 35.5, -118.5, -117.5, 21, 21)?,
@@ -291,6 +292,125 @@ fn backend_publishes_computed_source_at_modeled_availability_then_expires()
         p.product_kind,
         ProductKind::SourceRevision | ProductKind::EventHypothesis | ProductKind::ArrivalField
     ) && p.lifecycle.is_current()));
+    Ok(())
+}
+
+#[test]
+fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
+-> Result<(), Box<dyn Error>> {
+    use eew_products::source_prediction::{
+        DistanceBasis, FIELD_SCHEMA, FaultStyle, FieldConfig, MODEL_ID, ReferenceSiteScenario,
+        Region, SourcePredictionField, UnavailableReason,
+    };
+    let (_dir, path, _actual) = fixture(false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor
+        .source_development
+        .as_mut()
+        .ok_or("source config")?
+        .ground_motion = Some(FieldConfig {
+        model_id: MODEL_ID.to_owned(),
+        grid: Grid::new(
+            "native-reference-scenario",
+            34.5,
+            35.5,
+            -118.5,
+            -117.5,
+            2,
+            2,
+        )?,
+        region: Region::WesternNorthAmericaActiveShallowCrust,
+        fault_style: FaultStyle::Unspecified,
+        distance_basis: DistanceBasis::PointSurfaceProjectionScenario,
+        reference_site: ReferenceSiteScenario {
+            vs30_mps: 760.0,
+            label: "authored uniform reference rock; not measured site data".to_owned(),
+        },
+        selected_sa_periods_s: vec![0.2, 1.0, 3.0],
+    });
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut service = service()?;
+    let opened = service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "prediction-open",
+    )?)?;
+    assert_eq!(
+        opened.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        opened.result
+    );
+    assert!(
+        service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|s| s == FIELD_SCHEMA)
+    );
+    seek(&mut service, 5_400_000_000, "prediction-before-parent")?;
+    assert!(
+        !service
+            .store()
+            .products()
+            .iter()
+            .any(|p| p.payload_schema_version == FIELD_SCHEMA)
+    );
+    seek(&mut service, 9_000_000_000, "prediction-present")?;
+    let products = service.store().products();
+    let parent = products
+        .iter()
+        .find(|p| p.payload_schema_version == SourceRevisionV2::SCHEMA && p.lifecycle.is_current())
+        .ok_or("source")?;
+    let children: Vec<_> = products
+        .iter()
+        .filter(|p| p.payload_schema_version == FIELD_SCHEMA && p.lifecycle.is_current())
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(children.len(), 5);
+    for child in &children {
+        child.validate()?;
+        let field: SourcePredictionField = serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        assert_eq!(serde_json::to_value(&field.source)?, parent.payload);
+        assert_eq!(
+            field.source_payload_sha256,
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&parent.payload)?))
+        );
+        assert_eq!(child.revision, parent.revision);
+        assert_eq!(child.created_utc, parent.created_utc);
+        assert_eq!(child.expiry_utc, parent.expiry_utc);
+        assert_eq!(field.config.grid.rows(), 2);
+        assert!(field.cells.iter().all(|c| c.prediction.is_none()
+            && c.unavailable_reason == Some(UnavailableReason::IncompatibleMagnitude)));
+    }
+    seek(&mut service, 29_000_000_000, "prediction-expired")?;
+    for child in service
+        .store()
+        .products()
+        .iter()
+        .filter(|p| p.payload_schema_version == FIELD_SCHEMA)
+    {
+        assert!(!child.lifecycle.is_current());
+        child.validate()?;
+        let field: SourcePredictionField = serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        assert!(field.cells.iter().all(|c| c.prediction.is_none()
+            && c.unavailable_reason == Some(UnavailableReason::SourceWithdrawn)));
+    }
+    seek(&mut service, 9_000_000_000, "prediction-repeat")?;
+    let repeated: Vec<_> = service
+        .store()
+        .products()
+        .iter()
+        .filter(|p| p.payload_schema_version == FIELD_SCHEMA && p.lifecycle.is_current())
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(children, repeated);
     Ok(())
 }
 

@@ -1,138 +1,14 @@
 //! Named BA08 reference calculation for western North American active crust.
 //! Conditional whole-event GMRotI50 medians, not finite-window observations.
 //! Original 2008 version: no 2011 adjustment, model promotion or warning policy.
-use eew_products::{ProductError, source::MagnitudeEstimate};
-use serde::{Deserialize, Serialize};
+use eew_products::ProductError;
+mod field;
+pub use field::predict_field;
 
-pub const MODEL_ID: &str = "boore-atkinson-2008-original-usgs-reference/1";
-pub const USGS_COMMIT: &str = "35e140b8eb665e35d373dbd4a96d2204ce7f2592";
-pub const TABLE_BYTES_SHA256: &str =
-    "8f59c15e2f83557795d54d009123d3ec887d76371fe95b7f9b6a50d905ac9c10";
-pub const COEFFICIENT_BITS_SHA256: &str =
-    "76c2c348e2cb422f738e0f3502bf192ccb1a485da91addc726fd27659c70830b";
-pub const COMPONENT: &str =
-    "GMRotI50 average horizontal; whole-event PGA/PGV or 5%-damped pseudo-spectral acceleration";
-pub const STANDARD_GRAVITY_MPS2: f64 = 9.80665;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FaultStyle {
-    Unspecified,
-    StrikeSlip,
-    Normal,
-    Reverse,
-}
-
-/// Context must be supplied explicitly. This calculator infers no tectonic region.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Region {
-    WesternNorthAmericaActiveShallowCrust,
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "measure", rename_all = "snake_case")]
-pub enum Measure {
-    Pga,
-    Pgv,
-    /// Exactly a published period; interpolation is not part of this version.
-    Sa {
-        period_s: f64,
-    },
-}
-impl Measure {
-    pub fn validate(self) -> Result<(), ProductError> {
-        self.index().map(|_| ())
-    }
-    fn index(self) -> Result<usize, ProductError> {
-        match self {
-            Self::Pgv => Ok(0),
-            Self::Pga => Ok(1),
-            Self::Sa { period_s } => PERIODS
-                .iter()
-                .position(|p| *p == period_s)
-                .map(|i| i + 2)
-                .ok_or_else(|| invalid("spectral period is not a published BA08 row")),
-        }
-    }
-    #[must_use]
-    pub const fn units_si(self) -> &'static str {
-        match self {
-            Self::Pgv => "m/s",
-            _ => "m/s^2",
-        }
-    }
-}
-pub const PERIODS: [f64; 21] = [
-    0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0,
-    4.0, 5.0, 7.5, 10.0,
-];
-
-/// Inputs are conditional model parameters. A numeric Vs30 alone establishes no
-/// measured site characterization; the consuming product must name its basis.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Input {
-    pub magnitude: MagnitudeEstimate,
-    /// Closest horizontal distance to surface projection of the rupture, km.
-    /// Epicentral/hypocentral distance must never silently stand in for this.
-    pub r_jb_km: f64,
-    pub vs30_mps: f64,
-    pub fault_style: FaultStyle,
-    pub region: Region,
-}
-impl Input {
-    pub fn validate(&self) -> Result<(), ProductError> {
-        self.magnitude.validate()?;
-        let magnitude = match &self.magnitude {
-            MagnitudeEstimate::Calibrated { value, scale, .. }
-            | MagnitudeEstimate::ProvisionalUncalibrated { value, scale, .. }
-                if scale == "Mw" =>
-            {
-                *value
-            }
-            _ => {
-                return Err(invalid(
-                    "requires a full explicitly Mw estimate; ML, Mlr, lower bounds and unknown scales are unavailable",
-                ));
-            }
-        };
-        if self.region != Region::WesternNorthAmericaActiveShallowCrust
-            || !(5.0..=8.0).contains(&magnitude)
-            || !self.r_jb_km.is_finite()
-            || !(0.0..200.0).contains(&self.r_jb_km)
-            || !self.vs30_mps.is_finite()
-            || !(180.0..1300.0).contains(&self.vs30_mps)
-        {
-            return Err(invalid(
-                "requires declared WNA active shallow crust, Mw 5-8, 0<=Rjb<200 km and 180<=Vs30<1300 m/s",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Prediction {
-    pub measure: Measure,
-    pub median_si: f64,
-    /// ln(g) for acceleration; ln(cm/s) for velocity. Median is exp of this mean.
-    pub ln_median_native: f64,
-    /// Published rounded table values, conditional on the nominal model inputs.
-    pub within_event_sigma_ln: f64,
-    pub between_event_sigma_ln: f64,
-    pub model_aleatory_sigma_ln: f64,
-    /// Source, magnitude, geometry, site and applicability uncertainty are not
-    /// calibrated here. The model's aleatory scatter is not total uncertainty.
-    pub total_sigma_ln: Option<f64>,
-    pub reference_rock_pga_g: f64,
-    pub source_term: f64,
-    pub path_term: f64,
-    pub linear_site_term: f64,
-    pub nonlinear_site_term: f64,
-}
+pub use eew_products::source_prediction::{
+    COEFFICIENT_BITS_SHA256, COMPONENT, FaultStyle, Input, MODEL_ID, Measure, PERIODS, Prediction,
+    Region, STANDARD_GRAVITY_MPS2, TABLE_BYTES_SHA256, USGS_COMMIT,
+};
 
 pub fn predict(input: &Input, measure: Measure) -> Result<Prediction, ProductError> {
     input.validate()?;
@@ -335,6 +211,19 @@ mod tests {
         site_terms,
     };
     use eew_products::source::MagnitudeEstimate;
+    #[test]
+    fn published_identity_matches_all_consumed_coefficient_bits() {
+        use sha2::{Digest, Sha256};
+        let bytes: Vec<_> = COEFFICIENTS
+            .iter()
+            .flatten()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            super::COEFFICIENT_BITS_SHA256
+        );
+    }
     fn input() -> Input {
         Input {
             magnitude: MagnitudeEstimate::ProvisionalUncalibrated {

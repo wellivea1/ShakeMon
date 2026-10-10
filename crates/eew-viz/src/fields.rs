@@ -105,6 +105,62 @@ pub const STALENESS_DESATURATION: f64 = 0.55;
 /// Chroma removed from an aging cell.
 pub const AGING_DESATURATION: f64 = 0.30;
 
+/// Draws a conditional source reference scenario on its original grid. SA has
+/// no colour scale in this view and remains available in textual inspection.
+pub fn push_source_prediction(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    field: &eew_products::source_prediction::SourcePredictionField,
+    clock_s: f64,
+    options: &FieldOptions,
+) {
+    use eew_products::source_prediction::Measure as SourceMeasure;
+    let measure = match field.measure {
+        SourceMeasure::Pga => Measure::Pga,
+        SourceMeasure::Pgv => Measure::Pgv,
+        SourceMeasure::Sa { .. } => return,
+    };
+    if clock_s < field.source.generated_time_s
+        || field.source.expiry_time_s.is_none_or(|t| clock_s >= t)
+        || !field.source.lifecycle.may_drive_display()
+    {
+        return;
+    }
+    let g = &field.config.grid;
+    let northwest = projection.project(g.max_latitude_deg(), g.min_longitude_deg());
+    let southeast = projection.project(g.min_latitude_deg(), g.max_longitude_deg());
+    let width = (southeast.x - northwest.x) / narrow_u32(g.columns());
+    let height = (southeast.y - northwest.y) / narrow_u32(g.rows());
+    for row in 0..g.rows() {
+        for column in 0..g.columns() {
+            let index = (row as usize) * (g.columns() as usize) + (column as usize);
+            let Some(value) = field
+                .cells
+                .get(index)
+                .and_then(|c| c.prediction.as_ref())
+                .map(|p| p.median_si)
+            else {
+                continue;
+            };
+            let (position, _) = ramp::normalise(measure, value * 100.0);
+            let mut colour = ramp::field_colour(position);
+            if options.show_age
+                && clock_s - field.source.generated_time_s >= options.ages.stale_at_s
+            {
+                colour = colour.desaturate(STALENESS_DESATURATION);
+            }
+            scene.push(Command::FilledRect {
+                x: northwest.x + narrow_u32(column) * width,
+                y: northwest.y + narrow_u32(row) * height,
+                width,
+                height,
+                colour,
+                alpha: FIELD_ALPHA,
+            });
+        }
+    }
+}
+
 /// Draws backend-authored local envelopes without inventing known uncertainty.
 /// SI-to-centimetre scaling and display-age advancement are presentation only.
 #[expect(

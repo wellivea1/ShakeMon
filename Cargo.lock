@@ -1079,6 +1079,7 @@ dependencies = [
  "eew-map-context",
  "eew-products",
  "eew-protocol",
+ "eew-source",
  "eew-viz",
  "eframe",
  "egui",
@@ -1201,6 +1202,7 @@ dependencies = [
  "eew-products",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.20",
 ]
 

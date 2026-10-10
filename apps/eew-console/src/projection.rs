@@ -154,6 +154,7 @@ pub struct Projected {
     arrival_fields: Vec<ArrivalField>,
     motions: Vec<GroundMotionGrid>,
     direct_nowcasts: Vec<StationProduct<eew_products::direct_motion::DirectMotionNowcast>>,
+    source_predictions: Vec<StationProduct<eew_products::source_prediction::SourcePredictionField>>,
     stations: Vec<StationObservation>,
     station_motion: Vec<StationProduct<StationMotionObservation>>,
     station_mmi: Vec<StationProduct<StationMmiObservation>>,
@@ -277,6 +278,31 @@ impl Projected {
                 }
                 self.direct_nowcasts
                     .push(StationProduct::of(envelope, frame));
+            }
+            EnvelopeKind::GroundMotionGrid
+                if envelope.payload_schema_version
+                    == eew_products::source_prediction::FIELD_SCHEMA =>
+            {
+                let field = decode!(eew_products::source_prediction::SourcePredictionField);
+                let source_id = format!("{}:{}", field.source.product_id, field.source.revision);
+                let parent_bound = envelope.lineage.iter().any(|r| {
+                    r.kind == eew_protocol::LineageKind::Product
+                        && r.id.as_str() == source_id
+                        && r.sha256
+                            .as_ref()
+                            .is_some_and(|h| h.to_hex() == field.source_payload_sha256)
+                });
+                if field.validate().is_err()
+                    || field.product_id != envelope.product_id.as_str()
+                    || u64::from(field.revision) != envelope.revision.get()
+                    || field.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
+                    || !parent_bound
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.source_predictions
+                    .push(StationProduct::of(envelope, field));
             }
             EnvelopeKind::GroundMotionGrid => {
                 let motion = decode!(GroundMotionGrid);
@@ -533,6 +559,8 @@ impl Projected {
             .sort_by(|left, right| left.station_id.cmp(&right.station_id));
         self.direct_nowcasts
             .sort_by(|a, b| a.product_id.cmp(&b.product_id));
+        self.source_predictions
+            .sort_by(|a, b| a.product_id.cmp(&b.product_id));
         self.station_motion.sort_by(|left, right| {
             (
                 &left.payload.station_id,
@@ -724,6 +752,11 @@ impl Projected {
         self.direct_nowcasts
             .first()
             .map(|f| &f.payload.config.grid)
+            .or_else(|| {
+                self.source_predictions
+                    .first()
+                    .map(|f| &f.payload.config.grid)
+            })
             .or(self.grid.as_ref())
     }
 
@@ -875,6 +908,8 @@ impl Projected {
     pub fn dominant(&self) -> Option<ProductKind> {
         if !self.direct_nowcasts.is_empty() {
             Some(ProductKind::DirectObservedNowcast)
+        } else if !self.source_predictions.is_empty() {
+            Some(ProductKind::SourcePrediction)
         } else {
             self.motions.first().map(|motion| motion.product_kind)
         }
@@ -885,6 +920,26 @@ impl Projected {
         &self,
     ) -> &[StationProduct<eew_products::direct_motion::DirectMotionNowcast>] {
         &self.direct_nowcasts
+    }
+    #[must_use]
+    pub fn source_predictions(
+        &self,
+    ) -> &[StationProduct<eew_products::source_prediction::SourcePredictionField>] {
+        &self.source_predictions
+    }
+    #[must_use]
+    pub fn source_prediction(
+        &self,
+        measure: eew_viz::ramp::Measure,
+    ) -> Option<&eew_products::source_prediction::SourcePredictionField> {
+        let measure = match measure {
+            eew_viz::ramp::Measure::Pga => eew_products::source_prediction::Measure::Pga,
+            eew_viz::ramp::Measure::Pgv => eew_products::source_prediction::Measure::Pgv,
+        };
+        self.source_predictions
+            .iter()
+            .find(|f| f.payload.measure == measure)
+            .map(|f| &f.payload)
     }
     #[must_use]
     pub fn direct_nowcast(
@@ -1476,6 +1531,227 @@ mod tests {
         item
     }
 
+    #[test]
+    fn source_prediction_reader_map_inspector_and_previews_keep_reference_basis()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::{
+            geometry::GeoPoint,
+            grid::Grid,
+            source::{LifecycleState, MagnitudeEstimate, SourceGeometry},
+            source_prediction::{
+                self, DistanceBasis, FaultStyle, FieldConfig, ReferenceSiteScenario, Region,
+            },
+            source_v2::{OriginTimeEstimate, SourceRevisionV2},
+        };
+        use eew_viz::{
+            inspect::{CellValue, Hold},
+            layers::LayerSet,
+            layout::Rect,
+            ramp::Measure,
+            raster::Command,
+        };
+        let config = FieldConfig {
+            model_id: source_prediction::MODEL_ID.to_owned(),
+            grid: Grid::new("native-prediction", 34.5, 35.5, -118.5, -117.5, 2, 2)?,
+            region: Region::WesternNorthAmericaActiveShallowCrust,
+            fault_style: FaultStyle::Unspecified,
+            distance_basis: DistanceBasis::PointSurfaceProjectionScenario,
+            reference_site: ReferenceSiteScenario {
+                vs30_mps: 760.0,
+                label: "authored uniform reference rock scenario".to_owned(),
+            },
+            selected_sa_periods_s: vec![0.2, 1.0, 3.0],
+        };
+        let source = SourceRevisionV2 {
+            schema_version: SourceRevisionV2::SCHEMA.to_owned(),
+            product_id: "event.authored.source".to_owned(),
+            revision: 1,
+            geometry: SourceGeometry::PointSource {
+                hypocenter: GeoPoint::new(35.0, -118.0, 10.0)?,
+            },
+            effective_time_s: 2.0,
+            generated_time_s: 2.0,
+            origin_time: OriginTimeEstimate {
+                nominal_s: 0.0,
+                earliest_s: None,
+                latest_s: None,
+            },
+            horizontal_uncertainty_km: None,
+            depth_uncertainty_km: None,
+            magnitude: MagnitudeEstimate::ProvisionalUncalibrated {
+                value: 6.0,
+                scale: "Mw".to_owned(),
+                uncertainty: None,
+            },
+            lifecycle: LifecycleState::Growing,
+            evidence_class: "synthetic_fault_injection".to_owned(),
+            supersedes_revision: None,
+            expiry_time_s: Some(10.0),
+            model_hashes: vec![],
+            input_observation_ids: vec![],
+            qualification: "authored Mw scenario".to_owned(),
+        };
+        let mut fields = Vec::new();
+        for measure in config.measures() {
+            let field = eew_source::ground_motion::predict_field(
+                &config,
+                &source,
+                &"a".repeat(64),
+                &"b".repeat(64),
+                measure,
+            )?;
+            let mut item = envelope(
+                &field.product_id,
+                ProductKind::GroundMotionGrid,
+                Lifecycle::Active,
+                serde_json::to_value(&field)?,
+            );
+            item.payload_schema_version = source_prediction::FIELD_SCHEMA.to_owned();
+            item.producer.configuration_sha256 = Sha256Hex::parse(&"b".repeat(64))?;
+            item.lineage = vec![eew_protocol::LineageReference {
+                kind: eew_protocol::LineageKind::Product,
+                id: id(&format!("{}:{}", source.product_id, source.revision)),
+                sha256: Some(Sha256Hex::parse(&"a".repeat(64))?),
+            }];
+            fields.push(item);
+        }
+        let projected = Projected::from_envelopes(&fields);
+        assert_eq!(projected.source_predictions().len(), 5);
+        assert_eq!(projected.grid(), Some(&config.grid));
+        assert!(projected.direct_nowcasts().is_empty());
+        let viewport = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let camera = crate::scene::fitted_camera(&projected, viewport, 1.0)?.ok_or("camera")?;
+        let projection =
+            crate::scene::map_projection(&projected, Some(&camera)).ok_or("projection")?;
+        let focus = crate::scene::Focus {
+            point: projection.project_point(&config.grid.cell_center(0, 0)?),
+            hold: Hold::Pinned,
+        };
+        let inspection =
+            crate::scene::inspect(&projected, Some(&camera), 3.0, &focus, Measure::Pga)
+                .ok_or("inspection")?;
+        let row = inspection
+            .products
+            .iter()
+            .find(|r| r.kind == eew_products::ground_motion::ProductKind::SourcePrediction)
+            .and_then(|r| r.availability.present())
+            .ok_or("row")?;
+        assert!(matches!(row.value,CellValue::ReportedUnknownUncertainty{value} if value>0.0));
+        assert_eq!(row.support_count, 0);
+        assert!(
+            inspection
+                .provenance
+                .iter()
+                .any(|p| p.value.contains("Vs30 760"))
+        );
+        assert_eq!(
+            inspection.qualification,
+            source_prediction::FIELD_QUALIFICATION
+        );
+        let layers = LayerSet::default();
+        let preview = crate::scene::build_product_preview(
+            &projected,
+            eew_products::ground_motion::ProductKind::SourcePrediction,
+            viewport,
+            1.0,
+            3.0,
+            Measure::Pga,
+            &layers,
+        )?;
+        assert_eq!(
+            preview
+                .commands()
+                .iter()
+                .filter(|c| matches!(c, Command::FilledRect { .. }))
+                .count(),
+            4
+        );
+        let absent = crate::scene::build_product_preview(
+            &projected,
+            eew_products::ground_motion::ProductKind::DirectObservedNowcast,
+            viewport,
+            1.0,
+            3.0,
+            Measure::Pga,
+            &layers,
+        )?;
+        assert!(
+            absent.commands().is_empty(),
+            "a direct-motion card must not paint a source prediction"
+        );
+        let expired = crate::scene::build_product_preview(
+            &projected,
+            eew_products::ground_motion::ProductKind::SourcePrediction,
+            viewport,
+            1.0,
+            10.0,
+            Measure::Pga,
+            &layers,
+        )?;
+        assert!(expired.commands().is_empty());
+        let mut hidden_layers = layers;
+        hidden_layers.set(eew_viz::layers::Layer::Field, false);
+        let hidden = crate::scene::build_product_preview(
+            &projected,
+            eew_products::ground_motion::ProductKind::SourcePrediction,
+            viewport,
+            1.0,
+            3.0,
+            Measure::Pga,
+            &hidden_layers,
+        )?;
+        assert!(hidden.commands().is_empty());
+        let original = fields[0].payload.clone();
+        for (pointer, value) in [
+            ("/units", serde_json::json!("g")),
+            (
+                "/cells/0/prediction/total_sigma_ln",
+                serde_json::json!(0.566),
+            ),
+            ("/source_payload_sha256", serde_json::json!("f".repeat(64))),
+            (
+                "/cells/0/point_surface_projection_distance_km",
+                serde_json::json!(0.0),
+            ),
+        ] {
+            let mut bad = fields[0].clone();
+            *bad.payload.pointer_mut(pointer).ok_or("pointer")? = value;
+            assert!(
+                Projected::from_envelopes(&[bad])
+                    .source_predictions()
+                    .is_empty(),
+                "{pointer}"
+            );
+        }
+        assert_eq!(fields[0].payload, original);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1800.0, 8000.0));
+                    crate::views::products(ui, &projected, 3.0, Measure::Pga, &layers);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                text = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, n)| [n.label(), n.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        assert!(text.contains("total uncertainty unknown"));
+        assert!(text.contains("reference scenario"));
+        assert!(text.contains("not measured site response"));
+        Ok(())
+    }
     #[test]
     fn direct_motion_reader_map_inspector_and_accessibility_keep_zero_missing_and_unknown() {
         use eew_products::direct_motion::{

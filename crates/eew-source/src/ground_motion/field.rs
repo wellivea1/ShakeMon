@@ -1,0 +1,262 @@
+//! Bounded conditional model grids from an original source revision.
+use super::{Input, Measure, predict};
+use eew_products::{
+    ProductError,
+    geometry::great_circle_km,
+    source::SourceGeometry,
+    source_prediction::{
+        COEFFICIENT_BITS_SHA256, COMPONENT, FIELD_QUALIFICATION, FIELD_SCHEMA, FieldConfig,
+        PredictionCell, SourcePredictionField, UnavailableReason,
+    },
+    source_v2::SourceRevisionV2,
+};
+
+pub fn predict_field(
+    config: &FieldConfig,
+    source: &SourceRevisionV2,
+    source_payload_sha256: &str,
+    configuration_sha256: &str,
+    measure: Measure,
+) -> Result<SourcePredictionField, ProductError> {
+    config.validate()?;
+    source.validate()?;
+    measure.validate()?;
+    let points = config.grid.cell_centers()?;
+    let mut cells = Vec::with_capacity(points.len());
+    for point in &points {
+        let distance = match &source.geometry {
+            SourceGeometry::PointSource { hypocenter } => Some(great_circle_km(hypocenter, point)),
+            _ => None,
+        };
+        let input = Input {
+            magnitude: source.magnitude.clone(),
+            r_jb_km: distance.unwrap_or(0.0),
+            vs30_mps: config.reference_site.vs30_mps,
+            fault_style: config.fault_style,
+            region: config.region,
+        };
+        let reason = if !source.lifecycle.may_drive_display() {
+            Some(UnavailableReason::SourceWithdrawn)
+        } else if distance.is_none() {
+            Some(UnavailableReason::UnsupportedGeometry)
+        } else if input.r_jb_km >= 200.0 {
+            Some(UnavailableReason::OutsideDistanceScope)
+        } else if input.validate().is_err() {
+            Some(UnavailableReason::IncompatibleMagnitude)
+        } else {
+            None
+        };
+        cells.push(PredictionCell {
+            point_surface_projection_distance_km: distance,
+            prediction: if reason.is_none() {
+                Some(predict(&input, measure)?)
+            } else {
+                None
+            },
+            unavailable_reason: reason,
+        });
+    }
+    let suffix = match measure {
+        Measure::Pga => "pga".to_owned(),
+        Measure::Pgv => "pgv".to_owned(),
+        Measure::Sa { period_s } => format!("sa.{:016x}", period_s.to_bits()),
+    };
+    let field = SourcePredictionField {
+        schema_version: FIELD_SCHEMA.to_owned(),
+        product_id: format!("{}.prediction.{suffix}", source.product_id),
+        revision: source.revision,
+        source: source.clone(),
+        source_payload_sha256: source_payload_sha256.to_owned(),
+        configuration_sha256: configuration_sha256.to_owned(),
+        coefficient_bits_sha256: COEFFICIENT_BITS_SHA256.to_owned(),
+        config: config.clone(),
+        measure,
+        units: measure.units_si().to_owned(),
+        component: COMPONENT.to_owned(),
+        cells,
+        experimental: true,
+        warning_capability: false,
+        qualification: FIELD_QUALIFICATION.to_owned(),
+    };
+    field.validate()?;
+    Ok(field)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_products::{
+        geometry::GeoPoint,
+        grid::Grid,
+        source::{LifecycleState, MagnitudeEstimate},
+        source_prediction::{DistanceBasis, FaultStyle, MODEL_ID, ReferenceSiteScenario, Region},
+        source_v2::OriginTimeEstimate,
+    };
+
+    pub fn fixture() -> Result<(FieldConfig, SourceRevisionV2), ProductError> {
+        Ok((
+            FieldConfig {
+                model_id: MODEL_ID.to_owned(),
+                grid: Grid::new("scenario", 34.0, 35.0, -118.0, -117.0, 2, 2)?,
+                region: Region::WesternNorthAmericaActiveShallowCrust,
+                fault_style: FaultStyle::Unspecified,
+                distance_basis: DistanceBasis::PointSurfaceProjectionScenario,
+                reference_site: ReferenceSiteScenario {
+                    vs30_mps: 760.0,
+                    label: "authored uniform reference rock scenario".to_owned(),
+                },
+                selected_sa_periods_s: vec![0.2, 1.0, 3.0],
+            },
+            SourceRevisionV2 {
+                schema_version: SourceRevisionV2::SCHEMA.to_owned(),
+                product_id: "event.authored.source".to_owned(),
+                revision: 1,
+                geometry: SourceGeometry::PointSource {
+                    hypocenter: GeoPoint::new(34.5, -117.5, 10.0)?,
+                },
+                effective_time_s: 2.0,
+                generated_time_s: 2.0,
+                origin_time: OriginTimeEstimate {
+                    nominal_s: 0.0,
+                    earliest_s: None,
+                    latest_s: None,
+                },
+                horizontal_uncertainty_km: None,
+                depth_uncertainty_km: None,
+                magnitude: MagnitudeEstimate::ProvisionalUncalibrated {
+                    value: 6.0,
+                    scale: "Mw".to_owned(),
+                    uncertainty: None,
+                },
+                lifecycle: LifecycleState::Growing,
+                evidence_class: "synthetic_fault_injection".to_owned(),
+                supersedes_revision: None,
+                expiry_time_s: Some(10.0),
+                model_hashes: vec![],
+                input_observation_ids: vec![],
+                qualification: "authored Mw scenario; no natural inference".to_owned(),
+            },
+        ))
+    }
+
+    #[test]
+    fn native_grid_source_and_all_selected_measures_are_preserved() -> Result<(), ProductError> {
+        let (config, source) = fixture()?;
+        for measure in config.measures() {
+            let field = predict_field(&config, &source, &"a".repeat(64), &"b".repeat(64), measure)?;
+            assert_eq!(field.source, source);
+            assert_eq!(field.config.grid, config.grid);
+            for (cell, point) in field.cells.iter().zip(config.grid.cell_centers()?) {
+                let distance = great_circle_km(
+                    source
+                        .geometry
+                        .hypocenter()
+                        .ok_or_else(|| super::super::invalid("hypocenter"))?,
+                    &point,
+                );
+                assert_eq!(cell.point_surface_projection_distance_km, Some(distance));
+                assert_eq!(cell.unavailable_reason, None);
+                assert_eq!(
+                    cell.prediction.as_ref().and_then(|p| p.total_sigma_ln),
+                    None
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_native_magnitude_geometry_range_and_withdrawal_have_no_numbers()
+    -> Result<(), ProductError> {
+        let (mut config, mut source) = fixture()?;
+        for (magnitude, geometry, lifecycle, reason) in [
+            (
+                MagnitudeEstimate::Unavailable,
+                source.geometry.clone(),
+                LifecycleState::Growing,
+                UnavailableReason::IncompatibleMagnitude,
+            ),
+            (
+                MagnitudeEstimate::ProvisionalUncalibrated {
+                    value: 6.0,
+                    scale: "ML_hutton_boore1987_development".to_owned(),
+                    uncertainty: None,
+                },
+                source.geometry.clone(),
+                LifecycleState::Growing,
+                UnavailableReason::IncompatibleMagnitude,
+            ),
+            (
+                source.magnitude.clone(),
+                SourceGeometry::UnknownTentative,
+                LifecycleState::Growing,
+                UnavailableReason::UnsupportedGeometry,
+            ),
+            (
+                source.magnitude.clone(),
+                source.geometry.clone(),
+                LifecycleState::Expired,
+                UnavailableReason::SourceWithdrawn,
+            ),
+        ] {
+            source.magnitude = magnitude;
+            source.geometry = geometry;
+            source.lifecycle = lifecycle;
+            let field = predict_field(
+                &config,
+                &source,
+                &"a".repeat(64),
+                &"b".repeat(64),
+                Measure::Pga,
+            )?;
+            assert!(
+                field
+                    .cells
+                    .iter()
+                    .all(|c| c.prediction.is_none() && c.unavailable_reason == Some(reason))
+            );
+        }
+        let (_, original) = fixture()?;
+        source = original;
+        config.grid = Grid::new("distant", 39.0, 40.0, -120.0, -119.0, 2, 2)?;
+        let field = predict_field(
+            &config,
+            &source,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            Measure::Pgv,
+        )?;
+        assert!(field.cells.iter().all(|c| c.prediction.is_none()
+            && c.unavailable_reason == Some(UnavailableReason::OutsideDistanceScope)));
+        Ok(())
+    }
+    #[test]
+    fn reader_refuses_false_precision_units_and_inconsistent_source() -> Result<(), ProductError> {
+        let (config, source) = fixture()?;
+        let original = predict_field(
+            &config,
+            &source,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            Measure::Pga,
+        )?;
+        let mut bad = original.clone();
+        bad.units = "g".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad = original.clone();
+        bad.revision += 1;
+        assert!(bad.validate().is_err());
+        let mut bad = original.clone();
+        bad.cells[0].unavailable_reason = Some(UnavailableReason::IncompatibleMagnitude);
+        assert!(bad.validate().is_err());
+        let mut bad = original.clone();
+        if let Some(p) = bad.cells[0].prediction.as_mut() {
+            p.total_sigma_ln = Some(p.model_aleatory_sigma_ln);
+        }
+        assert!(bad.validate().is_err());
+        let mut bad = original;
+        bad.source.magnitude = MagnitudeEstimate::Unavailable;
+        assert!(bad.validate().is_err());
+        Ok(())
+    }
+}
