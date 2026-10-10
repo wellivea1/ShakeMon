@@ -22,6 +22,7 @@ mod paint;
 mod panels;
 mod projection;
 mod scene;
+mod site_fields;
 mod site_ui;
 mod theme;
 mod views;

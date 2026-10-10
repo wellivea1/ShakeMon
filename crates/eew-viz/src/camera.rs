@@ -781,23 +781,7 @@ impl DisplayTransform {
     #[must_use]
     pub fn cell_at(self, grid: &Grid, point: Point) -> Option<(u32, u32)> {
         let (latitude, longitude) = self.unproject(point);
-        if latitude < grid.min_latitude_deg()
-            || latitude > grid.max_latitude_deg()
-            || longitude < grid.min_longitude_deg()
-            || longitude > grid.max_longitude_deg()
-        {
-            return None;
-        }
-        let rows = f64::from(grid.rows());
-        let columns = f64::from(grid.columns());
-        let latitude_span = grid.max_latitude_deg() - grid.min_latitude_deg();
-        let longitude_span = grid.max_longitude_deg() - grid.min_longitude_deg();
-        let row = ((grid.max_latitude_deg() - latitude) / latitude_span * rows).floor();
-        let column = ((longitude - grid.min_longitude_deg()) / longitude_span * columns).floor();
-        Some((
-            clamp_index(row, grid.rows())?,
-            clamp_index(column, grid.columns())?,
-        ))
+        grid.cell_containing(latitude, longitude)
     }
 
     /// Size of one grid cell in logical screen pixels.
@@ -862,21 +846,6 @@ fn narrow(value: f64) -> f32 {
 )]
 fn narrow_u32(value: u32) -> f32 {
     value as f32
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the floored value is checked against the bounded u32 grid dimensions"
-)]
-fn clamp_index(value: f64, count: u32) -> Option<u32> {
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    if value >= f64::from(count) {
-        return Some(count.saturating_sub(1));
-    }
-    Some(value as u32)
 }
 
 #[cfg(test)]

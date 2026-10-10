@@ -1851,6 +1851,231 @@ mod tests {
         assert!(text.contains("reference scenario"));
         assert!(text.contains("not measured site response"));
         assert!(text.contains("conditional source intensity"));
+        check_site_field_references(&fields)?;
+        Ok(())
+    }
+
+    fn check_site_field_references(
+        fields: &[ProductEnvelope],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::site_fields::{self, Availability};
+        use eew_products::direct_motion::{
+            self, DirectMotionNowcast, MotionMeasure, NowcastConfig, NowcastInput,
+        };
+        let mut site = crate::projection::bundled_with_site_for_tests().sites()[0]
+            .payload
+            .clone();
+        site.latitude_degrees = 35.1;
+        site.longitude_degrees = -117.9;
+        let mut motion = motion_fixture();
+        motion.payload["location"] =
+            serde_json::json!({"latitude_deg":35.125,"longitude_deg":-118.0,"depth_km":0.0});
+        let now = motion.created_utc.unix_nanos();
+        let config = NowcastConfig {
+            grid: eew_products::grid::Grid::new(
+                "independent-native-grid",
+                34.5,
+                35.5,
+                -118.5,
+                -117.5,
+                4,
+                1,
+            )?,
+            radius_km: 100.0,
+            decay_exponent: 1.2,
+            extrapolation_radius_km: 100.0,
+            maximum_data_age_nanos: 10_000_000_000,
+        };
+        let inputs = vec![NowcastInput {
+            site_id: "test.station".to_owned(),
+            motion: serde_json::from_value(motion.payload)?,
+            revision: 1,
+            payload_sha256: "f".repeat(64),
+            expiry_unix_nanos: now + 10_000_000_000,
+        }];
+        let frame = DirectMotionNowcast {
+            schema_version: direct_motion::SCHEMA.to_owned(),
+            product_id: "direct.site-reference".to_owned(),
+            revision: 1,
+            model_id: direct_motion::MODEL_ID.to_owned(),
+            configuration_sha256: "a".repeat(64),
+            cells: direct_motion::compute_cells(&config, MotionMeasure::Pga, now, &inputs, false)?,
+            config,
+            measure: MotionMeasure::Pga,
+            session_start_unix_nanos: now,
+            available_at_unix_nanos: now,
+            expiry_unix_nanos: now + 10_000_000_000,
+            inputs,
+            include_mmi: false,
+            mmi_coefficient_bits_sha256: None,
+            experimental: true,
+            warning_capability: false,
+            qualification: direct_motion::QUALIFICATION.to_owned(),
+        };
+        frame.validate()?;
+        let mut direct = envelope(
+            &frame.product_id,
+            ProductKind::GroundMotionGrid,
+            Lifecycle::Active,
+            serde_json::to_value(&frame)?,
+        );
+        direct.payload_schema_version = direct_motion::SCHEMA.to_owned();
+        direct.producer.configuration_sha256 = Sha256Hex::parse(&"a".repeat(64))?;
+        direct.expiry_utc = Some(ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+            frame.expiry_unix_nanos,
+        )?));
+        let mut all = fields.to_vec();
+        all.push(direct);
+        let original = all.clone();
+        let projected = Projected::from_envelopes(&all);
+        let rows = site_fields::inspect(&projected, &site, Some(3.0), true);
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().all(|r| r.availability == Availability::Current));
+        let source = rows
+            .iter()
+            .find(|r| r.kind == "Conditional source motion")
+            .ok_or("source row")?;
+        let direct = rows
+            .iter()
+            .find(|r| r.kind == "Direct observed-motion envelope")
+            .ok_or("direct row")?;
+        assert_ne!(source.grid.rows(), direct.grid.rows());
+        assert_ne!(
+            source.cell.as_ref().ok_or("source cell")?.centre,
+            direct.cell.as_ref().ok_or("direct cell")?.centre
+        );
+        assert!(
+            source
+                .cell
+                .as_ref()
+                .ok_or("cell")?
+                .distance_from_coordinate_km
+                > 0.0
+        );
+        assert_eq!(direct.value, Some(0.0));
+        assert_eq!(direct.cell.as_ref().ok_or("direct cell")?.row, 1);
+        assert_eq!(direct.publication_age_s, Some(3.0));
+        assert!((direct.sample_age_s.ok_or("sample age")? - 3.02).abs() < 1e-12);
+        for row in &rows {
+            let cell = row.cell.as_ref().ok_or("cell")?;
+            if let Some(parent) = projected
+                .source_predictions()
+                .iter()
+                .find(|p| p.payload.product_id == row.product_id)
+            {
+                assert_eq!(
+                    row.value,
+                    parent.payload.cells[cell.index]
+                        .prediction
+                        .as_ref()
+                        .map(|p| p.median_si)
+                );
+            }
+            if let Some(parent) = projected
+                .source_intensities()
+                .iter()
+                .find(|p| p.payload.product_id == row.product_id)
+            {
+                assert_eq!(
+                    row.value,
+                    parent.payload.cells[cell.index]
+                        .estimate
+                        .as_ref()
+                        .map(|p| p.value)
+                );
+            }
+        }
+        for (clock, current, state) in [
+            (None, true, Availability::ClockUnavailable),
+            (Some(f64::NAN), true, Availability::ClockUnavailable),
+            (Some(3.0), false, Availability::BackendNotCurrent),
+            (Some(10.0), true, Availability::Expired),
+        ] {
+            let rows = site_fields::inspect(&projected, &site, clock, current);
+            assert!(
+                rows.iter()
+                    .all(|r| r.availability == state && r.value.is_none())
+            );
+        }
+        let before = site_fields::inspect(&projected, &site, Some(1.0), true);
+        assert!(
+            before
+                .iter()
+                .filter(|r| r.kind != "Direct observed-motion envelope")
+                .all(|r| r.availability == Availability::NotYetAvailable && r.value.is_none())
+        );
+        let stale = site_fields::inspect(&projected, &site, Some(9.99), true);
+        assert!(
+            stale
+                .iter()
+                .filter(|r| r.kind == "Direct observed-motion envelope")
+                .all(|r| r.availability == Availability::StaleSamples && r.value.is_none())
+        );
+        site.active = false;
+        assert!(
+            site_fields::inspect(&projected, &site, Some(3.0), true)
+                .iter()
+                .all(|r| r.availability == Availability::SiteInactive && r.value.is_none())
+        );
+        site.active = true;
+        site.latitude_degrees = 40.0;
+        assert!(
+            site_fields::inspect(&projected, &site, Some(3.0), true)
+                .iter()
+                .all(|r| r.availability == Availability::OutsideGrid && r.value.is_none())
+        );
+        site.latitude_degrees = 35.1;
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let backend = crate::client::BackendView {
+            connection: crate::client::Connection::Compatible,
+            clock: Some(eew_protocol::ClockState {
+                state: eew_protocol::ClockRunState::Paused,
+                observed_at_utc: motion.created_utc,
+                data_time_utc: None,
+                replay_position_ns: Some(3_000_000_000),
+                clock_uncertainty_ns: 0,
+                rate: eew_protocol::Rate::ORIGINAL,
+            }),
+            ..Default::default()
+        };
+        let mut text = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1800.0, 12000.0));
+                    crate::site_ui::field_references(ui, &projected, &site, &backend);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                text = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, n)| [n.label(), n.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        for phrase in [
+            "site impact remains unavailable",
+            "supported zero",
+            "independent-native-grid",
+            "native-prediction",
+            "whole-event",
+            "finite-window",
+            "coordinate uncertainty",
+            "total uncertainty",
+        ] {
+            assert!(text.contains(phrase), "{phrase}: {text}");
+        }
+        assert_eq!(
+            all, original,
+            "inspection must not rewrite backend payloads"
+        );
         Ok(())
     }
     #[test]

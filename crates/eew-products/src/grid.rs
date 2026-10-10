@@ -140,6 +140,44 @@ impl Grid {
         Ok(points)
     }
 
+    /// Native cell containing an EPSG:4326 coordinate; no interpolation.
+    /// Internal edges belong to the southern/eastern cell, while the outer
+    /// southern/eastern edge belongs to the last cell. Values remain defined
+    /// at that cell's centre, not at the supplied coordinate.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "finite nonnegative floored indices are clamped below u32 grid dimensions"
+    )]
+    pub fn cell_containing(&self, latitude_deg: f64, longitude_deg: f64) -> Option<(u32, u32)> {
+        if self.crs != "EPSG:4326"
+            || self.rows == 0
+            || self.columns == 0
+            || !latitude_deg.is_finite()
+            || !longitude_deg.is_finite()
+            || !(self.min_latitude_deg..=self.max_latitude_deg).contains(&latitude_deg)
+            || !(self.min_longitude_deg..=self.max_longitude_deg).contains(&longitude_deg)
+        {
+            return None;
+        }
+        let row = ((self.max_latitude_deg - latitude_deg)
+            / (self.max_latitude_deg - self.min_latitude_deg)
+            * f64::from(self.rows))
+        .floor();
+        let column = ((longitude_deg - self.min_longitude_deg)
+            / (self.max_longitude_deg - self.min_longitude_deg)
+            * f64::from(self.columns))
+        .floor();
+        if !row.is_finite() || !column.is_finite() {
+            return None;
+        }
+        Some((
+            row.min(f64::from(self.rows - 1)) as u32,
+            column.min(f64::from(self.columns - 1)) as u32,
+        ))
+    }
+
     /// Checks that a per-cell array has exactly one entry per cell.
     pub fn require_cell_length(&self, length: usize, field: &str) -> Result<(), ProductError> {
         if length == self.cell_count() {
@@ -160,6 +198,34 @@ mod tests {
 
     fn grid() -> Grid {
         Grid::new("test", 35.0, 36.0, -118.0, -117.0, 4, 4).unwrap()
+    }
+
+    #[test]
+    fn coordinate_lookup_preserves_native_centres_order_edges_and_missing() {
+        let grid = grid();
+        for row in 0..grid.rows() {
+            for column in 0..grid.columns() {
+                let point = grid.cell_center(row, column).expect("native centre");
+                assert_eq!(
+                    grid.cell_containing(point.latitude_deg(), point.longitude_deg()),
+                    Some((row, column))
+                );
+            }
+        }
+        assert_eq!(grid.cell_containing(36.0, -118.0), Some((0, 0)));
+        assert_eq!(grid.cell_containing(35.0, -117.0), Some((3, 3)));
+        assert_eq!(grid.cell_containing(35.5, -117.5), Some((2, 2)));
+        for (lat, lon) in [
+            (36.000_001, -118.0),
+            (35.0, -116.999_999),
+            (f64::NAN, -118.0),
+            (35.0, f64::INFINITY),
+        ] {
+            assert_eq!(grid.cell_containing(lat, lon), None);
+        }
+        let mut invalid = grid;
+        invalid.rows = 0;
+        assert_eq!(invalid.cell_containing(35.5, -117.5), None);
     }
 
     #[test]

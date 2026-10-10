@@ -174,6 +174,14 @@ Native ML still cannot supply Mw, unavailable/withdrawn predictions have no MMI,
 and neither SA conversion nor PGA/PGV fusion is enabled. See
 [FieldConfig](crates/eew-products/src/source_intensity.rs).
 
+In the console's Sites tab, select a saved private site to inspect the published
+source-motion, source-MMI and direct-motion cells containing its nominal
+coordinate. Each reference keeps its own native grid, cell centre, product
+revision, basis, age, expiry and provenance. These are original cell values;
+coordinate uncertainty is not propagated and authoritative site impact remains
+unavailable. Missing clocks, stale snapshots, inactive monitoring, future or
+expired products and stale contributing samples withhold numeric values.
+
 Historical-session schema 4 adds an optional `source_development` configuration.
 It fits available exact `P`/`S` onsets against StationXML receiver geometry, without
 using provider event grouping, source coordinates, quality scores or catalogue

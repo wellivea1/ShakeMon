@@ -2,7 +2,7 @@
 //!
 //! A draft stays here until an explicit button creates or replaces backend
 //! configuration. A map click may fill the draft, but it never issues a command
-//! and never samples a scientific field. Saved identities, revisions, and the
+//! and never estimates site shaking. Saved identities, revisions, and the
 //! unavailable-impact statement always come back through typed backend products.
 
 use eew_products::site::SiteImpactUnavailableReason;
@@ -634,6 +634,7 @@ pub fn panel(
                 "Multiple impact statements exist for this revision; the console selected no value.",
             ),
         }
+        field_references(ui, projected, &site.payload, backend);
 
         ui.horizontal(|ui| {
             let enabled = state.pending.is_none() && state.editor.is_none();
@@ -953,6 +954,134 @@ fn heading(ui: &mut Ui, text: &str) {
             .font(FontId::new(11.0, FontFamily::Monospace))
             .color(paint(neutral::TEXT_PRIMARY)),
     );
+}
+
+pub(crate) fn field_references(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use crate::site_fields;
+    ui.add_space(8.0);
+    heading(ui, "Published field cells near this coordinate");
+    small(
+        ui,
+        "Values belong to each product's original cell centre. This lookup does not estimate site impact, interpolate or fuse fields.",
+    );
+    small(
+        ui,
+        &format!(
+            "The nominal coordinate locates a cell on each native grid. Horizontal coordinate uncertainty {:.1} m is not propagated into these references; site impact remains unavailable. Source-clock accuracy and total uncertainty remain unknown.",
+            site.horizontal_uncertainty_metres
+        ),
+    );
+    let rows = site_fields::inspect(
+        projected,
+        site,
+        backend.position_s(),
+        backend.connection.is_current(),
+    );
+    for (kind, present) in [
+        (
+            "Source motion",
+            rows.iter().any(|r| r.kind == "Conditional source motion"),
+        ),
+        (
+            "Source MMI",
+            rows.iter().any(|r| r.kind == "Conditional source MMI"),
+        ),
+        (
+            "Direct observed-motion envelope",
+            rows.iter()
+                .any(|r| r.kind == "Direct observed-motion envelope"),
+        ),
+    ] {
+        if !present {
+            exact_field(ui, kind, "not produced");
+        }
+    }
+    for row in rows {
+        heading(ui, &format!("{} · {}", row.kind, row.measure));
+        exact_field(ui, "Availability", row.availability.label());
+        exact_field(
+            ui,
+            "Published value",
+            &row.value.map_or_else(
+                || "unavailable".to_owned(),
+                |value| {
+                    if value == 0.0 {
+                        format!("0 {} (supported zero)", row.units)
+                    } else if row.units == "MMI" {
+                        format!("{value:.1} MMI")
+                    } else {
+                        format!("{value:.2e} {}", row.units)
+                    }
+                },
+            ),
+        );
+        exact_field(
+            ui,
+            "Original product / revision",
+            &format!("{} / {}", row.product_id, row.revision),
+        );
+        exact_field(
+            ui,
+            "Native grid",
+            &format!(
+                "{}; {} × {}; {}",
+                row.grid.grid_id,
+                row.grid.rows(),
+                row.grid.columns(),
+                row.grid.crs
+            ),
+        );
+        if let Some(cell) = &row.cell {
+            exact_field(
+                ui,
+                "Original cell",
+                &format!("r{} c{}; index {}", cell.row, cell.column, cell.index),
+            );
+            exact_field(
+                ui,
+                "Cell centre",
+                &format!(
+                    "{:.6}°, {:.6}°; {:.3} km from nominal coordinate",
+                    cell.centre.latitude_deg(),
+                    cell.centre.longitude_deg(),
+                    cell.distance_from_coordinate_km
+                ),
+            );
+        }
+        exact_field(
+            ui,
+            "Publication age at reported replay position",
+            &row.publication_age_s
+                .map_or_else(|| "unknown".to_owned(), |t| format!("{t:.1} s")),
+        );
+        exact_field(
+            ui,
+            "Oldest contributing sample age",
+            &row.sample_age_s.map_or_else(
+                || "not available / not an observed sample".to_owned(),
+                |t| format!("{t:.1} s"),
+            ),
+        );
+        exact_field(
+            ui,
+            "Published / lease expiry replay seconds",
+            &format!("{:.1} / {:.1}", row.published_replay_s, row.expiry_replay_s),
+        );
+        small(ui, &row.basis);
+        egui::CollapsingHeader::new("Reference provenance and qualification")
+            .id_salt(row.product_id)
+            .show(ui, |ui| {
+                exact_field(ui, "Model", row.model_id);
+                exact_field(ui, "Configuration SHA-256", row.configuration_sha256);
+                small(ui, &row.detail);
+                small(ui, row.qualification);
+            });
+    }
 }
 
 fn small(ui: &mut Ui, text: &str) {
