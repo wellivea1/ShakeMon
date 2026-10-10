@@ -151,6 +151,29 @@ finite-window observed motion; the model and site response are unselected and
 uncalibrated. The released grid/1 reader remains available. See the exact fields and serialized
 parameter names in [FieldConfig](crates/eew-products/src/source_prediction.rs).
 
+For conditional source MMI inspection, add an optional `intensity` alongside
+`ground_motion` in the same source configuration:
+
+```json
+"intensity": {
+  "component_model_id": "boore-kishida2017-gmroti50-to-larger-horizontal/1",
+  "gmice_model_id": "worden2012-california-bilinear-no-residuals/1",
+  "region": "california",
+  "distance_basis": "point_hypocentral_rupture_scenario"
+}
+```
+
+Each original PGA/PGV prediction supplies a separate child. Boore–Kishida converts
+GMRotI50 to the larger horizontal component before the existing Worden relation;
+its point-hypocentral rupture-distance scenario is distinct from BA08 Rjb. The
+0.01 km reference floor, component scatter, GMICE scatter and MMI clipping are
+explicit. The console's conditional source-intensity section inspects native
+cells, parent identities, revisions and expiry. Total MMI uncertainty remains
+unknown; these conversions at model medians are unselected reference scenarios.
+Native ML still cannot supply Mw, unavailable/withdrawn predictions have no MMI,
+and neither SA conversion nor PGA/PGV fusion is enabled. See
+[FieldConfig](crates/eew-products/src/source_intensity.rs).
+
 Historical-session schema 4 adds an optional `source_development` configuration.
 It fits available exact `P`/`S` onsets against StationXML receiver geometry, without
 using provider event grouping, source coordinates, quality scores or catalogue
