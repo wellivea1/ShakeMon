@@ -492,7 +492,6 @@ impl BackendService {
                 crate::decision::DECISION_VIEW_SCHEMA.to_owned(),
                 eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned(),
                 eew_products::site::SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
-                eew_products::site_motion::SCHEMA.to_owned(),
             ],
             commands: vec![
                 CommandType::LoadBundledScenario,
@@ -516,6 +515,11 @@ impl BackendService {
             modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
         };
+        if self.mode == BackendMode::ArchiveReplay {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::site_motion::SCHEMA.to_owned());
+        }
         if self.session.as_ref().is_some_and(|session| {
             session.verified.descriptor().source_development.is_some()
                 || session
@@ -2406,6 +2410,13 @@ mod tests {
         use eew_protocol::{BackendMode, Operation};
         let mut service = service();
         service.mode = BackendMode::ArchiveReplay;
+        assert!(
+            service
+                .capabilities()
+                .product_schema_versions
+                .iter()
+                .any(|s| s == eew_products::site_motion::SCHEMA)
+        );
         service.archive_detections = crate::site::motion::tests::authored_parents()
             .into_iter()
             .map(|envelope| crate::scenario::ScheduledProduct {
