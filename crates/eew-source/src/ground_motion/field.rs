@@ -2,7 +2,7 @@
 use super::{Input, Measure, predict};
 use eew_products::{
     ProductError,
-    geometry::great_circle_km,
+    geometry::{GeoPoint, great_circle_km},
     source::SourceGeometry,
     source_prediction::{
         COEFFICIENT_BITS_SHA256, COMPONENT, FIELD_QUALIFICATION, FIELD_SCHEMA, FieldConfig,
@@ -24,37 +24,7 @@ pub fn predict_field(
     let points = config.grid.cell_centers()?;
     let mut cells = Vec::with_capacity(points.len());
     for point in &points {
-        let distance = match &source.geometry {
-            SourceGeometry::PointSource { hypocenter } => Some(great_circle_km(hypocenter, point)),
-            _ => None,
-        };
-        let input = Input {
-            magnitude: source.magnitude.clone(),
-            r_jb_km: distance.unwrap_or(0.0),
-            vs30_mps: config.reference_site.vs30_mps,
-            fault_style: config.fault_style,
-            region: config.region,
-        };
-        let reason = if !source.lifecycle.may_drive_display() {
-            Some(UnavailableReason::SourceWithdrawn)
-        } else if distance.is_none() {
-            Some(UnavailableReason::UnsupportedGeometry)
-        } else if input.r_jb_km >= 200.0 {
-            Some(UnavailableReason::OutsideDistanceScope)
-        } else if input.validate().is_err() {
-            Some(UnavailableReason::IncompatibleMagnitude)
-        } else {
-            None
-        };
-        cells.push(PredictionCell {
-            point_surface_projection_distance_km: distance,
-            prediction: if reason.is_none() {
-                Some(predict(&input, measure)?)
-            } else {
-                None
-            },
-            unavailable_reason: reason,
-        });
+        cells.push(point_cell(config, source, point, measure)?);
     }
     let suffix = match measure {
         Measure::Pga => "pga".to_owned(),
@@ -80,6 +50,75 @@ pub fn predict_field(
     };
     field.validate()?;
     Ok(field)
+}
+
+/// Same conditional operator at a declared nominal surface coordinate.
+/// The original field grid is not sampled or changed.
+pub fn predict_point(
+    config: &FieldConfig,
+    source: &SourceRevisionV2,
+    point: &GeoPoint,
+    measure: Measure,
+) -> Result<PredictionCell, ProductError> {
+    config.validate()?;
+    source.validate()?;
+    measure.validate()?;
+    GeoPoint::new(
+        point.latitude_deg(),
+        point.longitude_deg(),
+        point.depth_km(),
+    )?;
+    if point.depth_km() != 0.0 {
+        return Err(super::invalid(
+            "nominal target must be a surface coordinate",
+        ));
+    }
+    if !config.measures().contains(&measure) {
+        return Err(ProductError::Invalid {
+            field: "source point measure".to_owned(),
+            requirement: "must be selected by the original configuration".to_owned(),
+        });
+    }
+    point_cell(config, source, point, measure)
+}
+
+fn point_cell(
+    config: &FieldConfig,
+    source: &SourceRevisionV2,
+    point: &GeoPoint,
+    measure: Measure,
+) -> Result<PredictionCell, ProductError> {
+    let distance = match &source.geometry {
+        SourceGeometry::PointSource { hypocenter } => Some(great_circle_km(hypocenter, point)),
+        _ => None,
+    };
+    let input = Input {
+        magnitude: source.magnitude.clone(),
+        r_jb_km: distance.unwrap_or(0.0),
+        vs30_mps: config.reference_site.vs30_mps,
+        fault_style: config.fault_style,
+        region: config.region,
+    };
+    let reason = if !source.lifecycle.may_drive_display() {
+        Some(UnavailableReason::SourceWithdrawn)
+    } else if distance.is_none() {
+        Some(UnavailableReason::UnsupportedGeometry)
+    } else if input.r_jb_km >= 200.0 {
+        Some(UnavailableReason::OutsideDistanceScope)
+    } else if input.validate().is_err() {
+        Some(UnavailableReason::IncompatibleMagnitude)
+    } else {
+        None
+    };
+    Ok(PredictionCell {
+        point_surface_projection_distance_km: distance,
+        prediction: if reason.is_none() {
+            Some(predict(&input, measure)?)
+        } else {
+            None
+        },
+        unavailable_reason: reason,
+    })
 }
 
 #[cfg(test)]
@@ -162,6 +201,50 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nominal_point_matches_native_centres_and_independent_ten_km_target()
+    -> Result<(), ProductError> {
+        let (config, source) = fixture()?;
+        for measure in config.measures() {
+            let field = predict_field(&config, &source, &"a".repeat(64), &"b".repeat(64), measure)?;
+            for (point, expected) in config.grid.cell_centers()?.iter().zip(&field.cells) {
+                assert_eq!(&predict_point(&config, &source, point, measure)?, expected);
+            }
+        }
+        // Independent spherical one-meridian offset: 10/R radians.
+        let point = GeoPoint::new(34.5 + (10.0 / 6371.0088_f64).to_degrees(), -117.5, 0.0)?;
+        let cell = predict_point(&config, &source, &point, Measure::Pga)?;
+        assert!(
+            (cell
+                .point_surface_projection_distance_km
+                .ok_or_else(|| super::super::invalid("distance"))?
+                - 10.0)
+                .abs()
+                < 1e-10
+        );
+        let expected = predict(
+            &Input {
+                magnitude: source.magnitude.clone(),
+                r_jb_km: 10.0,
+                vs30_mps: 760.0,
+                fault_style: config.fault_style,
+                region: config.region,
+            },
+            Measure::Pga,
+        )?;
+        assert!(
+            (cell
+                .prediction
+                .ok_or_else(|| super::super::invalid("prediction"))?
+                .median_si
+                - expected.median_si)
+                .abs()
+                < 1e-12
+        );
+        assert!(predict_point(&config, &source, &point, Measure::Sa { period_s: 0.3 }).is_err());
         Ok(())
     }
 

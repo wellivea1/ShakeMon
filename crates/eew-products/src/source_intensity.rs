@@ -228,8 +228,34 @@ fn convert_cell(
     parent: &SourcePredictionField,
     input: &PredictionCell,
 ) -> Result<IntensityCell, ProductError> {
-    let rrup = parent
-        .source
+    convert_point_cell(&parent.source, parent.measure, input)
+}
+
+/// Component-aware conversion of an actual point prediction, with the same
+/// source, rupture-distance convention and explicit unknown uncertainty.
+pub fn convert_point_cell(
+    source: &crate::source_v2::SourceRevisionV2,
+    measure: Measure,
+    input: &PredictionCell,
+) -> Result<IntensityCell, ProductError> {
+    source.validate()?;
+    if !matches!(measure, Measure::Pga | Measure::Pgv) {
+        return Err(invalid("MMI requires PGA or PGV"));
+    }
+    if input.prediction.is_some() == input.unavailable_reason.is_some()
+        || input
+            .point_surface_projection_distance_km
+            .is_some_and(|d| !d.is_finite() || d < 0.0)
+        || input
+            .prediction
+            .as_ref()
+            .is_some_and(|p| p.measure != measure || !p.median_si.is_finite() || p.median_si <= 0.0)
+    {
+        return Err(invalid(
+            "point prediction availability, measure or amplitude",
+        ));
+    }
+    let rrup = source
         .geometry
         .hypocenter()
         .zip(input.point_surface_projection_distance_km)
@@ -249,15 +275,23 @@ fn convert_cell(
             cell.unavailable_reason = Some(IntensityUnavailable::ComponentDistanceOutsideScope);
             return Ok(cell);
         }
-        let magnitude = match parent.source.magnitude {
-            MagnitudeEstimate::Calibrated { value, .. }
-            | MagnitudeEstimate::ProvisionalUncalibrated { value, .. } => value,
+        let magnitude = match &source.magnitude {
+            MagnitudeEstimate::Calibrated { value, scale, .. }
+            | MagnitudeEstimate::ProvisionalUncalibrated { value, scale, .. }
+                if scale == "Mw" =>
+            {
+                *value
+            }
             _ => return Err(invalid("prediction has no compatible full Mw")),
         };
-        let conversion =
-            convert_component(parent.measure, prediction.median_si, magnitude, distance)?;
+        if !(5.0..=8.0).contains(&magnitude) || !source.lifecycle.may_drive_display() {
+            return Err(invalid(
+                "point prediction is outside the current BA08 source scope",
+            ));
+        }
+        let conversion = convert_component(measure, prediction.median_si, magnitude, distance)?;
         let amplitude = conversion.larger_horizontal_amplitude_si * 100.0;
-        cell.estimate = Some(match parent.measure {
+        cell.estimate = Some(match measure {
             Measure::Pga => intensity::mmi_from_pga(amplitude)?,
             Measure::Pgv => intensity::mmi_from_pgv(amplitude)?,
             Measure::Sa { .. } => return Err(invalid("MMI requires PGA or PGV")),

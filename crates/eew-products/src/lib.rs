@@ -31,6 +31,7 @@ pub mod local_magnitude;
 pub mod phase_pick;
 pub mod rupture;
 pub mod site;
+pub mod site_motion;
 pub mod source;
 pub mod source_intensity;
 pub mod source_prediction;

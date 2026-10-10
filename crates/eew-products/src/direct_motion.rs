@@ -187,6 +187,37 @@ pub fn compute_cells(
     include_mmi: bool,
 ) -> Result<Vec<NowcastCell>, ProductError> {
     config.validate()?;
+    compute_points(
+        config,
+        measure,
+        now,
+        inputs,
+        include_mmi,
+        &config.grid.cell_centers()?,
+    )
+}
+
+/// Same declared operator at bounded nominal surface points, without grid
+/// interpolation. Target elevation/site response and coordinate uncertainty
+/// remain outside this conditional calculation.
+pub fn compute_points(
+    config: &NowcastConfig,
+    measure: MotionMeasure,
+    now: i64,
+    inputs: &[NowcastInput],
+    include_mmi: bool,
+    points: &[GeoPoint],
+) -> Result<Vec<NowcastCell>, ProductError> {
+    if points.len() > MAX_CELLS as usize {
+        return Err(invalid("target point capacity"));
+    }
+    for p in points {
+        GeoPoint::new(p.latitude_deg(), p.longitude_deg(), p.depth_km())?;
+        if p.depth_km() != 0.0 {
+            return Err(invalid("nominal target must be a surface coordinate"));
+        }
+    }
+    config.validate()?;
     if inputs.len() > MAX_INPUTS {
         return Err(invalid("input capacity"));
     }
@@ -247,60 +278,57 @@ pub fn compute_cells(
     }
     eligible.retain(|(i, _, _, _)| groups[inputs[*i].site_id.as_str()] == 1);
     let mut cells = Vec::new();
-    for row in 0..config.grid.rows() {
-        for column in 0..config.grid.columns() {
-            let site = config.grid.cell_center(row, column)?;
-            let mut cell = NowcastCell {
-                value_si: None,
-                total_sigma_ln: None,
-                winning_input: None,
-                contributing_inputs: Vec::new(),
-                nearest_eligible_input_km: None,
-                oldest_data_age_nanos: None,
-                clipped: None,
-                extrapolated: true,
-                mmi: None,
-                mmi_total_sigma: None,
-            };
-            let mut all_clipping_known = true;
-            for &(index, amplitude, location, age) in &eligible {
-                let distance = great_circle_km(&site, &location);
-                cell.nearest_eligible_input_km = Some(
-                    cell.nearest_eligible_input_km
-                        .map_or(distance, |d| d.min(distance)),
-                );
-                if distance > config.radius_km {
-                    continue;
-                }
-                let value = amplitude * distance.max(1.0).powf(-config.decay_exponent);
-                if !value.is_finite() {
-                    return Err(invalid("nonfinite envelope"));
-                }
-                cell.contributing_inputs.push(index);
-                all_clipping_known &= inputs[index].motion.clipped == Some(false);
-                cell.oldest_data_age_nanos =
-                    Some(cell.oldest_data_age_nanos.map_or(age, |old| old.max(age)));
-                if cell.value_si.is_none_or(|old| value > old) {
-                    cell.value_si = Some(value);
-                    cell.winning_input = Some(index);
-                }
+    for site in points {
+        let mut cell = NowcastCell {
+            value_si: None,
+            total_sigma_ln: None,
+            winning_input: None,
+            contributing_inputs: Vec::new(),
+            nearest_eligible_input_km: None,
+            oldest_data_age_nanos: None,
+            clipped: None,
+            extrapolated: true,
+            mmi: None,
+            mmi_total_sigma: None,
+        };
+        let mut all_clipping_known = true;
+        for &(index, amplitude, location, age) in &eligible {
+            let distance = great_circle_km(site, &location);
+            cell.nearest_eligible_input_km = Some(
+                cell.nearest_eligible_input_km
+                    .map_or(distance, |d| d.min(distance)),
+            );
+            if distance > config.radius_km {
+                continue;
             }
-            cell.extrapolated = cell
-                .nearest_eligible_input_km
-                .is_none_or(|d| d > config.extrapolation_radius_km);
-            if !cell.contributing_inputs.is_empty() {
-                cell.clipped = all_clipping_known.then_some(false);
+            let value = amplitude * distance.max(1.0).powf(-config.decay_exponent);
+            if !value.is_finite() {
+                return Err(invalid("nonfinite envelope"));
             }
-            if let Some(value) = cell.value_si.filter(|v| *v > 0.0)
-                && include_mmi
-            {
-                cell.mmi = Some(match measure {
-                    MotionMeasure::Pga => mmi_from_pga(value * 100.0)?,
-                    MotionMeasure::Pgv => mmi_from_pgv(value * 100.0)?,
-                });
+            cell.contributing_inputs.push(index);
+            all_clipping_known &= inputs[index].motion.clipped == Some(false);
+            cell.oldest_data_age_nanos =
+                Some(cell.oldest_data_age_nanos.map_or(age, |old| old.max(age)));
+            if cell.value_si.is_none_or(|old| value > old) {
+                cell.value_si = Some(value);
+                cell.winning_input = Some(index);
             }
-            cells.push(cell);
         }
+        cell.extrapolated = cell
+            .nearest_eligible_input_km
+            .is_none_or(|d| d > config.extrapolation_radius_km);
+        if !cell.contributing_inputs.is_empty() {
+            cell.clipped = all_clipping_known.then_some(false);
+        }
+        if let Some(value) = cell.value_si.filter(|v| *v > 0.0)
+            && include_mmi
+        {
+            cell.mmi = Some(match measure {
+                MotionMeasure::Pga => mmi_from_pga(value * 100.0)?,
+                MotionMeasure::Pgv => mmi_from_pgv(value * 100.0)?,
+            });
+        }
+        cells.push(cell);
     }
     Ok(cells)
 }
@@ -463,6 +491,59 @@ mod tests {
             assert_eq!(cell.mmi.as_ref().unwrap().sigma, 0.66);
             assert!(cell.mmi_total_sigma.is_none());
         }
+    }
+
+    #[test]
+    fn nominal_points_match_native_cells_and_independent_meridian_attenuation() {
+        let cfg = config();
+        let inputs = [input(2.0)];
+        let centres = cfg.grid.cell_centers().unwrap();
+        assert_eq!(
+            compute_points(
+                &cfg,
+                MotionMeasure::Pga,
+                20_000_000,
+                &inputs,
+                true,
+                &centres
+            )
+            .unwrap(),
+            compute_cells(&cfg, MotionMeasure::Pga, 20_000_000, &inputs, true).unwrap()
+        );
+        let points = [
+            GeoPoint::new(35.01, -117.0, 0.0).unwrap(),
+            GeoPoint::new(35.0, -117.0, 0.0).unwrap(),
+        ];
+        let cells =
+            compute_points(&cfg, MotionMeasure::Pga, 20_000_000, &inputs, true, &points).unwrap();
+        let distance = 6371.0088 * (0.01_f64).to_radians();
+        assert!((cells[0].value_si.unwrap() - 2.0 * distance.powf(-1.2)).abs() < 2e-12);
+        assert_eq!(cells[1].value_si, Some(2.0));
+        assert_eq!(cells[1].contributing_inputs, vec![0]);
+        assert!(
+            compute_points(
+                &cfg,
+                MotionMeasure::Pga,
+                2_000_000_000,
+                &inputs,
+                true,
+                &points
+            )
+            .unwrap()
+            .iter()
+            .all(|c| c.value_si.is_none())
+        );
+        assert!(
+            compute_points(
+                &cfg,
+                MotionMeasure::Pga,
+                20_000_000,
+                &inputs,
+                true,
+                &vec![points[0]; MAX_CELLS as usize + 1]
+            )
+            .is_err()
+        );
     }
     #[test]
     fn zero_missing_expired_stale_clipped_unknown_and_ambiguous_sites_remain_distinct() {

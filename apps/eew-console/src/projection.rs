@@ -165,6 +165,7 @@ pub struct Projected {
     decision_views: Vec<DecisionProjection>,
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
+    site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
     hypocenter: Option<GeoPoint>,
     source_estimates: Vec<eew_products::source_v2::SourceRevisionV2>,
     source_magnitudes:
@@ -235,6 +236,7 @@ impl Projected {
                 .ledger
                 .push(HeldProduct::of(envelope, drawn, decode_failed));
         }
+        projected.bind_site_motion(envelopes);
         projected.finish()
     }
 
@@ -544,6 +546,28 @@ impl Projected {
                 }
                 self.sites.push(SiteProduct::of(envelope, site));
             }
+            EnvelopeKind::SiteImpact
+                if envelope.payload_schema_version == eew_products::site_motion::SCHEMA =>
+            {
+                let reference = decode!(eew_products::site_motion::NominalSiteMotion);
+                if reference.validate().is_err()
+                    || reference.product_id != envelope.product_id.as_str()
+                    || reference.revision != envelope.revision.get()
+                    || reference.evaluated_unix_nanos != envelope.effective_utc.unix_nanos()
+                    || envelope.expiry_utc.map(|t| t.unix_nanos())
+                        != reference
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.parent_expiry_unix_nanos)
+                            .filter(|t| *t > reference.evaluated_unix_nanos)
+                            .min()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.site_motion
+                    .push(StationProduct::of(envelope, reference));
+            }
             EnvelopeKind::SiteImpact => {
                 let impact = decode!(SiteImpactUnavailable);
                 if envelope.payload_schema_version != SITE_IMPACT_UNAVAILABLE_SCHEMA
@@ -569,6 +593,104 @@ impl Projected {
     }
 
     /// Orders the typed products and settles the map extent.
+    fn bind_site_motion(&mut self, envelopes: &[ProductEnvelope]) {
+        use eew_products::site_motion::PointResult;
+        use sha2::{Digest, Sha256};
+        let by_id: std::collections::BTreeMap<_, _> = envelopes
+            .iter()
+            .map(|e| (e.product_id.as_str(), e))
+            .collect();
+        let mut hashes = std::collections::BTreeMap::new();
+        for reference in std::mem::take(&mut self.site_motion) {
+            let p = &reference.payload;
+            let current_parent_ids: std::collections::BTreeSet<_> = envelopes
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.payload_schema_version.as_str(),
+                        eew_products::source_prediction::FIELD_SCHEMA
+                            | eew_products::source_intensity::FIELD_SCHEMA
+                            | eew_products::direct_motion::SCHEMA
+                    ) && e.lifecycle.is_current()
+                        && e.expiry_utc
+                            .is_none_or(|t| t.unix_nanos() > p.evaluated_unix_nanos)
+                })
+                .map(|e| e.product_id.as_str())
+                .collect();
+            let set_matches = p.parent_count == current_parent_ids.len()
+                && (p.state != eew_products::site_motion::ReferenceState::TracksEvaluated
+                    || p.tracks
+                        .iter()
+                        .map(|t| t.parent_product_id.as_str())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        == current_parent_ids);
+            let site_matches = self.sites.iter().any(|s| {
+                s.payload.site_id.as_str() == p.site_id
+                    && s.payload.revision.get() == p.site_revision
+                    && s.payload.horizontal_uncertainty_metres
+                        == p.horizontal_coordinate_uncertainty_metres
+                    && (s.payload.active
+                        || p.state == eew_products::site_motion::ReferenceState::SiteInactive)
+            });
+            let parents_match = p.tracks.iter().all(|t| {
+                let Some(e) = by_id.get(t.parent_product_id.as_str()) else {
+                    return false;
+                };
+                let hash = hashes
+                    .entry(t.parent_product_id.clone())
+                    .or_insert_with(|| {
+                        serde_json::to_vec(&e.payload)
+                            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+                            .unwrap_or_default()
+                    });
+                let computed = !matches!(t.result, PointResult::Unavailable { .. });
+                let original_measure =
+                    if t.parent_schema == eew_products::source_intensity::FIELD_SCHEMA {
+                        e.payload.pointer("/input_prediction/measure").cloned()
+                    } else if t.parent_schema == eew_products::direct_motion::SCHEMA {
+                        e.payload
+                            .get("measure")
+                            .map(|m| serde_json::json!({"measure":m}))
+                    } else {
+                        e.payload.get("measure").cloned()
+                    }
+                    .and_then(|v| {
+                        serde_json::from_value::<eew_products::source_prediction::Measure>(v).ok()
+                    });
+                e.revision.get() == t.parent_revision
+                    && e.payload_schema_version == t.parent_schema
+                    && *hash == t.parent_payload_sha256
+                    && original_measure == Some(t.measure)
+                    && e.expiry_utc.map(|v| v.unix_nanos()) == t.parent_expiry_unix_nanos
+                    && e.payload
+                        .get("configuration_sha256")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(t.parent_configuration_sha256.as_str())
+                    && (!computed
+                        || (e.lifecycle.is_current()
+                            && e.effective_utc.unix_nanos() <= p.evaluated_unix_nanos
+                            && self.ledger.iter().any(|l| {
+                                l.product_id == e.product_id && l.drawn && !l.decode_failed
+                            })))
+            });
+            if site_matches && parents_match && set_matches {
+                self.site_motion.push(reference);
+            } else {
+                self.undecodable.push(EnvelopeKind::SiteImpact);
+                if let Some(row) = self
+                    .ledger
+                    .iter_mut()
+                    .find(|l| l.product_id == reference.product_id)
+                {
+                    row.drawn = false;
+                    row.decode_failed = true;
+                }
+            }
+        }
+        self.site_motion
+            .sort_by(|a, b| a.product_id.cmp(&b.product_id));
+    }
+
     fn finish(mut self) -> Self {
         self.station_mmi
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
@@ -893,6 +1015,20 @@ impl Projected {
     #[must_use]
     pub fn site_impacts(&self) -> &[SiteProduct<SiteImpactUnavailable>] {
         &self.site_impacts
+    }
+
+    #[must_use]
+    pub fn site_motion_for(
+        &self,
+        site_id: &OpaqueId,
+        revision: Revision,
+    ) -> Vec<&StationProduct<eew_products::site_motion::NominalSiteMotion>> {
+        self.site_motion
+            .iter()
+            .filter(|r| {
+                r.payload.site_id == site_id.as_str() && r.payload.site_revision == revision.get()
+            })
+            .collect()
     }
 
     /// Every impact statement for one site and exact registry revision.
@@ -1926,6 +2062,7 @@ mod tests {
         )?));
         let mut all = fields.to_vec();
         all.push(direct);
+        check_nominal_site_reader(&all, &site)?;
         let original = all.clone();
         let projected = Projected::from_envelopes(&all);
         let rows = site_fields::inspect(&projected, &site, Some(3.0), true);
@@ -2076,6 +2213,291 @@ mod tests {
             all, original,
             "inspection must not rewrite backend payloads"
         );
+        Ok(())
+    }
+
+    fn check_nominal_site_reader(
+        originals: &[ProductEnvelope],
+        site: &MonitoredSite,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::{
+            site_motion::{
+                self, LocationTreatment, MotionTrack, NominalSiteMotion, PointResult,
+                ReferenceState,
+            },
+            source_prediction::Measure,
+        };
+        use sha2::Digest;
+        let now = originals[0].effective_utc;
+        let expiry = ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+            now.unix_nanos() + 10_000_000_000,
+        )?);
+        let mut parents = originals.to_vec();
+        for e in &mut parents {
+            e.expiry_utc = Some(expiry);
+        }
+        let point = eew_products::geometry::GeoPoint::new(
+            site.latitude_degrees,
+            site.longitude_degrees,
+            0.0,
+        )?;
+        let mut tracks = Vec::new();
+        for e in &parents {
+            let (measure, units, basis, result, config) = match e.payload_schema_version.as_str() {
+                eew_products::source_prediction::FIELD_SCHEMA => {
+                    let f: eew_products::source_prediction::SourcePredictionField =
+                        serde_json::from_value(e.payload.clone())?;
+                    (
+                        f.measure,
+                        f.units.clone(),
+                        f.qualification.clone(),
+                        PointResult::SourceMotion {
+                            cell: eew_source::ground_motion::predict_point(
+                                &f.config, &f.source, &point, f.measure,
+                            )?,
+                        },
+                        f.configuration_sha256,
+                    )
+                }
+                eew_products::source_intensity::FIELD_SCHEMA => {
+                    let f: eew_products::source_intensity::SourceIntensityField =
+                        serde_json::from_value(e.payload.clone())?;
+                    let c = eew_source::ground_motion::predict_point(
+                        &f.input_prediction.config,
+                        &f.input_prediction.source,
+                        &point,
+                        f.input_prediction.measure,
+                    )?;
+                    (
+                        f.input_prediction.measure,
+                        "MMI".to_owned(),
+                        f.qualification.clone(),
+                        PointResult::SourceMmi {
+                            cell: eew_products::source_intensity::convert_point_cell(
+                                &f.input_prediction.source,
+                                f.input_prediction.measure,
+                                &c,
+                            )?,
+                        },
+                        f.configuration_sha256,
+                    )
+                }
+                eew_products::direct_motion::SCHEMA => {
+                    let f: eew_products::direct_motion::DirectMotionNowcast =
+                        serde_json::from_value(e.payload.clone())?;
+                    let mut cells = eew_products::direct_motion::compute_points(
+                        &f.config,
+                        f.measure,
+                        now.unix_nanos(),
+                        &f.inputs,
+                        f.include_mmi,
+                        &[point],
+                    )?;
+                    (
+                        match f.measure {
+                            eew_products::direct_motion::MotionMeasure::Pga => Measure::Pga,
+                            eew_products::direct_motion::MotionMeasure::Pgv => Measure::Pgv,
+                        },
+                        f.measure.units().to_owned(),
+                        f.qualification.clone(),
+                        PointResult::DirectMotion {
+                            cell: cells.remove(0),
+                        },
+                        f.configuration_sha256,
+                    )
+                }
+                _ => continue,
+            };
+            tracks.push(MotionTrack {
+                parent_product_id: e.product_id.as_str().to_owned(),
+                parent_revision: e.revision.get(),
+                parent_payload_sha256: format!(
+                    "{:x}",
+                    sha2::Sha256::digest(serde_json::to_vec(&e.payload)?)
+                ),
+                parent_schema: e.payload_schema_version.clone(),
+                parent_expiry_unix_nanos: Some(expiry.unix_nanos()),
+                measure,
+                units,
+                basis,
+                parent_configuration_sha256: config,
+                result,
+            });
+        }
+        let p = NominalSiteMotion {
+            schema_version: site_motion::SCHEMA.to_owned(),
+            product_id: "site-motion.fixture".to_owned(),
+            revision: 1,
+            site_id: site.site_id.as_str().to_owned(),
+            site_revision: site.revision.get(),
+            horizontal_coordinate_uncertainty_metres: site.horizontal_uncertainty_metres,
+            location_treatment: LocationTreatment::ConditionalNominalSurfaceOnly,
+            evaluated_replay_nanos: 0,
+            evaluated_unix_nanos: now.unix_nanos(),
+            state: ReferenceState::TracksEvaluated,
+            parent_count: tracks.len(),
+            tracks,
+            experimental: true,
+            warning_capability: false,
+            qualification: site_motion::QUALIFICATION.to_owned(),
+        };
+        p.validate()?;
+        let mut reference = envelope(
+            &p.product_id,
+            ProductKind::SiteImpact,
+            Lifecycle::Active,
+            serde_json::to_value(&p)?,
+        );
+        reference.payload_schema_version = site_motion::SCHEMA.to_owned();
+        reference.expiry_utc = Some(expiry);
+        let mut state = envelope(
+            "site-state.fixture",
+            ProductKind::MonitoredSiteState,
+            Lifecycle::Active,
+            serde_json::to_value(site)?,
+        );
+        state.payload_schema_version = MONITORED_SITE_STATE_SCHEMA.to_owned();
+        state.revision = site.revision;
+        parents.push(state);
+        parents.push(reference.clone());
+        let projected = Projected::from_envelopes(&parents);
+        assert_eq!(
+            projected
+                .site_motion_for(&site.site_id, site.revision)
+                .len(),
+            1
+        );
+        for (pointer, value) in [
+            ("/site_revision", serde_json::json!(99)),
+            (
+                "/tracks/0/parent_payload_sha256",
+                serde_json::json!("f".repeat(64)),
+            ),
+            (
+                "/tracks/0/parent_configuration_sha256",
+                serde_json::json!("f".repeat(64)),
+            ),
+            ("/tracks/0/units", serde_json::json!("g")),
+            ("/warning_capability", serde_json::json!(true)),
+        ] {
+            let mut bad = parents.clone();
+            *bad.last_mut()
+                .ok_or("reference")?
+                .payload
+                .pointer_mut(pointer)
+                .ok_or("pointer")? = value;
+            assert!(
+                Projected::from_envelopes(&bad)
+                    .site_motion_for(&site.site_id, site.revision)
+                    .is_empty(),
+                "{pointer}"
+            );
+        }
+        let mut withdrawn = parents.clone();
+        withdrawn[0].lifecycle = Lifecycle::Cancelled;
+        assert!(
+            Projected::from_envelopes(&withdrawn)
+                .site_motion_for(&site.site_id, site.revision)
+                .is_empty()
+        );
+        let mut extended = parents.clone();
+        let mut added = parents[0].clone();
+        added.product_id = id("new.current.source.child");
+        added.payload["product_id"] = serde_json::json!(added.product_id.as_str());
+        extended.push(added);
+        assert!(
+            Projected::from_envelopes(&extended)
+                .site_motion_for(&site.site_id, site.revision)
+                .is_empty(),
+            "a changed current input set requires a new backend reference"
+        );
+        let backend = crate::client::BackendView {
+            connection: crate::client::Connection::Compatible,
+            clock: Some(eew_protocol::ClockState {
+                state: eew_protocol::ClockRunState::Paused,
+                observed_at_utc: now,
+                data_time_utc: Some(now),
+                replay_position_ns: Some(0),
+                clock_uncertainty_ns: 0,
+                rate: eew_protocol::Rate::ORIGINAL,
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let render_text = |view: &crate::client::BackendView| {
+            let mut text = String::new();
+            let mut unavailable_count = 0;
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_min_size(egui::vec2(1800.0, 12000.0));
+                        crate::site_ui::nominal_site_motion(ui, &projected, site, view);
+                    });
+                });
+                if let Some(tree) = output.platform_output.accesskit_update {
+                    let labels = tree
+                        .nodes
+                        .iter()
+                        .flat_map(|(_, n)| [n.label(), n.value()])
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    unavailable_count = tree
+                        .nodes
+                        .iter()
+                        .filter(|(_, node)| {
+                            node.value() == Some("unavailable") && node.children().is_empty()
+                        })
+                        .count();
+                    text = labels.join(" ").to_lowercase();
+                }
+            }
+            (text, unavailable_count)
+        };
+        let (text, available_view_missing_values) = render_text(&backend);
+        assert_eq!(available_view_missing_values, 0);
+        for phrase in [
+            "backend point value",
+            "conditional source motion",
+            "conditional source mmi",
+            "direct observed-motion envelope",
+            "total uncertainty",
+            "unknown",
+            "parent payload sha-256",
+        ] {
+            assert!(text.contains(phrase), "{phrase}: {text}");
+        }
+        for (view, reason) in [
+            (
+                crate::client::BackendView {
+                    clock: None,
+                    ..backend.clone()
+                },
+                "reported replay clock unavailable",
+            ),
+            (
+                crate::client::BackendView {
+                    connection: crate::client::Connection::Connecting,
+                    ..backend.clone()
+                },
+                "backend snapshot not current",
+            ),
+            (
+                crate::client::BackendView {
+                    clock: Some(eew_protocol::ClockState {
+                        data_time_utc: Some(expiry),
+                        ..backend.clock.ok_or("clock")?
+                    }),
+                    ..backend.clone()
+                },
+                "reference product lease expired",
+            ),
+        ] {
+            let (text, unavailable_count) = render_text(&view);
+            assert!(text.contains(reason), "{reason}: {text}");
+            assert_eq!(unavailable_count, p.tracks.len(), "{text}");
+        }
         Ok(())
     }
     #[test]

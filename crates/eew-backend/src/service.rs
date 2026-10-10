@@ -492,6 +492,7 @@ impl BackendService {
                 crate::decision::DECISION_VIEW_SCHEMA.to_owned(),
                 eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned(),
                 eew_products::site::SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
+                eew_products::site_motion::SCHEMA.to_owned(),
             ],
             commands: vec![
                 CommandType::LoadBundledScenario,
@@ -697,9 +698,6 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, eew_protocol::ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        if batch.is_empty() {
-            return Ok(None);
-        }
         let previous_sequence = self.store.sequence();
         let mut changes = Vec::with_capacity(batch.len());
         for (operation, envelope) in batch {
@@ -711,6 +709,34 @@ impl BackendService {
                 // Already held, so nothing changed and nothing is sent. The
                 // store is the authority on whether a mutation happened.
                 eew_protocol::store::Applied::AlreadyPresent => {}
+            }
+        }
+        let ordinary_bytes = if !self.sites.is_empty() && self.clock().data_time_utc.is_some() {
+            changes.iter().try_fold(8192_usize, |sum, c| {
+                serde_json::to_vec(c)
+                    .map(|v| sum.saturating_add(v.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?
+        } else {
+            0
+        };
+        let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
+        let capacity = usize::try_from(self.limits.maximum_delta_changes)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(changes.len());
+        for (operation, envelope) in self.nominal_site_motion(
+            limit.saturating_sub(ordinary_bytes).min(limit / 4),
+            capacity,
+        )? {
+            if let eew_protocol::store::Applied::Recorded(_) =
+                self.store.apply(operation, envelope.clone())?
+            {
+                changes.push(Change {
+                    operation,
+                    product: envelope,
+                });
             }
         }
         if changes.is_empty() {
@@ -1151,6 +1177,27 @@ impl BackendService {
         self.lifecycle_view_stamp = None;
         self.decision_view_stamp = None;
         self.owner_view_context = None;
+        let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
+        let ordinary_bytes = self
+            .store
+            .products()
+            .into_iter()
+            .try_fold(8192_usize, |sum, e| {
+                serde_json::to_vec(e)
+                    .map(|v| sum.saturating_add(v.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?;
+        let capacity = usize::try_from(self.limits.maximum_snapshot_products)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(self.store.products().len());
+        for (operation, envelope) in self.nominal_site_motion(
+            limit.saturating_sub(ordinary_bytes).min(limit / 4),
+            capacity,
+        )? {
+            self.store.apply(operation, envelope)?;
+        }
         self.publish_lifecycle_view()?;
         Ok(())
     }
@@ -1163,6 +1210,27 @@ impl BackendService {
             products.extend(crate::site::site_product_envelopes(site, &self.producer)?);
         }
         Ok(products)
+    }
+
+    fn nominal_site_motion(
+        &self,
+        budget: usize,
+        capacity: usize,
+    ) -> Result<Vec<(Operation, eew_protocol::ProductEnvelope)>, BackendError> {
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(Vec::new());
+        };
+        if self.sites.len() > capacity {
+            return Ok(Vec::new());
+        }
+        crate::site::motion::products(
+            &self.store,
+            &self.sites.sites(),
+            &self.producer,
+            now,
+            self.position_ns,
+            budget,
+        )
     }
 
     fn replay_duration_ns(&self) -> u64 {
@@ -2331,6 +2399,151 @@ mod tests {
         assert_eq!(impact.len(), 1);
         assert_eq!(site_state[0].revision.get(), 2);
         assert_eq!(impact[0].revision.get(), 2);
+    }
+
+    #[test]
+    fn nominal_site_reference_revises_rewinds_reconnects_and_is_deleted_with_private_site() {
+        use eew_protocol::{BackendMode, Operation};
+        let mut service = service();
+        service.mode = BackendMode::ArchiveReplay;
+        service.archive_detections = crate::site::motion::tests::authored_parents()
+            .into_iter()
+            .map(|envelope| crate::scenario::ScheduledProduct {
+                at_ns: 2_000_000_000,
+                operation: Operation::Upsert,
+                envelope,
+            })
+            .collect();
+        service.seek_to(2_000_000_000).unwrap();
+        let created = service
+            .handle(&command(
+                "c.nominal.create",
+                CommandType::CreateMonitoredSite,
+                CommandArguments {
+                    create_monitored_site: Some(site_draft()),
+                    ..CommandArguments::default()
+                },
+            ))
+            .unwrap();
+        let site_id = created.result.artifact.unwrap().id;
+        assert_eq!(created.delta.unwrap().changes.len(), 3);
+        let reference_id = identity(&format!("site-motion/{site_id}")).unwrap();
+        let first = service.store.get(&reference_id).unwrap().clone();
+        assert_eq!(first.revision.get(), 1);
+        assert_eq!(first.payload["tracks"].as_array().unwrap().len(), 4);
+        let before = service.sequence();
+        assert!(service.publish(Vec::new()).unwrap().is_none());
+        assert_eq!(service.sequence(), before);
+        service.seek_to(10_000_000_000).unwrap();
+        assert_eq!(service.store.get(&reference_id).unwrap().revision.get(), 2);
+        service.seek_to(2_000_000_000).unwrap();
+        assert_eq!(
+            service.store.get(&reference_id).unwrap(),
+            &first,
+            "rebuild from original parents, no stale product cache"
+        );
+        let mut replacement = site_draft();
+        replacement.latitude_degrees = 34.5;
+        replacement.longitude_degrees = -117.5;
+        let mut edit = command(
+            "c.nominal.replace",
+            CommandType::ReplaceMonitoredSite,
+            CommandArguments {
+                replace_monitored_site: Some(ReplaceMonitoredSite {
+                    site_id: site_id.clone(),
+                    expected_revision: Revision::FIRST,
+                    replacement,
+                }),
+                ..CommandArguments::default()
+            },
+        );
+        edit.expected_stream_epoch = service.stream_epoch.clone();
+        assert_eq!(
+            service.handle(&edit).unwrap().result.status,
+            CommandStatus::Completed
+        );
+        let moved = service.store.get(&reference_id).unwrap();
+        assert_eq!(moved.revision.get(), 2);
+        assert_eq!(moved.payload["site_revision"], 2);
+        assert_ne!(moved.payload["tracks"], first.payload["tracks"]);
+        let snapshot = published_snapshot(service.snapshot());
+        let mut reconnect = ClientReducer::new(limits());
+        reconnect.apply_snapshot(&snapshot).unwrap();
+        let mut deletion = command(
+            "c.nominal.delete",
+            CommandType::DeleteMonitoredSite,
+            CommandArguments {
+                delete_monitored_site: Some(eew_protocol::DeleteMonitoredSite {
+                    site_id: site_id.clone(),
+                    expected_revision: Revision::new(2).unwrap(),
+                }),
+                ..CommandArguments::default()
+            },
+        );
+        deletion.expected_stream_epoch = service.stream_epoch.clone();
+        let deleted = service.handle(&deletion).unwrap();
+        assert!(deleted.snapshot.is_some());
+        assert!(service.store.get(&reference_id).is_none());
+        assert!(
+            !serde_json::to_string(&service.snapshot())
+                .unwrap()
+                .contains(site_id.as_str())
+        );
+    }
+
+    #[test]
+    fn nominal_site_message_pressure_does_not_block_original_scientific_publication() {
+        use eew_protocol::{BackendMode, Operation};
+        let mut service = service();
+        service.mode = BackendMode::ArchiveReplay;
+        service.position_ns = 2_000_000_000;
+        let site = service.sites.create(site_draft(), origin()).unwrap();
+        service
+            .publish(
+                crate::site::site_product_envelopes(&site, &producer())
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        let mut parent = crate::site::motion::tests::authored_parents().remove(0);
+        service.limits.maximum_delta_changes = 1;
+        let delta = service
+            .publish(vec![(Operation::Upsert, parent.clone())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.changes.len(), 1);
+        assert_eq!(delta.changes[0].product, parent);
+        let reference_id = identity(&format!("site-motion/{}", site.site_id)).unwrap();
+        assert_eq!(
+            service.store.get(&reference_id).unwrap().payload["state"],
+            "no_current_inputs"
+        );
+        service.limits.maximum_delta_changes = 1024;
+        let recovered = service.publish(Vec::new()).unwrap().unwrap();
+        assert_eq!(recovered.changes.len(), 1);
+        assert_eq!(
+            service.store.get(&reference_id).unwrap().payload["tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        parent.revision = Revision::new(2).unwrap();
+        parent.payload["revision"] = serde_json::json!(2);
+        parent.payload["source"]["revision"] = serde_json::json!(2);
+        parent.payload["source"]["supersedes_revision"] = serde_json::json!(1);
+        service.limits.maximum_message_bytes =
+            u64::try_from(serde_json::to_vec(&parent).unwrap().len() + 8192).unwrap();
+        let delta = service
+            .publish(vec![(Operation::Upsert, parent.clone())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.changes.len(), 1);
+        assert_eq!(service.store.get(&parent.product_id), Some(&parent));
+        assert!(
+            u64::try_from(serde_json::to_vec(&delta).unwrap().len()).unwrap()
+                <= service.limits.maximum_message_bytes
+        );
     }
 
     #[test]

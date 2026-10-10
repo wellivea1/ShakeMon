@@ -182,6 +182,17 @@ coordinate uncertainty is not propagated and authoritative site impact remains
 unavailable. Missing clocks, stale snapshots, inactive monitoring, future or
 expired products and stale contributing samples withhold numeric values.
 
+Historical replay also publishes backend motion references at each saved site's
+nominal surface coordinate, using the original source and station inputs through
+the same Rust operators. Source motion, component-aware source MMI and direct
+finite-window motion remain separate tracks. The Sites tab checks the site
+revision and original parent hashes, units and leases before displaying these
+point values. The compact reference payload omits exact site coordinates;
+coordinate radius, elevation, measured site response and total uncertainty are
+not propagated. These conditional development references do not qualify site
+impact or enable protective decisions. Edits, rewind, expiry and deletion rebuild
+or withhold them; input and message bounds can also withhold references.
+
 Historical-session schema 4 adds an optional `source_development` configuration.
 It fits available exact `P`/`S` onsets against StationXML receiver geometry, without
 using provider event grouping, source coordinates, quality scores or catalogue

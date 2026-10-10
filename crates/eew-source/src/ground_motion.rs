@@ -3,7 +3,7 @@
 //! Original 2008 version: no 2011 adjustment, model promotion or warning policy.
 use eew_products::ProductError;
 mod field;
-pub use field::predict_field;
+pub use field::{predict_field, predict_point};
 
 pub use eew_products::source_prediction::{
     COEFFICIENT_BITS_SHA256, COMPONENT, FaultStyle, Input, MODEL_ID, Measure, PERIODS, Prediction,

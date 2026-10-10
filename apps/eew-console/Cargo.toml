@@ -22,6 +22,7 @@ eew-domain.workspace = true
 eew-map-context.workspace = true
 eew-products.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 eew-protocol.workspace = true
 eew-backend.workspace = true
@@ -43,7 +44,6 @@ wgpu = { version = "27.0.1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-sha2.workspace = true
 eew-source.workspace = true
 eew-core.workspace = true
 tempfile.workspace = true

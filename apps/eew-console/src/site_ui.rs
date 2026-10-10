@@ -634,6 +634,7 @@ pub fn panel(
                 "Multiple impact statements exist for this revision; the console selected no value.",
             ),
         }
+        nominal_site_motion(ui, projected, &site.payload, backend);
         field_references(ui, projected, &site.payload, backend);
 
         ui.horizontal(|ui| {
@@ -954,6 +955,207 @@ fn heading(ui: &mut Ui, text: &str) {
             .font(FontId::new(11.0, FontFamily::Monospace))
             .color(paint(neutral::TEXT_PRIMARY)),
     );
+}
+
+pub(crate) fn nominal_site_motion(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use eew_products::site_motion::PointResult;
+    heading(ui, "Backend nominal-site motion references");
+    small(
+        ui,
+        "Computed at the saved nominal surface coordinate using original inputs. Source scenarios and direct observed-motion envelopes have separate bases. Coordinate radius, elevation and total uncertainty are not propagated; qualified site impact remains unavailable.",
+    );
+    let references = projected.site_motion_for(&site.site_id, site.revision);
+    if references.is_empty() {
+        exact_field(ui, "Availability", "no matching backend reference");
+    }
+    let now = backend
+        .clock
+        .as_ref()
+        .and_then(|c| c.data_time_utc)
+        .map(|t| t.unix_nanos());
+    for reference in references {
+        let p = &reference.payload;
+        exact_field(
+            ui,
+            "Reference revision",
+            &reference.revision.get().to_string(),
+        );
+        exact_field(ui, "Reference state", &format!("{:?}", p.state));
+        exact_field(ui, "Evaluation UTC ns", &p.evaluated_unix_nanos.to_string());
+        exact_field(ui, "Original parent count", &p.parent_count.to_string());
+        let reference_expiry = p
+            .tracks
+            .iter()
+            .filter_map(|t| t.parent_expiry_unix_nanos)
+            .filter(|t| *t > p.evaluated_unix_nanos)
+            .min();
+        for track in &p.tracks {
+            let mut reason = if !backend.connection.is_current() {
+                Some("backend snapshot not current".to_owned())
+            } else if !site.active {
+                Some("site monitoring inactive".to_owned())
+            } else if now.is_none() {
+                Some("reported replay clock unavailable".to_owned())
+            } else if now.is_some_and(|t| t < p.evaluated_unix_nanos) {
+                Some("reference is ahead of replay clock".to_owned())
+            } else if reference_expiry
+                .zip(now)
+                .is_some_and(|(expiry, t)| t >= expiry)
+            {
+                Some("reference product lease expired".to_owned())
+            } else if track
+                .parent_expiry_unix_nanos
+                .is_none_or(|expiry| now.is_some_and(|t| t >= expiry))
+            {
+                Some("original parent lease unavailable or expired".to_owned())
+            } else {
+                None
+            };
+            let (kind, value) = match &track.result {
+                PointResult::SourceMotion { cell } => {
+                    if let Some(r) = cell.unavailable_reason {
+                        reason.get_or_insert_with(|| format!("source point unavailable: {r:?}"));
+                    }
+                    if let Some(v) = &cell.prediction {
+                        exact_field(
+                            ui,
+                            "BA08 model aleatory ln sigma",
+                            &format!("{:.3}", v.model_aleatory_sigma_ln),
+                        );
+                    }
+                    (
+                        "Conditional source motion",
+                        cell.prediction.as_ref().map(|v| v.median_si),
+                    )
+                }
+                PointResult::SourceMmi { cell } => {
+                    if let Some(r) = cell.unavailable_reason {
+                        reason.get_or_insert_with(|| format!("MMI point unavailable: {r:?}"));
+                    }
+                    if let Some(c) = &cell.component_conversion {
+                        exact_field(
+                            ui,
+                            "Component conversion ln sigma",
+                            &format!("{:.3}", c.conversion_sigma_ln),
+                        );
+                    }
+                    if let Some(e) = &cell.estimate {
+                        exact_field(ui, "GMICE scatter", &format!("{:.2} MMI", e.sigma));
+                    }
+                    (
+                        "Conditional source MMI",
+                        cell.estimate.as_ref().map(|v| v.value),
+                    )
+                }
+                PointResult::DirectMotion { cell } => {
+                    let elapsed = now
+                        .and_then(|t| t.checked_sub(p.evaluated_unix_nanos))
+                        .filter(|t| *t >= 0);
+                    let age = cell
+                        .oldest_data_age_nanos
+                        .zip(elapsed)
+                        .and_then(|(a, b)| a.checked_add(b));
+                    let maximum_age = projected
+                        .direct_nowcasts()
+                        .iter()
+                        .find(|f| f.product_id.as_str() == track.parent_product_id)
+                        .map(|f| f.payload.config.maximum_data_age_nanos);
+                    if cell.value_si.is_some() && age.zip(maximum_age).is_none_or(|(a, m)| a >= m) {
+                        reason.get_or_insert_with(|| {
+                            "direct samples are stale or their age is unavailable".to_owned()
+                        });
+                    }
+                    if cell.value_si.is_none() {
+                        reason
+                            .get_or_insert_with(|| "no eligible direct-motion support".to_owned());
+                    }
+                    exact_field(
+                        ui,
+                        "Supporting inputs",
+                        &cell.contributing_inputs.len().to_string(),
+                    );
+                    exact_field(
+                        ui,
+                        "Oldest sample age",
+                        &age.map_or_else(
+                            || "unknown".to_owned(),
+                            |a| {
+                                format!(
+                                    "{}.{:03} s",
+                                    a / 1_000_000_000,
+                                    a % 1_000_000_000 / 1_000_000
+                                )
+                            },
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Extrapolated",
+                        if cell.extrapolated { "yes" } else { "no" },
+                    );
+                    exact_field(ui, "Clipping", &format!("{:?}", cell.clipped));
+                    ("Direct observed-motion envelope", cell.value_si)
+                }
+                PointResult::Unavailable { reason: r } => {
+                    reason.get_or_insert_with(|| format!("original parent unavailable: {r:?}"));
+                    ("Withheld original track", None)
+                }
+            };
+            heading(ui, &format!("{kind} · {:?}", track.measure));
+            exact_field(
+                ui,
+                "Availability",
+                reason
+                    .as_deref()
+                    .unwrap_or("conditional nominal-coordinate reference available"),
+            );
+            let displayed = if reason.is_some() {
+                "unavailable".to_owned()
+            } else {
+                value.map_or_else(
+                    || "unavailable".to_owned(),
+                    |v| {
+                        if track.units == "MMI" {
+                            format!("{v:.1} MMI")
+                        } else if v == 0.0 {
+                            format!("0 {} (supported zero)", track.units)
+                        } else {
+                            format!("{v:.2e} {}", track.units)
+                        }
+                    },
+                )
+            };
+            exact_field(ui, "Backend point value", &displayed);
+            exact_field(ui, "Total uncertainty", "unknown");
+            exact_field(
+                ui,
+                "Original parent",
+                &format!(
+                    "{} revision {}",
+                    track.parent_product_id, track.parent_revision
+                ),
+            );
+            exact_field(ui, "Parent payload SHA-256", &track.parent_payload_sha256);
+            exact_field(
+                ui,
+                "Parent configuration SHA-256",
+                &track.parent_configuration_sha256,
+            );
+            exact_field(
+                ui,
+                "Original lease UTC ns",
+                &track
+                    .parent_expiry_unix_nanos
+                    .map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
+            );
+            small(ui, &track.basis);
+        }
+    }
 }
 
 pub(crate) fn field_references(
