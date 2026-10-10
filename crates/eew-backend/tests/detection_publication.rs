@@ -322,6 +322,7 @@ fn write_session_with_epoch(
     });
 
     let descriptor = HistoricalSession {
+        station_motion_development: None,
         system_source_development: None,
         station_processing: None,
         source_development: None,
@@ -1074,6 +1075,126 @@ fn compensated_backend_consumes_retained_natural_contexts() -> Result<(), Box<dy
 }
 
 #[test]
+#[ignore = "requires four retained permitted contexts and local output directory; no acquisition"]
+fn station_motion_consumes_retained_natural_contexts() -> Result<(), Box<dyn Error>> {
+    use eew_products::ground_motion_v2::StationMotionObservation;
+    let cases: serde_json::Value = serde_json::from_slice(&fs::read(std::env::var(
+        "EEW_COMPENSATED_DEVELOPMENT_CASES",
+    )?)?)?;
+    let output = PathBuf::from(std::env::var("EEW_STATION_MOTION_DEVELOPMENT_RESULT")?);
+    fs::create_dir_all(&output)?;
+    let cases = cases.as_array().ok_or("cases array")?;
+    assert_eq!(cases.len(), 4);
+    let mut results = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().ok_or("context")?;
+        let mut verified = eew_backend::historical::verify_file_path(Path::new(
+            case["descriptor"].as_str().ok_or("descriptor")?,
+        ))?;
+        let mut descriptor = verified.descriptor().clone();
+        assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
+        descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        descriptor.station_motion_development =
+            Some(eew_backend::station_motion::HistoricalMotionConfig::default());
+        descriptor.source_development = None;
+        descriptor.system_source_development = None;
+        let _verified_motion = eew_backend::historical::verify(descriptor.clone())?;
+        let archive = eew_backend::read_session(&mut verified)?;
+        let mut backend = service()?;
+        let producer = backend.snapshot().products[0].producer.clone();
+        let mut frames = Vec::new();
+        let run = eew_backend::detection::run_with_frame_observer(
+            &producer,
+            ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+                descriptor.start_unix_nanos,
+            )?),
+            &descriptor,
+            &archive,
+            |frame| {
+                let canonical = frame.canonical();
+                let health = &frame
+                    .response_correction()
+                    .summary()
+                    .health_assessed_window
+                    .station_health;
+                frames.push(serde_json::json!({
+                "group":frame.component_window().summary().group,
+                "grid_start":frame.output_start_utc(),"grid_end":frame.output_end_exclusive_utc(),
+                "valid_from":frame.validity().and_then(|v|v.valid_from_output_sample_index),
+                "unit":frame.unit().map(|unit|unit.stationxml_symbol()),
+                "rate":frame.target_sample_rate_hz(),
+                "upstream_reset":frame.orientation().summary().upstream_reset_channels,
+                "amplitude_excluded":health.amplitude_recommendation==eew_core::HealthUseRecommendation::Exclude,
+                "core_delay_ns":frame.signal_group_delay_nanos(),
+                "instrument_delay_ns":frame.summary().instrument_residual_delay_nanos,
+                "input_grid_phase":frame.basis().map(|b|b.input_grid_phase_nanos),
+                "output_grid_phase":frame.basis().map(|b|b.output_grid_phase_nanos),
+                "timing_basis":frame.basis().map(|b|b.timing_precision_basis),
+                "timing_quantum_ns":frame.basis().map(|b|b.timing_quantum_nanos),
+                "input_basis":frame.basis().map(|basis|basis.inputs.iter().map(|input|serde_json::json!([
+                    input.canonical_source,input.metadata_epoch_sha256,input.response_sha256,input.direction_cosines_zne
+                ])).collect::<Vec<_>>()),
+                "vectors":canonical.map(|values|values.values().iter().map(|v|[
+                    format!("{:016x}",v.z_up.to_bits()),format!("{:016x}",v.north.to_bits()),format!("{:016x}",v.east.to_bits())
+                ]).collect::<Vec<_>>()),
+            }));
+            },
+        )?;
+        assert_eq!(run.summary().frames_consumed, case["frames"].as_u64());
+        assert_eq!(
+            run.summary().candidates,
+            case["candidates"].as_u64().ok_or("candidates")?
+        );
+        assert_eq!(run.summary().picks, case["picks"].as_u64().ok_or("picks")?);
+        let summary = run
+            .summary()
+            .station_motion
+            .as_ref()
+            .ok_or("motion summary")?;
+        assert!(summary.upstream_available);
+        assert_eq!(summary.frames_consumed, u64::try_from(frames.len())?);
+        assert!(summary.pga_available > 0 && summary.pgv_available > 0);
+        let products = run
+            .scheduled()
+            .iter()
+            .filter(|p| {
+                p.envelope.product_kind == ProductKind::StationGroundMotion
+                    && p.operation == eew_protocol::Operation::Upsert
+            })
+            .map(|product| {
+                let value: StationMotionObservation =
+                    serde_json::from_value(product.envelope.payload.clone())?;
+                value.validate()?;
+                assert_eq!(value.pga.sigma_ln, None);
+                assert_eq!(value.pgv.sigma_ln, None);
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        assert_eq!(products.len(), frames.len());
+        assert_eq!(
+            products.iter().filter(|p| p.pga.peaks.is_some()).count(),
+            usize::try_from(summary.pga_available)?
+        );
+        assert_eq!(
+            products.iter().filter(|p| p.pgv.peaks.is_some()).count(),
+            usize::try_from(summary.pgv_available)?
+        );
+        fs::write(
+            output.join(format!("{name}-reference.json")),
+            serde_json::to_vec(
+                &serde_json::json!({"context":name,"frames":frames,"products":products,"summary":summary}),
+            )?,
+        )?;
+        results.push(serde_json::json!({"context":name,"summary":summary}));
+    }
+    fs::write(
+        output.join("results.json"),
+        serde_json::to_vec_pretty(&results)?,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn system_sources_consume_actual_s_picks_with_no_reclassification_or_future_leak()
 -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("system-source-s")?;
@@ -1200,6 +1321,188 @@ fn system_sources_consume_actual_s_picks_with_no_reclassification_or_future_leak
             ))
             .all(|p| p.lifecycle == eew_protocol::Lifecycle::Expired)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn station_motion_publishes_without_sources_and_preserves_replay_expiry_and_provenance()
+-> Result<(), Box<dyn Error>> {
+    use eew_products::ground_motion_v2::{STATION_MOTION_SCHEMA, StationMotionObservation};
+    let scratch = Scratch::new("station-motion-independent")?;
+    let path = write_system_source_session(&scratch, false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.system_source_development = None;
+    descriptor.source_development = None;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig::default());
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    assert!(
+        backend
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == STATION_MOTION_SCHEMA)
+    );
+    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
+    assert_eq!(products_of_kind(&backend, ProductKind::EventHypothesis), 0);
+    let products = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(products.len(), 6);
+    assert!(products.iter().any(|p|p.payload["pga"]["peaks"].is_object() && p.payload["pgv"]["peaks"].is_object()));
+    for product in &products {
+        let value: StationMotionObservation = serde_json::from_value(product.payload.clone())?;
+        value.validate()?;
+        assert_eq!(product.producer.component, "eew-backend/station-motion");
+        assert_eq!(value.observation_id, product.product_id.as_str());
+        assert_eq!(value.available_at_utc, product.created_utc.utc());
+        assert_eq!(
+            product.expiry_utc.ok_or("expiry")?.unix_nanos() - product.created_utc.unix_nanos(),
+            30_000_000_000
+        );
+        assert_eq!(value.pga.sigma_ln, None);
+        assert_eq!(value.pgv.sigma_ln, None);
+        assert_eq!(value.source_clock_accuracy, "unknown");
+        if value.pga.peaks.is_some() {
+            assert_eq!(value.pga.conversion_delay_nanos, 320_000_000);
+            assert_eq!(value.pgv.conversion_delay_nanos, 0);
+            assert_eq!(value.inputs.len(), 3);
+            assert!(value.location.is_some());
+            assert!(value.pga.coefficient_bits_sha256.is_some());
+        }
+        assert!(product.payload["waveform_health"].is_object());
+        assert!(product.payload["orientation_summary"].is_object());
+    }
+    for client in ["motion.first", "motion.reconnected"] {
+        use eew_backend::{
+            ClientSession, DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame,
+        };
+        use eew_protocol::{ClientReducer, LogicalMessage};
+        let (server, mut stream) = tokio::io::duplex(1 << 20);
+        let hello = client_hello(
+            client,
+            products[0].producer.build.clone(),
+            ProtocolTimestamp::parse("2026-10-09T00:00:00Z")?,
+            1 << 20,
+        )?;
+        write_frame(
+            &mut stream,
+            &LogicalMessage::ClientHello(Box::new(hello)),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await?;
+        let connection = ClientSession::handshake(server, &mut backend).await?;
+        assert!(matches!(
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
+            LogicalMessage::ServerHello(_)
+        ));
+        let LogicalMessage::Snapshot(snapshot) =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+        else {
+            return Err("motion reconnect snapshot missing".into());
+        };
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        let received = reducer.current_of_kind(ProductKind::StationGroundMotion);
+        assert_eq!(received.len(), products.len());
+        for (actual, original) in received.iter().zip(&products) {
+            // Compare the exact declared JSON wire representation. Independent
+            // binary64 convolution checks cover the production numerical values.
+            let expected_wire: eew_protocol::ProductEnvelope =
+                serde_json::from_slice(&serde_json::to_vec(original)?)?;
+            assert_eq!(*actual, &expected_wire);
+            let value: StationMotionObservation = serde_json::from_value(actual.payload.clone())?;
+            value.validate()?;
+            assert_eq!(value.pga.sigma_ln, None);
+            assert_eq!(value.pgv.sigma_ln, None);
+        }
+        drop(connection);
+    }
+    let epoch = seek_to(&mut backend, &epoch, 8_000_000_000)?;
+    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    let repeated = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(products, repeated);
+    seek_to(&mut backend, &epoch, 120_000_000_000)?;
+    assert!(
+        backend
+            .store()
+            .products()
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+            .all(|p| !p.lifecycle.is_current())
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_motion_mode_capacity_or_work_keeps_the_previous_session() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("station-motion-refusal")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.system_source_development = None;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig::default());
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    open(&mut backend, &path)?;
+    let before = backend.snapshot();
+    for failure in 0..5 {
+        let mut invalid = descriptor.clone();
+        match failure {
+            0 => invalid.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V5.to_owned(),
+            1 => invalid.station_processing = None,
+            2 => {
+                invalid
+                    .station_motion_development
+                    .as_mut()
+                    .ok_or("motion")?
+                    .maximum_groups = 0
+            }
+            3 => {
+                invalid
+                    .station_motion_development
+                    .as_mut()
+                    .ok_or("motion")?
+                    .maximum_groups = 1
+            }
+            _ => {
+                invalid
+                    .station_motion_development
+                    .as_mut()
+                    .ok_or("motion")?
+                    .maximum_products = 1
+            }
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&invalid)?)?;
+        let epoch = backend.snapshot().stream_epoch.as_str().to_owned();
+        let outcome = backend.handle(&command_in(
+            &epoch,
+            &format!("motion-refuse.{failure}"),
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some(path.display().to_string()),
+                ..Default::default()
+            },
+        )?)?;
+        assert_ne!(outcome.result.status, CommandStatus::Completed);
+        let after = backend.snapshot();
+        assert_eq!(before.stream_epoch, after.stream_epoch);
+        assert_eq!(before.products, after.products);
+    }
     Ok(())
 }
 

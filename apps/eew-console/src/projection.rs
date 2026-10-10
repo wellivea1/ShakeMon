@@ -23,6 +23,7 @@ use eew_products::{
     geometry::GeoPoint,
     grid::Grid,
     ground_motion::{GroundMotionGrid, ProductKind, StationObservation},
+    ground_motion_v2::{STATION_MOTION_SCHEMA, StationMotionObservation},
     phase_pick::PhasePick,
     rupture::FaultPatch,
     site::{SITE_IMPACT_UNAVAILABLE_SCHEMA, SiteImpactUnavailable},
@@ -152,6 +153,7 @@ pub struct Projected {
     arrival_fields: Vec<ArrivalField>,
     motions: Vec<GroundMotionGrid>,
     stations: Vec<StationObservation>,
+    station_motion: Vec<StationProduct<StationMotionObservation>>,
     detections: Vec<StationProduct<DetectionCandidate>>,
     picks: Vec<StationProduct<PhasePick>>,
     lifecycle_views: Vec<LifecycleProjection>,
@@ -258,6 +260,20 @@ impl Projected {
                 let motion = decode!(GroundMotionGrid);
                 self.grid.get_or_insert_with(|| motion.grid.clone());
                 self.motions.push(motion);
+            }
+            EnvelopeKind::StationGroundMotion
+                if envelope.payload_schema_version == STATION_MOTION_SCHEMA =>
+            {
+                let motion = decode!(StationMotionObservation);
+                if motion.validate().is_err()
+                    || motion.observation_id != envelope.product_id.as_str()
+                    || motion.available_at_utc != envelope.created_utc.utc()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.station_motion
+                    .push(StationProduct::of(envelope, motion));
             }
             EnvelopeKind::StationGroundMotion => {
                 self.stations.push(decode!(StationObservation));
@@ -460,6 +476,18 @@ impl Projected {
             .sort_by(|left, right| left.hypothesis_id.cmp(&right.hypothesis_id));
         self.stations
             .sort_by(|left, right| left.station_id.cmp(&right.station_id));
+        self.station_motion.sort_by(|left, right| {
+            (
+                &left.payload.station_id,
+                &left.payload.component_group,
+                &left.product_id,
+            )
+                .cmp(&(
+                    &right.payload.station_id,
+                    &right.payload.component_group,
+                    &right.product_id,
+                ))
+        });
         self.motions
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
         self.detections.sort_by(|left, right| {
@@ -649,6 +677,10 @@ impl Projected {
     #[must_use]
     pub fn stations(&self) -> &[StationObservation] {
         &self.stations
+    }
+    #[must_use]
+    pub fn station_motion(&self) -> &[StationProduct<StationMotionObservation>] {
+        &self.station_motion
     }
 
     /// Station detections and picks the map holds no geometry for.
@@ -1310,6 +1342,111 @@ mod tests {
             canonical_content: None,
             payload,
         }
+    }
+
+    #[test]
+    fn motion_v2_keeps_observed_zero_unknown_uncertainty_and_refuses_invalid_or_unknown_payloads() {
+        let mut item = envelope(
+            "motion.1",
+            ProductKind::StationGroundMotion,
+            Lifecycle::Active,
+            serde_json::Value::Null,
+        );
+        item.payload_schema_version =
+            eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned();
+        let now = item.created_utc.unix_nanos();
+        let native = serde_json::json!({"units":"m/s^2","peaks":{"z_up":0.0,"north":0.0,"east":0.0,"horizontal_vector":0.0,"three_component_vector":0.0},
+            "unavailable_reason":null,"valid_grid_start_utc":now-20_000_000,"valid_grid_end_exclusive_utc":now,"valid_sample_count":1,
+            "method":"native-canonical-absolute-and-vector-peaks/1","conversion_delay_nanos":0,"conversion_history_samples":1,
+            "coefficient_bits_sha256":null,"sigma_ln":null,"uncertainty_basis":null});
+        let converted = serde_json::json!({"units":"m/s","peaks":null,"unavailable_reason":"conversion_warmup",
+            "valid_grid_start_utc":null,"valid_grid_end_exclusive_utc":null,"valid_sample_count":0,
+            "method":"bounded-zero-dc-causal-fir-integration-50hz/1","conversion_delay_nanos":5_120_000_000_u64,"conversion_history_samples":513,
+            "coefficient_bits_sha256":"1e1efaa7e8d6aecee4316fc4ec46b4605d46d600c1adc081e1ac0afecd04c484","sigma_ln":null,"uncertainty_basis":null});
+        let inputs=["Z","N","E"].map(|component|serde_json::json!({"canonical_source":format!("test.{component}"),
+            "metadata_snapshot_sha256":"a".repeat(64),"metadata_epoch_sha256":"b".repeat(64),"response_sha256":"c".repeat(64),"resampled_values_sha256":"d".repeat(64)}));
+        item.payload = serde_json::json!({"schema_version":item.payload_schema_version,"observation_id":"motion.1","station_id":"test.station",
+            "component_group":"HH","location":null,"waveform_provider":"test","waveform_endpoint":"test",
+            "evidence_class":"synthetic_fault_injection","causality":"causal","session_start_utc":now,"available_at_utc":now,"input_unit":"M/S**2",
+            "pga":native,"pgv":converted,"inputs":inputs,"pipeline_identity":"test","pipeline_configuration_sha256":"e".repeat(64),
+            "sample_rate_hz":50,"passband_hz":[0.5,20.0],"core_signal_group_delay_nanos":0,"instrument_residual_delay_nanos":null,
+            "source_clock_accuracy":"unknown","quality":"unknown","amplitude_recommendation":"downweight","clipped":null,"conversion_reset":"initial",
+            "experimental":true,"warning_capability":false,"qualification":"Authored decoder fixture; no scientific qualification"});
+        let view = Projected::from_envelopes(&[item.clone()]);
+        assert_eq!(view.station_motion().len(), 1);
+        assert!(view.stations().is_empty());
+        assert_eq!(view.station_motion()[0].payload.pga.sigma_ln, None);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut readable = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1200.0, 800.0));
+                    crate::views::stations(ui, &view, 0.0);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                readable = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, node)| [node.label(), node.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        assert!(readable.contains("observed station pga / pgv"));
+        assert!(readable.contains("pga 0.000000e0 m/s^2"));
+        assert!(readable.contains("conversion_warmup"));
+        assert!(readable.contains("unknown calibrated uncertainty"));
+        assert_eq!(
+            view.station_motion()[0]
+                .payload
+                .pga
+                .peaks
+                .as_ref()
+                .expect("observed zero")
+                .z_up,
+            0.0
+        );
+        let mut bad = item.clone();
+        bad.payload["pga"]["peaks"]["north"] = serde_json::json!(-1.0);
+        assert!(
+            Projected::from_envelopes(&[bad])
+                .station_motion()
+                .is_empty()
+        );
+        let mut bad_identity = item.clone();
+        bad_identity.payload["inputs"][0]["response_sha256"] = serde_json::json!("missing");
+        assert!(
+            Projected::from_envelopes(&[bad_identity])
+                .station_motion()
+                .is_empty()
+        );
+        let mut duplicate = item.clone();
+        duplicate.payload["inputs"][1] = duplicate.payload["inputs"][0].clone();
+        assert!(
+            Projected::from_envelopes(&[duplicate])
+                .station_motion()
+                .is_empty()
+        );
+        let mut unknown = item.clone();
+        unknown.payload_schema_version = "eew.product.station-observation/99".to_owned();
+        assert!(
+            Projected::from_envelopes(&[unknown])
+                .station_motion()
+                .is_empty()
+        );
+        let mut expired = item;
+        expired.lifecycle = Lifecycle::Expired;
+        expired.status_reason = Some("modeled lease expired".to_owned());
+        let view = Projected::from_envelopes(&[expired]);
+        assert!(view.station_motion().is_empty());
+        assert_eq!(view.ledger[0].lifecycle, Lifecycle::Expired);
     }
 
     /// The same envelope with a chosen revision and producing component.

@@ -1,0 +1,481 @@
+//! Historical station motion publication independent of picks and source fitting.
+
+use std::collections::BTreeMap;
+
+use eew_core::{DetectorInputFrame, StationMotionObserver};
+use eew_domain::{ContentHash, UtcTimestamp};
+use eew_products::{
+    geometry::GeoPoint,
+    ground_motion_v2::{
+        MotionInput, MotionMeasurement, MotionPeaks, STATION_MOTION_SCHEMA,
+        StationMotionObservation,
+    },
+};
+use eew_protocol::{
+    Lifecycle, LineageKind, Operation, ProducerIdentity, ProductKind, ProtocolTimestamp, Revision,
+    Sha256Hex,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    BackendError, archive::ArchiveRead, historical::HistoricalSession, scenario::ScheduledProduct,
+};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HistoricalMotionConfig {
+    pub maximum_groups: usize,
+    pub maximum_products: usize,
+    pub expiry_nanos: i64,
+}
+
+impl Default for HistoricalMotionConfig {
+    fn default() -> Self {
+        Self {
+            maximum_groups: 128,
+            maximum_products: 20_000,
+            expiry_nanos: 30_000_000_000,
+        }
+    }
+}
+
+impl HistoricalMotionConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=2048).contains(&self.maximum_groups)
+            || !(1..=50_000).contains(&self.maximum_products)
+            || !(1_000_000_000..=600_000_000_000).contains(&self.expiry_nanos)
+        {
+            return Err("station motion requires bounded groups/products and expiry between 1 and 600 seconds".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MotionRunSummary {
+    pub enabled: bool,
+    pub upstream_available: bool,
+    pub unavailable_reason: Option<String>,
+    pub configuration_sha256: String,
+    pub frames_consumed: u64,
+    pub products: u64,
+    pub window_products: u64,
+    pub expiry_products: u64,
+    pub pga_available: u64,
+    pub pgv_available: u64,
+    pub native_measurements: u64,
+    pub converted_measurements: u64,
+    pub unavailable_measurements: u64,
+    pub conversion_resets: u64,
+    pub qualification: &'static str,
+}
+
+const QUALIFICATION: &str = "experimental causal finite-window 0.5–20 Hz station PGA/PGV; native and fixed-FIR converted values distinguished; modeled complete-record/frame-ready availability with zero modeled motion handoff/compute; calibrated uncertainty, source clock accuracy and broadband/strong-motion qualification unknown; no intensity, interpolation, warning or measured-latency claim";
+
+fn failed(reason: impl std::fmt::Display) -> BackendError {
+    BackendError::HistoricalSessionInvalid {
+        reason: format!("station motion: {reason}"),
+    }
+}
+
+fn configuration_hash(
+    config: &HistoricalMotionConfig,
+    pipeline: &str,
+) -> Result<ContentHash, BackendError> {
+    let mut hash = Sha256::new();
+    hash.update(b"eew-historical-station-motion-config/1\0");
+    hash.update(serde_json::to_vec(config).map_err(failed)?);
+    hash.update(pipeline.as_bytes());
+    hash.update(StationMotionObserver::kernel_identity().as_bytes());
+    Ok(ContentHash::from_bytes(hash.finalize().into()))
+}
+
+impl MotionRunSummary {
+    pub fn unavailable(
+        config: &HistoricalMotionConfig,
+        pipeline: &str,
+        reason: String,
+    ) -> Result<Self, BackendError> {
+        config.validate().map_err(failed)?;
+        Ok(Self {
+            enabled: true,
+            upstream_available: false,
+            unavailable_reason: Some(reason),
+            configuration_sha256: configuration_hash(config, pipeline)?.to_hex(),
+            frames_consumed: 0,
+            products: 0,
+            window_products: 0,
+            expiry_products: 0,
+            pga_available: 0,
+            pgv_available: 0,
+            native_measurements: 0,
+            converted_measurements: 0,
+            unavailable_measurements: 0,
+            conversion_resets: 0,
+            qualification: QUALIFICATION,
+        })
+    }
+}
+
+pub(crate) struct Publisher {
+    config: HistoricalMotionConfig,
+    producer: ProducerIdentity,
+    namespace: ContentHash,
+    observer: StationMotionObserver,
+    locations: BTreeMap<(String, ContentHash), GeoPoint>,
+    revisions: BTreeMap<String, u64>,
+    pending_expiry: BTreeMap<String, ScheduledProduct>,
+    session_start: UtcTimestamp,
+    evidence_class: String,
+    pipeline_sha256: String,
+    pub summary: MotionRunSummary,
+}
+
+impl Publisher {
+    pub fn new(
+        producer: &ProducerIdentity,
+        descriptor: &HistoricalSession,
+        archive: &ArchiveRead,
+        pipeline: &str,
+    ) -> Result<Option<Self>, BackendError> {
+        let Some(config) = descriptor.station_motion_development.as_ref() else {
+            return Ok(None);
+        };
+        config.validate().map_err(failed)?;
+        let config_hash = configuration_hash(config, pipeline)?;
+        let mut producer = producer.clone();
+        producer.component = "eew-backend/station-motion".to_owned();
+        producer.configuration_sha256 = Sha256Hex::parse(&config_hash.to_hex()).map_err(failed)?;
+        let mut namespace = Sha256::new();
+        namespace.update(b"eew-historical-station-motion-authority/1\0");
+        namespace.update(config_hash.as_bytes());
+        namespace.update(
+            serde_json::to_vec(&(
+                &descriptor.session_id,
+                &descriptor.provider,
+                &descriptor.endpoint,
+                descriptor.start_unix_nanos,
+            ))
+            .map_err(failed)?,
+        );
+        let mut locations = BTreeMap::new();
+        for record in archive.normalized() {
+            let epoch = record.metadata().epoch();
+            let point = GeoPoint::new(
+                epoch.latitude_degrees(),
+                epoch.longitude_degrees(),
+                (epoch.depth_meters() - epoch.elevation_meters()) / 1000.0,
+            )
+            .map_err(failed)?;
+            let _previous = locations.insert(
+                (
+                    record
+                        .admitted_miniseed()
+                        .source()
+                        .source()
+                        .canonical()
+                        .to_owned(),
+                    epoch.epoch_sha256(),
+                ),
+                point,
+            );
+        }
+        let mut summary = MotionRunSummary::unavailable(config, pipeline, "not run".to_owned())?;
+        summary.upstream_available = true;
+        summary.unavailable_reason = None;
+        Ok(Some(Self {
+            config: config.clone(),
+            producer,
+            namespace: ContentHash::from_bytes(namespace.finalize().into()),
+            observer: StationMotionObserver::new(config.maximum_groups).map_err(failed)?,
+            locations,
+            revisions: BTreeMap::new(),
+            pending_expiry: BTreeMap::new(),
+            session_start: UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos)
+                .map_err(failed)?,
+            evidence_class: descriptor.evidence_class.clone(),
+            pipeline_sha256: pipeline.to_owned(),
+            summary,
+        }))
+    }
+
+    pub fn observe(
+        &mut self,
+        frame: &DetectorInputFrame,
+    ) -> Result<Vec<ScheduledProduct>, BackendError> {
+        let available = frame.summary().processing_completed_at_utc;
+        let offset = available
+            .unix_nanos()
+            .checked_sub(self.session_start.unix_nanos())
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| failed("availability before session"))?;
+        let mut scheduled = self.expire_due(Some(offset))?;
+        if self.summary.products >= u64::try_from(self.config.maximum_products).map_err(failed)? {
+            return Err(failed(
+                "complete run exceeded the motion product limit; no prefix is adopted",
+            ));
+        }
+        let motion = self.observer.observe(frame).map_err(failed)?;
+        let group = &frame.component_window().summary().group;
+        let mut hash = Sha256::new();
+        hash.update(self.namespace.as_bytes());
+        hash.update(serde_json::to_vec(group).map_err(failed)?);
+        let id = format!(
+            "station-motion.{}",
+            ContentHash::from_bytes(hash.finalize().into()).to_hex()
+        );
+        let revision = self
+            .revisions
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| failed("revision exhausted"))?;
+        let available = frame.summary().processing_completed_at_utc;
+        let inputs = frame
+            .basis()
+            .map(|basis| {
+                basis
+                    .inputs
+                    .iter()
+                    .map(|input| MotionInput {
+                        canonical_source: input.canonical_source.clone(),
+                        metadata_snapshot_sha256: group.metadata_snapshot_sha256().to_hex(),
+                        metadata_epoch_sha256: input.metadata_epoch_sha256.to_hex(),
+                        response_sha256: input.response_sha256.to_hex(),
+                        resampled_values_sha256: input.input_resampled_value_sha256.to_hex(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let location = frame
+            .basis()
+            .and_then(|basis| basis.inputs.first())
+            .and_then(|input| {
+                self.locations
+                    .get(&(input.canonical_source.clone(), input.metadata_epoch_sha256))
+            })
+            .copied();
+        let health = &frame.response_correction().summary().health_assessed_window;
+        let clipped = if health.channels.iter().any(|channel| {
+            matches!(
+                channel.clipping,
+                eew_core::RepeatedRailAssessment::Detected { .. }
+            ) || channel.data_quality_flags.digitizer_clipping
+                == eew_core::DataQualityFlagState::Set
+        }) {
+            Some(true)
+        } else if health.channels.iter().all(|channel| {
+            matches!(
+                channel.clipping,
+                eew_core::RepeatedRailAssessment::NoRepeatedRun { .. }
+            ) && channel.data_quality_flags.digitizer_clipping
+                == eew_core::DataQualityFlagState::Clear
+        }) {
+            Some(false)
+        } else {
+            None
+        };
+        let value = StationMotionObservation {
+            schema_version: STATION_MOTION_SCHEMA.to_owned(),
+            observation_id: id.clone(),
+            station_id: format!(
+                "{}.{}.{}",
+                group.network(),
+                group.station(),
+                group.location()
+            ),
+            component_group: group.channel_family().to_owned(),
+            location,
+            waveform_provider: group.waveform_provider().to_string(),
+            waveform_endpoint: group.waveform_endpoint().to_string(),
+            evidence_class: self.evidence_class.clone(),
+            causality: eew_products::ground_motion::Causality::Causal,
+            session_start_utc: self.session_start,
+            available_at_utc: available,
+            input_unit: frame.unit().map(|unit| unit.stationxml_symbol().to_owned()),
+            pga: measurement(&motion.pga)?,
+            pgv: measurement(&motion.pgv)?,
+            inputs,
+            pipeline_identity: frame.summary().pipeline_identity.to_owned(),
+            pipeline_configuration_sha256: self.pipeline_sha256.clone(),
+            sample_rate_hz: 50,
+            passband_hz: [0.5, 20.0],
+            core_signal_group_delay_nanos: frame.signal_group_delay_nanos(),
+            instrument_residual_delay_nanos: frame.summary().instrument_residual_delay_nanos,
+            source_clock_accuracy: "unknown".to_owned(),
+            quality: enum_label(&health.station_health.level)?,
+            amplitude_recommendation: enum_label(&health.station_health.amplitude_recommendation)?,
+            clipped,
+            conversion_reset: motion.reset.as_ref().map(enum_label).transpose()?,
+            experimental: true,
+            warning_capability: false,
+            qualification: QUALIFICATION.to_owned(),
+        };
+        value.validate().map_err(failed)?;
+        let mut payload = serde_json::to_value(&value).map_err(failed)?;
+        payload["input_frame_summary"] = serde_json::to_value(frame.summary()).map_err(failed)?;
+        payload["orientation_summary"] =
+            serde_json::to_value(frame.orientation().summary()).map_err(failed)?;
+        payload["waveform_health"] = serde_json::to_value(health).map_err(failed)?;
+        payload["location_basis"] = serde_json::to_value(
+            frame
+                .basis()
+                .and_then(|basis| basis.inputs.first())
+                .map(|input| input.canonical_source.as_str()),
+        )
+        .map_err(failed)?;
+        payload["coefficient_digest_representation"] = serde_json::json!(
+            "ordered causal FIR lag coefficients; little-endian IEEE754 binary64 bits"
+        );
+        let created = ProtocolTimestamp::from_utc(available);
+        let mut lineage = vec![crate::scenario::lineage(
+            LineageKind::Model,
+            eew_core::STATION_MOTION_IDENTITY,
+        )?];
+        for input in &value.inputs {
+            let mut reference = crate::scenario::lineage(
+                LineageKind::ProviderObject,
+                &format!("{}:{}", input.canonical_source, input.metadata_epoch_sha256),
+            )?;
+            reference.sha256 =
+                Some(Sha256Hex::parse(&input.metadata_snapshot_sha256).map_err(failed)?);
+            lineage.push(reference);
+        }
+        let mut envelope = crate::scenario::envelope(
+            &self.producer,
+            created,
+            &id,
+            ProductKind::StationGroundMotion,
+            STATION_MOTION_SCHEMA,
+            Revision::new(revision).map_err(failed)?,
+            Lifecycle::Active,
+            lineage,
+            payload,
+        )?;
+        let expiry = available
+            .unix_nanos()
+            .checked_add(self.config.expiry_nanos)
+            .ok_or_else(|| failed("expiry overflow"))?;
+        envelope.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(expiry).map_err(failed)?,
+        ));
+        let offset = available
+            .unix_nanos()
+            .checked_sub(self.session_start.unix_nanos())
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| failed("availability before session"))?;
+        let _previous = self.revisions.insert(id, revision);
+        self.summary.frames_consumed += 1;
+        self.summary.products += 1;
+        self.summary.window_products += 1;
+        self.summary.conversion_resets += u64::from(motion.reset.is_some());
+        for metric in [&value.pga, &value.pgv] {
+            if metric.peaks.is_some() {
+                if metric.coefficient_bits_sha256.is_some() {
+                    self.summary.converted_measurements += 1;
+                } else {
+                    self.summary.native_measurements += 1;
+                }
+            } else {
+                self.summary.unavailable_measurements += 1;
+            }
+        }
+        self.summary.pga_available += u64::from(value.pga.peaks.is_some());
+        self.summary.pgv_available += u64::from(value.pgv.peaks.is_some());
+        let expiry_ns = offset
+            .checked_add(u64::try_from(self.config.expiry_nanos).map_err(failed)?)
+            .ok_or_else(|| failed("expiry offset overflow"))?;
+        let mut expired = envelope.clone();
+        expired.revision = expired
+            .revision
+            .next()
+            .ok_or_else(|| failed("expiry revision exhausted"))?;
+        expired.lifecycle = Lifecycle::Expired;
+        expired.created_utc = expired.expiry_utc.ok_or_else(|| failed("missing expiry"))?;
+        expired.effective_utc = expired.created_utc;
+        expired.status_reason =
+            Some("modeled station motion lease expired without a newer window".to_owned());
+        let _old = self.pending_expiry.insert(
+            expired.product_id.as_str().to_owned(),
+            ScheduledProduct {
+                at_ns: expiry_ns,
+                operation: Operation::Expire,
+                envelope: expired,
+            },
+        );
+        scheduled.push(ScheduledProduct {
+            at_ns: offset,
+            operation: Operation::Upsert,
+            envelope,
+        });
+        Ok(scheduled)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<ScheduledProduct>, BackendError> {
+        self.expire_due(None)
+    }
+
+    fn expire_due(&mut self, through: Option<u64>) -> Result<Vec<ScheduledProduct>, BackendError> {
+        let due = self
+            .pending_expiry
+            .iter()
+            .filter(|(_, event)| through.is_none_or(|time| event.at_ns <= time))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        if self.summary.products + u64::try_from(due.len()).map_err(failed)?
+            > u64::try_from(self.config.maximum_products).map_err(failed)?
+        {
+            return Err(failed("motion expiry exceeds complete-run product limit"));
+        }
+        let mut scheduled = Vec::new();
+        for id in due {
+            if let Some(event) = self.pending_expiry.remove(&id) {
+                let _old = self.revisions.insert(id, event.envelope.revision.get());
+                self.summary.products += 1;
+                self.summary.expiry_products += 1;
+                scheduled.push(event);
+            }
+        }
+        scheduled.sort_by_key(|event| event.at_ns);
+        Ok(scheduled)
+    }
+}
+
+fn enum_label(value: &impl Serialize) -> Result<String, BackendError> {
+    serde_json::to_value(value)
+        .map_err(failed)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| failed("enum label"))
+}
+
+fn measurement(value: &eew_core::WindowMotion) -> Result<MotionMeasurement, BackendError> {
+    Ok(MotionMeasurement {
+        units: match value.unit {
+            eew_core::PhysicalUnit::MetresPerSecondSquared => "m/s^2",
+            eew_core::PhysicalUnit::MetresPerSecond => "m/s",
+            eew_core::PhysicalUnit::Metres => "m",
+        }
+        .to_owned(),
+        peaks: value.peaks.as_ref().map(|peaks| MotionPeaks {
+            z_up: peaks.z_up,
+            north: peaks.north,
+            east: peaks.east,
+            horizontal_vector: peaks.horizontal_vector,
+            three_component_vector: peaks.three_component_vector,
+        }),
+        unavailable_reason: value.unavailable.as_ref().map(enum_label).transpose()?,
+        valid_grid_start_utc: value.valid_grid_start_utc,
+        valid_grid_end_exclusive_utc: value.valid_grid_end_exclusive_utc,
+        valid_sample_count: u64::try_from(value.valid_sample_count).map_err(failed)?,
+        method: value.method.to_owned(),
+        conversion_delay_nanos: value.conversion_delay_nanos,
+        conversion_history_samples: u64::try_from(value.conversion_history_samples)
+            .map_err(failed)?,
+        coefficient_bits_sha256: value.coefficient_bits_sha256.map(|hash| hash.to_hex()),
+        sigma_ln: None,
+        uncertainty_basis: None,
+    })
+}

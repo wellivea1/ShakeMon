@@ -121,6 +121,7 @@ pub fn write(directory: &Path) -> Result<WrittenSession, DemoError> {
     written.push(metadata_path);
 
     let descriptor = HistoricalSession {
+        station_motion_development: None,
         system_source_development: None,
         station_processing: None,
         source_development: None,

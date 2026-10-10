@@ -71,6 +71,8 @@ pub struct BarrierReasonCount {
 /// What one detection run found, without any sample values.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DetectionRunSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_motion: Option<crate::station_motion::MotionRunSummary>,
     pub schema_version: &'static str,
     /// Actual explicit input selection; absent on the unchanged legacy summary.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +136,7 @@ pub struct DetectionRunSummary {
 
 #[derive(Clone, Debug)]
 struct RunContext {
+    motion_summary: Option<crate::station_motion::MotionRunSummary>,
     station_processing: Option<crate::historical::HistoricalStationProcessing>,
     records_admitted: u64,
     records_refused: u64,
@@ -171,9 +174,14 @@ impl DetectionRun {
     /// A raw-only session, and what prevented its scientific path.
     #[must_use]
     fn unavailable(context: RunContext, reason: String) -> Self {
+        let mut motion_summary = context.motion_summary;
+        if let Some(summary) = motion_summary.as_mut() {
+            summary.unavailable_reason = Some(reason.clone());
+        }
         Self {
             scheduled: Vec::new(),
             summary: DetectionRunSummary {
+                station_motion: motion_summary,
                 schema_version: summary_schema(context.station_processing),
                 station_processing: context.station_processing,
                 frames_consumed: context.station_processing.map(|_| 0),
@@ -323,6 +331,18 @@ pub fn run(
     descriptor: &crate::historical::HistoricalSession,
     archive: &crate::archive::ArchiveRead,
 ) -> Result<DetectionRun, BackendError> {
+    run_with_frame_observer(producer, session_origin, descriptor, archive, |_frame| {})
+}
+
+/// Observes exact consumed physical frames for bounded local development
+/// reference checks. This publishes no sample values and changes no producer.
+pub fn run_with_frame_observer(
+    producer: &ProducerIdentity,
+    session_origin: ProtocolTimestamp,
+    descriptor: &crate::historical::HistoricalSession,
+    archive: &crate::archive::ArchiveRead,
+    mut observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
+) -> Result<DetectionRun, BackendError> {
     let records: Vec<Arc<NormalizedWaveformRecord>> = archive.normalized().to_vec();
     let records_admitted = u64::try_from(archive.records_read()).unwrap_or(u64::MAX);
     let records_refused = u64::try_from(archive.refused_count()).unwrap_or(u64::MAX);
@@ -330,8 +350,20 @@ pub fn run(
     let records_not_normalized = archive.records_not_normalized();
     let config = detector_input_config(descriptor.station_processing)?;
     let configuration_sha256 = hash_configuration(&config)?;
+    let motion_summary = descriptor
+        .station_motion_development
+        .as_ref()
+        .map(|motion| {
+            crate::station_motion::MotionRunSummary::unavailable(
+                motion,
+                &configuration_sha256,
+                "not run".to_owned(),
+            )
+        })
+        .transpose()?;
     let records_normalized = u64::try_from(records.len()).unwrap_or(u64::MAX);
     let mut context = RunContext {
+        motion_summary,
         station_processing: descriptor.station_processing,
         records_admitted,
         records_refused,
@@ -405,10 +437,20 @@ pub fn run(
     let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), build_detector)
         .map_err(station_failed)?;
     let mut scheduled = Vec::new();
+    let mut motion = crate::station_motion::Publisher::new(
+        producer,
+        descriptor,
+        archive,
+        &context.configuration_sha256,
+    )?;
     let mut candidates = 0_u64;
     let mut picks = 0_u64;
     let session_start_nanos = session_origin.utc().unix_nanos();
     for frame in result.frames() {
+        observe_frame(frame);
+        if let Some(publisher) = motion.as_mut() {
+            scheduled.extend(publisher.observe(frame)?);
+        }
         let created_utc = frame.summary().processing_completed_at_utc;
         let scheduled_at_ns = offset_ns(session_start_nanos, created_utc.unix_nanos());
         // Historical replay has no measured wall-runtime station latency. Its
@@ -453,6 +495,9 @@ pub fn run(
             });
         }
     }
+    if let Some(publisher) = motion.as_mut() {
+        scheduled.extend(publisher.finish()?);
+    }
     // Event-time order, so a replay releases them in the order they happened
     // rather than in the order the frames were processed.
     scheduled.sort_by_key(|product| product.at_ns);
@@ -474,6 +519,7 @@ pub fn run(
     Ok(DetectionRun {
         scheduled,
         summary: DetectionRunSummary {
+            station_motion: motion.map(|publisher| publisher.summary),
             schema_version: summary_schema(context.station_processing),
             station_processing: context.station_processing,
             frames_consumed: context

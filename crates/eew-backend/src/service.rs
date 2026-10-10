@@ -528,6 +528,17 @@ impl BackendService {
                 "eew.product.event-hypothesis/1".to_owned(),
             ]);
         }
+        if self.session.as_ref().is_some_and(|session| {
+            session
+                .verified
+                .descriptor()
+                .station_motion_development
+                .is_some()
+        }) {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned());
+        }
         capabilities
     }
 
@@ -1232,6 +1243,10 @@ impl BackendService {
         if system_source.summary.enabled {
             envelope.payload["system_source_development"] =
                 serde_json::to_value(&system_source.summary).map_err(|error| error.to_string())?;
+        }
+        if let Some(motion) = &detection.summary().station_motion {
+            envelope.payload["station_motion_development"] =
+                serde_json::to_value(motion).map_err(|error| error.to_string())?;
         }
 
         // The reviewed reference, when the session supplies one, goes out in

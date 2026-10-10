@@ -1149,13 +1149,18 @@ fn product_card(
 /// Every station observation, section 8.1's observation surface.
 pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     station_detection_history(ui, projected);
-    ui.add_space(rhythm::SECTION_GAP);
-    section(ui, "Ground-motion station observations");
+    station_motion_observations(ui, projected, clock_s);
     let stations = projected.stations();
     if stations.is_empty() {
-        note(ui, "No station reported in this run.");
+        if projected.station_motion().is_empty() {
+            ui.add_space(rhythm::SECTION_GAP);
+            section(ui, "Ground-motion station observations");
+            note(ui, "No station reported in this run.");
+        }
         return;
     }
+    ui.add_space(rhythm::SECTION_GAP);
+    section(ui, "Ground-motion station observations");
     note(
         ui,
         &format!(
@@ -1268,6 +1273,185 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
              No instrument produced them."
         },
     );
+}
+
+fn station_motion_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if projected.station_motion().is_empty() {
+        return;
+    }
+    section(ui, "Observed station PGA / PGV");
+    note(
+        ui,
+        "Experimental finite-window values in 0.5–20 Hz. Source independent; unknown calibrated uncertainty and source-clock accuracy. These station points are not an intensity field.",
+    );
+    for item in projected.station_motion() {
+        let motion = &item.payload;
+        egui::CollapsingHeader::new(format!(
+            "{} {} · PGA {} · PGV {}",
+            motion.station_id,
+            motion.component_group,
+            motion_value(&motion.pga),
+            motion_value(&motion.pgv)
+        ))
+        .id_salt(item.product_id.as_str())
+        .show(ui, |ui| {
+            field(ui, "Revision", &item.revision.get().to_string());
+            field(ui, "Producer", &item.producer);
+            field(ui, "Available UTC", &motion_utc(motion.available_at_utc));
+            field(
+                ui,
+                "Conversion history reset",
+                motion.conversion_reset.as_deref().unwrap_or("None"),
+            );
+            field(ui, "Provider", &motion.waveform_provider);
+            field(ui, "Endpoint", &motion.waveform_endpoint);
+            field(ui, "Evidence", &motion.evidence_class);
+            field(ui, "Quality", &motion.quality);
+            field(
+                ui,
+                "Amplitude recommendation",
+                &motion.amplitude_recommendation,
+            );
+            field(
+                ui,
+                "Clipping",
+                match motion.clipped {
+                    Some(true) => "Detected",
+                    Some(false) => "Not detected by declared assessment",
+                    None => "Unknown",
+                },
+            );
+            field(ui, "Clock accuracy", &motion.source_clock_accuracy);
+            if let Some(location) = motion.location {
+                field(
+                    ui,
+                    "Metadata position",
+                    &format!(
+                        "{:.5}, {:.5}",
+                        location.latitude_deg(),
+                        location.longitude_deg()
+                    ),
+                );
+            }
+            for (name, measurement) in [("PGA", &motion.pga), ("PGV", &motion.pgv)] {
+                ui.add_space(rhythm::CONTROL_GAP);
+                field(ui, name, &motion_value(measurement));
+                field(ui, "Processing", &measurement.method);
+                field(
+                    ui,
+                    "Uncertainty",
+                    &measurement.sigma_ln.map_or_else(
+                        || "Unknown".to_owned(),
+                        |sigma| format!("sigma ln {sigma:.4}"),
+                    ),
+                );
+                if let Some(peaks) = &measurement.peaks {
+                    field(
+                        ui,
+                        "Absolute Z / N / E",
+                        &format!(
+                            "{:.6e} / {:.6e} / {:.6e} {}",
+                            peaks.z_up, peaks.north, peaks.east, measurement.units
+                        ),
+                    );
+                    field(
+                        ui,
+                        "Horizontal vector peak",
+                        &format!("{:.6e} {}", peaks.horizontal_vector, measurement.units),
+                    );
+                    if let (Some(start), Some(end)) = (
+                        measurement.valid_grid_start_utc,
+                        measurement.valid_grid_end_exclusive_utc,
+                    ) {
+                        field(
+                            ui,
+                            "Valid computation-grid window",
+                            &format!("{} — {}", motion_utc(start), motion_utc(end)),
+                        );
+                        field(
+                            ui,
+                            "Grid data age",
+                            &format::age(motion_grid_age(motion.session_start_utc, end, clock_s)),
+                        );
+                    }
+                }
+                let delay = measurement.conversion_delay_nanos;
+                field(
+                    ui,
+                    "Conversion signal delay",
+                    &format!(
+                        "{}.{:03} s",
+                        delay / 1_000_000_000,
+                        (delay % 1_000_000_000) / 1_000_000
+                    ),
+                );
+                field(
+                    ui,
+                    "Required valid history",
+                    &format!("{} samples", measurement.conversion_history_samples),
+                );
+            }
+            field(
+                ui,
+                "Core signal delay",
+                &motion.core_signal_group_delay_nanos.map_or_else(
+                    || "Unknown".to_owned(),
+                    |delay| {
+                        format!(
+                            "{}.{:03} s",
+                            delay / 1_000_000_000,
+                            (delay % 1_000_000_000) / 1_000_000
+                        )
+                    },
+                ),
+            );
+            field(
+                ui,
+                "Instrument residual delay",
+                &motion
+                    .instrument_residual_delay_nanos
+                    .map_or_else(|| "Unknown".to_owned(), |nanos| format!("{nanos} ns")),
+            );
+            note(ui, &motion.qualification);
+        });
+    }
+}
+
+fn motion_value(value: &eew_products::ground_motion_v2::MotionMeasurement) -> String {
+    value.peaks.as_ref().map_or_else(
+        || {
+            value
+                .unavailable_reason
+                .clone()
+                .unwrap_or_else(|| "Unavailable".to_owned())
+        },
+        |peaks| {
+            format!(
+                "{:.6e} {} (three-component vector)",
+                peaks.three_component_vector, value.units
+            )
+        },
+    )
+}
+
+fn motion_utc(value: eew_domain::UtcTimestamp) -> String {
+    eew_protocol::ProtocolTimestamp::from_utc(value)
+        .render()
+        .unwrap_or_else(|_| "Unavailable UTC".to_owned())
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "display-only difference of validated UTC times; authoritative nanoseconds stay in the product"
+)]
+fn motion_grid_age(
+    origin: eew_domain::UtcTimestamp,
+    end: eew_domain::UtcTimestamp,
+    clock_s: f64,
+) -> f64 {
+    let offset =
+        (i128::from(end.unix_nanos()) - 20_000_000 - i128::from(origin.unix_nanos())) as f64 / 1e9;
+    (clock_s - offset).max(0.0)
 }
 
 fn station_detection_history(ui: &mut Ui, projected: &Projected) {

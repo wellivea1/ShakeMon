@@ -1281,6 +1281,57 @@ fn complete_anchor_config(
     Ok(pipeline_config()?.with_response_correction_profile(profile))
 }
 
+#[test]
+fn station_motion_uses_actual_compensated_frames_without_picks_and_recovers_locally()
+-> Result<(), Box<dyn Error>> {
+    let metadata = complete_anchor_metadata("ODD01")?;
+    let waveform = source_waveform(4_000);
+    let records = records_for_plan(&metadata, "ODD01", &waveform, &[100; 40], "motion-a", 1)?;
+    let frames =
+        run_complete_anchor_watermark(&records, ResponseCorrectionProfile::CompensatedAnchorV5)?;
+    let mut observer = crate::StationMotionObserver::new(1)?;
+    let mut published = Vec::new();
+    for frame in &frames {
+        published.push(observer.observe(frame)?);
+    }
+    assert!(
+        published
+            .iter()
+            .any(|output| output.pga.peaks.is_some() && output.pgv.peaks.is_some())
+    );
+    let available = frames
+        .iter()
+        .filter(|frame| {
+            frame
+                .canonical()
+                .is_some_and(|samples| samples.validity().valid_sample_count > 0)
+        })
+        .collect::<Vec<_>>();
+    assert!(available.len() > 4);
+    let mut one = crate::StationMotionObserver::new(1)?;
+    let _first = one.observe(available[0])?;
+    let mut expected = one.clone();
+    assert!(matches!(
+        one.observe(available[0]),
+        Err(crate::StationMotionError::Backwards { .. })
+    ));
+    assert_eq!(one.observe(available[1])?, expected.observe(available[1])?);
+    let gap = one.observe(available[3])?;
+    let fresh = crate::StationMotionObserver::new(1)?.observe(available[3])?;
+    assert_eq!(gap.reset, Some(crate::MotionReset::Gap));
+    assert_eq!((gap.pga, gap.pgv), (fresh.pga, fresh.pgv));
+    let mut packetized = crate::StationMotionObserver::new(1)?;
+    let records = records_for_plan(&metadata, "ODD01", &waveform, &[1_000; 4], "motion-b", 1)?;
+    let alternate =
+        run_complete_anchor_watermark(&records, ResponseCorrectionProfile::CompensatedAnchorV5)?;
+    let alternate = alternate
+        .iter()
+        .map(|frame| packetized.observe(frame))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(published, alternate);
+    Ok(())
+}
+
 fn run_complete_anchor(
     records: &[Arc<NormalizedWaveformRecord>],
     profile: ResponseCorrectionProfile,

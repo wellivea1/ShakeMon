@@ -32,6 +32,7 @@ pub mod service;
 pub mod session;
 pub mod site;
 pub mod source;
+pub mod station_motion;
 pub mod waveform;
 
 use eew_protocol::{BackendPublicationError, IdentityError, JournalError, OpaqueId, StoreError};

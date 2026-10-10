@@ -180,6 +180,9 @@ pub enum HistoricalStreamRequirement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoricalSession {
+    /// Optional independent band-limited PGA/PGV, with explicit /5 processing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_motion_development: Option<crate::station_motion::HistoricalMotionConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_source_development: Option<crate::source::SystemSourceConfig>,
     /// Absent descriptors preserve the released legacy processing path.
@@ -552,6 +555,12 @@ pub enum SessionError {
         "system source configuration requires historical-session schema 6 and explicit compensated development processing"
     )]
     InvalidSystemSourceMode,
+    #[error(
+        "station motion requires historical-session schema 6 and explicit compensated development processing"
+    )]
+    InvalidMotionMode,
+    #[error("invalid historical station motion configuration: {reason}")]
+    InvalidMotionConfig { reason: String },
     #[error("invalid development source configuration: {reason}")]
     InvalidSourceConfig { reason: String },
     #[error("session schema {observed} is not supported")]
@@ -725,6 +734,17 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
         )
     {
         return Err(SessionError::StationProcessingRequiresSchema5);
+    }
+    if let Some(config) = &descriptor.station_motion_development {
+        if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || descriptor.station_processing
+                != Some(HistoricalStationProcessing::CompensatedAnchorV5Development)
+        {
+            return Err(SessionError::InvalidMotionMode);
+        }
+        config
+            .validate()
+            .map_err(|reason| SessionError::InvalidMotionConfig { reason })?;
     }
     if let Some(config) = &descriptor.system_source_development {
         if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
@@ -1048,6 +1068,7 @@ mod tests {
 
     fn session(files: Vec<FileReference>, channels: Vec<String>) -> HistoricalSession {
         HistoricalSession {
+            station_motion_development: None,
             system_source_development: None,
             station_processing: None,
             source_development: None,

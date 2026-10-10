@@ -48,6 +48,9 @@ excluded-sample accounting.
   and conditional P/S arrival products from external phase references. The Rust
   producer drives revisions, split/merge, withdrawal and modeled lease expiry;
   the console retains separate sources and shows unknown calibrated uncertainty.
+- Opt-in independent station PGA/PGV from admitted physical frames, with native
+  and explicit causal FIR conversion, finite valid windows, health, delay,
+  unknown uncertainty, revisioned lease expiry and client inspection.
 - Explicit finite development provider capture with original bytes, read-back,
   reconnect/resume, loss counters and unqualified receipt-clock reporting.
 - A separate bounded Rust local-decision lifecycle component with revisioned
@@ -184,8 +187,30 @@ External and system source configurations can coexist as separate tracks with
 distinct producer/identities and input provenance. The same bounded Rust fitter,
 lifecycle and publisher serve both. The console shows the track basis and phase
 assumptions; unknown calibrated coverage and conditional arrival limits remain.
-Omitting the new configuration preserves schemas 1–5 behavior. Independent
-observed station motion, magnitude and operational qualification remain open.
+Omitting the new configuration preserves schemas 1–5 behavior. Magnitude,
+regional calibration and operational qualification remain open.
+
+Schema 6 also accepts `station_motion_development: {}` with explicit compensated
+development station processing. It requires no picks or source configuration.
+The Rust observer reports absolute Z/N/E peaks and peaks of simultaneous
+horizontal/three-component vector norms over each finite valid window. These
+are 0.5–20 Hz development measurements, with no broadband/strong-motion-grade,
+intensity, interpolation or warning claim. Original units, metadata, health,
+available UTC, valid computation-grid interval and unknown source-clock accuracy
+remain visible. The released station-observation /1 reader remains unchanged;
+/2 distinguishes observed zero, unavailable measurement and unknown uncertainty.
+
+Native acceleration supplies PGA and native velocity supplies PGV. Fixed 50 Hz
+FIR conversion supplies the other measure: 33-tap differentiation adds 0.32 s
+of signal delay; 513-tap zero-DC integration adds 5.12 s. A converted value
+requires its full valid history; no unknown integration constant or zero
+prehistory is substituted for observations. Basis/phase changes, gaps, overlaps
+and unavailable/ineligible amplitude windows reset only the affected group.
+Original UTC is retained. Grid age and reported core/conversion/instrument delay
+remain separate; this replay models zero motion handoff/compute and supplies no
+measured latency. Maximum groups/products and lease expiry are bounded in the
+optional configuration; exhaustion refuses the complete session before adoption.
+Each station group has stable revisions and explicit renewal/expiry operations.
 
 For explicit lifecycle persistence, add `--lifecycle-root <private-new-directory>`
 to `eewd --serve`. The offline backend retains registration and acknowledgement

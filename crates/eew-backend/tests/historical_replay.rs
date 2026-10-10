@@ -107,6 +107,7 @@ fn write_session_with(
     });
 
     let descriptor = HistoricalSession {
+        station_motion_development: None,
         system_source_development: None,
         station_processing: None,
         source_development: None,

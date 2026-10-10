@@ -822,6 +822,7 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             "DSP",
             "Detection",
             "Association",
+            "Observed motion",
             "Products",
         ] {
             pipeline_stage(ui, stage, historical_stage_state(projected, stage));
@@ -956,7 +957,11 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             None => field(ui, "Grid", format::UNAVAILABLE),
         }
         field(ui, "Fault patches", &projected.patches().len().to_string());
-        field(ui, "Observations", &projected.stations().len().to_string());
+        field(
+            ui,
+            "Observations",
+            &(projected.stations().len() + projected.station_motion().len()).to_string(),
+        );
         match projected.hypocenter() {
             Some(source) => {
                 field(ui, "Hypocentre", &format::coordinate(source.latitude_deg()));
@@ -1068,6 +1073,9 @@ fn historical_stage_state(projected: &Projected, stage: &str) -> &'static str {
                 || session.get("system_source_development").is_some() =>
         {
             "Development; support required"
+        }
+        "Observed motion" if session.get("station_motion_development").is_some() => {
+            "Development; validity/health required"
         }
         "Products" => "Published",
         _ => "Unavailable",
