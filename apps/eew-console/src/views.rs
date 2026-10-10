@@ -274,6 +274,7 @@ pub fn products(
     ui.add_space(rhythm::SECTION_GAP);
     direct_nowcast_details(ui, projected);
     source_prediction_details(ui, projected);
+    source_intensity_details(ui, projected);
     station_product_details(ui, projected);
     ui.add_space(rhythm::SECTION_GAP);
     lifecycle_details(ui, projected);
@@ -1269,6 +1270,31 @@ fn source_prediction_details(ui: &mut Ui, projected: &Projected) {
                             ui.label(format!("cell {index}: point-projection distance km {:?}; unavailable {:?}; prediction {:?}; total uncertainty unknown",cell.point_surface_projection_distance_km,cell.unavailable_reason,cell.prediction));
                         }
                     });
+            });
+    }
+}
+
+fn source_intensity_details(ui: &mut Ui, projected: &Projected) {
+    if projected.source_intensities().is_empty() {
+        return;
+    }
+    section(ui, "Conditional source intensity");
+    for product in projected.source_intensities() {
+        let intensity = &product.payload;
+        let prediction = &intensity.input_prediction;
+        egui::CollapsingHeader::new(format!("MMI from {:?} · revision {}",prediction.measure,intensity.revision))
+            .id_salt(&intensity.product_id).show(ui,|ui| {
+                note(ui,&intensity.qualification);
+                field(ui,"Prediction parent / payload SHA-256",&format!("{}:{} / {}",prediction.product_id,prediction.revision,intensity.input_prediction_payload_sha256));
+                field(ui,"Component relation / GMICE",&format!("{} / {}",intensity.config.component_model_id,intensity.config.gmice_model_id));
+                field(ui,"Region / rupture-distance scenario",&format!("{:?} / {:?}",intensity.config.region,intensity.config.distance_basis));
+                field(ui,"Native grid",&format!("{}; {} rows × {} columns",prediction.config.grid.grid_id,prediction.config.grid.rows(),prediction.config.grid.columns()));
+                field(ui,"Source publication / expiry replay seconds",&format!("{} / {:?}",prediction.source.generated_time_s,prediction.source.expiry_time_s));
+                field(ui,"Configuration / component / GMICE coefficient SHA-256",&format!("{} / {} / {}",intensity.configuration_sha256,intensity.component_coefficient_bits_sha256,intensity.gmice_coefficient_bits_sha256));
+                field(ui,"Uncertainty","Input-model ln scatter, component ln scatter and GMICE MMI scatter are separate; correlation and total uncertainty unknown");
+                for (index,(cell,input)) in intensity.cells.iter().zip(&prediction.cells).enumerate() {
+                    ui.label(format!("cell {index}: point rupture km {:?}; MMI {:?}; component {:?}; input model ln sigma {:?}; unavailable {:?}",cell.point_hypocentral_rupture_distance_km,cell.estimate,cell.component_conversion,input.prediction.as_ref().map(|p|p.model_aleatory_sigma_ln),cell.unavailable_reason));
+                }
             });
     }
 }

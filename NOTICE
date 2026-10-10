@@ -100,3 +100,14 @@ bundled. Coefficient/reference conformance does not select an operational model,
 calibrate this platform, convert its ML to Mw, establish site properties, or
 authorize warning use. See https://pubs.usgs.gov/publication/70000554 and
 https://github.com/usgs/nshmp-haz/blob/35e140b8eb665e35d373dbd4a96d2204ce7f2592/LICENSE.md.
+
+USGS-authored ShakeMap commit 24eb3ff3274a475f4189160a3eb37b90114770ed
+supplies the Boore-Kishida (2017) LargerGM50 PGA/PGV coefficient values and
+filtered component-conversion regression expectations under its public-domain
+and worldwide CC0-1.0 declaration. The narrow Rust and independent Python
+implementations use those values; no upstream runtime, dependent library,
+paper or natural record is bundled. The source-intensity fixture retains
+provenance. Conditional conversion conformance does not select regional models,
+calibrate total uncertainty or authorize warnings. See
+https://pubs.usgs.gov/publication/70191692 and
+https://github.com/mhearne-usgs/shakemap/blob/24eb3ff3274a475f4189160a3eb37b90114770ed/LICENSE.md.

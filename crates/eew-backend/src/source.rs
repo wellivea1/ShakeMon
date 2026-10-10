@@ -46,6 +46,9 @@ pub struct HistoricalSourceConfig {
     /// Opt-in named conditional reference model; native ML remains unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ground_motion: Option<eew_products::source_prediction::FieldConfig>,
+    /// Separate opt-in component-aware California GMICE consumer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity: Option<eew_products::source_intensity::FieldConfig>,
     pub fitting: SourceConfig,
     pub availability_delay_nanos: u64,
     pub observation_window_nanos: u64,
@@ -61,6 +64,16 @@ impl HistoricalSourceConfig {
             config.validate().map_err(|_| {
                 eew_source::SourceError::InvalidConfig("source prediction reference configuration")
             })?;
+        }
+        if let Some(config) = &self.intensity {
+            config.validate().map_err(|_| {
+                eew_source::SourceError::InvalidConfig("source intensity reference configuration")
+            })?;
+            if self.ground_motion.is_none() {
+                return Err(eew_source::SourceError::InvalidConfig(
+                    "source intensity requires prediction children",
+                ));
+            }
         }
         if self.fitting.maximum_observations > 64
             || self.availability_delay_nanos > 300_000_000_000
@@ -708,7 +721,12 @@ impl<'a> Run<'a> {
             envelope,
         };
         let predictions = if let Some(config) = &self.config.ground_motion {
-            prediction::children(&source_product, config, &source)?
+            prediction::children(
+                &source_product,
+                config,
+                &source,
+                self.config.intensity.as_ref(),
+            )?
         } else {
             Vec::new()
         };
@@ -1287,6 +1305,7 @@ mod tests {
         let point = GeoPoint::new(35.0, -118.0, 10.0)?;
         let config = HistoricalSourceConfig {
             ground_motion: None,
+            intensity: None,
             fitting: SourceConfig {
                 model: eew_products::arrival::VelocityModel::new("authored", 6.0, 3.5, 0.1)?,
                 grid: eew_products::grid::Grid::new("authored", 34.0, 36.0, -119.0, -117.0, 5, 5)?,
@@ -1393,6 +1412,77 @@ mod tests {
             })
             .collect::<Result<_, BackendError>>()?;
         run.revise(vec![fit(&[0, 1, 2, 3, 4, 5, 6, 7])], 1_000_000_000)?;
+        // Authored full Mw exercises the actual child publisher; the normal
+        // historical run keeps its unavailable/native magnitude unchanged.
+        let mut authored = run
+            .output
+            .scheduled
+            .iter()
+            .find(|p| p.envelope.payload_schema_version == SourceRevisionV2::SCHEMA)
+            .ok_or("source parent")?
+            .clone();
+        let mut authored_source: SourceRevisionV2 =
+            serde_json::from_value(authored.envelope.payload.clone())?;
+        authored_source.magnitude = MagnitudeEstimate::ProvisionalUncalibrated {
+            value: 6.0,
+            scale: "Mw".to_owned(),
+            uncertainty: None,
+        };
+        authored_source.qualification =
+            "authored Mw publisher test; no natural inference".to_owned();
+        authored.envelope.payload = serde_json::to_value(&authored_source)?;
+        let prediction_config: eew_products::source_prediction::FieldConfig =
+            serde_json::from_value(serde_json::json!({
+                "model_id": eew_products::source_prediction::MODEL_ID,"grid": config.fitting.grid,
+                "region": "western_north_america_active_shallow_crust","fault_style": "unspecified",
+                "distance_basis": "point_surface_projection_scenario","reference_site": {"vs30_mps":760.0,"label":"authored uniform rock"},"selected_sa_periods_s":[]
+            }))?;
+        let intensity_config = eew_products::source_intensity::FieldConfig {
+            component_model_id: eew_products::source_intensity::COMPONENT_MODEL_ID.to_owned(),
+            gmice_model_id: eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+            region: eew_products::source_intensity::Region::California,
+            distance_basis:
+                eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+        };
+        let children = prediction::children(
+            &authored,
+            &prediction_config,
+            &authored_source,
+            Some(&intensity_config),
+        )?;
+        assert_eq!(children.len(), 4);
+        for child in children.iter().filter(|p| {
+            p.envelope.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
+        }) {
+            let field: eew_products::source_intensity::SourceIntensityField =
+                serde_json::from_value(child.envelope.payload.clone())?;
+            field.validate()?;
+            assert!(
+                field
+                    .cells
+                    .iter()
+                    .all(|c| c.estimate.is_some() && c.total_sigma_mmi.is_none())
+            );
+            let original = children
+                .iter()
+                .find(|p| p.envelope.product_id.as_str() == field.input_prediction.product_id)
+                .ok_or("prediction child")?;
+            assert_eq!(
+                serde_json::to_value(&field.input_prediction)?,
+                original.envelope.payload
+            );
+            assert_eq!(
+                field.input_prediction_payload_sha256,
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&original.envelope.payload)?)
+                )
+            );
+            assert_eq!(child.at_ns, authored.at_ns);
+            assert_eq!(child.operation, authored.operation);
+            assert_eq!(child.envelope.created_utc, authored.envelope.created_utc);
+            assert_eq!(child.envelope.expiry_utc, authored.envelope.expiry_utc);
+        }
         let parent = run
             .active
             .values()

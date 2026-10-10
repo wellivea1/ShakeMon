@@ -259,4 +259,135 @@ mod tests {
         assert!(bad.validate().is_err());
         Ok(())
     }
+
+    #[test]
+    fn conditional_intensity_preserves_parent_scatter_basis_and_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::{
+            intensity,
+            source_intensity::{self, SourceIntensityField},
+        };
+        use sha2::{Digest, Sha256};
+        let bits: Vec<u8> = source_intensity::COMPONENT_COEFFICIENTS
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bits)),
+            source_intensity::COMPONENT_COEFFICIENT_BITS_SHA256
+        );
+        let config = source_intensity::FieldConfig {
+            component_model_id: source_intensity::COMPONENT_MODEL_ID.to_owned(),
+            gmice_model_id: intensity::WORDEN_BILINEAR_ID.to_owned(),
+            region: source_intensity::Region::California,
+            distance_basis: source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+        };
+        let (prediction_config, mut source) = fixture()?;
+        for measure in [Measure::Pga, Measure::Pgv] {
+            let prediction = predict_field(
+                &prediction_config,
+                &source,
+                &"a".repeat(64),
+                &"b".repeat(64),
+                measure,
+            )?;
+            let field = SourceIntensityField::from_prediction(
+                prediction.clone(),
+                "c".repeat(64),
+                "d".repeat(64),
+                config.clone(),
+            )?;
+            assert_eq!(field.input_prediction, prediction);
+            assert_eq!(field.revision, source.revision);
+            for cell in &field.cells {
+                assert!(cell.estimate.is_some());
+                assert!(cell.component_conversion.is_some());
+                assert_eq!(cell.total_sigma_mmi, None);
+                assert_eq!(cell.unavailable_reason, None);
+            }
+            let wire: SourceIntensityField = serde_json::from_slice(&serde_json::to_vec(&field)?)?;
+            wire.validate()?;
+            let mut bad = field.clone();
+            bad.cells[0].total_sigma_mmi = Some(0.66);
+            assert!(bad.validate().is_err());
+            let mut bad = field.clone();
+            if let Some(converted) = &mut bad.cells[0].component_conversion {
+                converted.conversion_sigma_ln = 0.0;
+            }
+            assert!(bad.validate().is_err());
+            let mut bad = field;
+            if let Some(estimate) = &mut bad.cells[0].estimate {
+                estimate.value += 0.5;
+            }
+            assert!(bad.validate().is_err());
+        }
+        for magnitude in [
+            MagnitudeEstimate::Unavailable,
+            MagnitudeEstimate::ProvisionalUncalibrated {
+                value: 6.0,
+                scale: "ML_hutton_boore1987_development".to_owned(),
+                uncertainty: None,
+            },
+        ] {
+            source.magnitude = magnitude;
+            let prediction = predict_field(
+                &prediction_config,
+                &source,
+                &"a".repeat(64),
+                &"b".repeat(64),
+                Measure::Pga,
+            )?;
+            let field = SourceIntensityField::from_prediction(
+                prediction,
+                "c".repeat(64),
+                "d".repeat(64),
+                config.clone(),
+            )?;
+            assert!(field.cells.iter().all(|c| c.estimate.is_none()
+                && c.component_conversion.is_none()
+                && c.unavailable_reason
+                    == Some(source_intensity::IntensityUnavailable::InputPrediction {
+                        reason: UnavailableReason::IncompatibleMagnitude
+                    })));
+        }
+        let (_, mut source) = fixture()?;
+        source.lifecycle = LifecycleState::Expired;
+        let prediction = predict_field(
+            &prediction_config,
+            &source,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            Measure::Pga,
+        )?;
+        let field = SourceIntensityField::from_prediction(
+            prediction,
+            "c".repeat(64),
+            "d".repeat(64),
+            config.clone(),
+        )?;
+        assert!(field.cells.iter().all(|c| c.estimate.is_none()
+            && c.unavailable_reason
+                == Some(source_intensity::IntensityUnavailable::InputPrediction {
+                    reason: UnavailableReason::SourceWithdrawn
+                })));
+        let (_, source) = fixture()?;
+        let prediction = predict_field(
+            &prediction_config,
+            &source,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            Measure::Sa { period_s: 1.0 },
+        )?;
+        assert!(
+            SourceIntensityField::from_prediction(
+                prediction,
+                "c".repeat(64),
+                "d".repeat(64),
+                config
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 }

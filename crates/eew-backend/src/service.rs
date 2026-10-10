@@ -542,6 +542,21 @@ impl BackendService {
                     .product_schema_versions
                     .push(eew_products::source_prediction::FIELD_SCHEMA.to_owned());
             }
+            if self.session.as_ref().is_some_and(|session| {
+                let descriptor = session.verified.descriptor();
+                descriptor
+                    .source_development
+                    .as_ref()
+                    .is_some_and(|c| c.intensity.is_some())
+                    || descriptor
+                        .system_source_development
+                        .as_ref()
+                        .is_some_and(|c| c.source.intensity.is_some())
+            }) {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::source_intensity::FIELD_SCHEMA.to_owned());
+            }
         }
         if self.session.as_ref().is_some_and(|session| {
             session

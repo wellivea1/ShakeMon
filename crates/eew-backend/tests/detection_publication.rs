@@ -389,6 +389,7 @@ fn write_system_source_session(
     descriptor.system_source_development = Some(SystemSourceConfig {
         source: HistoricalSourceConfig {
             ground_motion: None,
+            intensity: None,
             fitting: eew_source::SourceConfig {
                 model: VelocityModel::new("authored-system/1", 6.0, 3.5, 0.1)?,
                 grid: Grid::new("authored-system", 33.5, 34.5, -118.5, -117.5, 21, 21)?,
@@ -993,6 +994,7 @@ fn compensated_backend_consumes_retained_natural_contexts() -> Result<(), Box<dy
         descriptor.system_source_development = Some(eew_backend::source::SystemSourceConfig {
             source: eew_backend::source::HistoricalSourceConfig {
                 ground_motion: None,
+                intensity: None,
                 fitting: eew_source::SourceConfig {
                     model: eew_products::arrival::VelocityModel::new(
                         "unselected-natural-diagnostic/1",

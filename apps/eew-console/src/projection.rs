@@ -155,6 +155,7 @@ pub struct Projected {
     motions: Vec<GroundMotionGrid>,
     direct_nowcasts: Vec<StationProduct<eew_products::direct_motion::DirectMotionNowcast>>,
     source_predictions: Vec<StationProduct<eew_products::source_prediction::SourcePredictionField>>,
+    source_intensities: Vec<StationProduct<eew_products::source_intensity::SourceIntensityField>>,
     stations: Vec<StationObservation>,
     station_motion: Vec<StationProduct<StationMotionObservation>>,
     station_mmi: Vec<StationProduct<StationMmiObservation>>,
@@ -302,6 +303,32 @@ impl Projected {
                     return false;
                 }
                 self.source_predictions
+                    .push(StationProduct::of(envelope, field));
+            }
+            EnvelopeKind::GroundMotionGrid
+                if envelope.payload_schema_version
+                    == eew_products::source_intensity::FIELD_SCHEMA =>
+            {
+                let field = decode!(eew_products::source_intensity::SourceIntensityField);
+                let parent = &field.input_prediction;
+                let parent_id = format!("{}:{}", parent.product_id, parent.revision);
+                let parent_bound = envelope.lineage.iter().any(|r| {
+                    r.kind == eew_protocol::LineageKind::Product
+                        && r.id.as_str() == parent_id
+                        && r.sha256
+                            .as_ref()
+                            .is_some_and(|h| h.to_hex() == field.input_prediction_payload_sha256)
+                });
+                if field.validate().is_err()
+                    || field.product_id != envelope.product_id.as_str()
+                    || u64::from(field.revision) != envelope.revision.get()
+                    || field.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
+                    || !parent_bound
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.source_intensities
                     .push(StationProduct::of(envelope, field));
             }
             EnvelopeKind::GroundMotionGrid => {
@@ -560,6 +587,8 @@ impl Projected {
         self.direct_nowcasts
             .sort_by(|a, b| a.product_id.cmp(&b.product_id));
         self.source_predictions
+            .sort_by(|a, b| a.product_id.cmp(&b.product_id));
+        self.source_intensities
             .sort_by(|a, b| a.product_id.cmp(&b.product_id));
         self.station_motion.sort_by(|left, right| {
             (
@@ -895,6 +924,13 @@ impl Projected {
     #[must_use]
     pub fn motions(&self) -> Vec<&GroundMotionGrid> {
         self.motions.iter().collect()
+    }
+
+    #[must_use]
+    pub fn source_intensities(
+        &self,
+    ) -> &[StationProduct<eew_products::source_intensity::SourceIntensityField>] {
+        &self.source_intensities
     }
 
     /// The dominant ground-motion product, when one has arrived.
@@ -1550,6 +1586,7 @@ mod tests {
             ramp::Measure,
             raster::Command,
         };
+        use sha2::Digest;
         let config = FieldConfig {
             model_id: source_prediction::MODEL_ID.to_owned(),
             grid: Grid::new("native-prediction", 34.5, 35.5, -118.5, -117.5, 2, 2)?,
@@ -1592,6 +1629,7 @@ mod tests {
             qualification: "authored Mw scenario".to_owned(),
         };
         let mut fields = Vec::new();
+        let mut intensity_fields = Vec::new();
         for measure in config.measures() {
             let field = eew_source::ground_motion::predict_field(
                 &config,
@@ -1613,10 +1651,72 @@ mod tests {
                 id: id(&format!("{}:{}", source.product_id, source.revision)),
                 sha256: Some(Sha256Hex::parse(&"a".repeat(64))?),
             }];
+            if matches!(
+                measure,
+                source_prediction::Measure::Pga | source_prediction::Measure::Pgv
+            ) {
+                use eew_products::source_intensity;
+                let hash = format!(
+                    "{:x}",
+                    sha2::Sha256::digest(serde_json::to_vec(&item.payload)?)
+                );
+                let intensity = source_intensity::SourceIntensityField::from_prediction(
+                    field.clone(),
+                    hash.clone(),
+                    "c".repeat(64),
+                    source_intensity::FieldConfig {
+                        component_model_id: source_intensity::COMPONENT_MODEL_ID.to_owned(),
+                        gmice_model_id: eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+                        region: source_intensity::Region::California,
+                        distance_basis:
+                            source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+                    },
+                )?;
+                let mut child = envelope(
+                    &intensity.product_id,
+                    ProductKind::GroundMotionGrid,
+                    Lifecycle::Active,
+                    serde_json::to_value(&intensity)?,
+                );
+                child.payload_schema_version = source_intensity::FIELD_SCHEMA.to_owned();
+                child.producer.configuration_sha256 = Sha256Hex::parse(&"c".repeat(64))?;
+                child.lineage = vec![eew_protocol::LineageReference {
+                    kind: eew_protocol::LineageKind::Product,
+                    id: id(&format!("{}:{}", field.product_id, field.revision)),
+                    sha256: Some(Sha256Hex::parse(&hash)?),
+                }];
+                intensity_fields.push(child);
+            }
             fields.push(item);
         }
+        fields.extend(intensity_fields.iter().cloned());
         let projected = Projected::from_envelopes(&fields);
         assert_eq!(projected.source_predictions().len(), 5);
+        assert_eq!(projected.source_intensities().len(), 2);
+        assert!(projected.source_intensities().iter().all(|p| {
+            p.payload
+                .cells
+                .iter()
+                .all(|c| c.estimate.is_some() && c.total_sigma_mmi.is_none())
+        }));
+        for (pointer, value) in [
+            ("/cells/0/estimate/value", serde_json::json!(0.0)),
+            ("/cells/0/total_sigma_mmi", serde_json::json!(0.66)),
+            (
+                "/input_prediction_payload_sha256",
+                serde_json::json!("f".repeat(64)),
+            ),
+        ] {
+            let mut bad = intensity_fields[0].clone();
+            *bad.payload
+                .pointer_mut(pointer)
+                .ok_or("intensity pointer")? = value;
+            assert!(
+                Projected::from_envelopes(&[bad])
+                    .source_intensities()
+                    .is_empty()
+            );
+        }
         assert_eq!(projected.grid(), Some(&config.grid));
         assert!(projected.direct_nowcasts().is_empty());
         let viewport = Rect::new(0.0, 0.0, 640.0, 480.0);
@@ -1750,6 +1850,7 @@ mod tests {
         assert!(text.contains("total uncertainty unknown"));
         assert!(text.contains("reference scenario"));
         assert!(text.contains("not measured site response"));
+        assert!(text.contains("conditional source intensity"));
         Ok(())
     }
     #[test]

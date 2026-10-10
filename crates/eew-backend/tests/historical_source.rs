@@ -68,6 +68,7 @@ fn command(
 fn config() -> Result<HistoricalSourceConfig, Box<dyn Error>> {
     Ok(HistoricalSourceConfig {
         ground_motion: None,
+        intensity: None,
         fitting: SourceConfig {
             model: VelocityModel::new("authored-constant-reference/1", 6.0, 3.5, 0.1)?,
             grid: Grid::new("source-authored", 34.5, 35.5, -118.5, -117.5, 21, 21)?,
@@ -328,6 +329,17 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         },
         selected_sa_periods_s: vec![0.2, 1.0, 3.0],
     });
+    descriptor
+        .source_development
+        .as_mut()
+        .ok_or("source config")?
+        .intensity = Some(eew_products::source_intensity::FieldConfig {
+        component_model_id: eew_products::source_intensity::COMPONENT_MODEL_ID.to_owned(),
+        gmice_model_id: eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+        region: eew_products::source_intensity::Region::California,
+        distance_basis:
+            eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+    });
     fs::write(&path, serde_json::to_vec(&descriptor)?)?;
     let mut service = service()?;
     let opened = service.handle(&command(
@@ -372,6 +384,50 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         .map(|p| (*p).clone())
         .collect();
     assert_eq!(children.len(), 5);
+    let intensities: Vec<_> = products
+        .iter()
+        .filter(|p| {
+            p.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
+                && p.lifecycle.is_current()
+        })
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(intensities.len(), 2);
+    assert!(
+        service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|s| s == eew_products::source_intensity::FIELD_SCHEMA)
+    );
+    for child in &intensities {
+        let field: eew_products::source_intensity::SourceIntensityField =
+            serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        let original = children
+            .iter()
+            .find(|p| p.product_id.as_str() == field.input_prediction.product_id)
+            .ok_or("prediction parent")?;
+        assert_eq!(
+            serde_json::to_value(&field.input_prediction)?,
+            original.payload
+        );
+        assert_eq!(
+            field.input_prediction_payload_sha256,
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&original.payload)?)
+            )
+        );
+        assert_eq!(child.expiry_utc, original.expiry_utc);
+        assert_eq!(child.revision, original.revision);
+        assert!(
+            field
+                .cells
+                .iter()
+                .all(|c| c.estimate.is_none() && c.total_sigma_mmi.is_none())
+        );
+    }
     for child in &children {
         child.validate()?;
         let field: SourcePredictionField = serde_json::from_value(child.payload.clone())?;
@@ -393,6 +449,24 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         .store()
         .products()
         .iter()
+        .filter(|p| p.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA)
+    {
+        assert!(!child.lifecycle.is_current());
+        let field: eew_products::source_intensity::SourceIntensityField =
+            serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        assert!(field.cells.iter().all(|c| c.estimate.is_none()
+            && c.unavailable_reason
+                == Some(
+                    eew_products::source_intensity::IntensityUnavailable::InputPrediction {
+                        reason: UnavailableReason::SourceWithdrawn
+                    }
+                )));
+    }
+    for child in service
+        .store()
+        .products()
+        .iter()
         .filter(|p| p.payload_schema_version == FIELD_SCHEMA)
     {
         assert!(!child.lifecycle.is_current());
@@ -403,6 +477,17 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
             && c.unavailable_reason == Some(UnavailableReason::SourceWithdrawn)));
     }
     seek(&mut service, 9_000_000_000, "prediction-repeat")?;
+    let repeated_intensities: Vec<_> = service
+        .store()
+        .products()
+        .iter()
+        .filter(|p| {
+            p.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
+                && p.lifecycle.is_current()
+        })
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(intensities, repeated_intensities);
     let repeated: Vec<_> = service
         .store()
         .products()
