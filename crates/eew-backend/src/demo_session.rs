@@ -121,6 +121,7 @@ pub fn write(directory: &Path) -> Result<WrittenSession, DemoError> {
     written.push(metadata_path);
 
     let descriptor = HistoricalSession {
+        system_source_development: None,
         station_processing: None,
         source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),

@@ -107,6 +107,7 @@ fn write_session_with(
     });
 
     let descriptor = HistoricalSession {
+        system_source_development: None,
         station_processing: None,
         source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),

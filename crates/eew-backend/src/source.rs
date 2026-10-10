@@ -1,6 +1,7 @@
-//! Historical development source products from explicitly available references.
-//! This is modeled availability over retrospective STP files, not system picking
-//! or captured latency. Provider header grouping/geometry never enters the fit.
+//! Historical development source products from explicit references or system picks.
+//! Both retain their original evidence basis and availability clock. Provider
+//! header grouping/geometry never enters the fit; neither path qualifies warnings.
+mod system;
 use crate::{
     BackendError,
     archive::ArchiveRead,
@@ -33,6 +34,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
+pub use system::{IndeterminatePhasePolicy, SystemOnsetSummary, SystemSourceConfig, run_system};
 
 const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; retrospective external phase references with modeled availability; no system picking, H2, warning or captured-latency qualification";
 
@@ -67,6 +69,8 @@ impl HistoricalSourceConfig {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SourceRunSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_onsets: Option<SystemOnsetSummary>,
     pub enabled: bool,
     pub qualification: Option<String>,
     pub configuration_sha256: Option<String>,
@@ -143,6 +147,80 @@ struct Track {
     fit: LocatedHypothesis,
     created_s: f64,
 }
+
+#[derive(Clone, Copy)]
+enum SourceBasis {
+    ExternalReferences,
+    SystemOnsets { assume_indeterminate_p: bool },
+}
+
+impl SourceBasis {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ExternalReferences => "external_uncertain_phase_reference",
+            Self::SystemOnsets { .. } => "unselected_system_phase_pick",
+        }
+    }
+
+    const fn qualification(self) -> &'static str {
+        match self {
+            Self::ExternalReferences => QUALIFICATION,
+            Self::SystemOnsets {
+                assume_indeterminate_p: false,
+            } => {
+                "uncalibrated development constant-velocity fit from unselected system P/S assessments; indeterminate onsets excluded; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; modeled complete-record availability; no picking accuracy, H2, warning or captured-latency qualification"
+            }
+            Self::SystemOnsets {
+                assume_indeterminate_p: true,
+            } => {
+                "uncalibrated development constant-velocity fit from unselected system assessments; conditional P interpretation of indeterminate onsets, original assessments retained; S remains S; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; modeled complete-record availability; no picking accuracy, H2, warning or captured-latency qualification"
+            }
+        }
+    }
+}
+
+struct InputProvenance {
+    original_id: String,
+    lineage: Vec<eew_protocol::LineageReference>,
+    payload: serde_json::Value,
+}
+
+impl InputProvenance {
+    fn external(input: &HistoricalPhaseInput) -> Result<Self, BackendError> {
+        let ExternalPhaseSupport::Ready {
+            metadata_snapshot_sha256,
+            metadata_epoch_sha256,
+            ..
+        } = input.support
+        else {
+            return Err(error("assigned phase lost metadata support"));
+        };
+        Ok(Self {
+            original_id: input.observation.reference_id.to_hex(),
+            lineage: [
+                ("phase-file", input.raw_file_sha256),
+                ("stationxml", metadata_snapshot_sha256),
+                ("metadata-epoch", metadata_epoch_sha256),
+            ]
+            .into_iter()
+            .map(|(prefix, hash)| {
+                pinned_lineage(eew_protocol::LineageKind::ProviderObject, prefix, hash)
+            })
+            .collect::<Result<_, _>>()?,
+            payload: serde_json::json!({
+                "reference_id": input.observation.reference_id.to_hex(),
+                "source": input.observation.source.canonical(),
+                "provider": input.provider.as_ref(), "endpoint": input.endpoint.as_ref(),
+                "arrival_utc": input.observation.arrival_utc,
+                "phase": input.observation.detailed_phase,
+                "raw_file_sha256": input.raw_file_sha256,
+                "metadata_snapshot_sha256": metadata_snapshot_sha256,
+                "metadata_epoch_sha256": metadata_epoch_sha256,
+            }),
+        })
+    }
+}
+
 struct Run<'a> {
     config: &'a HistoricalSourceConfig,
     descriptor: &'a HistoricalSession,
@@ -153,7 +231,8 @@ struct Run<'a> {
     active: BTreeMap<u64, Track>,
     rays: BTreeMap<u64, Vec<eew_protocol::ProductEnvelope>>,
     observations: Vec<Observation>,
-    inputs: BTreeMap<String, &'a HistoricalPhaseInput>,
+    inputs: BTreeMap<String, InputProvenance>,
+    basis: SourceBasis,
     output: SourceRun,
 }
 
@@ -200,7 +279,47 @@ fn pinned_lineage(
     Ok(reference)
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(
+        config: &'a HistoricalSourceConfig,
+        descriptor: &'a HistoricalSession,
+        producer: &'a ProducerIdentity,
+        authority: ContentHash,
+        config_hash: ContentHash,
+        basis: SourceBasis,
+    ) -> Result<Self, BackendError> {
+        let evidence_class = match descriptor.evidence_class.as_str() {
+            "synthetic_fault_injection" => EvidenceClass::SyntheticFaultInjection,
+            _ => EvidenceClass::HistoricalScientificReplay,
+        };
+        Ok(Self {
+            config,
+            descriptor,
+            producer,
+            config_hash,
+            basis,
+            origin: UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos).map_err(error)?,
+            owner: EventLifecycleOwner::new(
+                authority,
+                config_hash,
+                evidence_class,
+                EventLifecycleLimits::new(128, 64, 16).map_err(error)?,
+            ),
+            active: BTreeMap::new(),
+            rays: BTreeMap::new(),
+            observations: Vec::new(),
+            inputs: BTreeMap::new(),
+            output: SourceRun {
+                scheduled: Vec::new(),
+                summary: SourceRunSummary {
+                    enabled: true,
+                    qualification: Some(basis.qualification().to_owned()),
+                    configuration_sha256: Some(config_hash.to_hex()),
+                    ..SourceRunSummary::default()
+                },
+            },
+        })
+    }
     fn clock(&self, at: u64) -> Result<ManualClock, BackendError> {
         Ok(ManualClock::new(
             ServerReceiptTimestamp::new(utc_at(self.origin, at)?),
@@ -276,54 +395,29 @@ impl Run<'_> {
             self.config_hash,
         )?];
         let mut provenance = Vec::new();
+        let mut assigned_ids = Vec::new();
         for observation_id in &fit.observation_ids {
             let input = self
                 .inputs
                 .get(observation_id)
                 .ok_or_else(|| error("missing original phase lineage"))?;
-            let ExternalPhaseSupport::Ready {
-                metadata_snapshot_sha256,
-                metadata_epoch_sha256,
-                ..
-            } = input.support
-            else {
-                return Err(error("assigned phase lost metadata support"));
-            };
-            for (prefix, hash) in [
-                ("phase-file", input.raw_file_sha256),
-                ("stationxml", metadata_snapshot_sha256),
-                ("metadata-epoch", metadata_epoch_sha256),
-            ] {
-                lineage.push(pinned_lineage(
-                    eew_protocol::LineageKind::ProviderObject,
-                    prefix,
-                    hash,
-                )?);
-            }
-            provenance.push(serde_json::json!({
-                "reference_id": observation_id,
-                "source": input.observation.source.canonical(),
-                "provider": input.provider.as_ref(), "endpoint": input.endpoint.as_ref(),
-                "arrival_utc": input.observation.arrival_utc,
-                "phase": input.observation.detailed_phase,
-                "raw_file_sha256": input.raw_file_sha256,
-                "metadata_snapshot_sha256": metadata_snapshot_sha256,
-                "metadata_epoch_sha256": metadata_epoch_sha256,
-            }));
+            lineage.extend(input.lineage.clone());
+            provenance.push(input.payload.clone());
+            assigned_ids.push(input.original_id.clone());
         }
         lineage.sort_by(|a, b| a.id.cmp(&b.id));
         lineage.dedup();
         let hypothesis_payload = serde_json::json!({
             "schema_version": "eew.product.event-hypothesis/1", "hypothesis_id": id,
             "created_time_s": created_s, "lifecycle": lifecycle, "revisions": [revision],
-            "assigned_pick_ids": fit.observation_ids,
-            "observation_basis": "external_uncertain_phase_reference",
+            "assigned_pick_ids": assigned_ids,
+            "observation_basis": self.basis.label(),
             "event_lifecycle": record, "input_provenance": provenance,
             "residual_seconds": fit.residual_seconds, "rms_seconds": fit.rms_seconds,
             "distinct_stations": fit.distinct_stations, "azimuthal_gap_degrees": fit.azimuthal_gap_degrees,
             "near_scope_boundary": fit.near_scope_boundary, "search_scale_km": fit.search_scale_km,
             "cancelled_reason": if record.state.is_terminal() { Some("withdrawn or expired under declared development lifecycle") } else { None },
-            "probability": null, "qualification": QUALIFICATION
+            "probability": null, "qualification": self.basis.qualification()
         });
         let mut hypothesis = crate::scenario::envelope(
             self.producer,
@@ -380,8 +474,8 @@ impl Run<'_> {
                 "development-consumed-config/1".to_owned(),
                 self.config_hash.to_hex(),
             )],
-            input_observation_ids: fit.observation_ids.clone(),
-            qualification: QUALIFICATION.to_owned(),
+            input_observation_ids: assigned_ids,
+            qualification: self.basis.qualification().to_owned(),
         };
         source.validate().map_err(error)?;
         let payload = serde_json::to_value(&source).map_err(error)?;
@@ -684,7 +778,6 @@ pub fn run(
         return Ok(SourceRun::default());
     };
     config.validate().map_err(error)?;
-    let origin = UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos).map_err(error)?;
     let config_hash = configuration_hash(config);
     let mut namespace = Sha256::new();
     namespace.update(b"eew-historical-source-authority/1\0");
@@ -712,36 +805,14 @@ pub fn run(
         }
     }
     let authority = ContentHash::from_bytes(namespace.finalize().into());
-    let evidence_class = match descriptor.evidence_class.as_str() {
-        "synthetic_fault_injection" => EvidenceClass::SyntheticFaultInjection,
-        _ => EvidenceClass::HistoricalScientificReplay,
-    };
-    let mut state = Run {
+    let mut state = Run::new(
         config,
         descriptor,
         producer,
+        authority,
         config_hash,
-        origin,
-        owner: EventLifecycleOwner::new(
-            authority,
-            config_hash,
-            evidence_class,
-            EventLifecycleLimits::new(128, 64, 16).map_err(error)?,
-        ),
-        active: BTreeMap::new(),
-        rays: BTreeMap::new(),
-        observations: Vec::new(),
-        inputs: BTreeMap::new(),
-        output: SourceRun {
-            scheduled: Vec::new(),
-            summary: SourceRunSummary {
-                enabled: true,
-                qualification: Some(QUALIFICATION.to_owned()),
-                configuration_sha256: Some(config_hash.to_hex()),
-                ..SourceRunSummary::default()
-            },
-        },
-    };
+        SourceBasis::ExternalReferences,
+    )?;
     let mut timeline: BTreeMap<u64, Vec<Observation>> = BTreeMap::new();
     for input in ordered {
         let ExternalPhaseSupport::Ready {
@@ -784,7 +855,9 @@ pub fn run(
             (sensor_depth_meters - elevation_meters) / 1000.0,
         )
         .map_err(error)?;
-        state.inputs.insert(id.clone(), input);
+        state
+            .inputs
+            .insert(id.clone(), InputProvenance::external(input)?);
         timeline.entry(at).or_default().push(Observation {
             id,
             station_id: format!(
@@ -797,10 +870,19 @@ pub fn run(
         });
         state.output.summary.admitted_observations += 1;
     }
+    execute_timeline(state, timeline, Instant::now())
+}
+
+fn execute_timeline(
+    mut state: Run<'_>,
+    timeline: BTreeMap<u64, Vec<Observation>>,
+    started: Instant,
+) -> Result<SourceRun, BackendError> {
+    let config = state.config;
+    let origin = state.origin;
     if timeline.len() > config.maximum_updates {
         return Err(error("historical update capacity exceeded"));
     }
-    let started = Instant::now();
     let mut out_of_scope = BTreeSet::new();
     for (at, mut observations) in timeline {
         if started.elapsed() > Duration::from_secs(60) {
@@ -834,8 +916,10 @@ pub fn run(
         state.revise(result.hypotheses, at)?;
         state.output.summary.updates += 1;
     }
-    let end = u64::try_from(descriptor.end_exclusive_unix_nanos - descriptor.start_unix_nanos)
-        .map_err(error)?;
+    let end = u64::try_from(
+        state.descriptor.end_exclusive_unix_nanos - state.descriptor.start_unix_nanos,
+    )
+    .map_err(error)?;
     state.expire_through(end)?;
     if started.elapsed() > Duration::from_secs(60) {
         return Err(error("historical source preparation deadline exceeded"));
@@ -875,6 +959,7 @@ mod tests {
         };
         let descriptor = HistoricalSession {
             schema_version: crate::historical::HISTORICAL_SESSION_SCHEMA_V4.to_owned(),
+            system_source_development: None,
             station_processing: None,
             source_development: Some(config.clone()),
             session_id: "authored.owner".to_owned(),
@@ -940,29 +1025,24 @@ mod tests {
             near_scope_boundary: false,
             search_scale_km: 1.0,
         };
-        let origin = event.origin_utc;
         let hash = configuration_hash(&config);
-        let mut run = Run {
-            config: &config,
-            descriptor: &descriptor,
-            producer: &producer,
-            config_hash: hash,
-            origin,
-            owner: EventLifecycleOwner::new(
-                hash,
-                hash,
-                EvidenceClass::SyntheticFaultInjection,
-                EventLifecycleLimits::new(128, 64, 16)?,
-            ),
-            active: BTreeMap::new(),
-            rays: BTreeMap::new(),
-            observations: Vec::new(),
-            inputs: inputs
-                .iter()
-                .map(|input| (input.observation.reference_id.to_hex(), input))
-                .collect(),
-            output: SourceRun::default(),
-        };
+        let mut run = Run::new(
+            &config,
+            &descriptor,
+            &producer,
+            hash,
+            hash,
+            SourceBasis::ExternalReferences,
+        )?;
+        run.inputs = inputs
+            .iter()
+            .map(|input| {
+                Ok((
+                    input.observation.reference_id.to_hex(),
+                    InputProvenance::external(input)?,
+                ))
+            })
+            .collect::<Result<_, BackendError>>()?;
         run.revise(vec![fit(&[0, 1, 2, 3, 4, 5, 6, 7])], 1_000_000_000)?;
         let parent = run
             .active

@@ -170,12 +170,30 @@ session before adoption. No source is inferred with fewer than four distinct
 supported stations. Regional calibration, natural multi-station accuracy,
 global fallback and qualified system detection remain open.
 
+Historical-session schema 6 additionally accepts `system_source_development`.
+Put the same fitting/retention/work configuration under its `source` field,
+with `availability_delay_nanos` set to zero, and explicitly select compensated
+development station processing. Its `indeterminate_phase` is `exclude` by default;
+`assume_p` permits conditional P interpretation while retaining the original
+indeterminate assessment. S assessments always remain S. Source availability
+follows the original pick publication clock and requires the earlier candidate
+and exact contributing metadata epochs. This consumer accepts the current
+immutable unselected station products; it establishes no picking accuracy.
+
+External and system source configurations can coexist as separate tracks with
+distinct producer/identities and input provenance. The same bounded Rust fitter,
+lifecycle and publisher serve both. The console shows the track basis and phase
+assumptions; unknown calibrated coverage and conditional arrival limits remain.
+Omitting the new configuration preserves schemas 1–5 behavior. Independent
+observed station motion, magnitude and operational qualification remain open.
+
 For explicit lifecycle persistence, add `--lifecycle-root <private-new-directory>`
 to `eewd --serve`. The offline backend retains registration and acknowledgement
 anchors separately from its immutable lifecycle ledger, and verifies them on
 restart. A new root must be previously absent; an unregistered existing directory
-is refused. This enables bookkeeping and recovery only. Association, source
-solutions and warnings remain unavailable. Windows directory durability remains
+is refused. This enables bookkeeping and recovery only. Historical source
+preparation is separate; scientific policy and warnings remain unavailable.
+Windows directory durability remains
 unqualified. The ledger is bounded at 4,096 commits / 1 GiB, with separately
 bounded control records; exhaustion requires explicit continuation.
 

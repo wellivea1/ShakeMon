@@ -110,11 +110,19 @@ fn traces() -> [Vec<i32>; 3] {
 
 /// One second of samples per record, consecutive.
 fn channel_object(channel: &str, trace: &[i32]) -> Result<Vec<u8>, Box<dyn Error>> {
+    channel_object_for_station(STATION, channel, trace)
+}
+
+fn channel_object_for_station(
+    station: &str,
+    channel: &str,
+    trace: &[i32],
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut object = Vec::new();
-    for second in 0..TOTAL_SECONDS {
+    for second in 0..trace.len() / 100 {
         let first = second * 100;
         let record = MseedRecord::new_v3()
-            .with_nslc(NETWORK, STATION, LOCATION, channel)
+            .with_nslc(NETWORK, station, LOCATION, channel)
             .with_start_time(NanoTime {
                 year: 2017,
                 day: 10,
@@ -213,8 +221,18 @@ fn expected_stream(
     role: HistoricalComponentRole,
     requirement: HistoricalStreamRequirement,
 ) -> Result<HistoricalExpectedStream, Box<dyn Error>> {
+    expected_stream_for_station(snapshot, STATION, channel, role, requirement)
+}
+
+fn expected_stream_for_station(
+    snapshot: &eew_ingest::AdmittedStationXmlSnapshot,
+    station: &str,
+    channel: &str,
+    role: HistoricalComponentRole,
+    requirement: HistoricalStreamRequirement,
+) -> Result<HistoricalExpectedStream, Box<dyn Error>> {
     let canonical = format!(
-        "FDSN:{NETWORK}_{STATION}_{LOCATION}_{}_{}_{}",
+        "FDSN:{NETWORK}_{station}_{LOCATION}_{}_{}_{}",
         &channel[0..1],
         &channel[1..2],
         &channel[2..3]
@@ -225,10 +243,10 @@ fn expected_stream(
     }
     Ok(HistoricalExpectedStream {
         network: NETWORK.to_owned(),
-        station: STATION.to_owned(),
+        station: station.to_owned(),
         location: LOCATION.to_owned(),
         channel: channel.to_owned(),
-        component_group: format!("{NETWORK}.{STATION}.{LOCATION}.{}", &channel[0..2]),
+        component_group: format!("{NETWORK}.{station}.{LOCATION}.{}", &channel[0..2]),
         component_role: role,
         metadata_snapshot_sha256: snapshot.raw_sha256().to_hex(),
         metadata_epoch_sha256: epochs[0].epoch_sha256().to_hex(),
@@ -304,6 +322,7 @@ fn write_session_with_epoch(
     });
 
     let descriptor = HistoricalSession {
+        system_source_development: None,
         station_processing: None,
         source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
@@ -337,6 +356,192 @@ fn permute_descriptor(path: &Path, output: &Path) -> Result<(), Box<dyn Error>> 
         .reverse();
     fs::write(output, serde_json::to_vec_pretty(&descriptor)?)?;
     Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bounded authored travel time converted to the exact 100 Hz fixture grid"
+)]
+fn write_system_source_session(
+    scratch: &Scratch,
+    indeterminate: bool,
+) -> Result<PathBuf, Box<dyn Error>> {
+    use eew_backend::source::{
+        HistoricalSourceConfig, IndeterminatePhasePolicy, SystemSourceConfig,
+    };
+    use eew_products::{
+        arrival::{Phase, VelocityModel},
+        geometry::GeoPoint,
+        grid::Grid,
+    };
+    let path = write_session(scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+    descriptor.station_processing =
+        Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
+    if !indeterminate {
+        descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 60_000_000_000;
+    }
+    descriptor.system_source_development = Some(SystemSourceConfig {
+        source: HistoricalSourceConfig {
+            fitting: eew_source::SourceConfig {
+                model: VelocityModel::new("authored-system/1", 6.0, 3.5, 0.1)?,
+                grid: Grid::new("authored-system", 33.5, 34.5, -118.5, -117.5, 21, 21)?,
+                fixed_depth_km: 10.0,
+                residual_tolerance_s: 0.3,
+                minimum_stations: 4,
+                maximum_hypotheses: 4,
+                maximum_observations: 64,
+                maximum_distance_km: 200.0,
+                refinement_rounds: 3,
+                maximum_evaluations: 2_000_000,
+            },
+            availability_delay_nanos: 0,
+            observation_window_nanos: 30_000_000_000,
+            event_lease_nanos: 15_000_000_000,
+            maximum_updates: 64,
+            maximum_total_evaluations: 20_000_000,
+        },
+        indeterminate_phase: if indeterminate {
+            IndeterminatePhasePolicy::AssumeP
+        } else {
+            IndeterminatePhasePolicy::Exclude
+        },
+    });
+    let template = metadata_document();
+    let begin = template
+        .find("<Station ")
+        .ok_or("missing station template")?;
+    let end = template.find("</Station>").ok_or("missing station close")? + "</Station>".len();
+    let mut station_xml = String::new();
+    let positions = [
+        (34.2, -118.0),
+        (33.8, -118.0),
+        (34.0, -118.24),
+        (34.0, -117.76),
+        (34.14, -118.169),
+        (33.86, -117.831),
+    ];
+    for (i, (lat, lon)) in positions.into_iter().enumerate() {
+        station_xml.push_str(
+            &template[begin..end]
+                .replace(STATION, &format!("SYS{i}"))
+                .replace(
+                    "<Latitude>34</Latitude>",
+                    &format!("<Latitude>{lat}</Latitude>"),
+                )
+                .replace(
+                    "<Longitude>-118</Longitude>",
+                    &format!("<Longitude>{lon}</Longitude>"),
+                ),
+        );
+    }
+    let xml = format!("{}{}{}", &template[..begin], station_xml, &template[end..]);
+    let metadata = admitted_metadata(xml.as_bytes())?;
+    descriptor.channels.clear();
+    descriptor.files.clear();
+    let metadata_path = scratch.directory.join("system-stations.xml");
+    fs::write(&metadata_path, &xml)?;
+    descriptor.files.push(FileReference {
+        kind: ReferenceKind::StationMetadata,
+        path: metadata_path,
+        sha256: hex(&Sha256::digest(xml.as_bytes())),
+        canonical_source: None,
+    });
+    let mut streams = Vec::new();
+    let base = traces()[0].clone();
+    let source = GeoPoint::new(34.0, -118.0, 10.0)?;
+    let config = descriptor
+        .system_source_development
+        .as_ref()
+        .ok_or("missing system configuration")?;
+    for (i, (lat, lon)) in positions.into_iter().enumerate() {
+        let station = format!("SYS{i}");
+        // Shared authored offsets isolate this S-consumer check from the
+        // unselected picker's sample/frame-offset sensitivity. The independent
+        // source-kernel tests, not this fixture, cover travel-time accuracy.
+        let travel = config.source.fitting.model.travel_time_s(
+            if indeterminate { Phase::P } else { Phase::S },
+            &source,
+            &GeoPoint::new(
+                if indeterminate { lat } else { 34.0 },
+                if indeterminate { lon } else { -118.24 },
+                -0.099,
+            )?,
+        );
+        let shift = (travel * 100.0).round() as usize + if indeterminate { 0 } else { 2_000 };
+        let precursor_shift = (config.source.fitting.model.travel_time_s(
+            Phase::P,
+            &source,
+            &GeoPoint::new(
+                if indeterminate { lat } else { 34.0 },
+                if indeterminate { lon } else { -118.24 },
+                -0.099,
+            )?,
+        ) * 100.0)
+            .round() as usize;
+        for (axis, (channel, role)) in CHANNELS
+            .iter()
+            .zip([
+                HistoricalComponentRole::Vertical,
+                HistoricalComponentRole::NorthHorizontal,
+                HistoricalComponentRole::EastHorizontal,
+            ])
+            .enumerate()
+        {
+            let gain = if indeterminate { 1 } else { [1, 4, 3][axis] };
+            let trace: Vec<i32> = (0..if indeterminate { base.len() } else { 6_000 })
+                .map(|index| {
+                    let quiet = [2, -1, 1, -2, 0][index % 5];
+                    // The existing picker assesses S only after an earlier
+                    // onset. Supply both authored phases without changing it.
+                    let precursor = if indeterminate {
+                        0
+                    } else {
+                        index
+                            .checked_sub(precursor_shift)
+                            .filter(|&value| value >= QUIET_SECONDS * 100 && value < base.len())
+                            .map_or(0, |original| {
+                                base[original] - [2, -1, 1, -2, 0][original % 5]
+                            })
+                    };
+                    let Some(original) = index
+                        .checked_sub(shift)
+                        .filter(|&value| value >= QUIET_SECONDS * 100 && value < base.len())
+                    else {
+                        return quiet + precursor;
+                    };
+                    let original_noise = [2, -1, 1, -2, 0][original % 5];
+                    gain * (base[original] - original_noise) + quiet + precursor
+                })
+                .collect();
+            let bytes = channel_object_for_station(&station, channel, &trace)?;
+            let object_path = scratch.directory.join(format!("{station}-{channel}.ms"));
+            fs::write(&object_path, &bytes)?;
+            let canonical = format!("FDSN:{NETWORK}_{station}_{LOCATION}_H_H_{}", &channel[2..]);
+            descriptor.channels.push(canonical.clone());
+            descriptor.files.push(FileReference {
+                kind: ReferenceKind::WaveformObject,
+                path: object_path,
+                sha256: hex(&Sha256::digest(&bytes)),
+                canonical_source: Some(canonical),
+            });
+            streams.push(expected_stream_for_station(
+                &metadata,
+                &station,
+                channel,
+                role,
+                HistoricalStreamRequirement::Required,
+            )?);
+        }
+    }
+    descriptor.expected_stream_registry = Some(HistoricalExpectedStreamRegistry {
+        schema_version: HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA.to_owned(),
+        streams,
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    Ok(path)
 }
 
 fn id(value: &str) -> Result<OpaqueId, Box<dyn Error>> {
@@ -669,7 +874,7 @@ fn compensated_backend_consumes_retained_natural_contexts() -> Result<(), Box<dy
         let mut verified = eew_backend::historical::verify_file_path(Path::new(
             case["descriptor"].as_str().ok_or("missing descriptor")?,
         ))?;
-        let descriptor = verified.descriptor().clone();
+        let mut descriptor = verified.descriptor().clone();
         assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
         assert_eq!(
             descriptor.station_processing,
@@ -777,11 +982,276 @@ fn compensated_backend_consumes_retained_natural_contexts() -> Result<(), Box<dy
             case["candidate_onsets"]
         );
         assert_eq!(serde_json::to_value(pick_onsets)?, case["pick_onsets"]);
-        results.push(serde_json::json!({"context": case["name"], "summary": summary}));
+        descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        descriptor.system_source_development = Some(eew_backend::source::SystemSourceConfig {
+            source: eew_backend::source::HistoricalSourceConfig {
+                fitting: eew_source::SourceConfig {
+                    model: eew_products::arrival::VelocityModel::new(
+                        "unselected-natural-diagnostic/1",
+                        6.0,
+                        3.5,
+                        0.1,
+                    )?,
+                    grid: eew_products::grid::Grid::new(
+                        "natural-diagnostic",
+                        32.0,
+                        36.0,
+                        -120.0,
+                        -114.0,
+                        5,
+                        5,
+                    )?,
+                    fixed_depth_km: 10.0,
+                    residual_tolerance_s: 0.3,
+                    minimum_stations: 4,
+                    maximum_hypotheses: 4,
+                    maximum_observations: 64,
+                    maximum_distance_km: 500.0,
+                    refinement_rounds: 1,
+                    maximum_evaluations: 100_000,
+                },
+                availability_delay_nanos: 0,
+                observation_window_nanos: 900_000_000_000,
+                event_lease_nanos: 60_000_000_000,
+                maximum_updates: 64,
+                maximum_total_evaluations: 1_000_000,
+            },
+            indeterminate_phase: eew_backend::source::IndeterminatePhasePolicy::Exclude,
+        });
+        let _validated = eew_backend::historical::verify(descriptor.clone())?;
+        let excluded = eew_backend::source::run_system(
+            &backend.snapshot().products[0].producer,
+            &descriptor,
+            &archive,
+            &run,
+        )?;
+        descriptor
+            .system_source_development
+            .as_mut()
+            .ok_or("missing system config")?
+            .indeterminate_phase = eew_backend::source::IndeterminatePhasePolicy::AssumeP;
+        let assumed = eew_backend::source::run_system(
+            &backend.snapshot().products[0].producer,
+            &descriptor,
+            &archive,
+            &run,
+        )?;
+        for source in [&excluded, &assumed] {
+            assert_eq!(source.summary.metadata_unavailable, 0);
+            assert_eq!(source.summary.availability_outside_session, 0);
+            assert_eq!(source.summary.out_of_scope_observations, 0);
+            assert!(
+                source.scheduled.is_empty(),
+                "one station cannot create a source"
+            );
+        }
+        let expected_s = case["pick_onsets"]
+            .as_array()
+            .ok_or("missing onset reference")?
+            .iter()
+            .filter(|row| row[1] == "s")
+            .count();
+        assert_eq!(excluded.summary.admitted_observations, expected_s);
+        assert_eq!(
+            assumed.summary.admitted_observations,
+            usize::try_from(summary.picks)?
+        );
+        assert_eq!(
+            assumed
+                .summary
+                .system_onsets
+                .as_ref()
+                .ok_or("missing system summary")?
+                .s_assessments,
+            expected_s
+        );
+        results.push(serde_json::json!({"context": case["name"], "summary": summary,"system_excluded":excluded.summary,"system_assumed":assumed.summary}));
     }
     if let Ok(path) = std::env::var("EEW_COMPENSATED_DEVELOPMENT_RESULT") {
         fs::write(path, serde_json::to_vec_pretty(&results)?)?;
     }
+    Ok(())
+}
+
+#[test]
+fn system_sources_consume_actual_s_picks_with_no_reclassification_or_future_leak()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("system-source-s")?;
+    let path = write_system_source_session(&scratch, false)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    assert!(
+        backend
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == eew_products::source_v2::SourceRevisionV2::SCHEMA)
+    );
+    let epoch = seek_to(&mut backend, &epoch, 19_000_000_000)?;
+    assert_eq!(products_of_kind(&backend, ProductKind::EventHypothesis), 0);
+    assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
+    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    let session = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.product_kind == ProductKind::HistoricalSession)
+        .ok_or("missing session")?;
+    let summary = &session.payload["system_source_development"];
+
+    assert!(
+        summary["admitted_observations"]
+            .as_u64()
+            .ok_or("missing count")?
+            >= 4,
+        "{summary}"
+    );
+    assert!(
+        summary["system_onsets"]["s_assessments"]
+            .as_u64()
+            .ok_or("missing S count")?
+            >= 4,
+        "{summary}"
+    );
+    assert_eq!(summary["system_onsets"]["indeterminate_assumed_p"], 0);
+    let products = backend.store().products();
+
+    let hypotheses: Vec<_> = products
+        .iter()
+        .filter(|p| p.product_kind == ProductKind::EventHypothesis)
+        .collect();
+    assert!(!hypotheses.is_empty(), "{summary}");
+    for hypothesis in &hypotheses {
+        assert_eq!(
+            hypothesis.producer.component,
+            "eew-backend/system-onset-source"
+        );
+        assert_eq!(
+            hypothesis.payload["observation_basis"],
+            "unselected_system_phase_pick"
+        );
+        for input in hypothesis.payload["input_provenance"]
+            .as_array()
+            .ok_or("missing provenance")?
+        {
+            assert_eq!(input["original_phase_assessment"], "s");
+            assert_eq!(input["phase_used"], "S");
+            assert_eq!(input["phase_assumed"], false);
+            let pick = products
+                .iter()
+                .find(|p| {
+                    p.product_id.as_str() == input["pick_product_id"].as_str().unwrap_or_default()
+                })
+                .ok_or("orphan assignment")?;
+            assert!(pick.created_utc <= hypothesis.created_utc);
+            assert!(
+                hypothesis.payload["assigned_pick_ids"]
+                    .as_array()
+                    .ok_or("missing assignments")?
+                    .contains(&pick.payload["pick_id"])
+            );
+            assert_eq!(
+                input["metadata"].as_array().ok_or("missing epochs")?.len(),
+                3
+            );
+        }
+    }
+    let first: Vec<_> = products
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.product_kind,
+                ProductKind::EventHypothesis
+                    | ProductKind::SourceRevision
+                    | ProductKind::ArrivalField
+            )
+        })
+        .map(serde_json::to_string)
+        .collect::<Result<_, _>>()?;
+    let epoch = seek_to(&mut backend, &epoch, 0)?;
+    seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    let repeat: Vec<_> = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.product_kind,
+                ProductKind::EventHypothesis
+                    | ProductKind::SourceRevision
+                    | ProductKind::ArrivalField
+            )
+        })
+        .map(|p| serde_json::to_string(&p))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(first, repeat);
+    let epoch = backend.snapshot().stream_epoch.as_str().to_owned();
+    seek_to(&mut backend, &epoch, 60_000_000_000)?;
+    assert!(
+        backend
+            .store()
+            .products()
+            .iter()
+            .filter(|p| matches!(
+                p.product_kind,
+                ProductKind::EventHypothesis
+                    | ProductKind::SourceRevision
+                    | ProductKind::ArrivalField
+            ))
+            .all(|p| p.lifecycle == eew_protocol::Lifecycle::Expired)
+    );
+    Ok(())
+}
+
+#[test]
+fn indeterminate_system_onsets_need_an_explicit_preserved_p_assumption()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("system-source-indeterminate")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    seek_to_end(&mut backend, &epoch)?;
+    let products = backend.store().products();
+    let hypotheses: Vec<_> = products
+        .iter()
+        .filter(|p| p.product_kind == ProductKind::EventHypothesis)
+        .collect();
+    assert!(!hypotheses.is_empty());
+    for hypothesis in hypotheses {
+        for input in hypothesis.payload["input_provenance"]
+            .as_array()
+            .ok_or("missing provenance")?
+        {
+            assert_eq!(input["original_phase_assessment"], "indeterminate");
+            assert_eq!(input["phase_used"], "P");
+            assert_eq!(input["phase_assumed"], true);
+            assert_eq!(input["original_pick"]["family"], "indeterminate");
+        }
+    }
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor
+        .system_source_development
+        .as_mut()
+        .ok_or("missing config")?
+        .indeterminate_phase = eew_backend::source::IndeterminatePhasePolicy::Exclude;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut excluded = service()?;
+    let epoch = open(&mut excluded, &path)?;
+    seek_to_end(&mut excluded, &epoch)?;
+    assert_eq!(products_of_kind(&excluded, ProductKind::EventHypothesis), 0);
+    let summary = &excluded
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.product_kind == ProductKind::HistoricalSession)
+        .ok_or("missing session")?
+        .payload;
+    assert!(
+        summary["system_source_development"]["system_onsets"]["indeterminate_excluded"]
+            .as_u64()
+            .ok_or("missing excluded count")?
+            >= 4
+    );
     Ok(())
 }
 
@@ -802,6 +1272,56 @@ fn descriptor_and_file_permutations_do_not_change_the_scientific_run() -> Result
     seek_to_end(&mut first, &first_epoch)?;
     seek_to_end(&mut second, &second_epoch)?;
     assert_eq!(scientific_products(&first)?, scientific_products(&second)?);
+    Ok(())
+}
+
+#[test]
+fn invalid_system_mode_or_exhausted_work_keeps_the_previous_session() -> Result<(), Box<dyn Error>>
+{
+    let scratch = Scratch::new("system-source-refusal")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut backend = service()?;
+    open(&mut backend, &path)?;
+    let before = backend.snapshot();
+    let valid: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    for failure in 0..4 {
+        let mut descriptor = valid.clone();
+        match failure {
+            0 => descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V5.to_owned(),
+            1 => descriptor.station_processing = None,
+            2 => {
+                descriptor
+                    .system_source_development
+                    .as_mut()
+                    .ok_or("missing config")?
+                    .source
+                    .availability_delay_nanos = 1
+            }
+            _ => {
+                descriptor
+                    .system_source_development
+                    .as_mut()
+                    .ok_or("missing config")?
+                    .source
+                    .maximum_total_evaluations = 1
+            }
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+        let epoch = backend.snapshot().stream_epoch.as_str().to_owned();
+        let outcome = backend.handle(&command_in(
+            &epoch,
+            &format!("refuse.{failure}"),
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some(path.display().to_string()),
+                ..Default::default()
+            },
+        )?)?;
+        assert_ne!(outcome.result.status, CommandStatus::Completed);
+        let after = backend.snapshot();
+        assert_eq!(before.stream_epoch, after.stream_epoch);
+        assert_eq!(before.products, after.products);
+    }
     Ok(())
 }
 
@@ -1058,6 +1578,90 @@ fn an_invalid_registry_keeps_raw_playback_and_disables_science() -> Result<(), B
     assert!(
         products_of_kind(&service, ProductKind::HistoricalSession) > 0,
         "the invalid scientific registry incorrectly refused raw playback"
+    );
+    Ok(())
+}
+
+#[test]
+fn system_and_external_source_tracks_coexist_without_shared_ids() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("system-and-external-sources")?;
+    let path = write_system_source_session(&scratch, false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut config = descriptor
+        .system_source_development
+        .as_ref()
+        .ok_or("missing system configuration")?
+        .source
+        .clone();
+    config.availability_delay_nanos = 30_000_000_000;
+    config.observation_window_nanos = 60_000_000_000;
+    let mut phases = String::from("700002 eq l 2017/1/10,00:00:10.000 0 0 50 1 l 1\n");
+    for (i, (lat, lon)) in [
+        (34.2, -118.0),
+        (33.8, -118.0),
+        (34.0, -118.24),
+        (34.0, -117.76),
+        (34.14, -118.169),
+        (33.86, -117.831),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = config.fitting.model.travel_time_s(
+            eew_products::arrival::Phase::P,
+            &eew_products::geometry::GeoPoint::new(34.0, -118.0, 10.0)?,
+            &eew_products::geometry::GeoPoint::new(lat, lon, -0.099)?,
+        );
+        phases.push_str(&format!(
+            "{NETWORK} SYS{i} HHZ 00 0 0 0 P c. i 0.8 3 {offset:.9}\n"
+        ));
+    }
+    let phase_path = scratch.directory.join("external.phase");
+    fs::write(&phase_path, &phases)?;
+    descriptor.files.push(FileReference {
+        kind: ReferenceKind::ExternalStpPhases,
+        path: phase_path,
+        sha256: hex(&Sha256::digest(phases.as_bytes())),
+        canonical_source: None,
+    });
+    descriptor.source_development = Some(config);
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    let products = backend.store().products();
+    let hypotheses: Vec<_> = products
+        .iter()
+        .filter(|p| {
+            p.product_kind == ProductKind::EventHypothesis
+                && p.lifecycle == eew_protocol::Lifecycle::Active
+        })
+        .collect();
+    assert_eq!(hypotheses.len(), 2);
+    assert_ne!(hypotheses[0].product_id, hypotheses[1].product_id);
+    assert_ne!(
+        hypotheses[0].payload["observation_basis"],
+        hypotheses[1].payload["observation_basis"]
+    );
+    assert_ne!(
+        hypotheses[0].producer.component,
+        hypotheses[1].producer.component
+    );
+    assert_eq!(
+        products
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::SourceRevision
+                && p.lifecycle == eew_protocol::Lifecycle::Active)
+            .count(),
+        2
+    );
+    assert_eq!(
+        products
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::ArrivalField
+                && p.lifecycle == eew_protocol::Lifecycle::Active)
+            .count(),
+        4
     );
     Ok(())
 }

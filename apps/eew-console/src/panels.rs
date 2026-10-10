@@ -697,9 +697,8 @@ const MIN_TRACK_W: f32 = 120.0;
 
 /// Renders the status rail, section 8.1.
 pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
-    // Lead with what is actually running. The science pipeline below is
-    // deliberately unavailable, but seven identical unavailable rows must not
-    // bury the useful distinction between a connected replay and no backend.
+    // Lead with the running service, then report the historical processing
+    // state separately from its scientific and operational qualification.
     section(ui, "Run state");
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
@@ -825,12 +824,58 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             "Association",
             "Products",
         ] {
-            pipeline_stage(ui, stage);
+            pipeline_stage(ui, stage, historical_stage_state(projected, stage));
         }
     });
 
     section(ui, "Event hypotheses");
     theme::card(ui, |ui| {
+        if let Some(summary) = projected
+            .session()
+            .and_then(|session| session.get("system_source_development"))
+        {
+            field(ui, "System source track", "Unselected station picks");
+            for (label, key) in [
+                ("Admitted system onsets", "admitted_observations"),
+                ("Onsets without metadata", "metadata_unavailable"),
+                ("Onsets outside fitting scope", "out_of_scope_observations"),
+            ] {
+                if let Some(count) = summary.get(key).and_then(serde_json::Value::as_u64) {
+                    field(ui, label, &count.to_string());
+                }
+            }
+            if let Some(onsets) = summary.get("system_onsets") {
+                field(
+                    ui,
+                    "Indeterminate interpretation",
+                    if onsets
+                        .get("indeterminate_phase")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("assume_p")
+                    {
+                        "Conditional P; assessment preserved"
+                    } else {
+                        "Excluded"
+                    },
+                );
+                for (label, key) in [
+                    ("Original S assessments", "s_assessments"),
+                    ("Indeterminate assumed P", "indeterminate_assumed_p"),
+                    ("Indeterminate excluded", "indeterminate_excluded"),
+                    ("Picks without candidates", "missing_candidate"),
+                ] {
+                    if let Some(count) = onsets.get(key).and_then(serde_json::Value::as_u64) {
+                        field(ui, label, &count.to_string());
+                    }
+                }
+                if let Some(reason) = onsets
+                    .get("scientific_path_unavailable_reason")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    note(ui, reason);
+                }
+            }
+        }
         if let Some(summary) = projected
             .session()
             .and_then(|session| session.get("source_development"))
@@ -862,9 +907,33 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         }
         for hypothesis in projected.hypotheses() {
             field(ui, "Hypothesis", &hypothesis.hypothesis_id);
+            let basis = backend
+                .products
+                .iter()
+                .find(|product| {
+                    product.product_kind == eew_protocol::ProductKind::EventHypothesis
+                        && product
+                            .payload
+                            .get("hypothesis_id")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(hypothesis.hypothesis_id.as_str())
+                })
+                .and_then(|product| product.payload.get("observation_basis"))
+                .and_then(serde_json::Value::as_str);
+            if let Some(basis) = basis {
+                field(
+                    ui,
+                    "Input basis",
+                    match basis {
+                        "unselected_system_phase_pick" => "Unselected system picks",
+                        "external_uncertain_phase_reference" => "External phase references",
+                        _ => "Unspecified",
+                    },
+                );
+            }
             field(
                 ui,
-                "Assigned phase references",
+                "Assigned onsets",
                 &hypothesis.assigned_pick_ids.len().to_string(),
             );
             field(ui, "State", &format!("{:?}", hypothesis.lifecycle));
@@ -872,7 +941,7 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         ui.add_space(rhythm::LABEL_GAP);
         note(
             ui,
-            "Development hypotheses remain uncalibrated; external phase references are distinct from system picks.",
+            "Development hypotheses remain uncalibrated. External references and system picks retain separate tracks; conditional phase interpretations preserve original assessments.",
         );
     });
 
@@ -974,8 +1043,38 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     });
 }
 
-/// One unavailable stage with an explicit empty indicator.
-fn pipeline_stage(ui: &mut Ui, stage: &str) {
+/// Historical engineering state, separate from scientific qualification.
+fn historical_stage_state(projected: &Projected, stage: &str) -> &'static str {
+    let Some(session) = projected.session() else {
+        return "No historical session";
+    };
+    let scientific = session.get("scientific_run");
+    let available = scientific
+        .and_then(|run| run.get("scientific_path_available"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let canonical = scientific
+        .and_then(|run| run.get("frames_available"))
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|frames| frames > 0);
+    match stage {
+        "Acquisition" => "Archive objects",
+        "Admission" => "Verified; refusals recorded",
+        "Continuity" if available => "Replay coverage",
+        "DSP" if canonical => "Development",
+        "Detection" if canonical => "Unselected",
+        "Association"
+            if session.get("source_development").is_some()
+                || session.get("system_source_development").is_some() =>
+        {
+            "Development; support required"
+        }
+        "Products" => "Published",
+        _ => "Unavailable",
+    }
+}
+
+fn pipeline_stage(ui: &mut Ui, stage: &str, state: &str) {
     ui.horizontal(|ui| {
         let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
         ui.painter().rect_stroke(
@@ -991,7 +1090,7 @@ fn pipeline_stage(ui: &mut Ui, stage: &str) {
                 .color(paint(neutral::TEXT_SECONDARY)),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            note(ui, "not implemented");
+            note(ui, state);
         });
     });
 }

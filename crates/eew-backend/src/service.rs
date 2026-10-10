@@ -515,11 +515,14 @@ impl BackendService {
             modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
         };
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.verified.descriptor().source_development.is_some())
-        {
+        if self.session.as_ref().is_some_and(|session| {
+            session.verified.descriptor().source_development.is_some()
+                || session
+                    .verified
+                    .descriptor()
+                    .system_source_development
+                    .is_some()
+        }) {
             capabilities.product_schema_versions.extend([
                 eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned(),
                 "eew.product.event-hypothesis/1".to_owned(),
@@ -1207,6 +1210,9 @@ impl BackendService {
                 .map_err(|error| error.to_string())?;
         let source = crate::source::run(&self.producer, &descriptor, &archive)
             .map_err(|error| error.to_string())?;
+        let system_source =
+            crate::source::run_system(&self.producer, &descriptor, &archive, &detection)
+                .map_err(|error| error.to_string())?;
         // The session is published as a product so a console can show what is
         // open, what it was verified against, and what it actually held --
         // including the records that would not admit.
@@ -1222,6 +1228,10 @@ impl BackendService {
         if source.summary.enabled {
             envelope.payload["source_development"] =
                 serde_json::to_value(&source.summary).map_err(|error| error.to_string())?;
+        }
+        if system_source.summary.enabled {
+            envelope.payload["system_source_development"] =
+                serde_json::to_value(&system_source.summary).map_err(|error| error.to_string())?;
         }
 
         // The reviewed reference, when the session supplies one, goes out in
@@ -1270,6 +1280,7 @@ impl BackendService {
         self.detection_summary = Some(detection.summary().clone());
         self.archive_detections = detection.scheduled().to_vec();
         self.archive_detections.extend(source.scheduled);
+        self.archive_detections.extend(system_source.scheduled);
         self.archive_detections.sort_by_key(|product| product.at_ns);
         self.origin = session_origin;
         self.rate = Rate::ORIGINAL;

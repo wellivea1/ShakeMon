@@ -81,6 +81,7 @@ fn session(
     Ok((
         directory,
         HistoricalSession {
+            system_source_development: None,
             station_processing: None,
             source_development: None,
             schema_version: HISTORICAL_SESSION_SCHEMA_V3.to_owned(),
