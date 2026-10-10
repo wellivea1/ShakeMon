@@ -1,5 +1,6 @@
 //! One bounded, recoverable point-reference product per private saved site.
 use crate::{BackendError, identity};
+mod envelope;
 use eew_products::{
     direct_motion::{self, DirectMotionNowcast, MotionMeasure},
     geometry::GeoPoint,
@@ -36,9 +37,13 @@ pub(crate) fn products(
     now: ProtocolTimestamp,
     position: u64,
     byte_budget: usize,
+    envelope_config: Option<&eew_products::motion_envelope::EnvelopeConfig>,
 ) -> Result<Vec<(Operation, ProductEnvelope)>, BackendError> {
     if sites.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(config) = envelope_config {
+        config.validate().map_err(error)?;
     }
     let envelopes: Vec<_> = store
         .products()
@@ -78,25 +83,45 @@ pub(crate) fn products(
         Vec::new()
     };
     let per_site_budget = byte_budget / sites.len();
-    sites
-        .iter()
-        .filter_map(|site| {
-            match product(
+    let mut outputs = Vec::new();
+    for site in sites {
+        let point_budget = if envelope_config.is_some() {
+            per_site_budget / 2
+        } else {
+            per_site_budget
+        };
+        let point = product(
+            store,
+            site,
+            producer,
+            now,
+            position,
+            count,
+            &parents,
+            point_budget,
+        )?;
+        let id = identity(&format!("site-motion/{}", site.site_id))?;
+        let reference = point.as_ref().or_else(|| store.get(&id));
+        if let (Some(config), Some(reference)) = (envelope_config, reference)
+            && let Some(child) = envelope::product(
                 store,
-                site,
-                producer,
+                reference,
+                &parents,
+                config,
                 now,
                 position,
-                count,
-                &parents,
-                per_site_budget,
-            ) {
-                Ok(Some(envelope)) => Some(Ok((Operation::Upsert, envelope))),
-                Ok(None) => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .collect()
+                per_site_budget.saturating_sub(serde_json::to_vec(reference).map_err(error)?.len()),
+            )?
+        {
+            outputs.push((Operation::Upsert, child));
+        }
+        if let Some(point) = point {
+            outputs.push((Operation::Upsert, point));
+        }
+    }
+    // Parent before child in the same journal/delta.
+    outputs.sort_by_key(|(_, e)| e.payload_schema_version != site_motion::SCHEMA);
+    Ok(outputs)
 }
 
 fn decode(envelope: &ProductEnvelope) -> Option<Input> {
@@ -518,6 +543,318 @@ pub(crate) mod tests {
             )
             .unwrap()
     }
+    use eew_domain::UtcTimestamp;
+    use eew_products::ground_motion_v2::{
+        MotionInput, MotionMeasurement, MotionPeaks, STATION_MOTION_SCHEMA,
+    };
+    fn envelope_motion(amplitude: f64) -> eew_products::ground_motion_v2::StationMotionObservation {
+        let measurement = |units: &str| MotionMeasurement {
+            units: units.to_owned(),
+            peaks: Some(MotionPeaks {
+                z_up: 10.0 * amplitude,
+                north: amplitude / 2.0,
+                east: amplitude,
+                horizontal_vector: amplitude.hypot(amplitude / 2.0),
+                three_component_vector: (10.0 * amplitude).hypot(amplitude.hypot(amplitude / 2.0)),
+            }),
+            unavailable_reason: None,
+            valid_grid_start_utc: Some(
+                UtcTimestamp::from_unix_nanos(instant(1_980_000_000).unix_nanos()).unwrap(),
+            ),
+            valid_grid_end_exclusive_utc: Some(
+                UtcTimestamp::from_unix_nanos(instant(2_000_000_000).unix_nanos()).unwrap(),
+            ),
+            valid_sample_count: 1,
+            method: "authored_fixture".to_owned(),
+            conversion_delay_nanos: 0,
+            conversion_history_samples: 1,
+            coefficient_bits_sha256: None,
+            sigma_ln: None,
+            uncertainty_basis: None,
+        };
+        eew_products::ground_motion_v2::StationMotionObservation {
+            schema_version: STATION_MOTION_SCHEMA.to_owned(),
+            observation_id: "motion.fixture".to_owned(),
+            station_id: "XF.FIXTURE.00".to_owned(),
+            component_group: "HH".to_owned(),
+            location: Some(eew_products::geometry::GeoPoint::new(34.5, -117.5, 0.0).unwrap()),
+            waveform_provider: "authored".to_owned(),
+            waveform_endpoint: "authored".to_owned(),
+            evidence_class: "synthetic_fault_injection".to_owned(),
+            causality: eew_products::ground_motion::Causality::Causal,
+            session_start_utc: UtcTimestamp::from_unix_nanos(instant(0).unix_nanos()).unwrap(),
+            available_at_utc: UtcTimestamp::from_unix_nanos(instant(2_000_000_000).unix_nanos())
+                .unwrap(),
+            input_unit: Some("M/S**2".to_owned()),
+            pga: measurement("m/s^2"),
+            pgv: measurement("m/s"),
+            inputs: ["Z", "N", "E"]
+                .map(|component| MotionInput {
+                    canonical_source: format!("fixture.{component}"),
+                    metadata_snapshot_sha256: "a".repeat(64),
+                    metadata_epoch_sha256: "b".repeat(64),
+                    response_sha256: "c".repeat(64),
+                    resampled_values_sha256: "d".repeat(64),
+                })
+                .to_vec(),
+            pipeline_identity: "authored".to_owned(),
+            pipeline_configuration_sha256: "e".repeat(64),
+            sample_rate_hz: 50,
+            passband_hz: [0.5, 20.0],
+            core_signal_group_delay_nanos: Some(0),
+            instrument_residual_delay_nanos: None,
+            source_clock_accuracy: "unknown".to_owned(),
+            quality: "authored".to_owned(),
+            amplitude_recommendation: "include".to_owned(),
+            clipped: None,
+            conversion_reset: None,
+            experimental: true,
+            warning_capability: false,
+            qualification: "authored numerical fixture".to_owned(),
+        }
+    }
+
+    fn envelope_config() -> eew_products::motion_envelope::EnvelopeConfig {
+        eew_products::motion_envelope::EnvelopeConfig {
+            policy_id: eew_products::motion_envelope::POLICY_ID.to_owned(),
+            conversion: source_intensity::FieldConfig {
+                component_model_id: source_intensity::COMPONENT_MODEL_ID.to_owned(),
+                gmice_model_id: eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+                region: source_intensity::Region::California,
+                distance_basis: source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+            },
+            include_mmi: true,
+            maximum_pairs: 128,
+        }
+    }
+    fn direct_parent(amplitude: f64) -> ProductEnvelope {
+        use eew_products::direct_motion::{self, MotionMeasure, NowcastConfig, NowcastInput};
+        let config = NowcastConfig {
+            grid: Grid::new("authored", 34.0, 35.0, -118.0, -117.0, 2, 2).unwrap(),
+            radius_km: 60.0,
+            decay_exponent: 1.2,
+            extrapolation_radius_km: 10.0,
+            maximum_data_age_nanos: 10_000_000_000,
+        };
+        let inputs = vec![NowcastInput {
+            site_id: "XF.FIXTURE".to_owned(),
+            motion: envelope_motion(amplitude),
+            revision: 1,
+            payload_sha256: "f".repeat(64),
+            expiry_unix_nanos: instant(10_000_000_000).unix_nanos(),
+        }];
+        let frame = DirectMotionNowcast {
+            schema_version: direct_motion::SCHEMA.to_owned(),
+            product_id: "direct.authored".to_owned(),
+            revision: 1,
+            model_id: direct_motion::MODEL_ID.to_owned(),
+            configuration_sha256: "a".repeat(64),
+            cells: direct_motion::compute_cells(
+                &config,
+                MotionMeasure::Pga,
+                instant(2_000_000_000).unix_nanos(),
+                &inputs,
+                true,
+            )
+            .unwrap(),
+            config,
+            measure: MotionMeasure::Pga,
+            session_start_unix_nanos: instant(0).unix_nanos(),
+            available_at_unix_nanos: instant(2_000_000_000).unix_nanos(),
+            expiry_unix_nanos: instant(10_000_000_000).unix_nanos(),
+            inputs,
+            include_mmi: true,
+            mmi_coefficient_bits_sha256: Some(
+                eew_products::intensity::WORDEN_BILINEAR_COEFFICIENT_BITS_SHA256.to_owned(),
+            ),
+            experimental: true,
+            warning_capability: false,
+            qualification: direct_motion::QUALIFICATION.to_owned(),
+        };
+        frame.validate().unwrap();
+        let mut e = crate::scenario::envelope(
+            &producer(),
+            instant(2_000_000_000),
+            &frame.product_id,
+            ProductKind::GroundMotionGrid,
+            direct_motion::SCHEMA,
+            Revision::FIRST,
+            Lifecycle::Active,
+            vec![],
+            serde_json::to_value(&frame).unwrap(),
+        )
+        .unwrap();
+        e.expiry_utc = Some(instant(10_000_000_000));
+        e
+    }
+    #[test]
+    fn submitted_envelope_keeps_all_hypotheses_zero_missing_originals_and_leases() {
+        use eew_products::motion_envelope::{
+            Dominance, EnvelopeState, NominalMotionEnvelope, SourceUse,
+        };
+        let site = site();
+        let config = envelope_config();
+        for (amplitude, expected) in [
+            (0.0, Dominance::Source),
+            (0.01, Dominance::Source),
+            (100.0, Dominance::Direct),
+        ] {
+            let mut store = store();
+            let mut parents = authored_parents();
+            let mut second = parents[0].clone();
+            second.product_id = identity("second.source").unwrap();
+            second.payload["product_id"] = serde_json::json!(second.product_id.as_str());
+            parents.push(second);
+            parents.push(direct_parent(amplitude));
+            for parent in &parents {
+                store.apply(Operation::Upsert, parent.clone()).unwrap();
+            }
+            let output = products(
+                &store,
+                &[&site],
+                &producer(),
+                instant(2_000_000_000),
+                2_000_000_000,
+                1_048_576,
+                Some(&config),
+            )
+            .unwrap();
+            assert_eq!(output.len(), 2);
+            assert_eq!(output[0].1.payload_schema_version, site_motion::SCHEMA);
+            let e: NominalMotionEnvelope =
+                serde_json::from_value(output[1].1.payload.clone()).unwrap();
+            e.validate().unwrap();
+            assert_eq!(e.state, EnvelopeState::Evaluated);
+            assert_eq!(e.pairs.len(), 3);
+            assert_eq!(e.pairs[0].result.dominance, expected);
+            assert_eq!(e.pairs[1].result.dominance, expected);
+            assert_eq!(e.pairs[2].result.dominance, Dominance::SourceOnly);
+            assert_eq!(e.pairs[0].direct_value_si, Some(amplitude));
+            assert_eq!(e.pairs[0].source_use, SourceUse::Converted);
+            assert_eq!(
+                e.pairs[0].conflicts,
+                eew_products::motion_envelope::CONFLICTS
+            );
+            assert_eq!(output[0].1.expiry_utc, output[1].1.expiry_utc);
+            assert_eq!(
+                e.reference_payload_sha256,
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&output[0].1.payload).unwrap())
+                )
+            );
+            for (op, item) in output {
+                store.apply(op, item).unwrap();
+            }
+            assert!(
+                products(
+                    &store,
+                    &[&site],
+                    &producer(),
+                    instant(2_000_000_000),
+                    2_000_000_000,
+                    1_048_576,
+                    Some(&config)
+                )
+                .unwrap()
+                .is_empty()
+            );
+            let expired = products(
+                &store,
+                &[&site],
+                &producer(),
+                instant(10_000_000_000),
+                10_000_000_000,
+                1_048_576,
+                Some(&config),
+            )
+            .unwrap();
+            assert_eq!(expired[1].1.payload["state"], "reference_unavailable");
+            assert_eq!(expired[1].1.payload["pairs"], serde_json::json!([]));
+            for parent in &parents {
+                assert_eq!(store.get(&parent.product_id), Some(parent));
+            }
+            let mut bounded = config.clone();
+            bounded.maximum_pairs = 1;
+            let output = products(
+                &store,
+                &[&site],
+                &producer(),
+                instant(2_000_000_000),
+                2_000_000_000,
+                1_048_576,
+                Some(&bounded),
+            )
+            .unwrap();
+            let refused = output
+                .iter()
+                .find(|(_, e)| e.payload_schema_version == eew_products::motion_envelope::SCHEMA)
+                .unwrap();
+            assert_eq!(refused.1.payload["state"], "pair_capacity_exceeded");
+            assert_eq!(refused.1.payload["pairs"], serde_json::json!([]));
+        }
+        let mut store = store();
+        store.apply(Operation::Upsert, direct_parent(0.0)).unwrap();
+        let output = products(
+            &store,
+            &[&site],
+            &producer(),
+            instant(2_000_000_000),
+            2_000_000_000,
+            1_048_576,
+            Some(&config),
+        )
+        .unwrap();
+        let e: NominalMotionEnvelope = serde_json::from_value(output[1].1.payload.clone()).unwrap();
+        assert_eq!(e.pairs[0].result.dominance, Dominance::DirectOnly);
+        assert_eq!(e.pairs[0].result.value_si, Some(0.0));
+        assert!(e.pairs[0].result.mmi.is_none());
+        let output = products(
+            &store,
+            &[&site],
+            &producer(),
+            instant(3_000_000_000),
+            3_000_000_000,
+            2400,
+            Some(&config),
+        )
+        .unwrap();
+        assert!(
+            output
+                .iter()
+                .all(|(_, e)| serde_json::to_vec(e).unwrap().len() <= 2400)
+        );
+    }
+    #[test]
+    fn submitted_source_conversion_refuses_ml_lower_bound_wrong_measure_and_withdrawal() {
+        let original = authored_parents().remove(0);
+        let field: SourcePredictionField = serde_json::from_value(original.payload).unwrap();
+        let point = GeoPoint::new(34.5, -117.5, 0.0).unwrap();
+        let cell = eew_source::ground_motion::predict_point(
+            &field.config,
+            &field.source,
+            &point,
+            field.measure,
+        )
+        .unwrap();
+        let convert = |s: &SourceRevisionV2, m| {
+            eew_source::motion_envelope::source_larger_horizontal(m, s, &cell)
+        };
+        assert!(convert(&field.source, field.measure).unwrap().is_some());
+        assert!(convert(&field.source, source_prediction::Measure::Pgv).is_err());
+        for scale in ["ML", "Mw_lower_bound"] {
+            let mut s = field.source.clone();
+            s.magnitude = MagnitudeEstimate::ProvisionalUncalibrated {
+                value: 6.0,
+                scale: scale.to_owned(),
+                uncertainty: None,
+            };
+            assert!(convert(&s, field.measure).is_err());
+        }
+        let mut s = field.source.clone();
+        s.lifecycle = LifecycleState::Cancelled;
+        assert!(convert(&s, field.measure).is_err());
+    }
     #[test]
     fn nominal_site_original_inputs_leases_identity_and_privacy_are_preserved() {
         let mut store = store();
@@ -533,6 +870,7 @@ pub(crate) mod tests {
             instant(2_000_000_000),
             2_000_000_000,
             1_048_576,
+            None,
         )
         .unwrap();
         assert_eq!(outputs.len(), 1);
@@ -586,7 +924,8 @@ pub(crate) mod tests {
                 &producer(),
                 instant(2_000_000_000),
                 2_000_000_000,
-                1_048_576
+                1_048_576,
+                None
             )
             .unwrap()
             .is_empty()
@@ -598,6 +937,7 @@ pub(crate) mod tests {
             instant(10_000_000_000),
             10_000_000_000,
             1_048_576,
+            None,
         )
         .unwrap();
         let p: NominalSiteMotion = serde_json::from_value(expired[0].1.payload.clone()).unwrap();
@@ -622,13 +962,23 @@ pub(crate) mod tests {
                 &producer(),
                 instant(2_000_000_000),
                 2_000_000_000,
-                1_048_576
+                1_048_576,
+                None
             )
             .unwrap()
             .len(),
             1
         );
-        let future = products(&store, &[&site], &producer(), instant(0), 0, 1_048_576).unwrap();
+        let future = products(
+            &store,
+            &[&site],
+            &producer(),
+            instant(0),
+            0,
+            1_048_576,
+            None,
+        )
+        .unwrap();
         let p: NominalSiteMotion = serde_json::from_value(future[0].1.payload.clone()).unwrap();
         assert!(p.tracks.iter().all(|t| t.result
             == PointResult::Unavailable {
@@ -639,7 +989,16 @@ pub(crate) mod tests {
     fn nominal_site_bounds_inactive_and_invalid_parents_withhold_numbers() {
         let mut store = store();
         let mut site = site();
-        let empty = products(&store, &[&site], &producer(), instant(0), 0, 1_048_576).unwrap();
+        let empty = products(
+            &store,
+            &[&site],
+            &producer(),
+            instant(0),
+            0,
+            1_048_576,
+            None,
+        )
+        .unwrap();
         assert_eq!(empty[0].1.payload["state"], "no_current_inputs");
         for parent in authored_parents() {
             store.apply(Operation::Upsert, parent).unwrap();
@@ -651,6 +1010,7 @@ pub(crate) mod tests {
             instant(2_000_000_000),
             2_000_000_000,
             2400,
+            None,
         )
         .unwrap();
         assert_eq!(bounded[0].1.payload["state"], "message_budget_exceeded");
@@ -663,6 +1023,7 @@ pub(crate) mod tests {
             instant(2_000_000_000),
             2_000_000_000,
             1_048_576,
+            None,
         )
         .unwrap();
         assert_eq!(inactive[0].1.payload["state"], "site_inactive");
@@ -677,6 +1038,7 @@ pub(crate) mod tests {
             instant(2_000_000_000),
             2_000_000_000,
             1_048_576,
+            None,
         )
         .unwrap();
         assert_eq!(refused[0].1.payload["state"], "input_validation_refused");
@@ -692,6 +1054,7 @@ pub(crate) mod tests {
             instant(2_000_000_000),
             2_000_000_000,
             1_048_576,
+            None,
         )
         .unwrap();
         assert_eq!(capacity[0].1.payload["state"], "input_capacity_exceeded");
@@ -731,6 +1094,9 @@ pub(crate) mod tests {
         )?)?)?;
         let source_sha = format!("{:x}", Sha256::digest(&source_bytes));
         assert_eq!(expected["source_sha256"], source_sha);
+        let envelope_policy = std::env::var("EEW_NOMINAL_ENVELOPE")
+            .ok()
+            .map(|_| envelope_config());
         let mut records = 0;
         let mut lookups = 0;
         let mut supported = 0;
@@ -774,11 +1140,56 @@ pub(crate) mod tests {
                     now,
                     record["at_ns"].as_u64().ok_or("position")?,
                     1_048_576,
+                    envelope_policy.as_ref(),
                 )?;
-                assert_eq!(products.len(), points.len());
-                for ((_, product), reference) in products.iter().zip(points) {
+                assert_eq!(
+                    products.len(),
+                    points.len() * if envelope_policy.is_some() { 2 } else { 1 }
+                );
+                for ((_, product), reference) in products
+                    .iter()
+                    .filter(|(_, p)| p.payload_schema_version == site_motion::SCHEMA)
+                    .zip(points)
+                {
                     let p: NominalSiteMotion = serde_json::from_value(product.payload.clone())?;
                     let track = &p.tracks[0];
+                    if envelope_policy.is_some() {
+                        let child = products
+                            .iter()
+                            .find(|(_, e)| {
+                                e.payload_schema_version == eew_products::motion_envelope::SCHEMA
+                                    && e.payload["site_id"] == p.site_id
+                            })
+                            .ok_or("envelope child")?;
+                        let result: eew_products::motion_envelope::NominalMotionEnvelope =
+                            serde_json::from_value(child.1.payload.clone())?;
+                        result.validate()?;
+                        let PointResult::DirectMotion { cell } = &track.result else {
+                            return Err("direct point".into());
+                        };
+                        assert_eq!(result.pairs.len(), 1);
+                        assert_eq!(result.pairs[0].result.value_si, cell.value_si);
+                        assert_eq!(
+                            result.pairs[0].result.dominance,
+                            if cell.value_si.is_some() {
+                                eew_products::motion_envelope::Dominance::DirectOnly
+                            } else {
+                                eew_products::motion_envelope::Dominance::Neither
+                            }
+                        );
+                        assert_eq!(
+                            result.reference_expiry_unix_nanos,
+                            product.expiry_utc.map(|t| t.unix_nanos())
+                        );
+                        assert_eq!(
+                            result.reference_payload_sha256,
+                            format!(
+                                "{:x}",
+                                Sha256::digest(serde_json::to_vec(&product.payload)?)
+                            )
+                        );
+                    }
+
                     assert_eq!(
                         track.parent_payload_sha256,
                         format!(
@@ -831,7 +1242,7 @@ pub(crate) mod tests {
         let result = serde_json::json!({"evidence_class":"historical_scientific_replay","boundary":"retained original finite-window inputs and modeled frame-ready replay UTC; nominal surface references, not captured latency, source inference or selection",
             "records":records,"points":lookups,"supported":supported,"unavailable":lookups-supported,
             "maximum_absolute_si_difference":max_difference[0],"maximum_absolute_distance_difference_km":max_difference[1],"maximum_absolute_mmi_difference":max_difference[2],
-            "original_payloads_unchanged":true,"source_sha256":source_sha});
+            "named_maximum_checked":envelope_policy.is_some(),"original_payloads_unchanged":true,"source_sha256":source_sha});
         if let Ok(path) = std::env::var("EEW_NOMINAL_SITE_RESULT") {
             std::fs::write(path, serde_json::to_vec_pretty(&result)?)?;
         }

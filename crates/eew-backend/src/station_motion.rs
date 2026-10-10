@@ -29,6 +29,8 @@ use crate::{
 pub struct HistoricalMotionConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direct_nowcast: Option<eew_products::direct_motion::NowcastConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion_envelope_development: Option<eew_products::motion_envelope::EnvelopeConfig>,
     #[serde(skip_serializing_if = "is_false")]
     pub local_magnitude_development: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -42,6 +44,7 @@ impl Default for HistoricalMotionConfig {
     fn default() -> Self {
         Self {
             direct_nowcast: None,
+            motion_envelope_development: None,
             local_magnitude_development: false,
             mmi_development: false,
             maximum_groups: 128,
@@ -91,6 +94,14 @@ impl HistoricalMotionConfig {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(config) = &self.direct_nowcast {
             config.validate().map_err(|e| e.to_string())?;
+        }
+        if let Some(config) = &self.motion_envelope_development {
+            config.validate().map_err(|e| e.to_string())?;
+            if self.direct_nowcast.is_none() {
+                return Err(
+                    "motion envelope requires the explicit direct nowcast producer".to_owned(),
+                );
+            }
         }
         if !(1..=2048).contains(&self.maximum_groups)
             || !(1..=50_000).contains(&self.maximum_products)
@@ -701,6 +712,30 @@ fn measurement(value: &eew_core::WindowMotion) -> Result<MotionMeasurement, Back
 mod mmi_tests {
     use super::*;
 
+    #[test]
+    fn envelope_opt_in_requires_the_explicit_direct_producer() {
+        let mut config=HistoricalMotionConfig {motion_envelope_development:Some(eew_products::motion_envelope::EnvelopeConfig {
+            policy_id:eew_products::motion_envelope::POLICY_ID.to_owned(),conversion:eew_products::source_intensity::FieldConfig {
+                component_model_id:eew_products::source_intensity::COMPONENT_MODEL_ID.to_owned(),gmice_model_id:eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+                region:eew_products::source_intensity::Region::California,distance_basis:eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario},
+            include_mmi:false,maximum_pairs:128}),..Default::default()};
+        assert!(config.validate().is_err());
+        config.direct_nowcast = Some(eew_products::direct_motion::NowcastConfig {
+            grid: eew_products::grid::Grid::new("fixture", 34.0, 35.0, -118.0, -117.0, 2, 2)
+                .unwrap(),
+            radius_km: 60.0,
+            decay_exponent: 1.2,
+            extrapolation_radius_km: 10.0,
+            maximum_data_age_nanos: 10_000_000_000,
+        });
+        assert!(config.validate().is_ok());
+        config
+            .motion_envelope_development
+            .as_mut()
+            .unwrap()
+            .maximum_pairs = 0;
+        assert!(config.validate().is_err());
+    }
     #[test]
     fn coefficient_bits_and_legacy_default_configuration_are_pinned() -> Result<(), BackendError> {
         assert_eq!(

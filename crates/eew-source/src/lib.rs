@@ -7,6 +7,7 @@
 //! Event identities and lifecycle remain the consuming backend owner's job.
 
 pub mod ground_motion;
+pub mod motion_envelope;
 
 use std::collections::{BTreeMap, BTreeSet};
 

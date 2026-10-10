@@ -166,6 +166,7 @@ pub struct Projected {
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
+    motion_envelopes: Vec<StationProduct<eew_products::motion_envelope::NominalMotionEnvelope>>,
     hypocenter: Option<GeoPoint>,
     source_estimates: Vec<eew_products::source_v2::SourceRevisionV2>,
     source_magnitudes:
@@ -237,6 +238,7 @@ impl Projected {
                 .push(HeldProduct::of(envelope, drawn, decode_failed));
         }
         projected.bind_site_motion(envelopes);
+        projected.bind_motion_envelopes(envelopes);
         projected.finish()
     }
 
@@ -568,6 +570,24 @@ impl Projected {
                 self.site_motion
                     .push(StationProduct::of(envelope, reference));
             }
+            EnvelopeKind::SiteImpact
+                if envelope.payload_schema_version == eew_products::motion_envelope::SCHEMA =>
+            {
+                let value = decode!(eew_products::motion_envelope::NominalMotionEnvelope);
+                if value.validate().is_err()
+                    || value.product_id != envelope.product_id.as_str()
+                    || value.revision != envelope.revision.get()
+                    || value.evaluated_unix_nanos != envelope.effective_utc.unix_nanos()
+                    || value.reference_expiry_unix_nanos
+                        != envelope.expiry_utc.map(|t| t.unix_nanos())
+                    || value.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.motion_envelopes
+                    .push(StationProduct::of(envelope, value));
+            }
             EnvelopeKind::SiteImpact => {
                 let impact = decode!(SiteImpactUnavailable);
                 if envelope.payload_schema_version != SITE_IMPACT_UNAVAILABLE_SCHEMA
@@ -688,6 +708,160 @@ impl Projected {
             }
         }
         self.site_motion
+            .sort_by(|a, b| a.product_id.cmp(&b.product_id));
+    }
+
+    fn bind_motion_envelopes(&mut self, envelopes: &[ProductEnvelope]) {
+        use eew_products::{
+            motion_envelope::{self, EnvelopeState, SourceUse},
+            site_motion::PointResult,
+            source::{MagnitudeEstimate, SourceGeometry},
+        };
+        use sha2::{Digest, Sha256};
+        for envelope in std::mem::take(&mut self.motion_envelopes) {
+            let p = &envelope.payload;
+            let reference = self.site_motion.iter().find(|r| {
+                r.product_id.as_str() == p.reference_product_id
+                    && r.revision.get() == p.reference_revision
+            });
+            let raw = envelopes.iter().find(|r| {
+                r.product_id.as_str() == p.reference_product_id
+                    && r.revision.get() == p.reference_revision
+            });
+            let valid = reference.zip(raw).is_some_and(|(reference, raw)| {
+                let r = &reference.payload;
+                let hash = serde_json::to_vec(&raw.payload)
+                    .map(|v| format!("{:x}", Sha256::digest(v)))
+                    .unwrap_or_default();
+                if hash != p.reference_payload_sha256
+                    || r.site_id != p.site_id
+                    || r.site_revision != p.site_revision
+                    || r.evaluated_unix_nanos != p.evaluated_unix_nanos
+                    || r.evaluated_replay_nanos != p.evaluated_replay_nanos
+                    || r.state != p.reference_state
+                    || raw.expiry_utc.map(|t| t.unix_nanos()) != p.reference_expiry_unix_nanos
+                {
+                    return false;
+                }
+                let mut config_hash = Sha256::new();
+                config_hash.update(b"eew-nominal-motion-envelope-config/1\0");
+                config_hash.update(
+                    eew_products::source_intensity::COMPONENT_COEFFICIENT_BITS_SHA256.as_bytes(),
+                );
+                if p.config.include_mmi {
+                    config_hash.update(
+                        eew_products::intensity::WORDEN_BILINEAR_COEFFICIENT_BITS_SHA256.as_bytes(),
+                    );
+                }
+                let Ok(bytes) = serde_json::to_vec(&p.config) else {
+                    return false;
+                };
+                config_hash.update(bytes);
+                if format!("{:x}", config_hash.finalize()) != p.configuration_sha256 {
+                    return false;
+                }
+                let candidates = motion_envelope::pair_indices(r);
+                if p.candidate_pair_count != candidates.len() {
+                    return false;
+                }
+                if p.state != EnvelopeState::Evaluated {
+                    return true;
+                }
+                if p.pairs
+                    .iter()
+                    .map(|pair| {
+                        (
+                            pair.measure,
+                            pair.source_track_index,
+                            pair.direct_track_index,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    != candidates
+                {
+                    return false;
+                }
+                p.pairs.iter().all(|pair| {
+                    let direct = pair
+                        .direct_track_index
+                        .and_then(|i| match &r.tracks[i].result {
+                            PointResult::DirectMotion { cell } => cell.value_si,
+                            _ => None,
+                        });
+                    if direct != pair.direct_value_si {
+                        return false;
+                    }
+                    let Some(index) = pair.source_track_index else {
+                        return pair.source_component_conversion.is_none()
+                            && pair.source_use == SourceUse::NotSubmitted;
+                    };
+                    let track = &r.tracks[index];
+                    let PointResult::SourceMotion { cell } = &track.result else {
+                        return pair.source_component_conversion.is_none()
+                            && pair.source_use == SourceUse::InputUnavailable;
+                    };
+                    let Some(prediction) = &cell.prediction else {
+                        return pair.source_component_conversion.is_none()
+                            && pair.source_use == SourceUse::InputUnavailable;
+                    };
+                    let Some(field) = self.source_predictions.iter().find(|f| {
+                        f.product_id.as_str() == track.parent_product_id
+                            && f.revision.get() == track.parent_revision
+                    }) else {
+                        return false;
+                    };
+                    let source = &field.payload.source;
+                    let mw = match &source.magnitude {
+                        MagnitudeEstimate::Calibrated { value, scale, .. }
+                        | MagnitudeEstimate::ProvisionalUncalibrated { value, scale, .. }
+                            if scale == "Mw" && (5.0..=8.0).contains(value) =>
+                        {
+                            Some(*value)
+                        }
+                        _ => None,
+                    };
+                    let rrup = match &source.geometry {
+                        SourceGeometry::PointSource { hypocenter } => cell
+                            .point_surface_projection_distance_km
+                            .map(|d| d.hypot(hypocenter.depth_km())),
+                        _ => None,
+                    };
+                    let conversion = mw.zip(rrup).and_then(|(mw, d)| {
+                        eew_products::source_intensity::convert_component(
+                            track.measure,
+                            prediction.median_si,
+                            mw,
+                            d,
+                        )
+                        .ok()
+                    });
+                    match conversion {
+                        Some(conversion) => {
+                            pair.source_component_conversion.as_ref() == Some(&conversion)
+                                && pair.source_use == SourceUse::Converted
+                        }
+                        None => {
+                            pair.source_component_conversion.is_none()
+                                && pair.source_use == SourceUse::ConversionRefused
+                        }
+                    }
+                })
+            });
+            if valid {
+                self.motion_envelopes.push(envelope);
+            } else {
+                self.undecodable.push(EnvelopeKind::SiteImpact);
+                if let Some(row) = self
+                    .ledger
+                    .iter_mut()
+                    .find(|l| l.product_id == envelope.product_id)
+                {
+                    row.drawn = false;
+                    row.decode_failed = true;
+                }
+            }
+        }
+        self.motion_envelopes
             .sort_by(|a, b| a.product_id.cmp(&b.product_id));
     }
 
@@ -1027,6 +1201,20 @@ impl Projected {
             .iter()
             .filter(|r| {
                 r.payload.site_id == site_id.as_str() && r.payload.site_revision == revision.get()
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn motion_envelopes_for(
+        &self,
+        site_id: &OpaqueId,
+        revision: Revision,
+    ) -> Vec<&StationProduct<eew_products::motion_envelope::NominalMotionEnvelope>> {
+        self.motion_envelopes
+            .iter()
+            .filter(|e| {
+                e.payload.site_id == site_id.as_str() && e.payload.site_revision == revision.get()
             })
             .collect()
     }
@@ -2360,6 +2548,7 @@ mod tests {
         state.revision = site.revision;
         parents.push(state);
         parents.push(reference.clone());
+        check_submitted_envelope_reader(&parents, &p, site)?;
         let projected = Projected::from_envelopes(&parents);
         assert_eq!(
             projected
@@ -2497,6 +2686,247 @@ mod tests {
             let (text, unavailable_count) = render_text(&view);
             assert!(text.contains(reason), "{reason}: {text}");
             assert_eq!(unavailable_count, p.tracks.len(), "{text}");
+        }
+        Ok(())
+    }
+
+    fn check_submitted_envelope_reader(
+        parents: &[ProductEnvelope],
+        reference: &eew_products::site_motion::NominalSiteMotion,
+        site: &MonitoredSite,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::{
+            motion_envelope::{
+                self, EnvelopePair, EnvelopeState, NominalMotionEnvelope, SourceUse,
+            },
+            site_motion::PointResult,
+        };
+        use sha2::{Digest, Sha256};
+        let config = motion_envelope::EnvelopeConfig {
+            policy_id: motion_envelope::POLICY_ID.to_owned(),
+            conversion: eew_products::source_intensity::FieldConfig {
+                component_model_id: eew_products::source_intensity::COMPONENT_MODEL_ID.to_owned(),
+                gmice_model_id: eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+                region: eew_products::source_intensity::Region::California,
+                distance_basis:
+                    eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+            },
+            include_mmi: true,
+            maximum_pairs: 128,
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"eew-nominal-motion-envelope-config/1\0");
+        hash.update(eew_products::source_intensity::COMPONENT_COEFFICIENT_BITS_SHA256.as_bytes());
+        hash.update(eew_products::intensity::WORDEN_BILINEAR_COEFFICIENT_BITS_SHA256.as_bytes());
+        hash.update(serde_json::to_vec(&config)?);
+        let configuration_sha256 = format!("{:x}", hash.finalize());
+        let raw = parents.last().ok_or("reference")?;
+        let mut pairs = Vec::new();
+        for (measure, source, direct) in motion_envelope::pair_indices(reference) {
+            let conversion = if let Some(i) = source {
+                let t = &reference.tracks[i];
+                let original = parents
+                    .iter()
+                    .find(|p| p.product_id.as_str() == t.parent_product_id)
+                    .ok_or("source")?;
+                let f: eew_products::source_prediction::SourcePredictionField =
+                    serde_json::from_value(original.payload.clone())?;
+                let PointResult::SourceMotion { cell } = &t.result else {
+                    return Err("source point".into());
+                };
+                eew_source::motion_envelope::source_larger_horizontal(t.measure, &f.source, cell)?
+            } else {
+                None
+            };
+            let direct_value = direct.and_then(|i| match &reference.tracks[i].result {
+                PointResult::DirectMotion { cell } => cell.value_si,
+                _ => None,
+            });
+            let result = eew_source::motion_envelope::maximum(
+                measure,
+                conversion
+                    .as_ref()
+                    .map(|v| v.larger_horizontal_amplitude_si),
+                direct_value,
+                true,
+            )?;
+            pairs.push(EnvelopePair {
+                measure,
+                source_track_index: source,
+                direct_track_index: direct,
+                source_use: if source.is_none() {
+                    SourceUse::NotSubmitted
+                } else if conversion.is_some() {
+                    SourceUse::Converted
+                } else {
+                    SourceUse::InputUnavailable
+                },
+                source_component_conversion: conversion,
+                direct_value_si: direct_value,
+                conflicts: if source.is_some() && direct.is_some() {
+                    motion_envelope::CONFLICTS.to_vec()
+                } else {
+                    vec![]
+                },
+                result,
+            });
+        }
+        let p = NominalMotionEnvelope {
+            schema_version: motion_envelope::SCHEMA.to_owned(),
+            product_id: "envelope.fixture".to_owned(),
+            revision: 1,
+            site_id: reference.site_id.clone(),
+            site_revision: reference.site_revision,
+            reference_product_id: reference.product_id.clone(),
+            reference_revision: reference.revision,
+            reference_payload_sha256: format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&raw.payload)?)
+            ),
+            reference_expiry_unix_nanos: raw.expiry_utc.map(|t| t.unix_nanos()),
+            evaluated_replay_nanos: reference.evaluated_replay_nanos,
+            evaluated_unix_nanos: reference.evaluated_unix_nanos,
+            reference_state: reference.state,
+            configuration_sha256: configuration_sha256.clone(),
+            config,
+            state: EnvelopeState::Evaluated,
+            candidate_pair_count: pairs.len(),
+            pairs,
+            experimental: true,
+            warning_capability: false,
+            qualification: motion_envelope::QUALIFICATION.to_owned(),
+        };
+        p.validate()?;
+        let mut child = envelope(
+            &p.product_id,
+            ProductKind::SiteImpact,
+            Lifecycle::Active,
+            serde_json::to_value(&p)?,
+        );
+        child.payload_schema_version = motion_envelope::SCHEMA.to_owned();
+        child.expiry_utc = raw.expiry_utc;
+        child.producer.configuration_sha256 = Sha256Hex::parse(&configuration_sha256)?;
+        let mut inputs = parents.to_vec();
+        inputs.push(child.clone());
+        let projected = Projected::from_envelopes(&inputs);
+        assert_eq!(
+            projected
+                .motion_envelopes_for(&site.site_id, site.revision)
+                .len(),
+            1
+        );
+        for (pointer, value) in [
+            (
+                "/reference_payload_sha256",
+                serde_json::json!("f".repeat(64)),
+            ),
+            ("/reference_revision", serde_json::json!(99)),
+            ("/site_revision", serde_json::json!(99)),
+            ("/pairs/0/result/value_si", serde_json::json!(99.0)),
+            ("/pairs/0/result/total_sigma_ln", serde_json::json!(0.1)),
+            ("/pairs/0/source_track_index", serde_json::json!(63)),
+            ("/config/include_mmi", serde_json::json!(false)),
+            ("/warning_capability", serde_json::json!(true)),
+        ] {
+            let mut bad = inputs.clone();
+            *bad.last_mut()
+                .ok_or("child")?
+                .payload
+                .pointer_mut(pointer)
+                .ok_or("pointer")? = value;
+            assert!(
+                Projected::from_envelopes(&bad)
+                    .motion_envelopes_for(&site.site_id, site.revision)
+                    .is_empty(),
+                "{pointer}"
+            );
+        }
+        let mut unbound = inputs.clone();
+        unbound.remove(parents.len() - 1);
+        assert!(
+            Projected::from_envelopes(&unbound)
+                .motion_envelopes_for(&site.site_id, site.revision)
+                .is_empty()
+        );
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let now = raw.effective_utc;
+        let backend = crate::client::BackendView {
+            connection: crate::client::Connection::Compatible,
+            clock: Some(eew_protocol::ClockState {
+                state: eew_protocol::ClockRunState::Paused,
+                observed_at_utc: now,
+                data_time_utc: Some(now),
+                replay_position_ns: Some(0),
+                clock_uncertainty_ns: 0,
+                rate: eew_protocol::Rate::ORIGINAL,
+            }),
+            ..Default::default()
+        };
+        let render = |view: &crate::client::BackendView| {
+            let mut text = String::new();
+            let mut unavailable = 0;
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_min_size(egui::vec2(1800.0, 12000.0));
+                        crate::site_ui::motion_envelopes(ui, &projected, site, view);
+                    });
+                });
+                if let Some(tree) = output.platform_output.accesskit_update {
+                    text = tree
+                        .nodes
+                        .iter()
+                        .flat_map(|(_, n)| [n.label(), n.value()])
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    unavailable = tree
+                        .nodes
+                        .iter()
+                        .filter(|(_, n)| {
+                            n.value() == Some("unavailable") && n.children().is_empty()
+                        })
+                        .count();
+                }
+            }
+            (text, unavailable)
+        };
+        let (text, _) = render(&backend);
+        for phrase in [
+            "submitted maximum",
+            "basis conflicts",
+            "original reference",
+            "total uncertainty and covariance",
+            "unknown",
+            "does not bound actual shaking",
+        ] {
+            assert!(text.contains(phrase), "{phrase}: {text}");
+        }
+        for view in [
+            crate::client::BackendView {
+                clock: None,
+                ..backend.clone()
+            },
+            crate::client::BackendView {
+                connection: crate::client::Connection::Connecting,
+                ..backend.clone()
+            },
+            crate::client::BackendView {
+                clock: Some(eew_protocol::ClockState {
+                    data_time_utc: raw.expiry_utc,
+                    ..backend.clock.ok_or("clock")?
+                }),
+                ..backend.clone()
+            },
+        ] {
+            let (_, count) = render(&view);
+            assert!(
+                count >= p.pairs.len() * 4,
+                "held amplitudes/separation must be withheld"
+            );
         }
         Ok(())
     }

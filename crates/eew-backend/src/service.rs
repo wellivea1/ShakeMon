@@ -519,6 +519,11 @@ impl BackendService {
             capabilities
                 .product_schema_versions
                 .push(eew_products::site_motion::SCHEMA.to_owned());
+            if self.motion_envelope_config().is_some() {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::motion_envelope::SCHEMA.to_owned());
+            }
         }
         if self.session.as_ref().is_some_and(|session| {
             session.verified.descriptor().source_development.is_some()
@@ -1224,7 +1229,13 @@ impl BackendService {
         let Some(now) = self.clock().data_time_utc else {
             return Ok(Vec::new());
         };
-        if self.sites.len() > capacity {
+        let config = self.motion_envelope_config();
+        if self
+            .sites
+            .len()
+            .saturating_mul(if config.is_some() { 2 } else { 1 })
+            > capacity
+        {
             return Ok(Vec::new());
         }
         crate::site::motion::products(
@@ -1234,7 +1245,19 @@ impl BackendService {
             now,
             self.position_ns,
             budget,
+            config,
         )
+    }
+
+    fn motion_envelope_config(&self) -> Option<&eew_products::motion_envelope::EnvelopeConfig> {
+        self.session
+            .as_ref()?
+            .verified
+            .descriptor()
+            .station_motion_development
+            .as_ref()?
+            .motion_envelope_development
+            .as_ref()
     }
 
     fn replay_duration_ns(&self) -> u64 {

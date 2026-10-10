@@ -635,6 +635,7 @@ pub fn panel(
             ),
         }
         nominal_site_motion(ui, projected, &site.payload, backend);
+        motion_envelopes(ui, projected, &site.payload, backend);
         field_references(ui, projected, &site.payload, backend);
 
         ui.horizontal(|ui| {
@@ -1154,6 +1155,167 @@ pub(crate) fn nominal_site_motion(
                     .map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
             );
             small(ui, &track.basis);
+        }
+    }
+}
+
+/// Shows only backend-authored maxima; held values lose availability with their
+/// original replay lease or sample age. Never estimates a posterior in the UI.
+pub(crate) fn motion_envelopes(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use eew_products::site_motion::PointResult;
+    let envelopes = projected.motion_envelopes_for(&site.site_id, site.revision);
+    if envelopes.is_empty() {
+        return;
+    }
+    heading(ui, "Experimental submitted-amplitude maximum");
+    small(ui, eew_products::motion_envelope::QUALIFICATION);
+    let now = backend
+        .clock
+        .as_ref()
+        .and_then(|c| c.data_time_utc)
+        .map(|t| t.unix_nanos());
+    for envelope in envelopes {
+        let p = &envelope.payload;
+        exact_field(ui, "Named policy", &p.config.policy_id);
+        exact_field(ui, "Envelope state", &format!("{:?}", p.state));
+        exact_field(ui, "Envelope revision", &p.revision.to_string());
+        exact_field(
+            ui,
+            "Original reference",
+            &format!(
+                "{} revision {}",
+                p.reference_product_id, p.reference_revision
+            ),
+        );
+        exact_field(ui, "Reference payload SHA-256", &p.reference_payload_sha256);
+        exact_field(ui, "Configuration SHA-256", &p.configuration_sha256);
+        let reference = projected
+            .site_motion_for(&site.site_id, site.revision)
+            .into_iter()
+            .find(|r| {
+                r.product_id.as_str() == p.reference_product_id
+                    && r.revision.get() == p.reference_revision
+            });
+        for pair in &p.pairs {
+            heading(ui, &format!("Submitted maximum · {:?}", pair.measure));
+            let mut reason = if !backend.connection.is_current() {
+                Some("backend snapshot not current")
+            } else if !site.active {
+                Some("site monitoring inactive")
+            } else if now.is_none() {
+                Some("reported replay clock unavailable")
+            } else if now.is_some_and(|t| t < p.evaluated_unix_nanos) {
+                Some("reference is ahead of replay clock")
+            } else if p
+                .reference_expiry_unix_nanos
+                .zip(now)
+                .is_none_or(|(e, t)| t >= e)
+            {
+                Some("original reference lease unavailable or expired")
+            } else {
+                None
+            };
+            if let Some(reference) = reference {
+                for (label, index) in [
+                    ("Source track", pair.source_track_index),
+                    ("Direct track", pair.direct_track_index),
+                ] {
+                    if let Some(index) = index {
+                        let track = &reference.payload.tracks[index];
+                        exact_field(
+                            ui,
+                            label,
+                            &format!(
+                                "{} revision {}",
+                                track.parent_product_id, track.parent_revision
+                            ),
+                        );
+                        small(ui, &track.basis);
+                        if let PointResult::DirectMotion { cell } = &track.result {
+                            let age = now
+                                .and_then(|t| t.checked_sub(p.evaluated_unix_nanos))
+                                .filter(|t| *t >= 0)
+                                .zip(cell.oldest_data_age_nanos)
+                                .and_then(|(e, a)| a.checked_add(e));
+                            let limit = projected
+                                .direct_nowcasts()
+                                .iter()
+                                .find(|f| f.product_id.as_str() == track.parent_product_id)
+                                .map(|f| f.payload.config.maximum_data_age_nanos);
+                            if cell.value_si.is_some() && age.zip(limit).is_none_or(|(a, m)| a >= m)
+                            {
+                                reason.get_or_insert(
+                                    "direct samples are stale or their age is unavailable",
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                reason.get_or_insert("original reference unavailable");
+            }
+            exact_field(
+                ui,
+                "Availability",
+                reason.unwrap_or("experimental submitted maximum available"),
+            );
+            let amplitude = |v: Option<f64>| {
+                if reason.is_some() {
+                    "unavailable".to_owned()
+                } else {
+                    v.map_or_else(
+                        || "unavailable".to_owned(),
+                        |v| format!("{v:.6e} {}", pair.measure.units()),
+                    )
+                }
+            };
+            exact_field(
+                ui,
+                "Converted source amplitude",
+                &amplitude(pair.source_value_si()),
+            );
+            exact_field(ui, "Direct amplitude", &amplitude(pair.direct_value_si));
+            exact_field(ui, "Submitted maximum", &amplitude(pair.result.value_si));
+            exact_field(ui, "Source use", &format!("{:?}", pair.source_use));
+            exact_field(ui, "Dominance", &format!("{:?}", pair.result.dominance));
+            exact_field(ui, "Basis conflicts", &format!("{:?}", pair.conflicts));
+            exact_field(
+                ui,
+                "Descriptive ln(direct/source)",
+                &if reason.is_some() {
+                    "unavailable".to_owned()
+                } else {
+                    pair.result.ln_direct_over_source.map_or_else(
+                        || "undefined at missing or zero input".to_owned(),
+                        |v| format!("{v:.6}"),
+                    )
+                },
+            );
+            if let Some(c) = &pair.source_component_conversion {
+                exact_field(
+                    ui,
+                    "Component conversion ln sigma",
+                    &c.conversion_sigma_ln.to_string(),
+                );
+            }
+            if let Some(mmi) = &pair.result.mmi {
+                exact_field(
+                    ui,
+                    "Separate relation-only MMI",
+                    &if reason.is_some() {
+                        "unavailable".to_owned()
+                    } else {
+                        format!("{:.1} MMI", mmi.value)
+                    },
+                );
+                exact_field(ui, "GMICE scatter", &format!("{} MMI", mmi.sigma));
+            }
+            exact_field(ui, "Total uncertainty and covariance", "unknown");
         }
     }
 }

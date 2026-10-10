@@ -1713,6 +1713,14 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
     descriptor.station_motion_development =
         Some(eew_backend::station_motion::HistoricalMotionConfig {
             mmi_development: true,
+            motion_envelope_development: Some(eew_products::motion_envelope::EnvelopeConfig {
+                policy_id:eew_products::motion_envelope::POLICY_ID.to_owned(),
+                conversion:eew_products::source_intensity::FieldConfig {
+                    component_model_id:eew_products::source_intensity::COMPONENT_MODEL_ID.to_owned(),
+                    gmice_model_id:eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+                    region:eew_products::source_intensity::Region::California,
+                    distance_basis:eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario},
+                include_mmi:true,maximum_pairs:128 }),
             direct_nowcast: Some(NowcastConfig {
                 grid: eew_products::grid::Grid::new(
                     "authored-direct",
@@ -1741,7 +1749,61 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             .iter()
             .any(|v| v == SCHEMA)
     );
+    let create = backend.handle(&command_in(
+        &epoch,
+        "direct.private.site",
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
+                label: "private direct fixture".to_owned(),
+                latitude_degrees: 34.0,
+                longitude_degrees: -118.0,
+                elevation_metres: None,
+                horizontal_uncertainty_metres: 50.0,
+                location_source: eew_protocol::LocationSource::Manual,
+                location_provider: None,
+                acquired_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                persistence: eew_protocol::SitePersistencePolicy::SessionOnly,
+                privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                active: true,
+                local_decision_profile_id: None,
+            }),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(
+        create.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        create.result
+    );
     let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    // The large forward seek consumes the delta change budget. Scientific
+    // parents are retained; the old value-free reference waits for a free tick.
+    let held = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
+        .ok_or("held envelope")?;
+    assert_eq!(held.payload["state"], "reference_unavailable");
+    backend.advance_to(49_000_000_001)?;
+    let envelope_products = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(envelope_products.len(), 1);
+    let envelope: eew_products::motion_envelope::NominalMotionEnvelope =
+        serde_json::from_value(envelope_products[0].payload.clone())?;
+    envelope.validate()?;
+    assert_eq!(envelope.pairs.len(), 2);
+    assert!(envelope.pairs.iter().all(|p| p.source_track_index.is_none()
+        && p.result.value_si.is_some()
+        && p.result.dominance == eew_products::motion_envelope::Dominance::DirectOnly));
+
     assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
     let products = backend
         .store()
@@ -1798,6 +1860,12 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         };
         let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
         reducer.apply_snapshot(&snapshot)?;
+        let recovered_envelope = reducer
+            .current_of_kind(ProductKind::SiteImpact)
+            .into_iter()
+            .find(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
+            .ok_or("envelope reconnect")?;
+        assert_eq!(recovered_envelope, &envelope_products[0]);
         let recovered = reducer.current_of_kind(ProductKind::GroundMotionGrid);
         assert_eq!(recovered.len(), 2);
         for envelope in recovered {
@@ -1816,6 +1884,16 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(products, repeated);
+    backend.advance_to(49_000_000_001)?;
+    let repeated_envelopes = backend
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(envelope_products, repeated_envelopes);
+
     let epoch = seek_to(&mut backend, &epoch, 70_000_000_000)?;
     for envelope in backend
         .store()
