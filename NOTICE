@@ -88,3 +88,15 @@ GPL, and resolve any UNKNOWN rights for material included in that release.
 This license and notice do not establish provider permission, patent freedom to
 operate, scientific validity, operational qualification, or earthquake warning
 capability.
+
+USGS nshmp-haz commit 35e140b8eb665e35d373dbd4a96d2204ce7f2592 supplies
+public-domain BA08 coefficient values and NGA-West1 regression expectations
+under its LICENSE.md declaration. The reference calculator independently
+implements the named original Boore-Atkinson (2008) equations. The filtered
+ba08-usgs-reference.json fixture preserves that source and declaration;
+project-authored interface, implementation and test code use the project license.
+No Java runtime, upstream source, dependent library, paper or natural waveform is
+bundled. Coefficient/reference conformance does not select an operational model,
+calibrate this platform, convert its ML to Mw, establish site properties, or
+authorize warning use. See https://pubs.usgs.gov/publication/70000554 and
+https://github.com/usgs/nshmp-haz/blob/35e140b8eb665e35d373dbd4a96d2204ce7f2592/LICENSE.md.

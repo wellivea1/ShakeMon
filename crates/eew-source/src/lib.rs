@@ -6,6 +6,8 @@
 //! geometry and quality scores are deliberately absent from the fit interface.
 //! Event identities and lifecycle remain the consuming backend owner's job.
 
+pub mod ground_motion;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use eew_domain::UtcTimestamp;
