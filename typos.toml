@@ -13,6 +13,8 @@ extend-exclude = [
 ]
 
 [default.extend-words]
+# Published Boore-Atkinson model prefix and original USGS case identities.
+BA = "BA"
 datas = "datas"
 FinDer = "FinDer"
 libmseed = "libmseed"
