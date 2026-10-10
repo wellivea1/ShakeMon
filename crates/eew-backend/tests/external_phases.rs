@@ -72,6 +72,7 @@ fn session(
         let path = directory.path().join(name);
         fs::write(&path, bytes)?;
         files.push(FileReference {
+            metadata_source_url: None,
             kind,
             path,
             sha256: format!("{:x}", Sha256::digest(bytes)),
@@ -108,6 +109,90 @@ fn session(
             metadata_source_url: Some("https://example.invalid/authored-stationxml".to_owned()),
         },
     ))
+}
+
+#[test]
+fn per_file_stationxml_urls_keep_distinct_provenance_and_legacy_fallback()
+-> Result<(), Box<dyn Error>> {
+    let (directory, mut descriptor) = session(
+        &metadata("1999-01-01T00:00:00Z", ""),
+        &format!("{HEADER}\n{ROW}"),
+    )?;
+    descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+    let second = metadata("1999-01-01T00:00:00Z", "").replace("AAA", "BBB");
+    let path = directory.path().join("second.xml");
+    fs::write(&path, &second)?;
+    descriptor.files.push(FileReference {
+        metadata_source_url: Some("https://example.invalid/BBB.xml".to_owned()),
+        kind: ReferenceKind::StationMetadata,
+        path,
+        sha256: format!("{:x}", Sha256::digest(second.as_bytes())),
+        canonical_source: None,
+    });
+    let admitted =
+        eew_backend::detection::admit_session_metadata(&mut verify(descriptor.clone())?)?;
+    assert!(admitted.refusals.is_empty());
+    assert_eq!(admitted.snapshots.len(), 2);
+    assert_eq!(
+        admitted.snapshots[0].provenance().source_url(),
+        "https://example.invalid/authored-stationxml"
+    );
+    assert_eq!(
+        admitted.snapshots[1].provenance().source_url(),
+        "https://example.invalid/BBB.xml"
+    );
+    descriptor.metadata_source_url = None;
+    descriptor.files[1].metadata_source_url = Some("https://example.invalid/AAA.xml".to_owned());
+    let admitted =
+        eew_backend::detection::admit_session_metadata(&mut verify(descriptor.clone())?)?;
+    assert!(admitted.refusals.is_empty());
+    assert_eq!(
+        admitted.snapshots[0].provenance().source_url(),
+        "https://example.invalid/AAA.xml"
+    );
+    assert_eq!(
+        admitted.snapshots[1].provenance().source_url(),
+        "https://example.invalid/BBB.xml"
+    );
+    descriptor.files[1].metadata_source_url = None;
+    let admitted =
+        eew_backend::detection::admit_session_metadata(&mut verify(descriptor.clone())?)?;
+    assert_eq!(admitted.snapshots.len(), 1);
+    assert_eq!(admitted.refusals.len(), 1);
+    assert_eq!(
+        admitted.snapshots[0].provenance().source_url(),
+        "https://example.invalid/BBB.xml"
+    );
+    descriptor.files[1].metadata_source_url = Some(String::new());
+    descriptor.metadata_source_url = Some("https://example.invalid/fallback.xml".to_owned());
+    let admitted = eew_backend::detection::admit_session_metadata(&mut verify(descriptor)?)?;
+    assert_eq!(admitted.snapshots.len(), 1);
+    assert_eq!(admitted.refusals.len(), 1);
+    assert_eq!(
+        admitted.snapshots[0].provenance().source_url(),
+        "https://example.invalid/BBB.xml"
+    );
+    Ok(())
+}
+
+#[test]
+fn per_file_metadata_url_requires_schema_six_and_metadata_kind() -> Result<(), Box<dyn Error>> {
+    let (_directory, mut descriptor) = session(
+        &metadata("1999-01-01T00:00:00Z", ""),
+        &format!("{HEADER}\n{ROW}"),
+    )?;
+    descriptor.files[1].metadata_source_url = Some("https://example.invalid/AAA.xml".to_owned());
+    assert!(matches!(
+        verify(descriptor.clone()),
+        Err(SessionError::InvalidFileMetadataSourceUrl { index: 1 })
+    ));
+    descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+    descriptor.files[0].metadata_source_url = descriptor.files[1].metadata_source_url.take();
+    assert!(matches!(
+        verify(descriptor),
+        Err(SessionError::InvalidFileMetadataSourceUrl { index: 0 })
+    ));
+    Ok(())
 }
 
 #[test]
@@ -260,6 +345,7 @@ fn external_phase_sources_with_metadata_need_no_waveform_object() -> Result<(), 
     let path = directory.path().join("external-station.xml");
     fs::write(&path, bytes.as_bytes())?;
     descriptor.files.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::StationMetadata,
         path,
         sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),

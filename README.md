@@ -173,6 +173,12 @@ session before adoption. No source is inferred with fewer than four distinct
 supported stations. Regional calibration, natural multi-station accuracy,
 global fallback and qualified system detection remain open.
 
+Each `station_metadata` file may declare its own `metadata_source_url` in
+schema 6, preserving distinct StationXML retrieval provenance in a multi-station
+session. An omitted file URL uses the existing session URL; an explicit invalid
+URL is refused rather than replaced by that fallback. Other file kinds and
+schemas 1–5 reject this override.
+
 Historical-session schema 6 additionally accepts `system_source_development`.
 Put the same fitting/retention/work configuration under its `source` field,
 with `availability_delay_nanos` set to zero, and explicitly select compensated

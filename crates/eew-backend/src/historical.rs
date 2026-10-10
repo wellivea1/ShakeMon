@@ -70,6 +70,9 @@ pub enum ReferenceKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileReference {
+    /// Schema-6 StationXML retrieval URL, overriding the legacy session fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_source_url: Option<String>,
     pub kind: ReferenceKind,
     /// Where the file is, on the machine opening the session.
     pub path: PathBuf,
@@ -547,6 +550,10 @@ pub struct ExternalReference {
 /// that will be worked around.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SessionError {
+    #[error(
+        "metadata source URL at file reference {index} requires StationMetadata and session schema 6"
+    )]
+    InvalidFileMetadataSourceUrl { index: usize },
     #[error("development source configuration requires historical-session schema 4, 5 or 6")]
     SourceRequiresSchema4,
     #[error("explicit station processing requires historical-session schema 5 or 6")]
@@ -726,6 +733,14 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
         return Err(SessionError::UnsupportedSchema {
             observed: descriptor.schema_version.clone(),
         });
+    }
+    for (index, file) in descriptor.files.iter().enumerate() {
+        if file.metadata_source_url.is_some()
+            && (descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+                || file.kind != ReferenceKind::StationMetadata)
+        {
+            return Err(SessionError::InvalidFileMetadataSourceUrl { index });
+        }
     }
     if descriptor.station_processing.is_some()
         && !matches!(
@@ -1095,12 +1110,14 @@ mod tests {
         let descriptor = session(
             vec![
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::WaveformObject,
                     path: waveform,
                     sha256: waveform_hash,
                     canonical_source: Some("FDSN:XF_TEST_00_H_H_Z".to_owned()),
                 },
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::StationMetadata,
                     path: metadata,
                     sha256: metadata_hash,
@@ -1136,6 +1153,7 @@ mod tests {
         let descriptor = session(
             vec![
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::WaveformObject,
                     path: waveform,
                     // A digest of something else entirely.
@@ -1143,6 +1161,7 @@ mod tests {
                     canonical_source: Some("FDSN:XF_TEST_00_H_H_Z".to_owned()),
                 },
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::StationMetadata,
                     path: metadata,
                     sha256: metadata_hash,
@@ -1171,12 +1190,14 @@ mod tests {
         let descriptor = session(
             vec![
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::WaveformObject,
                     path: scratch.directory.join("never-written.ms"),
                     sha256: "0".repeat(64),
                     canonical_source: Some("FDSN:XF_TEST_00_H_H_Z".to_owned()),
                 },
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::StationMetadata,
                     path: metadata,
                     sha256: metadata_hash,
@@ -1199,6 +1220,7 @@ mod tests {
         // out.
         let mut empty_channels = session(Vec::new(), Vec::new());
         empty_channels.files = vec![FileReference {
+            metadata_source_url: None,
             kind: ReferenceKind::StationMetadata,
             path: PathBuf::from("nowhere"),
             sha256: "0".repeat(64),
@@ -1211,6 +1233,7 @@ mod tests {
 
         let mut backwards = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::StationMetadata,
                 path: PathBuf::from("nowhere"),
                 sha256: "0".repeat(64),
@@ -1226,6 +1249,7 @@ mod tests {
     fn waveforms_without_metadata_are_refused() {
         let descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::WaveformObject,
                 path: PathBuf::from("nowhere.ms"),
                 sha256: "0".repeat(64),
@@ -1242,6 +1266,7 @@ mod tests {
     fn a_channel_with_no_material_behind_it_is_refused() {
         let descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::StationMetadata,
                 path: PathBuf::from("nowhere.xml"),
                 sha256: "0".repeat(64),
@@ -1261,6 +1286,7 @@ mod tests {
     fn a_descriptor_round_trips_through_its_own_schema() {
         let descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::WaveformObject,
                 path: PathBuf::from("data.ms"),
                 sha256: "a".repeat(64),
@@ -1308,6 +1334,7 @@ mod tests {
     fn legacy_schema_one_remains_readable_but_cannot_author_science() {
         let mut descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::WaveformObject,
                 path: PathBuf::from("data.ms"),
                 sha256: "a".repeat(64),

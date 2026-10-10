@@ -172,6 +172,7 @@ fn fixture(
         let path = dir.path().join(name);
         fs::write(&path, bytes)?;
         files.push(FileReference {
+            metadata_source_url: None,
             kind,
             path,
             sha256: format!("{:x}", Sha256::digest(bytes)),

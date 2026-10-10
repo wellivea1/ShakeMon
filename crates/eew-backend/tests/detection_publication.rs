@@ -299,6 +299,7 @@ fn write_session_with_epoch(
         let canonical = format!("FDSN:{NETWORK}_{STATION}_{LOCATION}_H_H_{}", &channel[2..]);
         channels.push(canonical.clone());
         files.push(FileReference {
+            metadata_source_url: None,
             kind: ReferenceKind::WaveformObject,
             path,
             sha256: hex(&Sha256::digest(&bytes)),
@@ -315,6 +316,7 @@ fn write_session_with_epoch(
     let metadata_path = scratch.directory.join("station.xml");
     fs::write(&metadata_path, metadata.as_bytes())?;
     files.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::StationMetadata,
         path: metadata_path,
         sha256: hex(&Sha256::digest(metadata.as_bytes())),
@@ -445,6 +447,7 @@ fn write_system_source_session(
     let metadata_path = scratch.directory.join("system-stations.xml");
     fs::write(&metadata_path, &xml)?;
     descriptor.files.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::StationMetadata,
         path: metadata_path,
         sha256: hex(&Sha256::digest(xml.as_bytes())),
@@ -523,6 +526,7 @@ fn write_system_source_session(
             let canonical = format!("FDSN:{NETWORK}_{station}_{LOCATION}_H_H_{}", &channel[2..]);
             descriptor.channels.push(canonical.clone());
             descriptor.files.push(FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::WaveformObject,
                 path: object_path,
                 sha256: hex(&Sha256::digest(&bytes)),
@@ -1195,6 +1199,212 @@ fn station_motion_consumes_retained_natural_contexts() -> Result<(), Box<dyn Err
 }
 
 #[test]
+#[ignore = "requires explicitly pinned coincident development sessions and a private output directory; no acquisition"]
+fn coincident_development_keeps_three_station_support_and_original_assessments()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::source::IndeterminatePhasePolicy;
+    use eew_products::{
+        ground_motion_v2::StationMotionObservation,
+        phase_pick::{PhaseFamily, PhasePick},
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    let cases: serde_json::Value = serde_json::from_slice(&fs::read(std::env::var(
+        "EEW_COINCIDENT_DEVELOPMENT_CASES",
+    )?)?)?;
+    let output = PathBuf::from(std::env::var("EEW_COINCIDENT_DEVELOPMENT_RESULT")?);
+    fs::create_dir_all(&output)?;
+    let mut results = Vec::new();
+    for case in cases.as_array().ok_or("case array")? {
+        let name = case["name"].as_str().ok_or("context name")?;
+        let mut verified = eew_backend::historical::verify_file_path(Path::new(
+            case["descriptor"].as_str().ok_or("descriptor")?,
+        ))?;
+        let mut descriptor = verified.descriptor().clone();
+        assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
+        assert_eq!(
+            descriptor.station_processing,
+            Some(HistoricalStationProcessing::CompensatedAnchorV5Development)
+        );
+        assert_eq!(
+            descriptor.schema_version,
+            eew_backend::HISTORICAL_SESSION_SCHEMA_V6
+        );
+        assert_eq!(
+            descriptor
+                .system_source_development
+                .as_ref()
+                .ok_or("system source config")?
+                .source
+                .fitting
+                .minimum_stations,
+            4
+        );
+        assert_eq!(
+            descriptor
+                .source_development
+                .as_ref()
+                .ok_or("external source config")?
+                .fitting
+                .minimum_stations,
+            4
+        );
+        let urls: BTreeSet<_> = descriptor
+            .files
+            .iter()
+            .filter(|file| file.kind == ReferenceKind::StationMetadata)
+            .map(|file| {
+                file.metadata_source_url
+                    .as_deref()
+                    .ok_or("per-file metadata URL")
+            })
+            .collect::<Result<_, _>>()?;
+        assert_eq!(urls.len(), 3);
+        let archive = eew_backend::read_session(&mut verified)?;
+        let mut backend = service()?;
+        let producer = backend.snapshot().products[0].producer.clone();
+        let mut frames_by_station = BTreeMap::<String, u64>::new();
+        let run = eew_backend::detection::run_with_frame_observer(
+            &producer,
+            ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+                descriptor.start_unix_nanos,
+            )?),
+            &descriptor,
+            &archive,
+            |frame| {
+                *frames_by_station
+                    .entry(
+                        frame
+                            .component_window()
+                            .summary()
+                            .group
+                            .station()
+                            .to_owned(),
+                    )
+                    .or_default() += 1;
+            },
+        )?;
+        let summary = run.summary();
+        fs::write(
+            output.join(format!("{name}-consumption.json")),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"summary":summary,"frames_by_station":frames_by_station}),
+            )?,
+        )?;
+        assert!(
+            summary.scientific_path_available,
+            "{:?}",
+            summary.scientific_path_unavailable_reason
+        );
+        assert!(summary.metadata_refusals.is_empty());
+        assert_eq!(summary.records_refused, 0);
+        assert_eq!(summary.records_not_normalized, 0);
+        assert_eq!(summary.records_beyond_limit, 0);
+        assert_eq!(
+            frames_by_station
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["DJJ", "GSC", "PASC"]
+        );
+        assert_eq!(
+            summary.frames_consumed,
+            Some(frames_by_station.values().sum())
+        );
+        let mut assessments = [0_usize; 3];
+        let mut motion_stations = BTreeSet::new();
+        for product in run.scheduled() {
+            if product.envelope.product_kind == ProductKind::PhasePick {
+                let pick: PhasePick = serde_json::from_value(product.envelope.payload.clone())?;
+                pick.validate()?;
+                assert!(!pick.warning_capability);
+                let index = match pick.family {
+                    PhaseFamily::P => 0,
+                    PhaseFamily::S => 1,
+                    PhaseFamily::Indeterminate => 2,
+                };
+                assessments[index] += 1;
+            } else if product.envelope.product_kind == ProductKind::StationGroundMotion
+                && product.operation == eew_protocol::Operation::Upsert
+            {
+                let value: StationMotionObservation =
+                    serde_json::from_value(product.envelope.payload.clone())?;
+                value.validate()?;
+                assert_eq!(value.pga.sigma_ln, None);
+                assert_eq!(value.pgv.sigma_ln, None);
+                if value.pga.peaks.is_some() && value.pgv.peaks.is_some() {
+                    let _new = motion_stations.insert(value.station_id);
+                }
+            }
+        }
+        assert_eq!(
+            assessments.iter().sum::<usize>(),
+            usize::try_from(summary.picks)?
+        );
+        assert_eq!(motion_stations.len(), 3);
+        let excluded = eew_backend::source::run_system(&producer, &descriptor, &archive, &run)?;
+        descriptor
+            .system_source_development
+            .as_mut()
+            .ok_or("system config")?
+            .indeterminate_phase = IndeterminatePhasePolicy::AssumeP;
+        let assumed = eew_backend::source::run_system(&producer, &descriptor, &archive, &run)?;
+        let external = eew_backend::source::run(&producer, &descriptor, &archive)?;
+        for source in [&excluded, &assumed, &external] {
+            assert!(
+                source.scheduled.is_empty(),
+                "three retained stations cannot satisfy the four-station minimum"
+            );
+            assert_eq!(source.summary.births, 0);
+        }
+        assert_eq!(
+            excluded.summary.admitted_observations,
+            assessments[0] + assessments[1]
+        );
+        assert_eq!(
+            assumed.summary.admitted_observations,
+            assessments.iter().sum::<usize>()
+        );
+        assert_eq!(
+            assumed
+                .summary
+                .system_onsets
+                .as_ref()
+                .ok_or("system summary")?
+                .s_assessments,
+            assessments[1]
+        );
+        let references: Vec<_> = archive.external_phases().iter().map(|input|serde_json::json!({"reference_id":input.observation.reference_id,"event_id":input.event.event_id,"header_origin_utc":input.event.origin_utc,"header_raw_row":input.event.raw_row,"header_line_number":input.event.line_number,"canonical_source":input.observation.source.canonical(),"arrival_utc":input.observation.arrival_utc,"detailed_phase":input.observation.detailed_phase,"polarity":input.observation.polarity,"onset_code":input.observation.onset_code,"provider_quality":input.observation.provider_quality,"offset_seconds":input.observation.offset_seconds,"raw_row":input.observation.raw_row,"line_number":input.observation.line_number,"support":format!("{:?}",input.support),"raw_file_sha256":input.raw_file_sha256})).collect();
+        // The diagnostic compares onsets. Motion is validated above and counted
+        // in its typed summary; duplicating every frame's health/orientation
+        // trace here would needlessly expand this private inspection output.
+        let products: Vec<_> = run
+            .scheduled()
+            .iter()
+            .filter(|product| {
+                matches!(
+                    product.envelope.product_kind,
+                    ProductKind::DetectionObservation | ProductKind::PhasePick
+                )
+            })
+            .map(|product| {
+                serde_json::json!({"at_ns":product.at_ns,"operation":product.operation,"envelope":product.envelope})
+            })
+            .collect();
+        let result = serde_json::json!({"context":name,"summary":summary,"frames_by_station":frames_by_station,"original_assessments":{"p":assessments[0],"s":assessments[1],"indeterminate":assessments[2]},"system_excluded":excluded.summary,"system_assumed":assumed.summary,"external":external.summary,"references":references,"products":products,"minimum_stations":4,"retained_stations":3,"qualification":"development diagnostic; original unselected assessments and uncertain references; insufficient station support; no accuracy, calibration, H2 or captured-latency claim"});
+        fs::write(
+            output.join(format!("{name}.json")),
+            serde_json::to_vec(&result)?,
+        )?;
+        results.push(serde_json::json!({"context":name,"summary":summary,"frames_by_station":frames_by_station,"original_assessments":result["original_assessments"],"system_excluded":excluded.summary,"system_assumed":assumed.summary,"external":external.summary}));
+    }
+    fs::write(
+        output.join("results.json"),
+        serde_json::to_vec_pretty(&results)?,
+    )?;
+    Ok(())
+}
+
+#[test]
 fn system_sources_consume_actual_s_picks_with_no_reclassification_or_future_leak()
 -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("system-source-s")?;
@@ -1641,6 +1851,7 @@ fn a_declared_optional_stream_remains_raw_only_and_is_not_unregistered()
     let canonical = format!("FDSN:{NETWORK}_{STATION}_{LOCATION}_B_H_Z");
     descriptor.channels.push(canonical.clone());
     descriptor.files.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::WaveformObject,
         path,
         sha256: hex(&Sha256::digest(&bytes)),
@@ -1922,6 +2133,7 @@ fn system_and_external_source_tracks_coexist_without_shared_ids() -> Result<(), 
     let phase_path = scratch.directory.join("external.phase");
     fs::write(&phase_path, &phases)?;
     descriptor.files.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::ExternalStpPhases,
         path: phase_path,
         sha256: hex(&Sha256::digest(phases.as_bytes())),

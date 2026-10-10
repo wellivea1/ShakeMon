@@ -90,6 +90,7 @@ fn write_session_with(
         let source = format!("FDSN:XF_TEST_00_H_H_{}", &channel[2..]);
         channels.push(source.clone());
         files.push(FileReference {
+            metadata_source_url: None,
             kind: ReferenceKind::WaveformObject,
             path,
             sha256: hex(&Sha256::digest(&bytes)),
@@ -100,6 +101,7 @@ fn write_session_with(
     let metadata_path = scratch.directory.join("station.xml");
     fs::write(&metadata_path, metadata)?;
     files.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::StationMetadata,
         path: metadata_path,
         sha256: hex(&Sha256::digest(metadata)),
@@ -280,6 +282,7 @@ fn external_phase_session_opens_through_backend_without_manufacturing_a_source()
     let phase_path = scratch.directory.join("authored.phase");
     fs::write(&phase_path, bytes.as_bytes())?;
     descriptor.files.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::ExternalStpPhases,
         path: phase_path,
         sha256: hex(&Sha256::digest(bytes.as_bytes())),

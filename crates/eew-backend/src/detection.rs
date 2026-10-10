@@ -251,7 +251,12 @@ pub fn admit_session_metadata(
     // No declared retrieval URL means no provenance, and metadata admitted
     // without provenance is metadata whose origin nobody can check. The bytes
     // are still taken, so the viewport read's own accounting is unchanged.
-    let Some(source_url) = descriptor.metadata_source_url.clone() else {
+    if descriptor.metadata_source_url.is_none()
+        && descriptor
+            .files
+            .iter()
+            .all(|file| file.metadata_source_url.is_none())
+    {
         for file in session.files_mut() {
             if file.reference.kind == ReferenceKind::StationMetadata {
                 let _ = file.take_verified_bytes();
@@ -261,7 +266,7 @@ pub fn admit_session_metadata(
             .refusals
             .push("the session declares no metadata source URL".to_owned());
         return Ok(metadata);
-    };
+    }
     let mut metadata_index = 0_usize;
     for file in session.files_mut() {
         if file.reference.kind != ReferenceKind::StationMetadata {
@@ -274,6 +279,17 @@ pub fn admit_session_metadata(
                 .ok_or_else(|| BackendError::VerifiedBytesConsumed {
                     path: reference.clone(),
                 })?;
+        let Some(source_url) = file
+            .reference
+            .metadata_source_url
+            .as_ref()
+            .or(descriptor.metadata_source_url.as_ref())
+        else {
+            metadata
+                .refusals
+                .push(format!("{reference} declares no metadata source URL"));
+            continue;
+        };
         let provenance = StationXmlSnapshotProvenance::new(
             eew_domain::ProviderId::new(descriptor.provider.as_str()).map_err(|error| {
                 BackendError::HistoricalSessionInvalid {
