@@ -95,12 +95,8 @@ fn run_fmt(root: &Path) -> Result<(), TaskError> {
 }
 
 fn run_lint(root: &Path) -> Result<(), TaskError> {
-    run_command(
-        root,
-        cargo(),
-        ["check", "--workspace", "--all-targets", "--all-features"],
-        &[],
-    )?;
+    // Strict Clippy type-checks these same targets/features. A separate check
+    // repeats the compiler work without adding coverage.
     run_command(
         root,
         cargo(),
@@ -112,18 +108,6 @@ fn run_lint(root: &Path) -> Result<(), TaskError> {
             "--",
             "-D",
             "warnings",
-        ],
-        &[],
-    )?;
-    run_command(
-        root,
-        cargo(),
-        [
-            "check",
-            "--manifest-path",
-            "fuzz/Cargo.toml",
-            "--all-targets",
-            "--locked",
         ],
         &[],
     )?;

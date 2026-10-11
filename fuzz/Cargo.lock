@@ -293,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "eew-domain",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
