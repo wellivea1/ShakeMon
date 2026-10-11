@@ -785,6 +785,24 @@ impl BackendService {
                 });
             }
         }
+        let used = changes.iter().try_fold(8192_usize, |sum, c| {
+            serde_json::to_vec(c)
+                .map(|b| sum.saturating_add(b.len() + 1))
+                .map_err(|e| crate::site::SiteRegistryError::Projection {
+                    reason: e.to_string(),
+                })
+        })?;
+        if changes.len() < self.limits.maximum_delta_changes as usize
+            && let Some(envelope) =
+                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
+            && let eew_protocol::store::Applied::Recorded(_) =
+                self.store.apply(Operation::Upsert, envelope.clone())?
+        {
+            changes.push(Change {
+                operation: Operation::Upsert,
+                product: envelope,
+            });
+        }
         if changes.is_empty() {
             return Ok(None);
         }
@@ -1284,6 +1302,23 @@ impl BackendService {
         )? {
             self.store.apply(Operation::Upsert, envelope)?;
         }
+        let used = self
+            .store
+            .products()
+            .iter()
+            .try_fold(8192_usize, |sum, e| {
+                serde_json::to_vec(e)
+                    .map(|b| sum.saturating_add(b.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?;
+        if self.store.products().len() < self.limits.maximum_snapshot_products as usize
+            && let Some(envelope) =
+                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
+        {
+            self.store.apply(Operation::Upsert, envelope)?;
+        }
         self.publish_lifecycle_view()?;
         Ok(())
     }
@@ -1385,6 +1420,66 @@ impl BackendService {
             now,
             self.position_ns,
             (budget, capacity),
+        )
+    }
+
+    fn post_event_site_review(
+        &self,
+        budget: usize,
+    ) -> Result<Option<eew_protocol::ProductEnvelope>, BackendError> {
+        let Some(session) = &self.session else {
+            return Ok(None);
+        };
+        let descriptor = session.verified.descriptor();
+        if !descriptor
+            .station_motion_development
+            .as_ref()
+            .is_some_and(|c| c.post_event_review_development)
+            || self.position_ns < self.replay_duration_ns()
+            || self
+                .detection_summary
+                .as_ref()
+                .is_none_or(|s| !s.scientific_path_available || s.records_beyond_limit != 0)
+        {
+            return Ok(None);
+        }
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(None);
+        };
+        let original_policy = self
+            .site_policy
+            .as_ref()
+            .and_then(|runtime| runtime.recorded_context())
+            .map(|context| {
+                let history = self
+                    .store
+                    .products()
+                    .into_iter()
+                    .find(|p| p.payload_schema_version == crate::site::policy::EVALUATIONS_SCHEMA)
+                    .map(|p| {
+                        crate::site::policy::EvaluationHistory::from_envelope(p, &context.preview)
+                    })
+                    .transpose()?;
+                Ok::<_, BackendError>(crate::site::review::OriginalPolicyCut {
+                    preview: context.preview.clone(),
+                    original_evaluations: history,
+                })
+            })
+            .transpose()?;
+        crate::site::review::product(
+            &descriptor.session_id,
+            serde_json::from_value(serde_json::Value::String(descriptor.evidence_class.clone()))
+                .map_err(|e| crate::site::SiteRegistryError::Projection {
+                    reason: e.to_string(),
+                })?,
+            descriptor.start_unix_nanos,
+            descriptor.end_exclusive_unix_nanos,
+            &self.archive_detections,
+            &self.sites.sites(),
+            original_policy,
+            &self.producer,
+            now,
+            budget,
         )
     }
 

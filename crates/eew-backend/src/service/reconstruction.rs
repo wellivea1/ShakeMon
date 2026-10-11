@@ -530,6 +530,64 @@ impl BackendService {
         } else if candidate.site_policy_config().is_some() {
             return Err(failure("reconstruction configured policy view missing"));
         }
+        for original in replay
+            .snapshot
+            .products
+            .iter()
+            .filter(|p| p.payload_schema_version == crate::site::review::SCHEMA)
+        {
+            let review = crate::site::review::Review::from_envelope(original)?;
+            if candidate
+                .clock()
+                .data_time_utc
+                .is_none_or(|t| t.unix_nanos() < review.available_at_unix_nanos)
+            {
+                return Err(failure("reconstruction review is future-dated"));
+            }
+            if review.sites.iter().any(|s| {
+                !replay
+                    .sites
+                    .iter()
+                    .any(|current| current.site_id == s.site.site_id)
+            }) {
+                return Err(failure(
+                    "reconstruction review contains an absent private site",
+                ));
+            }
+            let descriptor = candidate
+                .session
+                .as_ref()
+                .ok_or_else(|| failure("review session missing"))?
+                .verified
+                .descriptor();
+            if !descriptor
+                .station_motion_development
+                .as_ref()
+                .is_some_and(|c| c.post_event_review_development)
+            {
+                return Err(failure("reconstruction review is not enabled"));
+            }
+            let regenerated = crate::site::review::product(
+                &descriptor.session_id,
+                serde_json::from_value(serde_json::Value::String(
+                    descriptor.evidence_class.clone(),
+                ))
+                .map_err(|_| failure("review evidence class invalid"))?,
+                descriptor.start_unix_nanos,
+                descriptor.end_exclusive_unix_nanos,
+                &candidate.archive_detections,
+                &review.sites.iter().map(|s| &s.site).collect::<Vec<_>>(),
+                review.original_policy.clone(),
+                &candidate.producer,
+                original.created_utc,
+                usize::MAX,
+            )?
+            .ok_or_else(|| failure("review is unavailable at its original cut"))?;
+            if regenerated != *original {
+                return Err(failure("reconstructed site review differs"));
+            }
+            candidate.store.apply(Operation::Upsert, original.clone())?;
+        }
         let restored: Vec<_> = candidate
             .store
             .products()
@@ -589,6 +647,7 @@ fn base(product: &ProductEnvelope) -> bool {
                 | motion_envelope::SCHEMA
                 | crate::site::policy::PREVIEW_SCHEMA
                 | crate::site::policy::EVALUATIONS_SCHEMA
+                | crate::site::review::SCHEMA
         )
 }
 fn normalized(product: &ProductEnvelope) -> Result<serde_json::Value, BackendError> {

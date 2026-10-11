@@ -414,6 +414,25 @@ fn track(parent: &Parent<'_>, point: &GeoPoint, now: i64) -> Result<MotionTrack,
         }),
     })
 }
+
+/// Reuse the original nominal-site operator at the original field clock for a
+/// separately labelled later review. It never enters the current parent store.
+pub(crate) fn original_track(
+    envelope: &ProductEnvelope,
+    site: &MonitoredSite,
+) -> Result<MotionTrack, BackendError> {
+    envelope.validate().map_err(error)?;
+    let parent = Parent {
+        envelope,
+        input: decode(envelope),
+        hash: format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(error)?)
+        ),
+    };
+    let point = GeoPoint::new(site.latitude_degrees, site.longitude_degrees, 0.0).map_err(error)?;
+    track(&parent, &point, envelope.created_utc.unix_nanos())
+}
 fn error(e: impl std::fmt::Display) -> BackendError {
     super::SiteRegistryError::Projection {
         reason: e.to_string(),
@@ -1132,6 +1151,8 @@ pub(crate) mod tests {
         let mut policy_rows = 0;
         let mut reconstructed_policies = 0;
         let mut original_evaluation_histories = 0;
+        let mut reviewed_reference_subsets = 0;
+        let mut review_max_si_difference = 0.0_f64;
         let mut records = 0;
         let mut lookups = 0;
         let mut supported = 0;
@@ -1168,6 +1189,42 @@ pub(crate) mod tests {
                         Ok(target)
                     })
                     .collect::<Result<Vec<_>, BackendError>>()?;
+                if std::env::var("EEW_POST_EVENT_SITE_REVIEW").is_ok() {
+                    let scheduled = [crate::scenario::ScheduledProduct {
+                        at_ns: record["at_ns"].as_u64().ok_or("position")?,
+                        operation: Operation::Upsert,
+                        envelope: envelope.clone(),
+                    }];
+                    let child = crate::site::review::product(
+                        "retained-development-reference-subset",
+                        eew_domain::EvidenceClass::HistoricalScientificReplay,
+                        frame.session_start_unix_nanos,
+                        frame.available_at_unix_nanos,
+                        &scheduled,
+                        &sites.iter().collect::<Vec<_>>(),
+                        None,
+                        &producer(),
+                        now,
+                        16_777_216,
+                    )?
+                    .ok_or("reference subset review")?;
+                    let review = crate::site::review::Review::from_envelope(&child)?;
+                    assert_eq!(review.native_windows, 1);
+                    for (site, point) in review.sites.iter().zip(points) {
+                        let value = site.tracks[0]
+                            .peak
+                            .as_ref()
+                            .and_then(|p| crate::site::review::value(&p.track));
+                        let expected = point["expected"]["value_si"].as_f64();
+                        assert_eq!(value.is_some(), expected.is_some());
+                        if let (Some(value), Some(expected)) = (value, expected) {
+                            let difference = (value - expected).abs();
+                            review_max_si_difference = review_max_si_difference.max(difference);
+                            assert!(difference <= 2e-12 * expected.abs().max(1e-300));
+                        }
+                    }
+                    reviewed_reference_subsets += 1;
+                }
                 let products = products(
                     &store,
                     &sites.iter().collect::<Vec<_>>(),
@@ -1463,7 +1520,7 @@ pub(crate) mod tests {
             "records":records,"points":lookups,"supported":supported,"unavailable":lookups-supported,
             "maximum_absolute_si_difference":max_difference[0],"maximum_absolute_distance_difference_km":max_difference[1],"maximum_absolute_mmi_difference":max_difference[2],
             "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,"reconstructed_policy_checkpoints_checked":reconstructed_policies,"original_evaluation_histories_checked":original_evaluation_histories,"signed_draft_snapshots_checked":signed_snapshots,
-            "original_payloads_unchanged":true,"source_sha256":source_sha});
+            "original_payloads_unchanged":true,"source_sha256":source_sha,"reviewed_individual_reference_subsets":reviewed_reference_subsets,"review_maximum_absolute_si_difference":review_max_si_difference});
         if let Ok(path) = std::env::var("EEW_NOMINAL_SITE_RESULT") {
             std::fs::write(path, serde_json::to_vec_pretty(&result)?)?;
         }

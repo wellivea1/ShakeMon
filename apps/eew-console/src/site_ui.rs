@@ -637,6 +637,7 @@ pub fn panel(
         nominal_site_motion(ui, projected, &site.payload, backend);
         motion_envelopes(ui, projected, &site.payload, backend);
         site_policy_preview(ui, projected, &site.payload, backend);
+        post_event_site_review(ui, projected, &site.payload);
         field_references(ui, projected, &site.payload, backend);
 
         ui.horizontal(|ui| {
@@ -1318,6 +1319,75 @@ pub(crate) fn motion_envelopes(
             }
             exact_field(ui, "Total uncertainty and covariance", "unknown");
         }
+    }
+}
+
+pub(crate) fn post_event_site_review(
+    ui: &mut egui::Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+) {
+    use eew_backend::site::review::{ReviewScope, value};
+    if !projected.site_reviews().iter().any(|v| {
+        v.payload
+            .sites
+            .iter()
+            .any(|s| s.site.site_id == site.site_id)
+    }) {
+        small(
+            ui,
+            "No completed post-session site review is available at this cut; no later site value inferred.",
+        );
+    }
+    for view in projected.site_reviews() {
+        let review = &view.payload;
+        let Some(outcome) = review.sites.iter().find(|s| s.site.site_id == site.site_id) else {
+            continue;
+        };
+        let header = format!(
+            "Post-session site review · revision {}",
+            outcome.site.revision.get()
+        );
+        egui::CollapsingHeader::new(header).default_open(true).show(ui,|ui| {
+            small(ui,&review.qualification);
+            exact_field(ui,"Review status",&format!("final / review only · {:?}",review.scope));
+            exact_field(ui,"Review evidence class",&format!("{:?}",review.evidence_class));
+            exact_field(ui,"Native windows submitted",&review.native_windows.to_string());
+            exact_field(ui,"Original input manifest SHA-256",&review.input_manifest_sha256);
+            exact_field(ui,"Review availability UTC ns",&review.available_at_unix_nanos.to_string());
+            for track in &outcome.tracks {
+                heading(ui,&track.parent_product_id);
+                exact_field(ui,"Submitted / supported windows",&format!("{} / {}",track.submitted_windows,track.supported_windows));
+                if let Some(peak)=&track.peak {
+                    exact_field(ui,"Later maximum submitted reference",&value(&peak.track).map_or_else(||"unavailable".to_owned(),|v|format!("{v:.6e} {}",peak.track.units)));
+                    exact_field(ui,"Later reference basis",&peak.track.basis);
+                    let input=&review.inputs[peak.input_index];
+                    exact_field(ui,"Winning original parent / revision / UTC ns",&format!("{} / {} / {}",input.product_id,input.revision.get(),input.created_utc.unix_nanos()));
+                    exact_field(ui,"Winning original payload SHA-256",&peak.track.parent_payload_sha256);
+                } else {exact_field(ui,"Later maximum submitted reference","unavailable");}
+            }
+            if review.scope!=ReviewScope::Complete {return;}
+            let Some(cut)=&review.original_policy else {exact_field(ui,"Original policy comparison","original policy cut unavailable");return;};
+            let originals:std::collections::BTreeMap<_,_>=cut.original_evaluations.as_ref().map(|h|h.evaluations.iter().filter_map(|e|e.content_hash().ok().map(|hash|(hash,e))).collect()).unwrap_or_default();
+            let Ok(target)=eew_backend::site::policy::site_identity(site.site_id.as_str()) else {return;};
+            for record in cut.preview.history.iter().filter(|r|r.basis.targets.iter().any(|t|t.identity_sha256==target)) {
+                heading(ui,&format!("Original decision {} / {} · {:?}",record.identity.decision_id.sequence,record.identity.revision,record.action));
+                exact_field(ui,"Original evaluation SHA-256",&record.basis.evaluation_sha256.to_hex());
+                let Some(evaluation)=originals.get(&record.basis.evaluation_sha256) else {exact_field(ui,"Original policy comparison","original body unavailable; later references cannot reconstruct it");continue;};
+                exact_field(ui,"Original decision-cut score",&evaluation.score.value.map_or_else(||"unavailable".to_owned(),|v|format!("{v:.6e} {}",evaluation.score.units)));
+                exact_field(ui,"Original evaluation UTC / replay ns",&format!("{} / {}",evaluation.evaluated_unix_nanos,evaluation.evaluated_replay_nanos));
+                if evaluation.site_revision!=outcome.site.revision.get() || outcome.site.revision!=site.revision {
+                    exact_field(ui,"Original policy comparison","site revision changed; no same-location comparison");continue;
+                }
+                let profile=cut.preview.config.profiles.iter().find(|p|p.policy_id==evaluation.policy_id);
+                let later=outcome.tracks.iter().find(|t|t.parent_product_id==evaluation.parent_product_id && t.parent_schema==evaluation.parent_schema).and_then(|t|t.peak.as_ref()).filter(|p|profile.is_some_and(|profile|profile.measure.units()==p.track.units));
+                let original=if evaluation.parent_schema==eew_products::direct_motion::SCHEMA {evaluation.score.value} else {evaluation.score.source_model_median_si};
+                if let (Some(original),Some(later),Some(number))=(original,later,later.and_then(|p|value(&p.track))) {
+                    exact_field(ui,"Original / later amplitude reference",&format!("{original:.6e} / {number:.6e} {}",later.track.units));
+                    exact_field(ui,"Original policy comparison","same recorded site revision; submitted reference comparison only; no calibration or physical warning-time result");
+                } else {exact_field(ui,"Original policy comparison","original or later reference unavailable");}
+            }
+        });
     }
 }
 

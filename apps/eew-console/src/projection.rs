@@ -170,6 +170,7 @@ pub struct Projected {
     site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
     motion_envelopes: Vec<StationProduct<eew_products::motion_envelope::NominalMotionEnvelope>>,
     site_policy: Vec<site_policy::PolicyProjection>,
+    site_reviews: Vec<StationProduct<eew_backend::site::review::Review>>,
     hypocenter: Option<GeoPoint>,
     source_estimates: Vec<eew_products::source_v2::SourceRevisionV2>,
     source_magnitudes:
@@ -221,6 +222,9 @@ pub struct LifecycleRow {
 impl Projected {
     pub(crate) fn site_policy_previews(&self) -> &[site_policy::PolicyProjection] {
         &self.site_policy
+    }
+    pub(crate) fn site_reviews(&self) -> &[StationProduct<eew_backend::site::review::Review>] {
+        &self.site_reviews
     }
     /// Projects one coherent set of envelopes.
     ///
@@ -650,6 +654,17 @@ impl Projected {
                 }
                 self.motion_envelopes
                     .push(StationProduct::of(envelope, value));
+            }
+            EnvelopeKind::SiteImpact
+                if envelope.payload_schema_version == eew_backend::site::review::SCHEMA =>
+            {
+                match eew_backend::site::review::Review::from_envelope(envelope) {
+                    Ok(review) => self.site_reviews.push(StationProduct::of(envelope, review)),
+                    Err(_) => {
+                        self.undecodable.push(envelope.product_kind);
+                        return false;
+                    }
+                }
             }
             EnvelopeKind::SiteImpact => {
                 let impact = decode!(SiteImpactUnavailable);

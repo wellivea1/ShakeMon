@@ -1903,6 +1903,33 @@ fn post_event_review_keeps_original_products_and_is_released_only_at_session_end
     assert_eq!(review_envelope.expiry_utc, None);
     let review: StationMotionReview = serde_json::from_value(review_envelope.payload.clone())?;
     review.validate()?;
+    let site_review_envelope = reviewed
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::review::SCHEMA)
+        .ok_or("site review")?
+        .clone();
+    let site_review = eew_backend::site::review::Review::from_envelope(&site_review_envelope)?;
+    assert_eq!(
+        site_review.scope,
+        eew_backend::site::review::ReviewScope::Complete
+    );
+    assert_eq!(site_review.sites.len(), 1);
+    assert_eq!(site_review.sites[0].tracks.len(), 2);
+    assert!(site_review.sites[0].tracks.iter().all(|t| t.peak.is_some()));
+    assert!(
+        !site_review
+            .original_policy
+            .as_ref()
+            .ok_or("original review policy")?
+            .preview
+            .history
+            .is_empty()
+    );
+    if let Ok(path) = std::env::var("EEW_POST_EVENT_SITE_CLIENT_INPUT") {
+        fs::write(path, serde_json::to_vec(&reviewed.store().products())?)?;
+    }
     let original_windows: Vec<_> = detection
         .scheduled()
         .iter()
@@ -2021,6 +2048,141 @@ fn post_event_review_keeps_original_products_and_is_released_only_at_session_end
     invalid = review;
     invalid.counts.pga_unavailable = invalid.counts.windows;
     assert!(invalid.validate().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_event_site_review_recovers_original_cut_refuses_tampering_and_deletes_private_snapshots()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::reconstruction::ReconstructionFile;
+    let scratch = Scratch::new("post-event-site-recovery")?;
+    let descriptor = write_direct_motion_policy_session(&scratch)?;
+    let mut input: HistoricalSession = serde_json::from_slice(&fs::read(&descriptor)?)?;
+    let registry = input.expected_stream_registry.as_mut().ok_or("registry")?;
+    let station = registry.streams.first().ok_or("station")?.station.clone();
+    registry.streams.retain(|s| s.station == station);
+    let prefix = format!("FDSN:{NETWORK}_{station}_{LOCATION}_");
+    input.channels.retain(|source| source.starts_with(&prefix));
+    input.files.retain(|f| {
+        f.kind != ReferenceKind::WaveformObject
+            || f.canonical_source
+                .as_ref()
+                .is_some_and(|source| source.starts_with(&prefix))
+    });
+    input
+        .station_motion_development
+        .as_mut()
+        .ok_or("motion")?
+        .post_event_review_development = true;
+    fs::write(&descriptor, serde_json::to_vec_pretty(&input)?)?;
+    let sites_path = scratch.directory.join("private-review-sites.json");
+    let checkpoint_path = scratch.directory.join("private-review-replay.json");
+    let producer = service()?.producer().clone();
+    let construct = |epoch: &str| -> Result<BackendService, Box<dyn Error>> {
+        Ok(BackendService::new_with_site_registry(
+            "service.test",
+            epoch,
+            producer.clone(),
+            ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+            limits(),
+            eew_backend::SiteRegistry::load_local_file(
+                &sites_path,
+                limits().maximum_monitored_sites,
+            )?,
+        )?)
+    };
+    let mut original = construct("epoch.test")?;
+    let epoch = open(&mut original, &descriptor)?;
+    let created = original.handle(&command_in(
+        &epoch,
+        "create.review.site",
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
+                label: "Private post-session site fixture".to_owned(),
+                latitude_degrees: 34.0,
+                longitude_degrees: -118.0,
+                elevation_metres: None,
+                horizontal_uncertainty_metres: 50.0,
+                location_source: eew_protocol::LocationSource::Manual,
+                location_provider: None,
+                acquired_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                persistence: eew_protocol::SitePersistencePolicy::LocalFile,
+                privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                active: true,
+                local_decision_profile_id: None,
+            }),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(created.result.status, CommandStatus::Completed);
+    let epoch = seek_to(&mut original, &epoch, 49_000_000_000)?;
+    let _ = seek_to(&mut original, &epoch, 120_000_000_000)?;
+    let review = original
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::review::SCHEMA)
+        .ok_or("review")?
+        .clone();
+    let software = eew_domain::ContentHash::from_bytes([9; 32]);
+    let (writer, absent) = ReconstructionFile::open(&checkpoint_path, software)?;
+    original.attach_reconstruction_file(writer.clone(), absent)?;
+    let checkpoint = original.reconstruction_checkpoint()?.ok_or("checkpoint")?;
+    writer.start(&checkpoint)?.await??;
+    drop(original);
+    drop(writer);
+    let (writer, checkpoint) = ReconstructionFile::open(&checkpoint_path, software)?;
+    let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
+    corrupted
+        .replay
+        .as_mut()
+        .ok_or("replay")?
+        .snapshot
+        .products
+        .iter_mut()
+        .find(|p| p.payload_schema_version == eew_backend::site::review::SCHEMA)
+        .ok_or("review")?
+        .payload["warning_capability"] = serde_json::json!(true);
+    let mut restored = construct("epoch.review.restored")?;
+    let before = restored.snapshot();
+    assert!(
+        restored
+            .attach_reconstruction_file(writer.clone(), Some(corrupted))
+            .is_err()
+    );
+    assert_eq!(restored.snapshot().products, before.products);
+    restored.attach_reconstruction_file(writer.clone(), checkpoint)?;
+    assert_eq!(restored.store().get(&review.product_id), Some(&review));
+    assert_eq!(restored.run_state(), eew_protocol::ClockRunState::Paused);
+    let site = restored.site_registry().sites()[0].clone();
+    let epoch = restored.stream_epoch().as_str().to_owned();
+    let deleted = restored.handle(&command_in(
+        &epoch,
+        "delete.review.site",
+        CommandType::DeleteMonitoredSite,
+        CommandArguments {
+            delete_monitored_site: Some(eew_protocol::DeleteMonitoredSite {
+                site_id: site.site_id,
+                expected_revision: site.revision,
+            }),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(deleted.result.status, CommandStatus::Completed);
+    assert!(
+        restored
+            .store()
+            .products()
+            .iter()
+            .all(|p| p.payload_schema_version != eew_backend::site::review::SCHEMA)
+    );
+    let checkpoint = restored.reconstruction_checkpoint()?.ok_or("checkpoint")?;
+    writer.start(&checkpoint)?.await??;
+    assert!(
+        !String::from_utf8(fs::read(&checkpoint_path)?)?
+            .contains("Private post-session site fixture")
+    );
     Ok(())
 }
 

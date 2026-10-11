@@ -163,6 +163,79 @@ pub(super) fn bind(projected: &mut Projected, envelopes: &[ProductEnvelope]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires the current authored post-session backend wire output"]
+    fn post_event_site_wire_review_and_original_policy_comparisons_remain_separate()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::*;
+        let envelopes: Vec<ProductEnvelope> = serde_json::from_slice(&std::fs::read(
+            std::env::var("EEW_POST_EVENT_SITE_CLIENT_INPUT")?,
+        )?)?;
+        let projected = Projected::from_envelopes(&envelopes);
+        assert_eq!(projected.site_reviews().len(), 1);
+        let site = projected.site_reviews()[0].payload.sites[0].site.clone();
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let render = |projection: &Projected, site: &eew_protocol::MonitoredSite| {
+            let mut text = String::new();
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_min_size(egui::vec2(1800.0, 14000.0));
+                        crate::site_ui::post_event_site_review(ui, projection, site);
+                    });
+                });
+                if let Some(tree) = output.platform_output.accesskit_update {
+                    text = tree
+                        .nodes
+                        .iter()
+                        .flat_map(|(_, n)| [n.label(), n.value()])
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                }
+            }
+            text
+        };
+        let text = render(&projected, &site);
+        for phrase in [
+            "final / review only",
+            "later maximum submitted reference",
+            "original decision-cut score",
+            "original / later amplitude reference",
+            "no warning or protective-action authority",
+        ] {
+            assert!(text.contains(phrase), "{phrase}: {text}");
+        }
+        let mut changed = site.clone();
+        changed.revision = changed.revision.next().ok_or("revision")?;
+        let changed_text = render(&projected, &changed);
+        assert!(changed_text.contains("site revision changed"));
+        assert!(!changed_text.contains("original / later amplitude reference"));
+        let mut legacy = envelopes.clone();
+        legacy
+            .iter_mut()
+            .find(|e| e.payload_schema_version == eew_backend::site::review::SCHEMA)
+            .ok_or("review")?
+            .payload["original_policy"]["original_evaluations"] = serde_json::Value::Null;
+        // The immutable review ID binds its original policy cut. A tampered cut
+        // cannot masquerade as a valid historical review under that identity.
+        assert!(Projected::from_envelopes(&legacy).site_reviews().is_empty());
+        let mut corrupt = envelopes;
+        corrupt
+            .iter_mut()
+            .find(|e| e.payload_schema_version == eew_backend::site::review::SCHEMA)
+            .ok_or("review")?
+            .payload["protective_action_capability"] = serde_json::json!(true);
+        assert!(
+            Projected::from_envelopes(&corrupt)
+                .site_reviews()
+                .is_empty()
+        );
+        Ok(())
+    }
     use super::*;
 
     #[test]
