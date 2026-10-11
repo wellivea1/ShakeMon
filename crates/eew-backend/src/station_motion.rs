@@ -27,6 +27,8 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HistoricalMotionConfig {
+    #[serde(skip_serializing_if = "is_false")]
+    pub post_event_review_development: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direct_nowcast: Option<eew_products::direct_motion::NowcastConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,6 +47,7 @@ pub struct HistoricalMotionConfig {
 impl Default for HistoricalMotionConfig {
     fn default() -> Self {
         Self {
+            post_event_review_development: false,
             direct_nowcast: None,
             motion_envelope_development: None,
             site_policy_development: None,
@@ -161,7 +164,10 @@ fn configuration_hash(
 ) -> Result<ContentHash, BackendError> {
     let mut hash = Sha256::new();
     hash.update(b"eew-historical-station-motion-config/1\0");
-    hash.update(serde_json::to_vec(config).map_err(failed)?);
+    // A downstream review toggle must not re-identify original causal products.
+    let mut scientific_config = config.clone();
+    scientific_config.post_event_review_development = false;
+    hash.update(serde_json::to_vec(&scientific_config).map_err(failed)?);
     hash.update(pipeline.as_bytes());
     hash.update(StationMotionObserver::kernel_identity().as_bytes());
     if config.mmi_development {

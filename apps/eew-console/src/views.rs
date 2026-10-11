@@ -1304,10 +1304,11 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     station_detection_history(ui, projected);
     station_motion_observations(ui, projected, clock_s);
     station_mmi_observations(ui, projected, clock_s);
+    post_event_reviews(ui, projected);
     source_magnitude_observations(ui, projected, clock_s);
     let stations = projected.stations();
     if stations.is_empty() {
-        if projected.station_motion().is_empty() {
+        if projected.station_motion().is_empty() && projected.post_event_reviews().is_empty() {
             ui.add_space(rhythm::SECTION_GAP);
             section(ui, "Ground-motion station observations");
             note(ui, "No station reported in this run.");
@@ -1428,6 +1429,115 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
              No instrument produced them."
         },
     );
+}
+
+fn post_event_reviews(ui: &mut Ui, projected: &Projected) {
+    if projected.post_event_reviews().is_empty() {
+        return;
+    }
+    section(ui, "Post-session station review — final / review only");
+    note(ui, eew_products::post_event::QUALIFICATION);
+    for item in projected.post_event_reviews() {
+        let review = &item.payload;
+        egui::CollapsingHeader::new(format!(
+            "{} · {} · final review",
+            review.station_id, review.component_group
+        ))
+        .id_salt(item.product_id.as_str())
+        .default_open(true)
+        .show(ui, |ui| {
+            field(ui, "Review product", item.product_id.as_str());
+            field(ui, "Session", &review.session_id);
+            field(
+                ui,
+                "Original session interval (UTC ns)",
+                &format!(
+                    "{} to {} exclusive",
+                    review.session_start_utc.unix_nanos(),
+                    review.session_end_exclusive_utc.unix_nanos()
+                ),
+            );
+            field(
+                ui,
+                "Review available (UTC ns)",
+                &review.available_at_utc.unix_nanos().to_string(),
+            );
+            field(
+                ui,
+                "Retained windows / unavailable PGA / PGV",
+                &format!(
+                    "{} / {} / {}",
+                    review.counts.windows,
+                    review.counts.pga_unavailable,
+                    review.counts.pgv_unavailable
+                ),
+            );
+            field(
+                ui,
+                "Clipped / clipping unknown / conversion resets",
+                &format!(
+                    "{} / {} / {}",
+                    review.counts.clipped,
+                    review.counts.clipping_unknown,
+                    review.counts.conversion_resets
+                ),
+            );
+            field(
+                ui,
+                "Whole-run unavailable windows / refused / unnormalized records",
+                &format!(
+                    "{} / {} / {}",
+                    review.run_unavailable_windows,
+                    review.run_refused_records,
+                    review.run_not_normalized_records
+                ),
+            );
+            field(
+                ui,
+                "Original-window manifest SHA-256",
+                &review.input_manifest_sha256,
+            );
+            for (label, units, peak) in [("PGA", "m/s²", &review.pga), ("PGV", "m/s", &review.pgv)]
+            {
+                ui.label(label);
+                if let Some(peak) = peak {
+                    let Ok(input) = peak.observation() else {
+                        continue;
+                    };
+                    field(
+                        ui,
+                        "Larger-horizontal retained maximum",
+                        &format!("{:.6e} {units}", peak.horizontal_amplitude_si),
+                    );
+                    field(
+                        ui,
+                        "Original product / revision",
+                        &format!("{} / {}", peak.input_product_id, peak.input_revision),
+                    );
+                    field(
+                        ui,
+                        "Original availability / effective UTC ns",
+                        &format!(
+                            "{} / {}",
+                            peak.input_created_utc.unix_nanos(),
+                            peak.input_effective_utc.unix_nanos()
+                        ),
+                    );
+                    field(ui, "Original payload SHA-256", &peak.input_payload_sha256);
+                    field(
+                        ui,
+                        "Original physical units / clipping",
+                        &format!("{:?} / {:?}", input.input_unit, input.clipped),
+                    );
+                } else {
+                    note(
+                        ui,
+                        "Unavailable: no non-clipped supported causal window; absence is not zero.",
+                    );
+                }
+            }
+        });
+    }
 }
 
 fn station_motion_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {

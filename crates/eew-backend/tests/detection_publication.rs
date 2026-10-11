@@ -1105,6 +1105,12 @@ fn station_motion_consumes_retained_natural_contexts() -> Result<(), Box<dyn Err
         descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
         descriptor.station_motion_development =
             Some(eew_backend::station_motion::HistoricalMotionConfig::default());
+        let review_enabled = std::env::var_os("EEW_POST_EVENT_REVIEW_DEVELOPMENT").is_some();
+        descriptor
+            .station_motion_development
+            .as_mut()
+            .ok_or("motion config")?
+            .post_event_review_development = review_enabled;
         descriptor.source_development = None;
         descriptor.system_source_development = None;
         let _verified_motion = eew_backend::historical::verify(descriptor.clone())?;
@@ -1188,11 +1194,64 @@ fn station_motion_consumes_retained_natural_contexts() -> Result<(), Box<dyn Err
             products.iter().filter(|p| p.pgv.peaks.is_some()).count(),
             usize::try_from(summary.pgv_available)?
         );
+        let mut reference = serde_json::json!({"context":name,"frames":frames,"products":products,"summary":summary});
+        if review_enabled {
+            let reviews = eew_backend::post_event::run(&producer, &descriptor, &run)?;
+            assert!(reviews.summary.available && !reviews.scheduled.is_empty());
+            for scheduled in &reviews.scheduled {
+                let review: eew_products::post_event::StationMotionReview =
+                    serde_json::from_value(scheduled.envelope.payload.clone())?;
+                review.validate()?;
+                for (pga, peak) in [(true, &review.pga), (false, &review.pgv)] {
+                    let peak = peak.as_ref().ok_or("natural supported peak")?;
+                    let original = run
+                        .scheduled()
+                        .iter()
+                        .find(|s| {
+                            s.operation == eew_protocol::Operation::Upsert
+                                && s.envelope.product_id.as_str() == peak.input_product_id
+                                && s.envelope.revision.get() == peak.input_revision
+                        })
+                        .ok_or("natural original window")?;
+                    assert_eq!(peak.input, original.envelope.payload);
+                    assert_eq!(peak.input_created_utc, original.envelope.created_utc.utc());
+                    assert_eq!(
+                        peak.input_payload_sha256,
+                        format!(
+                            "{:x}",
+                            Sha256::digest(serde_json::to_vec(&original.envelope.payload)?)
+                        )
+                    );
+                    let expected = products
+                        .iter()
+                        .filter(|v| {
+                            v.observation_id == peak.input_product_id && v.clipped != Some(true)
+                        })
+                        .filter_map(|v| {
+                            if pga {
+                                v.pga.peaks.as_ref()
+                            } else {
+                                v.pgv.peaks.as_ref()
+                            }
+                        })
+                        .flat_map(|p| [p.north, p.east])
+                        .reduce(f64::max)
+                        .ok_or("natural maximum")?;
+                    assert_eq!(peak.horizontal_amplitude_si, expected);
+                }
+            }
+            reference["post_event_reviews"] = serde_json::to_value(
+                reviews
+                    .scheduled
+                    .iter()
+                    .map(|s| &s.envelope)
+                    .collect::<Vec<_>>(),
+            )?;
+            reference["post_event_summary"] = serde_json::to_value(reviews.summary)?;
+        }
         fs::write(
             output.join(format!("{name}-reference.json")),
-            serde_json::to_vec(
-                &serde_json::json!({"context":name,"frames":frames,"products":products,"summary":summary}),
-            )?,
+            serde_json::to_vec(&reference)?,
         )?;
         results.push(serde_json::json!({"context":name,"summary":summary}));
     }
@@ -1746,6 +1805,223 @@ fn write_direct_motion_policy_session(scratch: &Scratch) -> Result<PathBuf, Box<
     descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
     fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
     Ok(path)
+}
+
+#[test]
+fn post_event_review_keeps_original_products_and_is_released_only_at_session_end()
+-> Result<(), Box<dyn Error>> {
+    use eew_products::{
+        ground_motion_v2::{STATION_MOTION_SCHEMA, StationMotionObservation},
+        post_event::{SCHEMA, StationMotionReview},
+    };
+    let scratch = Scratch::new("post-event-review")?;
+    let path = write_direct_motion_policy_session(&scratch)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let registry = descriptor
+        .expected_stream_registry
+        .as_mut()
+        .ok_or("registry")?;
+    let station = registry.streams.first().ok_or("station")?.station.clone();
+    registry.streams.retain(|s| s.station == station);
+    let prefix = format!("FDSN:{NETWORK}_{station}_{LOCATION}_");
+    descriptor.channels.retain(|s| s.starts_with(&prefix));
+    descriptor.files.retain(|f| {
+        f.kind != ReferenceKind::WaveformObject
+            || f.canonical_source
+                .as_ref()
+                .is_some_and(|s| s.starts_with(&prefix))
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut verified = eew_backend::historical::verify_file_path(&path)?;
+    let archive = eew_backend::archive::read_session(&mut verified)?;
+    let detection = eew_backend::detection::run(
+        service()?.producer(),
+        ProtocolTimestamp::from_utc(verified.span()?.0),
+        &descriptor,
+        &archive,
+    )?;
+    let end = u64::try_from(descriptor.end_exclusive_unix_nanos - descriptor.start_unix_nanos)?;
+    let create_site = |backend: &mut BackendService, epoch: &str| -> Result<(), Box<dyn Error>> {
+        let created = backend.handle(&command_in(
+            epoch,
+            "c.post-event.site",
+            CommandType::CreateMonitoredSite,
+            CommandArguments {
+                create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
+                    label: "Private review fixture".to_owned(),
+                    latitude_degrees: 34.0,
+                    longitude_degrees: -118.0,
+                    elevation_metres: None,
+                    horizontal_uncertainty_metres: 50.0,
+                    location_source: eew_protocol::LocationSource::Manual,
+                    location_provider: None,
+                    acquired_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                    persistence: eew_protocol::SitePersistencePolicy::SessionOnly,
+                    privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                    active: true,
+                    local_decision_profile_id: None,
+                }),
+                ..Default::default()
+            },
+        )?)?;
+        assert_eq!(created.result.status, CommandStatus::Completed);
+        Ok(())
+    };
+    let mut baseline = service()?;
+    let baseline_epoch = open(&mut baseline, &path)?;
+    create_site(&mut baseline, &baseline_epoch)?;
+    let baseline_epoch = seek_to(&mut baseline, &baseline_epoch, 20_000_000_000)?;
+    let baseline_epoch = seek_to(&mut baseline, &baseline_epoch, end - 1)?;
+    let _ = seek_to(&mut baseline, &baseline_epoch, end)?;
+    descriptor
+        .station_motion_development
+        .as_mut()
+        .ok_or("motion config")?
+        .post_event_review_development = true;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut reviewed = service()?;
+    let epoch = open(&mut reviewed, &path)?;
+    create_site(&mut reviewed, &epoch)?;
+    let epoch = seek_to(&mut reviewed, &epoch, 20_000_000_000)?;
+    let epoch = seek_to(&mut reviewed, &epoch, end - 1)?;
+    assert!(
+        reviewed
+            .store()
+            .products()
+            .iter()
+            .all(|p| p.payload_schema_version != SCHEMA)
+    );
+    let _ = seek_to(&mut reviewed, &epoch, end)?;
+    let review_envelope = reviewed
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == SCHEMA)
+        .ok_or("review")?
+        .clone();
+    assert_eq!(review_envelope.lifecycle, eew_protocol::Lifecycle::Final);
+    assert_eq!(review_envelope.expiry_utc, None);
+    let review: StationMotionReview = serde_json::from_value(review_envelope.payload.clone())?;
+    review.validate()?;
+    let original_windows: Vec<_> = detection
+        .scheduled()
+        .iter()
+        .filter(|p| {
+            p.operation == eew_protocol::Operation::Upsert
+                && p.envelope.payload_schema_version == STATION_MOTION_SCHEMA
+        })
+        .collect();
+    assert_eq!(
+        usize::try_from(review.counts.windows)?,
+        original_windows.len()
+    );
+    for (pga, peak) in [(true, &review.pga), (false, &review.pgv)] {
+        let peak = peak.as_ref().ok_or("physical peak")?;
+        let mut expected = 0.0_f64;
+        for window in &original_windows {
+            let motion: StationMotionObservation =
+                serde_json::from_value(window.envelope.payload.clone())?;
+            let measurement = if pga { motion.pga } else { motion.pgv };
+            if let Some(peaks) = measurement.peaks {
+                expected = expected.max(peaks.north).max(peaks.east);
+            }
+        }
+        assert_eq!(peak.horizontal_amplitude_si, expected);
+        let original = original_windows
+            .iter()
+            .find(|s| {
+                s.envelope.product_id.as_str() == peak.input_product_id
+                    && s.envelope.revision.get() == peak.input_revision
+            })
+            .ok_or("original winning window")?;
+        assert_eq!(
+            original.envelope.payload,
+            serde_json::to_value(&peak.input)?
+        );
+        assert_eq!(original.envelope.created_utc.utc(), peak.input_created_utc);
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&original.envelope.payload)?)
+            ),
+            peak.input_payload_sha256
+        );
+    }
+    // Review admission preserves the entire original-time policy and science
+    // state. Only the session's declared review configuration is different.
+    let policy = baseline
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+        .ok_or("original policy")?;
+    let preview: eew_backend::site::policy::PolicyPreview =
+        serde_json::from_value(policy.payload.clone())?;
+    assert!(
+        !preview.history.is_empty(),
+        "exercise actual original-time decision records"
+    );
+    for original in baseline
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| p.product_kind != ProductKind::HistoricalSession)
+    {
+        assert_eq!(
+            reviewed.store().get(&original.product_id),
+            Some(original),
+            "{}",
+            original.product_id
+        );
+    }
+    let final_epoch = reviewed.snapshot().stream_epoch.as_str().to_owned();
+    // A later seek is a new request, not a retry of the earlier command ID.
+    let rewind = reviewed.handle(&command_in(
+        &final_epoch,
+        "c.post-event.rewind",
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(end - 1),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(rewind.result.status, CommandStatus::Completed);
+    let earlier_epoch = reviewed.snapshot().stream_epoch.as_str().to_owned();
+    assert!(
+        reviewed
+            .store()
+            .products()
+            .iter()
+            .all(|p| p.payload_schema_version != SCHEMA)
+    );
+    let forward = reviewed.handle(&command_in(
+        &earlier_epoch,
+        "c.post-event.forward",
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(end),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(forward.result.status, CommandStatus::Completed);
+    assert_eq!(
+        reviewed.store().get(&review_envelope.product_id),
+        Some(&review_envelope)
+    );
+    let mut invalid = review.clone();
+    invalid.warning_capability = true;
+    assert!(invalid.validate().is_err());
+    invalid = review.clone();
+    invalid.available_at_utc =
+        eew_domain::UtcTimestamp::from_unix_nanos(descriptor.end_exclusive_unix_nanos - 1)?;
+    assert!(invalid.validate().is_err());
+    invalid = review.clone();
+    invalid.pga.as_mut().ok_or("peak")?.horizontal_amplitude_si += 1.0;
+    assert!(invalid.validate().is_err());
+    invalid = review;
+    invalid.counts.pga_unavailable = invalid.counts.windows;
+    assert!(invalid.validate().is_err());
+    Ok(())
 }
 
 #[tokio::test]

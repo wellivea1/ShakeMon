@@ -1394,7 +1394,8 @@ impl BackendService {
     }
 
     fn replay_duration_ns(&self) -> u64 {
-        self.session
+        let input_duration = self
+            .session
             .as_ref()
             .map_or(crate::scenario::DURATION_NS, |open| {
                 let descriptor = open.verified.descriptor();
@@ -1404,7 +1405,16 @@ impl BackendService {
                         .saturating_sub(descriptor.start_unix_nanos),
                 )
                 .unwrap_or(u64::MAX)
-            })
+            });
+        // A complete-window review can become available after the final raw
+        // sample. This extends modeled playback, never the raw viewport span.
+        self.archive_detections
+            .iter()
+            .filter(|s| s.envelope.payload_schema_version == eew_products::post_event::SCHEMA)
+            .map(|s| s.at_ns)
+            .max()
+            .unwrap_or(input_duration)
+            .max(input_duration)
     }
 
     fn catch_up(&mut self, after: Sequence) -> Result<Option<Delta>, String> {
@@ -1530,6 +1540,8 @@ impl BackendService {
         let system_source =
             crate::source::run_system(&self.producer, &descriptor, &archive, &detection)
                 .map_err(|error| error.to_string())?;
+        let post_event = crate::post_event::run(&self.producer, &descriptor, &detection)
+            .map_err(|error| error.to_string())?;
         // The session is published as a product so a console can show what is
         // open, what it was verified against, and what it actually held --
         // including the records that would not admit.
@@ -1553,6 +1565,10 @@ impl BackendService {
         if let Some(motion) = &detection.summary().station_motion {
             envelope.payload["station_motion_development"] =
                 serde_json::to_value(motion).map_err(|error| error.to_string())?;
+        }
+        if post_event.summary.enabled {
+            envelope.payload["post_event_review_development"] =
+                serde_json::to_value(&post_event.summary).map_err(|error| error.to_string())?;
         }
 
         // The reviewed reference, when the session supplies one, goes out in
@@ -1602,6 +1618,7 @@ impl BackendService {
         self.archive_detections = detection.scheduled().to_vec();
         self.archive_detections.extend(source.scheduled);
         self.archive_detections.extend(system_source.scheduled);
+        self.archive_detections.extend(post_event.scheduled);
         self.archive_detections.sort_by_key(|product| product.at_ns);
         self.origin = session_origin;
         self.rate = Rate::ORIGINAL;

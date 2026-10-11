@@ -30,6 +30,7 @@ pub mod intensity;
 pub mod local_magnitude;
 pub mod motion_envelope;
 pub mod phase_pick;
+pub mod post_event;
 pub mod rupture;
 pub mod site;
 pub mod site_motion;

@@ -584,6 +584,22 @@ fn seconds(nanoseconds: i64) -> f64 {
     (nanoseconds.max(0) as f64 / 1.0e9).clamp(0.0, SECONDS_PER_HOUR)
 }
 
+fn historical_replay_duration_seconds(session: &serde_json::Value) -> Option<f64> {
+    let start = session.get("start_unix_nanos")?.as_i64()?;
+    let mut end = session.get("end_exclusive_unix_nanos")?.as_i64()?;
+    if let Some(review) = session.get("post_event_review_development")
+        && review.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+        && review.get("available").and_then(serde_json::Value::as_bool) == Some(true)
+        && let Some(ready) = review
+            .get("review_available_unix_nanos")
+            .and_then(serde_json::Value::as_i64)
+    {
+        end = end.max(ready);
+    }
+    let span = end.checked_sub(start)?;
+    (span > 0).then(|| seconds(span))
+}
+
 /// How many output columns a window of `width` pixels can show.
 ///
 /// One column per pixel, bounded by what the backend will answer. Asking for
@@ -839,19 +855,12 @@ impl Console {
 
     /// How long the loaded replay runs, in seconds.
     ///
-    /// Taken from the open session's own span rather than assumed. The backend
-    /// clamps the position to the same span, so a scrubber sized from anything
-    /// else would stop moving before its end and leave a reader wondering which
-    /// of the two was wrong.
+    /// The raw session span plus its explicit modeled review readiness, within
+    /// the existing drawable limit. Raw waveform bounds remain independent.
     fn replay_duration_s(&self) -> f64 {
         self.projected
             .session()
-            .and_then(|session| {
-                let start = session.get("start_unix_nanos")?.as_i64()?;
-                let end = session.get("end_exclusive_unix_nanos")?.as_i64()?;
-                let span = end.checked_sub(start)?;
-                (span > 0).then(|| seconds(span))
-            })
+            .and_then(historical_replay_duration_seconds)
             .unwrap_or(REPLAY_WINDOW_S)
     }
 
@@ -1430,6 +1439,27 @@ impl eframe::App for Console {
 #[cfg(test)]
 mod binding_tests {
     use super::*;
+
+    #[test]
+    fn post_event_replay_control_reaches_model_ready_time_without_rewriting_raw_span() {
+        let mut session = serde_json::json!({"start_unix_nanos":1_000_000_000,"end_exclusive_unix_nanos":11_000_000_000_i64});
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+        session["post_event_review_development"] = serde_json::json!({"enabled":true,"available":true,"review_available_unix_nanos":13_000_000_000_i64});
+        assert_eq!(historical_replay_duration_seconds(&session), Some(12.0));
+        assert_eq!(
+            session["end_exclusive_unix_nanos"].as_i64(),
+            Some(11_000_000_000)
+        );
+        session["post_event_review_development"]["available"] = serde_json::json!(false);
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+        session["post_event_review_development"]["available"] = serde_json::json!(true);
+        session["post_event_review_development"]["review_available_unix_nanos"] =
+            serde_json::json!("unknown");
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+        session["post_event_review_development"]["review_available_unix_nanos"] =
+            serde_json::json!(9_000_000_000_i64);
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+    }
 
     #[test]
     fn explicit_backend_pins_validate_without_silent_unsigned_fallback() {

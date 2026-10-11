@@ -160,6 +160,7 @@ pub struct Projected {
     stations: Vec<StationObservation>,
     station_motion: Vec<StationProduct<StationMotionObservation>>,
     station_mmi: Vec<StationProduct<StationMmiObservation>>,
+    post_event_reviews: Vec<StationProduct<eew_products::post_event::StationMotionReview>>,
     detections: Vec<StationProduct<DetectionCandidate>>,
     picks: Vec<StationProduct<PhasePick>>,
     lifecycle_views: Vec<LifecycleProjection>,
@@ -368,6 +369,37 @@ impl Projected {
                 let motion = decode!(GroundMotionGrid);
                 self.grid.get_or_insert_with(|| motion.grid.clone());
                 self.motions.push(motion);
+            }
+            EnvelopeKind::StationGroundMotion
+                if envelope.payload_schema_version == eew_products::post_event::SCHEMA =>
+            {
+                use sha2::{Digest, Sha256};
+                let review = decode!(eew_products::post_event::StationMotionReview);
+                let inputs_match = [&review.pga, &review.pgv]
+                    .into_iter()
+                    .flatten()
+                    .all(|peak| {
+                        serde_json::to_value(&peak.input)
+                            .ok()
+                            .and_then(|payload| serde_json::to_vec(&payload).ok())
+                            .is_some_and(|bytes| {
+                                format!("{:x}", Sha256::digest(bytes)) == peak.input_payload_sha256
+                            })
+                    });
+                if review.validate().is_err()
+                    || !inputs_match
+                    || review.product_id != envelope.product_id.as_str()
+                    || envelope.lifecycle != Lifecycle::Final
+                    || envelope.revision != Revision::FIRST
+                    || envelope.expiry_utc.is_some()
+                    || review.available_at_utc != envelope.created_utc.utc()
+                    || envelope.effective_utc != envelope.created_utc
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.post_event_reviews
+                    .push(StationProduct::of(envelope, review));
             }
             EnvelopeKind::StationGroundMotion
                 if envelope.payload_schema_version == STATION_MMI_SCHEMA =>
@@ -1133,6 +1165,13 @@ impl Projected {
     #[must_use]
     pub fn station_mmi(&self) -> &[StationProduct<StationMmiObservation>] {
         &self.station_mmi
+    }
+
+    #[must_use]
+    pub fn post_event_reviews(
+        &self,
+    ) -> &[StationProduct<eew_products::post_event::StationMotionReview>] {
+        &self.post_event_reviews
     }
 
     /// Station detections and picks the map holds no geometry for.
@@ -1918,6 +1957,178 @@ mod tests {
             "source_clock_accuracy":"unknown","quality":"unknown","amplitude_recommendation":"downweight","clipped":null,"conversion_reset":"initial",
             "experimental":true,"warning_capability":false,"qualification":"Authored decoder fixture; no scientific qualification"});
         item
+    }
+
+    #[test]
+    fn post_event_reader_and_accessibility_preserve_original_zero_without_warning_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::ground_motion_v2::StationMotionObservation;
+        use eew_products::post_event::{
+            METHOD, QUALIFICATION, ReviewCounts, ReviewPeak, SCHEMA, StationMotionReview,
+        };
+        use sha2::{Digest, Sha256};
+        let mut original = motion_fixture();
+        original.payload["session_start_utc"] =
+            serde_json::json!(original.created_utc.unix_nanos() - 20_000_000);
+        original.payload["opaque_reader_extension"] =
+            serde_json::json!({"original": [0.1, 0.2, 0.3]});
+        let motion: StationMotionObservation = serde_json::from_value(original.payload.clone())?;
+        let end =
+            UtcTimestamp::from_unix_nanos(motion.session_start_utc.unix_nanos() + 1_000_000_000)?;
+        let review = StationMotionReview {
+            schema_version: SCHEMA.to_owned(),
+            product_id: "post-event.test".to_owned(),
+            session_id: "synthetic.test".to_owned(),
+            station_id: motion.station_id.clone(),
+            component_group: motion.component_group.clone(),
+            session_start_utc: motion.session_start_utc,
+            session_end_exclusive_utc: end,
+            available_at_utc: end,
+            input_manifest_sha256: "a".repeat(64),
+            counts: ReviewCounts {
+                windows: 1,
+                pgv_unavailable: 1,
+                clipping_unknown: 1,
+                conversion_resets: 1,
+                ..Default::default()
+            },
+            run_unavailable_windows: 2,
+            run_refused_records: 1,
+            run_not_normalized_records: 1,
+            pga: Some(ReviewPeak {
+                input_product_id: original.product_id.as_str().to_owned(),
+                input_revision: original.revision.get(),
+                input_created_utc: original.created_utc.utc(),
+                input_effective_utc: original.effective_utc.utc(),
+                input_payload_sha256: format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&original.payload)?)
+                ),
+                horizontal_amplitude_si: 0.0,
+                input: original.payload.clone(),
+            }),
+            pgv: None,
+            method: METHOD.to_owned(),
+            processing_status: "final_post_session_review_of_causal_windows".to_owned(),
+            review_only: true,
+            experimental: true,
+            warning_capability: false,
+            qualification: QUALIFICATION.to_owned(),
+        };
+        review.validate()?;
+        let mut item = envelope(
+            "post-event.test",
+            ProductKind::StationGroundMotion,
+            Lifecycle::Final,
+            serde_json::to_value(review)?,
+        );
+        item.payload_schema_version = SCHEMA.to_owned();
+        item.created_utc = ProtocolTimestamp::from_utc(end);
+        item.effective_utc = item.created_utc;
+        item.expiry_utc = None;
+        let projected = Projected::from_envelopes(std::slice::from_ref(&item));
+        assert_eq!(projected.post_event_reviews().len(), 1);
+        assert!(projected.station_motion().is_empty());
+        assert!(projected.station_mmi().is_empty());
+        assert!(projected.stations().is_empty());
+        assert!(projected.motions().is_empty());
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut readable = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1600.0, 1000.0));
+                    crate::views::stations(ui, &projected, 0.0);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                readable = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, node)| [node.label(), node.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        assert!(readable.contains("post-session station review"));
+        assert!(readable.contains("original-time decisions are not revised"));
+        assert!(readable.contains("0.000000e0"));
+        assert!(readable.contains("absence is not zero"));
+        for (pointer, value) in [
+            ("/warning_capability", serde_json::json!(true)),
+            ("/review_only", serde_json::json!(false)),
+            ("/processing_status", serde_json::json!("finalized_jma")),
+            (
+                "/pga/input_payload_sha256",
+                serde_json::json!("0".repeat(64)),
+            ),
+            ("/pga/horizontal_amplitude_si", serde_json::json!(1.0)),
+            ("/counts/pgv_unavailable", serde_json::json!(0)),
+        ] {
+            let mut invalid = item.clone();
+            *invalid
+                .payload
+                .pointer_mut(pointer)
+                .ok_or("fixture field")? = value;
+            let view = Projected::from_envelopes(&[invalid]);
+            assert!(view.post_event_reviews().is_empty(), "{pointer}");
+            assert!(view.station_motion().is_empty(), "{pointer}");
+            assert_eq!(view.undecodable, vec![ProductKind::StationGroundMotion]);
+        }
+        let mut invalid = item;
+        invalid.lifecycle = Lifecycle::Active;
+        assert!(
+            Projected::from_envelopes(&[invalid])
+                .post_event_reviews()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires retained private natural review outputs; no acquisition"]
+    fn post_event_natural_reader_retains_complete_original_payloads_and_fractional_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory =
+            std::path::PathBuf::from(std::env::var("EEW_POST_EVENT_NATURAL_DIRECTORY")?);
+        let mut envelopes = Vec::new();
+        for name in [
+            "djj-onset-i",
+            "pasc-onset-e",
+            "gsc-quiet-noisy",
+            "pasc-quiet-noisy",
+        ] {
+            let record: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                directory.join(format!("{name}-reference.json")),
+            )?)?;
+            for value in record["post_event_reviews"]
+                .as_array()
+                .ok_or("natural reviews")?
+            {
+                let envelope: ProductEnvelope = serde_json::from_value(value.clone())?;
+                envelopes.push(envelope);
+            }
+        }
+        assert_eq!(envelopes.len(), 4);
+        let projected = Projected::from_envelopes(&envelopes);
+        assert_eq!(projected.post_event_reviews().len(), 4);
+        assert!(projected.station_motion().is_empty() && projected.motions().is_empty());
+        assert!(projected.undecodable.is_empty());
+        for review in projected.post_event_reviews() {
+            for peak in [&review.payload.pga, &review.payload.pgv]
+                .into_iter()
+                .flatten()
+            {
+                assert!(peak.horizontal_amplitude_si > 0.0);
+                assert!(peak.input.get("input_frame_summary").is_some());
+            }
+        }
+        Ok(())
     }
 
     #[test]

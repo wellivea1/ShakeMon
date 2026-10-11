@@ -313,6 +313,15 @@ measured latency. Maximum groups/products and lease expiry are bounded in the
 optional configuration; exhaustion refuses the complete session before adoption.
 Each station group has stable revisions and explicit renewal/expiry operations.
 
+For a separate post-session station inspection, set
+`station_motion_development.post_event_review_development: true`. The backend
+publishes final review-only PGA/PGV maxima over retained causal windows after the
+session and modeled processing finish. It preserves the complete winning original
+payloads, times, hashes and missing-data counts, and leaves original science and
+policy records unchanged. The [review contract](schemas/post-event-station-motion/v1/README.md)
+defines this bounded development result and its limits; broader finalized DSP,
+spatial impact and JMA processing remain separate work.
+
 For source-independent development MMI inspection, set
 `station_motion_development.mmi_development: true` in the schema-6 descriptor.
 Omission preserves existing motion behavior and configuration identities. The

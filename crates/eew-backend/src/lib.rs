@@ -28,6 +28,7 @@ pub mod frame;
 pub mod historical;
 pub mod lifecycle;
 pub mod nowcast;
+pub mod post_event;
 pub mod reconstruction;
 pub mod scenario;
 pub mod service;
