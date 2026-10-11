@@ -1756,6 +1756,25 @@ async fn private_replay_checkpoint_reconstructs_original_science_and_policy_befo
     use eew_protocol::{ClientReducer, LogicalMessage};
     let scratch = Scratch::new("replay-reconstruction")?;
     let descriptor = write_direct_motion_policy_session(&scratch)?;
+    // Source association is disabled here. One complete authored station
+    // exercises independent motion/recovery without repeating locator inputs.
+    let mut input: HistoricalSession = serde_json::from_slice(&fs::read(&descriptor)?)?;
+    let registry = input
+        .expected_stream_registry
+        .as_mut()
+        .ok_or("stream registry")?;
+    let station = registry.streams.first().ok_or("station")?.station.clone();
+    registry.streams.retain(|stream| stream.station == station);
+    let prefix = format!("FDSN:{NETWORK}_{station}_{LOCATION}_");
+    input.channels.retain(|source| source.starts_with(&prefix));
+    input.files.retain(|file| {
+        file.kind != ReferenceKind::WaveformObject
+            || file
+                .canonical_source
+                .as_ref()
+                .is_some_and(|source| source.starts_with(&prefix))
+    });
+    fs::write(&descriptor, serde_json::to_vec_pretty(&input)?)?;
     for pressure in [false, true] {
         let registry_path = scratch
             .directory

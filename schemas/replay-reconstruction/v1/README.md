@@ -36,8 +36,8 @@ budget or later admission cursor is not independently reconstructed.
 
 Replay resumes paused; host downtime neither advances the modeled clock nor
 renews a lease. Reconnect receives a fresh ordinary /3 snapshot, optionally signed
-through the existing development transport. The file covers the last acknowledged
-publication/command cut; unacknowledged advances may be lost on process failure.
+through the existing development transport. The file covers the last stored
+publication/command cut; advances between those cuts may be lost on process failure.
 No migration across software hashes
 is implemented. Keep the older file and matching binary, or start a separate new
 path; never rewrite immutable evidence to force compatibility.
