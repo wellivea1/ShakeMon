@@ -645,6 +645,7 @@ pub enum SessionError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedSession {
     descriptor: HistoricalSession,
+    descriptor_origin: Option<(PathBuf, eew_protocol::Sha256Hex)>,
     /// The verified files, with the bytes their digests were taken over.
     verified: Vec<VerifiedFile>,
 }
@@ -659,6 +660,13 @@ pub struct VerifiedFile {
 }
 
 impl VerifiedSession {
+    #[must_use]
+    pub fn descriptor_origin(&self) -> Option<(&Path, eew_protocol::Sha256Hex)> {
+        self.descriptor_origin
+            .as_ref()
+            .map(|(path, hash)| (path.as_path(), *hash))
+    }
+
     #[must_use]
     pub const fn descriptor(&self) -> &HistoricalSession {
         &self.descriptor
@@ -936,6 +944,7 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     Ok(VerifiedSession {
         descriptor,
         verified,
+        descriptor_origin: None,
     })
 }
 
@@ -975,7 +984,16 @@ pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
             reference.path = base.join(&reference.path);
         }
     }
-    verify(descriptor)
+    let mut verified = verify(descriptor)?;
+    verified.descriptor_origin = Some((
+        // Keep the spelling used to resolve relative file references. A
+        // canonicalized descriptor path could change their recorded identities.
+        path.to_path_buf(),
+        eew_protocol::Sha256Hex::from_content_hash(eew_domain::ContentHash::from_bytes(
+            Sha256::digest(&bytes).into(),
+        )),
+    ));
+    Ok(verified)
 }
 
 fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> {

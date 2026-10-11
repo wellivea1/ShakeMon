@@ -88,6 +88,190 @@ fn await_ack(
     }
 }
 type RetainedFiles = Vec<(PathBuf, Vec<u8>)>;
+
+async fn replay_connection(
+    endpoint: &str,
+) -> Result<
+    (
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        eew_protocol::Snapshot,
+    ),
+    Box<dyn Error>,
+> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            #[cfg(windows)]
+            let connected = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint);
+            #[cfg(not(windows))]
+            let connected = tokio::net::UnixStream::connect(endpoint).await;
+            if let Ok(stream) = connected {
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let hello = eew_backend::client_hello(
+        "console.replay-test",
+        eew_protocol::BuildIdentity {
+            build_id: eew_protocol::OpaqueId::new("build", "test")?,
+            commit_sha: "0".repeat(40),
+            version: "test".to_owned(),
+            target: "test".to_owned(),
+            dirty: false,
+        },
+        eew_protocol::ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+        u64::from(eew_backend::DEFAULT_MAX_FRAME_BYTES),
+    )?;
+    eew_backend::write_frame(
+        &mut stream,
+        &eew_protocol::LogicalMessage::ClientHello(Box::new(hello)),
+        eew_backend::DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    let _: eew_protocol::LogicalMessage =
+        eew_backend::read_frame(&mut stream, eew_backend::DEFAULT_MAX_FRAME_BYTES).await?;
+    let eew_protocol::LogicalMessage::Snapshot(snapshot) =
+        eew_backend::read_frame(&mut stream, eew_backend::DEFAULT_MAX_FRAME_BYTES).await?
+    else {
+        return Err("replay snapshot missing".into());
+    };
+    Ok((stream, *snapshot))
+}
+
+async fn replay_command(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    snapshot: &mut eew_protocol::Snapshot,
+    id: &str,
+    kind: eew_protocol::CommandType,
+    arguments: eew_protocol::CommandArguments,
+) -> Result<(), Box<dyn Error>> {
+    let mut reducer = eew_protocol::ClientReducer::new(snapshot.capabilities.limits);
+    reducer.apply_snapshot(snapshot)?;
+    let message = eew_protocol::Command {
+        schema_version: eew_protocol::COMMAND_SCHEMA.to_owned(),
+        protocol_version: eew_protocol::PROTOCOL_VERSION.to_owned(),
+        message_id: eew_protocol::OpaqueId::new("message", id)?,
+        command_id: eew_protocol::OpaqueId::new("command", id)?,
+        generated_utc: snapshot.generated_utc,
+        client_instance_id: eew_protocol::OpaqueId::new(
+            "client_instance_id",
+            "console.replay-test",
+        )?,
+        expected_service_instance_id: snapshot.service_instance_id.clone(),
+        expected_stream_epoch: snapshot.stream_epoch.clone(),
+        command_type: kind,
+        arguments,
+    };
+    eew_backend::write_frame(
+        stream,
+        &eew_protocol::LogicalMessage::Command(Box::new(message)),
+        eew_backend::DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    loop {
+        match eew_backend::read_frame(stream, eew_backend::DEFAULT_MAX_FRAME_BYTES).await? {
+            eew_protocol::LogicalMessage::Snapshot(current) => {
+                reducer.apply_snapshot(&current)?;
+                *snapshot = *current;
+            }
+            eew_protocol::LogicalMessage::Delta(delta) => {
+                reducer.apply_delta(&delta)?;
+                snapshot.clock = delta.clock;
+                snapshot.sequence = delta.sequence;
+                snapshot.products = reducer.products().into_iter().cloned().collect();
+            }
+            eew_protocol::LogicalMessage::CommandResult(result) => {
+                assert_eq!(
+                    result.status,
+                    eew_protocol::CommandStatus::Completed,
+                    "{result:?}"
+                );
+                return Ok(());
+            }
+            eew_protocol::LogicalMessage::ProtocolError(error) => {
+                return Err(format!("{error:?}").into());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn development_replay_reconstruction_survives_process_kill_and_refuses_changed_input()
+-> Result<(), Box<dyn Error>> {
+    tokio::time::timeout(Duration::from_secs(50), async {
+        let temp = tempfile::TempDir::new()?;
+        let sites = temp.path().join("private-sites.json");
+        let checkpoint = temp.path().join("private-replay.json");
+        let receipt = temp.path().join("authored-receipt.txt");
+        let waveform = include_bytes!("../../../tests/fixtures/miniseed-differential/v1/records/v2-int32-little-corrected.mseed");
+        let metadata = include_bytes!("../../../tests/fixtures/stationxml-xsd-reference/v1/cases/valid_stationxml_1_2.xml");
+        fs::write(temp.path().join("authored.mseed"), waveform)?;
+        fs::write(temp.path().join("authored.xml"), metadata)?;
+        let descriptor = temp.path().join("session.json");
+        let raw = b"authored replay restart receipt; no acquisition";
+        fs::write(&receipt, raw)?;
+        fs::write(&descriptor, serde_json::to_vec(&serde_json::json!({
+            "schema_version":eew_backend::HISTORICAL_SESSION_SCHEMA,
+            "session_id":"session.process-reconstruction", "evidence_class":"synthetic_fault_injection",
+            "provider":"authored", "endpoint":"authored", "start_unix_nanos":1_786_669_323_000_000_000_i64,
+            "end_exclusive_unix_nanos":1_786_669_383_000_000_000_i64, "channels":["FDSN:XF_DIF01_00_H_H_Z"],
+            "files":[
+                {"kind":"capture_receipt", "path":"authored-receipt.txt", "sha256":format!("{:x}",Sha256::digest(raw))},
+                {"kind":"waveform_object", "path":"authored.mseed", "sha256":format!("{:x}",Sha256::digest(waveform)), "canonical_source":"FDSN:XF_DIF01_00_H_H_Z"},
+                {"kind":"station_metadata", "path":"authored.xml", "sha256":format!("{:x}",Sha256::digest(metadata))}
+            ]
+        }))?)?;
+        let launch = |endpoint: &str| -> Result<Daemon, Box<dyn Error>> {
+            Ok(Daemon(command().args(["--serve", "--endpoint", endpoint, "--site-registry"])
+                .arg(&sites).arg("--development-replay-checkpoint").arg(&checkpoint)
+                .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?))
+        };
+        let first_endpoint = endpoint(temp.path())?;
+        let daemon = launch(&first_endpoint)?;
+        let (mut stream, mut snapshot) = replay_connection(&first_endpoint).await?;
+        replay_command(&mut stream, &mut snapshot, "open", eew_protocol::CommandType::OpenVerifiedReplay,
+            eew_protocol::CommandArguments { descriptor_path:Some(descriptor.display().to_string()), ..Default::default() }).await?;
+        replay_command(&mut stream, &mut snapshot, "seek", eew_protocol::CommandType::Seek,
+            eew_protocol::CommandArguments { seek_position_ns:Some(12_000_000_000), ..Default::default() }).await?;
+        assert_eq!(snapshot.clock.replay_position_ns, Some(12_000_000_000));
+        let software = ContentHash::from_bytes(Sha256::digest(fs::read(env!("CARGO_BIN_EXE_eewd"))?).into());
+        let retained = fs::read(&checkpoint)?;
+        let recorded = eew_backend::reconstruction::ReconstructionCheckpoint::decode(&retained, software)?;
+        let original = recorded.replay.ok_or("recorded replay")?;
+        drop(stream);
+        drop(daemon); // Actual process kill, wait and OS lease release.
+        let restarted_endpoint = endpoint(temp.path())?;
+        let daemon = launch(&restarted_endpoint)?;
+        let (stream, recovered) = replay_connection(&restarted_endpoint).await?;
+        assert_eq!(recovered.clock.replay_position_ns, Some(12_000_000_000));
+        assert_eq!(recovered.sequence, eew_protocol::Sequence::ORIGIN);
+        assert_eq!(recovered.clock.state, eew_protocol::ClockRunState::Paused);
+        assert_ne!(recovered.stream_epoch, original.snapshot.stream_epoch);
+        for product in &original.snapshot.products {
+            assert!(recovered.products.contains(product), "original product must retain bytes/revision");
+        }
+        drop(stream);
+        drop(daemon);
+        let before_refusal = fs::read(&checkpoint)?;
+        fs::write(&receipt, b"changed authored input")?;
+        let mut refused = launch(&endpoint(temp.path())?)?;
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = refused.0.try_wait()? {
+                assert!(!status.success(), "changed input must refuse startup");
+                break;
+            }
+            if Instant::now() > until { return Err::<(), Box<dyn Error>>("refusal timeout".into()); }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(fs::read(&checkpoint)?, before_refusal);
+        Ok::<(), Box<dyn Error>>(())
+    }).await??;
+    Ok(())
+}
+
 fn retained(root: &Path) -> Result<RetainedFiles, Box<dyn Error>> {
     let mut result = Vec::new();
     for directory in [root.to_owned(), root.join("ledger")] {

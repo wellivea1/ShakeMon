@@ -91,6 +91,83 @@ async fn verified_frame(
 }
 
 #[tokio::test]
+async fn replay_reconstruction_storage_failure_sends_signed_refusal_without_snapshot()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::reconstruction::{ReconstructionCheckpoint, ReconstructionFile};
+    use eew_protocol::signed::{
+        DevelopmentSigner, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+    };
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("private-replay.json");
+    let software = eew_domain::ContentHash::from_bytes([3; 32]);
+    let (file, absent) = ReconstructionFile::open(&path, software)?;
+    let record = ReconstructionCheckpoint {
+        schema_version: eew_backend::reconstruction::SCHEMA.to_owned(),
+        software_sha256: software,
+        replay: None,
+        qualification: eew_backend::reconstruction::QUALIFICATION.to_owned(),
+    };
+    file.start(&record)?.await??;
+    let mut backend = BackendService::new_with_site_registry(
+        "service.demo.1",
+        "epoch.demo.1",
+        producer()?,
+        origin()?,
+        limits(),
+        eew_backend::SiteRegistry::load_local_file(temp.path().join("private-sites.json"), 32)?,
+    )?;
+    backend.attach_reconstruction_file(file.clone(), absent)?;
+    std::fs::write(&path, b"unrelated private data")?;
+    let document =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| "test signing key")?;
+    let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+    let request = SignedSessionRequest::new(client_hello(
+        "console.1",
+        build()?,
+        origin()?,
+        u64::from(DEFAULT_MAX_FRAME_BYTES),
+    )?)?;
+    let mut receiver = SignedReceiver::new(
+        vec![TrustedBackendKey::from_hex(&signer.public_key_hex())?],
+        request.session_nonce,
+        DEFAULT_MAX_FRAME_BYTES,
+    )?;
+    let clock = eew_core::SystemClock::new();
+    let (server, mut client) = duplex(4096);
+    write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+    let reader = async {
+        assert!(matches!(
+            verified_frame(&mut client, &mut receiver, &clock).await?,
+            LogicalMessage::ServerHello(_)
+        ));
+        let LogicalMessage::ProtocolError(error) =
+            verified_frame(&mut client, &mut receiver, &clock).await?
+        else {
+            return Err::<(), Box<dyn Error>>("storage refusal must precede any snapshot".into());
+        };
+        assert_eq!(
+            error.error.category,
+            eew_protocol::ErrorCategory::StorageFailure
+        );
+        assert_eq!(
+            error.error.recoverability,
+            eew_protocol::Recoverability::Fatal
+        );
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (handshake, publication) = tokio::join!(
+        ClientSession::handshake_with_signer(server, &mut backend, Some(signer)),
+        reader
+    );
+    publication?;
+    assert!(matches!(handshake, Err(SessionError::Reconstruction(_))));
+    assert_eq!(std::fs::read(&path)?, b"unrelated private data");
+    assert!(file.start(&record).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn signed_local_commands_remain_ordered_and_reconnect_reconstructs_original_state()
 -> Result<(), Box<dyn Error>> {
     use eew_protocol::signed::{

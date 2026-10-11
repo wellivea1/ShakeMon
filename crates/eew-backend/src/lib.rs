@@ -28,6 +28,7 @@ pub mod frame;
 pub mod historical;
 pub mod lifecycle;
 pub mod nowcast;
+pub mod reconstruction;
 pub mod scenario;
 pub mod service;
 pub mod session;
@@ -72,6 +73,8 @@ pub use waveform::{
 /// Why the backend could not do something.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum BackendError {
+    #[error("replay reconstruction: {reason}")]
+    Reconstruction { reason: String },
     #[error("the bundled scenario could not build its {part}")]
     ScenarioUnavailable { part: &'static str },
     #[error("{path} could not be read: {reason}")]

@@ -30,6 +30,80 @@ fn profile(class: DecisionPolicyClass) -> PolicyProfile {
         maximum_lease_nanos: 10_000_000_000,
     }
 }
+
+#[test]
+fn reconstruction_preserves_allocation_hysteresis_expiry_and_history_and_refuses_bad_bindings() {
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let mut original = Runtime::new(
+        config.clone(),
+        "recorded.epoch",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let site = site();
+    let mut original_store = store();
+    physical(&mut original_store, 2.1, 1);
+    let first = advance(&mut original, &mut original_store, &site, 2_000_000_001);
+    let encoded = serde_json::to_vec(&first).unwrap();
+    let recorded: PolicyPreview = serde_json::from_slice(&encoded).unwrap();
+    let mut resumed = Runtime::restore(config.clone(), "recorded.epoch", &recorded).unwrap();
+    let mut resumed_store = ProductStore::with_initial_products(
+        eew_protocol::RevisionJournal::new(
+            identity("service.test").unwrap(),
+            identity("epoch.test").unwrap(),
+            1000,
+        )
+        .unwrap(),
+        original_store.products().into_iter().cloned().collect(),
+    )
+    .unwrap();
+    let same = advance(&mut resumed, &mut resumed_store, &site, 2_000_000_001);
+    assert_eq!(same.history, first.history);
+    assert_eq!(
+        same.checkpoint, first.checkpoint,
+        "read-back must not renew the lease"
+    );
+    for (revision, amplitude) in [(2, 1.6), (3, 1.2), (4, 0.7), (5, 2.1)] {
+        physical(&mut original_store, amplitude, revision);
+        physical(&mut resumed_store, amplitude, revision);
+        let expected = advance(
+            &mut original,
+            &mut original_store,
+            &site,
+            2_000_000_000 + revision,
+        );
+        let actual = advance(
+            &mut resumed,
+            &mut resumed_store,
+            &site,
+            2_000_000_000 + revision,
+        );
+        assert_eq!(actual.checkpoint, expected.checkpoint);
+        assert_eq!(actual.history, expected.history);
+        assert_eq!(actual.rows, expected.rows);
+    }
+    let expected = advance(&mut original, &mut original_store, &site, 12_000_000_006);
+    let actual = advance(&mut resumed, &mut resumed_store, &site, 12_000_000_006);
+    assert_eq!(actual.checkpoint, expected.checkpoint);
+    assert_eq!(actual.history, expected.history);
+    let mut terminal = Runtime::restore(config.clone(), "recorded.epoch", &actual).unwrap();
+    let reloaded = advance(&mut terminal, &mut resumed_store, &site, 12_000_000_006);
+    assert_eq!(reloaded.checkpoint, actual.checkpoint);
+    assert_eq!(
+        reloaded.history, actual.history,
+        "terminal read-back must not reissue"
+    );
+    assert!(Runtime::restore(config.clone(), "another.epoch", &recorded).is_err());
+    let mut orphaned = recorded.clone();
+    orphaned.rows.clear();
+    assert!(Runtime::restore(config.clone(), "recorded.epoch", &orphaned).is_err());
+    let mut corrupt = recorded.clone();
+    corrupt.history[0].level = 0;
+    assert!(corrupt.recorded_owner().is_err());
+    assert_eq!(serde_json::to_vec(&recorded).unwrap(), encoded);
+}
 fn physical(store: &mut ProductStore, amplitude: f64, revision: u64) {
     let mut e = direct_parent(amplitude);
     let mut frame: DirectMotionNowcast = serde_json::from_value(e.payload).unwrap();

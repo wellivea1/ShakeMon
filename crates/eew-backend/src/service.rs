@@ -30,6 +30,7 @@ use crate::{
 };
 
 mod lifecycle_view;
+mod reconstruction;
 
 /// The qualification every snapshot carries.
 ///
@@ -141,6 +142,8 @@ pub struct BackendService {
     lifecycle_projection_clock: Arc<dyn Clock>,
     owner_view_context: Option<(Sequence, u64, u32, u32)>,
     site_policy: Option<crate::site::policy::Runtime>,
+    site_policy_epoch: String,
+    reconstruction_file: Option<Arc<crate::reconstruction::ReconstructionFile>>,
 }
 
 impl BackendService {
@@ -151,6 +154,7 @@ impl BackendService {
         decisions: crate::decision::BackendDecision,
     ) -> Result<(), crate::decision::BackendDecisionError> {
         if self.decisions.is_some()
+            || self.reconstruction_file.is_some()
             || !self.lifecycle_class_matches(decisions.settings().evidence_class)
         {
             return Err(crate::decision::BackendDecisionError::ModeMismatch);
@@ -219,7 +223,10 @@ impl BackendService {
         &mut self,
         lifecycle: crate::lifecycle::BackendLifecycle,
     ) -> Result<(), BackendError> {
-        if self.lifecycle.is_some() || !self.lifecycle_class_matches(lifecycle.evidence_class()) {
+        if self.lifecycle.is_some()
+            || self.reconstruction_file.is_some()
+            || !self.lifecycle_class_matches(lifecycle.evidence_class())
+        {
             return Err(crate::lifecycle::BackendLifecycleError::ModeMismatch.into());
         }
         self.lifecycle = Some(lifecycle);
@@ -378,6 +385,7 @@ impl BackendService {
         }
         let service_instance_id = identity(service_instance_id)?;
         let stream_epoch_prefix = stream_epoch.to_owned();
+        let site_policy_epoch = stream_epoch_prefix.clone();
         let stream_epoch = identity(stream_epoch)?;
         let journal = RevisionJournal::new(
             service_instance_id.clone(),
@@ -425,6 +433,8 @@ impl BackendService {
             decision_view_stamp: None,
             owner_view_context: None,
             site_policy: None,
+            site_policy_epoch,
+            reconstruction_file: None,
             lifecycle_projection_clock: Arc::new(SystemClock::new()),
         };
         // The input link, before anything derived from it. A client connecting
@@ -983,6 +993,16 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
+                if self.reconstruction_file.is_some()
+                    && draft.persistence != eew_protocol::SitePersistencePolicy::LocalFile
+                {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "development replay reconstruction requires persistent private sites",
+                        Recoverability::RetrySameConnection,
+                    ));
+                }
                 match self.sites.create(draft, command.generated_utc) {
                     Ok(site) => {
                         artifact = Some(site_artifact(&site.site_id));
@@ -1001,6 +1021,17 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
+                if self.reconstruction_file.is_some()
+                    && replacement.replacement.persistence
+                        != eew_protocol::SitePersistencePolicy::LocalFile
+                {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "development replay reconstruction requires persistent private sites",
+                        Recoverability::RetrySameConnection,
+                    ));
+                }
                 match self.sites.replace(replacement, command.generated_utc) {
                     Ok(site) => {
                         artifact = Some(site_artifact(&site.site_id));
@@ -1201,6 +1232,7 @@ impl BackendService {
         for (operation, envelope) in self.site_projection()? {
             next_store.apply(operation, envelope)?;
         }
+        self.site_policy_epoch = next_epoch.as_str().to_owned();
         self.stream_epoch = next_epoch;
         self.store = next_store;
         self.position_ns = target;
@@ -1298,11 +1330,11 @@ impl BackendService {
         if self
             .site_policy
             .as_ref()
-            .is_none_or(|r| !r.matches(&config, self.stream_epoch.as_str(), evidence_class))
+            .is_none_or(|r| !r.matches(&config, &self.site_policy_epoch, evidence_class))
         {
             self.site_policy = Some(crate::site::policy::Runtime::new(
                 config,
-                self.stream_epoch.as_str(),
+                &self.site_policy_epoch,
                 evidence_class,
             )?);
         }
@@ -1473,6 +1505,11 @@ impl BackendService {
     /// error type because it goes straight to a user: what they need is which
     /// file and what was wrong with it, not a variant to match on.
     fn open_session(&mut self, path: &Path) -> Result<Option<Delta>, String> {
+        if self.reconstruction_file.is_some() && !path.is_absolute() {
+            return Err(
+                "development replay reconstruction requires an absolute descriptor path".to_owned(),
+            );
+        }
         let mut verified =
             crate::historical::verify_file_path(path).map_err(|error| error.to_string())?;
         let archive =

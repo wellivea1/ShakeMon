@@ -82,6 +82,9 @@ struct Cli {
     /// PKCS#8 Ed25519 development key; signed local messages only, no delivery authority.
     #[arg(long, requires = "serve")]
     development_signing_key: Option<PathBuf>,
+    /// Private development replay checkpoint; requires explicit persistent sites.
+    #[arg(long, requires_all = ["serve", "site_registry"], conflicts_with_all = ["lifecycle_root", "decision_root"])]
+    development_replay_checkpoint: Option<PathBuf>,
     #[command(flatten)]
     decisions: serve::DecisionOptions,
 }
@@ -160,6 +163,7 @@ async fn run(cli: Cli) -> Result<()> {
             cli.lifecycle_demo,
             cli.decisions,
             cli.development_signing_key,
+            cli.development_replay_checkpoint,
         )
         .await;
     }
@@ -329,6 +333,33 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn replay_reconstruction_requires_private_sites_and_separates_host_ledgers() {
+        let base = [
+            "eewd",
+            "--serve",
+            "--site-registry",
+            "private-sites.json",
+            "--development-replay-checkpoint",
+            "private-replay.json",
+        ];
+        assert!(Cli::try_parse_from(base).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-replay-checkpoint",
+                "private-replay.json"
+            ])
+            .is_err()
+        );
+        for flag in ["--lifecycle-root", "--decision-root"] {
+            let mut arguments = base.to_vec();
+            arguments.extend([flag, "private-ledger"]);
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
 
     #[test]
     fn decision_flags_require_the_offline_server_and_explicit_root() {

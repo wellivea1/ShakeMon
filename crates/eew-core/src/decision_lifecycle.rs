@@ -388,6 +388,15 @@ impl DecisionLifecycleOwner {
         Ok(owner)
     }
 
+    /// Validate a historical revision against this recorded authority,
+    /// allocator, limits and clock boundary without applying it.
+    pub fn validate_recorded_revision(
+        &self,
+        record: &DecisionLifecycleRecord,
+    ) -> Result<(), DecisionLifecycleError> {
+        self.validate_record(record)
+    }
+
     /// New process epochs conservatively expire every active decision. Downtime
     /// is not estimated from host UTC; terminal records and allocation survive.
     pub fn restore_checkpoint(

@@ -17,6 +17,10 @@ use crate::{
 /// Why a mutation was refused.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum StoreError {
+    #[error("initial products require an empty journal")]
+    InitialJournalNotEmpty,
+    #[error("initial products repeat identity {product_id}")]
+    DuplicateInitialProduct { product_id: OpaqueId },
     #[error("product {product_id} revision {observed} does not advance from {current}")]
     RevisionNotAdvancing {
         product_id: OpaqueId,
@@ -88,6 +92,33 @@ pub struct ProductStore {
 }
 
 impl ProductStore {
+    /// Import validated current envelopes at a fresh journal boundary. This
+    /// retains terminal state without inventing prior mutations or tombstones.
+    pub fn with_initial_products(
+        journal: RevisionJournal,
+        products: Vec<ProductEnvelope>,
+    ) -> Result<Self, StoreError> {
+        if journal.last_sequence() != Sequence::ORIGIN {
+            return Err(StoreError::InitialJournalNotEmpty);
+        }
+        let mut store = Self::new(journal);
+        for envelope in products {
+            envelope.validate()?;
+            let id = envelope.product_id.clone();
+            if store.current.contains_key(&id) {
+                return Err(StoreError::DuplicateInitialProduct { product_id: id });
+            }
+            store.current.insert(
+                id,
+                CurrentProduct {
+                    envelope,
+                    sequence: store.journal.last_sequence(),
+                },
+            );
+        }
+        Ok(store)
+    }
+
     /// Opens an empty store over one journal.
     #[must_use]
     pub const fn new(journal: RevisionJournal) -> Self {
@@ -250,6 +281,36 @@ mod tests {
 
     fn id(value: &str) -> OpaqueId {
         OpaqueId::new("test", value).expect("valid identifier")
+    }
+
+    #[test]
+    fn snapshot_bootstrap_retains_terminal_state_without_fake_mutations_and_refuses_duplicates() {
+        let terminal = envelope("station.expired", 3, Lifecycle::Expired);
+        let active = envelope("station.active", 7, Lifecycle::Active);
+        let journal =
+            || RevisionJournal::new(id("service.restart"), id("epoch.restart"), 16).unwrap();
+        let mut restored =
+            ProductStore::with_initial_products(journal(), vec![terminal.clone(), active]).unwrap();
+        assert_eq!(restored.sequence(), crate::Sequence::ORIGIN);
+        assert_eq!(restored.get(&terminal.product_id), Some(&terminal));
+        assert!(matches!(
+            restored.apply(
+                Operation::Upsert,
+                envelope("station.expired", 4, Lifecycle::Active)
+            ),
+            Err(StoreError::TerminalProduct { .. })
+        ));
+        restored
+            .apply(
+                Operation::Upsert,
+                envelope("station.active", 8, Lifecycle::Active),
+            )
+            .unwrap();
+        assert_eq!(restored.sequence().get(), 1);
+        assert!(matches!(
+            ProductStore::with_initial_products(journal(), vec![terminal.clone(), terminal]),
+            Err(StoreError::DuplicateInitialProduct { .. })
+        ));
     }
 
     fn envelope(product: &str, revision: u64, lifecycle: Lifecycle) -> ProductEnvelope {

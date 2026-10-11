@@ -64,7 +64,13 @@ pub async fn run(
     lifecycle_demo: bool,
     decisions: DecisionOptions,
     development_signing_key: Option<PathBuf>,
+    development_replay_checkpoint: Option<PathBuf>,
 ) -> Result<()> {
+    anyhow::ensure!(
+        development_replay_checkpoint.is_none()
+            || (lifecycle_root.is_none() && decisions.decision_root.is_none()),
+        "development replay reconstruction excludes host-clock authority ledgers"
+    );
     let signer = development_signing_key
         .as_deref()
         .map(load_development_signer)
@@ -79,7 +85,30 @@ pub async fn run(
     }
     let service_instance_id = service_instance_id.unwrap_or_else(|| runtime_identity("service"));
     let stream_epoch = runtime_identity("epoch");
+    let reconstruction = development_replay_checkpoint
+        .as_deref()
+        .map(|path| {
+            eew_backend::reconstruction::ReconstructionFile::exclude_input_paths(
+                path,
+                site_registry_path
+                    .iter()
+                    .chain(development_signing_key.iter())
+                    .map(|p| p.as_path()),
+            )?;
+            eew_backend::reconstruction::ReconstructionFile::open(path, current_binary_hash()?)
+                .map_err(anyhow::Error::from)
+        })
+        .transpose()?;
+    if let Some((file, _)) = &reconstruction {
+        file.exclude_inputs(site_registry_path.iter().map(|path| path.as_path()))?;
+    }
     let mut service = build_service(&service_instance_id, &stream_epoch, site_registry_path)?;
+    if let Some((file, checkpoint)) = reconstruction {
+        service.attach_reconstruction_file(file, checkpoint)?;
+        tracing::info!(
+            "private historical replay reconstruction admitted; replay paused, no warning authority"
+        );
+    }
     if let Some(root) = lifecycle_root {
         let authority = content_hash(runtime_identity("lifecycle-authority").as_bytes());
         let epoch = content_hash(runtime_identity("lifecycle-clock-epoch").as_bytes());

@@ -236,6 +236,7 @@ impl PolicyPreview {
         let mut refs = BTreeSet::new();
         let mut last = 0;
         for record in &self.history {
+            owner.validate_recorded_revision(record).map_err(error)?;
             if record.schema_version != eew_core::DECISION_LIFECYCLE_RECORD_SCHEMA
                 || record.identity.decision_id.authority_sha256 != owner.authority_sha256()
                 || record.clock_epoch_sha256 != owner.recorded_clock_epoch_sha256()
@@ -271,6 +272,18 @@ pub(crate) struct Runtime {
     episodes: BTreeMap<EpisodeKey, Episode>,
     history: Vec<DecisionLifecycleRecord>,
     dropped: u64,
+    reconstruction: Option<PolicyReconstructionContext>,
+}
+
+/// Private inputs of the last adopted policy evaluation. This is consumed only
+/// by replay reconstruction, never exported as diagnostic or public custody.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyReconstructionContext {
+    pub preview: PolicyPreview,
+    pub sites: Vec<MonitoredSite>,
+    pub parents: Vec<ProductEnvelope>,
+    pub references: Vec<ProductEnvelope>,
 }
 enum Context {
     Source(Box<SourcePredictionField>),
@@ -302,6 +315,92 @@ fn error(value: impl std::fmt::Display) -> BackendError {
 }
 
 impl Runtime {
+    pub(crate) fn recorded_context(&self) -> Option<&PolicyReconstructionContext> {
+        self.reconstruction.as_ref()
+    }
+    pub(crate) fn retain_recorded_context(&mut self, context: PolicyReconstructionContext) {
+        self.reconstruction = Some(context);
+    }
+    /// Resume the same modeled replay clock, never a host-clock delivery owner.
+    /// The caller must independently bind the recorded rows to reconstructed
+    /// scientific inputs and the current private-site configuration.
+    pub(crate) fn restore(
+        config: PolicyConfig,
+        epoch: &str,
+        preview: &PolicyPreview,
+    ) -> Result<Self, BackendError> {
+        let mut runtime = Self::new(config, epoch, preview.evidence_class)?;
+        if runtime.config != preview.config {
+            return Err(error("reconstruction policy configuration mismatch"));
+        }
+        let owner = preview
+            .recorded_owner()?
+            .ok_or_else(|| error("reconstruction requires an evaluated policy checkpoint"))?;
+        if owner.authority_sha256() != runtime.owner.authority_sha256()
+            || owner.recorded_clock_epoch_sha256() != runtime.owner.recorded_clock_epoch_sha256()
+        {
+            return Err(error("reconstruction replay authority or clock mismatch"));
+        }
+        let mut represented = BTreeSet::new();
+        for row in &preview.rows {
+            let Some(decision) = row.decision else {
+                continue;
+            };
+            if !represented.insert(decision.decision_id.sequence) {
+                return Err(error("reconstruction repeats a policy decision"));
+            }
+            let evaluation = &row.evaluation;
+            let profile = runtime
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.policy_id == evaluation.policy_id)
+                .ok_or_else(|| error("reconstruction policy missing"))?;
+            let record = owner
+                .record(decision.decision_id)
+                .ok_or_else(|| error("reconstruction decision missing"))?;
+            if record.basis.targets
+                != vec![DecisionTargetRef {
+                    identity_sha256: site_identity(&evaluation.site_id)?,
+                    snapshot_sha256: hash(&(
+                        "conditional-redacted-site/1",
+                        &evaluation.site_id,
+                        evaluation.site_revision,
+                    ))?,
+                }]
+                || !record.basis.event_refs.is_empty()
+                || !profile.levels.iter().any(|l| l.ordinal == record.level)
+            {
+                return Err(error("reconstruction decision target or level mismatch"));
+            }
+            runtime.episodes.insert(
+                (
+                    profile.policy_id.clone(),
+                    evaluation.site_id.clone(),
+                    evaluation.site_revision,
+                    evaluation.parent_product_id.clone(),
+                ),
+                Episode {
+                    decision,
+                    signal: signal(profile, evaluation)?,
+                    evaluation: evaluation.clone(),
+                },
+            );
+        }
+        if owner
+            .records()
+            .any(|r| !represented.contains(&r.identity.decision_id.sequence))
+        {
+            return Err(error(
+                "reconstruction checkpoint contains an unbound decision",
+            ));
+        }
+        runtime.owner = owner;
+        runtime.history = preview.history.clone();
+        runtime.dropped = preview.dropped_history_records;
+        Ok(runtime)
+    }
+
     pub(crate) fn new(
         config: PolicyConfig,
         epoch: &str,
@@ -324,6 +423,7 @@ impl Runtime {
             episodes: BTreeMap::new(),
             history: Vec::new(),
             dropped: 0,
+            reconstruction: None,
         })
     }
     pub(crate) fn matches(
@@ -574,6 +674,33 @@ impl Runtime {
             }
         }
         if payload.scope == PreviewScope::Evaluated {
+            payload.revision = revision.get();
+            let parents: BTreeSet<_> = payload
+                .rows
+                .iter()
+                .map(|r| r.evaluation.parent_product_id.as_str())
+                .collect();
+            let references: BTreeSet<_> = payload
+                .rows
+                .iter()
+                .map(|r| r.evaluation.reference_product_id.as_str())
+                .collect();
+            candidate.reconstruction = Some(PolicyReconstructionContext {
+                preview: payload.clone(),
+                sites: sites.iter().map(|s| (*s).clone()).collect(),
+                parents: store
+                    .products()
+                    .into_iter()
+                    .filter(|p| parents.contains(p.product_id.as_str()))
+                    .cloned()
+                    .collect(),
+                references: store
+                    .products()
+                    .into_iter()
+                    .filter(|p| references.contains(p.product_id.as_str()))
+                    .cloned()
+                    .collect(),
+            });
             *self = candidate;
         }
         Ok(Some(envelope))
@@ -650,14 +777,7 @@ impl Runtime {
                 .and_then(|e| self.owner.record(e.decision.decision_id))
                 .cloned();
             let live = record.as_ref().filter(|r| !r.state.is_terminal());
-            let signal = hash(&(
-                &profile,
-                &evaluation.site_id,
-                evaluation.site_revision,
-                &evaluation.parent_product_id,
-                evaluation.parent_revision,
-                &evaluation.parent_payload_sha256,
-            ))?;
+            let signal = signal(&profile, &evaluation)?;
             let score = if lease > 0 {
                 evaluation.score.value
             } else {
@@ -759,6 +879,19 @@ impl Runtime {
         Ok(rows)
     }
 }
+fn signal(
+    profile: &PolicyProfile,
+    evaluation: &PolicyEvaluation,
+) -> Result<ContentHash, BackendError> {
+    hash(&(
+        profile,
+        &evaluation.site_id,
+        evaluation.site_revision,
+        &evaluation.parent_product_id,
+        evaluation.parent_revision,
+        &evaluation.parent_payload_sha256,
+    ))
+}
 fn position_deadline(clock: ClockReading, lease: u64) -> Option<u64> {
     clock.monotonic.nanos().checked_add(lease)
 }
@@ -771,7 +904,7 @@ fn floor_nonnegative_nanos(seconds: f64) -> u64 {
     }
     (seconds * 1e9) as u64
 }
-fn output(
+pub(crate) fn output(
     producer: &ProducerIdentity,
     now: ProtocolTimestamp,
     revision: Revision,

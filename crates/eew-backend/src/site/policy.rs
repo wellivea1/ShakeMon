@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize};
 mod preview;
 pub(crate) use preview::Runtime;
 pub use preview::configuration_hash;
+pub(crate) use preview::output as reconstruction_output;
 pub use preview::site_identity;
-pub use preview::{PolicyEvaluation, PolicyPreview, PreviewRow, PreviewScope};
+pub use preview::{
+    PolicyEvaluation, PolicyPreview, PolicyReconstructionContext, PreviewRow, PreviewScope,
+};
 
 pub const PREVIEW_SCHEMA: &str = "eew.product.site-policy-preview/1";
 pub const QUALIFICATION: &str = "experimental historical site-policy preview; observed finite-window thresholds and conditional source-model aleatory probabilities retain separate bases; source lead uses a policy-declared constant-velocity nominal S-arrival scenario; model probabilities exclude source, site, regional, coordinate and total uncertainty; nominal lead is not a calibrated warning-time distribution or physical opportunity; human/fixed-asset/protective classes are descriptive; volatile replay decision records, no immutable delivery ledger or notifications; warning and protective-action capability disabled";

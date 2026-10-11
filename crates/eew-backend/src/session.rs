@@ -49,6 +49,8 @@ pub enum SessionError {
     Message(#[from] eew_protocol::MessageError),
     #[error("the local client timed out while {operation}")]
     Timeout { operation: &'static str },
+    #[error("replay reconstruction: {0}")]
+    Reconstruction(#[from] crate::reconstruction::ReconstructionError),
 }
 
 /// What the session did with one client message.
@@ -236,6 +238,7 @@ where
         service: &mut BackendService,
         snapshot: &Snapshot,
     ) -> Result<(), SessionError> {
+        self.persist_or_refuse(service).await?;
         let mut published = snapshot.clone();
         published.validate_publication_draft(service.capabilities().limits)?;
         published.backend_publication = Some(service.begin_state_message_publication()?);
@@ -388,6 +391,7 @@ where
         let resnapshotting = command.command_type == eew_protocol::CommandType::RequestResnapshot;
 
         let outcome = service.handle(command)?;
+        self.persist_or_refuse(service).await?;
         // The delta goes first. A client that saw "completed" and a sequence it
         // had not reached yet would have to hold the result until the delta
         // arrived, and that is state it should not have to keep.
@@ -416,6 +420,55 @@ where
     }
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
+    async fn persist_or_refuse(
+        &mut self,
+        service: &mut BackendService,
+    ) -> Result<(), SessionError> {
+        if let Err(error) = persist_reconstruction(service).await {
+            let refusal = protocol_error(
+                service,
+                ErrorCategory::StorageFailure,
+                "private replay checkpoint could not be acknowledged; state publication paused",
+                Recoverability::Fatal,
+            )?;
+            if let Err(refusal_error) = write_bounded(
+                &mut self.stream,
+                &LogicalMessage::ProtocolError(Box::new(refusal)),
+                self.maximum_frame_bytes,
+                &mut self.signing,
+            )
+            .await
+            {
+                drop(refusal_error);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+async fn persist_reconstruction(service: &mut BackendService) -> Result<(), SessionError> {
+    let Some(file) = service.reconstruction_file() else {
+        return Ok(());
+    };
+    let Some(checkpoint) = service.reconstruction_checkpoint()? else {
+        return Ok(());
+    };
+    let job = file.start(&checkpoint)?;
+    match tokio::time::timeout(WRITE_TIMEOUT, job).await {
+        Ok(Ok(result)) => result.map_err(Into::into),
+        Ok(Err(_)) => {
+            file.latch();
+            Err(crate::reconstruction::ReconstructionError::WriterUnavailable.into())
+        }
+        Err(_) => {
+            file.latch();
+            Err(crate::reconstruction::ReconstructionError::Timeout.into())
+        }
+    }
+}
+
 async fn send_delta_to<S: AsyncWrite + Unpin>(
     writer: &mut S,
     maximum_frame_bytes: u32,
@@ -423,6 +476,7 @@ async fn send_delta_to<S: AsyncWrite + Unpin>(
     delta: &Delta,
     signing: &mut Option<SignedSender>,
 ) -> Result<(), SessionError> {
+    persist_reconstruction(service).await?;
     let mut published = delta.clone();
     published.validate_publication_draft(service.capabilities().limits)?;
     published.backend_publication = Some(service.begin_state_message_publication()?);

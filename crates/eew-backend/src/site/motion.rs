@@ -45,43 +45,7 @@ pub(crate) fn products(
     if let Some(config) = envelope_config {
         config.validate().map_err(error)?;
     }
-    let envelopes: Vec<_> = store
-        .products()
-        .into_iter()
-        .filter(|e| {
-            matches!(
-                e.payload_schema_version.as_str(),
-                source_prediction::FIELD_SCHEMA
-                    | source_intensity::FIELD_SCHEMA
-                    | direct_motion::SCHEMA
-            )
-        })
-        .filter(|e| {
-            e.lifecycle.is_current()
-                && e.expiry_utc
-                    .is_none_or(|t| t.unix_nanos() > now.unix_nanos())
-        })
-        .collect();
-    let count = envelopes.len();
-    let parents = if count <= site_motion::MAX_TRACKS {
-        envelopes
-            .into_iter()
-            .map(|envelope| {
-                let input = decode(envelope);
-                let hash = format!(
-                    "{:x}",
-                    Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(error)?)
-                );
-                Ok(Parent {
-                    envelope,
-                    input,
-                    hash,
-                })
-            })
-            .collect::<Result<Vec<_>, BackendError>>()?
-    } else {
-        Vec::new()
-    };
+    let (count, parents) = parents(store, now)?;
     let per_site_budget = byte_budget / sites.len();
     let mut outputs = Vec::new();
     for site in sites {
@@ -122,6 +86,71 @@ pub(crate) fn products(
     // Parent before child in the same journal/delta.
     outputs.sort_by_key(|(_, e)| e.payload_schema_version != site_motion::SCHEMA);
     Ok(outputs)
+}
+
+/// Reuse the submitted-maximum operator with an already revalidated original
+/// reference. Recovery does not invent reference revisions or payload hashes.
+pub(crate) fn reconstructed_maximum(
+    store: &ProductStore,
+    reference: &ProductEnvelope,
+    config: &eew_products::motion_envelope::EnvelopeConfig,
+    now: ProtocolTimestamp,
+    position: u64,
+) -> Result<Option<ProductEnvelope>, BackendError> {
+    let (_, parents) = parents(store, now)?;
+    envelope::product(
+        store,
+        reference,
+        &parents,
+        config,
+        now,
+        position,
+        usize::MAX,
+    )
+}
+
+fn parents(
+    store: &ProductStore,
+    now: ProtocolTimestamp,
+) -> Result<(usize, Vec<Parent<'_>>), BackendError> {
+    let envelopes: Vec<_> = store
+        .products()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e.payload_schema_version.as_str(),
+                source_prediction::FIELD_SCHEMA
+                    | source_intensity::FIELD_SCHEMA
+                    | direct_motion::SCHEMA
+            )
+        })
+        .filter(|e| {
+            e.lifecycle.is_current()
+                && e.expiry_utc
+                    .is_none_or(|t| t.unix_nanos() > now.unix_nanos())
+        })
+        .collect();
+    let count = envelopes.len();
+    let parents = if count <= site_motion::MAX_TRACKS {
+        envelopes
+            .into_iter()
+            .map(|envelope| {
+                let input = decode(envelope);
+                let hash = format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(error)?)
+                );
+                Ok(Parent {
+                    envelope,
+                    input,
+                    hash,
+                })
+            })
+            .collect::<Result<Vec<_>, BackendError>>()?
+    } else {
+        Vec::new()
+    };
+    Ok((count, parents))
 }
 
 fn decode(envelope: &ProductEnvelope) -> Option<Input> {
@@ -1101,6 +1130,7 @@ pub(crate) mod tests {
         let signed_transport = std::env::var("EEW_NOMINAL_SITE_SIGNED").is_ok();
         let mut signed_snapshots = 0;
         let mut policy_rows = 0;
+        let mut reconstructed_policies = 0;
         let mut records = 0;
         let mut lookups = 0;
         let mut supported = 0;
@@ -1261,7 +1291,7 @@ pub(crate) mod tests {
                         }],
                     };
                     let mut runtime = Runtime::new(
-                        config,
+                        config.clone(),
                         "retained.natural.engineering",
                         eew_domain::EvidenceClass::HistoricalScientificReplay,
                     )?;
@@ -1277,6 +1307,27 @@ pub(crate) mod tests {
                         .ok_or("policy preview")?;
                     let preview: PolicyPreview = serde_json::from_value(product.payload.clone())?;
                     preview.recorded_owner()?;
+                    let context = runtime
+                        .recorded_context()
+                        .ok_or("recorded policy context")?;
+                    assert_eq!(serde_json::to_value(&context.preview)?, product.payload);
+                    let mut restored =
+                        Runtime::restore(config, "retained.natural.engineering", &preview)?;
+                    store.apply(Operation::Upsert, product.clone())?;
+                    assert!(
+                        restored
+                            .product(
+                                &store,
+                                &sites.iter().collect::<Vec<_>>(),
+                                &producer(),
+                                now,
+                                record["at_ns"].as_u64().ok_or("position")?,
+                                16_777_216
+                            )?
+                            .is_none(),
+                        "restoration must not renew or reissue"
+                    );
+                    reconstructed_policies += 1;
                     assert_eq!(preview.rows.len(), points.len());
                     for row in preview.rows {
                         let original = products
@@ -1396,7 +1447,7 @@ pub(crate) mod tests {
         let result = serde_json::json!({"evidence_class":"historical_scientific_replay","boundary":"retained original finite-window inputs and modeled frame-ready replay UTC; nominal surface references, not captured latency, source inference or selection",
             "records":records,"points":lookups,"supported":supported,"unavailable":lookups-supported,
             "maximum_absolute_si_difference":max_difference[0],"maximum_absolute_distance_difference_km":max_difference[1],"maximum_absolute_mmi_difference":max_difference[2],
-            "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,"signed_draft_snapshots_checked":signed_snapshots,
+            "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,"reconstructed_policy_checkpoints_checked":reconstructed_policies,"signed_draft_snapshots_checked":signed_snapshots,
             "original_payloads_unchanged":true,"source_sha256":source_sha});
         if let Ok(path) = std::env::var("EEW_NOMINAL_SITE_RESULT") {
             std::fs::write(path, serde_json::to_vec_pretty(&result)?)?;

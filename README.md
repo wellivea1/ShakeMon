@@ -118,6 +118,24 @@ options, the existing protected-local /3 connection remains available. See the
 Development signatures do not qualify a clock, model or operator, and enable no
 network endpoint, external warning delivery or protective action.
 
+For explicit private development replay recovery, add
+`--site-registry PRIVATE_SITES_PATH --development-replay-checkpoint PRIVATE_CHECKPOINT_PATH`
+to `eewd --serve`. Both parent directories must already exist. Open replay descriptors
+by absolute path. The daemon records state before acknowledging state messages or
+commands, rechecks the original descriptor and referenced bytes on restart, and
+resumes paused with a fresh transport epoch. Original scientific products, replay
+policy identities, hysteresis and expiry clocks retain their meanings.
+
+The checkpoint includes private site configuration and must remain private. Only
+persistent sites are supported in this mode; host-clock lifecycle/decision ledger
+options are separate. A software, input, site or state mismatch refuses recovery
+without rewriting the checkpoint. Use the matching binary to read an older
+checkpoint, or choose a separate new checkpoint path. Writes have a five-second
+deadline; failure pauses state publication and requires restart/read-back. File
+flush and atomic replacement are implemented; directory flush, power-loss durability,
+qualified delivery and audit authenticity remain open. See the
+[development replay checkpoint contract](schemas/replay-reconstruction/v1/README.md).
+
 The backend owns replay time and scientific product state; the console is a
 projection. Close or disconnect the UI without making it the scientific
 authority. Start the local backend, then launch the console in another terminal:
