@@ -99,6 +99,25 @@ Inspection classifies retained state without repairing, deleting, or promoting i
 
 ## Historical console
 
+The platform-local connection optionally authenticates development sender
+messages. Generate a new private key with
+`cargo run -p eewctl -- development-signing-key --output PRIVATE_PATH --json`.
+Keep that PKCS#8 file private. Start the daemon with
+`cargo run -p eewd -- --serve --development-signing-key PRIVATE_PATH`, then start
+the console with `cargo run -p eew-console -- --trusted-backend-key PUBLIC_KEY_HEX`,
+using the public pin emitted by the key command. The output contains no private
+key bytes and existing key files are never overwritten. Up to eight distinct pins
+can be supplied by repeating the console flag during explicit manual rotation.
+
+Pinned connections reject unsigned/tampered, expired, replayed or out-of-order
+messages. Reconnect uses a fresh challenge and the existing state snapshot;
+scientific identities, leases and replay clocks retain their meanings. The status
+rail shows the verified development sender fingerprint. Without these explicit
+options, the existing protected-local /3 connection remains available. See the
+[signed local byte contract](schemas/local-client/signed-v1/README.md).
+Development signatures do not qualify a clock, model or operator, and enable no
+network endpoint, external warning delivery or protective action.
+
 The backend owns replay time and scientific product state; the console is a
 projection. Close or disconnect the UI without making it the scientific
 authority. Start the local backend, then launch the console in another terminal:

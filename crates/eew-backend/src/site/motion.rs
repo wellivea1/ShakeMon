@@ -1098,6 +1098,8 @@ pub(crate) mod tests {
             .ok()
             .map(|_| envelope_config());
         let policy_preview = std::env::var("EEW_NOMINAL_SITE_POLICY").is_ok();
+        let signed_transport = std::env::var("EEW_NOMINAL_SITE_SIGNED").is_ok();
+        let mut signed_snapshots = 0;
         let mut policy_rows = 0;
         let mut records = 0;
         let mut lookups = 0;
@@ -1273,7 +1275,7 @@ pub(crate) mod tests {
                             16_777_216,
                         )?
                         .ok_or("policy preview")?;
-                    let preview: PolicyPreview = serde_json::from_value(product.payload)?;
+                    let preview: PolicyPreview = serde_json::from_value(product.payload.clone())?;
                     preview.recorded_owner()?;
                     assert_eq!(preview.rows.len(), points.len());
                     for row in preview.rows {
@@ -1297,6 +1299,92 @@ pub(crate) mod tests {
                         assert!(row.evaluation.score.physically_unwarnable.is_none());
                         policy_rows += 1;
                     }
+                    store.apply(Operation::Upsert, product)?;
+                }
+                if signed_transport {
+                    use eew_core::{Clock, SystemClock};
+                    use eew_protocol::signed::{
+                        DevelopmentSigner, ReceiveClock, SignedMessage, SignedReceiver,
+                        TrustedBackendKey, VerifiedMessage,
+                    };
+                    use eew_protocol::{
+                        BackendMode, Capabilities, ClockRunState, ClockState, Limits,
+                        LogicalMessage, PROTOCOL_VERSION, Rate, SNAPSHOT_SCHEMA, Snapshot,
+                    };
+                    for (operation, product) in &products {
+                        store.apply(*operation, product.clone())?;
+                    }
+                    let limits = Limits {
+                        maximum_message_bytes: 16_777_216,
+                        maximum_snapshot_products: 10_000,
+                        maximum_delta_changes: 1_024,
+                        maximum_waveform_viewport_samples: 262_144,
+                        journal_capacity: 1_000,
+                        maximum_monitored_sites: 32,
+                    };
+                    // A historical product draft, not a claimed live publication.
+                    // Authentication freshness uses a separate real host clock.
+                    let snapshot = Snapshot {
+                        schema_version: SNAPSHOT_SCHEMA.to_owned(),
+                        protocol_version: PROTOCOL_VERSION.to_owned(),
+                        message_id: identity("message.natural.signed-draft")?,
+                        generated_utc: now,
+                        backend_publication: None,
+                        service_instance_id: identity("service.test")?,
+                        stream_epoch: identity("epoch.test")?,
+                        mode: BackendMode::ArchiveReplay,
+                        sequence: store.sequence(),
+                        earliest_journal_sequence_available: store.journal().earliest_retained_sequence(),
+                        clock: ClockState {
+                            state: ClockRunState::Paused,
+                            observed_at_utc: now,
+                            data_time_utc: Some(now),
+                            replay_position_ns: Some(record["at_ns"].as_u64().ok_or("position")?),
+                            clock_uncertainty_ns: 0,
+                            rate: Rate::ORIGINAL,
+                        },
+                        capabilities: Capabilities {
+                            protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
+                            product_schema_versions: store.products().iter().map(|p| p.payload_schema_version.clone()).collect(),
+                            commands: vec![],
+                            modes: vec![BackendMode::ArchiveReplay],
+                            limits,
+                        },
+                        products: store.products().into_iter().cloned().collect(),
+                        qualification: Some("retained natural development products; draft serialization integrity only, no publication or latency evidence".to_owned()),
+                    };
+                    snapshot.validate_publication_draft(limits)?;
+                    let document = ring::signature::Ed25519KeyPair::generate_pkcs8(
+                        &ring::rand::SystemRandom::new(),
+                    )
+                    .map_err(|_| "ephemeral test key generation")?;
+                    let key = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+                    let nonce = eew_protocol::Sha256Hex::parse(&"a".repeat(64))?;
+                    let mut receiver = SignedReceiver::new(
+                        vec![TrustedBackendKey::from_hex(&key.public_key_hex())?],
+                        nonce,
+                        16_777_216,
+                    )?;
+                    let host = SystemClock::new();
+                    let issue = ProtocolTimestamp::from_utc(host.now()?.utc.utc());
+                    let original = LogicalMessage::Snapshot(Box::new(snapshot));
+                    let signed = key.session(nonce).sign(&original, issue, 16_777_216)?;
+                    let carrier: SignedMessage =
+                        serde_json::from_slice(&serde_json::to_vec(&signed)?)?;
+                    let received = host.now()?;
+                    let VerifiedMessage::New(decoded) = receiver.verify(
+                        &carrier,
+                        ReceiveClock {
+                            utc: ProtocolTimestamp::from_utc(received.utc.utc()),
+                            monotonic: received.monotonic,
+                        },
+                    )?
+                    else {
+                        return Err("unexpected natural snapshot duplicate".into());
+                    };
+                    assert_eq!(*decoded, original);
+                    assert_eq!(serde_json::to_string(&decoded)?, carrier.message_utf8);
+                    signed_snapshots += 1;
                 }
                 assert_eq!(store.get(&envelope.product_id), Some(&envelope));
                 records += 1;
@@ -1308,7 +1396,7 @@ pub(crate) mod tests {
         let result = serde_json::json!({"evidence_class":"historical_scientific_replay","boundary":"retained original finite-window inputs and modeled frame-ready replay UTC; nominal surface references, not captured latency, source inference or selection",
             "records":records,"points":lookups,"supported":supported,"unavailable":lookups-supported,
             "maximum_absolute_si_difference":max_difference[0],"maximum_absolute_distance_difference_km":max_difference[1],"maximum_absolute_mmi_difference":max_difference[2],
-            "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,
+            "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,"signed_draft_snapshots_checked":signed_snapshots,
             "original_payloads_unchanged":true,"source_sha256":source_sha});
         if let Ok(path) = std::env::var("EEW_NOMINAL_SITE_RESULT") {
             std::fs::write(path, serde_json::to_vec_pretty(&result)?)?;

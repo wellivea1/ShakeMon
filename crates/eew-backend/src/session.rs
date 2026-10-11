@@ -11,6 +11,10 @@
 //! single-client daemon indefinitely. An established paused console may stay
 //! idle; only framing work is bounded.
 
+use eew_core::{Clock, SystemClock};
+use eew_protocol::signed::{
+    DevelopmentSigner, SignedSender, SignedSessionRequest, signed_frame_limit,
+};
 use eew_protocol::{
     CLIENT_HELLO_SCHEMA, ClientHello, Command, Delta, ErrorCategory, HelloDirection,
     LogicalMessage, PROTOCOL_ERROR_SCHEMA, PROTOCOL_VERSION, ProtocolErrorMessage, Recoverability,
@@ -31,6 +35,10 @@ use crate::{
 pub enum SessionError {
     #[error("the client offered no protocol version this backend speaks")]
     NoCommonProtocolVersion,
+    #[error("signed local transport: {0}")]
+    Signed(#[from] eew_protocol::signed::SignedError),
+    #[error("signed transport host clock: {reason}")]
+    SigningClock { reason: String },
     #[error("the client sent {observed} where a client hello was required")]
     UnexpectedMessage { observed: &'static str },
     #[error("framing: {0}")]
@@ -59,6 +67,7 @@ pub struct ClientSession<S> {
     stream: S,
     maximum_frame_bytes: u32,
     client_instance_id: eew_protocol::OpaqueId,
+    signing: Option<SignedSender>,
 }
 
 impl<S> ClientSession<S>
@@ -76,13 +85,19 @@ where
     /// Returns [`SessionError`] when the stream fails or the client speaks no
     /// version this backend does. A refused client is told why before the
     /// stream closes.
-    pub async fn handshake(
+    pub async fn handshake(stream: S, service: &mut BackendService) -> Result<Self, SessionError> {
+        Self::handshake_with_signer(stream, service, None).await
+    }
+
+    /// Explicit development signing mode; it never negotiates an unsigned fallback.
+    pub async fn handshake_with_signer(
         mut stream: S,
         service: &mut BackendService,
+        signer: Option<DevelopmentSigner>,
     ) -> Result<Self, SessionError> {
         // Bounded by the default before negotiation: the size a client is
         // allowed to send cannot itself be set by an unbounded client message.
-        let hello: LogicalMessage = {
+        let incoming: serde_json::Value = {
             let reading = tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,
                 read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES),
@@ -99,10 +114,26 @@ where
                 }
             }
         };
-        let LogicalMessage::ClientHello(hello) = hello else {
-            return Err(SessionError::UnexpectedMessage {
-                observed: message_label(&hello),
-            });
+        let mut signing = None;
+        let hello = if let Some(signer) = signer {
+            let request: SignedSessionRequest =
+                serde_json::from_value(incoming).map_err(|e| FrameError::NotJson {
+                    reason: e.to_string(),
+                })?;
+            request.validate()?;
+            signing = Some(signer.session(request.session_nonce));
+            Box::new(request.hello)
+        } else {
+            let hello: LogicalMessage =
+                serde_json::from_value(incoming).map_err(|e| FrameError::NotJson {
+                    reason: e.to_string(),
+                })?;
+            let LogicalMessage::ClientHello(hello) = hello else {
+                return Err(SessionError::UnexpectedMessage {
+                    observed: message_label(&hello),
+                });
+            };
+            hello
         };
         hello.validate()?;
         if !hello
@@ -125,6 +156,7 @@ where
                 &mut stream,
                 &LogicalMessage::ProtocolError(Box::new(refusal)),
                 crate::DEFAULT_MAX_FRAME_BYTES,
+                &mut signing,
             )
             .await
             {
@@ -158,6 +190,7 @@ where
             &mut stream,
             &LogicalMessage::ServerHello(Box::new(server_hello)),
             negotiated,
+            &mut signing,
         )
         .await?;
 
@@ -165,6 +198,7 @@ where
             stream,
             maximum_frame_bytes: negotiated,
             client_instance_id: hello.client_instance_id,
+            signing,
         };
         session.send_snapshot(service).await?;
         Ok(session)
@@ -210,6 +244,7 @@ where
             &mut self.stream,
             &LogicalMessage::Snapshot(Box::new(published)),
             self.maximum_frame_bytes,
+            &mut self.signing,
         )
         .await?;
         Ok(())
@@ -225,7 +260,14 @@ where
         service: &mut BackendService,
         delta: &Delta,
     ) -> Result<(), SessionError> {
-        send_delta_to(&mut self.stream, self.maximum_frame_bytes, service, delta).await
+        send_delta_to(
+            &mut self.stream,
+            self.maximum_frame_bytes,
+            service,
+            delta,
+            &mut self.signing,
+        )
+        .await
     }
 
     /// Reads one client message and answers it.
@@ -255,7 +297,7 @@ where
                     result = &mut reading => break result,
                     () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() => {
                         if let Some(delta) = service.drive_lifecycle()? {
-                            send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta).await?;
+                            send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta, &mut self.signing).await?;
                         }
                     }
                 }
@@ -275,6 +317,7 @@ where
                     &mut self.stream,
                     &LogicalMessage::ProtocolError(Box::new(typed)),
                     self.maximum_frame_bytes,
+                    &mut self.signing,
                 )
                 .await?;
                 return Ok(Served::Command);
@@ -295,6 +338,7 @@ where
                 &mut self.stream,
                 &LogicalMessage::ProtocolError(Box::new(typed)),
                 self.maximum_frame_bytes,
+                &mut self.signing,
             )
             .await?;
             return Ok(Served::Command);
@@ -319,6 +363,7 @@ where
                 &mut self.stream,
                 &LogicalMessage::ProtocolError(Box::new(typed)),
                 self.maximum_frame_bytes,
+                &mut self.signing,
             )
             .await?;
             return Ok(Served::Command);
@@ -334,6 +379,7 @@ where
                 &mut self.stream,
                 &LogicalMessage::ProtocolError(Box::new(typed)),
                 self.maximum_frame_bytes,
+                &mut self.signing,
             )
             .await?;
             return Ok(Served::Finished);
@@ -355,6 +401,7 @@ where
             &mut self.stream,
             &LogicalMessage::CommandResult(Box::new(outcome.result)),
             self.maximum_frame_bytes,
+            &mut self.signing,
         )
         .await?;
 
@@ -374,6 +421,7 @@ async fn send_delta_to<S: AsyncWrite + Unpin>(
     maximum_frame_bytes: u32,
     service: &mut BackendService,
     delta: &Delta,
+    signing: &mut Option<SignedSender>,
 ) -> Result<(), SessionError> {
     let mut published = delta.clone();
     published.validate_publication_draft(service.capabilities().limits)?;
@@ -383,6 +431,7 @@ async fn send_delta_to<S: AsyncWrite + Unpin>(
         writer,
         &LogicalMessage::Delta(Box::new(published)),
         maximum_frame_bytes,
+        signing,
     )
     .await
 }
@@ -391,18 +440,35 @@ async fn write_bounded<S>(
     stream: &mut S,
     message: &LogicalMessage,
     maximum_frame_bytes: u32,
+    signing: &mut Option<SignedSender>,
 ) -> Result<(), SessionError>
 where
     S: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(
-        WRITE_TIMEOUT,
-        write_frame(stream, message, maximum_frame_bytes),
-    )
-    .await
-    .map_err(|_| SessionError::Timeout {
-        operation: "writing a frame",
-    })??;
+    let writing = async {
+        if let Some(signer) = signing {
+            // This is host freshness, separate from every replay/data clock.
+            let issued = SystemClock::new()
+                .now()
+                .map_err(|e| SessionError::SigningClock {
+                    reason: e.to_string(),
+                })?;
+            let signed = signer.sign(
+                message,
+                eew_protocol::ProtocolTimestamp::from_utc(issued.utc.utc()),
+                maximum_frame_bytes,
+            )?;
+            write_frame(stream, &signed, signed_frame_limit(maximum_frame_bytes)?).await?;
+        } else {
+            write_frame(stream, message, maximum_frame_bytes).await?;
+        }
+        Ok::<(), SessionError>(())
+    };
+    tokio::time::timeout(WRITE_TIMEOUT, writing)
+        .await
+        .map_err(|_| SessionError::Timeout {
+            operation: "writing a frame",
+        })??;
     Ok(())
 }
 

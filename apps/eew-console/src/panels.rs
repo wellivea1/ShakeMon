@@ -746,6 +746,9 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
                 .unwrap_or(format::UNAVAILABLE),
         );
         field(ui, "Sequence", &backend.sequence.to_string());
+        if let Some(key) = backend.authentication_sha256 {
+            field(ui, "Verified development sender", &key.to_hex());
+        }
         field(ui, "Products", &backend.products.len().to_string());
         field(ui, "Stations", &projected.stations().len().to_string());
         field(

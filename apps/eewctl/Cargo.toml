@@ -17,9 +17,11 @@ eew-core.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
 quick-xml.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

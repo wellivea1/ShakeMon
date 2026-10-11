@@ -301,6 +301,8 @@ name = "eew-protocol"
 version = "0.1.0"
 dependencies = [
  "eew-domain",
+ "hex",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

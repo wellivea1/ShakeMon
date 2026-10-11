@@ -1864,7 +1864,7 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
     if let Ok(path) = std::env::var("EEW_DIRECT_MOTION_CLIENT_INPUT") {
         fs::write(path, serde_json::to_vec(&products)?)?;
     }
-    for client in ["direct.first", "direct.reconnected"] {
+    for client in ["direct.first", "direct.reconnected", "direct.signed"] {
         use eew_backend::{
             ClientSession, DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame,
         };
@@ -1876,21 +1876,74 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             ProtocolTimestamp::parse("2026-10-10T00:00:00Z")?,
             1 << 20,
         )?;
-        write_frame(
-            &mut stream,
-            &LogicalMessage::ClientHello(Box::new(hello)),
-            DEFAULT_MAX_FRAME_BYTES,
-        )
-        .await?;
-        let connection = ClientSession::handshake(server, &mut backend).await?;
-        assert!(matches!(
-            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
-            LogicalMessage::ServerHello(_)
-        ));
-        let LogicalMessage::Snapshot(snapshot) =
-            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
-        else {
-            return Err("direct reconnect snapshot missing".into());
+        let (mut connection, snapshot, authentication) = if client == "direct.signed" {
+            use eew_core::{Clock, SystemClock};
+            use eew_protocol::signed::{
+                DevelopmentSigner, ReceiveClock, SignedMessage, SignedReceiver,
+                SignedSessionRequest, TrustedBackendKey, VerifiedMessage, signed_frame_limit,
+            };
+            let document =
+                ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                    .map_err(|_| "development test key")?;
+            let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+            let request = SignedSessionRequest::new(hello)?;
+            let mut receiver = SignedReceiver::new(
+                vec![TrustedBackendKey::from_hex(&signer.public_key_hex())?],
+                request.session_nonce,
+                1 << 20,
+            )?;
+            write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+            let clock = SystemClock::new();
+            let reader = async {
+                let mut messages = Vec::new();
+                for _ in 0..2 {
+                    let signed: SignedMessage =
+                        read_frame(&mut stream, signed_frame_limit(1 << 20)?).await?;
+                    let at = clock.now()?;
+                    let VerifiedMessage::New(message) = receiver.verify(
+                        &signed,
+                        ReceiveClock {
+                            utc: ProtocolTimestamp::from_utc(at.utc.utc()),
+                            monotonic: at.monotonic,
+                        },
+                    )?
+                    else {
+                        return Err::<_, Box<dyn Error>>("new signed message".into());
+                    };
+                    messages.push(*message);
+                }
+                assert!(matches!(messages[0], LogicalMessage::ServerHello(_)));
+                let LogicalMessage::Snapshot(snapshot) = messages.pop().ok_or("signed snapshot")?
+                else {
+                    return Err("signed snapshot type".into());
+                };
+                Ok::<_, Box<dyn Error>>(snapshot)
+            };
+            // Real peers read while the server writes; the signed carrier is
+            // larger than this duplex buffer and must survive backpressure.
+            let (connection, snapshot) = tokio::join!(
+                ClientSession::handshake_with_signer(server, &mut backend, Some(signer)),
+                reader
+            );
+            (connection?, snapshot?, Some((receiver, clock)))
+        } else {
+            write_frame(
+                &mut stream,
+                &LogicalMessage::ClientHello(Box::new(hello)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await?;
+            let connection = ClientSession::handshake(server, &mut backend).await?;
+            assert!(matches!(
+                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
+                LogicalMessage::ServerHello(_)
+            ));
+            let LogicalMessage::Snapshot(snapshot) =
+                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+            else {
+                return Err("direct reconnect snapshot missing".into());
+            };
+            (connection, snapshot, None)
         };
         let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
         reducer.apply_snapshot(&snapshot)?;
@@ -1911,6 +1964,53 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         for envelope in recovered {
             let frame: DirectMotionNowcast = serde_json::from_value(envelope.payload.clone())?;
             frame.validate()?;
+        }
+        if let Some((mut receiver, clock)) = authentication {
+            use eew_core::Clock;
+            use eew_protocol::signed::{
+                ReceiveClock, SignedMessage, VerifiedMessage, signed_frame_limit,
+            };
+            let delta = backend
+                .advance_to(70_000_000_001)?
+                .ok_or("signed expiry delta")?;
+            let reader = async {
+                let signed: SignedMessage =
+                    read_frame(&mut stream, signed_frame_limit(1 << 20)?).await?;
+                let at = clock.now()?;
+                let VerifiedMessage::New(message) = receiver.verify(
+                    &signed,
+                    ReceiveClock {
+                        utc: ProtocolTimestamp::from_utc(at.utc.utc()),
+                        monotonic: at.monotonic,
+                    },
+                )?
+                else {
+                    return Err::<_, Box<dyn Error>>("new signed delta".into());
+                };
+                let LogicalMessage::Delta(delta) = *message else {
+                    return Err("signed delta type".into());
+                };
+                Ok::<_, Box<dyn Error>>(delta)
+            };
+            let (sent, received) =
+                tokio::join!(connection.send_delta(&mut backend, &delta), reader);
+            sent?;
+            reducer.apply_delta(received?.as_ref())?;
+            let product = reducer
+                .current_of_kind(ProductKind::ExperimentalDecision)
+                .into_iter()
+                .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+                .ok_or("signed expired policy")?;
+            let preview: eew_backend::site::policy::PolicyPreview =
+                serde_json::from_value(product.payload.clone())?;
+            preview.recorded_owner()?;
+            assert!(
+                preview
+                    .history
+                    .iter()
+                    .any(|r| r.action == eew_core::DecisionAction::Expire)
+            );
+            assert!(!preview.warning_capability && !preview.protective_action_capability);
         }
         drop(connection);
     }

@@ -68,6 +68,136 @@ const fn limits() -> Limits {
     }
 }
 
+async fn verified_frame(
+    stream: &mut DuplexStream,
+    receiver: &mut eew_protocol::signed::SignedReceiver,
+    clock: &eew_core::SystemClock,
+) -> Result<LogicalMessage, Box<dyn Error>> {
+    use eew_protocol::signed::{ReceiveClock, SignedMessage, VerifiedMessage, signed_frame_limit};
+    let signed: SignedMessage =
+        read_frame(stream, signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let at = clock.now()?;
+    let VerifiedMessage::New(message) = receiver.verify(
+        &signed,
+        ReceiveClock {
+            utc: ProtocolTimestamp::from_utc(at.utc.utc()),
+            monotonic: at.monotonic,
+        },
+    )?
+    else {
+        return Err("expected new signed frame".into());
+    };
+    Ok(*message)
+}
+
+#[tokio::test]
+async fn signed_local_commands_remain_ordered_and_reconnect_reconstructs_original_state()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::signed::{
+        DevelopmentSigner, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+    };
+    let document =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| "test signing key")?;
+    let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+    let key = TrustedBackendKey::from_hex(&signer.public_key_hex())?;
+    let mut backend = service()?;
+    let mut expected = Vec::new();
+    for reconnect in [false, true] {
+        let (server, mut client) = duplex(4096);
+        let request = SignedSessionRequest::new(client_hello(
+            "console.1",
+            build()?,
+            origin()?,
+            u64::from(DEFAULT_MAX_FRAME_BYTES),
+        )?)?;
+        let mut receiver = SignedReceiver::new(
+            vec![key.clone()],
+            request.session_nonce,
+            DEFAULT_MAX_FRAME_BYTES,
+        )?;
+        let clock = eew_core::SystemClock::new();
+        write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+        let reader = async {
+            assert!(matches!(
+                verified_frame(&mut client, &mut receiver, &clock).await?,
+                LogicalMessage::ServerHello(_)
+            ));
+            let LogicalMessage::Snapshot(snapshot) =
+                verified_frame(&mut client, &mut receiver, &clock).await?
+            else {
+                return Err::<_, Box<dyn Error>>("signed snapshot".into());
+            };
+            Ok::<_, Box<dyn Error>>(snapshot)
+        };
+        let (session, snapshot) = tokio::join!(
+            ClientSession::handshake_with_signer(server, &mut backend, Some(signer.clone())),
+            reader
+        );
+        let mut session = session?;
+        let snapshot = snapshot?;
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        if reconnect {
+            let received: Vec<_> = reducer.products().into_iter().cloned().collect();
+            assert_eq!(
+                received, expected,
+                "fresh signed snapshot reconstructs exact current envelopes"
+            );
+        } else {
+            write_frame(
+                &mut client,
+                &LogicalMessage::Command(Box::new(command(
+                    "signed.play",
+                    CommandType::Play,
+                    CommandArguments::default(),
+                )?)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await?;
+            let reader = async {
+                let LogicalMessage::Delta(delta) =
+                    verified_frame(&mut client, &mut receiver, &clock).await?
+                else {
+                    return Err::<_, Box<dyn Error>>("signed delta precedes answer".into());
+                };
+                reducer.apply_delta(&delta)?;
+                let LogicalMessage::CommandResult(result) =
+                    verified_frame(&mut client, &mut receiver, &clock).await?
+                else {
+                    return Err("signed command result".into());
+                };
+                assert_eq!(result.status, CommandStatus::Completed);
+                Ok::<_, Box<dyn Error>>(())
+            };
+            let (served, received) = tokio::join!(session.serve_next(&mut backend), reader);
+            assert_eq!(served?, Served::Command);
+            received?;
+            expected = reducer.products().into_iter().cloned().collect();
+        }
+        drop(session);
+    }
+    // Signed mode refuses an ordinary hello, rather than negotiating down.
+    let (server, mut client) = duplex(4096);
+    write_frame(
+        &mut client,
+        &LogicalMessage::ClientHello(Box::new(client_hello(
+            "console.1",
+            build()?,
+            origin()?,
+            4096,
+        )?)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert!(
+        ClientSession::handshake_with_signer(server, &mut backend, Some(signer))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn lifecycle_expiry_crosses_an_idle_partial_frame_without_losing_header_bytes()
 -> Result<(), Box<dyn Error>> {

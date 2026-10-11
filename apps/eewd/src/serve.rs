@@ -3,8 +3,8 @@
 //! One authority, one endpoint. ADR-0043 chose a length-prefixed frame over a
 //! platform-local pipe — a named pipe on Windows, a Unix-domain socket
 //! elsewhere — so nothing is reachable from the network and access is governed
-//! by ordinary filesystem permissions rather than by an authentication layer
-//! the local contract has not designed.
+//! by platform endpoint permissions. Explicit development signing additionally
+//! authenticates server messages to clients with out-of-band public-key pins.
 //!
 //! The daemon outlives its clients. A console that closes, crashes, or is
 //! killed ends one session; the service keeps its state, and the next console
@@ -54,6 +54,7 @@ pub fn default_endpoint() -> String {
 /// Returns the reason the endpoint could not be created or the service could
 /// not be built. A client-side failure ends that session and is not an error
 /// here: the daemon is expected to outlive whatever connects to it.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     endpoint: String,
     service_instance_id: Option<String>,
@@ -62,7 +63,12 @@ pub async fn run(
     lifecycle_predecessors: Vec<PathBuf>,
     lifecycle_demo: bool,
     decisions: DecisionOptions,
+    development_signing_key: Option<PathBuf>,
 ) -> Result<()> {
+    let signer = development_signing_key
+        .as_deref()
+        .map(load_development_signer)
+        .transpose()?;
     decisions.validate(lifecycle_root.as_deref(), &lifecycle_predecessors)?;
     if lifecycle_demo {
         anyhow::ensure!(
@@ -175,7 +181,7 @@ pub async fn run(
         // One client at a time in this iteration. The session holds no global
         // state, so serving several is a matter of handing each a handle to the
         // service rather than a redesign (ADR-0043).
-        match ClientSession::handshake(stream, &mut service).await {
+        match ClientSession::handshake_with_signer(stream, &mut service, signer.clone()).await {
             Ok(mut session) => {
                 tracing::info!(
                     client = %session.client_instance_id(),
@@ -200,6 +206,30 @@ pub async fn run(
             Err(error) => tracing::warn!(%error, "a client was refused"),
         }
     }
+}
+
+fn load_development_signer(
+    path: &std::path::Path,
+) -> Result<eew_protocol::signed::DevelopmentSigner> {
+    use std::io::Read;
+    let metadata =
+        std::fs::symlink_metadata(path).context("inspect private development signing key")?;
+    anyhow::ensure!(
+        metadata.file_type().is_file() && metadata.len() <= 4096,
+        "development signing key must be a bounded regular PKCS#8 file"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .context("open private development signing key")?
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .context("read private development signing key")?;
+    anyhow::ensure!(
+        bytes.len() <= 4096,
+        "development signing key grew beyond its bound"
+    );
+    eew_protocol::signed::DevelopmentSigner::from_pkcs8(&bytes)
+        .context("decode private development signing key")
 }
 
 fn build_service(
@@ -392,6 +422,21 @@ mod tests {
         LocationSource, MonitoredSiteDraft, ProtocolTimestamp, SitePersistencePolicy,
         SitePrivacyPolicy,
     };
+
+    #[test]
+    fn private_signing_key_loader_refuses_non_files_oversize_and_secret_diagnostics() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        assert!(super::load_development_signer(directory.path()).is_err());
+        let path = directory.path().join("test-private-key.pk8");
+        std::fs::write(&path, vec![0_u8; 4097]).expect("oversized fixture");
+        assert!(super::load_development_signer(&path).is_err());
+        let secret = "PRIVATE_TEST_CONTENT_MUST_NOT_APPEAR_IN_DIAGNOSTICS";
+        std::fs::write(&path, secret).expect("malformed fixture");
+        let failure = super::load_development_signer(&path)
+            .err()
+            .expect("refused");
+        assert!(!format!("{failure:#}").contains(secret));
+    }
 
     #[test]
     fn the_default_endpoint_is_local_to_the_platform() {

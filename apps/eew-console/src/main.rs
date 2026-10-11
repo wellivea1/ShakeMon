@@ -647,6 +647,28 @@ fn frame_report_argument() -> Option<usize> {
     None
 }
 
+/// Explicit public-key pins; malformed configuration cannot become unsigned.
+fn backend_trust_arguments(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Option<Vec<eew_protocol::signed::TrustedBackendKey>>, String> {
+    let mut arguments = arguments;
+    let mut keys = Vec::new();
+    while let Some(argument) = arguments.next() {
+        if argument == "--trusted-backend-key" {
+            let value = arguments
+                .next()
+                .ok_or("--trusted-backend-key requires lowercase public-key hex")?;
+            let key = eew_protocol::signed::TrustedBackendKey::from_hex(&value)
+                .map_err(|e| e.to_string())?;
+            if keys.len() >= 8 || keys.contains(&key) {
+                return Err("at most eight distinct backend key pins are supported".to_owned());
+            }
+            keys.push(key);
+        }
+    }
+    Ok(if keys.is_empty() { None } else { Some(keys) })
+}
+
 /// Where the console looks for its backend.
 ///
 /// The platform-local endpoint from ADR-0043, overridable for a developer
@@ -766,6 +788,7 @@ impl Console {
             client: client::BackendClient::connect(
                 backend_endpoint(),
                 client::Wake::new(context.clone()),
+                backend_trust_arguments(std::env::args().skip(1)),
             ),
             backend: client::BackendView::default(),
             projected: projection::Projected::default(),
@@ -1407,6 +1430,32 @@ impl eframe::App for Console {
 #[cfg(test)]
 mod binding_tests {
     use super::*;
+
+    #[test]
+    fn explicit_backend_pins_validate_without_silent_unsigned_fallback() {
+        let parse = |args: &[&str]| backend_trust_arguments(args.iter().map(|s| (*s).to_owned()));
+        assert!(parse(&[]).unwrap().is_none());
+        let public = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        assert_eq!(
+            parse(&["--trusted-backend-key", public])
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        for args in [
+            vec!["--trusted-backend-key"],
+            vec!["--trusted-backend-key", "bad"],
+            vec![
+                "--trusted-backend-key",
+                public,
+                "--trusted-backend-key",
+                public,
+            ],
+        ] {
+            assert!(parse(&args).is_err());
+        }
+    }
 
     #[test]
     fn every_visible_binding_is_dispatchable() {

@@ -79,6 +79,9 @@ struct Cli {
         conflicts_with = "lifecycle_predecessor_root"
     )]
     lifecycle_demo: bool,
+    /// PKCS#8 Ed25519 development key; signed local messages only, no delivery authority.
+    #[arg(long, requires = "serve")]
+    development_signing_key: Option<PathBuf>,
     #[command(flatten)]
     decisions: serve::DecisionOptions,
 }
@@ -156,6 +159,7 @@ async fn run(cli: Cli) -> Result<()> {
             cli.lifecycle_predecessor_root.clone(),
             cli.lifecycle_demo,
             cli.decisions,
+            cli.development_signing_key,
         )
         .await;
     }

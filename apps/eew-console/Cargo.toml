@@ -44,6 +44,7 @@ wgpu = { version = "27.0.1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+ring.workspace = true
 eew-source.workspace = true
 eew-core.workspace = true
 tempfile.workspace = true

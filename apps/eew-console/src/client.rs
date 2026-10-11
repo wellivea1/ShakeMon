@@ -23,6 +23,10 @@ use std::{
 };
 
 use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
+use eew_protocol::signed::{
+    ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+    VerifiedMessage, signed_frame_limit,
+};
 use eew_protocol::{
     BackendPublication, BuildIdentity, COMMAND_SCHEMA, ClientReducer, ClockRunState, ClockState,
     Command, CommandArguments, CommandResult, CommandStatus, CommandType, DeleteMonitoredSite,
@@ -143,6 +147,8 @@ pub enum Request {
 #[derive(Clone, Debug)]
 pub struct BackendView {
     pub connection: Connection,
+    /// Verified development sender fingerprint; no operator/science qualification.
+    pub authentication_sha256: Option<eew_protocol::Sha256Hex>,
     /// Every product the backend currently holds, as envelopes.
     pub products: Vec<eew_protocol::ProductEnvelope>,
     /// The backend's clock as of the last message.
@@ -176,6 +182,7 @@ impl Default for BackendView {
     fn default() -> Self {
         Self {
             connection: Connection::Connecting,
+            authentication_sha256: None,
             products: Vec::new(),
             clock: None,
             received_at: Instant::now(),
@@ -286,7 +293,11 @@ impl BackendClient {
     /// than a blank one, which is the honest thing to show while there is
     /// nothing to say.
     #[must_use]
-    pub fn connect(endpoint: String, wake: Wake) -> Self {
+    pub fn connect(
+        endpoint: String,
+        wake: Wake,
+        trust: Result<Option<Vec<TrustedBackendKey>>, String>,
+    ) -> Self {
         let view = Arc::new(Mutex::new(BackendView::default()));
         let (requests, incoming) = tokio::sync::mpsc::channel(REQUEST_CAPACITY);
         let issued = AtomicU64::new(0);
@@ -295,6 +306,14 @@ impl BackendClient {
         thread::Builder::new()
             .name("eew-console-backend".to_owned())
             .spawn(move || {
+                let keys = match trust {
+                    Ok(keys) => keys,
+                    Err(detail) => {
+                        set_failed(&worker_view, detail);
+                        wake.request();
+                        return;
+                    }
+                };
                 let mut incoming = incoming;
                 run_worker(
                     &endpoint,
@@ -302,6 +321,7 @@ impl BackendClient {
                     &mut incoming,
                     &client_instance_id,
                     &wake,
+                    keys,
                 );
             })
             .map_or_else(
@@ -378,6 +398,7 @@ fn run_worker(
     requests: &mut tokio::sync::mpsc::Receiver<QueuedRequest>,
     client_instance_id: &str,
     wake: &Wake,
+    keys: Option<Vec<TrustedBackendKey>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -391,7 +412,16 @@ fn run_worker(
     };
     runtime.block_on(async {
         loop {
-            match session(endpoint, view, requests, client_instance_id, wake).await {
+            match session(
+                endpoint,
+                view,
+                requests,
+                client_instance_id,
+                wake,
+                keys.clone(),
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(detail) => {
                     record_session_loss(view, detail);
@@ -435,11 +465,13 @@ async fn session(
     requests: &mut tokio::sync::mpsc::Receiver<QueuedRequest>,
     client_instance_id: &str,
     wake: &Wake,
+    keys: Option<Vec<TrustedBackendKey>>,
 ) -> Result<(), String> {
     let mut stream = connect_stream(endpoint).await?;
     if let Ok(mut view) = view.lock() {
         view.connection = Connection::Connecting;
         view.pending_commands = 0;
+        view.authentication_sha256 = None;
     }
     let mut reducer = ClientReducer::new(client_limits());
 
@@ -450,17 +482,28 @@ async fn session(
         u64::from(DEFAULT_MAX_FRAME_BYTES),
     )
     .map_err(|error| error.to_string())?;
-    write_frame(
-        &mut stream,
-        &LogicalMessage::ClientHello(Box::new(hello)),
-        DEFAULT_MAX_FRAME_BYTES,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-
-    let server: LogicalMessage = read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES)
+    let authentication_clock = Arc::new(AuthenticationClock::new());
+    let mut receiver = None;
+    if let Some(keys) = keys {
+        let request = SignedSessionRequest::new(hello).map_err(|e| e.to_string())?;
+        receiver = Some(
+            SignedReceiver::new(keys, request.session_nonce, DEFAULT_MAX_FRAME_BYTES)
+                .map_err(|e| e.to_string())?,
+        );
+        write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        write_frame(
+            &mut stream,
+            &LogicalMessage::ClientHello(Box::new(hello)),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
+    }
+    let server = read_authenticated(&mut stream, &mut receiver, &authentication_clock).await?;
+    let server = server.message;
     let (service_instance_id, mut stream_epoch) = match server {
         LogicalMessage::ServerHello(hello) => {
             hello.validate().map_err(|error| error.to_string())?;
@@ -493,7 +536,12 @@ async fn session(
 
     let (reader, mut writer) = tokio::io::split(stream);
     let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(INCOMING_CAPACITY);
-    let reader_task = tokio::spawn(read_pump(reader, incoming_tx));
+    let reader_task = tokio::spawn(read_pump(
+        reader,
+        incoming_tx,
+        receiver,
+        Arc::clone(&authentication_clock),
+    ));
 
     // A request taken from the wait below, to be written on the next pass.
     let mut pending: Option<QueuedRequest> = None;
@@ -555,27 +603,130 @@ async fn session(
             }
         };
 
-        if let LogicalMessage::Snapshot(snapshot) = &message {
+        if let Err(error) = message.validate_admission(&authentication_clock) {
+            break Err(error);
+        }
+        let authentication = message.authentication;
+        if let LogicalMessage::Snapshot(snapshot) = &message.message {
             stream_epoch = snapshot.stream_epoch.clone();
         }
-        if let Err(error) = apply(message, &mut reducer, view, &service_instance_id, wake) {
+        if let Err(error) = apply(
+            message.message,
+            &mut reducer,
+            view,
+            &service_instance_id,
+            wake,
+        ) {
             break Err(error);
+        }
+        if let Ok(mut view) = view.lock() {
+            view.authentication_sha256 = authentication;
         }
     };
     reader_task.abort();
     outcome
 }
 
+#[derive(Debug)]
+struct ReceivedMessage {
+    message: LogicalMessage,
+    authentication: Option<eew_protocol::Sha256Hex>,
+    signed_window: Option<(ProtocolTimestamp, ProtocolTimestamp, ReceiveClock)>,
+}
+impl ReceivedMessage {
+    fn validate_admission(&self, clock: &AuthenticationClock) -> Result<(), String> {
+        if self.signed_window.is_none() {
+            return Ok(());
+        }
+        self.validate_admission_at(receive_clock(clock)?)
+    }
+    fn validate_admission_at(&self, now: ReceiveClock) -> Result<(), String> {
+        let Some((issued, expires, prior)) = self.signed_window else {
+            return Ok(());
+        };
+        let elapsed = now
+            .monotonic
+            .nanos()
+            .checked_sub(prior.monotonic.nanos())
+            .ok_or("signed-message admission clock moved backwards")?;
+        let wall = i128::from(now.utc.unix_nanos()) - i128::from(prior.utc.unix_nanos());
+        if now.utc < issued
+            || now.utc >= expires
+            || (wall - i128::from(elapsed)).abs() > 1_000_000_000
+        {
+            return Err(
+                "signed message expired or clock changed before reducer admission".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+struct AuthenticationClock {
+    origin: Instant,
+}
+impl AuthenticationClock {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+fn receive_clock(clock: &AuthenticationClock) -> Result<ReceiveClock, String> {
+    let utc = now_timestamp()?;
+    let nanos = u64::try_from(clock.origin.elapsed().as_nanos())
+        .map_err(|_| "local authentication clock overflow")?;
+    Ok(ReceiveClock {
+        utc,
+        monotonic: eew_domain::MonotonicTimestamp::from_nanos(nanos),
+    })
+}
+
+async fn read_authenticated<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    receiver: &mut Option<SignedReceiver>,
+    clock: &AuthenticationClock,
+) -> Result<ReceivedMessage, String> {
+    if let Some(receiver) = receiver {
+        for _ in 0..=INCOMING_CAPACITY {
+            let signed: SignedMessage = read_frame(
+                reader,
+                signed_frame_limit(DEFAULT_MAX_FRAME_BYTES).map_err(|e| e.to_string())?,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let at = receive_clock(clock)?;
+            match receiver.verify(&signed, at).map_err(|e| e.to_string())? {
+                VerifiedMessage::Duplicate => continue,
+                VerifiedMessage::New(message) => {
+                    return Ok(ReceivedMessage {
+                        message: *message,
+                        authentication: Some(signed.key_sha256),
+                        signed_window: Some((signed.issued_utc, signed.expires_utc, at)),
+                    });
+                }
+            }
+        }
+        return Err("excessive signed-message duplicates".to_owned());
+    }
+    let message = read_frame(reader, DEFAULT_MAX_FRAME_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(ReceivedMessage {
+        message,
+        authentication: None,
+        signed_window: None,
+    })
+}
 async fn read_pump<R>(
     mut reader: R,
-    incoming: tokio::sync::mpsc::Sender<Result<LogicalMessage, String>>,
+    incoming: tokio::sync::mpsc::Sender<Result<ReceivedMessage, String>>,
+    mut receiver: Option<SignedReceiver>,
+    clock: Arc<AuthenticationClock>,
 ) where
     R: AsyncRead + Unpin,
 {
     loop {
-        let message = read_frame(&mut reader, DEFAULT_MAX_FRAME_BYTES)
-            .await
-            .map_err(|error| error.to_string());
+        let message = read_authenticated(&mut reader, &mut receiver, &clock).await;
         let finished = message.is_err();
         if incoming.send(message).await.is_err() || finished {
             return;
@@ -1017,9 +1168,9 @@ async fn connect_stream(endpoint: &str) -> Result<tokio::net::UnixStream, String
 #[cfg(test)]
 mod tests {
     use super::{
-        BackendClient, BackendView, Connection, Request, apply_message, as_f64, build_command,
-        client_limits, console_build, mark_snapshot_compatible, read_pump, record_session_loss,
-        retain_command_result,
+        AuthenticationClock, BackendClient, BackendView, Connection, Request, apply_message,
+        as_f64, build_command, client_limits, console_build, mark_snapshot_compatible, read_pump,
+        record_session_loss, retain_command_result,
     };
     use eew_domain::MonotonicTimestamp;
     use eew_protocol::{
@@ -1428,7 +1579,12 @@ mod tests {
 
         let (mut writer, reader) = tokio::io::duplex(1 << 16);
         let (incoming, mut received) = tokio::sync::mpsc::channel(1);
-        let pump = tokio::spawn(read_pump(reader, incoming));
+        let pump = tokio::spawn(read_pump(
+            reader,
+            incoming,
+            None,
+            Arc::new(AuthenticationClock::new()),
+        ));
         writer.write_all(&frame[..2]).await.expect("partial header");
         tokio::time::sleep(std::time::Duration::from_millis(75)).await;
         writer
@@ -1441,7 +1597,77 @@ mod tests {
             .expect("reader made progress")
             .expect("reader remained attached")
             .expect("frame decoded");
-        assert_eq!(decoded, message);
+        assert_eq!(decoded.message, message);
         pump.abort();
+    }
+
+    #[tokio::test]
+    async fn authenticated_pump_checks_origin_and_queued_expiry_without_unsigned_fallback() {
+        use eew_protocol::signed::{DevelopmentSigner, SignedReceiver, TrustedBackendKey};
+        let document =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .unwrap();
+        let key = DevelopmentSigner::from_pkcs8(document.as_ref()).unwrap();
+        let nonce = eew_protocol::Sha256Hex::parse(&"a".repeat(64)).unwrap();
+        let pin = TrustedBackendKey::from_hex(&key.public_key_hex()).unwrap();
+        let clock = Arc::new(AuthenticationClock::new());
+        let service = OpaqueId::new("test", "service.authored").unwrap();
+        let stream = OpaqueId::new("test", "epoch.authored").unwrap();
+        let message = LogicalMessage::Snapshot(Box::new(snapshot(&service, &stream)));
+        let mut sender = key.session(nonce);
+        let signed = sender
+            .sign(
+                &message,
+                super::now_timestamp().unwrap(),
+                super::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .unwrap();
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let (incoming, mut received) = tokio::sync::mpsc::channel(1);
+        let receiver =
+            SignedReceiver::new(vec![pin.clone()], nonce, super::DEFAULT_MAX_FRAME_BYTES).unwrap();
+        let pump = tokio::spawn(read_pump(
+            reader,
+            incoming,
+            Some(receiver),
+            Arc::clone(&clock),
+        ));
+        eew_backend::write_frame(
+            &mut writer,
+            &signed,
+            eew_protocol::signed::signed_frame_limit(super::DEFAULT_MAX_FRAME_BYTES).unwrap(),
+        )
+        .await
+        .unwrap();
+        let original = received.recv().await.unwrap().unwrap();
+        assert_eq!(original.message, message);
+        assert_eq!(original.authentication, Some(key.identity()));
+        original.validate_admission(&clock).unwrap();
+        let (_, expires, prior) = original.signed_window.unwrap();
+        assert!(
+            original
+                .validate_admission_at(super::ReceiveClock {
+                    utc: expires,
+                    monotonic: MonotonicTimestamp::from_nanos(
+                        prior.monotonic.nanos() + 30_000_000_000
+                    )
+                })
+                .is_err()
+        );
+        assert!(
+            original
+                .validate_admission_at(super::ReceiveClock {
+                    utc: super::now_timestamp().unwrap(),
+                    monotonic: MonotonicTimestamp::from_nanos(0)
+                })
+                .is_err()
+        );
+        // A plain frame in a pinned session is fatal; the retained unsigned /3
+        // reader is selected only when no signing mode was explicitly requested.
+        eew_backend::write_frame(&mut writer, &message, super::DEFAULT_MAX_FRAME_BYTES)
+            .await
+            .unwrap();
+        assert!(received.recv().await.unwrap().is_err());
+        pump.await.unwrap();
     }
 }

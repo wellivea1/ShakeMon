@@ -54,6 +54,7 @@ const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
 
 mod decision_content;
 mod decision_events;
+mod development_signing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -76,6 +77,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Create a new private Ed25519 development key and emit only its public pin.
+    DevelopmentSigningKey {
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Inspect stopped decision storage from independently retained anchors.
     Decision {
         #[command(subcommand)]
@@ -674,6 +680,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
+        Command::DevelopmentSigningKey { output } => development_signing::run(cli.json, output),
         Command::Decision {
             command:
                 DecisionCommand::VerifyEvents {
