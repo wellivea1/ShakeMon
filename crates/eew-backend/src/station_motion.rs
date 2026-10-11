@@ -31,6 +31,8 @@ pub struct HistoricalMotionConfig {
     pub direct_nowcast: Option<eew_products::direct_motion::NowcastConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion_envelope_development: Option<eew_products::motion_envelope::EnvelopeConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_policy_development: Option<crate::site::policy::PolicyConfig>,
     #[serde(skip_serializing_if = "is_false")]
     pub local_magnitude_development: bool,
     #[serde(skip_serializing_if = "is_false")]
@@ -45,6 +47,7 @@ impl Default for HistoricalMotionConfig {
         Self {
             direct_nowcast: None,
             motion_envelope_development: None,
+            site_policy_development: None,
             local_magnitude_development: false,
             mmi_development: false,
             maximum_groups: 128,
@@ -94,6 +97,12 @@ impl HistoricalMotionConfig {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(config) = &self.direct_nowcast {
             config.validate().map_err(|e| e.to_string())?;
+        }
+        if let Some(config) = &self.site_policy_development {
+            config.validate()?;
+            if self.direct_nowcast.is_none() {
+                return Err("site policy requires the explicit independent motion path".to_owned());
+            }
         }
         if let Some(config) = &self.motion_envelope_development {
             config.validate().map_err(|e| e.to_string())?;

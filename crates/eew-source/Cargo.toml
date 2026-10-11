@@ -10,6 +10,7 @@ description = "Bounded experimental association and point-source fitting"
 [dependencies]
 eew-domain.workspace = true
 eew-products.workspace = true
+libm.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

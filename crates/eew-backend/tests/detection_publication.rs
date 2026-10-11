@@ -1713,6 +1713,14 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
     descriptor.station_motion_development =
         Some(eew_backend::station_motion::HistoricalMotionConfig {
             mmi_development: true,
+            site_policy_development:Some(eew_backend::site::policy::PolicyConfig {profiles:[
+                (eew_products::direct_motion::MotionMeasure::Pga,eew_core::DecisionPolicyClass::Human),
+                (eew_products::direct_motion::MotionMeasure::Pgv,eew_core::DecisionPolicyClass::FixedAsset),
+            ].into_iter().map(|(measure,policy_class)|eew_backend::site::policy::PolicyProfile {
+                policy_id:format!("authored.{measure:?}.{policy_class:?}"),policy_class,measure,
+                rule:eew_backend::site::policy::PolicyRule::ObservedFiniteWindow,
+                levels:vec![eew_backend::site::policy::PolicyLevel {ordinal:1,issue_score:1e-12,retain_score:5e-13}],
+                maximum_lease_nanos:10_000_000_000}).collect()}),
             motion_envelope_development: Some(eew_products::motion_envelope::EnvelopeConfig {
                 policy_id:eew_products::motion_envelope::POLICY_ID.to_owned(),
                 conversion:eew_products::source_intensity::FieldConfig {
@@ -1804,6 +1812,32 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         && p.result.value_si.is_some()
         && p.result.dominance == eew_products::motion_envelope::Dominance::DirectOnly));
 
+    let policy_product = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+        .ok_or("policy preview")?
+        .clone();
+    let preview: eew_backend::site::policy::PolicyPreview =
+        serde_json::from_value(policy_product.payload.clone())?;
+    let owner = preview.recorded_owner()?.ok_or("policy owner")?;
+    assert_eq!(preview.rows.len(), 2);
+    assert_eq!(owner.records().len(), 2);
+    assert_eq!(
+        preview.evidence_class,
+        eew_domain::EvidenceClass::SyntheticFaultInjection
+    );
+    assert!(
+        preview
+            .rows
+            .iter()
+            .all(|r| r.decision.is_some() && r.desired_level == Some(1))
+    );
+    assert!(!preview.warning_capability && !preview.protective_action_capability);
+    if let Ok(path) = std::env::var("EEW_SITE_POLICY_CLIENT_INPUT") {
+        fs::write(path, serde_json::to_vec(&backend.store().products())?)?;
+    }
     assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
     let products = backend
         .store()
@@ -1866,6 +1900,12 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             .find(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
             .ok_or("envelope reconnect")?;
         assert_eq!(recovered_envelope, &envelope_products[0]);
+        let recovered_policy = reducer
+            .current_of_kind(ProductKind::ExperimentalDecision)
+            .into_iter()
+            .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+            .ok_or("policy reconnect")?;
+        assert_eq!(recovered_policy, &policy_product);
         let recovered = reducer.current_of_kind(ProductKind::GroundMotionGrid);
         assert_eq!(recovered.len(), 2);
         for envelope in recovered {
@@ -1894,7 +1934,48 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         .collect::<Vec<_>>();
     assert_eq!(envelope_products, repeated_envelopes);
 
+    let repeated_policy = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+        .ok_or("repeated policy")?;
+    let repeated_preview: eew_backend::site::policy::PolicyPreview =
+        serde_json::from_value(repeated_policy.payload.clone())?;
+    assert_eq!(
+        preview
+            .rows
+            .iter()
+            .map(|r| (&r.evaluation.score, r.desired_level))
+            .collect::<Vec<_>>(),
+        repeated_preview
+            .rows
+            .iter()
+            .map(|r| (&r.evaluation.score, r.desired_level))
+            .collect::<Vec<_>>()
+    );
+    assert_ne!(
+        preview.product_id, repeated_preview.product_id,
+        "rewind has a distinct explicit replay namespace"
+    );
     let epoch = seek_to(&mut backend, &epoch, 70_000_000_000)?;
+    backend.advance_to(70_000_000_001)?;
+    let expired_policy = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+        .ok_or("expired policy")?;
+    let expired_preview: eew_backend::site::policy::PolicyPreview =
+        serde_json::from_value(expired_policy.payload.clone())?;
+    assert!(
+        expired_preview
+            .recorded_owner()?
+            .ok_or("expired owner")?
+            .records()
+            .all(|r| r.state.is_terminal())
+    );
+
     for envelope in backend
         .store()
         .products()

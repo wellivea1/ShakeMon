@@ -1,0 +1,240 @@
+//! Recorded preview projection. Binding validates received values and retains
+//! history; it never chooses thresholds, advances leases or authors decisions.
+use super::{Projected, StationProduct};
+use eew_backend::site::policy::{EvaluationContext, PolicyPreview, evaluate_track};
+use eew_protocol::ProductEnvelope;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug)]
+pub(crate) struct PolicyProjection {
+    pub product: StationProduct<PolicyPreview>,
+    pub records: Vec<eew_backend::decision::DecisionLifecycleRecord>,
+    pub bound_rows: Vec<bool>,
+}
+pub(super) fn bind(projected: &mut Projected, envelopes: &[ProductEnvelope]) {
+    let hashes: std::collections::BTreeMap<_, _> = envelopes
+        .iter()
+        .map(|e| {
+            (
+                e.product_id.as_str(),
+                serde_json::to_vec(&e.payload)
+                    .map(|b| format!("{:x}", Sha256::digest(b)))
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    for preview in &mut projected.site_policy {
+        let p = &preview.product.payload;
+        preview.bound_rows = p
+            .rows
+            .iter()
+            .map(|row| {
+                let e = &row.evaluation;
+                let Some(site) = projected.sites.iter().find(|s| {
+                    s.payload.site_id.as_str() == e.site_id
+                        && s.payload.revision.get() == e.site_revision
+                }) else {
+                    return false;
+                };
+                let Some(reference) = projected.site_motion.iter().find(|r| {
+                    r.product_id.as_str() == e.reference_product_id
+                        && r.revision.get() == e.reference_revision
+                }) else {
+                    return false;
+                };
+                if hashes
+                    .get(e.reference_product_id.as_str())
+                    .map(String::as_str)
+                    != Some(e.reference_payload_sha256.as_str())
+                {
+                    return false;
+                }
+                let Some(track) = reference.payload.tracks.iter().find(|t| {
+                    t.parent_product_id == e.parent_product_id
+                        && t.parent_revision == e.parent_revision
+                        && t.parent_schema == e.parent_schema
+                        && t.parent_payload_sha256 == e.parent_payload_sha256
+                }) else {
+                    return false;
+                };
+                let Some(profile) = p
+                    .config
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.policy_id == e.policy_id)
+                else {
+                    return false;
+                };
+                let source = projected
+                    .source_predictions
+                    .iter()
+                    .find(|f| {
+                        f.product_id.as_str() == e.parent_product_id
+                            && f.revision.get() == e.parent_revision
+                    })
+                    .map(|f| &f.payload);
+                let direct = projected
+                    .direct_nowcasts
+                    .iter()
+                    .find(|f| {
+                        f.product_id.as_str() == e.parent_product_id
+                            && f.revision.get() == e.parent_revision
+                    })
+                    .map(|f| &f.payload);
+                let Ok(target) = eew_products::geometry::GeoPoint::new(
+                    site.payload.latitude_degrees,
+                    site.payload.longitude_degrees,
+                    0.0,
+                ) else {
+                    return false;
+                };
+                // Compare the declared evaluation with its exact original inputs.
+                // The display continues to use the received backend value.
+                #[allow(clippy::cast_precision_loss)]
+                let replay_time_s = e.evaluated_replay_nanos as f64 / 1e9;
+                let expected = evaluate_track(
+                    profile,
+                    &reference.payload,
+                    track,
+                    &EvaluationContext {
+                        source,
+                        direct,
+                        target: &target,
+                        now_unix_nanos: e.evaluated_unix_nanos,
+                        replay_time_s,
+                        evidence_class: p.evidence_class,
+                    },
+                );
+                expected == e.score
+            })
+            .collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires EEW_SITE_POLICY_CLIENT_INPUT from the configured backend service regression"]
+    fn configured_policy_wire_reader_and_accessible_site_preview_keep_recorded_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = std::fs::read(std::env::var("EEW_SITE_POLICY_CLIENT_INPUT")?)?;
+        let envelopes: Vec<ProductEnvelope> = serde_json::from_slice(&bytes)?;
+        let projected = Projected::from_envelopes(&envelopes);
+        assert_eq!(
+            projected.site_policy.len(),
+            1,
+            "undecodable {:?}",
+            projected.undecodable
+        );
+        let view = &projected.site_policy[0];
+        assert_eq!(view.bound_rows, vec![true, true]);
+        assert_eq!(view.records.len(), 2);
+        let site = projected.sites.first().ok_or("site")?.payload.clone();
+        let p = &view.product.payload;
+        let now = eew_protocol::ProtocolTimestamp::from_utc(
+            eew_domain::UtcTimestamp::from_unix_nanos(p.evaluated_unix_nanos)?,
+        );
+        let backend = crate::client::BackendView {
+            connection: crate::client::Connection::Compatible,
+            clock: Some(eew_protocol::ClockState {
+                state: eew_protocol::ClockRunState::Paused,
+                observed_at_utc: now,
+                data_time_utc: Some(now),
+                replay_position_ns: Some(p.evaluated_replay_nanos),
+                clock_uncertainty_ns: 0,
+                rate: eew_protocol::Rate::ORIGINAL,
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let render = |projection: &Projected, view: &crate::client::BackendView| {
+            let mut text = String::new();
+            let mut missing = 0;
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_min_size(egui::vec2(1800.0, 12000.0));
+                        crate::site_ui::site_policy_preview(ui, projection, &site, view);
+                    });
+                });
+                if let Some(tree) = output.platform_output.accesskit_update {
+                    text = tree
+                        .nodes
+                        .iter()
+                        .flat_map(|(_, n)| [n.label(), n.value()])
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    missing = tree
+                        .nodes
+                        .iter()
+                        .filter(|(_, n)| {
+                            n.value() == Some("unavailable") && n.children().is_empty()
+                        })
+                        .count();
+                }
+            }
+            (text, missing)
+        };
+        let (text, missing) = render(&projected, &backend);
+        assert_eq!(missing, 0, "{text}");
+        for phrase in [
+            "recorded development policy preview",
+            "backend rule score",
+            "recorded timeline",
+            "syntheticfaultinjection",
+            "disabled / disabled",
+            "unknown / not classified",
+        ] {
+            assert!(text.contains(phrase), "{phrase}: {text}");
+        }
+        for state in [
+            crate::client::BackendView {
+                clock: None,
+                ..backend.clone()
+            },
+            crate::client::BackendView {
+                connection: crate::client::Connection::Connecting,
+                ..backend.clone()
+            },
+        ] {
+            let (_, missing) = render(&projected, &state);
+            assert_eq!(missing, 2);
+        }
+        for (pointer, value) in [
+            ("/warning_capability", serde_json::json!(true)),
+            ("/protective_action_capability", serde_json::json!(true)),
+            (
+                "/evidence_class",
+                serde_json::json!("historical_scientific_replay"),
+            ),
+            (
+                "/rows/0/evaluation/score/total_uncertainty_known",
+                serde_json::json!(true),
+            ),
+        ] {
+            let mut bad = envelopes.clone();
+            let payload = &mut bad
+                .iter_mut()
+                .find(|e| e.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+                .ok_or("preview")?
+                .payload;
+            *payload.pointer_mut(pointer).ok_or("pointer")? = value;
+            assert!(
+                Projected::from_envelopes(&bad).site_policy.is_empty(),
+                "{pointer}"
+            );
+        }
+        let mut missing_reference = envelopes.clone();
+        missing_reference.retain(|e| e.payload_schema_version != eew_products::site_motion::SCHEMA);
+        let unbound = Projected::from_envelopes(&missing_reference);
+        assert_eq!(unbound.site_policy[0].bound_rows, vec![false, false]);
+        assert_eq!(render(&unbound, &backend).1, 2);
+        Ok(())
+    }
+}

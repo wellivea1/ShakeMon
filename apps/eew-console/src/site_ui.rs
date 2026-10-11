@@ -636,6 +636,7 @@ pub fn panel(
         }
         nominal_site_motion(ui, projected, &site.payload, backend);
         motion_envelopes(ui, projected, &site.payload, backend);
+        site_policy_preview(ui, projected, &site.payload, backend);
         field_references(ui, projected, &site.payload, backend);
 
         ui.horizontal(|ui| {
@@ -1316,6 +1317,202 @@ pub(crate) fn motion_envelopes(
                 exact_field(ui, "GMICE scatter", &format!("{} MMI", mmi.sigma));
             }
             exact_field(ui, "Total uncertainty and covariance", "unknown");
+        }
+    }
+}
+
+pub(crate) fn site_policy_preview(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use eew_backend::site::policy::{PolicyRule, PreviewScope};
+    for view in projected.site_policy_previews() {
+        let p = &view.product.payload;
+        heading(ui, "Recorded development policy preview");
+        small(ui, &p.qualification);
+        exact_field(ui, "Preview scope", &format!("{:?}", p.scope));
+        exact_field(ui, "Evidence class", &format!("{:?}", p.evidence_class));
+        exact_field(
+            ui,
+            "Clock boundary",
+            "modeled historical replay UTC and replay position; host-clock delivery ledger is separate",
+        );
+        exact_field(
+            ui,
+            "Notification / protective capability",
+            "disabled / disabled",
+        );
+        exact_field(ui, "Configuration SHA-256", &p.configuration_sha256);
+        exact_field(
+            ui,
+            "Older history records omitted",
+            &p.dropped_history_records.to_string(),
+        );
+        for profile in &p.config.profiles {
+            exact_field(
+                ui,
+                "Policy profile",
+                &format!(
+                    "{} · {:?} · {:?}",
+                    profile.policy_id, profile.policy_class, profile.measure
+                ),
+            );
+            exact_field(
+                ui,
+                "Policy rule",
+                match profile.rule {
+                    PolicyRule::ObservedFiniteWindow => {
+                        "observed finite-window amplitude threshold"
+                    }
+                    PolicyRule::ConditionalSource { .. } => {
+                        "conditional source-model probability and nominal S-arrival scenario"
+                    }
+                },
+            );
+            for level in &profile.levels {
+                exact_field(
+                    ui,
+                    &format!("Level {} issue / retain score", level.ordinal),
+                    &format!("{:.6e} / {:.6e}", level.issue_score, level.retain_score),
+                );
+            }
+        }
+        if p.scope != PreviewScope::Evaluated {
+            continue;
+        }
+        let clock = backend.clock.as_ref();
+        let current = backend.connection.is_current()
+            && site.active
+            && clock
+                .and_then(|c| c.data_time_utc)
+                .is_some_and(|t| t.unix_nanos() == p.evaluated_unix_nanos)
+            && clock.and_then(|c| c.replay_position_ns) == Some(p.evaluated_replay_nanos);
+        let mut matching = 0;
+        for (index, row) in p.rows.iter().enumerate().filter(|(_, r)| {
+            r.evaluation.site_id == site.site_id.as_str()
+                && r.evaluation.site_revision == site.revision.get()
+        }) {
+            matching += 1;
+            let e = &row.evaluation;
+            heading(ui, &format!("{} · {}", e.policy_id, e.parent_product_id));
+            let bound = view.bound_rows.get(index) == Some(&true);
+            exact_field(
+                ui,
+                "Current evaluation availability",
+                if !current {
+                    "recorded evaluation is not at the current coherent replay clock"
+                } else if !bound {
+                    "original site/reference/input binding unavailable"
+                } else if e.score.unavailable.is_some() {
+                    "policy condition unavailable"
+                } else {
+                    "development condition evaluated"
+                },
+            );
+            let value = if current && bound {
+                e.score.value.map(|v| format!("{v:.6e} {}", e.score.units))
+            } else {
+                None
+            };
+            exact_field(
+                ui,
+                "Backend rule score",
+                value.as_deref().unwrap_or("unavailable"),
+            );
+            exact_field(
+                ui,
+                "Condition reason",
+                &e.score
+                    .unavailable
+                    .map_or_else(|| "none".to_owned(), |r| format!("{r:?}")),
+            );
+            exact_field(
+                ui,
+                "Backend desired level",
+                &row.desired_level
+                    .map_or_else(|| "none".to_owned(), |l| l.to_string()),
+            );
+            exact_field(ui, "Evaluation SHA-256", &row.evaluation_sha256.to_hex());
+            exact_field(
+                ui,
+                "Original reference",
+                &format!(
+                    "{} revision {}",
+                    e.reference_product_id, e.reference_revision
+                ),
+            );
+            exact_field(
+                ui,
+                "Original parent revision",
+                &e.parent_revision.to_string(),
+            );
+            exact_field(ui, "Original parent SHA-256", &e.parent_payload_sha256);
+            if let Some(lead) = e.score.nominal_s_lead_s {
+                exact_field(
+                    ui,
+                    "Nominal modeled S lead at evaluation",
+                    &if current && bound {
+                        format!("{lead:.3} s; warning-time uncertainty unknown")
+                    } else {
+                        "unavailable".to_owned()
+                    },
+                );
+            }
+            exact_field(
+                ui,
+                "Total uncertainty / physical unwarnability",
+                "unknown / not classified",
+            );
+            if let Some(identity) = row.decision
+                && let Some(record) = view.records.iter().find(|r| r.identity == identity)
+            {
+                exact_field(
+                    ui,
+                    "Recorded episode",
+                    &format!(
+                        "{} revision {} · {:?} · {:?} · level {}",
+                        identity.decision_id.sequence,
+                        identity.revision,
+                        record.state,
+                        record.action,
+                        record.level
+                    ),
+                );
+                exact_field(
+                    ui,
+                    "Recorded lease deadline",
+                    &format!("{} replay ns", record.expires_at_monotonic.nanos()),
+                );
+            }
+        }
+        if let Ok(target) = eew_backend::site::policy::site_identity(site.site_id.as_str()) {
+            for record in p
+                .history
+                .iter()
+                .filter(|r| r.basis.targets.iter().any(|t| t.identity_sha256 == target))
+            {
+                exact_field(
+                    ui,
+                    "Recorded timeline",
+                    &format!(
+                        "episode {} revision {} · {:?} · level {} · {} replay ns",
+                        record.identity.decision_id.sequence,
+                        record.identity.revision,
+                        record.action,
+                        record.level,
+                        record.generated_at_monotonic.nanos()
+                    ),
+                );
+            }
+        }
+        if matching == 0 {
+            exact_field(
+                ui,
+                "Site policy availability",
+                "no matching evaluated tracks; no site decision inferred",
+            );
         }
     }
 }

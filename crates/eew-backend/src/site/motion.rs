@@ -511,7 +511,7 @@ pub(crate) mod tests {
         }
         output
     }
-    fn store() -> ProductStore {
+    pub(crate) fn store() -> ProductStore {
         ProductStore::new(
             RevisionJournal::new(
                 identity("service.test").unwrap(),
@@ -521,7 +521,7 @@ pub(crate) mod tests {
             .unwrap(),
         )
     }
-    fn site() -> MonitoredSite {
+    pub(crate) fn site() -> MonitoredSite {
         super::super::SiteRegistry::ephemeral(1)
             .unwrap()
             .create(
@@ -627,7 +627,7 @@ pub(crate) mod tests {
             maximum_pairs: 128,
         }
     }
-    fn direct_parent(amplitude: f64) -> ProductEnvelope {
+    pub(crate) fn direct_parent(amplitude: f64) -> ProductEnvelope {
         use eew_products::direct_motion::{self, MotionMeasure, NowcastConfig, NowcastInput};
         let config = NowcastConfig {
             grid: Grid::new("authored", 34.0, 35.0, -118.0, -117.0, 2, 2).unwrap(),
@@ -1097,6 +1097,8 @@ pub(crate) mod tests {
         let envelope_policy = std::env::var("EEW_NOMINAL_ENVELOPE")
             .ok()
             .map(|_| envelope_config());
+        let policy_preview = std::env::var("EEW_NOMINAL_SITE_POLICY").is_ok();
+        let mut policy_rows = 0;
         let mut records = 0;
         let mut lookups = 0;
         let mut supported = 0;
@@ -1232,6 +1234,70 @@ pub(crate) mod tests {
                     supported += usize::from(cell.value_si.is_some());
                     lookups += 1;
                 }
+                if policy_preview {
+                    use crate::site::policy::{
+                        PolicyConfig, PolicyLevel, PolicyPreview, PolicyProfile, PolicyRule,
+                        Runtime,
+                    };
+                    for (operation, product) in &products {
+                        store.apply(*operation, product.clone())?;
+                    }
+                    let config = PolicyConfig {
+                        profiles: vec![PolicyProfile {
+                            policy_id: "authored.natural.engineering.threshold".to_owned(),
+                            policy_class: eew_core::DecisionPolicyClass::Human,
+                            measure: frame.measure,
+                            rule: PolicyRule::ObservedFiniteWindow,
+                            // Fixed engineering exercise in the original measure's SI
+                            // units; no selection, calibration or warning claim.
+                            levels: vec![PolicyLevel {
+                                ordinal: 1,
+                                issue_score: 0.001,
+                                retain_score: 0.0008,
+                            }],
+                            maximum_lease_nanos: 1_000_000_000,
+                        }],
+                    };
+                    let mut runtime = Runtime::new(
+                        config,
+                        "retained.natural.engineering",
+                        eew_domain::EvidenceClass::HistoricalScientificReplay,
+                    )?;
+                    let product = runtime
+                        .product(
+                            &store,
+                            &sites.iter().collect::<Vec<_>>(),
+                            &producer(),
+                            now,
+                            record["at_ns"].as_u64().ok_or("position")?,
+                            16_777_216,
+                        )?
+                        .ok_or("policy preview")?;
+                    let preview: PolicyPreview = serde_json::from_value(product.payload)?;
+                    preview.recorded_owner()?;
+                    assert_eq!(preview.rows.len(), points.len());
+                    for row in preview.rows {
+                        let original = products
+                            .iter()
+                            .find(|(_, e)| {
+                                e.product_id.as_str() == row.evaluation.reference_product_id
+                            })
+                            .ok_or("original point")?;
+                        let point: NominalSiteMotion =
+                            serde_json::from_value(original.1.payload.clone())?;
+                        let PointResult::DirectMotion { cell } = &point.tracks[0].result else {
+                            return Err("direct point".into());
+                        };
+                        assert_eq!(row.evaluation.score.value, cell.value_si);
+                        assert_eq!(
+                            row.evaluation.parent_payload_sha256,
+                            point.tracks[0].parent_payload_sha256
+                        );
+                        assert!(!row.evaluation.score.total_uncertainty_known);
+                        assert!(row.evaluation.score.physically_unwarnable.is_none());
+                        policy_rows += 1;
+                    }
+                }
                 assert_eq!(store.get(&envelope.product_id), Some(&envelope));
                 records += 1;
             }
@@ -1242,7 +1308,8 @@ pub(crate) mod tests {
         let result = serde_json::json!({"evidence_class":"historical_scientific_replay","boundary":"retained original finite-window inputs and modeled frame-ready replay UTC; nominal surface references, not captured latency, source inference or selection",
             "records":records,"points":lookups,"supported":supported,"unavailable":lookups-supported,
             "maximum_absolute_si_difference":max_difference[0],"maximum_absolute_distance_difference_km":max_difference[1],"maximum_absolute_mmi_difference":max_difference[2],
-            "named_maximum_checked":envelope_policy.is_some(),"original_payloads_unchanged":true,"source_sha256":source_sha});
+            "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,
+            "original_payloads_unchanged":true,"source_sha256":source_sha});
         if let Ok(path) = std::env::var("EEW_NOMINAL_SITE_RESULT") {
             std::fs::write(path, serde_json::to_vec_pretty(&result)?)?;
         }

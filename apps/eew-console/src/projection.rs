@@ -14,6 +14,7 @@ use eew_backend::WaveformViewport;
 use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
 
 mod decision;
+mod site_policy;
 pub use decision::DecisionProjection;
 #[cfg(test)]
 pub(crate) use decision::envelopes_for_tests as decision_envelopes_for_tests;
@@ -167,6 +168,7 @@ pub struct Projected {
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
     motion_envelopes: Vec<StationProduct<eew_products::motion_envelope::NominalMotionEnvelope>>,
+    site_policy: Vec<site_policy::PolicyProjection>,
     hypocenter: Option<GeoPoint>,
     source_estimates: Vec<eew_products::source_v2::SourceRevisionV2>,
     source_magnitudes:
@@ -216,6 +218,9 @@ pub struct LifecycleRow {
 }
 
 impl Projected {
+    pub(crate) fn site_policy_previews(&self) -> &[site_policy::PolicyProjection] {
+        &self.site_policy
+    }
     /// Projects one coherent set of envelopes.
     ///
     /// Only current products are drawn. A cancelled or expired product is
@@ -239,6 +244,7 @@ impl Projected {
         }
         projected.bind_site_motion(envelopes);
         projected.bind_motion_envelopes(envelopes);
+        site_policy::bind(&mut projected, envelopes);
         projected.finish()
     }
 
@@ -262,6 +268,29 @@ impl Projected {
         }
 
         match envelope.product_kind {
+            EnvelopeKind::ExperimentalDecision
+                if envelope.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA =>
+            {
+                let preview = decode!(eew_backend::site::policy::PolicyPreview);
+                let Ok(owner) = preview.recorded_owner() else {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                };
+                if preview.product_id != envelope.product_id.as_str()
+                    || preview.revision != envelope.revision.get()
+                    || preview.evaluated_unix_nanos != envelope.effective_utc.unix_nanos()
+                    || preview.configuration_sha256
+                        != envelope.producer.configuration_sha256.to_hex()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.site_policy.push(site_policy::PolicyProjection {
+                    product: StationProduct::of(envelope, preview),
+                    records: owner.map_or_else(Vec::new, |o| o.records().cloned().collect()),
+                    bound_rows: Vec::new(),
+                });
+            }
             EnvelopeKind::ArrivalField => {
                 let field = decode!(ArrivalField);
                 self.grid.get_or_insert_with(|| field.grid.clone());

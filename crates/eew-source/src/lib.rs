@@ -8,6 +8,7 @@
 
 pub mod ground_motion;
 pub mod motion_envelope;
+pub mod site_policy;
 
 use std::collections::{BTreeMap, BTreeSet};
 

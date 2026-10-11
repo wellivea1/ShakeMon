@@ -140,6 +140,7 @@ pub struct BackendService {
     )>,
     lifecycle_projection_clock: Arc<dyn Clock>,
     owner_view_context: Option<(Sequence, u64, u32, u32)>,
+    site_policy: Option<crate::site::policy::Runtime>,
 }
 
 impl BackendService {
@@ -423,6 +424,7 @@ impl BackendService {
             lifecycle_view_stamp: None,
             decision_view_stamp: None,
             owner_view_context: None,
+            site_policy: None,
             lifecycle_projection_clock: Arc::new(SystemClock::new()),
         };
         // The input link, before anything derived from it. A client connecting
@@ -523,6 +525,11 @@ impl BackendService {
                 capabilities
                     .product_schema_versions
                     .push(eew_products::motion_envelope::SCHEMA.to_owned());
+            }
+            if self.site_policy_config().is_some() {
+                capabilities
+                    .product_schema_versions
+                    .push(crate::site::policy::PREVIEW_SCHEMA.to_owned());
             }
         }
         if self.session.as_ref().is_some_and(|session| {
@@ -747,6 +754,24 @@ impl BackendService {
                     product: envelope,
                 });
             }
+        }
+        let used = changes.iter().try_fold(8192_usize, |sum, c| {
+            serde_json::to_vec(c)
+                .map(|b| sum.saturating_add(b.len() + 1))
+                .map_err(|e| crate::site::SiteRegistryError::Projection {
+                    reason: e.to_string(),
+                })
+        })?;
+        if changes.len() < self.limits.maximum_delta_changes as usize
+            && let Some(envelope) =
+                self.site_policy_product(limit.saturating_sub(used).min(limit / 4))?
+            && let eew_protocol::store::Applied::Recorded(_) =
+                self.store.apply(Operation::Upsert, envelope.clone())?
+        {
+            changes.push(Change {
+                operation: Operation::Upsert,
+                product: envelope,
+            });
         }
         if changes.is_empty() {
             return Ok(None);
@@ -1207,6 +1232,23 @@ impl BackendService {
         )? {
             self.store.apply(operation, envelope)?;
         }
+        let used = self
+            .store
+            .products()
+            .iter()
+            .try_fold(8192_usize, |sum, e| {
+                serde_json::to_vec(e)
+                    .map(|b| sum.saturating_add(b.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?;
+        if self.store.products().len() < self.limits.maximum_snapshot_products as usize
+            && let Some(envelope) =
+                self.site_policy_product(limit.saturating_sub(used).min(limit / 4))?
+        {
+            self.store.apply(Operation::Upsert, envelope)?;
+        }
         self.publish_lifecycle_view()?;
         Ok(())
     }
@@ -1219,6 +1261,65 @@ impl BackendService {
             products.extend(crate::site::site_product_envelopes(site, &self.producer)?);
         }
         Ok(products)
+    }
+
+    fn site_policy_config(&self) -> Option<&crate::site::policy::PolicyConfig> {
+        self.session
+            .as_ref()?
+            .verified
+            .descriptor()
+            .station_motion_development
+            .as_ref()?
+            .site_policy_development
+            .as_ref()
+    }
+
+    fn site_policy_product(
+        &mut self,
+        budget: usize,
+    ) -> Result<Option<eew_protocol::ProductEnvelope>, BackendError> {
+        let Some(config) = self.site_policy_config().cloned() else {
+            self.site_policy = None;
+            return Ok(None);
+        };
+        let evidence_class: eew_domain::EvidenceClass =
+            serde_json::from_value(serde_json::Value::String(
+                self.session
+                    .as_ref()
+                    .ok_or(BackendError::StreamEpochExhausted)?
+                    .verified
+                    .descriptor()
+                    .evidence_class
+                    .clone(),
+            ))
+            .map_err(|e| crate::site::SiteRegistryError::Projection {
+                reason: e.to_string(),
+            })?;
+        if self
+            .site_policy
+            .as_ref()
+            .is_none_or(|r| !r.matches(&config, self.stream_epoch.as_str(), evidence_class))
+        {
+            self.site_policy = Some(crate::site::policy::Runtime::new(
+                config,
+                self.stream_epoch.as_str(),
+                evidence_class,
+            )?);
+        }
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(None);
+        };
+        self.site_policy
+            .as_mut()
+            .ok_or(BackendError::StreamEpochExhausted)?
+            .product(
+                &self.store,
+                &self.sites.sites(),
+                &self.producer,
+                now,
+                self.position_ns,
+                budget,
+            )
     }
 
     fn nominal_site_motion(

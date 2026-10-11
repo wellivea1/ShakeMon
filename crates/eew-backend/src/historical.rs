@@ -760,6 +760,16 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
         config
             .validate()
             .map_err(|reason| SessionError::InvalidMotionConfig { reason })?;
+        if config.site_policy_development.is_some()
+            && !matches!(
+                descriptor.evidence_class.as_str(),
+                "historical_scientific_replay" | "synthetic_fault_injection"
+            )
+        {
+            return Err(SessionError::InvalidMotionConfig {
+                reason:"site policy preview requires the declared historical-scientific or synthetic development evidence class".to_owned(),
+            });
+        }
     }
     if let Some(config) = &descriptor.system_source_development {
         if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6

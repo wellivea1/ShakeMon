@@ -1201,6 +1201,7 @@ version = "0.1.0"
 dependencies = [
  "eew-domain",
  "eew-products",
+ "libm",
  "serde",
  "serde_json",
  "sha2",
