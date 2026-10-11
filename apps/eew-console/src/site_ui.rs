@@ -1505,6 +1505,71 @@ pub(crate) fn site_policy_preview(
                         record.generated_at_monotonic.nanos()
                     ),
                 );
+                exact_field(
+                    ui,
+                    "Original evaluation SHA-256",
+                    &record.basis.evaluation_sha256.to_hex(),
+                );
+                if let Some(evaluation) = view.original_evaluation(record.basis.evaluation_sha256) {
+                    exact_field(
+                        ui,
+                        "Original evaluation site / revision",
+                        &format!(
+                            "{} / {} · original geometry not retained",
+                            evaluation.site_id, evaluation.site_revision
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original decision-cut score",
+                        &evaluation.score.value.map_or_else(
+                            || "unavailable".to_owned(),
+                            |value| format!("{value:.6e} {}", evaluation.score.units),
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original condition reason",
+                        &evaluation
+                            .score
+                            .unavailable
+                            .map_or_else(|| "none".to_owned(), |reason| format!("{reason:?}")),
+                    );
+                    exact_field(
+                        ui,
+                        "Original evaluation UTC / replay ns",
+                        &format!(
+                            "{} / {}",
+                            evaluation.evaluated_unix_nanos, evaluation.evaluated_replay_nanos
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original parent / revision / SHA-256",
+                        &format!(
+                            "{} / {} / {}",
+                            evaluation.parent_product_id,
+                            evaluation.parent_revision,
+                            evaluation.parent_payload_sha256
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original nominal reference / revision / SHA-256",
+                        &format!(
+                            "{} / {} / {}",
+                            evaluation.reference_product_id,
+                            evaluation.reference_revision,
+                            evaluation.reference_payload_sha256
+                        ),
+                    );
+                } else {
+                    exact_field(
+                        ui,
+                        "Original decision-cut evaluation",
+                        "body unavailable; later scores do not reconstruct this record",
+                    );
+                }
             }
         }
         if matching == 0 {

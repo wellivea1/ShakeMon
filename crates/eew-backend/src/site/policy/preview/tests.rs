@@ -31,6 +31,201 @@ fn profile(class: DecisionPolicyClass) -> PolicyProfile {
     }
 }
 
+fn custody_cut(
+    runtime: &mut Runtime,
+    store: &mut ProductStore,
+    site: &MonitoredSite,
+    at: u64,
+    budget: usize,
+    capacity: usize,
+) -> Vec<ProductEnvelope> {
+    let now = instant(i64::try_from(at).unwrap());
+    for (operation, product) in
+        motion::products(store, &[site], &producer(), now, at, 1_048_576, None).unwrap()
+    {
+        store.apply(operation, product).unwrap();
+    }
+    let products = runtime
+        .products(store, &[site], &producer(), now, at, (budget, capacity))
+        .unwrap();
+    for product in &products {
+        store.apply(Operation::Upsert, product.clone()).unwrap();
+    }
+    products
+}
+
+fn custody_pair(products: &[ProductEnvelope]) -> (PolicyPreview, EvaluationHistory) {
+    let preview: PolicyPreview = serde_json::from_value(
+        products
+            .iter()
+            .find(|p| p.payload_schema_version == PREVIEW_SCHEMA)
+            .unwrap()
+            .payload
+            .clone(),
+    )
+    .unwrap();
+    let history = EvaluationHistory::from_envelope(
+        products
+            .iter()
+            .find(|p| p.payload_schema_version == EVALUATIONS_SCHEMA)
+            .unwrap(),
+        &preview,
+    )
+    .unwrap();
+    (preview, history)
+}
+
+#[test]
+fn evaluation_custody_preserves_earlier_scores_and_original_hashes_through_recovery() {
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let target = site();
+    let mut products = store();
+    let mut runtime = Runtime::new(
+        config.clone(),
+        "custody.epoch",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    physical(&mut products, 1.1, 1);
+    let (first, first_history) = custody_pair(&custody_cut(
+        &mut runtime,
+        &mut products,
+        &target,
+        2_000_000_001,
+        1_048_576,
+        2,
+    ));
+    let digest = first.history[0].basis.evaluation_sha256;
+    let original = first_history.evaluation_for(digest).unwrap().clone();
+    physical(&mut products, 2.1, 2);
+    let (second, second_history) = custody_pair(&custody_cut(
+        &mut runtime,
+        &mut products,
+        &target,
+        2_000_000_002,
+        1_048_576,
+        2,
+    ));
+    assert!(second.history.len() > first.history.len());
+    assert_ne!(original.score.value, second.rows[0].evaluation.score.value);
+    assert_eq!(second_history.evaluation_for(digest), Some(&original));
+    assert!(second_history.missing_evaluation_sha256.is_empty());
+    let bytes = serde_json::to_vec(&second_history).unwrap();
+    let decoded: EvaluationHistory = serde_json::from_slice(&bytes).unwrap();
+    decoded.validate_against(&second).unwrap();
+    let mut restored = Runtime::restore(config.clone(), "custody.epoch", &second).unwrap();
+    restored.restore_evaluations(&decoded, &second).unwrap();
+    let mut resumed_store = ProductStore::with_initial_products(
+        eew_protocol::RevisionJournal::new(
+            identity("service.resumed").unwrap(),
+            identity("epoch.resumed").unwrap(),
+            1000,
+        )
+        .unwrap(),
+        products.products().into_iter().cloned().collect(),
+    )
+    .unwrap();
+    let (_, resumed) = custody_pair(&custody_cut(
+        &mut restored,
+        &mut resumed_store,
+        &target,
+        2_000_000_003,
+        1_048_576,
+        2,
+    ));
+    assert_eq!(resumed.evaluation_for(digest), Some(&original));
+    assert!(resumed.missing_evaluation_sha256.is_empty());
+    let mut legacy = Runtime::restore(config, "custody.epoch", &second).unwrap();
+    let mut legacy_store = ProductStore::with_initial_products(
+        eew_protocol::RevisionJournal::new(
+            identity("service.legacy").unwrap(),
+            identity("epoch.legacy").unwrap(),
+            1000,
+        )
+        .unwrap(),
+        products
+            .products()
+            .into_iter()
+            .filter(|p| p.payload_schema_version != EVALUATIONS_SCHEMA)
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let (_, absent) = custody_pair(&custody_cut(
+        &mut legacy,
+        &mut legacy_store,
+        &target,
+        2_000_000_004,
+        1_048_576,
+        2,
+    ));
+    assert!(absent.missing_evaluation_sha256.contains(&digest));
+    assert!(
+        absent.evaluation_for(digest).is_none(),
+        "later scores cannot invent an earlier body"
+    );
+    let mut corrupt = decoded.clone();
+    corrupt.evaluations[0].score.value = Some(999.0);
+    assert!(corrupt.validate_against(&second).is_err());
+    corrupt = decoded.clone();
+    corrupt.missing_evaluation_sha256.push(digest);
+    assert!(corrupt.validate_against(&second).is_err());
+    corrupt = decoded;
+    corrupt.warning_capability = true;
+    assert!(corrupt.validate_against(&second).is_err());
+}
+
+#[test]
+fn evaluation_custody_byte_and_slot_refusal_do_not_adopt_decisions_or_bodies() {
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let target = site();
+    for slots in [1, 2] {
+        let mut products = store();
+        physical(&mut products, 2.1, 1);
+        let mut runtime = Runtime::new(
+            config.clone(),
+            "custody.budget",
+            EvidenceClass::SyntheticFaultInjection,
+        )
+        .unwrap();
+        let checkpoint = runtime.owner.checkpoint_bytes().unwrap();
+        let mut probe = runtime.clone();
+        let mut probe_store = store();
+        physical(&mut probe_store, 2.1, 1);
+        let good = custody_cut(
+            &mut probe,
+            &mut probe_store,
+            &target,
+            2_000_000_001,
+            1_048_576,
+            2,
+        );
+        let budget = if slots == 1 {
+            1_048_576
+        } else {
+            serde_json::to_vec(&good[0]).unwrap().len()
+        };
+        let refused = custody_cut(
+            &mut runtime,
+            &mut products,
+            &target,
+            2_000_000_001,
+            budget,
+            slots,
+        );
+        assert_eq!(refused.len(), 1);
+        let preview: PolicyPreview = serde_json::from_value(refused[0].payload.clone()).unwrap();
+        assert_eq!(preview.scope, PreviewScope::MessageBudgetExceeded);
+        assert!(preview.history.is_empty() && preview.rows.is_empty());
+        assert_eq!(runtime.owner.checkpoint_bytes().unwrap(), checkpoint);
+        assert!(runtime.evaluations.is_empty() && runtime.recorded_context().is_none());
+    }
+}
+
 #[test]
 fn reconstruction_preserves_allocation_hysteresis_expiry_and_history_and_refuses_bad_bindings() {
     let config = PolicyConfig {
@@ -298,6 +493,7 @@ fn capacity_refuses_all_rows_and_replacement_prunes_before_allocating_with_bound
                 .all(|r| r.evaluation.site_revision == revision)
         );
         assert!(replaced.history.len() <= MAX_HISTORY);
+        assert!(runtime.evaluations.len() <= MAX_HISTORY + MAX_EPISODES);
         if revision == 3 {
             assert_eq!(replaced.history.len(), MAX_HISTORY);
             assert_eq!(replaced.dropped_history_records, 128);

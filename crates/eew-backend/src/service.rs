@@ -772,16 +772,18 @@ impl BackendService {
                     reason: e.to_string(),
                 })
         })?;
-        if changes.len() < self.limits.maximum_delta_changes as usize
-            && let Some(envelope) =
-                self.site_policy_product(limit.saturating_sub(used).min(limit / 4))?
-            && let eew_protocol::store::Applied::Recorded(_) =
+        for envelope in self.site_policy_products(
+            limit.saturating_sub(used).min(limit / 4),
+            (self.limits.maximum_delta_changes as usize).saturating_sub(changes.len()),
+        )? {
+            if let eew_protocol::store::Applied::Recorded(_) =
                 self.store.apply(Operation::Upsert, envelope.clone())?
-        {
-            changes.push(Change {
-                operation: Operation::Upsert,
-                product: envelope,
-            });
+            {
+                changes.push(Change {
+                    operation: Operation::Upsert,
+                    product: envelope,
+                });
+            }
         }
         if changes.is_empty() {
             return Ok(None);
@@ -1275,10 +1277,11 @@ impl BackendService {
                         reason: e.to_string(),
                     })
             })?;
-        if self.store.products().len() < self.limits.maximum_snapshot_products as usize
-            && let Some(envelope) =
-                self.site_policy_product(limit.saturating_sub(used).min(limit / 4))?
-        {
+        for envelope in self.site_policy_products(
+            limit.saturating_sub(used).min(limit / 4),
+            (self.limits.maximum_snapshot_products as usize)
+                .saturating_sub(self.store.products().len()),
+        )? {
             self.store.apply(Operation::Upsert, envelope)?;
         }
         self.publish_lifecycle_view()?;
@@ -1306,13 +1309,10 @@ impl BackendService {
             .as_ref()
     }
 
-    fn site_policy_product(
-        &mut self,
-        budget: usize,
-    ) -> Result<Option<eew_protocol::ProductEnvelope>, BackendError> {
+    fn ensure_site_policy_owner(&mut self) -> Result<bool, BackendError> {
         let Some(config) = self.site_policy_config().cloned() else {
             self.site_policy = None;
-            return Ok(None);
+            return Ok(false);
         };
         let evidence_class: eew_domain::EvidenceClass =
             serde_json::from_value(serde_json::Value::String(
@@ -1338,6 +1338,16 @@ impl BackendService {
                 evidence_class,
             )?);
         }
+        Ok(true)
+    }
+
+    fn site_policy_product(
+        &mut self,
+        budget: usize,
+    ) -> Result<Option<eew_protocol::ProductEnvelope>, BackendError> {
+        if !self.ensure_site_policy_owner()? {
+            return Ok(None);
+        }
         let Some(now) = self.clock().data_time_utc else {
             return Ok(None);
         };
@@ -1352,6 +1362,30 @@ impl BackendService {
                 self.position_ns,
                 budget,
             )
+    }
+
+    fn site_policy_products(
+        &mut self,
+        budget: usize,
+        capacity: usize,
+    ) -> Result<Vec<eew_protocol::ProductEnvelope>, BackendError> {
+        if !self.ensure_site_policy_owner()? {
+            return Ok(Vec::new());
+        }
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(Vec::new());
+        };
+        let Some(runtime) = self.site_policy.as_mut() else {
+            return Ok(Vec::new());
+        };
+        runtime.products(
+            &self.store,
+            &self.sites.sites(),
+            &self.producer,
+            now,
+            self.position_ns,
+            (budget, capacity),
+        )
     }
 
     fn nominal_site_motion(

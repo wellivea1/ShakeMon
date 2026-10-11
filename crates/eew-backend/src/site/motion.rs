@@ -1131,6 +1131,7 @@ pub(crate) mod tests {
         let mut signed_snapshots = 0;
         let mut policy_rows = 0;
         let mut reconstructed_policies = 0;
+        let mut original_evaluation_histories = 0;
         let mut records = 0;
         let mut lookups = 0;
         let mut supported = 0;
@@ -1268,8 +1269,8 @@ pub(crate) mod tests {
                 }
                 if policy_preview {
                     use crate::site::policy::{
-                        PolicyConfig, PolicyLevel, PolicyPreview, PolicyProfile, PolicyRule,
-                        Runtime,
+                        EVALUATIONS_SCHEMA, EvaluationHistory, PolicyConfig, PolicyLevel,
+                        PolicyPreview, PolicyProfile, PolicyRule, Runtime,
                     };
                     for (operation, product) in &products {
                         store.apply(*operation, product.clone())?;
@@ -1295,36 +1296,51 @@ pub(crate) mod tests {
                         "retained.natural.engineering",
                         eew_domain::EvidenceClass::HistoricalScientificReplay,
                     )?;
-                    let product = runtime
-                        .product(
-                            &store,
-                            &sites.iter().collect::<Vec<_>>(),
-                            &producer(),
-                            now,
-                            record["at_ns"].as_u64().ok_or("position")?,
-                            16_777_216,
-                        )?
-                        .ok_or("policy preview")?;
+                    let policy_products = runtime.products(
+                        &store,
+                        &sites.iter().collect::<Vec<_>>(),
+                        &producer(),
+                        now,
+                        record["at_ns"].as_u64().ok_or("position")?,
+                        (16_777_216, 2),
+                    )?;
+                    let product = policy_products.first().ok_or("policy preview")?;
                     let preview: PolicyPreview = serde_json::from_value(product.payload.clone())?;
                     preview.recorded_owner()?;
+                    let original = policy_products
+                        .iter()
+                        .find(|p| p.payload_schema_version == EVALUATIONS_SCHEMA)
+                        .ok_or("original evaluation history")?;
+                    let history = EvaluationHistory::from_envelope(original, &preview)?;
+                    assert!(history.missing_evaluation_sha256.is_empty());
+                    assert!(
+                        preview
+                            .history
+                            .iter()
+                            .all(|r| history.evaluation_for(r.basis.evaluation_sha256).is_some())
+                    );
+                    original_evaluation_histories += 1;
                     let context = runtime
                         .recorded_context()
                         .ok_or("recorded policy context")?;
                     assert_eq!(serde_json::to_value(&context.preview)?, product.payload);
                     let mut restored =
                         Runtime::restore(config, "retained.natural.engineering", &preview)?;
-                    store.apply(Operation::Upsert, product.clone())?;
+                    restored.restore_evaluations(&history, &preview)?;
+                    for product in policy_products {
+                        store.apply(Operation::Upsert, product)?;
+                    }
                     assert!(
                         restored
-                            .product(
+                            .products(
                                 &store,
                                 &sites.iter().collect::<Vec<_>>(),
                                 &producer(),
                                 now,
                                 record["at_ns"].as_u64().ok_or("position")?,
-                                16_777_216
+                                (16_777_216, 2)
                             )?
-                            .is_none(),
+                            .is_empty(),
                         "restoration must not renew or reissue"
                     );
                     reconstructed_policies += 1;
@@ -1350,7 +1366,6 @@ pub(crate) mod tests {
                         assert!(row.evaluation.score.physically_unwarnable.is_none());
                         policy_rows += 1;
                     }
-                    store.apply(Operation::Upsert, product)?;
                 }
                 if signed_transport {
                     use eew_core::{Clock, SystemClock};
@@ -1447,7 +1462,7 @@ pub(crate) mod tests {
         let result = serde_json::json!({"evidence_class":"historical_scientific_replay","boundary":"retained original finite-window inputs and modeled frame-ready replay UTC; nominal surface references, not captured latency, source inference or selection",
             "records":records,"points":lookups,"supported":supported,"unavailable":lookups-supported,
             "maximum_absolute_si_difference":max_difference[0],"maximum_absolute_distance_difference_km":max_difference[1],"maximum_absolute_mmi_difference":max_difference[2],
-            "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,"reconstructed_policy_checkpoints_checked":reconstructed_policies,"signed_draft_snapshots_checked":signed_snapshots,
+            "named_maximum_checked":envelope_policy.is_some(),"policy_rows_checked":policy_rows,"reconstructed_policy_checkpoints_checked":reconstructed_policies,"original_evaluation_histories_checked":original_evaluation_histories,"signed_draft_snapshots_checked":signed_snapshots,
             "original_payloads_unchanged":true,"source_sha256":source_sha});
         if let Ok(path) = std::env::var("EEW_NOMINAL_SITE_RESULT") {
             std::fs::write(path, serde_json::to_vec_pretty(&result)?)?;

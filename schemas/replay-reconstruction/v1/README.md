@@ -24,6 +24,12 @@ the reader. `replay: null` records an intentional non-historical state. Otherwis
   to reconstruct its existing core checkpoint, allocator and hysteresis. A later
   budget refusal does not replace this usable owner with an empty one.
 
+When present, the snapshot also retains the bounded [original policy evaluation
+companion](../../site-policy-evaluations/v1/README.md). Recovery checks its preview,
+decision hashes, original scores, references and clocks before adoption. Older
+snapshots without this companion remain readable; missing earlier bodies are
+explicit and cannot be reconstructed from later observations.
+
 Recovery first re-verifies all original input hashes with the existing bounded
 historical reader, using the exact daemon binary identity. It recomputes the
 original scientific prefix, rechecks nominal point and submitted-maximum values

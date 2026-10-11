@@ -10,6 +10,19 @@ pub(crate) struct PolicyProjection {
     pub product: StationProduct<PolicyPreview>,
     pub records: Vec<eew_backend::decision::DecisionLifecycleRecord>,
     pub bound_rows: Vec<bool>,
+    pub original_evaluations: Option<eew_backend::site::policy::EvaluationHistory>,
+    pub original_evaluation_indices: std::collections::BTreeMap<eew_domain::ContentHash, usize>,
+}
+impl PolicyProjection {
+    pub fn original_evaluation(
+        &self,
+        digest: eew_domain::ContentHash,
+    ) -> Option<&eew_backend::site::policy::PolicyEvaluation> {
+        self.original_evaluations
+            .as_ref()?
+            .evaluations
+            .get(*self.original_evaluation_indices.get(&digest)?)
+    }
 }
 pub(super) fn bind(projected: &mut Projected, envelopes: &[ProductEnvelope]) {
     let hashes: std::collections::BTreeMap<_, _> = envelopes
@@ -25,6 +38,43 @@ pub(super) fn bind(projected: &mut Projected, envelopes: &[ProductEnvelope]) {
         .collect();
     for preview in &mut projected.site_policy {
         let p = &preview.product.payload;
+        let candidates: Vec<_> = envelopes
+            .iter()
+            .filter(|e| e.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
+            .collect();
+        if candidates.len() == 1 {
+            if let Ok(history) =
+                eew_backend::site::policy::EvaluationHistory::from_envelope(candidates[0], p)
+            {
+                preview.original_evaluation_indices = history
+                    .evaluations
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, e)| e.content_hash().ok().map(|hash| (hash, index)))
+                    .collect();
+                preview.original_evaluations = Some(history);
+                if let Some(held) = projected
+                    .ledger
+                    .iter_mut()
+                    .find(|h| h.product_id == candidates[0].product_id)
+                {
+                    held.drawn = true;
+                }
+            } else {
+                projected.undecodable.push(candidates[0].product_kind);
+                if let Some(held) = projected
+                    .ledger
+                    .iter_mut()
+                    .find(|h| h.product_id == candidates[0].product_id)
+                {
+                    held.decode_failed = true;
+                }
+            }
+        } else if candidates.len() > 1 {
+            projected
+                .undecodable
+                .extend(candidates.iter().map(|e| e.product_kind));
+        }
         preview.bound_rows = p
             .rows
             .iter()
@@ -131,6 +181,25 @@ mod tests {
         let view = &projected.site_policy[0];
         assert_eq!(view.bound_rows, vec![true, true]);
         assert_eq!(view.records.len(), 2);
+        let originals = view
+            .original_evaluations
+            .as_ref()
+            .ok_or("original evaluations")?;
+        assert!(
+            projected
+                .ledger
+                .iter()
+                .any(|h| h.product_id.as_str() == originals.product_id
+                    && h.drawn
+                    && !h.decode_failed)
+        );
+        assert!(originals.missing_evaluation_sha256.is_empty());
+        for record in &view.product.payload.history {
+            assert!(
+                view.original_evaluation(record.basis.evaluation_sha256)
+                    .is_some()
+            );
+        }
         let site = projected.sites.first().ok_or("site")?.payload.clone();
         let p = &view.product.payload;
         let now = eew_protocol::ProtocolTimestamp::from_utc(
@@ -187,6 +256,8 @@ mod tests {
             "recorded development policy preview",
             "backend rule score",
             "recorded timeline",
+            "original decision-cut score",
+            "original geometry not retained",
             "syntheticfaultinjection",
             "disabled / disabled",
             "unknown / not classified",
@@ -235,6 +306,31 @@ mod tests {
         let unbound = Projected::from_envelopes(&missing_reference);
         assert_eq!(unbound.site_policy[0].bound_rows, vec![false, false]);
         assert_eq!(render(&unbound, &backend).1, 2);
+        let mut legacy = envelopes.clone();
+        legacy
+            .retain(|e| e.payload_schema_version != eew_backend::site::policy::EVALUATIONS_SCHEMA);
+        let legacy_view = Projected::from_envelopes(&legacy);
+        assert_eq!(legacy_view.site_policy.len(), 1);
+        assert!(legacy_view.site_policy[0].original_evaluations.is_none());
+        assert!(
+            render(&legacy_view, &backend)
+                .0
+                .contains("body unavailable")
+        );
+        let mut tampered = envelopes.clone();
+        tampered
+            .iter_mut()
+            .find(|e| e.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
+            .ok_or("evaluation companion")?
+            .payload["warning_capability"] = serde_json::json!(true);
+        let rejected = Projected::from_envelopes(&tampered);
+        assert!(rejected.site_policy[0].original_evaluations.is_none());
+        assert!(
+            rejected
+                .undecodable
+                .contains(&eew_protocol::ProductKind::ExperimentalDecision)
+        );
+        assert!(render(&rejected, &backend).0.contains("body unavailable"));
         Ok(())
     }
 }

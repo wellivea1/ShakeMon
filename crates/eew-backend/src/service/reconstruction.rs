@@ -418,6 +418,15 @@ impl BackendService {
             candidate.store.apply(Operation::Upsert, original.clone())?;
         }
         candidate.site_policy_epoch = replay.policy_epoch.clone();
+        let evaluation_histories: Vec<_> = replay
+            .snapshot
+            .products
+            .iter()
+            .filter(|p| p.payload_schema_version == crate::site::policy::EVALUATIONS_SCHEMA)
+            .collect();
+        if evaluation_histories.len() > 1 {
+            return Err(failure("reconstruction repeats evaluation custody"));
+        }
         if let Some(context) = &replay.policy_context {
             candidate.validate_policy_context(context)?;
             let config = candidate
@@ -429,9 +438,24 @@ impl BackendService {
                 &replay.policy_epoch,
                 &context.preview,
             )?;
+            if let Some(original) = evaluation_histories.first() {
+                let history = crate::site::policy::EvaluationHistory::from_envelope(
+                    original,
+                    &context.preview,
+                )?;
+                runtime.restore_evaluations(&history, &context.preview)?;
+                candidate
+                    .store
+                    .apply(Operation::Upsert, (*original).clone())?;
+            }
             runtime.retain_recorded_context(context.clone());
             candidate.site_policy = Some(runtime);
         } else if let Some(config) = candidate.site_policy_config().cloned() {
+            if !evaluation_histories.is_empty() {
+                return Err(failure(
+                    "reconstruction evaluation custody lacks original context",
+                ));
+            }
             let evidence = candidate
                 .session
                 .as_ref()
@@ -447,6 +471,10 @@ impl BackendService {
                 &replay.policy_epoch,
                 evidence,
             )?);
+        } else if !evaluation_histories.is_empty() {
+            return Err(failure(
+                "reconstruction evaluation custody lacks a policy owner",
+            ));
         }
         let recorded: Vec<_> = replay
             .snapshot
@@ -557,7 +585,10 @@ fn base(product: &ProductEnvelope) -> bool {
     retained(product)
         && !matches!(
             product.payload_schema_version.as_str(),
-            site_motion::SCHEMA | motion_envelope::SCHEMA | crate::site::policy::PREVIEW_SCHEMA
+            site_motion::SCHEMA
+                | motion_envelope::SCHEMA
+                | crate::site::policy::PREVIEW_SCHEMA
+                | crate::site::policy::EVALUATIONS_SCHEMA
         )
 }
 fn normalized(product: &ProductEnvelope) -> Result<serde_json::Value, BackendError> {

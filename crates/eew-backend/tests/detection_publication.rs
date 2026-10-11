@@ -2140,6 +2140,29 @@ async fn private_replay_checkpoint_reconstructs_original_science_and_policy_befo
             .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
             .ok_or("recorded policy")?
             .clone();
+        let original_evaluations = recorded
+            .snapshot
+            .products
+            .iter()
+            .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
+            .ok_or("recorded original evaluations")?
+            .clone();
+        let original_preview = &recorded
+            .policy_context
+            .as_ref()
+            .ok_or("original policy context")?
+            .preview;
+        let custody = eew_backend::site::policy::EvaluationHistory::from_envelope(
+            &original_evaluations,
+            original_preview,
+        )?;
+        assert!(custody.missing_evaluation_sha256.is_empty());
+        assert!(
+            original_preview
+                .history
+                .iter()
+                .all(|r| custody.evaluation_for(r.basis.evaluation_sha256).is_some())
+        );
         let cursor = original.position_ns();
         drop(connected?);
         drop(original);
@@ -2178,6 +2201,31 @@ async fn private_replay_checkpoint_reconstructs_original_science_and_policy_befo
                 .collect::<Vec<_>>(),
             before.products
         );
+        let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
+        corrupted
+            .replay
+            .as_mut()
+            .ok_or("replay")?
+            .snapshot
+            .products
+            .iter_mut()
+            .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
+            .ok_or("evaluation companion")?
+            .payload["warning_capability"] = serde_json::json!(true);
+        assert!(
+            restarted
+                .attach_reconstruction_file(writer.clone(), Some(corrupted))
+                .is_err()
+        );
+        assert_eq!(
+            restarted
+                .store()
+                .products()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            before.products
+        );
         restarted
             .attach_reconstruction_file(writer.clone(), checkpoint)
             .map_err(|e| format!("pressure={pressure}; {e}"))?;
@@ -2186,6 +2234,10 @@ async fn private_replay_checkpoint_reconstructs_original_science_and_policy_befo
         assert_eq!(restarted.run_state(), eew_protocol::ClockRunState::Paused);
         assert_ne!(restarted.stream_epoch(), &recorded.snapshot.stream_epoch);
         assert_eq!(restarted.store().get(&policy.product_id), Some(&policy));
+        assert_eq!(
+            restarted.store().get(&original_evaluations.product_id),
+            Some(&original_evaluations)
+        );
 
         let hello = eew_backend::client_hello(
             "console.reconstructed",
@@ -2304,6 +2356,22 @@ async fn private_replay_checkpoint_reconstructs_original_science_and_policy_befo
                 .ok_or("private checkpoint")?;
             let replay = checkpoint.replay.as_ref().ok_or("private replay")?;
             assert!(replay.sites.is_empty());
+            for companion in replay.snapshot.products.iter().filter(|p| {
+                p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA
+            }) {
+                assert!(
+                    companion.payload["evaluations"]
+                        .as_array()
+                        .ok_or("evaluations")?
+                        .is_empty()
+                );
+                assert!(
+                    companion.payload["missing_evaluation_sha256"]
+                        .as_array()
+                        .ok_or("missing evaluations")?
+                        .is_empty()
+                );
+            }
             assert!(
                 replay
                     .policy_context
@@ -2413,6 +2481,20 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             .all(|r| r.decision.is_some() && r.desired_level == Some(1))
     );
     assert!(!preview.warning_capability && !preview.protective_action_capability);
+    let custody = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
+        .ok_or("original evaluation companion")?;
+    let history = eew_backend::site::policy::EvaluationHistory::from_envelope(custody, &preview)?;
+    assert!(history.missing_evaluation_sha256.is_empty());
+    assert!(
+        preview
+            .history
+            .iter()
+            .all(|r| history.evaluation_for(r.basis.evaluation_sha256).is_some())
+    );
     if let Ok(path) = std::env::var("EEW_SITE_POLICY_CLIENT_INPUT") {
         fs::write(path, serde_json::to_vec(&backend.store().products())?)?;
     }
@@ -2511,17 +2593,21 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
                 DEFAULT_MAX_FRAME_BYTES,
             )
             .await?;
-            let connection = ClientSession::handshake(server, &mut backend).await?;
-            assert!(matches!(
-                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
-                LogicalMessage::ServerHello(_)
-            ));
-            let LogicalMessage::Snapshot(snapshot) =
-                read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
-            else {
-                return Err("direct reconnect snapshot missing".into());
+            let reader = async {
+                assert!(matches!(
+                    read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
+                    LogicalMessage::ServerHello(_)
+                ));
+                let LogicalMessage::Snapshot(snapshot) =
+                    read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+                else {
+                    return Err::<_, Box<dyn Error>>("direct reconnect snapshot missing".into());
+                };
+                Ok::<_, Box<dyn Error>>(snapshot)
             };
-            (connection, snapshot, None)
+            let (connection, snapshot) =
+                tokio::join!(ClientSession::handshake(server, &mut backend), reader);
+            (connection?, snapshot?, None)
         };
         let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
         reducer.apply_snapshot(&snapshot)?;

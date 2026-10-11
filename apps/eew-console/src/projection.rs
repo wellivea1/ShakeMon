@@ -290,6 +290,8 @@ impl Projected {
                     product: StationProduct::of(envelope, preview),
                     records: owner.map_or_else(Vec::new, |o| o.records().cloned().collect()),
                     bound_rows: Vec::new(),
+                    original_evaluations: None,
+                    original_evaluation_indices: std::collections::BTreeMap::new(),
                 });
             }
             EnvelopeKind::ArrivalField => {

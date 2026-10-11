@@ -16,7 +16,8 @@ pub use preview::configuration_hash;
 pub(crate) use preview::output as reconstruction_output;
 pub use preview::site_identity;
 pub use preview::{
-    PolicyEvaluation, PolicyPreview, PolicyReconstructionContext, PreviewRow, PreviewScope,
+    EVALUATIONS_QUALIFICATION, EVALUATIONS_SCHEMA, EvaluationHistory, PolicyEvaluation,
+    PolicyPreview, PolicyReconstructionContext, PreviewRow, PreviewScope,
 };
 
 pub const PREVIEW_SCHEMA: &str = "eew.product.site-policy-preview/1";

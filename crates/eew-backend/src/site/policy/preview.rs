@@ -27,8 +27,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod evaluations;
 #[cfg(test)]
 mod tests;
+pub use evaluations::{EVALUATIONS_QUALIFICATION, EVALUATIONS_SCHEMA, EvaluationHistory};
 
 const MAX_EPISODES: usize = 128;
 const MAX_HISTORY: usize = 512;
@@ -60,6 +62,80 @@ pub struct PolicyEvaluation {
     pub evaluated_unix_nanos: i64,
     pub score: PolicyScore,
 }
+impl PolicyEvaluation {
+    pub fn content_hash(&self) -> Result<ContentHash, BackendError> {
+        hash(self)
+    }
+    fn validate(&self, profile: &PolicyProfile) -> Result<(), BackendError> {
+        if self.site_id.is_empty()
+            || self.site_id.len() > 160
+            || self.site_revision == 0
+            || self.parent_product_id.is_empty()
+            || self.parent_product_id.len() > 160
+            || self.parent_revision == 0
+            || self.reference_product_id.is_empty()
+            || self.reference_product_id.len() > 160
+            || self.reference_revision == 0
+            || self.policy_sha256 != hash(profile)?
+            || self.score.total_uncertainty_known
+            || self.score.physically_unwarnable.is_some()
+            || self.score.value.is_some_and(|v| !v.is_finite() || v < 0.0)
+            || self.score.unavailable.is_some() && self.score.value.is_some()
+        {
+            return Err(error("invalid recorded policy evaluation"));
+        }
+        ContentHash::from_hex(&self.parent_payload_sha256).map_err(error)?;
+        ContentHash::from_hex(&self.reference_payload_sha256).map_err(error)?;
+        match &profile.rule {
+            PolicyRule::ObservedFiniteWindow => {
+                if self.parent_schema != eew_products::direct_motion::SCHEMA
+                    || self.score.units != profile.measure.units()
+                    || self.score.source_model_median_si.is_some()
+                    || self.score.source_model_aleatory_sigma_ln.is_some()
+                    || self.score.nominal_s_lead_s.is_some()
+                {
+                    return Err(error("observed preview basis mismatch"));
+                }
+            }
+            PolicyRule::ConditionalSource {
+                exceedance_threshold_si,
+                minimum_nominal_lead_s,
+                ..
+            } => {
+                if self.parent_schema != eew_products::source_prediction::FIELD_SCHEMA
+                    || self.score.units != "conditional model aleatory probability"
+                    || self.score.value.is_some_and(|v| v > 1.0)
+                    || self.score.nominal_s_lead_s.is_some_and(|v| !v.is_finite())
+                {
+                    return Err(error("conditional source preview basis mismatch"));
+                }
+                if let Some(p) = self.score.value {
+                    let (Some(median), Some(sigma), Some(lead)) = (
+                        self.score.source_model_median_si,
+                        self.score.source_model_aleatory_sigma_ln,
+                        self.score.nominal_s_lead_s,
+                    ) else {
+                        return Err(error("conditional model parameters missing"));
+                    };
+                    let expected = eew_source::site_policy::conditional_lognormal_exceedance(
+                        median,
+                        sigma,
+                        *exceedance_threshold_si,
+                    )
+                    .map_err(error)?;
+                    if lead < *minimum_nominal_lead_s
+                        || (p - expected).abs()
+                            > 16.0 * f64::EPSILON * expected.abs().max(f64::MIN_POSITIVE)
+                    {
+                        return Err(error("conditional model probability/lead mismatch"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewRow {
@@ -170,54 +246,7 @@ impl PolicyPreview {
             {
                 return Err(error("invalid policy evaluation identity or uncertainty"));
             }
-            ContentHash::from_hex(&e.parent_payload_sha256).map_err(error)?;
-            ContentHash::from_hex(&e.reference_payload_sha256).map_err(error)?;
-            match &profile.rule {
-                PolicyRule::ObservedFiniteWindow => {
-                    if e.parent_schema != eew_products::direct_motion::SCHEMA
-                        || e.score.units != profile.measure.units()
-                        || e.score.source_model_median_si.is_some()
-                        || e.score.source_model_aleatory_sigma_ln.is_some()
-                        || e.score.nominal_s_lead_s.is_some()
-                    {
-                        return Err(error("observed preview basis mismatch"));
-                    }
-                }
-                PolicyRule::ConditionalSource {
-                    exceedance_threshold_si,
-                    minimum_nominal_lead_s,
-                    ..
-                } => {
-                    if e.parent_schema != eew_products::source_prediction::FIELD_SCHEMA
-                        || e.score.units != "conditional model aleatory probability"
-                        || e.score.value.is_some_and(|v| v > 1.0)
-                        || e.score.nominal_s_lead_s.is_some_and(|v| !v.is_finite())
-                    {
-                        return Err(error("conditional source preview basis mismatch"));
-                    }
-                    if let Some(p) = e.score.value {
-                        let (Some(median), Some(sigma), Some(lead)) = (
-                            e.score.source_model_median_si,
-                            e.score.source_model_aleatory_sigma_ln,
-                            e.score.nominal_s_lead_s,
-                        ) else {
-                            return Err(error("conditional model parameters missing"));
-                        };
-                        let expected = eew_source::site_policy::conditional_lognormal_exceedance(
-                            median,
-                            sigma,
-                            *exceedance_threshold_si,
-                        )
-                        .map_err(error)?;
-                        if lead < *minimum_nominal_lead_s
-                            || (p - expected).abs()
-                                > 16.0 * f64::EPSILON * expected.abs().max(f64::MIN_POSITIVE)
-                        {
-                            return Err(error("conditional model probability/lead mismatch"));
-                        }
-                    }
-                }
-            }
+            e.validate(profile)?;
             if let Some(identity) = row.decision {
                 let record = owner
                     .record(identity.decision_id)
@@ -271,6 +300,7 @@ pub(crate) struct Runtime {
     owner: DecisionLifecycleOwner,
     episodes: BTreeMap<EpisodeKey, Episode>,
     history: Vec<DecisionLifecycleRecord>,
+    evaluations: BTreeMap<ContentHash, PolicyEvaluation>,
     dropped: u64,
     reconstruction: Option<PolicyReconstructionContext>,
 }
@@ -398,6 +428,11 @@ impl Runtime {
         runtime.owner = owner;
         runtime.history = preview.history.clone();
         runtime.dropped = preview.dropped_history_records;
+        for row in &preview.rows {
+            runtime
+                .evaluations
+                .insert(row.evaluation_sha256, row.evaluation.clone());
+        }
         Ok(runtime)
     }
 
@@ -422,6 +457,7 @@ impl Runtime {
             owner: DecisionLifecycleOwner::new(authority, clock_epoch, evidence_class, limits()?),
             episodes: BTreeMap::new(),
             history: Vec::new(),
+            evaluations: BTreeMap::new(),
             dropped: 0,
             reconstruction: None,
         })
@@ -852,6 +888,7 @@ impl Runtime {
                 _ => None,
             };
             let decision = if let Some(command) = command {
+                self.evaluations.insert(evaluation_hash, evaluation.clone());
                 self.apply(command, clock)?.last().map(|r| r.identity)
             } else {
                 record
@@ -876,6 +913,14 @@ impl Runtime {
                 decision,
             });
         }
+        let referenced: BTreeSet<_> = self
+            .owner
+            .records()
+            .chain(self.history.iter())
+            .map(|r| r.basis.evaluation_sha256)
+            .collect();
+        self.evaluations
+            .retain(|digest, _| referenced.contains(digest));
         Ok(rows)
     }
 }
