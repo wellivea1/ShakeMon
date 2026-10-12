@@ -114,6 +114,15 @@ pub enum BackendError {
         previous_nanos: u64,
         observed_nanos: u64,
     },
+    #[error("backend replay clock: {0}")]
+    ReplayClock(eew_core::ClockError),
+    #[error(
+        "backend replay monotonic clock moved backwards from {previous_nanos} ns to {observed_nanos} ns"
+    )]
+    ReplayClockMovedBackwards {
+        previous_nanos: u64,
+        observed_nanos: u64,
+    },
     #[error("stream epoch generation exhausted")]
     StreamEpochExhausted,
     #[error("lifecycle: {reason}")]

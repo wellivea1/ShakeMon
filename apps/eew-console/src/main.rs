@@ -1459,34 +1459,18 @@ impl eframe::App for Console {
             self.recovery_requested = false;
         }
 
-        // Original-time replay is this loop asking for one frame's worth of
-        // replay, sized by the backend's own rate (ADR-0043). The backend still
-        // decides where the position lands, so two runs at different frame
-        // rates reach the same positions rather than drifting apart.
-        //
-        // `may_animate` is the brake: once the backend's clock is older than
-        // the uncertainty it stated, the console stops asking rather than
-        // walking a position nobody has confirmed.
-        if self.backend.is_playing()
-            && self.backend.connection.is_current()
-            && self.backend.may_animate()
-        {
-            let frame_s = f64::from(ctx.input(|input| input.stable_dt)).clamp(0.0, 0.1);
-            if let Some(rate) = self.backend.clock.map(|clock| clock.rate) {
-                let scaled = frame_s * f64::from(rate.numerator) / f64::from(rate.denominator);
-                let step_ns = nanos(scaled);
-                if step_ns > 0 {
-                    self.client.request(client::Request::StepForward(step_ns));
-                }
-            }
-        }
+        // The backend's monotonic replay motor advances science. Rendering
+        // requests frames for presentation and sends deliberate controls only.
         // Animation needs frames, so a running clock asks for the next one.
         // Nothing else does: a delta arriving between frames wakes the console
         // from the connection worker, which is what makes a paused console cost
         // nothing. Repainting merely because a backend is connected burned
         // about four percent of a core doing nothing, which planning document
         // 14 section 11 forbids.
-        if self.backend.is_playing() && self.backend.connection.is_current() {
+        if self.backend.is_playing()
+            && self.backend.connection.is_current()
+            && self.backend.may_animate()
+        {
             ctx.request_repaint();
         }
 

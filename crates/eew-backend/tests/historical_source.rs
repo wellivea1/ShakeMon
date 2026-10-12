@@ -575,14 +575,24 @@ fn historical_steps_and_forward_seeks_release_the_same_native_source_products()
     let expired = scientific(&direct);
     assert!(expired.iter().all(|p| !p.lifecycle.is_current()));
 
-    for (label, steps, seek_after) in [
-        ("small", vec![1_000_000_000; 9], false),
-        ("large", vec![3_000_000_000; 3], false),
-        ("single", vec![9_000_000_000], false),
-        ("step_then_seek", vec![7_000_000_000], true),
+    for (label, steps, seek_after, timed) in [
+        ("small", vec![1_000_000_000; 9], false, false),
+        ("large", vec![3_000_000_000; 3], false, false),
+        ("single", vec![9_000_000_000], false, false),
+        ("step_then_seek", vec![7_000_000_000], true, false),
+        ("backend_clock", vec![3_000_000_000; 3], false, true),
     ] {
         let mut stepped = service()?;
         open(&mut stepped)?;
+        let manual = eew_core::ManualClock::new(
+            eew_domain::ServerReceiptTimestamp::new(eew_domain::UtcTimestamp::from_unix_nanos(
+                START,
+            )?),
+            eew_domain::MonotonicTimestamp::from_nanos(0),
+        );
+        if timed {
+            stepped.enable_backend_replay(std::sync::Arc::new(manual.clone()))?;
+        }
         let playing = stepped.handle(&command(
             &stepped,
             CommandType::Play,
@@ -591,6 +601,11 @@ fn historical_steps_and_forward_seeks_release_the_same_native_source_products()
         )?)?;
         assert_eq!(playing.result.status, CommandStatus::Completed);
         for (index, duration) in steps.into_iter().enumerate() {
+            if timed {
+                manual.advance(eew_domain::DurationNanos::from_nanos(duration))?;
+                stepped.drive_execution()?;
+                continue;
+            }
             let outcome = stepped.handle(&command(
                 &stepped,
                 CommandType::Step,
@@ -674,12 +689,38 @@ fn retained_development_products_match_step_seek_and_rebuild() -> Result<(), Box
             | ProductKind::PhasePick
             | ProductKind::StationGroundMotion
     )));
-    for (label, quantum) in [("small", 1_000_000_000_u64), ("large", 137_000_000_000)] {
+    for (label, quantum, timed) in [
+        ("small", 1_000_000_000_u64, false),
+        ("large", 137_000_000_000, false),
+        ("backend_clock", 137_000_000_000, true),
+    ] {
         seek(&mut backend, 0, &format!("natural.{label}.reset"))?;
+        let manual = eew_core::ManualClock::new(
+            eew_domain::ServerReceiptTimestamp::new(eew_domain::UtcTimestamp::from_unix_nanos(
+                START,
+            )?),
+            eew_domain::MonotonicTimestamp::from_nanos(0),
+        );
+        if timed {
+            backend.enable_backend_replay(std::sync::Arc::new(manual.clone()))?;
+            let playing = backend.handle(&command(
+                &backend,
+                CommandType::Play,
+                CommandArguments::default(),
+                "natural.play",
+            )?)?;
+            assert_eq!(playing.result.status, CommandStatus::Completed);
+        }
         let mut position = 0;
         let mut index = 0;
         while position < target {
             let duration = quantum.min(target - position);
+            if timed {
+                manual.advance(eew_domain::DurationNanos::from_nanos(duration))?;
+                backend.drive_execution()?;
+                position += duration;
+                continue;
+            }
             let stepped = backend.handle(&command(
                 &backend,
                 CommandType::Step,

@@ -1,0 +1,174 @@
+//! Backend replay progression in an injected process-monotonic domain.
+
+use super::{BackendError, BackendService};
+use eew_core::Clock;
+use eew_domain::MonotonicTimestamp;
+use eew_protocol::{ClockRunState, Command, CommandType, Delta, Rate};
+use std::sync::Arc;
+
+pub(super) struct ReplayMotor {
+    clock: Arc<dyn Clock>,
+    anchor: MonotonicTimestamp,
+    position_ns: u64,
+    rate: Rate,
+    last: MonotonicTimestamp,
+}
+
+impl ReplayMotor {
+    fn read(&mut self) -> Result<MonotonicTimestamp, BackendError> {
+        let now = self
+            .clock
+            .now()
+            .map_err(BackendError::ReplayClock)?
+            .monotonic;
+        if now < self.last {
+            return Err(BackendError::ReplayClockMovedBackwards {
+                previous_nanos: self.last.nanos(),
+                observed_nanos: now.nanos(),
+            });
+        }
+        self.last = now;
+        Ok(now)
+    }
+
+    fn rebase(&mut self, position_ns: u64, rate: Rate) -> Result<(), BackendError> {
+        self.anchor = self.read()?;
+        self.position_ns = position_ns;
+        self.rate = rate;
+        Ok(())
+    }
+
+    fn target(&mut self) -> Result<u64, BackendError> {
+        let elapsed = self.read()?.nanos() - self.anchor.nanos();
+        // Compute from one anchor, retaining fractional-rate progress across
+        // arbitrarily small servicing intervals. UTC never enters the arithmetic.
+        let scaled = u128::from(elapsed) * u128::from(self.rate.numerator)
+            / u128::from(self.rate.denominator);
+        Ok(self
+            .position_ns
+            .saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX)))
+    }
+}
+
+impl BackendService {
+    /// Enable backend-owned replay progression. The daemon supplies the clock;
+    /// IO-free component callers can continue using explicit positions.
+    ///
+    /// # Errors
+    /// Returns an error when the injected clock cannot produce a reading.
+    pub fn enable_backend_replay(&mut self, clock: Arc<dyn Clock>) -> Result<(), BackendError> {
+        let now = clock.now().map_err(BackendError::ReplayClock)?.monotonic;
+        self.replay_motor = Some(ReplayMotor {
+            clock,
+            anchor: now,
+            position_ns: self.position_ns,
+            rate: self.rate,
+            last: now,
+        });
+        Ok(())
+    }
+
+    /// Whether the backend execution loop has work to service while idle.
+    #[must_use]
+    pub fn execution_tick_needed(&self) -> bool {
+        self.lifecycle.is_some()
+            || self.decisions.is_some()
+            || self.live_station.is_some()
+            || (self.replay_motor.is_some() && self.run_state == ClockRunState::Running)
+    }
+
+    /// Service independent authorities and backend replay time in wire order.
+    ///
+    /// # Errors
+    /// Returns an owner/publication error. Replay clock failure pauses playback;
+    /// an explicit play after clock recovery is required to resume it.
+    pub fn drive_execution(&mut self) -> Result<Vec<Delta>, BackendError> {
+        let mut deltas = Vec::with_capacity(2);
+        if let Some(delta) = self.drive_lifecycle()? {
+            deltas.push(delta);
+        }
+        if let Some(delta) = self.drive_backend_replay()? {
+            deltas.push(delta);
+        }
+        Ok(deltas)
+    }
+
+    fn drive_backend_replay(&mut self) -> Result<Option<Delta>, BackendError> {
+        let Some(motor) = &mut self.replay_motor else {
+            return Ok(None);
+        };
+        if self.mode == eew_protocol::BackendMode::LiveShadow
+            || self.run_state != ClockRunState::Running
+        {
+            return Ok(None);
+        }
+        let target = match motor.target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.run_state = ClockRunState::Paused;
+                return Err(error);
+            }
+        };
+        let delta = match self.advance_to(target) {
+            Ok(delta) => delta,
+            Err(error) => {
+                self.run_state = ClockRunState::Paused;
+                return Err(error);
+            }
+        };
+        if self.position_ns >= self.replay_duration_ns() {
+            self.run_state = ClockRunState::Paused;
+        }
+        Ok(delta.or_else(|| Some(self.clock_delta())))
+    }
+
+    pub(super) fn settle_replay_control(
+        &mut self,
+        command: &Command,
+    ) -> Result<Option<Delta>, BackendError> {
+        let admitted = match command.command_type {
+            CommandType::Play | CommandType::Pause | CommandType::Step | CommandType::Reset => true,
+            CommandType::Seek => command.arguments.seek_position_ns.is_some(),
+            CommandType::SetRate => command
+                .arguments
+                .rate
+                .is_some_and(|r| r.numerator != 0 && r.denominator != 0),
+            _ => false,
+        };
+        if admitted {
+            self.drive_backend_replay()
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn rebase_replay(&mut self) -> Result<(), BackendError> {
+        if let Some(motor) = &mut self.replay_motor
+            && let Err(error) = motor.rebase(self.position_ns, self.rate)
+        {
+            self.run_state = ClockRunState::Paused;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn include_replay_cut(
+        &self,
+        prior: Option<Delta>,
+        next: Option<Delta>,
+    ) -> Option<Delta> {
+        if self.pending_resnapshot {
+            return next;
+        }
+        match (prior, next) {
+            (Some(mut prior), Some(mut next)) => {
+                next.previous_sequence = prior.previous_sequence;
+                prior.changes.append(&mut next.changes);
+                next.changes = prior.changes;
+                Some(next)
+            }
+            (prior, None) => prior,
+            (None, next) => next,
+        }
+    }
+}
