@@ -785,23 +785,26 @@ impl BackendService {
                 });
             }
         }
-        let used = changes.iter().try_fold(8192_usize, |sum, c| {
-            serde_json::to_vec(c)
-                .map(|b| sum.saturating_add(b.len() + 1))
-                .map_err(|e| crate::site::SiteRegistryError::Projection {
-                    reason: e.to_string(),
-                })
-        })?;
-        if changes.len() < self.limits.maximum_delta_changes as usize
-            && let Some(envelope) =
-                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
-            && let eew_protocol::store::Applied::Recorded(_) =
-                self.store.apply(Operation::Upsert, envelope.clone())?
+        if self.post_event_site_review_ready()
+            && changes.len() < self.limits.maximum_delta_changes as usize
         {
-            changes.push(Change {
-                operation: Operation::Upsert,
-                product: envelope,
-            });
+            let used = changes.iter().try_fold(8192_usize, |sum, c| {
+                serde_json::to_vec(c)
+                    .map(|b| sum.saturating_add(b.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?;
+            if let Some(envelope) =
+                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
+                && let eew_protocol::store::Applied::Recorded(_) =
+                    self.store.apply(Operation::Upsert, envelope.clone())?
+            {
+                changes.push(Change {
+                    operation: Operation::Upsert,
+                    product: envelope,
+                });
+            }
         }
         if changes.is_empty() {
             return Ok(None);
@@ -1302,22 +1305,25 @@ impl BackendService {
         )? {
             self.store.apply(Operation::Upsert, envelope)?;
         }
-        let used = self
-            .store
-            .products()
-            .iter()
-            .try_fold(8192_usize, |sum, e| {
-                serde_json::to_vec(e)
-                    .map(|b| sum.saturating_add(b.len() + 1))
-                    .map_err(|e| crate::site::SiteRegistryError::Projection {
-                        reason: e.to_string(),
-                    })
-            })?;
-        if self.store.products().len() < self.limits.maximum_snapshot_products as usize
-            && let Some(envelope) =
-                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
+        if self.post_event_site_review_ready()
+            && self.store.products().len() < self.limits.maximum_snapshot_products as usize
         {
-            self.store.apply(Operation::Upsert, envelope)?;
+            let used = self
+                .store
+                .products()
+                .iter()
+                .try_fold(8192_usize, |sum, e| {
+                    serde_json::to_vec(e)
+                        .map(|b| sum.saturating_add(b.len() + 1))
+                        .map_err(|e| crate::site::SiteRegistryError::Projection {
+                            reason: e.to_string(),
+                        })
+                })?;
+            if let Some(envelope) =
+                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
+            {
+                self.store.apply(Operation::Upsert, envelope)?;
+            }
         }
         self.publish_lifecycle_view()?;
         Ok(())
@@ -1423,26 +1429,33 @@ impl BackendService {
         )
     }
 
+    fn post_event_site_review_ready(&self) -> bool {
+        !self.sites.is_empty()
+            && self.session.as_ref().is_some_and(|s| {
+                s.verified
+                    .descriptor()
+                    .station_motion_development
+                    .as_ref()
+                    .is_some_and(|c| c.post_event_review_development)
+            })
+            && self.position_ns >= self.replay_duration_ns()
+            && self
+                .detection_summary
+                .as_ref()
+                .is_some_and(|s| s.scientific_path_available && s.records_beyond_limit == 0)
+    }
+
     fn post_event_site_review(
         &self,
         budget: usize,
     ) -> Result<Option<eew_protocol::ProductEnvelope>, BackendError> {
+        if !self.post_event_site_review_ready() {
+            return Ok(None);
+        }
         let Some(session) = &self.session else {
             return Ok(None);
         };
         let descriptor = session.verified.descriptor();
-        if !descriptor
-            .station_motion_development
-            .as_ref()
-            .is_some_and(|c| c.post_event_review_development)
-            || self.position_ns < self.replay_duration_ns()
-            || self
-                .detection_summary
-                .as_ref()
-                .is_none_or(|s| !s.scientific_path_available || s.records_beyond_limit != 0)
-        {
-            return Ok(None);
-        }
         let Some(now) = self.clock().data_time_utc else {
             return Ok(None);
         };
