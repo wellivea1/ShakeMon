@@ -145,6 +145,23 @@ cargo run -p eewd -- --serve
 cargo run -p eew-console
 ~~~
 
+The map inspector can select an original arrival, direct-motion, source prediction,
+source MMI or historical motion field. Row/column controls and map clicks inspect
+that field's native cell without changing the painted surface. Missing products
+keep their selection and show an unavailable state. Live arrivals remain conditional
+references without a countdown.
+
+For a bounded screenshot of the completed authored demo, with the local backend
+running, use a new output filename:
+
+~~~text
+cargo run -p eew-console -- --frame-report 100000 --screenshot review.png --screenshot-size 1440,900 --screenshot-field arrival-P --screenshot-cell 14,14
+~~~
+
+The native wgpu viewport is saved as PNG and the console closes. Existing files
+are refused; capture times out after 30 seconds. Omit the field/cell options for
+the overview. These screenshots are inspection/demo evidence.
+
 Historical sessions require locally available, permitted waveform data and the
 matching metadata/provenance. The repository contains no general provider
 waveform corpus. A station candidate or phase pick is not an associated event.

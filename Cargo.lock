@@ -1084,6 +1084,7 @@ dependencies = [
  "eew-viz",
  "eframe",
  "egui",
+ "png",
  "ring",
  "serde_json",
  "sha2",

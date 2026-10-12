@@ -1,0 +1,643 @@
+//! Explicit inspection of original native cells. Geographic lookup selects a
+//! cell; it never interpolates values or reuses another field's array index.
+
+use crate::{
+    projection::Projected,
+    theme::{field, note, section},
+};
+use eew_products::{
+    arrival::ArrivalField,
+    direct_motion::DirectMotionNowcast,
+    geometry::GeoPoint,
+    grid::Grid,
+    ground_motion::{CellQuality, GroundMotionGrid},
+    source_intensity::SourceIntensityField,
+    source_prediction::SourcePredictionField,
+};
+use eew_viz::{
+    camera::{DisplayTransform, MapCameraState},
+    format,
+    marks::push_pin,
+    raster::Scene,
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum NativeField<'a> {
+    Arrival(&'a ArrivalField),
+    Direct(&'a DirectMotionNowcast),
+    Prediction(&'a SourcePredictionField),
+    Intensity(&'a SourceIntensityField),
+    Motion(&'a GroundMotionGrid),
+}
+
+pub(crate) fn fields(projected: &Projected) -> Vec<NativeField<'_>> {
+    let mut fields: Vec<_> = projected
+        .arrival_fields()
+        .into_iter()
+        .map(NativeField::Arrival)
+        .chain(
+            projected
+                .direct_nowcasts()
+                .iter()
+                .map(|p| NativeField::Direct(&p.payload)),
+        )
+        .chain(
+            projected
+                .source_predictions()
+                .iter()
+                .map(|p| NativeField::Prediction(&p.payload)),
+        )
+        .chain(
+            projected
+                .source_intensities()
+                .iter()
+                .map(|p| NativeField::Intensity(&p.payload)),
+        )
+        .chain(projected.motions().into_iter().map(NativeField::Motion))
+        .collect();
+    fields.sort_by(|a, b| a.id().cmp(b.id()));
+    fields
+}
+
+impl<'a> NativeField<'a> {
+    pub(crate) fn id(self) -> &'a str {
+        match self {
+            Self::Arrival(f) => &f.product_id,
+            Self::Direct(f) => &f.product_id,
+            Self::Prediction(f) => &f.product_id,
+            Self::Intensity(f) => &f.product_id,
+            Self::Motion(f) => &f.product_id,
+        }
+    }
+    pub(crate) fn grid(self) -> &'a Grid {
+        match self {
+            Self::Arrival(f) => &f.grid,
+            Self::Direct(f) => &f.config.grid,
+            Self::Prediction(f) => &f.config.grid,
+            Self::Intensity(f) => &f.input_prediction.config.grid,
+            Self::Motion(f) => &f.grid,
+        }
+    }
+    fn label(self) -> String {
+        match self {
+            Self::Arrival(f) => format!("Conditional {} · {}", f.phase.label(), self.id()),
+            Self::Direct(f) => format!("Direct {} · {}", f.measure.label(), self.id()),
+            Self::Prediction(f) => format!("Source {:?} · {}", f.measure, self.id()),
+            Self::Intensity(f) => format!(
+                "Source MMI from {:?} · {}",
+                f.input_prediction.measure,
+                self.id()
+            ),
+            Self::Motion(f) => format!("{} {} · {}", f.product_kind.label(), f.measure, self.id()),
+        }
+    }
+    pub(crate) fn cell(self, point: &GeoPoint) -> Option<(u32, u32, usize)> {
+        let grid = self.grid();
+        let (row, column) = grid.cell_containing(point.latitude_deg(), point.longitude_deg())?;
+        let index = usize::try_from(row)
+            .ok()?
+            .checked_mul(usize::try_from(grid.columns()).ok()?)?
+            .checked_add(usize::try_from(column).ok()?)?;
+        Some((row, column, index))
+    }
+}
+
+/// Selection is a stable product identity, including when the current cut no
+/// longer exposes it. No disappearance silently falls back to another track.
+pub(crate) fn picker(
+    ui: &mut egui::Ui,
+    projected: &Projected,
+    selected: &mut Option<String>,
+) -> bool {
+    let available = fields(projected);
+    let caption = selected.as_deref().map_or_else(
+        || "Map inspection".to_owned(),
+        |id| {
+            available
+                .iter()
+                .find(|f| f.id() == id)
+                .map_or_else(|| format!("Unavailable · {id}"), |f| f.label())
+        },
+    );
+    let mut changed = false;
+    egui::ComboBox::from_id_salt("native-field-picker")
+        .width(ui.available_width())
+        .truncate()
+        .selected_text(caption)
+        .show_ui(ui, |ui| {
+            if ui
+                .selectable_label(selected.is_none(), "Map inspection")
+                .clicked()
+            {
+                *selected = None;
+                changed = true;
+            }
+            for original in available {
+                if ui
+                    .selectable_label(selected.as_deref() == Some(original.id()), original.label())
+                    .clicked()
+                {
+                    *selected = Some(original.id().to_owned());
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+/// Native row/column controls also allow inspection without a pointer.
+pub(crate) fn cell_picker(
+    ui: &mut egui::Ui,
+    projected: &Projected,
+    id: &str,
+    held: &mut Option<GeoPoint>,
+) {
+    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
+        return;
+    };
+    let grid = original.grid();
+    let (mut row, mut column, _) = held
+        .as_ref()
+        .and_then(|p| original.cell(p))
+        .unwrap_or((0, 0, 0));
+    ui.horizontal(|ui| {
+        let label = ui.label("Row");
+        let row_changed = ui
+            .add(egui::DragValue::new(&mut row).range(0..=grid.rows() - 1))
+            .labelled_by(label.id)
+            .changed();
+        let label = ui.label("Column");
+        let column_changed = ui
+            .add(egui::DragValue::new(&mut column).range(0..=grid.columns() - 1))
+            .labelled_by(label.id)
+            .changed();
+        if ui.button("Hold cell").clicked() || row_changed || column_changed {
+            *held = grid.cell_center(row, column).ok();
+        }
+    });
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "original UTC durations converted only for replay presentation"
+)]
+fn direct_current(value: &DirectMotionNowcast, clock: Option<f64>, live: bool) -> bool {
+    if live {
+        return value.live_timing.is_some();
+    }
+    if value.live_timing.is_some() {
+        return false;
+    }
+    let relative = |at| (i128::from(at) - i128::from(value.session_start_unix_nanos)) as f64 / 1e9;
+    clock.is_some_and(|now| {
+        now >= relative(value.available_at_unix_nanos) && now < relative(value.expiry_unix_nanos)
+    })
+}
+
+fn prediction_current(value: &SourcePredictionField, clock: Option<f64>, live: bool) -> bool {
+    !live
+        && clock.is_some_and(|now| {
+            now >= value.source.generated_time_s
+                && value
+                    .source
+                    .expiry_time_s
+                    .is_some_and(|expiry| now < expiry)
+        })
+}
+
+fn unavailable(ui: &mut egui::Ui, projected: &Projected, id: &str) {
+    field(ui, "Product", id);
+    let reason = projected
+        .current()
+        .into_iter()
+        .chain(projected.withdrawn())
+        .find(|p| p.product_id.as_str() == id)
+        .and_then(|p| {
+            p.display_withheld_reason
+                .as_deref()
+                .or(p.status_reason.as_deref())
+        });
+    note(
+        ui,
+        reason.unwrap_or("Field unavailable in the current coherent backend state."),
+    );
+}
+
+/// Cell identity, coordinates and the interval must remain readable in the
+/// compact inspector. Stacking these avoids truncation in a narrow value column.
+fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
+    note(ui, label);
+    ui.label(egui::RichText::new(value).font(egui::FontId::monospace(crate::theme::MONO_PT)));
+}
+
+pub(crate) fn inspector(
+    ui: &mut egui::Ui,
+    projected: &Projected,
+    id: &str,
+    point: Option<&GeoPoint>,
+    clock: Option<f64>,
+    held: bool,
+) {
+    section(ui, "Original native field");
+    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
+        unavailable(ui, projected, id);
+        return;
+    };
+    field(ui, "Track", &original.label());
+    field(ui, "Native grid", &original.grid().grid_id);
+    note(
+        ui,
+        "This inspects the selected original field. The painted surface keeps its own track and scale.",
+    );
+    let Some(point) = point else {
+        note(ui, "Hover the map, or click to hold a geographic location.");
+        return;
+    };
+    let Some((row, column, index)) = original.cell(point) else {
+        note(
+            ui,
+            "Selected location is outside this original grid; no value is reported.",
+        );
+        return;
+    };
+    let Ok(centre) = original.grid().cell_center(row, column) else {
+        return;
+    };
+    detail(
+        ui,
+        "Native cell",
+        &format!(
+            "r{row:03}c{column:03} · index {index}{}",
+            if held { " · held" } else { " · hovering" }
+        ),
+    );
+    detail(
+        ui,
+        "Original cell centre",
+        &format!(
+            "{:.5}, {:.5}",
+            centre.latitude_deg(),
+            centre.longitude_deg()
+        ),
+    );
+    let live = projected.is_live_shadow();
+    let clock = if live {
+        None
+    } else {
+        clock.filter(|now| now.is_finite())
+    };
+    match original {
+        NativeField::Arrival(f) => {
+            field(ui, "Source revision", &f.source_revision_id);
+            field(ui, "Velocity model", &f.velocity_model_id);
+            if let (Some(earliest), Some(nominal), Some(latest)) = (
+                f.earliest_s.get(index),
+                f.nominal_s.get(index),
+                f.latest_s.get(index),
+            ) {
+                if nominal.is_finite() && *nominal < f64::MAX {
+                    let state = clock.map_or(format::Arrival::ReferenceOnly, |now| {
+                        format::Arrival::classify(
+                            *nominal,
+                            now,
+                            Some(((*latest - *earliest) / 2.0).max(0.0)),
+                        )
+                    });
+                    field(ui, "Arrival", &state.render(f.phase.label()));
+                    detail(
+                        ui,
+                        "Original earliest / nominal / latest",
+                        &format!(
+                            "{earliest:.6} / {nominal:.6} / {latest:.6} s; original field epoch"
+                        ),
+                    );
+                } else {
+                    note(ui, "Arrival unavailable at this original cell.");
+                }
+            }
+            field(
+                ui,
+                "Extrapolated",
+                &f.extrapolated
+                    .get(index)
+                    .copied()
+                    .unwrap_or(false)
+                    .to_string(),
+            );
+            note(
+                ui,
+                "Declared model sensitivity; total source/clock uncertainty and calibrated coverage unknown. No live countdown.",
+            );
+        }
+        NativeField::Direct(f) => {
+            field(ui, "Revision", &f.revision.to_string());
+            field(ui, "Basis", "Source independent; authored spatial envelope");
+            if let Some(cell) = f.cells.get(index) {
+                if direct_current(f, clock, live) {
+                    field(
+                        ui,
+                        f.measure.label(),
+                        &cell.value_si.map_or_else(
+                            || "Unavailable; no supported value".to_owned(),
+                            |value| format!("{value:.6e} {}", f.measure.units()),
+                        ),
+                    );
+                } else {
+                    note(
+                        ui,
+                        "Values withheld: original publication/expiry or clock basis unavailable.",
+                    );
+                }
+                field(
+                    ui,
+                    "Station contributors",
+                    &cell.contributing_inputs.len().to_string(),
+                );
+                field(ui, "Extrapolated", &cell.extrapolated.to_string());
+            }
+            field(ui, "Uncertainty", "Unknown total spatial uncertainty");
+            note(ui, &f.qualification);
+        }
+        NativeField::Prediction(f) => {
+            field(ui, "Revision", &f.revision.to_string());
+            field(
+                ui,
+                "Source",
+                &format!("{}:{}", f.source.product_id, f.source.revision),
+            );
+            if let Some(cell) = f.cells.get(index) {
+                if prediction_current(f, clock, live) {
+                    field(
+                        ui,
+                        "Original median",
+                        &cell.prediction.as_ref().map_or_else(
+                            || format!("Unavailable: {:?}", cell.unavailable_reason),
+                            |p| format!("{:.6e} {}", p.median_si, f.units),
+                        ),
+                    );
+                    if let Some(value) = &cell.prediction {
+                        field(
+                            ui,
+                            "Model aleatory ln sigma",
+                            &value.model_aleatory_sigma_ln.to_string(),
+                        );
+                    }
+                } else {
+                    note(
+                        ui,
+                        "Values withheld: original source publication/expiry or replay clock unavailable.",
+                    );
+                }
+            }
+            field(
+                ui,
+                "Total uncertainty",
+                "Unknown; model scatter is not total uncertainty",
+            );
+            note(ui, &f.qualification);
+        }
+        NativeField::Intensity(f) => {
+            field(ui, "Revision", &f.revision.to_string());
+            field(
+                ui,
+                "Prediction parent",
+                &format!(
+                    "{}:{}; {:?}",
+                    f.input_prediction.product_id,
+                    f.input_prediction.revision,
+                    f.input_prediction.measure
+                ),
+            );
+            if let Some(cell) = f.cells.get(index) {
+                if prediction_current(&f.input_prediction, clock, live) {
+                    field(
+                        ui,
+                        "MMI",
+                        &cell.estimate.as_ref().map_or_else(
+                            || format!("Unavailable: {:?}", cell.unavailable_reason),
+                            |p| format!("{:.3} MMI ({:?})", p.value, p.basis),
+                        ),
+                    );
+                    if let Some(value) = &cell.estimate {
+                        field(
+                            ui,
+                            "GMICE conversion scatter",
+                            &format!("{} MMI; clipping {}", value.sigma, value.clipped),
+                        );
+                    }
+                } else {
+                    note(
+                        ui,
+                        "Values withheld: original prediction parent clock/lease unavailable.",
+                    );
+                }
+            }
+            field(
+                ui,
+                "Total uncertainty",
+                "Unknown; input, component and GMICE scatter stay separate",
+            );
+            note(ui, &f.qualification);
+        }
+        NativeField::Motion(f) => {
+            field(ui, "Basis", f.product_kind.label());
+            let quality = f
+                .quality
+                .get(index)
+                .copied()
+                .unwrap_or(CellQuality::Missing);
+            if clock.is_some()
+                && !live
+                && quality != CellQuality::Missing
+                && quality != CellQuality::Unsupported
+            {
+                if let Some(value) = f.values.get(index) {
+                    field(ui, &f.measure, &format!("{value:.6e} {}", f.units));
+                }
+                if let Some(sigma) = f.sigma_ln.get(index) {
+                    field(ui, "Declared ln sigma", &sigma.to_string());
+                }
+            } else {
+                note(
+                    ui,
+                    "Values withheld: cell unavailable or current clock basis unknown.",
+                );
+            }
+            field(ui, "Quality", &format!("{quality:?}"));
+            note(ui, &f.qualification);
+        }
+    }
+    if live {
+        note(
+            ui,
+            "Development live shadow; host/source clocks and delivery accuracy unqualified.",
+        );
+    }
+}
+
+/// Use the chosen grid's transform to mark its original cell. A transform for
+/// the painted field would give the wrong cell size and origin on another grid.
+pub(crate) fn push_held_cell(
+    scene: &mut Scene,
+    projected: &Projected,
+    id: &str,
+    point: &GeoPoint,
+    camera: Option<&MapCameraState>,
+) {
+    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
+        return;
+    };
+    let Some((row, column, _)) = original.cell(point) else {
+        return;
+    };
+    let Some(projection) = camera.and_then(|c| c.display_transform(original.grid()).ok()) else {
+        return;
+    };
+    push_pin(scene, &projection, original.grid(), row, column);
+}
+
+pub(crate) fn geographic_focus(
+    projection: &DisplayTransform,
+    point: eew_viz::raster::Point,
+) -> Option<GeoPoint> {
+    let (latitude, longitude) = projection.unproject(point);
+    GeoPoint::new(latitude, longitude, 0.0).ok()
+}
+
+pub(crate) fn accessibility_text(
+    projected: &Projected,
+    id: Option<&str>,
+    point: Option<&GeoPoint>,
+) -> String {
+    let Some(id) = id else {
+        return String::new();
+    };
+    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
+        return format!("Selected original field {id} unavailable; no retained values.");
+    };
+    let cell = point.and_then(|p| original.cell(p)).map_or_else(
+        || "no held native cell".to_owned(),
+        |(row, column, _)| format!("held original cell row {row}, column {column}"),
+    );
+    format!(
+        "Selected {}; native grid {}; {cell}. Painted surface retains its own track and scale.",
+        original.label(),
+        original.grid().grid_id
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_products::arrival::{
+        ArrivalFieldRequest, Phase, VelocityModel, point_source_arrival_field,
+    };
+
+    fn arrival(grid: &Grid, id: &str) -> ArrivalField {
+        point_source_arrival_field(
+            ArrivalFieldRequest {
+                product_id: id.to_owned(),
+                source_revision_id: "source:1".to_owned(),
+                phase: Phase::P,
+                origin_time_s: 0.0,
+                model: &VelocityModel::new("authored", 6.0, 3.5, 0.1).expect("model"),
+                grid,
+                evidence_class: "synthetic_fault_injection".to_owned(),
+            },
+            &GeoPoint::new(35.0, -118.0, 10.0).expect("source"),
+        )
+        .expect("arrival")
+    }
+
+    fn projected(values: &[ArrivalField]) -> Projected {
+        let template = crate::projection::bundled_envelopes_for_tests(40_000_000_000).remove(0);
+        let envelopes: Vec<_> = values
+            .iter()
+            .map(|value| {
+                let mut e = template.clone();
+                e.product_id = eew_protocol::OpaqueId::new("test", &value.product_id).expect("id");
+                e.product_kind = eew_protocol::ProductKind::ArrivalField;
+                e.payload_schema_version = ArrivalField::SCHEMA.to_owned();
+                e.payload = serde_json::to_value(value).expect("payload");
+                e.lifecycle = eew_protocol::Lifecycle::Active;
+                e
+            })
+            .collect();
+        Projected::from_envelopes(&envelopes)
+    }
+
+    fn text(projected: &Projected, id: &str, point: &GeoPoint, clock: Option<f64>) -> String {
+        let tree =
+            crate::a11y::tree_of(|ui| inspector(ui, projected, id, Some(point), clock, true));
+        tree.nodes
+            .iter()
+            .flat_map(|(_, node)| [node.label(), node.value()])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn different_native_grid_inspection_reads_its_own_original_cell() {
+        let painted = Grid::new("painted", 34.0, 36.0, -119.0, -117.0, 2, 2).expect("grid");
+        let native = Grid::new("native", 34.0, 36.0, -119.0, -117.0, 3, 4).expect("grid");
+        let mut chosen = arrival(&native, "b-native");
+        let point = native.cell_center(1, 2).expect("point");
+        assert_eq!(NativeField::Arrival(&chosen).cell(&point), Some((1, 2, 6)));
+        assert_ne!(
+            NativeField::Arrival(&arrival(&painted, "a-painted"))
+                .cell(&point)
+                .expect("cell")
+                .2,
+            6
+        );
+        chosen.earliest_s[6] = 101.0;
+        chosen.nominal_s[6] = 102.0;
+        chosen.latest_s[6] = 103.0;
+        let p = projected(&[arrival(&painted, "a-painted"), chosen]);
+        let rendered = text(&p, "b-native", &point, None);
+        assert!(rendered.contains("r001c002 · index 6 · held"), "{rendered}");
+        assert!(
+            rendered.contains("101.000000 / 102.000000 / 103.000000"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("conditional reference; no countdown"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("in 102"), "{rendered}");
+    }
+
+    #[test]
+    fn outside_native_grid_and_withdrawn_selection_never_fall_back() {
+        let grid = Grid::new("native", 34.0, 36.0, -119.0, -117.0, 2, 2).expect("grid");
+        let p = projected(&[arrival(&grid, "selected")]);
+        let outside = GeoPoint::new(38.0, -118.0, 0.0).expect("point");
+        assert!(text(&p, "selected", &outside, Some(0.0)).contains("outside this original grid"));
+        assert!(text(&p, "gone", &outside, Some(0.0)).contains("Field unavailable"));
+        assert!(
+            accessibility_text(&p, Some("gone"), Some(&outside)).contains("no retained values")
+        );
+    }
+
+    #[test]
+    fn native_cell_controls_have_keyboard_accessible_names() {
+        let grid = Grid::new("native", 34.0, 36.0, -119.0, -117.0, 2, 2).expect("grid");
+        let p = projected(&[arrival(&grid, "selected")]);
+        let mut held = None;
+        let tree = crate::a11y::tree_of(|ui| cell_picker(ui, &p, "selected", &mut held));
+        for expected in ["Row", "Column", "Hold cell"] {
+            assert!(
+                tree.nodes.iter().any(|(_, node)| {
+                    node.label() == Some(expected)
+                        || node.labelled_by().iter().any(|label| {
+                            tree.nodes
+                                .iter()
+                                .any(|(id, value)| id == label && value.value() == Some(expected))
+                        })
+                }),
+                "{expected}"
+            );
+        }
+    }
+}

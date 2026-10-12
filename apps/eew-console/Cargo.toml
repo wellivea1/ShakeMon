@@ -28,6 +28,7 @@ eew-protocol.workspace = true
 eew-backend.workspace = true
 eew-viz.workspace = true
 egui = { version = "0.33", default-features = false }
+png = "0.18"
 # eframe's `wgpu` feature selects the renderer but not a graphics backend, and
 # `default-features = false` drops the backend set eframe would otherwise pull
 # through `egui-wgpu/default`. Without one of these, wgpu panics at startup

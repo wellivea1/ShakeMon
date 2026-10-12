@@ -36,7 +36,7 @@ use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
 /// the left edge while every later metric is squeezed into the same few
 /// pixels. A fixed column is both the visual alignment rule and the bound that
 /// prevents that greedy allocation.
-const APP_BAR_METRIC_W: f32 = 72.0;
+const APP_BAR_METRIC_W: f32 = 84.0;
 /// Requested height of the caption-over-value stack inside the compact bar.
 /// Text metrics may expand it by one point, still inside the 34-point shell.
 const APP_BAR_METRIC_H: f32 = 28.0;
@@ -198,10 +198,13 @@ pub fn app_bar_metric(ui: &mut Ui, caption: &str, value: &str, tone: Option<Rgb>
         Layout::top_down(Align::LEFT),
         |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                RichText::new(caption.to_uppercase())
-                    .size(theme::CAPTION_PT)
-                    .color(paint(neutral::TEXT_TERTIARY)),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(caption.to_uppercase())
+                        .size(theme::CAPTION_PT)
+                        .color(paint(neutral::TEXT_TERTIARY)),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
             );
             ui.label(
                 RichText::new(value)
@@ -859,15 +862,7 @@ pub(crate) fn track_summary(ui: &mut Ui, projected: &Projected) {
                 projected.site_arrival_count(),
             ),
         ] {
-            field(
-                ui,
-                label,
-                &if count == 0 {
-                    "None displayed".to_owned()
-                } else {
-                    format!("{count} displayed")
-                },
-            );
+            field(ui, label, &count.to_string());
         }
         field(
             ui,
@@ -876,7 +871,7 @@ pub(crate) fn track_summary(ui: &mut Ui, projected: &Projected) {
         );
         note(
             ui,
-            "Independent original products; counts are not coverage. Live display leases withhold values; uncertainty remains in each track.",
+            "Counts are displayed original products, not coverage. Live display leases withhold values; uncertainty remains in each track.",
         );
     });
 }

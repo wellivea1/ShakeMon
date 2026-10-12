@@ -16,6 +16,7 @@ mod a11y;
 mod alerts;
 mod client;
 mod context;
+mod field_ui;
 mod glyphs;
 mod map_interaction;
 mod motion_ui;
@@ -23,6 +24,7 @@ mod paint;
 mod panels;
 mod projection;
 mod scene;
+mod screenshot;
 mod site_fields;
 mod site_ui;
 mod theme;
@@ -60,7 +62,15 @@ fn main() -> eframe::Result<()> {
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
     // neighbouring one.
-    let size = if frame_report_argument().is_some() {
+    let size = if let Some(size) = screenshot::argument("--screenshot-size").and_then(|s| {
+        let (width, height) = s.split_once(',')?;
+        let size = [width.parse::<f32>().ok()?, height.parse::<f32>().ok()?];
+        size.iter()
+            .all(|v| v.is_finite() && *v >= 800.0 && *v <= 3840.0)
+            .then_some(size)
+    }) {
+        size
+    } else if frame_report_argument().is_some() {
         [1280.0, 800.0]
     } else {
         [1440.0, 900.0]
@@ -725,6 +735,7 @@ struct Console {
     /// frame times would itself be an unbounded backlog, which is the thing
     /// section 11 forbids.
     frame_report: Option<FrameReport>,
+    screenshot: Option<screenshot::Capture>,
     /// The local notification router.
     ///
     /// A consumer of decision products, never a producer of them. It decides
@@ -747,6 +758,11 @@ struct Console {
     selected_channel: Option<String>,
     /// Exact original window identity; expiry does not leave its values visible.
     selected_motion: Option<eew_protocol::OpaqueId>,
+    /// Original field identity and a held geographic point, independent of the
+    /// painted surface's native row/column and camera pixels.
+    selected_field: Option<String>,
+    field_pinned: Option<eew_products::geometry::GeoPoint>,
+    field_map_controls: bool,
     /// The window and resolution the last viewport request asked for.
     ///
     /// Kept so a resize or a redraw does not re-ask for what is already on
@@ -812,11 +828,15 @@ impl Console {
             backend: client::BackendView::default(),
             projected: projection::Projected::default(),
             frame_report: frame_report_argument().map(FrameReport::new),
+            screenshot: screenshot::Capture::from_arguments(),
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
             pending_session: session_argument(),
             selected_channel: None,
             selected_motion: None,
+            selected_field: None,
+            field_pinned: None,
+            field_map_controls: false,
             requested_window: None,
             recovery_requested: false,
             view: View::Map,
@@ -1355,6 +1375,27 @@ impl eframe::App for Console {
             ctx.request_repaint();
         }
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
+        if let Some(capture) = self.screenshot.as_mut() {
+            if report_representative_ready && self.selected_field.is_none() {
+                self.selected_field = screenshot::argument("--screenshot-field");
+                self.inspector_visible = self.selected_field.is_some();
+                if let (Some(id), Some(cell)) = (
+                    &self.selected_field,
+                    screenshot::argument("--screenshot-cell"),
+                ) {
+                    self.field_pinned = cell.split_once(',').and_then(|(row, column)| {
+                        let field = field_ui::fields(&self.projected)
+                            .into_iter()
+                            .find(|f| f.id() == id)?;
+                        field
+                            .grid()
+                            .cell_center(row.parse().ok()?, column.parse().ok()?)
+                            .ok()
+                    });
+                }
+            }
+            capture.update(ctx, report_representative_ready);
+        }
 
         // The router sees the same coherent state everything else does. A feed
         // is stale when the console is not following the backend, or when the
@@ -1793,10 +1834,12 @@ impl Console {
                 // Tabs above, inspector below. The inspector stays visible
                 // while the reader changes layers: hiding it behind a tab
                 // would make hovering the map show nothing.
-                egui::TopBottomPanel::top("side_tabs")
-                    .default_height(TAB_PANE_H)
-                    .min_height(TAB_PANE_MIN_H)
-                    .resizable(true)
+                let compact_controls = self.selected_field.is_some() && !self.field_map_controls;
+                egui::TopBottomPanel::top(if compact_controls { "side_tabs_compact" } else { "side_tabs" })
+                    .default_height(if compact_controls { 52.0 } else { TAB_PANE_H })
+                    .min_height(if compact_controls { 52.0 } else { TAB_PANE_MIN_H })
+                    .max_height(if compact_controls { 52.0 } else { f32::INFINITY })
+                    .resizable(!compact_controls)
                     .frame(
                         egui::Frame::NONE
                             .fill(paint(neutral::SURFACE_1))
@@ -1810,7 +1853,9 @@ impl Console {
                                 (SideTab::Sites, "Sites"),
                             ] {
                                 let selected = self.tab == tab;
-                                if ui.selectable_label(selected, caption).clicked() {
+                                let caption = if compact_controls { format!("{caption} +") } else { caption.to_owned() };
+                                if ui.selectable_label(selected, caption).on_hover_text("Show or collapse supporting map controls").clicked() {
+                                    self.field_map_controls = !selected || !self.field_map_controls;
                                     self.tab = tab;
                                     if tab == SideTab::Sites {
                                         self.selected_motion = None;
@@ -1826,6 +1871,10 @@ impl Console {
                                 },
                             );
                         });
+                        if compact_controls { return; }
+                        if self.selected_field.is_some() && ui.small_button("Collapse map controls").clicked() {
+                            self.field_map_controls = false;
+                        }
                         theme::rule(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("side_tab_scroll")
@@ -1892,6 +1941,13 @@ impl Console {
                             .id_salt("inspector_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                ui.label("Inspect original field");
+                                if field_ui::picker(ui, &self.projected, &mut self.selected_field) {
+                                    self.selected_motion = None;
+                                    self.pinned = None;
+                                    self.field_pinned = None;
+                                    self.field_map_controls = false;
+                                }
                                 if let Some(selected) = &self.selected_motion {
                                     if ui.button("Clear motion selection").clicked() {
                                         self.selected_motion = None;
@@ -1901,6 +1957,16 @@ impl Console {
                                         self.selected_channel = Some(channel);
                                         self.view = View::Waveforms;
                                     }
+                                } else if let Some(selected) = &self.selected_field {
+                                    field_ui::cell_picker(ui, &self.projected, selected, &mut self.field_pinned);
+                                    if self.field_pinned.is_some() && ui.button("Release native cell").clicked() {
+                                        self.field_pinned = None;
+                                    }
+                                    let point=self.field_pinned.or_else(|| {
+                                        self.hovered.zip(scene::map_projection(&self.projected,self.map_camera.as_ref()))
+                                            .and_then(|(point,projection)| field_ui::geographic_focus(&projection,point))
+                                    });
+                                    field_ui::inspector(ui,&self.projected,selected,point.as_ref(),self.backend.position_s(),self.field_pinned.is_some());
                                 } else {
                                     let inspection = self.inspection();
                                     panels::inspector(ui, inspection.as_ref(), self.measure);
@@ -2287,6 +2353,7 @@ impl Console {
             });
             if captured {
                 self.selected_motion = None;
+                self.field_pinned = None;
                 self.tab = SideTab::Sites;
                 self.inspector_visible = true;
                 self.pinned = None;
@@ -2294,6 +2361,7 @@ impl Console {
                 scene::site_at(&self.projected, self.map_camera.as_ref(), point)
             {
                 self.selected_motion = None;
+                self.field_pinned = None;
                 self.site_ui.select_from_map(
                     site_id,
                     self.backend.connection.is_current(),
@@ -2307,8 +2375,14 @@ impl Console {
                 && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
             {
                 self.selected_motion = Some(id);
+                self.field_pinned = None;
                 self.inspector_visible = true;
                 self.pinned = None;
+            } else if !self.site_ui.map_pick_armed() && self.selected_field.is_some() {
+                self.selected_motion = None;
+                self.pinned = None;
+                self.field_pinned = projection.and_then(|p| field_ui::geographic_focus(&p, point));
+                self.inspector_visible = true;
             } else if !self.site_ui.map_pick_armed() {
                 self.selected_motion = None;
                 // A click off the grid clears the pin rather than holding a
@@ -2355,10 +2429,15 @@ impl Console {
         );
         let (camera_note, camera_limited) = self.camera_map_note();
         let accessible_map = format!(
-            "{camera_text} {camera_note}. {} {} {}",
+            "{camera_text} {camera_note}. {} {} {} {}",
             self.context_accessibility_text(rendered_context.as_deref()),
             site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),),
-            motion_ui::accessibility_text(&self.projected, self.selected_motion.as_ref())
+            motion_ui::accessibility_text(&self.projected, self.selected_motion.as_ref()),
+            field_ui::accessibility_text(
+                &self.projected,
+                self.selected_field.as_deref(),
+                self.field_pinned.as_ref()
+            )
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
@@ -2372,6 +2451,21 @@ impl Console {
             paint::paint_context_labels(ui.painter(), context.labels());
         }
         paint::paint_scene(ui.painter(), scientific_layers.marks());
+        if let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned) {
+            let mut held = eew_viz::raster::Scene::new(
+                scientific_layers.marks().width(),
+                scientific_layers.marks().height(),
+                neutral::CANVAS,
+            );
+            field_ui::push_held_cell(
+                &mut held,
+                &self.projected,
+                id,
+                point,
+                self.map_camera.as_ref(),
+            );
+            paint::paint_scene(ui.painter(), &held);
+        }
 
         // An empty canvas and a canvas with nothing on it look identical, and
         // they mean opposite things: one is a backend that has published no

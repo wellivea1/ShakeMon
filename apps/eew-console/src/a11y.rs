@@ -75,7 +75,7 @@ mod tests {
         }));
         for expected in [
             "independent tracks",
-            "none displayed",
+            "counts are displayed original products",
             "display leases",
             "station_output_capacity",
             "unqualified",
