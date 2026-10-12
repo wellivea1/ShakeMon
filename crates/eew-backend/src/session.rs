@@ -11,6 +11,10 @@
 //! single-client daemon indefinitely. An established paused console may stay
 //! idle; only framing work is bounded.
 
+use eew_core::{Clock, SystemClock};
+use eew_protocol::signed::{
+    DevelopmentSigner, SignedSender, SignedSessionRequest, signed_frame_limit,
+};
 use eew_protocol::{
     CLIENT_HELLO_SCHEMA, ClientHello, Command, Delta, ErrorCategory, HelloDirection,
     LogicalMessage, PROTOCOL_ERROR_SCHEMA, PROTOCOL_VERSION, ProtocolErrorMessage, Recoverability,
@@ -20,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const LIFECYCLE_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 use crate::{
     BackendError, frame::FrameError, identity, read_frame, service::BackendService, write_frame,
@@ -30,6 +35,10 @@ use crate::{
 pub enum SessionError {
     #[error("the client offered no protocol version this backend speaks")]
     NoCommonProtocolVersion,
+    #[error("signed local transport: {0}")]
+    Signed(#[from] eew_protocol::signed::SignedError),
+    #[error("signed transport host clock: {reason}")]
+    SigningClock { reason: String },
     #[error("the client sent {observed} where a client hello was required")]
     UnexpectedMessage { observed: &'static str },
     #[error("framing: {0}")]
@@ -40,6 +49,8 @@ pub enum SessionError {
     Message(#[from] eew_protocol::MessageError),
     #[error("the local client timed out while {operation}")]
     Timeout { operation: &'static str },
+    #[error("replay reconstruction: {0}")]
+    Reconstruction(#[from] crate::reconstruction::ReconstructionError),
 }
 
 /// What the session did with one client message.
@@ -58,6 +69,7 @@ pub struct ClientSession<S> {
     stream: S,
     maximum_frame_bytes: u32,
     client_instance_id: eew_protocol::OpaqueId,
+    signing: Option<SignedSender>,
 }
 
 impl<S> ClientSession<S>
@@ -75,24 +87,55 @@ where
     /// Returns [`SessionError`] when the stream fails or the client speaks no
     /// version this backend does. A refused client is told why before the
     /// stream closes.
-    pub async fn handshake(
+    pub async fn handshake(stream: S, service: &mut BackendService) -> Result<Self, SessionError> {
+        Self::handshake_with_signer(stream, service, None).await
+    }
+
+    /// Explicit development signing mode; it never negotiates an unsigned fallback.
+    pub async fn handshake_with_signer(
         mut stream: S,
         service: &mut BackendService,
+        signer: Option<DevelopmentSigner>,
     ) -> Result<Self, SessionError> {
         // Bounded by the default before negotiation: the size a client is
         // allowed to send cannot itself be set by an unbounded client message.
-        let hello: LogicalMessage = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES),
-        )
-        .await
-        .map_err(|_| SessionError::Timeout {
-            operation: "waiting for the client hello",
-        })??;
-        let LogicalMessage::ClientHello(hello) = hello else {
-            return Err(SessionError::UnexpectedMessage {
-                observed: message_label(&hello),
-            });
+        let incoming: serde_json::Value = {
+            let reading = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                read_frame(&mut stream, crate::DEFAULT_MAX_FRAME_BYTES),
+            );
+            tokio::pin!(reading);
+            loop {
+                tokio::select! {
+                    result = &mut reading => break result.map_err(|_| SessionError::Timeout {
+                        operation: "waiting for the client hello",
+                    })??,
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
+                        service.drive_lifecycle()?;
+                    }
+                }
+            }
+        };
+        let mut signing = None;
+        let hello = if let Some(signer) = signer {
+            let request: SignedSessionRequest =
+                serde_json::from_value(incoming).map_err(|e| FrameError::NotJson {
+                    reason: e.to_string(),
+                })?;
+            request.validate()?;
+            signing = Some(signer.session(request.session_nonce));
+            Box::new(request.hello)
+        } else {
+            let hello: LogicalMessage =
+                serde_json::from_value(incoming).map_err(|e| FrameError::NotJson {
+                    reason: e.to_string(),
+                })?;
+            let LogicalMessage::ClientHello(hello) = hello else {
+                return Err(SessionError::UnexpectedMessage {
+                    observed: message_label(&hello),
+                });
+            };
+            hello
         };
         hello.validate()?;
         if !hello
@@ -115,6 +158,7 @@ where
                 &mut stream,
                 &LogicalMessage::ProtocolError(Box::new(refusal)),
                 crate::DEFAULT_MAX_FRAME_BYTES,
+                &mut signing,
             )
             .await
             {
@@ -148,6 +192,7 @@ where
             &mut stream,
             &LogicalMessage::ServerHello(Box::new(server_hello)),
             negotiated,
+            &mut signing,
         )
         .await?;
 
@@ -155,6 +200,7 @@ where
             stream,
             maximum_frame_bytes: negotiated,
             client_instance_id: hello.client_instance_id,
+            signing,
         };
         session.send_snapshot(service).await?;
         Ok(session)
@@ -181,6 +227,8 @@ where
         &mut self,
         service: &mut BackendService,
     ) -> Result<(), SessionError> {
+        // Adopt any receipt already available before taking the reconnect cut.
+        service.drive_lifecycle()?;
         let snapshot = service.snapshot();
         self.send_snapshot_message(service, &snapshot).await
     }
@@ -190,6 +238,7 @@ where
         service: &mut BackendService,
         snapshot: &Snapshot,
     ) -> Result<(), SessionError> {
+        self.persist_or_refuse(service).await?;
         let mut published = snapshot.clone();
         published.validate_publication_draft(service.capabilities().limits)?;
         published.backend_publication = Some(service.begin_state_message_publication()?);
@@ -198,6 +247,7 @@ where
             &mut self.stream,
             &LogicalMessage::Snapshot(Box::new(published)),
             self.maximum_frame_bytes,
+            &mut self.signing,
         )
         .await?;
         Ok(())
@@ -213,17 +263,14 @@ where
         service: &mut BackendService,
         delta: &Delta,
     ) -> Result<(), SessionError> {
-        let mut published = delta.clone();
-        published.validate_publication_draft(service.capabilities().limits)?;
-        published.backend_publication = Some(service.begin_state_message_publication()?);
-        published.validate(service.capabilities().limits)?;
-        write_bounded(
+        send_delta_to(
             &mut self.stream,
-            &LogicalMessage::Delta(Box::new(published)),
             self.maximum_frame_bytes,
+            service,
+            delta,
+            &mut self.signing,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Reads one client message and answers it.
@@ -239,27 +286,47 @@ where
         &mut self,
         service: &mut BackendService,
     ) -> Result<Served, SessionError> {
-        let message: LogicalMessage =
-            match read_frame(&mut self.stream, self.maximum_frame_bytes).await {
-                Ok(message) => message,
-                Err(FrameError::Closed) => return Ok(Served::Finished),
-                Err(error) if error.stream_is_resumable() => {
-                    let typed = protocol_error(
-                        service,
-                        ErrorCategory::MalformedMessage,
-                        "the message could not be decoded",
-                        Recoverability::RetrySameConnection,
-                    )?;
-                    write_bounded(
-                        &mut self.stream,
-                        &LogicalMessage::ProtocolError(Box::new(typed)),
-                        self.maximum_frame_bytes,
-                    )
-                    .await?;
-                    return Ok(Served::Command);
+        // Ready commands must not repeatedly cancel the idle tick and starve
+        // owner adoption or expiry processing.
+        if let Some(delta) = service.drive_lifecycle()? {
+            self.send_delta(service, &delta).await?;
+        }
+        let received = {
+            let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
+            let reading = read_frame(&mut reader, self.maximum_frame_bytes);
+            tokio::pin!(reading);
+            loop {
+                tokio::select! {
+                    result = &mut reading => break result,
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
+                        if let Some(delta) = service.drive_lifecycle()? {
+                            send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta, &mut self.signing).await?;
+                        }
+                    }
                 }
-                Err(error) => return Err(SessionError::Frame(error)),
-            };
+            }
+        };
+        let message: LogicalMessage = match received {
+            Ok(message) => message,
+            Err(FrameError::Closed) => return Ok(Served::Finished),
+            Err(error) if error.stream_is_resumable() => {
+                let typed = protocol_error(
+                    service,
+                    ErrorCategory::MalformedMessage,
+                    "the message could not be decoded",
+                    Recoverability::RetrySameConnection,
+                )?;
+                write_bounded(
+                    &mut self.stream,
+                    &LogicalMessage::ProtocolError(Box::new(typed)),
+                    self.maximum_frame_bytes,
+                    &mut self.signing,
+                )
+                .await?;
+                return Ok(Served::Command);
+            }
+            Err(error) => return Err(SessionError::Frame(error)),
+        };
 
         let LogicalMessage::Command(command) = message else {
             // Only commands travel client to server after the handshake. A
@@ -274,6 +341,7 @@ where
                 &mut self.stream,
                 &LogicalMessage::ProtocolError(Box::new(typed)),
                 self.maximum_frame_bytes,
+                &mut self.signing,
             )
             .await?;
             return Ok(Served::Command);
@@ -298,6 +366,7 @@ where
                 &mut self.stream,
                 &LogicalMessage::ProtocolError(Box::new(typed)),
                 self.maximum_frame_bytes,
+                &mut self.signing,
             )
             .await?;
             return Ok(Served::Command);
@@ -313,6 +382,7 @@ where
                 &mut self.stream,
                 &LogicalMessage::ProtocolError(Box::new(typed)),
                 self.maximum_frame_bytes,
+                &mut self.signing,
             )
             .await?;
             return Ok(Served::Finished);
@@ -321,6 +391,7 @@ where
         let resnapshotting = command.command_type == eew_protocol::CommandType::RequestResnapshot;
 
         let outcome = service.handle(command)?;
+        self.persist_or_refuse(service).await?;
         // The delta goes first. A client that saw "completed" and a sequence it
         // had not reached yet would have to hold the result until the delta
         // arrived, and that is state it should not have to keep.
@@ -334,6 +405,7 @@ where
             &mut self.stream,
             &LogicalMessage::CommandResult(Box::new(outcome.result)),
             self.maximum_frame_bytes,
+            &mut self.signing,
         )
         .await?;
 
@@ -348,22 +420,109 @@ where
     }
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin> ClientSession<S> {
+    async fn persist_or_refuse(
+        &mut self,
+        service: &mut BackendService,
+    ) -> Result<(), SessionError> {
+        if let Err(error) = persist_reconstruction(service).await {
+            let refusal = protocol_error(
+                service,
+                ErrorCategory::StorageFailure,
+                "private replay checkpoint could not be acknowledged; state publication paused",
+                Recoverability::Fatal,
+            )?;
+            if let Err(refusal_error) = write_bounded(
+                &mut self.stream,
+                &LogicalMessage::ProtocolError(Box::new(refusal)),
+                self.maximum_frame_bytes,
+                &mut self.signing,
+            )
+            .await
+            {
+                drop(refusal_error);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+async fn persist_reconstruction(service: &mut BackendService) -> Result<(), SessionError> {
+    let Some(file) = service.reconstruction_file() else {
+        return Ok(());
+    };
+    let Some(checkpoint) = service.reconstruction_checkpoint()? else {
+        return Ok(());
+    };
+    let job = file.start(&checkpoint)?;
+    match tokio::time::timeout(WRITE_TIMEOUT, job).await {
+        Ok(Ok(result)) => result.map_err(Into::into),
+        Ok(Err(_)) => {
+            file.latch();
+            Err(crate::reconstruction::ReconstructionError::WriterUnavailable.into())
+        }
+        Err(_) => {
+            file.latch();
+            Err(crate::reconstruction::ReconstructionError::Timeout.into())
+        }
+    }
+}
+
+async fn send_delta_to<S: AsyncWrite + Unpin>(
+    writer: &mut S,
+    maximum_frame_bytes: u32,
+    service: &mut BackendService,
+    delta: &Delta,
+    signing: &mut Option<SignedSender>,
+) -> Result<(), SessionError> {
+    persist_reconstruction(service).await?;
+    let mut published = delta.clone();
+    published.validate_publication_draft(service.capabilities().limits)?;
+    published.backend_publication = Some(service.begin_state_message_publication()?);
+    published.validate(service.capabilities().limits)?;
+    write_bounded(
+        writer,
+        &LogicalMessage::Delta(Box::new(published)),
+        maximum_frame_bytes,
+        signing,
+    )
+    .await
+}
+
 async fn write_bounded<S>(
     stream: &mut S,
     message: &LogicalMessage,
     maximum_frame_bytes: u32,
+    signing: &mut Option<SignedSender>,
 ) -> Result<(), SessionError>
 where
     S: AsyncWrite + Unpin,
 {
-    tokio::time::timeout(
-        WRITE_TIMEOUT,
-        write_frame(stream, message, maximum_frame_bytes),
-    )
-    .await
-    .map_err(|_| SessionError::Timeout {
-        operation: "writing a frame",
-    })??;
+    let writing = async {
+        if let Some(signer) = signing {
+            // This is host freshness, separate from every replay/data clock.
+            let issued = SystemClock::new()
+                .now()
+                .map_err(|e| SessionError::SigningClock {
+                    reason: e.to_string(),
+                })?;
+            let signed = signer.sign(
+                message,
+                eew_protocol::ProtocolTimestamp::from_utc(issued.utc.utc()),
+                maximum_frame_bytes,
+            )?;
+            write_frame(stream, &signed, signed_frame_limit(maximum_frame_bytes)?).await?;
+        } else {
+            write_frame(stream, message, maximum_frame_bytes).await?;
+        }
+        Ok::<(), SessionError>(())
+    };
+    tokio::time::timeout(WRITE_TIMEOUT, writing)
+        .await
+        .map_err(|_| SessionError::Timeout {
+            operation: "writing a frame",
+        })??;
     Ok(())
 }
 
@@ -426,11 +585,25 @@ pub fn client_hello(
             "eew.product.service-health/1".to_owned(),
             "eew.product.station-observation/1".to_owned(),
             "eew.product.source-revision/1".to_owned(),
+            eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned(),
+            "eew.product.event-hypothesis/1".to_owned(),
             "eew.product.arrival-field/1".to_owned(),
             "eew.product.ground-motion-grid/1".to_owned(),
             crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
             crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
             crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
+            crate::lifecycle::LIFECYCLE_VIEW_SCHEMA.to_owned(),
+            crate::live_station::view::SCHEMA.to_owned(),
+            crate::live_station::view::MOTION_SCHEMA.to_owned(),
+            crate::live_station::view::NOWCAST_SCHEMA.to_owned(),
+            crate::live_station::view::SOURCE_SCHEMA.to_owned(),
+            eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned(),
+            eew_products::site_arrival::SCHEMA.to_owned(),
+            eew_products::direct_motion::LIVE_SCHEMA.to_owned(),
+            crate::FEED_HEALTH_SCHEMA.to_owned(),
+            eew_products::detection::DETECTION_CANDIDATE_SCHEMA.to_owned(),
+            eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
+            eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned(),
         ],
         maximum_message_bytes,
     })

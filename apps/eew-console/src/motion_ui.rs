@@ -1,0 +1,245 @@
+//! Selection of original finite-window station observations, without a v1
+//! adapter, inferred position, intensity colour or invented data age.
+
+use crate::{
+    projection::{Projected, StationProduct},
+    theme::{self, field, note, section},
+    views,
+};
+use eew_products::ground_motion_v2::StationMotionObservation;
+use eew_protocol::OpaqueId;
+use eew_viz::{
+    camera::DisplayTransform,
+    raster::{Command, Scene},
+    tokens::neutral,
+};
+
+pub(crate) const RADIUS: f32 = 6.0;
+
+pub(crate) fn push_marker(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    item: &StationProduct<StationMotionObservation>,
+    selected: bool,
+) {
+    let Some(location) = item.payload.location else {
+        return;
+    };
+    let centre = projection.project_point(&location);
+    let content = projection.content();
+    if centre.x < content.x
+        || centre.x > content.right()
+        || centre.y < content.y
+        || centre.y > content.bottom()
+    {
+        return;
+    }
+    let has_value = item.payload.pga.peaks.is_some() || item.payload.pgv.peaks.is_some();
+    for (radius, colour) in [
+        (if selected { 12.0 } else { 9.5 }, neutral::CANVAS),
+        (
+            if selected { 10.5 } else { 8.0 },
+            if selected || has_value {
+                neutral::TEXT_PRIMARY
+            } else {
+                neutral::TEXT_TERTIARY
+            },
+        ),
+        (
+            RADIUS,
+            if has_value {
+                neutral::SURFACE_3
+            } else {
+                neutral::CANVAS
+            },
+        ),
+    ] {
+        scene.push(Command::Disc {
+            centre,
+            radius,
+            colour,
+        });
+    }
+    if item.payload.clipped == Some(true) {
+        scene.push(Command::FilledRect {
+            x: centre.x - 2.0,
+            y: centre.y - 9.0,
+            width: 4.0,
+            height: 4.0,
+            colour: neutral::CANVAS,
+            alpha: 1.0,
+        });
+    }
+}
+
+/// Exact observation identity stays selected even when a later revision is
+/// withheld. The inspector then explains absence rather than retaining peaks.
+pub(crate) fn inspector(
+    ui: &mut egui::Ui,
+    projected: &Projected,
+    selected: &OpaqueId,
+) -> Option<String> {
+    section(ui, "Selected motion observation");
+    let Some(item) = projected
+        .station_motion()
+        .iter()
+        .find(|p| &p.product_id == selected)
+    else {
+        field(ui, "Observation", selected.as_str());
+        let reason = projected
+            .current()
+            .into_iter()
+            .chain(projected.withdrawn())
+            .find(|p| &p.product_id == selected)
+            .and_then(|p| {
+                p.display_withheld_reason
+                    .as_deref()
+                    .or(p.status_reason.as_deref())
+            });
+        note(
+            ui,
+            reason.unwrap_or("Observation unavailable in the current backend state."),
+        );
+        return None;
+    };
+    let motion = &item.payload;
+    field(ui, "Station", &motion.station_id);
+    field(ui, "Component group", &motion.component_group);
+    field(ui, "Observation", item.product_id.as_str());
+    field(ui, "Revision", &item.revision.get().to_string());
+    field(ui, "PGA", &views::motion_value(&motion.pga));
+    field(ui, "PGV", &views::motion_value(&motion.pgv));
+    field(ui, "Basis", "Source independent; finite window, 0.5–20 Hz");
+    field(ui, "Uncertainty", "Unknown calibrated uncertainty");
+    field(ui, "Source-clock accuracy", &motion.source_clock_accuracy);
+    field(
+        ui,
+        "Clipping",
+        match motion.clipped {
+            Some(true) => "Detected",
+            Some(false) => "Not detected by declared assessment",
+            None => "Unknown",
+        },
+    );
+    if projected.is_live_shadow() {
+        note(
+            ui,
+            "Development live shadow; original monotonic display lease. Host UTC and source clocks unqualified.",
+        );
+    }
+    let mut channel = None;
+    egui::CollapsingHeader::new("Original window and inputs")
+        .id_salt(("motion-selection-details", selected.as_str()))
+        .show(ui, |ui| {
+            field(ui, "Producer", &item.producer);
+            field(ui, "Evidence", &motion.evidence_class);
+            field(ui, "Quality", &motion.quality);
+            if let Some(location) = motion.location {
+                field(
+                    ui,
+                    "Original metadata position",
+                    &format!(
+                        "{:.5}, {:.5}",
+                        location.latitude_deg(),
+                        location.longitude_deg()
+                    ),
+                );
+            } else {
+                field(
+                    ui,
+                    "Original metadata position",
+                    "Unavailable; no map marker",
+                );
+            }
+            for (name, measurement) in [("PGA", &motion.pga), ("PGV", &motion.pgv)] {
+                field(ui, name, &views::motion_value(measurement));
+                if let Some(peaks) = &measurement.peaks {
+                    field(
+                        ui,
+                        "Absolute Z / N / E",
+                        &format!(
+                            "{:.6e} / {:.6e} / {:.6e} {}",
+                            peaks.z_up, peaks.north, peaks.east, measurement.units
+                        ),
+                    );
+                    if let (Some(start), Some(end)) = (
+                        measurement.valid_grid_start_utc,
+                        measurement.valid_grid_end_exclusive_utc,
+                    ) {
+                        field(
+                            ui,
+                            "Original computation window UTC",
+                            &format!("{} — {}", views::motion_utc(start), views::motion_utc(end)),
+                        );
+                    }
+                }
+                field(ui, "Processing", &measurement.method);
+            }
+            for input in &motion.inputs {
+                ui.add_space(4.0);
+                field(ui, "Canonical input", &input.canonical_source);
+                field(ui, "Metadata epoch SHA-256", &input.metadata_epoch_sha256);
+                field(
+                    ui,
+                    "Metadata snapshot SHA-256",
+                    &input.metadata_snapshot_sha256,
+                );
+                if ui
+                    .button(format!("Open waveform {}", input.canonical_source))
+                    .clicked()
+                {
+                    channel = Some(input.canonical_source.clone());
+                }
+            }
+            theme::note(ui, &motion.qualification);
+        });
+    channel
+}
+
+/// Keyboard/screen-reader equivalent of clicking a marker, including windows
+/// without a position. No component is silently chosen for the waveform view.
+pub(crate) fn selector(
+    ui: &mut egui::Ui,
+    projected: &Projected,
+    selected: Option<&OpaqueId>,
+) -> Option<OpaqueId> {
+    let mut choice = None;
+    if !projected.station_motion().is_empty() {
+        section(ui, "Select motion observation");
+    }
+    for item in projected.station_motion() {
+        let label = format!(
+            "{} {} · {} · revision {}{}",
+            item.payload.station_id,
+            item.payload.component_group,
+            item.product_id,
+            item.revision.get(),
+            if item.payload.location.is_none() {
+                " · position unavailable"
+            } else {
+                ""
+            }
+        );
+        if ui
+            .selectable_label(selected == Some(&item.product_id), label)
+            .clicked()
+        {
+            choice = Some(item.product_id.clone());
+        }
+    }
+    choice
+}
+
+pub(crate) fn accessibility_text(projected: &Projected, selected: Option<&OpaqueId>) -> String {
+    let located = projected
+        .station_motion()
+        .iter()
+        .filter(|p| p.payload.location.is_some())
+        .count();
+    format!(
+        "{located} motion observations with original positions; {} motion windows without a position; {} live products withheld. Selected motion observation: {}. Motion markers use neutral fill, not an intensity scale; clipping uses a notch. Select motion observations from Stations with the keyboard.",
+        projected.station_motion().len() - located,
+        projected.display_withheld_count(),
+        selected.map_or("none", OpaqueId::as_str)
+    )
+}

@@ -1,0 +1,117 @@
+{
+  "basis": "independent Python math; named maximum of submitted amplitudes and published Worden bilinear coefficients, no posterior/physical bound",
+  "cases": [
+    {
+      "measure": "pga",
+      "source": null,
+      "direct": null,
+      "value": null,
+      "ln_ratio": null,
+      "mmi": null
+    },
+    {
+      "measure": "pga",
+      "source": null,
+      "direct": 0,
+      "value": 0,
+      "ln_ratio": null,
+      "mmi": null
+    },
+    {
+      "measure": "pga",
+      "source": 0.002,
+      "direct": 0.001,
+      "value": 0.002,
+      "ln_ratio": -0.6931471805599454,
+      "mmi": 1
+    },
+    {
+      "measure": "pga",
+      "source": 0.001,
+      "direct": 0.002,
+      "value": 0.002,
+      "ln_ratio": 0.6931471805599454,
+      "mmi": 1
+    },
+    {
+      "measure": "pga",
+      "source": 0.002,
+      "direct": 0.002,
+      "value": 0.002,
+      "ln_ratio": 0.0,
+      "mmi": 1
+    },
+    {
+      "measure": "pga",
+      "source": 0.2,
+      "direct": null,
+      "value": 0.2,
+      "ln_ratio": null,
+      "mmi": 3.7965964932791714
+    },
+    {
+      "measure": "pga",
+      "source": 0.2,
+      "direct": 2.0,
+      "value": 2.0,
+      "ln_ratio": 2.3025850929940455,
+      "mmi": 6.913810983956731
+    },
+    {
+      "measure": "pgv",
+      "source": null,
+      "direct": null,
+      "value": null,
+      "ln_ratio": null,
+      "mmi": null
+    },
+    {
+      "measure": "pgv",
+      "source": null,
+      "direct": 0,
+      "value": 0,
+      "ln_ratio": null,
+      "mmi": null
+    },
+    {
+      "measure": "pgv",
+      "source": 0.002,
+      "direct": 0.001,
+      "value": 0.002,
+      "ln_ratio": -0.6931471805599454,
+      "mmi": 2.7525140936260524
+    },
+    {
+      "measure": "pgv",
+      "source": 0.001,
+      "direct": 0.002,
+      "value": 0.002,
+      "ln_ratio": 0.6931471805599454,
+      "mmi": 2.7525140936260524
+    },
+    {
+      "measure": "pgv",
+      "source": 0.002,
+      "direct": 0.002,
+      "value": 0.002,
+      "ln_ratio": 0.0,
+      "mmi": 2.7525140936260524
+    },
+    {
+      "measure": "pgv",
+      "source": 0.2,
+      "direct": null,
+      "value": 0.2,
+      "ln_ratio": null,
+      "mmi": 7.0012547862981815
+    },
+    {
+      "measure": "pgv",
+      "source": 0.2,
+      "direct": 2.0,
+      "value": 2.0,
+      "ln_ratio": 2.3025850929940455,
+      "mmi": 10
+    }
+  ]
+}

@@ -16,6 +16,10 @@ use crate::{
 
 pub const BOUNDED_FULL_RESPONSE_IDENTITY: &str =
     "eew-core/bounded-rational-fir-full-response-correction/1";
+pub const BOUNDED_FULL_RESPONSE_COMPLETE_ANCHOR_IDENTITY: &str =
+    "eew-core/bounded-rational-fir-full-response-correction/2";
+pub const BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY: &str =
+    "eew-core/bounded-rational-fir-full-response-correction/3";
 pub const BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY: &str =
     "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+lfilter/1.18.0";
 pub const BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY: &str =
@@ -327,6 +331,26 @@ impl ResponseContext<'_> {
 pub(crate) fn design_bounded_full_response(
     request: BoundedResponseDesignRequest<'_>,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    design_bounded_full_response_scoped(request, false, false)
+}
+
+pub(crate) fn design_bounded_full_response_v2(
+    request: BoundedResponseDesignRequest<'_>,
+) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    design_bounded_full_response_scoped(request, true, false)
+}
+
+pub(crate) fn design_bounded_full_response_v3(
+    request: BoundedResponseDesignRequest<'_>,
+) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    design_bounded_full_response_scoped(request, true, true)
+}
+
+fn design_bounded_full_response_scoped(
+    request: BoundedResponseDesignRequest<'_>,
+    complete_anchor: bool,
+    compensated: bool,
+) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
     let BoundedResponseDesignRequest {
         config,
         sample_rate_hz,
@@ -338,7 +362,9 @@ pub(crate) fn design_bounded_full_response(
         normalization_factor,
         declared_correction_seconds,
     } = request;
-    if !matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6)) {
+    if !matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6))
+        && !(complete_anchor && zeros.len() == 2 && poles.len() == 5)
+    {
         return Err(
             BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
                 zero_count: zeros.len(),
@@ -348,78 +374,87 @@ pub(crate) fn design_bounded_full_response(
     }
     let analog_zeros = canonical_roots(zeros, ResponseRootKind::Zero)?;
     let analog_poles = canonical_roots(poles, ResponseRootKind::Pole)?;
-    let zero_pairs = pair_roots(&analog_zeros, ResponseRootKind::Zero)?;
-    let pole_pairs = pair_roots(&analog_poles, ResponseRootKind::Pole)?;
     let target_sections = fourth_order_target(config, sample_rate_hz)?;
-    let mut high_pass_zero_pairs = vec![
-        RootPair::repeated(Complex::new(1.0, 0.0)),
-        RootPair::repeated(Complex::new(1.0, 0.0)),
-    ];
-    let mut low_pass_zero_pairs = vec![
-        RootPair::repeated(Complex::new(-1.0, 0.0)),
-        RootPair::repeated(Complex::new(-1.0, 0.0)),
-    ];
-    let mut correction_pole_pairs = target_sections
-        .iter()
-        .map(|section| denominator_root_pair(*section))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut correction_zero_pairs = Vec::new();
-    for pair in pole_pairs {
-        correction_zero_pairs.push(map_pair_bilinear(pair, sample_rate_hz)?);
-    }
-    for pair in zero_pairs {
-        if pair.is_origin() {
-            high_pass_zero_pairs.pop().ok_or(
-                BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
-                    zero_count: zeros.len(),
-                    pole_count: poles.len(),
-                },
-            )?;
-        } else {
-            correction_pole_pairs.push(map_pair_bilinear(pair, sample_rate_hz)?);
+    let mut base_sections = if complete_anchor && analog_poles.len() == 5 {
+        odd_rational_base(
+            &analog_zeros,
+            &analog_poles,
+            &target_sections,
+            sample_rate_hz,
+        )?
+    } else {
+        let zero_pairs = pair_roots(&analog_zeros, ResponseRootKind::Zero)?;
+        let pole_pairs = pair_roots(&analog_poles, ResponseRootKind::Pole)?;
+        let mut high_pass_zero_pairs = vec![
+            RootPair::repeated(Complex::new(1.0, 0.0)),
+            RootPair::repeated(Complex::new(1.0, 0.0)),
+        ];
+        let mut low_pass_zero_pairs = vec![
+            RootPair::repeated(Complex::new(-1.0, 0.0)),
+            RootPair::repeated(Complex::new(-1.0, 0.0)),
+        ];
+        let mut correction_pole_pairs = target_sections
+            .iter()
+            .map(|section| denominator_root_pair(*section))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut correction_zero_pairs = Vec::new();
+        for pair in pole_pairs {
+            correction_zero_pairs.push(map_pair_bilinear(pair, sample_rate_hz)?);
         }
-    }
-    let degree_fill = poles.len().checked_sub(zeros.len()).ok_or(
-        BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
-            zero_count: zeros.len(),
-            pole_count: poles.len(),
-        },
-    )?;
-    if degree_fill % 2 != 0 {
-        return Err(
-            BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
-                zero_count: zeros.len(),
-                pole_count: poles.len(),
-            },
-        );
-    }
-    for _ in 0..degree_fill / 2 {
-        low_pass_zero_pairs.pop().ok_or(
+        for pair in zero_pairs {
+            if pair.is_origin() {
+                high_pass_zero_pairs.pop().ok_or(
+                    BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
+                        zero_count: zeros.len(),
+                        pole_count: poles.len(),
+                    },
+                )?;
+            } else {
+                correction_pole_pairs.push(map_pair_bilinear(pair, sample_rate_hz)?);
+            }
+        }
+        let degree_fill = poles.len().checked_sub(zeros.len()).ok_or(
             BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
                 zero_count: zeros.len(),
                 pole_count: poles.len(),
             },
         )?;
-    }
-    correction_zero_pairs.extend(high_pass_zero_pairs);
-    correction_zero_pairs.extend(low_pass_zero_pairs);
-    if correction_zero_pairs.len() != correction_pole_pairs.len() {
-        return Err(
-            BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
-                zero_count: zeros.len(),
-                pole_count: poles.len(),
-            },
-        );
-    }
-    if correction_pole_pairs.len() > FULL_RESPONSE_MAX_SOS {
-        return Err(
-            BoundedResponseCorrectionRejection::SectionCapacityExceeded {
-                observed: correction_pole_pairs.len(),
-                maximum: FULL_RESPONSE_MAX_SOS,
-            },
-        );
-    }
-    let mut base_sections = pair_into_sections(correction_zero_pairs, correction_pole_pairs)?;
+        if degree_fill % 2 != 0 {
+            return Err(
+                BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
+                    zero_count: zeros.len(),
+                    pole_count: poles.len(),
+                },
+            );
+        }
+        for _ in 0..degree_fill / 2 {
+            low_pass_zero_pairs.pop().ok_or(
+                BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
+                    zero_count: zeros.len(),
+                    pole_count: poles.len(),
+                },
+            )?;
+        }
+        correction_zero_pairs.extend(high_pass_zero_pairs);
+        correction_zero_pairs.extend(low_pass_zero_pairs);
+        if correction_zero_pairs.len() != correction_pole_pairs.len() {
+            return Err(
+                BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
+                    zero_count: zeros.len(),
+                    pole_count: poles.len(),
+                },
+            );
+        }
+        if correction_pole_pairs.len() > FULL_RESPONSE_MAX_SOS {
+            return Err(
+                BoundedResponseCorrectionRejection::SectionCapacityExceeded {
+                    observed: correction_pole_pairs.len(),
+                    maximum: FULL_RESPONSE_MAX_SOS,
+                },
+            );
+        }
+        pair_into_sections(correction_zero_pairs, correction_pole_pairs)?
+    };
     let digital = digital_chain_response_model(response, shaped_stage_number, sample_rate_hz)
         .map_err(|detail| BoundedResponseCorrectionRejection::DigitalChain { detail })?;
     let anchor_analog = analog_response(
@@ -461,7 +496,7 @@ pub(crate) fn design_bounded_full_response(
         base_sections: &base_sections,
         target_sections: &target_sections,
     };
-    let (gram, vector) = build_normal_system(&context)?;
+    let (gram, vector) = build_normal_system(&context, compensated)?;
     let mut selected = None;
     for tap_count in TAP_COUNTS {
         for ridge_exponent in RIDGE_EXPONENTS {
@@ -532,7 +567,13 @@ pub(crate) fn design_bounded_full_response(
         return Err(BoundedResponseCorrectionRejection::ArithmeticOverflow);
     }
     Ok(BoundedFullResponseCorrectionDesign {
-        identity: BOUNDED_FULL_RESPONSE_IDENTITY,
+        identity: if compensated {
+            BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY
+        } else if complete_anchor {
+            BOUNDED_FULL_RESPONSE_COMPLETE_ANCHOR_IDENTITY
+        } else {
+            BOUNDED_FULL_RESPONSE_IDENTITY
+        },
         reference_identity: BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY,
         target_identity: "digital-butterworth-highpass4+lowpass4/1",
         target_high_pass_order: FULL_RESPONSE_TARGET_HIGH_PASS_ORDER,
@@ -573,6 +614,113 @@ pub(crate) fn design_bounded_full_response(
             transient_guard_mass_fraction: guard_fraction,
         },
     })
+}
+
+/// Complete the proper target/inverse polynomial before pairing odd roots.
+/// A real sensor pole pairs with an uncancelled target zero; no dummy root,
+/// approximate cancellation, root reflection or changed target is introduced.
+fn odd_rational_base(
+    zeros: &[ResponseRoot],
+    poles: &[ResponseRoot],
+    target: &[SecondOrderSectionCoefficients],
+    sample_rate_hz: f64,
+) -> Result<Vec<SecondOrderSectionCoefficients>, BoundedResponseCorrectionRejection> {
+    pair_roots(zeros, ResponseRootKind::Zero)?;
+    let singleton = poles.iter().position(|root| root.imaginary == 0.0).ok_or(
+        BoundedResponseCorrectionRejection::NonConjugateRoots {
+            kind: ResponseRootKind::Pole,
+        },
+    )?;
+    let paired_poles = poles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, root)| (index != singleton).then_some(*root))
+        .collect::<Vec<_>>();
+    pair_roots(&paired_poles, ResponseRootKind::Pole)?;
+    let mut high_pass_zeros = vec![
+        ResponseRoot {
+            real: 1.0,
+            imaginary: 0.0
+        };
+        FULL_RESPONSE_TARGET_HIGH_PASS_ORDER
+    ];
+    let mut low_pass_zeros = vec![
+        ResponseRoot {
+            real: -1.0,
+            imaginary: 0.0
+        };
+        FULL_RESPONSE_TARGET_LOW_PASS_ORDER
+    ];
+    let mut numerator = poles
+        .iter()
+        .map(|root| {
+            bilinear_root(Complex::from(*root), sample_rate_hz).map(|mapped| ResponseRoot {
+                real: mapped.real,
+                imaginary: mapped.imaginary,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut denominator = Vec::new();
+    for section in target {
+        let pair = denominator_root_pair(*section)?;
+        for root in [pair.first, pair.second] {
+            denominator.push(ResponseRoot {
+                real: root.real,
+                imaginary: root.imaginary,
+            });
+        }
+    }
+    for zero in zeros {
+        if zero.real == 0.0 && zero.imaginary == 0.0 {
+            high_pass_zeros.pop().ok_or(
+                BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
+                    zero_count: zeros.len(),
+                    pole_count: poles.len(),
+                },
+            )?;
+        } else {
+            let mapped = bilinear_root(Complex::from(*zero), sample_rate_hz)?;
+            denominator.push(ResponseRoot {
+                real: mapped.real,
+                imaginary: mapped.imaginary,
+            });
+        }
+    }
+    let degree_fill = poles
+        .len()
+        .checked_sub(zeros.len())
+        .ok_or(BoundedResponseCorrectionRejection::ArithmeticOverflow)?;
+    for _ in 0..degree_fill {
+        low_pass_zeros.pop().ok_or(
+            BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
+                zero_count: zeros.len(),
+                pole_count: poles.len(),
+            },
+        )?;
+    }
+    numerator.extend(high_pass_zeros);
+    numerator.extend(low_pass_zeros);
+    if numerator.len() != denominator.len() || numerator.len() % 2 != 0 {
+        return Err(BoundedResponseCorrectionRejection::NonRealDerivedSection);
+    }
+    for roots in [&mut numerator, &mut denominator] {
+        roots.sort_by(|left, right| {
+            left.real
+                .total_cmp(&right.real)
+                .then_with(|| left.imaginary.total_cmp(&right.imaginary))
+        });
+    }
+    let zeros = pair_roots(&numerator, ResponseRootKind::Zero)?;
+    let poles = pair_roots(&denominator, ResponseRootKind::Pole)?;
+    if poles.len() > FULL_RESPONSE_MAX_SOS {
+        return Err(
+            BoundedResponseCorrectionRejection::SectionCapacityExceeded {
+                observed: poles.len(),
+                maximum: FULL_RESPONSE_MAX_SOS,
+            },
+        );
+    }
+    pair_into_sections(zeros, poles)
 }
 
 fn canonical_roots(
@@ -974,9 +1122,12 @@ fn frequency_at(low: f64, high: f64, point: usize, points: usize) -> f64 {
 
 fn build_normal_system(
     context: &ResponseContext<'_>,
+    compensated: bool,
 ) -> Result<(Vec<f64>, Vec<f64>), BoundedResponseCorrectionRejection> {
     let mut gram = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS * FULL_RESPONSE_MAX_TAPS];
     let mut vector = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS];
+    let mut gram_errors = vec![0.0_f64; gram.len()];
+    let mut vector_errors = vec![0.0_f64; vector.len()];
     for point in 0..FULL_RESPONSE_DESIGN_POINTS {
         let frequency_hz = frequency_at(
             context.passband_low_hz,
@@ -1002,26 +1153,55 @@ fn build_normal_system(
         for row in 0..FULL_RESPONSE_MAX_TAPS {
             let row_angle = omega * bounded_index_as_f64(row);
             let (row_sine, row_cosine) = row_angle.sin_cos();
-            vector[row] += q_conjugate_target
+            let term = q_conjugate_target
                 .multiply(Complex::new(row_cosine, row_sine))
                 .real;
+            if compensated {
+                compensated_add(&mut vector[row], &mut vector_errors[row], term);
+            } else {
+                vector[row] += term;
+            }
             for column in 0..FULL_RESPONSE_MAX_TAPS {
-                gram[row * FULL_RESPONSE_MAX_TAPS + column] += q_magnitude_squared
+                let index = row * FULL_RESPONSE_MAX_TAPS + column;
+                let term = q_magnitude_squared
                     * (omega * (bounded_index_as_f64(row) - bounded_index_as_f64(column))).cos();
+                if compensated {
+                    compensated_add(&mut gram[index], &mut gram_errors[index], term);
+                } else {
+                    gram[index] += term;
+                }
             }
         }
     }
     let divisor = 2.0 * bounded_index_as_f64(FULL_RESPONSE_DESIGN_POINTS);
-    for value in &mut gram {
+    for (value, error) in gram.iter_mut().zip(gram_errors) {
+        if compensated {
+            *value += error;
+        }
         *value /= divisor;
     }
-    for value in &mut vector {
+    for (value, error) in vector.iter_mut().zip(vector_errors) {
+        if compensated {
+            *value += error;
+        }
         *value /= divisor;
     }
     if gram.iter().chain(&vector).any(|value| !value.is_finite()) {
         return Err(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse);
     }
     Ok((gram, vector))
+}
+
+/// Neumaier accumulation; retain the rounding residual even when the new term
+/// has greater magnitude than the running sum. Used only by equalizer /3.
+fn compensated_add(sum: &mut f64, error: &mut f64, term: f64) {
+    let next = *sum + term;
+    *error += if sum.abs() >= term.abs() {
+        (*sum - next) + term
+    } else {
+        (term - next) + *sum
+    };
+    *sum = next;
 }
 
 fn solve_candidate(
@@ -1372,6 +1552,18 @@ fn combined_hash(sos: ContentHash, fir: ContentHash) -> ContentHash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compensated_accumulation_retains_small_terms_across_cancellation() {
+        for terms in [[1.0e16, 1.0, -1.0e16], [1.0, 1.0e16, -1.0e16]] {
+            let mut sum = 0.0;
+            let mut error = 0.0;
+            for term in terms {
+                compensated_add(&mut sum, &mut error, term);
+            }
+            assert_eq!(sum + error, 1.0);
+        }
+    }
 
     #[test]
     fn registered_linear_system_failures_are_typed() {

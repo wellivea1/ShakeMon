@@ -6,8 +6,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use eew_domain::{
-    ContentHash, EndpointId, ProviderId, ServerReceiptTimestamp, SourceIdentity,
-    TransportSessionId, UtcTimestamp,
+    ContentHash, EndpointId, MetadataEpochTimestamp, ProviderId, ServerReceiptTimestamp,
+    SourceIdentity, TransportSessionId, UtcTimestamp,
 };
 use quick_xml::{
     Reader,
@@ -37,6 +37,48 @@ const STATIONXML_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1";
 /// declared version.
 const SUPPORTED_STATIONXML_SCHEMA_VERSIONS: [&str; 2] = ["1.1", "1.2"];
 const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/2";
+const PROVIDER_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/3";
+const COUNT_UNIT_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/4";
+
+/// Versioned admission semantics; released v2 parsing remains available.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StationXmlAdmissionProfile {
+    #[default]
+    LegacyV2,
+    /// ASCII-compatible bytes, FDSN UTC for zone-free date-times, exact wide epochs.
+    ProviderV3,
+    /// Provider v3 conventions plus explicit count/COUNTS spelling normalization.
+    ProviderV4,
+}
+
+impl StationXmlAdmissionProfile {
+    #[must_use]
+    pub const fn parser_identity(self) -> &'static str {
+        match self {
+            Self::LegacyV2 => PARSER_IDENTITY,
+            Self::ProviderV3 => PROVIDER_PARSER_IDENTITY,
+            Self::ProviderV4 => COUNT_UNIT_PARSER_IDENTITY,
+        }
+    }
+    pub fn from_parser_identity(value: &str) -> Result<Self, StationXmlError> {
+        match value {
+            PARSER_IDENTITY => Ok(Self::LegacyV2),
+            PROVIDER_PARSER_IDENTITY => Ok(Self::ProviderV3),
+            COUNT_UNIT_PARSER_IDENTITY => Ok(Self::ProviderV4),
+            _ => Err(StationXmlError::InvalidMetadata {
+                field: "parser_identity",
+                reason: "unsupported StationXML admission identity",
+            }),
+        }
+    }
+}
+
+/// Observed conventions carried with new admission results; no bytes are rewritten.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct StationXmlAdmissionConventions {
+    pub ascii_declaration: bool,
+    pub timezone_free_utc_values: usize,
+}
 /// Stable schema for the project-owned response model retained after parsing.
 pub const ADMITTED_INSTRUMENT_RESPONSE_SCHEMA: &str = "eew.stationxml.instrument-response/1";
 const MAX_SOURCE_URL_BYTES: usize = 2048;
@@ -160,6 +202,12 @@ pub struct StationXmlSnapshotProvenance {
 }
 
 impl StationXmlSnapshotProvenance {
+    #[must_use]
+    pub fn with_admission_profile(mut self, profile: StationXmlAdmissionProfile) -> Self {
+        self.parser_identity = profile.parser_identity();
+        self
+    }
+
     pub fn new(
         provider: ProviderId,
         endpoint: EndpointId,
@@ -559,8 +607,8 @@ impl AdmittedInstrumentResponse {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AdmittedChannelEpoch {
     source: SourceIdentity,
-    start_utc: UtcTimestamp,
-    end_utc: Option<UtcTimestamp>,
+    start_utc: MetadataEpochTimestamp,
+    end_utc: Option<MetadataEpochTimestamp>,
     snapshot_sha256: ContentHash,
     epoch_sha256: ContentHash,
     response_sha256: Option<ContentHash>,
@@ -591,12 +639,12 @@ impl AdmittedChannelEpoch {
     }
 
     #[must_use]
-    pub const fn start_utc(&self) -> UtcTimestamp {
+    pub const fn start_utc(&self) -> MetadataEpochTimestamp {
         self.start_utc
     }
 
     #[must_use]
-    pub const fn end_utc(&self) -> Option<UtcTimestamp> {
+    pub const fn end_utc(&self) -> Option<MetadataEpochTimestamp> {
         self.end_utc
     }
 
@@ -754,12 +802,17 @@ pub struct AdmittedStationXmlSnapshot {
     document_source: String,
     document_sender: Option<String>,
     document_created_utc: UtcTimestamp,
+    admission_conventions: Option<StationXmlAdmissionConventions>,
     counts: StationXmlCounts,
     catalog: ChannelEpochCatalog,
     excluded_channels: Vec<ExcludedChannel>,
 }
 
 impl AdmittedStationXmlSnapshot {
+    #[must_use]
+    pub const fn admission_conventions(&self) -> Option<StationXmlAdmissionConventions> {
+        self.admission_conventions
+    }
     #[must_use]
     pub fn raw_document(&self) -> &[u8] {
         &self.raw_document
@@ -825,6 +878,7 @@ struct Preflight {
     counts: StationXmlCounts,
     /// The schema version the document actually declared.
     schema_version: &'static str,
+    conventions: StationXmlAdmissionConventions,
 }
 
 #[derive(Debug)]
@@ -891,7 +945,8 @@ pub fn admit_stationxml(
     provenance: StationXmlSnapshotProvenance,
     limits: StationXmlLimits,
 ) -> Result<AdmittedStationXmlSnapshot, StationXmlError> {
-    let preflight = preflight_document(document, limits)?;
+    let profile = StationXmlAdmissionProfile::from_parser_identity(provenance.parser_identity())?;
+    let preflight = preflight_document(document, limits, profile)?;
     let inventory = guarded_decode(|| Fdsn::read_from_bytes(document))?;
     crosscheck_counts(&inventory, preflight.counts)?;
     build_snapshot(
@@ -900,12 +955,15 @@ pub fn admit_stationxml(
         inventory,
         preflight.counts,
         preflight.schema_version,
+        profile,
+        preflight.conventions,
     )
 }
 
 fn preflight_document(
     document: &[u8],
     limits: StationXmlLimits,
+    profile: StationXmlAdmissionProfile,
 ) -> Result<Preflight, StationXmlError> {
     if document.is_empty() {
         return Err(StationXmlError::Empty);
@@ -944,6 +1002,7 @@ fn preflight_document(
     let mut declaration_seen = false;
     let mut timestamp = None::<TimestampCapture>;
     let mut root_children = RootChildSequence::default();
+    let mut conventions = StationXmlAdmissionConventions::default();
 
     loop {
         let event = reader.read_event_into(&mut buffer).map_err(|error| {
@@ -974,7 +1033,8 @@ fn preflight_document(
                 if depth > config.max_depth {
                     return Err(limit_error("nesting depth", depth, config.max_depth));
                 }
-                validate_timestamp_attributes(&start, &reader)?;
+                conventions.timezone_free_utc_values +=
+                    validate_timestamp_attributes(&start, &reader, profile)?;
                 if let Some(field) = timestamp_element(start.name().as_ref()) {
                     if timestamp.is_some() {
                         return Err(invalid_xml("timestamp elements cannot be nested"));
@@ -1010,7 +1070,8 @@ fn preflight_document(
                         config.max_depth,
                     ));
                 }
-                validate_timestamp_attributes(&start, &reader)?;
+                conventions.timezone_free_utc_values +=
+                    validate_timestamp_attributes(&start, &reader, profile)?;
                 if let Some(field) = timestamp_element(start.name().as_ref()) {
                     return Err(StationXmlError::InvalidTimestamp { field });
                 }
@@ -1020,7 +1081,9 @@ fn preflight_document(
                     return Err(invalid_xml("closing element appears outside the root"));
                 }
                 if let Some(capture) = timestamp.take_if(|capture| capture.depth == depth) {
-                    validate_explicit_timestamp(capture.field, capture.value.trim())?;
+                    conventions.timezone_free_utc_values += usize::from(
+                        validate_explicit_timestamp(capture.field, capture.value.trim(), profile)?,
+                    );
                 }
                 depth -= 1;
                 if depth == 0 {
@@ -1097,7 +1160,14 @@ fn preflight_document(
                 }
                 if let Some(encoding) = declaration.encoding() {
                     let encoding = encoding.map_err(|error| invalid_xml(error.to_string()))?;
-                    if !encoding.as_ref().eq_ignore_ascii_case(b"utf-8") {
+                    let ascii = encoding.as_ref().eq_ignore_ascii_case(b"ascii")
+                        || encoding.as_ref().eq_ignore_ascii_case(b"us-ascii");
+                    if profile != StationXmlAdmissionProfile::LegacyV2
+                        && ascii
+                        && document.is_ascii()
+                    {
+                        conventions.ascii_declaration = true;
+                    } else if !encoding.as_ref().eq_ignore_ascii_case(b"utf-8") {
                         return Err(StationXmlError::ProhibitedConstruct {
                             construct: "non-UTF-8 XML encoding",
                         });
@@ -1134,6 +1204,7 @@ fn preflight_document(
     Ok(Preflight {
         counts,
         schema_version,
+        conventions,
     })
 }
 
@@ -1295,7 +1366,9 @@ fn validate_attributes(
 fn validate_timestamp_attributes(
     element: &BytesStart<'_>,
     reader: &Reader<&[u8]>,
-) -> Result<(), StationXmlError> {
+    profile: StationXmlAdmissionProfile,
+) -> Result<usize, StationXmlError> {
+    let mut timezone_free = 0;
     for attribute in element.attributes() {
         let attribute = attribute.map_err(|error| invalid_xml(error.to_string()))?;
         let field = match attribute.key.as_ref() {
@@ -1307,10 +1380,10 @@ fn validate_timestamp_attributes(
             let value = attribute
                 .decoded_and_normalized_value(quick_xml::XmlVersion::Explicit1_0, reader.decoder())
                 .map_err(|_| StationXmlError::InvalidTimestamp { field })?;
-            validate_explicit_timestamp(field, &value)?;
+            timezone_free += usize::from(validate_explicit_timestamp(field, &value, profile)?);
         }
     }
-    Ok(())
+    Ok(timezone_free)
 }
 
 const fn timestamp_element(name: &[u8]) -> Option<&'static str> {
@@ -1341,11 +1414,29 @@ fn append_timestamp_text(
     Ok(())
 }
 
-fn validate_explicit_timestamp(field: &'static str, value: &str) -> Result<(), StationXmlError> {
-    if value.is_empty() || OffsetDateTime::parse(value, &Rfc3339).is_err() {
-        return Err(StationXmlError::InvalidTimestamp { field });
+fn validate_explicit_timestamp(
+    field: &'static str,
+    value: &str,
+    profile: StationXmlAdmissionProfile,
+) -> Result<bool, StationXmlError> {
+    if profile != StationXmlAdmissionProfile::LegacyV2 {
+        // No precision truncation or ambiguous leap-second folding.
+        if value.as_bytes().get(17..19) == Some(b"60")
+            || (value.as_bytes().get(19) == Some(&b'.')
+                && value[20..].bytes().take_while(u8::is_ascii_digit).count() > 9)
+        {
+            return Err(StationXmlError::InvalidTimestamp { field });
+        }
     }
-    Ok(())
+    if OffsetDateTime::parse(value, &Rfc3339).is_ok() {
+        return Ok(false);
+    }
+    if profile != StationXmlAdmissionProfile::LegacyV2
+        && OffsetDateTime::parse(&format!("{value}Z"), &Rfc3339).is_ok()
+    {
+        return Ok(true);
+    }
+    Err(StationXmlError::InvalidTimestamp { field })
 }
 
 fn validate_general_reference(
@@ -1533,6 +1624,8 @@ fn build_snapshot(
     inventory: Inventory,
     counts: StationXmlCounts,
     schema_version: &'static str,
+    profile: StationXmlAdmissionProfile,
+    conventions: StationXmlAdmissionConventions,
 ) -> Result<AdmittedStationXmlSnapshot, StationXmlError> {
     validate_document_label("Source", &inventory.source)?;
     if let Some(sender) = &inventory.sender {
@@ -1548,16 +1641,20 @@ fn build_snapshot(
     for network in &inventory.networks {
         validate_code("network code", &network.code, 1, 8)?;
         let network_start =
-            optional_decoded_timestamp(network.start_date.as_ref(), "network startDate")?;
-        let network_end = optional_decoded_timestamp(network.end_date.as_ref(), "network endDate")?;
+            optional_decoded_timestamp(network.start_date.as_ref(), "network startDate", profile)?;
+        let network_end =
+            optional_decoded_timestamp(network.end_date.as_ref(), "network endDate", profile)?;
         validate_interval(network_start, network_end, "network epoch")?;
         for station in &network.stations {
             validate_code("station code", &station.code, 1, 8)?;
             validate_station_coordinates(station)?;
-            let station_start =
-                optional_decoded_timestamp(station.start_date.as_ref(), "station startDate")?;
+            let station_start = optional_decoded_timestamp(
+                station.start_date.as_ref(),
+                "station startDate",
+                profile,
+            )?;
             let station_end =
-                optional_decoded_timestamp(station.end_date.as_ref(), "station endDate")?;
+                optional_decoded_timestamp(station.end_date.as_ref(), "station endDate", profile)?;
             validate_interval(station_start, station_end, "station epoch")?;
             validate_containment(
                 station_start,
@@ -1589,6 +1686,7 @@ fn build_snapshot(
                         network_end,
                     },
                     raw_sha256,
+                    profile,
                 )?);
             }
         }
@@ -1611,6 +1709,8 @@ fn build_snapshot(
         document_source: inventory.source,
         document_sender: inventory.sender,
         document_created_utc: created,
+        admission_conventions: (profile != StationXmlAdmissionProfile::LegacyV2)
+            .then_some(conventions),
         counts,
         catalog: ChannelEpochCatalog { epochs },
         excluded_channels: excluded,
@@ -1636,61 +1736,71 @@ fn required_document_timestamp(
     value: Option<&chrono::DateTime<chrono::Utc>>,
     field: &'static str,
 ) -> Result<UtcTimestamp, StationXmlError> {
-    let decoded = required_decoded_timestamp(value, field)?;
-    UtcTimestamp::from_unix_nanos(decoded.unix_nanos()).map_err(|_| {
-        StationXmlError::InvalidMetadata {
-            field,
-            reason: "document timestamp is outside the supported 1970 through 2100 UTC range",
-        }
+    let decoded = required_decoded_timestamp(value, field, StationXmlAdmissionProfile::LegacyV2)?;
+    UtcTimestamp::from_unix_nanos(
+        decoded
+            .legacy_utc()
+            .map_err(|_| StationXmlError::InvalidTimestamp { field })?
+            .unix_nanos(),
+    )
+    .map_err(|_| StationXmlError::InvalidMetadata {
+        field,
+        reason: "document timestamp is outside the supported 1970 through 2100 UTC range",
     })
 }
 
 fn required_decoded_timestamp(
     value: Option<&DateTime<Utc>>,
     field: &'static str,
-) -> Result<UtcTimestamp, StationXmlError> {
+    profile: StationXmlAdmissionProfile,
+) -> Result<MetadataEpochTimestamp, StationXmlError> {
     let value = value.ok_or(StationXmlError::InvalidMetadata {
         field,
         reason: "required timestamp is missing",
     })?;
-    decoded_timestamp(value, field)
+    decoded_timestamp(value, field, profile)
 }
 
 fn optional_decoded_timestamp(
     value: Option<&DateTime<Utc>>,
     field: &'static str,
-) -> Result<Option<UtcTimestamp>, StationXmlError> {
+    profile: StationXmlAdmissionProfile,
+) -> Result<Option<MetadataEpochTimestamp>, StationXmlError> {
     value
-        .map(|value| decoded_timestamp(value, field))
+        .map(|value| decoded_timestamp(value, field, profile))
         .transpose()
 }
 
 fn decoded_timestamp(
     value: &DateTime<Utc>,
     field: &'static str,
-) -> Result<UtcTimestamp, StationXmlError> {
-    let nanos = value
-        .timestamp_nanos_opt()
-        .ok_or(StationXmlError::InvalidMetadata {
-            field,
-            reason: "timestamp cannot be represented as Unix nanoseconds",
-        })?;
-    // Instrument history predates the Unix epoch, so metadata epochs use the
-    // wider validated range. Waveform sample times keep the modern bound.
-    UtcTimestamp::from_metadata_epoch_unix_nanos(nanos).map_err(|_| {
+    profile: StationXmlAdmissionProfile,
+) -> Result<MetadataEpochTimestamp, StationXmlError> {
+    let nanos =
+        i128::from(value.timestamp()) * 1_000_000_000 + i128::from(value.timestamp_subsec_nanos());
+    let timestamp = MetadataEpochTimestamp::from_unix_nanos(nanos).map_err(|_| {
         StationXmlError::InvalidMetadata {
             field,
-            reason: "timestamp is outside the supported 1900 through 2100 UTC range",
+            reason: "metadata timestamp is outside 1900 through 9999 UTC",
         }
-    })
+    })?;
+    if profile == StationXmlAdmissionProfile::LegacyV2 {
+        timestamp
+            .legacy_utc()
+            .map_err(|_| StationXmlError::InvalidMetadata {
+                field,
+                reason: "timestamp is outside the supported 1900 through 2100 UTC range",
+            })?;
+    }
+    Ok(timestamp)
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ParentEpochBounds {
-    station_start: Option<UtcTimestamp>,
-    station_end: Option<UtcTimestamp>,
-    network_start: Option<UtcTimestamp>,
-    network_end: Option<UtcTimestamp>,
+    station_start: Option<MetadataEpochTimestamp>,
+    station_end: Option<MetadataEpochTimestamp>,
+    network_start: Option<MetadataEpochTimestamp>,
+    network_end: Option<MetadataEpochTimestamp>,
 }
 
 fn build_channel_epoch(
@@ -1699,12 +1809,15 @@ fn build_channel_epoch(
     channel: &Channel,
     parent: ParentEpochBounds,
     snapshot_sha256: ContentHash,
+    profile: StationXmlAdmissionProfile,
 ) -> Result<AdmittedChannelEpoch, StationXmlError> {
     validate_code("channel code", &channel.code, 3, 3)?;
     validate_code("location code", &channel.location_code, 0, 8)?;
     validate_channel_coordinates(channel)?;
-    let start_utc = required_decoded_timestamp(channel.start_date.as_ref(), "channel startDate")?;
-    let end_utc = optional_decoded_timestamp(channel.end_date.as_ref(), "channel endDate")?;
+    let start_utc =
+        required_decoded_timestamp(channel.start_date.as_ref(), "channel startDate", profile)?;
+    let end_utc =
+        optional_decoded_timestamp(channel.end_date.as_ref(), "channel endDate", profile)?;
     validate_interval(Some(start_utc), end_utc, "channel epoch")?;
     validate_containment(
         Some(start_utc),
@@ -1738,8 +1851,8 @@ fn build_channel_epoch(
             field: "channel source identity",
             reason: "could not construct a canonical FDSN source identifier",
         })?;
-    let response = analyze_response(channel.response.as_ref(), snapshot_sha256)?;
-    let epoch_sha256 = epoch_hash(snapshot_sha256, &source, start_utc, end_utc);
+    let response = analyze_response(channel.response.as_ref(), snapshot_sha256, profile)?;
+    let epoch_sha256 = epoch_hash(snapshot_sha256, &source, start_utc, end_utc, profile)?;
 
     Ok(AdmittedChannelEpoch {
         source,
@@ -1908,8 +2021,8 @@ fn validate_range(
 }
 
 fn validate_interval(
-    start: Option<UtcTimestamp>,
-    end: Option<UtcTimestamp>,
+    start: Option<MetadataEpochTimestamp>,
+    end: Option<MetadataEpochTimestamp>,
     field: &'static str,
 ) -> Result<(), StationXmlError> {
     if let (Some(start), Some(end)) = (start, end)
@@ -1924,10 +2037,10 @@ fn validate_interval(
 }
 
 fn validate_containment(
-    child_start: Option<UtcTimestamp>,
-    child_end: Option<UtcTimestamp>,
-    parent_start: Option<UtcTimestamp>,
-    parent_end: Option<UtcTimestamp>,
+    child_start: Option<MetadataEpochTimestamp>,
+    child_end: Option<MetadataEpochTimestamp>,
+    parent_start: Option<MetadataEpochTimestamp>,
+    parent_end: Option<MetadataEpochTimestamp>,
     field: &'static str,
 ) -> Result<(), StationXmlError> {
     if let (Some(child), Some(parent)) = (child_start, parent_start)
@@ -1981,6 +2094,7 @@ struct ResponseSummary {
 fn analyze_response(
     response: Option<&Response>,
     snapshot_sha256: ContentHash,
+    profile: StationXmlAdmissionProfile,
 ) -> Result<ResponseSummary, StationXmlError> {
     let Some(response) = response else {
         return Ok(ResponseSummary {
@@ -2002,18 +2116,18 @@ fn analyze_response(
         })?;
     let decoded_response_sha256 = content_hash(&serialized);
     let instrument_response =
-        retain_instrument_response(response, snapshot_sha256, decoded_response_sha256)?;
+        retain_instrument_response(response, snapshot_sha256, decoded_response_sha256, profile)?;
     let mut issues = BTreeSet::new();
     let sensitivity = response.instrument_sensitivity.as_ref();
     if sensitivity.is_none() {
         issues.insert(StationXmlSupportIssue::MissingSensitivity);
     }
     let input_units = sensitivity
-        .map(|value| normalized_unit(&value.input_units, "sensitivity input units"))
+        .map(|value| normalized_unit(&value.input_units, "sensitivity input units", profile))
         .transpose()?
         .flatten();
     let output_units = sensitivity
-        .map(|value| normalized_unit(&value.output_units, "sensitivity output units"))
+        .map(|value| normalized_unit(&value.output_units, "sensitivity output units", profile))
         .transpose()?
         .flatten();
     if sensitivity.is_some()
@@ -2034,8 +2148,8 @@ fn analyze_response(
     for stage in stages {
         match stage.resolved_units() {
             Some((input, output)) => {
-                let input = normalized_unit(input, "response-stage input units")?;
-                let output = normalized_unit(output, "response-stage output units")?;
+                let input = normalized_unit(input, "response-stage input units", profile)?;
+                let output = normalized_unit(output, "response-stage output units", profile)?;
                 if input.is_none() || output.is_none() {
                     issues.insert(StationXmlSupportIssue::MissingStageUnits);
                     stage_units.push(None);
@@ -2107,6 +2221,7 @@ fn retain_instrument_response(
     response: &Response,
     snapshot_sha256: ContentHash,
     decoded_response_sha256: ContentHash,
+    profile: StationXmlAdmissionProfile,
 ) -> Result<AdmittedInstrumentResponse, StationXmlError> {
     let sensitivity = response
         .instrument_sensitivity
@@ -2115,8 +2230,16 @@ fn retain_instrument_response(
             Ok(AdmittedInstrumentSensitivity {
                 value: value.value,
                 frequency_hz: value.frequency,
-                input_units: normalized_unit(&value.input_units, "sensitivity input units")?,
-                output_units: normalized_unit(&value.output_units, "sensitivity output units")?,
+                input_units: normalized_unit(
+                    &value.input_units,
+                    "sensitivity input units",
+                    profile,
+                )?,
+                output_units: normalized_unit(
+                    &value.output_units,
+                    "sensitivity output units",
+                    profile,
+                )?,
             })
         })
         .transpose()?;
@@ -2124,17 +2247,18 @@ fn retain_instrument_response(
     source_stages.sort_by_key(|stage| stage.number);
     let stages = source_stages
         .into_iter()
-        .map(retain_response_stage)
+        .map(|stage| retain_response_stage(stage, profile))
         .collect::<Result<Vec<_>, _>>()?;
     let retained_model_sha256 = retained_response_model_hash(
         snapshot_sha256,
         decoded_response_sha256,
         &sensitivity,
         &stages,
+        profile.parser_identity(),
     )?;
     Ok(AdmittedInstrumentResponse {
         schema_version: ADMITTED_INSTRUMENT_RESPONSE_SCHEMA,
-        parser_identity: PARSER_IDENTITY,
+        parser_identity: profile.parser_identity(),
         snapshot_sha256,
         decoded_response_sha256,
         retained_model_sha256,
@@ -2152,15 +2276,18 @@ fn transforms_signal(stage: &ResponseStage) -> bool {
     stage.poles_zeros.is_some() || stage.coefficients.is_some() || stage.fir.is_some()
 }
 
-fn retain_response_stage(stage: &ResponseStage) -> Result<AdmittedResponseStage, StationXmlError> {
+fn retain_response_stage(
+    stage: &ResponseStage,
+    profile: StationXmlAdmissionProfile,
+) -> Result<AdmittedResponseStage, StationXmlError> {
     let serialized = serde_json::to_vec(stage).map_err(|_| StationXmlError::InvalidMetadata {
         field: "response stage",
         reason: "validated response stage could not be deterministically serialized",
     })?;
     let (input_units, output_units) = if let Some((input, output)) = stage.resolved_units() {
         (
-            normalized_unit(input, "response-stage input units")?,
-            normalized_unit(output, "response-stage output units")?,
+            normalized_unit(input, "response-stage input units", profile)?,
+            normalized_unit(output, "response-stage output units", profile)?,
         )
     } else {
         (None, None)
@@ -2263,6 +2390,7 @@ fn retained_response_model_hash(
     decoded_response_sha256: ContentHash,
     sensitivity: &Option<AdmittedInstrumentSensitivity>,
     stages: &[AdmittedResponseStage],
+    parser_identity: &'static str,
 ) -> Result<ContentHash, StationXmlError> {
     #[derive(Serialize)]
     struct HashMaterial<'a> {
@@ -2280,7 +2408,7 @@ fn retained_response_model_hash(
         Sha256Writer(&mut hasher),
         &HashMaterial {
             schema_version: ADMITTED_INSTRUMENT_RESPONSE_SCHEMA,
-            parser_identity: PARSER_IDENTITY,
+            parser_identity,
             snapshot_sha256,
             decoded_response_sha256,
             sensitivity,
@@ -2429,7 +2557,11 @@ fn validate_response_stage(stage: &ResponseStage) -> Result<(), StationXmlError>
     Ok(())
 }
 
-fn normalized_unit(units: &Units, field: &'static str) -> Result<Option<String>, StationXmlError> {
+fn normalized_unit(
+    units: &Units,
+    field: &'static str,
+    profile: StationXmlAdmissionProfile,
+) -> Result<Option<String>, StationXmlError> {
     if units.name.is_empty() {
         return Ok(None);
     }
@@ -2442,7 +2574,15 @@ fn normalized_unit(units: &Units, field: &'static str) -> Result<Option<String>,
             reason: "unit name must be bounded trimmed printable ASCII",
         });
     }
-    Ok(Some(units.name.to_ascii_uppercase()))
+    // FDSN recommends singular `count` for digital counts. Existing profiles
+    // retain their original uppercase spelling and calibration verdicts. The
+    // new identity maps only the explicitly declared singular spelling to our
+    // existing canonical COUNTS unit; no missing or scaled unit is inferred.
+    let mut unit = units.name.to_ascii_uppercase();
+    if profile == StationXmlAdmissionProfile::ProviderV4 && unit == "COUNT" {
+        unit = "COUNTS".to_owned();
+    }
+    Ok(Some(unit))
 }
 
 fn content_hash(bytes: &[u8]) -> ContentHash {
@@ -2453,22 +2593,46 @@ fn content_hash(bytes: &[u8]) -> ContentHash {
 fn epoch_hash(
     snapshot: ContentHash,
     source: &SourceIdentity,
-    start: UtcTimestamp,
-    end: Option<UtcTimestamp>,
-) -> ContentHash {
+    start: MetadataEpochTimestamp,
+    end: Option<MetadataEpochTimestamp>,
+    profile: StationXmlAdmissionProfile,
+) -> Result<ContentHash, StationXmlError> {
     let mut hasher = Sha256::new();
-    hasher.update(b"stationxml-channel-epoch-v1\0");
+    hasher.update(match profile {
+        StationXmlAdmissionProfile::LegacyV2 => b"stationxml-channel-epoch-v1\0",
+        StationXmlAdmissionProfile::ProviderV3 => b"stationxml-channel-epoch-v2\0",
+        StationXmlAdmissionProfile::ProviderV4 => b"stationxml-channel-epoch-v3\0",
+    });
     hasher.update(snapshot.as_bytes());
     hasher.update(source.canonical().as_bytes());
     hasher.update([0]);
-    hasher.update(start.unix_nanos().to_be_bytes());
+    hash_epoch_time(&mut hasher, start, profile)?;
     if let Some(end) = end {
         hasher.update([1]);
-        hasher.update(end.unix_nanos().to_be_bytes());
+        hash_epoch_time(&mut hasher, end, profile)?;
     } else {
         hasher.update([0]);
     }
-    ContentHash::from_bytes(hasher.finalize().into())
+    Ok(ContentHash::from_bytes(hasher.finalize().into()))
+}
+
+fn hash_epoch_time(
+    hasher: &mut Sha256,
+    value: MetadataEpochTimestamp,
+    profile: StationXmlAdmissionProfile,
+) -> Result<(), StationXmlError> {
+    if profile == StationXmlAdmissionProfile::LegacyV2 {
+        let legacy = value
+            .legacy_utc()
+            .map_err(|_| StationXmlError::InvalidMetadata {
+                field: "epoch hash",
+                reason: "legacy epoch is outside its supported range",
+            })?;
+        hasher.update(legacy.unix_nanos().to_be_bytes());
+    } else {
+        hasher.update(value.unix_nanos().to_be_bytes());
+    }
+    Ok(())
 }
 
 fn validate_source_url(value: &str) -> Result<(), StationXmlError> {
@@ -2612,6 +2776,109 @@ mod tests {
             CalibrationSupport::Unsupported(issues)
                 if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_v4_normalizes_declared_count_units_without_reinterpreting_old_profiles()
+    -> Result<(), Box<dyn Error>> {
+        let response = GAIN_ONLY_MIDDLE_STAGE_RESPONSE.replace(
+            "<OutputUnits><Name>COUNTS</Name></OutputUnits>\n      <CfTransferFunctionType>",
+            "<OutputUnits><Name>count</Name></OutputUnits>\n      <CfTransferFunctionType>",
+        );
+        let bytes = document(&channel("2024-01-01T00:00:00Z", None, &response));
+        let metadata_provenance = provenance()?;
+        let read = |profile| {
+            admit_stationxml(
+                &bytes,
+                metadata_provenance.clone().with_admission_profile(profile),
+                StationXmlLimits::default(),
+            )
+        };
+        let current = read(StationXmlAdmissionProfile::ProviderV4)?;
+        assert_eq!(current.raw_document(), bytes);
+        assert_eq!(current.raw_sha256(), content_hash(&bytes));
+        let epoch = &current.catalog().epochs()[0];
+        assert_eq!(
+            epoch.calibration_support(),
+            &CalibrationSupport::CompleteResponse
+        );
+        let model = epoch.instrument_response().ok_or("missing model")?;
+        assert_eq!(model.parser_identity(), COUNT_UNIT_PARSER_IDENTITY);
+        assert_eq!(model.stages()[2].output_units(), Some("COUNTS"));
+        for profile in [
+            StationXmlAdmissionProfile::LegacyV2,
+            StationXmlAdmissionProfile::ProviderV3,
+        ] {
+            let old = read(profile)?;
+            let old_epoch = &old.catalog().epochs()[0];
+            assert!(
+                matches!(old_epoch.calibration_support(), CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch))
+            );
+            let old_model = old_epoch.instrument_response().ok_or("missing old model")?;
+            assert_eq!(old_model.stages()[2].output_units(), Some("COUNT"));
+            assert_eq!(
+                old_model.decoded_response_sha256(),
+                model.decoded_response_sha256()
+            );
+            assert_ne!(
+                old_model.retained_model_sha256(),
+                model.retained_model_sha256()
+            );
+            assert_ne!(old_epoch.epoch_sha256(), epoch.epoch_sha256());
+            assert_eq!(old.raw_sha256(), current.raw_sha256());
+            assert_eq!(
+                StationXmlAdmissionProfile::from_parser_identity(profile.parser_identity())?,
+                profile
+            );
+        }
+        assert_eq!(
+            StationXmlAdmissionProfile::from_parser_identity(model.parser_identity())?,
+            StationXmlAdmissionProfile::ProviderV4
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_v4_count_alias_does_not_infer_missing_scaled_or_different_units()
+    -> Result<(), Box<dyn Error>> {
+        let metadata_provenance = provenance()?;
+        let read = |response: &str| {
+            admit_stationxml(
+                &document(&channel("2024-01-01T00:00:00Z", None, response)),
+                metadata_provenance
+                    .clone()
+                    .with_admission_profile(StationXmlAdmissionProfile::ProviderV4),
+                StationXmlLimits::default(),
+            )
+        };
+        for unit in ["count", "Count", "COUNT", "counts", "COUNTS"] {
+            let snapshot = read(&GAIN_ONLY_MIDDLE_STAGE_RESPONSE.replace("COUNTS", unit))?;
+            let epoch = &snapshot.catalog().epochs()[0];
+            assert_eq!(epoch.output_units(), Some("COUNTS"));
+            assert_eq!(
+                epoch.calibration_support(),
+                &CalibrationSupport::CompleteResponse
+            );
+        }
+        for unit in ["", "MCOUNT", "COUNT/S", "COUNTS/S", "COUNTER", "V"] {
+            let snapshot = read(&GAIN_ONLY_MIDDLE_STAGE_RESPONSE.replace("COUNTS", unit))?;
+            assert!(
+                matches!(snapshot.catalog().epochs()[0].calibration_support(), CalibrationSupport::Unsupported(issues)
+                if issues.contains(&StationXmlSupportIssue::OutputUnitsAreNotCounts))
+            );
+        }
+        let mismatched = GAIN_ONLY_MIDDLE_STAGE_RESPONSE
+            .replace(
+                "<Coefficients>\n      <InputUnits><Name>V</Name></InputUnits>",
+                "<Coefficients>\n      <InputUnits><Name>PA</Name></InputUnits>",
+            )
+            .replace("COUNTS", "count");
+        assert!(
+            matches!(read(&mismatched)?.catalog().epochs()[0].calibration_support(), CalibrationSupport::Unsupported(issues)
+            if issues.contains(&StationXmlSupportIssue::ResponseUnitChainMismatch))
+        );
         Ok(())
     }
 
@@ -2764,6 +3031,112 @@ mod tests {
             epoch.calibration_support(),
             &CalibrationSupport::SensitivityOnly
         );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_profile_preserves_ascii_bytes_utc_convention_and_wide_epoch_bounds()
+    -> Result<(), Box<dyn Error>> {
+        let text = String::from_utf8(document(&channel(
+            "2024-01-01T00:00:00Z",
+            Some("2500-12-31T23:59:59Z"),
+            SENSITIVITY,
+        )))?
+        .replace("encoding=\"UTF-8\"", "encoding=\"ASCII\"")
+        .replace("00:00:00Z", "00:00:00")
+        .replace("23:59:59Z", "23:59:59");
+        assert!(admit(text.as_bytes()).is_err());
+        let snapshot = admit_stationxml(
+            text.as_bytes(),
+            provenance()?.with_admission_profile(StationXmlAdmissionProfile::ProviderV3),
+            StationXmlLimits::default(),
+        )?;
+        assert_eq!(snapshot.raw_document(), text.as_bytes());
+        assert_eq!(snapshot.raw_sha256(), content_hash(text.as_bytes()));
+        let conventions = snapshot
+            .admission_conventions()
+            .ok_or("missing conventions")?;
+        assert!(conventions.ascii_declaration);
+        assert_eq!(conventions.timezone_free_utc_values, 5);
+        let epoch = &snapshot.catalog().epochs()[0];
+        assert_eq!(epoch.start_utc().unix_nanos(), 1_704_067_200_000_000_000);
+        assert_eq!(
+            epoch.end_utc().ok_or("missing declared end")?.unix_nanos(),
+            16_756_761_599_000_000_000
+        );
+        assert_eq!(
+            epoch
+                .instrument_response()
+                .ok_or("missing response")?
+                .parser_identity(),
+            PROVIDER_PARSER_IDENTITY
+        );
+        assert_eq!(
+            serde_json::to_value(epoch)?["end_utc"],
+            "16756761599000000000"
+        );
+        for invalid in [
+            text.replace("fixture-authority", "non-ASCII-\u{e9}"),
+            text.replace("encoding=\"ASCII\"", "encoding=\"ISO-8859-1\""),
+            text.replace("2024-01-01T00:00:00", "2024-01-01T00:00:00.1234567891"),
+            text.replace("2024-01-01T00:00:00", "2024-01-01T00:00:60"),
+            text.replace("2500-12-31T23:59:59", "2023-12-31T23:59:59"),
+            text.replace("2500-12-31T23:59:59", "10000-12-31T23:59:59"),
+        ] {
+            assert!(
+                admit_stationxml(
+                    invalid.as_bytes(),
+                    provenance()?.with_admission_profile(StationXmlAdmissionProfile::ProviderV3),
+                    StationXmlLimits::default()
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn provider_profile_checks_parent_containment_overlap_and_exact_future_boundaries()
+    -> Result<(), Box<dyn Error>> {
+        let first = channel(
+            "2024-01-01T00:00:00Z",
+            Some("2500-01-01T00:00:00Z"),
+            SENSITIVITY,
+        );
+        let second = channel(
+            "2500-01-01T00:00:00Z",
+            Some("2501-01-01T00:00:00Z"),
+            SENSITIVITY,
+        );
+        let bytes = document(&format!("{first}{second}"));
+        let read = |bytes: &[u8]| {
+            admit_stationxml(
+                bytes,
+                provenance()
+                    .map_err(|_| StationXmlError::InvalidTimestamp { field: "fixture" })?
+                    .with_admission_profile(StationXmlAdmissionProfile::ProviderV3),
+                StationXmlLimits::default(),
+            )
+        };
+        let snapshot = read(&bytes)?;
+        assert_eq!(snapshot.catalog().epochs().len(), 2);
+        assert_eq!(
+            snapshot.catalog().epochs()[0].end_utc(),
+            Some(snapshot.catalog().epochs()[1].start_utc())
+        );
+        let overlap = document(&format!(
+            "{first}{}",
+            second.replace("startDate=\"2500", "startDate=\"2499")
+        ));
+        assert!(matches!(
+            read(&overlap),
+            Err(StationXmlError::OverlappingEpoch { .. })
+        ));
+        let wrong_parent = String::from_utf8(bytes)?.replace(
+            "<Station code=\"TEST\"",
+            "<Station endDate=\"2499-01-01T00:00:00Z\" code=\"TEST\"",
+        );
+        assert!(read(wrong_parent.as_bytes()).is_err());
         Ok(())
     }
 
@@ -3539,11 +3912,9 @@ mod tests {
         ) {
             let outcome = std::panic::catch_unwind(|| {
                 if let Ok(provenance) = provenance() {
-                    let _admission = admit_stationxml(
-                        &bytes,
-                        provenance,
-                        StationXmlLimits::default(),
-                    );
+                    for profile in [StationXmlAdmissionProfile::LegacyV2, StationXmlAdmissionProfile::ProviderV3, StationXmlAdmissionProfile::ProviderV4] {
+                        let _admission = admit_stationxml(&bytes, provenance.clone().with_admission_profile(profile), StationXmlLimits::default());
+                    }
                 }
             });
             proptest::prop_assert!(outcome.is_ok());

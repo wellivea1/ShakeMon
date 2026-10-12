@@ -1,0 +1,761 @@
+use super::*;
+use crate::site::motion::{
+    self,
+    tests::{authored_parents, direct_parent, instant, site, store},
+};
+use crate::site::policy::{ConditionUnavailable, PolicyLevel};
+use crate::test_support::producer;
+use eew_core::DecisionPolicyClass;
+use eew_products::arrival::VelocityModel;
+use eew_protocol::{Operation, Revision};
+
+fn profile(class: DecisionPolicyClass) -> PolicyProfile {
+    PolicyProfile {
+        policy_id: format!("authored.{class:?}"),
+        policy_class: class,
+        measure: MotionMeasure::Pga,
+        rule: PolicyRule::ObservedFiniteWindow,
+        levels: vec![
+            PolicyLevel {
+                ordinal: 1,
+                issue_score: 1.0,
+                retain_score: 0.8,
+            },
+            PolicyLevel {
+                ordinal: 2,
+                issue_score: 2.0,
+                retain_score: 1.5,
+            },
+        ],
+        maximum_lease_nanos: 10_000_000_000,
+    }
+}
+
+fn custody_cut(
+    runtime: &mut Runtime,
+    store: &mut ProductStore,
+    site: &MonitoredSite,
+    at: u64,
+    budget: usize,
+    capacity: usize,
+) -> Vec<ProductEnvelope> {
+    let now = instant(i64::try_from(at).unwrap());
+    for (operation, product) in
+        motion::products(store, &[site], &producer(), now, at, 1_048_576, None).unwrap()
+    {
+        store.apply(operation, product).unwrap();
+    }
+    let products = runtime
+        .products(store, &[site], &producer(), now, at, (budget, capacity))
+        .unwrap();
+    for product in &products {
+        store.apply(Operation::Upsert, product.clone()).unwrap();
+    }
+    products
+}
+
+fn custody_pair(products: &[ProductEnvelope]) -> (PolicyPreview, EvaluationHistory) {
+    let preview: PolicyPreview = serde_json::from_value(
+        products
+            .iter()
+            .find(|p| p.payload_schema_version == PREVIEW_SCHEMA)
+            .unwrap()
+            .payload
+            .clone(),
+    )
+    .unwrap();
+    let history = EvaluationHistory::from_envelope(
+        products
+            .iter()
+            .find(|p| p.payload_schema_version == EVALUATIONS_SCHEMA)
+            .unwrap(),
+        &preview,
+    )
+    .unwrap();
+    (preview, history)
+}
+
+#[test]
+fn evaluation_custody_preserves_earlier_scores_and_original_hashes_through_recovery() {
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let target = site();
+    let mut products = store();
+    let mut runtime = Runtime::new(
+        config.clone(),
+        "custody.epoch",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    physical(&mut products, 1.1, 1);
+    let (first, first_history) = custody_pair(&custody_cut(
+        &mut runtime,
+        &mut products,
+        &target,
+        2_000_000_001,
+        1_048_576,
+        2,
+    ));
+    let digest = first.history[0].basis.evaluation_sha256;
+    let original = first_history.evaluation_for(digest).unwrap().clone();
+    physical(&mut products, 2.1, 2);
+    let (second, second_history) = custody_pair(&custody_cut(
+        &mut runtime,
+        &mut products,
+        &target,
+        2_000_000_002,
+        1_048_576,
+        2,
+    ));
+    assert!(second.history.len() > first.history.len());
+    assert_ne!(original.score.value, second.rows[0].evaluation.score.value);
+    assert_eq!(second_history.evaluation_for(digest), Some(&original));
+    assert!(second_history.missing_evaluation_sha256.is_empty());
+    let bytes = serde_json::to_vec(&second_history).unwrap();
+    let decoded: EvaluationHistory = serde_json::from_slice(&bytes).unwrap();
+    decoded.validate_against(&second).unwrap();
+    let mut restored = Runtime::restore(config.clone(), "custody.epoch", &second).unwrap();
+    restored.restore_evaluations(&decoded, &second).unwrap();
+    let mut resumed_store = ProductStore::with_initial_products(
+        eew_protocol::RevisionJournal::new(
+            identity("service.resumed").unwrap(),
+            identity("epoch.resumed").unwrap(),
+            1000,
+        )
+        .unwrap(),
+        products.products().into_iter().cloned().collect(),
+    )
+    .unwrap();
+    let (_, resumed) = custody_pair(&custody_cut(
+        &mut restored,
+        &mut resumed_store,
+        &target,
+        2_000_000_003,
+        1_048_576,
+        2,
+    ));
+    assert_eq!(resumed.evaluation_for(digest), Some(&original));
+    assert!(resumed.missing_evaluation_sha256.is_empty());
+    let mut legacy = Runtime::restore(config, "custody.epoch", &second).unwrap();
+    let mut legacy_store = ProductStore::with_initial_products(
+        eew_protocol::RevisionJournal::new(
+            identity("service.legacy").unwrap(),
+            identity("epoch.legacy").unwrap(),
+            1000,
+        )
+        .unwrap(),
+        products
+            .products()
+            .into_iter()
+            .filter(|p| p.payload_schema_version != EVALUATIONS_SCHEMA)
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let (_, absent) = custody_pair(&custody_cut(
+        &mut legacy,
+        &mut legacy_store,
+        &target,
+        2_000_000_004,
+        1_048_576,
+        2,
+    ));
+    assert!(absent.missing_evaluation_sha256.contains(&digest));
+    assert!(
+        absent.evaluation_for(digest).is_none(),
+        "later scores cannot invent an earlier body"
+    );
+    let mut corrupt = decoded.clone();
+    corrupt.evaluations[0].score.value = Some(999.0);
+    assert!(corrupt.validate_against(&second).is_err());
+    corrupt = decoded.clone();
+    corrupt.missing_evaluation_sha256.push(digest);
+    assert!(corrupt.validate_against(&second).is_err());
+    corrupt = decoded;
+    corrupt.warning_capability = true;
+    assert!(corrupt.validate_against(&second).is_err());
+}
+
+#[test]
+fn evaluation_custody_byte_and_slot_refusal_do_not_adopt_decisions_or_bodies() {
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let target = site();
+    for slots in [1, 2] {
+        let mut products = store();
+        physical(&mut products, 2.1, 1);
+        let mut runtime = Runtime::new(
+            config.clone(),
+            "custody.budget",
+            EvidenceClass::SyntheticFaultInjection,
+        )
+        .unwrap();
+        let checkpoint = runtime.owner.checkpoint_bytes().unwrap();
+        let mut probe = runtime.clone();
+        let mut probe_store = store();
+        physical(&mut probe_store, 2.1, 1);
+        let good = custody_cut(
+            &mut probe,
+            &mut probe_store,
+            &target,
+            2_000_000_001,
+            1_048_576,
+            2,
+        );
+        let budget = if slots == 1 {
+            1_048_576
+        } else {
+            serde_json::to_vec(&good[0]).unwrap().len()
+        };
+        let refused = custody_cut(
+            &mut runtime,
+            &mut products,
+            &target,
+            2_000_000_001,
+            budget,
+            slots,
+        );
+        assert_eq!(refused.len(), 1);
+        let preview: PolicyPreview = serde_json::from_value(refused[0].payload.clone()).unwrap();
+        assert_eq!(preview.scope, PreviewScope::MessageBudgetExceeded);
+        assert!(preview.history.is_empty() && preview.rows.is_empty());
+        assert_eq!(runtime.owner.checkpoint_bytes().unwrap(), checkpoint);
+        assert!(runtime.evaluations.is_empty() && runtime.recorded_context().is_none());
+    }
+}
+
+#[test]
+fn reconstruction_preserves_allocation_hysteresis_expiry_and_history_and_refuses_bad_bindings() {
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let mut original = Runtime::new(
+        config.clone(),
+        "recorded.epoch",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let site = site();
+    let mut original_store = store();
+    physical(&mut original_store, 2.1, 1);
+    let first = advance(&mut original, &mut original_store, &site, 2_000_000_001);
+    let encoded = serde_json::to_vec(&first).unwrap();
+    let recorded: PolicyPreview = serde_json::from_slice(&encoded).unwrap();
+    let mut resumed = Runtime::restore(config.clone(), "recorded.epoch", &recorded).unwrap();
+    let mut resumed_store = ProductStore::with_initial_products(
+        eew_protocol::RevisionJournal::new(
+            identity("service.test").unwrap(),
+            identity("epoch.test").unwrap(),
+            1000,
+        )
+        .unwrap(),
+        original_store.products().into_iter().cloned().collect(),
+    )
+    .unwrap();
+    let same = advance(&mut resumed, &mut resumed_store, &site, 2_000_000_001);
+    assert_eq!(same.history, first.history);
+    assert_eq!(
+        same.checkpoint, first.checkpoint,
+        "read-back must not renew the lease"
+    );
+    for (revision, amplitude) in [(2, 1.6), (3, 1.2), (4, 0.7), (5, 2.1)] {
+        physical(&mut original_store, amplitude, revision);
+        physical(&mut resumed_store, amplitude, revision);
+        let expected = advance(
+            &mut original,
+            &mut original_store,
+            &site,
+            2_000_000_000 + revision,
+        );
+        let actual = advance(
+            &mut resumed,
+            &mut resumed_store,
+            &site,
+            2_000_000_000 + revision,
+        );
+        assert_eq!(actual.checkpoint, expected.checkpoint);
+        assert_eq!(actual.history, expected.history);
+        assert_eq!(actual.rows, expected.rows);
+    }
+    let expected = advance(&mut original, &mut original_store, &site, 12_000_000_006);
+    let actual = advance(&mut resumed, &mut resumed_store, &site, 12_000_000_006);
+    assert_eq!(actual.checkpoint, expected.checkpoint);
+    assert_eq!(actual.history, expected.history);
+    let mut terminal = Runtime::restore(config.clone(), "recorded.epoch", &actual).unwrap();
+    let reloaded = advance(&mut terminal, &mut resumed_store, &site, 12_000_000_006);
+    assert_eq!(reloaded.checkpoint, actual.checkpoint);
+    assert_eq!(
+        reloaded.history, actual.history,
+        "terminal read-back must not reissue"
+    );
+    assert!(Runtime::restore(config.clone(), "another.epoch", &recorded).is_err());
+    let mut orphaned = recorded.clone();
+    orphaned.rows.clear();
+    assert!(Runtime::restore(config.clone(), "recorded.epoch", &orphaned).is_err());
+    let mut corrupt = recorded.clone();
+    corrupt.history[0].level = 0;
+    assert!(corrupt.recorded_owner().is_err());
+    assert_eq!(serde_json::to_vec(&recorded).unwrap(), encoded);
+}
+fn physical(store: &mut ProductStore, amplitude: f64, revision: u64) {
+    let mut e = direct_parent(amplitude);
+    let mut frame: DirectMotionNowcast = serde_json::from_value(e.payload).unwrap();
+    frame.revision = revision;
+    frame.inputs[0].revision = revision;
+    frame.inputs[0].motion.observation_id = format!("motion.authored.{revision}");
+    frame.inputs[0].payload_sha256 = hash(&serde_json::to_value(&frame.inputs[0].motion).unwrap())
+        .unwrap()
+        .to_hex();
+    e.payload = serde_json::to_value(frame).unwrap();
+    e.revision = Revision::new(revision).unwrap();
+    e.producer.configuration_sha256 = Sha256Hex::parse(&"a".repeat(64)).unwrap();
+    store.apply(Operation::Upsert, e).unwrap();
+}
+fn advance(
+    runtime: &mut Runtime,
+    store: &mut ProductStore,
+    site: &MonitoredSite,
+    at: u64,
+) -> PolicyPreview {
+    for (operation, e) in motion::products(
+        store,
+        &[site],
+        &producer(),
+        instant(i64::try_from(at).unwrap()),
+        at,
+        1_048_576,
+        None,
+    )
+    .unwrap()
+    {
+        store.apply(operation, e).unwrap();
+    }
+    let output = runtime
+        .product(
+            store,
+            &[site],
+            &producer(),
+            instant(i64::try_from(at).unwrap()),
+            at,
+            1_048_576,
+        )
+        .unwrap();
+    let id = identity(&format!(
+        "site-policy-preview/{}",
+        runtime.owner.authority_sha256().to_hex()
+    ))
+    .unwrap();
+    if let Some(e) = output {
+        store.apply(Operation::Upsert, e).unwrap();
+    }
+    let payload: PolicyPreview =
+        serde_json::from_value(store.get(&id).unwrap().payload.clone()).unwrap();
+    payload.recorded_owner().unwrap();
+    payload
+}
+
+#[test]
+fn replay_policy_consumes_actual_tracks_and_hysteresis_actions_without_notifications() {
+    let mut store = store();
+    let site = site();
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let mut runtime = Runtime::new(
+        config,
+        "authored.epoch",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    for (revision, amp, action, level) in [
+        (1, 1.1, DecisionAction::Issue, 1),
+        (2, 2.1, DecisionAction::Escalate, 2),
+        (3, 1.6, DecisionAction::Update, 2),
+        (4, 1.2, DecisionAction::Downgrade, 1),
+        (5, 0.9, DecisionAction::Update, 1),
+        (6, 0.7, DecisionAction::Cancel, 1),
+    ] {
+        physical(&mut store, amp, revision);
+        let p = advance(&mut runtime, &mut store, &site, 2_000_000_000 + revision);
+        assert_eq!(p.history.last().unwrap().action, action);
+        assert_eq!(p.history.last().unwrap().level, level);
+        assert_eq!(p.evidence_class, EvidenceClass::SyntheticFaultInjection);
+        assert!(!p.warning_capability && !p.protective_action_capability);
+        assert!(
+            p.rows
+                .iter()
+                .all(|r| !r.evaluation.score.total_uncertainty_known
+                    && r.evaluation.score.physically_unwarnable.is_none())
+        );
+        let repeated = advance(&mut runtime, &mut store, &site, 2_000_000_000 + revision);
+        assert_eq!(repeated.revision, p.revision);
+        assert_eq!(
+            repeated.history, p.history,
+            "retry must not invent an update"
+        );
+    }
+    // A supported zero is present, not a missing sample; it cannot meet this profile.
+    physical(&mut store, 0.0, 7);
+    let p = advance(&mut runtime, &mut store, &site, 2_000_000_008);
+    assert_eq!(p.rows[0].evaluation.score.value, Some(0.0));
+    assert!(p.rows[0].desired_level.is_none());
+    assert_eq!(p.rows[0].evaluation.score.unavailable, None);
+}
+
+#[test]
+fn capacity_refuses_all_rows_and_replacement_prunes_before_allocating_with_bounded_history() {
+    let mut store = store();
+    physical(&mut store, 1.1, 1);
+    let mut sites: Vec<_> = (0..9)
+        .map(|i| {
+            let mut s = site();
+            s.site_id = identity(&format!("site.capacity.{i}")).unwrap();
+            s
+        })
+        .collect();
+    let config = PolicyConfig {
+        profiles: (0..16)
+            .map(|i| {
+                let mut p = profile(DecisionPolicyClass::Human);
+                p.policy_id = format!("authored.capacity.{i}");
+                p
+            })
+            .collect(),
+    };
+    let mut runtime = Runtime::new(
+        config,
+        "authored.capacity",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let at = 2_000_000_000;
+    let render = |runtime: &mut Runtime, store: &mut ProductStore, sites: &[MonitoredSite]| {
+        let sites: Vec<_> = sites.iter().collect();
+        for (operation, e) in motion::products(
+            store,
+            &sites,
+            &producer(),
+            instant(at),
+            u64::try_from(at).unwrap(),
+            16_777_216,
+            None,
+        )
+        .unwrap()
+        {
+            store.apply(operation, e).unwrap();
+        }
+        let e = runtime
+            .product(
+                store,
+                &sites,
+                &producer(),
+                instant(at),
+                u64::try_from(at).unwrap(),
+                16_777_216,
+            )
+            .unwrap()
+            .unwrap();
+        let p: PolicyPreview = serde_json::from_value(e.payload.clone()).unwrap();
+        p.recorded_owner().unwrap();
+        store.apply(Operation::Upsert, e).unwrap();
+        p
+    };
+    let before = runtime.owner.checkpoint_bytes().unwrap();
+    let refused = render(&mut runtime, &mut store, &sites);
+    assert_eq!(refused.scope, PreviewScope::CapacityExceeded);
+    assert!(refused.rows.is_empty() && refused.history.is_empty());
+    assert_eq!(runtime.owner.checkpoint_bytes().unwrap(), before);
+    sites.pop();
+    let admitted = render(&mut runtime, &mut store, &sites);
+    assert_eq!(admitted.rows.len(), MAX_EPISODES);
+    assert_eq!(admitted.history.len(), MAX_EPISODES);
+    for revision in [2, 3] {
+        for s in &mut sites {
+            s.revision = Revision::new(revision).unwrap();
+        }
+        let replaced = render(&mut runtime, &mut store, &sites);
+        assert_eq!(replaced.rows.len(), MAX_EPISODES);
+        assert_eq!(
+            replaced
+                .recorded_owner()
+                .unwrap()
+                .unwrap()
+                .records()
+                .count(),
+            MAX_EPISODES
+        );
+        assert!(
+            replaced
+                .rows
+                .iter()
+                .all(|r| r.evaluation.site_revision == revision)
+        );
+        assert!(replaced.history.len() <= MAX_HISTORY);
+        assert!(runtime.evaluations.len() <= MAX_HISTORY + MAX_EPISODES);
+        if revision == 3 {
+            assert_eq!(replaced.history.len(), MAX_HISTORY);
+            assert_eq!(replaced.dropped_history_records, 128);
+        }
+    }
+    let removed = render(&mut runtime, &mut store, &[]);
+    assert!(removed.rows.is_empty());
+    assert!(
+        removed
+            .recorded_owner()
+            .unwrap()
+            .unwrap()
+            .records()
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        removed.history.last().unwrap().action,
+        DecisionAction::Cancel
+    );
+}
+
+#[test]
+fn lease_caps_data_age_expiry_and_suppression_until_new_input_are_explicit() {
+    let mut store = store();
+    let site = site();
+    physical(&mut store, 1.1, 1);
+    let mut p = profile(DecisionPolicyClass::FixedAsset);
+    p.maximum_lease_nanos = 1_000_000_000;
+    let mut runtime = Runtime::new(
+        PolicyConfig { profiles: vec![p] },
+        "authored.expiry",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let issued = advance(&mut runtime, &mut store, &site, 2_000_000_000);
+    let record = issued
+        .recorded_owner()
+        .unwrap()
+        .unwrap()
+        .records()
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(record.expires_at_monotonic.nanos(), 3_000_000_000);
+    let expired = advance(&mut runtime, &mut store, &site, 3_000_000_000);
+    assert_eq!(
+        expired.history.last().unwrap().action,
+        DecisionAction::Expire
+    );
+    let latest = expired
+        .recorded_owner()
+        .unwrap()
+        .unwrap()
+        .records()
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(latest.identity, expired.rows[0].decision.unwrap());
+    assert!(latest.state.is_terminal());
+    let repeated = advance(&mut runtime, &mut store, &site, 3_100_000_000);
+    assert_eq!(
+        repeated.history.len(),
+        expired.history.len(),
+        "unchanged evidence must not resurrect an expired episode"
+    );
+    physical(&mut store, 1.2, 2);
+    let renewed = advance(&mut runtime, &mut store, &site, 3_100_000_001);
+    assert_eq!(
+        renewed.history.last().unwrap().action,
+        DecisionAction::Issue
+    );
+    assert_eq!(
+        renewed
+            .history
+            .last()
+            .unwrap()
+            .identity
+            .decision_id
+            .sequence,
+        2
+    );
+}
+
+#[test]
+fn retained_point_reference_cannot_extend_the_original_data_age_deadline() {
+    let mut store = store();
+    let site = site();
+    physical(&mut store, 1.1, 1);
+    let mut original = store
+        .get(&identity("direct.authored").unwrap())
+        .unwrap()
+        .clone();
+    let mut frame: DirectMotionNowcast = serde_json::from_value(original.payload).unwrap();
+    frame.config.maximum_data_age_nanos = 3_000_000_000;
+    frame.revision = 2;
+    original.revision = Revision::new(2).unwrap();
+    original.payload = serde_json::to_value(frame).unwrap();
+    store.apply(Operation::Upsert, original).unwrap();
+    let mut runtime = Runtime::new(
+        PolicyConfig {
+            profiles: vec![profile(DecisionPolicyClass::Human)],
+        },
+        "authored.retained.point",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let initial = advance(&mut runtime, &mut store, &site, 2_000_000_000);
+    let deadline = initial.history.last().unwrap().expires_at_monotonic;
+    assert_eq!(deadline.nanos(), 4_980_000_000);
+    // Simulate a point-reference publication delayed by message pressure while
+    // the policy owner advances. Its old age must include elapsed replay UTC.
+    let envelope = runtime
+        .product(
+            &store,
+            &[&site],
+            &producer(),
+            instant(2_500_000_000),
+            2_500_000_000,
+            1_048_576,
+        )
+        .unwrap()
+        .unwrap();
+    let retained: PolicyPreview = serde_json::from_value(envelope.payload).unwrap();
+    retained.recorded_owner().unwrap();
+    assert_eq!(
+        retained.history.last().unwrap().expires_at_monotonic,
+        deadline
+    );
+}
+
+#[test]
+fn conditional_source_probability_retains_original_sigma_and_unknown_physical_opportunity() {
+    let mut store = store();
+    let site = site();
+    for e in authored_parents() {
+        store.apply(Operation::Upsert, e).unwrap();
+    }
+    let original = store
+        .products()
+        .into_iter()
+        .find(|e| {
+            e.payload_schema_version == eew_products::source_prediction::FIELD_SCHEMA
+                && e.payload["measure"]["measure"] == "pga"
+        })
+        .unwrap();
+    let field: SourcePredictionField = serde_json::from_value(original.payload.clone()).unwrap();
+    let point = GeoPoint::new(site.latitude_degrees, site.longitude_degrees, 0.0).unwrap();
+    let prediction = eew_source::ground_motion::predict_point(
+        &field.config,
+        &field.source,
+        &point,
+        Measure::Pga,
+    )
+    .unwrap()
+    .prediction
+    .unwrap();
+    let mut p = profile(DecisionPolicyClass::Human);
+    p.policy_id = "authored.conditional.source".to_owned();
+    p.rule = PolicyRule::ConditionalSource {
+        exceedance_threshold_si: prediction.median_si,
+        minimum_nominal_lead_s: 0.0,
+        velocity_model: VelocityModel::new("authored constant velocity", 6.0, 3.5, 0.1).unwrap(),
+    };
+    p.levels = vec![PolicyLevel {
+        ordinal: 1,
+        issue_score: 0.5,
+        retain_score: 0.4,
+    }];
+    let mut runtime = Runtime::new(
+        PolicyConfig { profiles: vec![p] },
+        "authored.source",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let preview = advance(&mut runtime, &mut store, &site, 2_000_000_000);
+    assert_eq!(preview.rows.len(), 1);
+    assert_eq!(preview.rows[0].evaluation.score.value, Some(0.5));
+    assert_eq!(
+        preview.rows[0]
+            .evaluation
+            .score
+            .source_model_aleatory_sigma_ln,
+        Some(prediction.model_aleatory_sigma_ln)
+    );
+    assert_eq!(
+        preview.history.last().unwrap().action,
+        DecisionAction::Issue
+    );
+    assert!(preview.history.last().unwrap().expires_at_monotonic.nanos() < 3_000_000_000);
+    let passed = advance(&mut runtime, &mut store, &site, 3_000_000_000);
+    assert_eq!(
+        passed.rows[0].evaluation.score.unavailable,
+        Some(ConditionUnavailable::NominalLeadRequirementNotMet)
+    );
+    assert_eq!(passed.rows[0].evaluation.score.physically_unwarnable, None);
+    assert_eq!(
+        passed.history.last().unwrap().action,
+        DecisionAction::Expire
+    );
+}
+
+#[test]
+fn pressure_refuses_prefix_without_adopting_decisions_and_evidence_class_cannot_inflate() {
+    let mut store = store();
+    let site = site();
+    physical(&mut store, 1.1, 1);
+    for (operation, e) in motion::products(
+        &store,
+        &[&site],
+        &producer(),
+        instant(2_000_000_000),
+        2_000_000_000,
+        1_048_576,
+        None,
+    )
+    .unwrap()
+    {
+        store.apply(operation, e).unwrap();
+    }
+    let mut runtime = Runtime::new(
+        PolicyConfig {
+            profiles: vec![profile(DecisionPolicyClass::ProtectiveAction)],
+        },
+        "authored.pressure",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let original = runtime.owner.checkpoint_bytes().unwrap();
+    assert!(
+        runtime
+            .product(
+                &store,
+                &[&site],
+                &producer(),
+                instant(2_000_000_000),
+                2_000_000_000,
+                1
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(runtime.owner.checkpoint_bytes().unwrap(), original);
+    let preview = advance(&mut runtime, &mut store, &site, 2_000_000_000);
+    let mut bad = serde_json::to_value(&preview).unwrap();
+    bad["evidence_class"] = serde_json::json!("historical_scientific_replay");
+    assert!(
+        serde_json::from_value::<PolicyPreview>(bad)
+            .unwrap()
+            .recorded_owner()
+            .is_err()
+    );
+    let mut other = Runtime::new(
+        preview.config,
+        "authored.mismatch",
+        EvidenceClass::HistoricalScientificReplay,
+    )
+    .unwrap();
+    let refused = advance(&mut other, &mut store, &site, 2_000_000_001);
+    assert!(refused.history.is_empty());
+    assert_eq!(
+        refused.rows[0].evaluation.score.unavailable,
+        Some(ConditionUnavailable::EvidenceClassMismatch)
+    );
+}

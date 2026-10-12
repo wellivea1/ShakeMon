@@ -9,6 +9,7 @@ import pytest
 
 from eew_reference import gate_a_target_reference as target
 from eew_reference import gate_a_target_reference_audit as audit
+from public_audit_conformance import assert_audit_conformance
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_ROOT = (
@@ -24,26 +25,54 @@ def result() -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(FIXTURE.read_text(encoding="utf-8")))
 
 
-def test_generated_audit_matches_committed_fixture() -> None:
+def test_source_fixture_identity_is_bound_to_frozen_bytes_and_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source.json"
+    source.write_bytes(b"{}\n")
+    monkeypatch.setattr(audit, "SOURCE_FIXTURE_PATH", source)
+    with pytest.raises(RuntimeError, match="source fixture identity changed"):
+        audit.build_audit()
+    monkeypatch.setattr(audit, "MAXIMUM_BYTES", 1)
+    with pytest.raises(RuntimeError, match="source fixture exceeds"):
+        audit.build_audit()
+
+
+def test_generated_audit_conforms_to_committed_fixture() -> None:
     encoded = audit.serialized_audit()
-    assert encoded == FIXTURE.read_bytes()
+    assert_audit_conformance(
+        encoded,
+        FIXTURE,
+        "13c24835e8e86c710c91a1ef4f65c2eac59297970cde57baaa4ec0a4aadcffce",
+        audit.HASH_DOMAIN,
+    )
     parsed = json.loads(encoded)
     assert parsed["schema_version"] == audit.SCHEMA_VERSION
     assert parsed["audit_identity"] == audit.AUDIT_IDENTITY
     assert len(parsed["deterministic_summary_sha256"]) == 64
 
 
-def test_pre_correction_v1_fixture_remains_reproducible() -> None:
+def test_pre_correction_v1_fixture_remains_numerically_reproducible() -> None:
     encoded = audit.serialized_audit_v1()
-    assert encoded == V1_FIXTURE.read_bytes()
+    assert_audit_conformance(
+        encoded,
+        V1_FIXTURE,
+        "b6567b0d0c7e0e230ce758cee7b6c1feb7cb0b2ea982862eb5f49020d125ba10",
+        audit.V1_HASH_DOMAIN,
+    )
     parsed = json.loads(encoded)
     assert parsed["schema_version"] == audit.V1_SCHEMA_VERSION
     assert parsed["audit_identity"] == audit.V1_AUDIT_IDENTITY
 
 
-def test_even_grid_v2_fixture_remains_reproducible() -> None:
+def test_even_grid_v2_fixture_remains_numerically_reproducible() -> None:
     encoded = audit.serialized_audit_v2()
-    assert encoded == V2_FIXTURE.read_bytes()
+    assert_audit_conformance(
+        encoded,
+        V2_FIXTURE,
+        "e2922ebb8d6a9295ef1fcdc24c309a94429570a23f86ea88703d6980d540e5f6",
+        audit.V2_HASH_DOMAIN,
+    )
     parsed = json.loads(encoded)
     assert parsed["schema_version"] == audit.V2_SCHEMA_VERSION
     assert parsed["audit_identity"] == audit.V2_AUDIT_IDENTITY

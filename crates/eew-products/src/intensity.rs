@@ -42,6 +42,18 @@ const WORDEN_PGA: [f64; 6] = [1.78, 1.55, -1.60, 3.70, 1.57, 0.66];
 /// Worden et al. (2012) reverse California coefficients for PGV in cm/s.
 const WORDEN_PGV: [f64; 6] = [3.78, 1.47, 2.89, 3.16, 0.53, 0.63];
 
+/// Existing bilinear conversion without source magnitude/distance residuals.
+pub const WORDEN_BILINEAR_ID: &str = "worden2012-california-bilinear-no-residuals/1";
+pub const WORDEN_BILINEAR_COEFFICIENT_BITS_SHA256: &str =
+    "b9b8c6cc62f4a8833536d5cb7928b40912c747aee801d5eda04a27cf7b4f4ebc";
+
+/// Ordered PGA then PGV coefficients, including the published conversion scatter.
+/// Producers can bind the actual interpreted coefficient bits in provenance.
+#[must_use]
+pub const fn worden_bilinear_coefficients() -> [[f64; 6]; 2] {
+    [WORDEN_PGA, WORDEN_PGV]
+}
+
 /// Lowest MMI the conversion reports.
 pub const MMI_MINIMUM: f64 = 1.0;
 /// Highest MMI the conversion reports.

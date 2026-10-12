@@ -16,12 +16,16 @@ mod a11y;
 mod alerts;
 mod client;
 mod context;
+mod field_ui;
 mod glyphs;
 mod map_interaction;
+mod motion_ui;
 mod paint;
 mod panels;
 mod projection;
 mod scene;
+mod screenshot;
+mod site_fields;
 mod site_ui;
 mod theme;
 mod views;
@@ -58,7 +62,15 @@ fn main() -> eframe::Result<()> {
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
     // neighbouring one.
-    let size = if frame_report_argument().is_some() {
+    let size = if let Some(size) = screenshot::argument("--screenshot-size").and_then(|s| {
+        let (width, height) = s.split_once(',')?;
+        let size = [width.parse::<f32>().ok()?, height.parse::<f32>().ok()?];
+        size.iter()
+            .all(|v| v.is_finite() && *v >= 800.0 && *v <= 3840.0)
+            .then_some(size)
+    }) {
+        size
+    } else if frame_report_argument().is_some() {
         [1280.0, 800.0]
     } else {
         [1440.0, 900.0]
@@ -583,6 +595,22 @@ fn seconds(nanoseconds: i64) -> f64 {
     (nanoseconds.max(0) as f64 / 1.0e9).clamp(0.0, SECONDS_PER_HOUR)
 }
 
+fn historical_replay_duration_seconds(session: &serde_json::Value) -> Option<f64> {
+    let start = session.get("start_unix_nanos")?.as_i64()?;
+    let mut end = session.get("end_exclusive_unix_nanos")?.as_i64()?;
+    if let Some(review) = session.get("post_event_review_development")
+        && review.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+        && review.get("available").and_then(serde_json::Value::as_bool) == Some(true)
+        && let Some(ready) = review
+            .get("review_available_unix_nanos")
+            .and_then(serde_json::Value::as_i64)
+    {
+        end = end.max(ready);
+    }
+    let span = end.checked_sub(start)?;
+    (span > 0).then(|| seconds(span))
+}
+
 /// How many output columns a window of `width` pixels can show.
 ///
 /// One column per pixel, bounded by what the backend will answer. Asking for
@@ -646,6 +674,28 @@ fn frame_report_argument() -> Option<usize> {
     None
 }
 
+/// Explicit public-key pins; malformed configuration cannot become unsigned.
+fn backend_trust_arguments(
+    arguments: impl Iterator<Item = String>,
+) -> Result<Option<Vec<eew_protocol::signed::TrustedBackendKey>>, String> {
+    let mut arguments = arguments;
+    let mut keys = Vec::new();
+    while let Some(argument) = arguments.next() {
+        if argument == "--trusted-backend-key" {
+            let value = arguments
+                .next()
+                .ok_or("--trusted-backend-key requires lowercase public-key hex")?;
+            let key = eew_protocol::signed::TrustedBackendKey::from_hex(&value)
+                .map_err(|e| e.to_string())?;
+            if keys.len() >= 8 || keys.contains(&key) {
+                return Err("at most eight distinct backend key pins are supported".to_owned());
+            }
+            keys.push(key);
+        }
+    }
+    Ok(if keys.is_empty() { None } else { Some(keys) })
+}
+
 /// Where the console looks for its backend.
 ///
 /// The platform-local endpoint from ADR-0043, overridable for a developer
@@ -685,6 +735,7 @@ struct Console {
     /// frame times would itself be an unbounded backlog, which is the thing
     /// section 11 forbids.
     frame_report: Option<FrameReport>,
+    screenshot: Option<screenshot::Capture>,
     /// The local notification router.
     ///
     /// A consumer of decision products, never a producer of them. It decides
@@ -705,6 +756,13 @@ struct Console {
     /// selection that meant something different depending on where it was made
     /// is a selection a user cannot rely on.
     selected_channel: Option<String>,
+    /// Exact original window identity; expiry does not leave its values visible.
+    selected_motion: Option<eew_protocol::OpaqueId>,
+    /// Original field identity and a held geographic point, independent of the
+    /// painted surface's native row/column and camera pixels.
+    selected_field: Option<String>,
+    field_pinned: Option<eew_products::geometry::GeoPoint>,
+    field_map_controls: bool,
     /// The window and resolution the last viewport request asked for.
     ///
     /// Kept so a resize or a redraw does not re-ask for what is already on
@@ -765,14 +823,20 @@ impl Console {
             client: client::BackendClient::connect(
                 backend_endpoint(),
                 client::Wake::new(context.clone()),
+                backend_trust_arguments(std::env::args().skip(1)),
             ),
             backend: client::BackendView::default(),
             projected: projection::Projected::default(),
             frame_report: frame_report_argument().map(FrameReport::new),
+            screenshot: screenshot::Capture::from_arguments(),
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
             pending_session: session_argument(),
             selected_channel: None,
+            selected_motion: None,
+            selected_field: None,
+            field_pinned: None,
+            field_map_controls: false,
             requested_window: None,
             recovery_requested: false,
             view: View::Map,
@@ -815,19 +879,12 @@ impl Console {
 
     /// How long the loaded replay runs, in seconds.
     ///
-    /// Taken from the open session's own span rather than assumed. The backend
-    /// clamps the position to the same span, so a scrubber sized from anything
-    /// else would stop moving before its end and leave a reader wondering which
-    /// of the two was wrong.
+    /// The raw session span plus its explicit modeled review readiness, within
+    /// the existing drawable limit. Raw waveform bounds remain independent.
     fn replay_duration_s(&self) -> f64 {
         self.projected
             .session()
-            .and_then(|session| {
-                let start = session.get("start_unix_nanos")?.as_i64()?;
-                let end = session.get("end_exclusive_unix_nanos")?.as_i64()?;
-                let span = end.checked_sub(start)?;
-                (span > 0).then(|| seconds(span))
-            })
+            .and_then(historical_replay_duration_seconds)
             .unwrap_or(REPLAY_WINDOW_S)
     }
 
@@ -847,8 +904,9 @@ impl Console {
         scene::inspect(
             &self.projected,
             self.map_camera.as_ref(),
-            self.clock_s(),
+            self.backend.position_s(),
             &focus,
+            self.measure,
         )
     }
 
@@ -856,31 +914,29 @@ impl Console {
     /// changes. Reusing the same state avoids resetting later follow/interaction
     /// fields on every reactive frame.
     fn ensure_map_camera(&mut self, viewport: VizRect, dpi_scale: f32) {
-        let Some(grid) = self.projected.grid() else {
-            self.map_camera = None;
-            self.map_camera_error = None;
-            return;
+        let bounds = match scene::map_bounds(&self.projected) {
+            Ok(Some(bounds)) => bounds,
+            other => {
+                self.map_camera = None;
+                self.map_camera_error = other.err();
+                return;
+            }
         };
         let result = match self.map_camera {
-            None => MapCameraState::fit_grid(grid, viewport, dpi_scale),
+            None => MapCameraState::fit_bounds(bounds, viewport, dpi_scale),
             Some(camera) => {
-                let target_matches = camera.fitted_target_matches_grid(grid);
-                match target_matches {
-                    Err(error) => Err(error),
-                    Ok(target_matches)
-                        if camera.follow_mode() == FollowMode::AllProducts
-                            && (!target_matches
-                                || !camera.viewport_matches(viewport, dpi_scale)) =>
-                    {
-                        camera.refitted_preserving_follow_state(grid, viewport, dpi_scale)
-                    }
-                    Ok(_) if !camera.viewport_matches(viewport, dpi_scale) => {
-                        camera.resized_preserving_target(viewport, dpi_scale)
-                    }
-                    Ok(_) => Ok(camera),
+                let target_matches = camera.fitted_bounds() == bounds;
+                if camera.follow_mode() == FollowMode::AllProducts
+                    && (!target_matches || !camera.viewport_matches(viewport, dpi_scale))
+                {
+                    camera.refitted_bounds_preserving_follow_state(bounds, viewport, dpi_scale)
+                } else if !camera.viewport_matches(viewport, dpi_scale) {
+                    camera.resized_preserving_target(viewport, dpi_scale)
+                } else {
+                    Ok(camera)
                 }
                 .and_then(|candidate| {
-                    candidate.display_transform(grid)?;
+                    candidate.display_transform_for_bounds(bounds)?;
                     Ok(candidate)
                 })
             }
@@ -889,6 +945,7 @@ impl Console {
             Ok(camera) => {
                 self.map_camera = Some(camera);
                 self.map_camera_error = None;
+                self.sync_pinned_to_camera();
             }
             Err(error) => {
                 self.map_camera = None;
@@ -906,10 +963,11 @@ impl Console {
                 &mut self.map_camera,
                 &mut self.map_interactions,
             );
-            projected
-                .grid()
+            scene::map_bounds(projected)
+                .ok()
+                .flatten()
                 .zip(camera.as_mut())
-                .map(|(grid, camera)| interactions.apply(camera, grid, command))
+                .map(|(bounds, camera)| interactions.apply(camera, bounds, command))
         };
         if result.is_some_and(|result| result.is_ok()) {
             self.sync_pinned_to_camera();
@@ -1123,6 +1181,20 @@ impl Console {
     /// Every branch is reachable from `BINDINGS`, and the exhaustive match is
     /// what keeps a new action from being added without a way to trigger it.
     fn apply(&mut self, action: Action) {
+        if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow)
+            && matches!(
+                action,
+                Action::PlayPause
+                    | Action::StepBackSmall
+                    | Action::StepForwardSmall
+                    | Action::StepBackLarge
+                    | Action::StepForwardLarge
+                    | Action::JumpStart
+                    | Action::JumpEnd
+            )
+        {
+            return;
+        }
         match action {
             Action::PlayPause => {
                 // Asked, not decided. The button reflects what the backend says
@@ -1263,7 +1335,11 @@ impl eframe::App for Console {
         // draws the same state. Reading it twice could show a status strip and
         // a map that disagree by one delta.
         self.backend = self.client.view();
-        self.projected = projection::Projected::from_envelopes(&self.backend.products);
+        let display_now = std::time::Instant::now();
+        self.projected = projection::Projected::from_backend(&self.backend, display_now);
+        if let Some(delay) = projection::live::next_repaint_after(&self.backend, display_now) {
+            ctx.request_repaint_after(delay);
+        }
         self.site_ui.reconcile(&self.projected, &self.backend);
 
         // Frame CPU usage describes the previous complete frame. Gate the
@@ -1272,16 +1348,18 @@ impl eframe::App for Console {
         // and the bundled context is available. This keeps the 1280x800 report
         // representative of the populated map rather than the empty T+0
         // canvas.
+        let live_report = self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow);
         let report_session_ready =
             self.backend.connection.is_current() && self.backend.position_s().is_some();
-        let report_representative_ready = self
-            .backend
-            .position_s()
-            .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s())
-            && self.projected.grid().is_some()
+        let report_representative_ready = (live_report && self.backend.connection.is_current()
+            || self
+                .backend
+                .position_s()
+                .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s()))
+            && scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
             && self.map_context.ready().is_some();
         if let Some(report) = self.frame_report.as_mut() {
-            if report.take_representative_seek(report_session_ready) {
+            if !live_report && report.take_representative_seek(report_session_ready) {
                 self.client
                     .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
             }
@@ -1297,6 +1375,27 @@ impl eframe::App for Console {
             ctx.request_repaint();
         }
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
+        if let Some(capture) = self.screenshot.as_mut() {
+            if report_representative_ready && self.selected_field.is_none() {
+                self.selected_field = screenshot::argument("--screenshot-field");
+                self.inspector_visible = self.selected_field.is_some();
+                if let (Some(id), Some(cell)) = (
+                    &self.selected_field,
+                    screenshot::argument("--screenshot-cell"),
+                ) {
+                    self.field_pinned = cell.split_once(',').and_then(|(row, column)| {
+                        let field = field_ui::fields(&self.projected)
+                            .into_iter()
+                            .find(|f| f.id() == id)?;
+                        field
+                            .grid()
+                            .cell_center(row.parse().ok()?, column.parse().ok()?)
+                            .ok()
+                    });
+                }
+            }
+            capture.update(ctx, report_representative_ready);
+        }
 
         // The router sees the same coherent state everything else does. A feed
         // is stale when the console is not following the backend, or when the
@@ -1396,7 +1495,9 @@ impl eframe::App for Console {
         self.transport(ctx);
         self.nav_rail(ctx);
         self.status_rail(ctx);
-        self.side_column(ctx);
+        if self.view != View::Sites {
+            self.side_column(ctx);
+        }
         self.body(ctx);
         self.shortcut_overlay(ctx);
     }
@@ -1405,6 +1506,53 @@ impl eframe::App for Console {
 #[cfg(test)]
 mod binding_tests {
     use super::*;
+
+    #[test]
+    fn post_event_replay_control_reaches_model_ready_time_without_rewriting_raw_span() {
+        let mut session = serde_json::json!({"start_unix_nanos":1_000_000_000,"end_exclusive_unix_nanos":11_000_000_000_i64});
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+        session["post_event_review_development"] = serde_json::json!({"enabled":true,"available":true,"review_available_unix_nanos":13_000_000_000_i64});
+        assert_eq!(historical_replay_duration_seconds(&session), Some(12.0));
+        assert_eq!(
+            session["end_exclusive_unix_nanos"].as_i64(),
+            Some(11_000_000_000)
+        );
+        session["post_event_review_development"]["available"] = serde_json::json!(false);
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+        session["post_event_review_development"]["available"] = serde_json::json!(true);
+        session["post_event_review_development"]["review_available_unix_nanos"] =
+            serde_json::json!("unknown");
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+        session["post_event_review_development"]["review_available_unix_nanos"] =
+            serde_json::json!(9_000_000_000_i64);
+        assert_eq!(historical_replay_duration_seconds(&session), Some(10.0));
+    }
+
+    #[test]
+    fn explicit_backend_pins_validate_without_silent_unsigned_fallback() {
+        let parse = |args: &[&str]| backend_trust_arguments(args.iter().map(|s| (*s).to_owned()));
+        assert!(parse(&[]).unwrap().is_none());
+        let public = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        assert_eq!(
+            parse(&["--trusted-backend-key", public])
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        for args in [
+            vec!["--trusted-backend-key"],
+            vec!["--trusted-backend-key", "bad"],
+            vec![
+                "--trusted-backend-key",
+                public,
+                "--trusted-backend-key",
+                public,
+            ],
+        ] {
+            assert!(parse(&args).is_err());
+        }
+    }
 
     #[test]
     fn every_visible_binding_is_dispatchable() {
@@ -1482,7 +1630,18 @@ impl Console {
                     // subtitle. The subtitle is the mode rather than a tagline:
                     // a reader looking up should learn what they are being
                     // shown, and that it is a replay is the important part.
-                    panels::app_bar_identity(ui, APP_NAME, scene::REPLAY_LABEL);
+                    panels::app_bar_identity(
+                        ui,
+                        APP_NAME,
+                        match self.backend.mode {
+                            Some(eew_protocol::BackendMode::LiveShadow) => {
+                                "Development live shadow"
+                            }
+                            Some(eew_protocol::BackendMode::ArchiveReplay) => "Historical replay",
+                            Some(eew_protocol::BackendMode::OfflineDemo) => "Authored demo",
+                            _ => "Waiting for backend mode",
+                        },
+                    );
                     ui.add_space(rhythm::SECTION_GAP);
                     // The link, in the position the references give a system
                     // status pill. Driven by the backend's own connection
@@ -1509,8 +1668,15 @@ impl Console {
                         // complete.
                         let _replay_metric = panels::app_bar_metric(
                             ui,
-                            "replay",
-                            &eew_viz::format::replay_clock(self.clock_s()),
+                            "clock",
+                            &if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                                "unqualified".to_owned()
+                            } else {
+                                self.backend.position_s().map_or_else(
+                                    || eew_viz::format::UNAVAILABLE.to_owned(),
+                                    eew_viz::format::replay_clock,
+                                )
+                            },
                             None,
                         );
                         ui.add_space(rhythm::CONTROL_GAP);
@@ -1523,8 +1689,8 @@ impl Console {
                         ui.add_space(rhythm::CONTROL_GAP);
                         let _station_metric = panels::app_bar_metric(
                             ui,
-                            "stations",
-                            &self.projected.stations().len().to_string(),
+                            "observations",
+                            &self.projected.observation_count().to_string(),
                             None,
                         );
                     });
@@ -1549,6 +1715,10 @@ impl Console {
                 // bundled demo's description under a real session would
                 // describe a synthetic relation to someone looking at their own
                 // archived records.
+                if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                    ui.label("Development live shadow · finite capture · host clocks unqualified · no warning delivery");
+                    return;
+                }
                 let caption = self.projected.session().map_or_else(
                     || TRANSPORT_CAPTION.to_owned(),
                     |session| {
@@ -1664,10 +1834,12 @@ impl Console {
                 // Tabs above, inspector below. The inspector stays visible
                 // while the reader changes layers: hiding it behind a tab
                 // would make hovering the map show nothing.
-                egui::TopBottomPanel::top("side_tabs")
-                    .default_height(TAB_PANE_H)
-                    .min_height(TAB_PANE_MIN_H)
-                    .resizable(true)
+                let compact_controls = self.selected_field.is_some() && !self.field_map_controls;
+                egui::TopBottomPanel::top(if compact_controls { "side_tabs_compact" } else { "side_tabs" })
+                    .default_height(if compact_controls { 52.0 } else { TAB_PANE_H })
+                    .min_height(if compact_controls { 52.0 } else { TAB_PANE_MIN_H })
+                    .max_height(if compact_controls { 52.0 } else { f32::INFINITY })
+                    .resizable(!compact_controls)
                     .frame(
                         egui::Frame::NONE
                             .fill(paint(neutral::SURFACE_1))
@@ -1681,8 +1853,13 @@ impl Console {
                                 (SideTab::Sites, "Sites"),
                             ] {
                                 let selected = self.tab == tab;
-                                if ui.selectable_label(selected, caption).clicked() {
+                                let caption = if compact_controls { format!("{caption} +") } else { caption.to_owned() };
+                                if ui.selectable_label(selected, caption).on_hover_text("Show or collapse supporting map controls").clicked() {
+                                    self.field_map_controls = !selected || !self.field_map_controls;
                                     self.tab = tab;
+                                    if tab == SideTab::Sites {
+                                        self.selected_motion = None;
+                                    }
                                 }
                             }
                             ui.with_layout(
@@ -1694,6 +1871,10 @@ impl Console {
                                 },
                             );
                         });
+                        if compact_controls { return; }
+                        if self.selected_field.is_some() && ui.small_button("Collapse map controls").clicked() {
+                            self.field_map_controls = false;
+                        }
                         theme::rule(ui);
                         egui::ScrollArea::vertical()
                             .id_salt("side_tab_scroll")
@@ -1725,11 +1906,17 @@ impl Console {
                                             panels::legend(ui, &legend);
                                         }
                                         None => {
-                                            ui.label("No product is being drawn.");
+                                            ui.label("No scalar-field legend is available.");
                                         }
+                                    }
+                                    if !self.projected.station_motion().is_empty() {
+                                        theme::note(ui, "Motion observations: neutral circular markers use original receiver positions. Hollow means both measures unavailable; a notch means detected clipping. Selection adds an outer ring. Inspect the original window for units, uncertainty and clock limits.");
                                     }
                                 }
                                 SideTab::Sites => {
+                                    if ui.button("Open Sites workspace").clicked() {
+                                        self.view = View::Sites;
+                                    }
                                     if let Some(outbound) = site_ui::panel(
                                         ui,
                                         &mut self.site_ui,
@@ -1754,8 +1941,36 @@ impl Console {
                             .id_salt("inspector_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let inspection = self.inspection();
-                                panels::inspector(ui, inspection.as_ref(), self.measure);
+                                ui.label("Inspect original field");
+                                if field_ui::picker(ui, &self.projected, &mut self.selected_field) {
+                                    self.selected_motion = None;
+                                    self.pinned = None;
+                                    self.field_pinned = None;
+                                    self.field_map_controls = false;
+                                }
+                                if let Some(selected) = &self.selected_motion {
+                                    if ui.button("Clear motion selection").clicked() {
+                                        self.selected_motion = None;
+                                    } else if let Some(channel) =
+                                        motion_ui::inspector(ui, &self.projected, selected)
+                                    {
+                                        self.selected_channel = Some(channel);
+                                        self.view = View::Waveforms;
+                                    }
+                                } else if let Some(selected) = &self.selected_field {
+                                    field_ui::cell_picker(ui, &self.projected, selected, &mut self.field_pinned);
+                                    if self.field_pinned.is_some() && ui.button("Release native cell").clicked() {
+                                        self.field_pinned = None;
+                                    }
+                                    let point=self.field_pinned.or_else(|| {
+                                        self.hovered.zip(scene::map_projection(&self.projected,self.map_camera.as_ref()))
+                                            .and_then(|(point,projection)| field_ui::geographic_focus(&projection,point))
+                                    });
+                                    field_ui::inspector(ui,&self.projected,selected,point.as_ref(),self.backend.position_s(),self.field_pinned.is_some());
+                                } else {
+                                    let inspection = self.inspection();
+                                    panels::inspector(ui, inspection.as_ref(), self.measure);
+                                }
                             });
                     });
             });
@@ -1778,9 +1993,29 @@ impl Console {
                 }),
                 View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
                     let clock_s = console.clock_s();
+                    if let Some(selected) = motion_ui::selector(
+                        ui,
+                        &console.projected,
+                        console.selected_motion.as_ref(),
+                    ) {
+                        console.selected_motion = Some(selected);
+                        console.inspector_visible = true;
+                        console.pinned = None;
+                    }
                     views::stations(ui, &console.projected, clock_s);
                 }),
                 View::Waveforms => self.waveforms(ui),
+                View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
+                    if let Some(outbound) = site_ui::panel(
+                        ui,
+                        &mut console.site_ui,
+                        &console.projected,
+                        &console.backend,
+                        client::now_timestamp(),
+                    ) {
+                        console.site_ui.dispatch(outbound, &console.client);
+                    }
+                }),
                 View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
                     views::provenance(ui, &console.projected);
                 }),
@@ -2117,19 +2352,39 @@ impl Console {
                     .accept_map_pick(latitude, longitude, client::now_timestamp())
             });
             if captured {
+                self.selected_motion = None;
+                self.field_pinned = None;
                 self.tab = SideTab::Sites;
+                self.inspector_visible = true;
                 self.pinned = None;
             } else if let Some(site_id) =
                 scene::site_at(&self.projected, self.map_camera.as_ref(), point)
             {
+                self.selected_motion = None;
+                self.field_pinned = None;
                 self.site_ui.select_from_map(
                     site_id,
                     self.backend.connection.is_current(),
                     &self.client,
                 );
                 self.tab = SideTab::Sites;
+                self.inspector_visible = true;
                 self.pinned = None;
+            } else if !self.site_ui.map_pick_armed()
+                && self.layers.is_on(Layer::Stations)
+                && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
+            {
+                self.selected_motion = Some(id);
+                self.field_pinned = None;
+                self.inspector_visible = true;
+                self.pinned = None;
+            } else if !self.site_ui.map_pick_armed() && self.selected_field.is_some() {
+                self.selected_motion = None;
+                self.pinned = None;
+                self.field_pinned = projection.and_then(|p| field_ui::geographic_focus(&p, point));
+                self.inspector_visible = true;
             } else if !self.site_ui.map_pick_armed() {
+                self.selected_motion = None;
                 // A click off the grid clears the pin rather than holding a
                 // cell the reader did not choose. Armed site capture is kept
                 // until an eligible click or explicit cancellation.
@@ -2137,6 +2392,9 @@ impl Console {
                     .zip(self.projected.grid())
                     .and_then(|(projection, grid)| projection.cell_at(grid, point))
                     .map(|(row, column)| (row, column, point));
+                if self.pinned.is_some() {
+                    self.inspector_visible = true;
+                }
             }
         }
 
@@ -2144,7 +2402,7 @@ impl Console {
             &self.projected,
             self.map_camera.as_ref(),
             self.map_viewport,
-            self.clock_s(),
+            self.backend.position_s(),
             scene::SceneOptions {
                 measure: self.measure,
                 layers: &self.layers,
@@ -2152,6 +2410,10 @@ impl Console {
                 selected_site_id: self
                     .site_ui
                     .selected_site_id()
+                    .map(eew_protocol::OpaqueId::as_str),
+                selected_motion_id: self
+                    .selected_motion
+                    .as_ref()
                     .map(eew_protocol::OpaqueId::as_str),
             },
         );
@@ -2167,9 +2429,15 @@ impl Console {
         );
         let (camera_note, camera_limited) = self.camera_map_note();
         let accessible_map = format!(
-            "{camera_text} {camera_note}. {} {}",
+            "{camera_text} {camera_note}. {} {} {} {}",
             self.context_accessibility_text(rendered_context.as_deref()),
-            site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),)
+            site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),),
+            motion_ui::accessibility_text(&self.projected, self.selected_motion.as_ref()),
+            field_ui::accessibility_text(
+                &self.projected,
+                self.selected_field.as_deref(),
+                self.field_pinned.as_ref()
+            )
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
@@ -2183,17 +2451,38 @@ impl Console {
             paint::paint_context_labels(ui.painter(), context.labels());
         }
         paint::paint_scene(ui.painter(), scientific_layers.marks());
+        if let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned) {
+            let mut held = eew_viz::raster::Scene::new(
+                scientific_layers.marks().width(),
+                scientific_layers.marks().height(),
+                neutral::CANVAS,
+            );
+            field_ui::push_held_cell(
+                &mut held,
+                &self.projected,
+                id,
+                point,
+                self.map_camera.as_ref(),
+            );
+            paint::paint_scene(ui.painter(), &held);
+        }
 
         // An empty canvas and a canvas with nothing on it look identical, and
         // they mean opposite things: one is a backend that has published no
         // geography yet, the other is a map drawn over a region where nothing
         // is happening. The map says which.
-        if self.projected.grid().is_none() || self.map_camera_error.is_some() {
+        if self.map_camera.is_none() || self.map_camera_error.is_some() {
             ui.painter().text(
                 available.center(),
                 egui::Align2::CENTER_CENTER,
                 self.map_camera_error.map_or_else(
                     || match self.backend.connection {
+                        client::Connection::Compatible
+                            if !self.projected.station_motion().is_empty() =>
+                        {
+                            "No admitted motion positions for this map. Inspect observations in Stations."
+                                .to_owned()
+                        }
                         client::Connection::Compatible => {
                             "No geographic product has been published yet.".to_owned()
                         }
@@ -2218,7 +2507,6 @@ impl Console {
         if self.layers.is_on(Layer::Graticule)
             && let Some(projection) =
                 scene::map_projection(&self.projected, self.map_camera.as_ref())
-            && let Some(grid) = self.projected.grid()
         {
             let painter = ui.painter_at(available);
             // Labels sit against the fitted content, not the panel edge. The
@@ -2229,13 +2517,7 @@ impl Console {
                 egui::pos2(content.x, content.y),
                 egui::vec2(content.width, content.height),
             );
-            panels::graticule_labels(
-                &painter,
-                &projection,
-                grid,
-                data_rect,
-                IDENTITY_CHIP_RESERVE,
-            );
+            panels::graticule_labels(&painter, &projection, data_rect, IDENTITY_CHIP_RESERVE);
             if let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
                 panels::scale_label(&painter, &bar);
             }
@@ -2252,7 +2534,22 @@ impl Console {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 // No product, no chip. An identity chip with nothing behind it
                 // would name a measure and a model the console was never sent.
-                if let Some(motion) = self.projected.dominant_motion() {
+                if self.projected.direct_nowcast(self.measure).is_some() {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(panels::MAP_SURFACE_KEY_W, panels::MAP_SURFACE_KEY_H),
+                        egui::Layout::top_down(egui::Align::RIGHT),
+                        |ui| {
+                            let map_legend = legend::legend(
+                                self.surface(),
+                                eew_products::ground_motion::ProductKind::DirectObservedNowcast,
+                                &self.layers,
+                            );
+                            panels::direct_motion_map_key(ui, &map_legend);
+                        },
+                    );
+                } else if self.projected.direct_nowcasts().is_empty()
+                    && let Some(motion) = self.projected.dominant_motion()
+                {
                     ui.allocate_ui_with_layout(
                         egui::vec2(panels::MAP_SURFACE_KEY_W, panels::MAP_SURFACE_KEY_H),
                         egui::Layout::top_down(egui::Align::RIGHT),
@@ -2280,6 +2577,10 @@ impl Console {
                 let (unplaced_detections, unplaced_picks) =
                     self.projected.unplaced_station_products();
                 panels::unplaced_products_status(ui, unplaced_detections, unplaced_picks);
+                let withheld = self.projected.display_withheld_count();
+                if withheld > 0 {
+                    panels::context_map_status(ui, &format!("LIVE DISPLAY · {withheld} original product(s) withheld · inspect Products for clock/lease/parent reasons"), true);
+                }
                 panels::map_footnote(ui, &self.layers);
             });
         });

@@ -27,6 +27,12 @@ pub struct JournalEntry {
 pub enum JournalError {
     #[error("journal capacity must be at least one entry")]
     ZeroCapacity,
+    #[error("retained journal byte limit must be positive")]
+    ZeroByteLimit,
+    #[error("one journal entry exceeds the {maximum} byte retention limit")]
+    EntryByteLimit { maximum: usize },
+    #[error("journal entry cannot be encoded for byte accounting")]
+    EntryEncoding,
     #[error("sequence {observed} does not advance from {last}")]
     SequenceNotAdvancing { last: Sequence, observed: Sequence },
     #[error("sequence exhausted")]
@@ -51,6 +57,9 @@ pub struct RevisionJournal {
     service_instance_id: OpaqueId,
     stream_epoch: OpaqueId,
     entries: VecDeque<JournalEntry>,
+    entry_bytes: VecDeque<usize>,
+    retained_bytes: usize,
+    byte_limit: Option<usize>,
     capacity: usize,
     last_sequence: Sequence,
     /// Retained after eviction so a catch-up request can be answered exactly.
@@ -76,6 +85,9 @@ impl RevisionJournal {
             service_instance_id,
             stream_epoch,
             entries: VecDeque::with_capacity(capacity.min(1024)),
+            entry_bytes: VecDeque::with_capacity(capacity.min(1024)),
+            retained_bytes: 0,
+            byte_limit: None,
             capacity,
             last_sequence: Sequence::ORIGIN,
             earliest_retained: Sequence::ORIGIN,
@@ -112,6 +124,38 @@ impl RevisionJournal {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Bound ephemeral catch-up history by serialized product bytes as well as
+    /// count. Old entries are evicted whole; immutable scientific ledgers are
+    /// separate. This is not an RSS measurement.
+    pub fn limit_retained_bytes(&mut self, maximum: usize) -> Result<(), JournalError> {
+        if maximum == 0 {
+            return Err(JournalError::ZeroByteLimit);
+        }
+        self.byte_limit = Some(maximum);
+        self.evict_over_budget();
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    fn evict_over_budget(&mut self) {
+        while self.entries.len() > self.capacity
+            || self
+                .byte_limit
+                .is_some_and(|limit| self.retained_bytes > limit)
+        {
+            self.entries.pop_front();
+            self.retained_bytes -= self.entry_bytes.pop_front().unwrap_or(0);
+            self.earliest_retained = self
+                .entries
+                .front()
+                .map_or(self.last_sequence, |entry| entry.sequence);
+        }
     }
 
     /// Appends one mutation at the next sequence.
@@ -154,20 +198,26 @@ impl RevisionJournal {
                 observed: entry.sequence,
             });
         }
+        let bytes = serde_json::to_vec(&entry.product)
+            .map_err(|_| JournalError::EntryEncoding)?
+            .len();
+        if let Some(maximum) = self.byte_limit
+            && bytes > maximum
+        {
+            return Err(JournalError::EntryByteLimit { maximum });
+        }
+        let total = self
+            .retained_bytes
+            .checked_add(bytes)
+            .ok_or(JournalError::EntryEncoding)?;
         self.last_sequence = entry.sequence;
         if self.entries.is_empty() {
             self.earliest_retained = entry.sequence;
         }
         self.entries.push_back(entry);
-        while self.entries.len() > self.capacity {
-            // Dropping the oldest entry raises the floor a client can catch up
-            // from. Recording that floor is what lets the backend answer
-            // "resnapshot" precisely instead of guessing.
-            let _evicted = self.entries.pop_front();
-            if let Some(front) = self.entries.front() {
-                self.earliest_retained = front.sequence;
-            }
-        }
+        self.entry_bytes.push_back(bytes);
+        self.retained_bytes = total;
+        self.evict_over_budget();
         Ok(())
     }
 
@@ -186,6 +236,12 @@ impl RevisionJournal {
         }
         if after == self.last_sequence {
             return Ok(Vec::new());
+        }
+        if self.entries.is_empty() {
+            return Err(JournalError::BeyondRetention {
+                requested: after,
+                earliest: self.last_sequence,
+            });
         }
         // A caller at the origin has applied nothing, so anything retained is
         // reachable only if the journal has never evicted.
@@ -230,6 +286,55 @@ mod tests {
 
     fn id(value: &str) -> OpaqueId {
         OpaqueId::new("test", value).expect("valid identifier")
+    }
+
+    #[test]
+    fn byte_eviction_is_whole_and_oversized_append_does_not_change_sequence() {
+        let mut journal = RevisionJournal::new(id("service"), id("epoch"), 100).expect("journal");
+        let size = serde_json::to_vec(&envelope("large", 1))
+            .expect("json")
+            .len();
+        journal.limit_retained_bytes(size * 2).expect("budget");
+        for revision in 1..=3 {
+            journal
+                .append(Operation::Upsert, envelope("large", revision))
+                .expect("append");
+        }
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal.retained_bytes(), size * 2);
+        assert!(matches!(
+            journal.entries_after(Sequence::ORIGIN),
+            Err(JournalError::BeyondRetention { .. })
+        ));
+        assert_eq!(
+            journal
+                .entries_after(Sequence::new(1))
+                .expect("retained")
+                .len(),
+            2
+        );
+        let before = journal.last_sequence();
+        let mut oversized = envelope("large", 4);
+        oversized.payload = serde_json::json!({"large": "x".repeat(size * 3)});
+        assert!(matches!(
+            journal.append(Operation::Upsert, oversized),
+            Err(JournalError::EntryByteLimit { .. })
+        ));
+        assert_eq!(journal.last_sequence(), before);
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal.retained_bytes(), size * 2);
+        journal.limit_retained_bytes(1).expect("small budget");
+        assert!(journal.is_empty());
+        assert!(matches!(
+            journal.entries_after(Sequence::new(2)),
+            Err(JournalError::BeyondRetention { .. })
+        ));
+        assert!(
+            journal
+                .entries_after(before)
+                .expect("already current")
+                .is_empty()
+        );
     }
 
     fn envelope(product: &str, revision: u64) -> ProductEnvelope {

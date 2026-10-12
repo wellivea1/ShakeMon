@@ -19,14 +19,15 @@ use crate::{
     CanonicalOrientationError, CanonicalOrientationStatistics, CanonicalOrientationValidity,
     CanonicalZneSamples, CausalPassbandConfig, CausalResamplingAnalyzer,
     CausalResamplingComponentWindow, CausalResamplingConfig, CausalResamplingError,
-    CausalResamplingStatistics, CausalResponseCorrectionAnalyzer, CausalResponseCorrectionError,
+    CausalResamplingStatistics, CausalResponseCorrectionAnalyzer,
+    CausalResponseCorrectionComponentWindow, CausalResponseCorrectionError,
     CausalResponseCorrectionStatistics, Clock, ClockError, ClockReading, ComponentAssembler,
     ComponentAssemblyConfig, ComponentAssemblyError, ComponentAssemblyStatistics,
     ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceError,
     ComponentCoherenceStatistics, ComponentCoherenceWindow, ComponentCoherenceWindowSummary,
     ComponentGroupKey, ComponentInputObservation, ComponentReleasePolicy, NormalizedWaveformRecord,
-    PhysicalUnit, WaveformHealthAnalyzer, WaveformHealthConfig, WaveformHealthError,
-    WaveformHealthStatistics, WindowIndex,
+    PhysicalUnit, ResponseCorrectionProfile, WaveformHealthAnalyzer, WaveformHealthConfig,
+    WaveformHealthError, WaveformHealthStatistics, WindowIndex,
 };
 
 /// Stable identity for the first product-owned detector-input composition.
@@ -38,6 +39,8 @@ pub struct DetectorInputPipelineConfig {
     component_assembly: ComponentAssemblyConfig,
     waveform_health: WaveformHealthConfig,
     response_correction: CausalPassbandConfig,
+    #[serde(skip_serializing_if = "ResponseCorrectionProfile::is_legacy")]
+    response_correction_profile: ResponseCorrectionProfile,
     resampling: CausalResamplingConfig,
     orientation: CanonicalOrientationConfig,
     component_coherence: ComponentCoherenceConfig,
@@ -57,6 +60,7 @@ impl DetectorInputPipelineConfig {
             component_assembly,
             waveform_health,
             response_correction,
+            response_correction_profile: ResponseCorrectionProfile::LegacyV3,
             resampling,
             orientation,
             component_coherence,
@@ -76,6 +80,20 @@ impl DetectorInputPipelineConfig {
     #[must_use]
     pub const fn response_correction(self) -> CausalPassbandConfig {
         self.response_correction
+    }
+
+    #[must_use]
+    pub const fn with_response_correction_profile(
+        mut self,
+        profile: ResponseCorrectionProfile,
+    ) -> Self {
+        self.response_correction_profile = profile;
+        self
+    }
+
+    #[must_use]
+    pub const fn response_correction_profile(self) -> ResponseCorrectionProfile {
+        self.response_correction_profile
     }
 
     #[must_use]
@@ -214,6 +232,7 @@ pub struct DetectorInputFrameSummary {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectorInputFrame {
     component_window: AssembledComponentWindow,
+    response_correction: CausalResponseCorrectionComponentWindow,
     resampling: CausalResamplingComponentWindow,
     orientation: CanonicalOrientationComponentWindow,
     component_coherence: ComponentCoherenceWindow,
@@ -229,6 +248,12 @@ impl DetectorInputFrame {
     #[must_use]
     pub const fn component_window(&self) -> &AssembledComponentWindow {
         &self.component_window
+    }
+
+    /// Exact corrected inputs consumed by the resampler, without recomputation.
+    #[must_use]
+    pub const fn response_correction(&self) -> &CausalResponseCorrectionComponentWindow {
+        &self.response_correction
     }
 
     #[must_use]
@@ -355,6 +380,7 @@ struct Counters {
 
 struct ProcessedWindow {
     component_window: AssembledComponentWindow,
+    response_correction: CausalResponseCorrectionComponentWindow,
     resampling: CausalResamplingComponentWindow,
     orientation: CanonicalOrientationComponentWindow,
     component_coherence: ComponentCoherenceWindow,
@@ -439,7 +465,10 @@ impl DetectorInputPipeline {
                 release_policy,
             ),
             health: WaveformHealthAnalyzer::new(config.waveform_health()),
-            correction: CausalResponseCorrectionAnalyzer::new(config.response_correction()),
+            correction: CausalResponseCorrectionAnalyzer::with_profile(
+                config.response_correction(),
+                config.response_correction_profile(),
+            ),
             resampling: CausalResamplingAnalyzer::new(config.resampling()),
             orientation: CanonicalOrientationAnalyzer::new(config.orientation()),
             coherence: ComponentCoherenceAnalyzer::new(config.component_coherence()),
@@ -635,6 +664,7 @@ impl DetectorInputPipeline {
 
             processed.push(ProcessedWindow {
                 component_window: window,
+                response_correction: corrected,
                 resampling,
                 orientation,
                 component_coherence,
@@ -710,6 +740,7 @@ impl DetectorInputPipeline {
             };
             frames.push(DetectorInputFrame {
                 component_window: window.component_window,
+                response_correction: window.response_correction,
                 resampling: window.resampling,
                 orientation: window.orientation,
                 component_coherence: window.component_coherence,

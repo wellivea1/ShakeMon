@@ -28,7 +28,7 @@
 /// first frame and reports a settled tree on the second, so a single-pass
 /// harness under-reports and would make a present widget look missing.
 #[cfg(test)]
-fn tree_of(mut contents: impl FnMut(&mut egui::Ui)) -> accesskit::TreeUpdate {
+pub(crate) fn tree_of(mut contents: impl FnMut(&mut egui::Ui)) -> accesskit::TreeUpdate {
     let ctx = egui::Context::default();
     crate::install_fonts(&ctx);
     crate::apply_theme(&ctx);
@@ -58,7 +58,135 @@ const HARNESS_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_rail_retains_failures_and_track_absence_without_expanding_hashes() {
+        let health = crate::projection::development_station_health_for_tests();
+        let backend = crate::client::BackendView {
+            connection: crate::client::Connection::Compatible,
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            products: vec![health],
+            authentication_sha256: Some(eew_protocol::Sha256Hex::parse(&"a".repeat(64)).unwrap()),
+            ..Default::default()
+        };
+        let projected =
+            crate::projection::Projected::from_backend(&backend, std::time::Instant::now());
+        let text = readable(&super::tree_of(|ui| {
+            crate::panels::status_rail(ui, &backend, &projected)
+        }));
+        for expected in [
+            "independent tracks",
+            "counts are displayed original products",
+            "display leases",
+            "station_output_capacity",
+            "unqualified",
+            "connection identities",
+            "processing and product details",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains(&"a".repeat(64)));
+        assert!(!text.contains("science pipeline"));
+    }
+
+    #[test]
+    fn live_lineage_and_pipeline_cannot_claim_a_bundled_replay() {
+        let backend = crate::client::BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: crate::client::Connection::Compatible,
+            products: vec![crate::projection::development_station_health_for_tests()],
+            ..Default::default()
+        };
+        let projected =
+            crate::projection::Projected::from_backend(&backend, std::time::Instant::now());
+        let tree = super::tree_of(|ui| {
+            crate::views::provenance(ui, &projected);
+            crate::panels::status_rail(ui, &backend, &projected);
+        });
+        let text = readable(&tree);
+        for expected in [
+            "development live shadow",
+            "no replay clock or countdown",
+            "unqualified",
+            "display leases",
+            "observations",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        for forbidden in [
+            "bundled fixture",
+            "synthetic attenuation",
+            "no historical session",
+        ] {
+            assert!(!text.contains(forbidden), "false mode claim {forbidden}");
+        }
+    }
     use super::{HARNESS_SIZE, tree_of};
+
+    #[test]
+    fn development_station_health_and_clock_limits_reach_accessibility_tree() {
+        let health = crate::projection::development_station_health_for_tests();
+        let mut feed = eew_backend::FeedHealth::bundled();
+        feed.source_kind = eew_backend::SourceKind::LiveStream;
+        feed.clock_quality = eew_backend::ClockQuality::HostUnqualified;
+        feed.link_state = eew_backend::LinkState::Lost;
+        feed.newest_data_utc = Some("2026-08-20T00:00:00Z".to_owned());
+        let feed = eew_backend::scenario::feed_envelope(
+            &health.producer,
+            health.created_utc,
+            eew_protocol::Revision::FIRST,
+            &feed,
+        )
+        .expect("feed");
+        let projected = crate::projection::Projected::from_envelopes(&[health, feed]);
+        let update = tree_of(|ui| {
+            crate::panels::status_details(ui, &crate::client::BackendView::default(), &projected)
+        });
+        let text = readable(&update);
+        for expected in [
+            "finite capture finished",
+            "supported frames",
+            "known loss events",
+            "discarded batches",
+            "station_output_capacity",
+            "unqualified",
+            "not measured",
+            "warning delivery remains disabled",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(!text.contains("0.0 s old"));
+    }
+
+    #[test]
+    fn live_motion_counters_and_limits_reach_accessibility_tree() {
+        let mut health = crate::projection::development_station_health_for_tests();
+        health.payload_schema_version = eew_backend::live_station::view::MOTION_SCHEMA.to_owned();
+        health.payload["schema_version"] =
+            serde_json::json!(eew_backend::live_station::view::MOTION_SCHEMA);
+        health.payload["motion"] = serde_json::json!({"configuration_sha256":"3".repeat(64),"windows":12,"pga_available":12,"pgv_available":0,"expiry_products":2,"conversion_resets":3});
+        let mut feed = eew_backend::FeedHealth::bundled();
+        feed.clock_quality = eew_backend::ClockQuality::HostUnqualified;
+        let feed = eew_backend::scenario::feed_envelope(
+            &health.producer,
+            health.created_utc,
+            eew_protocol::Revision::FIRST,
+            &feed,
+        )
+        .expect("feed");
+        let projected = crate::projection::Projected::from_envelopes(&[health, feed]);
+        let text = readable(&tree_of(|ui| {
+            crate::panels::status_details(ui, &crate::client::BackendView::default(), &projected)
+        }));
+        for expected in [
+            "independent motion windows",
+            "pga / pgv supported windows",
+            "motion withdrawals",
+            "unknown calibrated uncertainty",
+            "source-clock accuracy",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+    }
     use crate::{
         client::{BackendView, Connection},
         panels::{self, Transport},
@@ -112,6 +240,69 @@ mod tests {
 ",
             )
             .to_lowercase()
+    }
+
+    #[test]
+    fn acknowledged_lifecycle_state_and_qualification_reach_accessibility_tree() {
+        let projected = crate::projection::lifecycle_for_tests();
+        let update = tree_of(|ui| views::lifecycle_details(ui, &projected));
+        let text = readable(&update);
+        for expected in [
+            "event lifecycle",
+            "source solutions unavailable",
+            "host utc",
+            "unqualified",
+            "event 1",
+            "revision 1",
+            "tentative",
+            "expiry",
+            "clock epoch",
+            "acknowledged commit",
+            "evidence",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(projected.hypocenter().is_none());
+        assert_eq!(projected.lifecycle_views().len(), 1);
+        assert_eq!(projected.lifecycle_views()[0].rows[0].event_sequence, 1);
+    }
+
+    #[test]
+    fn acknowledged_decision_state_provenance_and_limits_reach_accessibility_tree() {
+        let projected = crate::projection::Projected::from_envelopes(
+            &crate::projection::decision_envelopes_for_tests(),
+        );
+        let update = tree_of(|ui| views::decision_details(ui, &projected));
+        let text = readable(&update);
+        for expected in [
+            "local decision lifecycle",
+            "scientific policy",
+            "notifications unavailable",
+            "unverified",
+            "unqualified",
+            "decision 1",
+            "revision 1",
+            "active",
+            "issue",
+            "policy ordinal",
+            "evaluation",
+            "target",
+            "snapshot",
+            "expiry",
+            "clock epoch",
+            "acknowledged commit",
+            "evidence",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(projected.hypocenter().is_none());
+        assert_eq!(
+            projected.decision_views()[0].records[0]
+                .identity
+                .decision_id
+                .sequence,
+            1
+        );
     }
 
     /// Nodes of an interactive role, as `(role, label)`.
@@ -372,8 +563,14 @@ mod tests {
             ),
             hold: Hold::Pinned,
         };
-        let inspection = scene::inspect(&bundled, camera.as_ref(), 7.5, &focus)
-            .expect("a point inside the grid");
+        let inspection = scene::inspect(
+            &bundled,
+            camera.as_ref(),
+            Some(7.5),
+            &focus,
+            eew_viz::ramp::Measure::Pga,
+        )
+        .expect("a point inside the grid");
 
         let update = tree_of(|ui| panels::inspector(ui, Some(&inspection), Measure::Pga));
         let text = readable(&update);

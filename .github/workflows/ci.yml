@@ -105,7 +105,13 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # Windows completed every Rust test but reached 45 minutes during doctests.
+    # Preserve the complete suite and its existing per-test/collector deadlines.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
+    env:
+      # Full parser-corpus checks must not compete with other heavy tests.
+      # Preserve the existing 60-second per-test deadline and complete corpus.
+      NEXTEST_TEST_THREADS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -120,7 +126,16 @@ jobs:
         run: rustup toolchain install 1.97.0 --profile minimal
       - name: Install pinned nextest
         run: cargo install cargo-nextest --version 0.9.143 --locked
+      - name: Select physical macOS temporary directory
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          task_tmp_dir="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+          printf 'TMPDIR=%s/\n' "$task_tmp_dir" >> "$GITHUB_ENV"
       - name: Run deterministic workspace tests
+        env:
+          # nextest executes each test from its package directory.
+          EEW_BUNDLED_DEMO_TRACE_PATH: ${{ github.workspace }}/target/validation/bundled-demo-playback.json
         run: cargo nextest run --workspace --all-features --profile ci
       - name: Run documentation tests
         run: cargo test --workspace --doc
@@ -132,6 +147,14 @@ jobs:
         with:
           name: nextest-junit-${{ matrix.os }}
           path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Retain synthetic demo fingerprint trace
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bundled-demo-playback-${{ matrix.os }}
+          path: target/validation/bundled-demo-playback.json
           if-no-files-found: warn
           retention-days: 14
 
@@ -154,7 +177,9 @@ jobs:
   fuzz-sanitizer-linux:
     name: fuzz-sanitizer-linux (${{ matrix.target }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Retain all 100,000 cases: this target reached only ~19,000 before the
+    # previous job limit canceled it. Other target budgets stay unchanged.
+    timeout-minutes: ${{ matrix.target == 'context_package' && 120 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -215,6 +240,8 @@ jobs:
     name: coverage-linux
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      NEXTEST_TEST_THREADS: "1"
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -227,6 +254,13 @@ jobs:
       - name: Create coverage artifact directory
         run: mkdir -p target/coverage
       - name: Generate engineering coverage
+        # The previous instrumented build left only 28 MB free. Keep module/line
+        # debug information without type/variable symbols or incremental caches.
+        # Test selection, assertions, overflow checks and coverage stay enabled.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "1"
+          CARGO_PROFILE_TEST_DEBUG: "1"
+          CARGO_INCREMENTAL: "0"
         run: cargo llvm-cov nextest --workspace --all-features --profile ci --lcov --output-path target/coverage/lcov.info
       - name: Upload coverage artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -11,12 +11,14 @@ description = "Headless authoritative backend: product store, replay clock, comm
 workspace = true
 
 [dependencies]
+eew-capture.workspace = true
 eew-core.workspace = true
 eew-detect.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
 eew-products.workspace = true
 eew-protocol.workspace = true
+eew-source.workspace = true
 eew-station.workspace = true
 # The encoder is a real dependency, not a test one: the synthetic session a
 # tester is handed is written by this crate, and the suite opens what it writes.
@@ -29,6 +31,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+ring.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 eew-domain.workspace = true

@@ -24,8 +24,16 @@ use sha2::{Digest, Sha256};
 
 /// The legacy descriptor schema, retained for waveform-only H1 sessions.
 pub const HISTORICAL_SESSION_SCHEMA_V1: &str = "eew.historical-session/1";
-/// The current descriptor schema, which can declare an ADR-0041 stream registry.
+/// Default waveform descriptor, with an optional ADR-0041 stream registry.
 pub const HISTORICAL_SESSION_SCHEMA: &str = "eew.historical-session/2";
+/// Descriptor extension permitting hash-bound external STP phases.
+pub const HISTORICAL_SESSION_SCHEMA_V3: &str = "eew.historical-session/3";
+/// Explicit optional development source fitting and modeled availability.
+pub const HISTORICAL_SESSION_SCHEMA_V4: &str = "eew.historical-session/4";
+/// Explicit selection of the compensated development station-processing path.
+pub const HISTORICAL_SESSION_SCHEMA_V5: &str = "eew.historical-session/5";
+/// Optional source fitting from the actual unselected station-pick producer.
+pub const HISTORICAL_SESSION_SCHEMA_V6: &str = "eew.historical-session/6";
 /// The independently versioned stream-registry contract carried by schema 2.
 pub const HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA: &str =
     "eew.historical-session.expected-stream-registry/1";
@@ -54,12 +62,17 @@ pub enum ReferenceKind {
     StationMetadata,
     /// A capture receipt or ledger from this project's own acquisition.
     CaptureReceipt,
+    /// Retrospective SCEDC STP phase references, not system picks or arrival clocks.
+    ExternalStpPhases,
 }
 
 /// One file the session depends on.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileReference {
+    /// Schema-6 StationXML retrieval URL, overriding the legacy session fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_source_url: Option<String>,
     pub kind: ReferenceKind,
     /// Where the file is, on the machine opening the session.
     pub path: PathBuf,
@@ -170,6 +183,16 @@ pub enum HistoricalStreamRequirement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HistoricalSession {
+    /// Optional independent band-limited PGA/PGV, with explicit /5 processing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_motion_development: Option<crate::station_motion::HistoricalMotionConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_source_development: Option<crate::source::SystemSourceConfig>,
+    /// Absent descriptors preserve the released legacy processing path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_processing: Option<HistoricalStationProcessing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_development: Option<crate::source::HistoricalSourceConfig>,
     pub schema_version: String,
     /// Stable identity for this session.
     pub session_id: String,
@@ -213,6 +236,15 @@ pub struct HistoricalSession {
     /// like its own source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_source_url: Option<String>,
+}
+
+/// Input processing selection, independent of detector threshold selection.
+/// Development admission is limited to the declared epochs, units and rates;
+/// selecting this path does not qualify another instrument or any warning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoricalStationProcessing {
+    CompensatedAnchorV5Development,
 }
 
 /// A validated descriptor registry and the exact core registry it authorizes.
@@ -518,8 +550,37 @@ pub struct ExternalReference {
 /// that will be worked around.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SessionError {
+    #[error(
+        "metadata source URL at file reference {index} requires StationMetadata and session schema 6"
+    )]
+    InvalidFileMetadataSourceUrl { index: usize },
+    #[error("development source configuration requires historical-session schema 4, 5 or 6")]
+    SourceRequiresSchema4,
+    #[error("explicit station processing requires historical-session schema 5 or 6")]
+    StationProcessingRequiresSchema5,
+    #[error(
+        "system source configuration requires historical-session schema 6 and explicit compensated development processing"
+    )]
+    InvalidSystemSourceMode,
+    #[error(
+        "station motion requires historical-session schema 6 and explicit compensated development processing"
+    )]
+    InvalidMotionMode,
+    #[error("invalid historical station motion configuration: {reason}")]
+    InvalidMotionConfig { reason: String },
+    #[error("invalid development source configuration: {reason}")]
+    InvalidSourceConfig { reason: String },
     #[error("session schema {observed} is not supported")]
     UnsupportedSchema { observed: String },
+    #[error("external STP phase references require historical-session schema 3, 4, 5 or 6")]
+    ExternalPhasesRequireSchema3,
+    #[error("external STP reference {path} is invalid: {reason}")]
+    InvalidExternalPhases {
+        path: PathBuf,
+        reason: eew_ingest::stp_phase::StpPhaseError,
+    },
+    #[error("the session has {observed} external phase observations, over {maximum}")]
+    TooManyExternalPhases { observed: usize, maximum: usize },
     #[error("the session names no channels")]
     NoChannels,
     #[error("the session names no files")]
@@ -584,6 +645,7 @@ pub enum SessionError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedSession {
     descriptor: HistoricalSession,
+    descriptor_origin: Option<(PathBuf, eew_protocol::Sha256Hex)>,
     /// The verified files, with the bytes their digests were taken over.
     verified: Vec<VerifiedFile>,
 }
@@ -594,9 +656,17 @@ pub struct VerifiedFile {
     pub reference: FileReference,
     pub size_bytes: u64,
     verified_bytes: Option<Vec<u8>>,
+    external_phases: Option<eew_ingest::stp_phase::StpPhaseFile>,
 }
 
 impl VerifiedSession {
+    #[must_use]
+    pub fn descriptor_origin(&self) -> Option<(&Path, eew_protocol::Sha256Hex)> {
+        self.descriptor_origin
+            .as_ref()
+            .map(|(path, hash)| (path.as_path(), *hash))
+    }
+
     #[must_use]
     pub const fn descriptor(&self) -> &HistoricalSession {
         &self.descriptor
@@ -639,6 +709,13 @@ impl VerifiedSession {
 }
 
 impl VerifiedFile {
+    /// Complete parsed references over these exact verified bytes.
+    /// No availability clock or scientific selection is inferred.
+    #[must_use]
+    pub const fn external_phases(&self) -> Option<&eew_ingest::stp_phase::StpPhaseFile> {
+        self.external_phases.as_ref()
+    }
+
     pub(crate) fn take_verified_bytes(&mut self) -> Option<Vec<u8>> {
         self.verified_bytes.take()
     }
@@ -654,11 +731,81 @@ impl VerifiedFile {
 pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionError> {
     if !matches!(
         descriptor.schema_version.as_str(),
-        HISTORICAL_SESSION_SCHEMA_V1 | HISTORICAL_SESSION_SCHEMA
+        HISTORICAL_SESSION_SCHEMA_V1
+            | HISTORICAL_SESSION_SCHEMA
+            | HISTORICAL_SESSION_SCHEMA_V3
+            | HISTORICAL_SESSION_SCHEMA_V4
+            | HISTORICAL_SESSION_SCHEMA_V5
+            | HISTORICAL_SESSION_SCHEMA_V6
     ) {
         return Err(SessionError::UnsupportedSchema {
             observed: descriptor.schema_version.clone(),
         });
+    }
+    for (index, file) in descriptor.files.iter().enumerate() {
+        if file.metadata_source_url.is_some()
+            && (descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+                || file.kind != ReferenceKind::StationMetadata)
+        {
+            return Err(SessionError::InvalidFileMetadataSourceUrl { index });
+        }
+    }
+    if descriptor.station_processing.is_some()
+        && !matches!(
+            descriptor.schema_version.as_str(),
+            HISTORICAL_SESSION_SCHEMA_V5 | HISTORICAL_SESSION_SCHEMA_V6
+        )
+    {
+        return Err(SessionError::StationProcessingRequiresSchema5);
+    }
+    if let Some(config) = &descriptor.station_motion_development {
+        if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || descriptor.station_processing
+                != Some(HistoricalStationProcessing::CompensatedAnchorV5Development)
+        {
+            return Err(SessionError::InvalidMotionMode);
+        }
+        config
+            .validate()
+            .map_err(|reason| SessionError::InvalidMotionConfig { reason })?;
+        if config.site_policy_development.is_some()
+            && !matches!(
+                descriptor.evidence_class.as_str(),
+                "historical_scientific_replay" | "synthetic_fault_injection"
+            )
+        {
+            return Err(SessionError::InvalidMotionConfig {
+                reason:"site policy preview requires the declared historical-scientific or synthetic development evidence class".to_owned(),
+            });
+        }
+    }
+    if let Some(config) = &descriptor.system_source_development {
+        if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || descriptor.station_processing
+                != Some(HistoricalStationProcessing::CompensatedAnchorV5Development)
+        {
+            return Err(SessionError::InvalidSystemSourceMode);
+        }
+        config
+            .validate()
+            .map_err(|reason| SessionError::InvalidSourceConfig {
+                reason: reason.to_string(),
+            })?;
+    }
+    if let Some(config) = &descriptor.source_development {
+        if !matches!(
+            descriptor.schema_version.as_str(),
+            HISTORICAL_SESSION_SCHEMA_V4
+                | HISTORICAL_SESSION_SCHEMA_V5
+                | HISTORICAL_SESSION_SCHEMA_V6
+        ) {
+            return Err(SessionError::SourceRequiresSchema4);
+        }
+        config
+            .validate()
+            .map_err(|reason| SessionError::InvalidSourceConfig {
+                reason: reason.to_string(),
+            })?;
     }
     if descriptor.channels.is_empty() {
         return Err(SessionError::NoChannels);
@@ -704,6 +851,17 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     }
     let mut path_set = BTreeSet::new();
     for reference in &descriptor.files {
+        if reference.kind == ReferenceKind::ExternalStpPhases
+            && !matches!(
+                descriptor.schema_version.as_str(),
+                HISTORICAL_SESSION_SCHEMA_V3
+                    | HISTORICAL_SESSION_SCHEMA_V4
+                    | HISTORICAL_SESSION_SCHEMA_V5
+                    | HISTORICAL_SESSION_SCHEMA_V6
+            )
+        {
+            return Err(SessionError::ExternalPhasesRequireSchema3);
+        }
         if !path_set.insert(reference.path.clone()) {
             return Err(SessionError::DuplicateFile {
                 path: reference.path.clone(),
@@ -721,7 +879,12 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
                     path: reference.path.clone(),
                 });
             }
-            (ReferenceKind::StationMetadata | ReferenceKind::CaptureReceipt, Some(_)) => {
+            (
+                ReferenceKind::StationMetadata
+                | ReferenceKind::CaptureReceipt
+                | ReferenceKind::ExternalStpPhases,
+                Some(_),
+            ) => {
                 return Err(SessionError::UnexpectedFileSource {
                     path: reference.path.clone(),
                 });
@@ -756,8 +919,19 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
 
     let mut verified = Vec::with_capacity(descriptor.files.len());
     let mut total_bytes = 0_u64;
+    let mut phase_observations = 0_usize;
     for reference in &descriptor.files {
         let file = verify_file(reference)?;
+        phase_observations = phase_observations.saturating_add(
+            file.external_phases()
+                .map_or(0, |phases| phases.observations.len()),
+        );
+        if phase_observations > eew_ingest::stp_phase::MAX_STP_PHASE_OBSERVATIONS {
+            return Err(SessionError::TooManyExternalPhases {
+                observed: phase_observations,
+                maximum: eew_ingest::stp_phase::MAX_STP_PHASE_OBSERVATIONS,
+            });
+        }
         total_bytes = total_bytes.saturating_add(file.size_bytes);
         if total_bytes > MAX_TOTAL_REFERENCED_BYTES {
             return Err(SessionError::TotalFilesTooLarge {
@@ -770,6 +944,7 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     Ok(VerifiedSession {
         descriptor,
         verified,
+        descriptor_origin: None,
     })
 }
 
@@ -809,7 +984,16 @@ pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
             reference.path = base.join(&reference.path);
         }
     }
-    verify(descriptor)
+    let mut verified = verify(descriptor)?;
+    verified.descriptor_origin = Some((
+        // Keep the spelling used to resolve relative file references. A
+        // canonicalized descriptor path could change their recorded identities.
+        path.to_path_buf(),
+        eew_protocol::Sha256Hex::from_content_hash(eew_domain::ContentHash::from_bytes(
+            Sha256::digest(&bytes).into(),
+        )),
+    ));
+    Ok(verified)
 }
 
 fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> {
@@ -817,20 +1001,25 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
         path: reference.path.clone(),
     })?;
     let size_bytes = metadata.len();
-    if size_bytes > MAX_REFERENCED_FILE_BYTES {
+    let maximum = if reference.kind == ReferenceKind::ExternalStpPhases {
+        u64::try_from(eew_ingest::stp_phase::MAX_STP_PHASE_BYTES).unwrap_or(u64::MAX)
+    } else {
+        MAX_REFERENCED_FILE_BYTES
+    };
+    if size_bytes > maximum {
         return Err(SessionError::FileTooLarge {
             path: reference.path.clone(),
             observed: size_bytes,
-            maximum: MAX_REFERENCED_FILE_BYTES,
+            maximum,
         });
     }
-    let bytes = read_bounded(&reference.path, MAX_REFERENCED_FILE_BYTES)?;
+    let bytes = read_bounded(&reference.path, maximum)?;
     let observed_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if observed_size > MAX_REFERENCED_FILE_BYTES {
+    if observed_size > maximum {
         return Err(SessionError::FileTooLarge {
             path: reference.path.clone(),
             observed: observed_size,
-            maximum: MAX_REFERENCED_FILE_BYTES,
+            maximum,
         });
     }
     let observed = hex(&Sha256::digest(&bytes));
@@ -841,10 +1030,23 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
             observed,
         });
     }
+    let external_phases = if reference.kind == ReferenceKind::ExternalStpPhases {
+        Some(
+            eew_ingest::stp_phase::parse_stp_phase(&bytes).map_err(|reason| {
+                SessionError::InvalidExternalPhases {
+                    path: reference.path.clone(),
+                    reason,
+                }
+            })?,
+        )
+    } else {
+        None
+    };
     Ok(VerifiedFile {
         reference: reference.clone(),
         size_bytes: observed_size,
         verified_bytes: Some(bytes),
+        external_phases,
     })
 }
 
@@ -909,6 +1111,10 @@ mod tests {
 
     fn session(files: Vec<FileReference>, channels: Vec<String>) -> HistoricalSession {
         HistoricalSession {
+            station_motion_development: None,
+            system_source_development: None,
+            station_processing: None,
+            source_development: None,
             schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
             session_id: "session.test".to_owned(),
             evidence_class: "historical_scientific_replay".to_owned(),
@@ -932,12 +1138,14 @@ mod tests {
         let descriptor = session(
             vec![
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::WaveformObject,
                     path: waveform,
                     sha256: waveform_hash,
                     canonical_source: Some("FDSN:XF_TEST_00_H_H_Z".to_owned()),
                 },
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::StationMetadata,
                     path: metadata,
                     sha256: metadata_hash,
@@ -973,6 +1181,7 @@ mod tests {
         let descriptor = session(
             vec![
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::WaveformObject,
                     path: waveform,
                     // A digest of something else entirely.
@@ -980,6 +1189,7 @@ mod tests {
                     canonical_source: Some("FDSN:XF_TEST_00_H_H_Z".to_owned()),
                 },
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::StationMetadata,
                     path: metadata,
                     sha256: metadata_hash,
@@ -1008,12 +1218,14 @@ mod tests {
         let descriptor = session(
             vec![
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::WaveformObject,
                     path: scratch.directory.join("never-written.ms"),
                     sha256: "0".repeat(64),
                     canonical_source: Some("FDSN:XF_TEST_00_H_H_Z".to_owned()),
                 },
                 FileReference {
+                    metadata_source_url: None,
                     kind: ReferenceKind::StationMetadata,
                     path: metadata,
                     sha256: metadata_hash,
@@ -1036,6 +1248,7 @@ mod tests {
         // out.
         let mut empty_channels = session(Vec::new(), Vec::new());
         empty_channels.files = vec![FileReference {
+            metadata_source_url: None,
             kind: ReferenceKind::StationMetadata,
             path: PathBuf::from("nowhere"),
             sha256: "0".repeat(64),
@@ -1048,6 +1261,7 @@ mod tests {
 
         let mut backwards = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::StationMetadata,
                 path: PathBuf::from("nowhere"),
                 sha256: "0".repeat(64),
@@ -1063,6 +1277,7 @@ mod tests {
     fn waveforms_without_metadata_are_refused() {
         let descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::WaveformObject,
                 path: PathBuf::from("nowhere.ms"),
                 sha256: "0".repeat(64),
@@ -1079,6 +1294,7 @@ mod tests {
     fn a_channel_with_no_material_behind_it_is_refused() {
         let descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::StationMetadata,
                 path: PathBuf::from("nowhere.xml"),
                 sha256: "0".repeat(64),
@@ -1098,6 +1314,7 @@ mod tests {
     fn a_descriptor_round_trips_through_its_own_schema() {
         let descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::WaveformObject,
                 path: PathBuf::from("data.ms"),
                 sha256: "a".repeat(64),
@@ -1145,6 +1362,7 @@ mod tests {
     fn legacy_schema_one_remains_readable_but_cannot_author_science() {
         let mut descriptor = session(
             vec![FileReference {
+                metadata_source_url: None,
                 kind: ReferenceKind::WaveformObject,
                 path: PathBuf::from("data.ms"),
                 sha256: "a".repeat(64),

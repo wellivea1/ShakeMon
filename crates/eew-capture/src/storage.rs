@@ -569,6 +569,10 @@ impl FilesystemCaptureStorage {
     }
 
     fn observe_storage(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+        retry_disappeared_temporary_observation(|| self.observe_storage_once())
+    }
+
+    fn observe_storage_once(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
         let entries = fs::read_dir(&self.root)
             .map_err(|source| CaptureError::io("monitor_capture_directory", &self.root, source))?;
         let mut finalized_bytes = 0_u64;
@@ -584,18 +588,13 @@ impl FilesystemCaptureStorage {
                     file_name: "<non-UTF-8>".to_owned(),
                 }
             })?;
-            let file_type = entry.file_type().map_err(|source| {
-                CaptureError::io("inspect_capture_directory_entry", entry.path(), source)
+            let metadata = fs::symlink_metadata(entry.path()).map_err(|source| {
+                CaptureError::io("measure_capture_directory_entry", entry.path(), source)
             })?;
-            if !file_type.is_file() {
+            if !metadata.file_type().is_file() {
                 return Err(CaptureError::UnexpectedStorageEntry { file_name: name });
             }
-            let length = entry
-                .metadata()
-                .map_err(|source| {
-                    CaptureError::io("measure_capture_directory_entry", entry.path(), source)
-                })?
-                .len();
+            let length = metadata.len();
             if is_temporary_file_name(&name) {
                 temporary_bytes = temporary_bytes.checked_add(length).ok_or_else(|| {
                     CaptureError::StorageFailure {
@@ -649,6 +648,28 @@ impl CaptureStorageInventoryMonitor for FilesystemCaptureStorage {
     }
 
     fn inventory(&self, maximum_objects: usize) -> Result<CaptureStorageInventory, CaptureError> {
+        // DirEntry metadata can be cached. Use a fresh, non-following read so
+        // the type and size describe the same current object on every host.
+        self.inventory_with_measurement(maximum_objects, |entry| fs::symlink_metadata(entry.path()))
+    }
+}
+
+impl FilesystemCaptureStorage {
+    fn inventory_with_measurement(
+        &self,
+        maximum_objects: usize,
+        mut measure: impl FnMut(&fs::DirEntry) -> std::io::Result<fs::Metadata>,
+    ) -> Result<CaptureStorageInventory, CaptureError> {
+        retry_disappeared_temporary_observation(|| {
+            self.inventory_once(maximum_objects, &mut measure)
+        })
+    }
+
+    fn inventory_once(
+        &self,
+        maximum_objects: usize,
+        measure: &mut impl FnMut(&fs::DirEntry) -> std::io::Result<fs::Metadata>,
+    ) -> Result<CaptureStorageInventory, CaptureError> {
         if maximum_objects == 0 {
             return Err(CaptureError::InvalidInventoryLimit);
         }
@@ -671,18 +692,13 @@ impl CaptureStorageInventoryMonitor for FilesystemCaptureStorage {
                     file_name: "<non-UTF-8>".to_owned(),
                 }
             })?;
-            let file_type = entry.file_type().map_err(|source| {
-                CaptureError::io("inspect_capture_inventory_entry", entry.path(), source)
+            let metadata = measure(&entry).map_err(|source| {
+                CaptureError::io("measure_capture_inventory_entry", entry.path(), source)
             })?;
-            if !file_type.is_file() {
+            if !metadata.file_type().is_file() {
                 return Err(CaptureError::UnexpectedStorageEntry { file_name: name });
             }
-            let size_bytes = entry
-                .metadata()
-                .map_err(|source| {
-                    CaptureError::io("measure_capture_inventory_entry", entry.path(), source)
-                })?
-                .len();
+            let size_bytes = metadata.len();
             let kind = if is_temporary_file_name(&name) {
                 CaptureStorageInventoryObjectKind::Temporary
             } else {
@@ -1070,6 +1086,31 @@ fn is_temporary_file_name(file_name: &str) -> bool {
         && (file_name.starts_with(".eew-capture-") || file_name.starts_with(".eew-object-"))
 }
 
+/// Atomic finalization can remove a temporary entry after directory enumeration.
+/// Discard the entire partial observation and retry at most twice. Never hide a
+/// missing finalized object, permissions failure, or other storage error.
+fn retry_disappeared_temporary_observation<T>(
+    mut observe: impl FnMut() -> Result<T, CaptureError>,
+) -> Result<T, CaptureError> {
+    for _ in 0..2 {
+        let result = observe();
+        if matches!(
+            &result,
+            Err(CaptureError::Io {
+                operation: "measure_capture_directory_entry" | "measure_capture_inventory_entry",
+                path,
+                source,
+            }) if source.kind() == std::io::ErrorKind::NotFound
+                && path.file_name().and_then(|name| name.to_str())
+                    .is_some_and(is_temporary_file_name)
+        ) {
+            continue;
+        }
+        return result;
+    }
+    observe()
+}
+
 #[cfg(unix)]
 pub(crate) fn sync_directory(root: &Path) -> Result<(), CaptureError> {
     std::fs::File::open(root)
@@ -1375,6 +1416,106 @@ mod tests {
             storage.inventory(0),
             Err(crate::CaptureError::InvalidInventoryLimit)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_restarts_after_atomic_temporary_finalization()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(directory.path())?;
+        let final_name = "new.eewc";
+        let temporary_name = format!("{}fixture.tmp", capture_temporary_file_prefix(final_name)?);
+        fs::write(directory.path().join("old.eewc"), b"retained")?;
+        fs::write(directory.path().join(&temporary_name), b"new")?;
+        let mut finalized = false;
+        let inventory = storage.inventory_with_measurement(2, |entry| {
+            if entry.file_name() == temporary_name.as_str() && !finalized {
+                fs::rename(entry.path(), directory.path().join(final_name))?;
+                finalized = true;
+            }
+            fs::symlink_metadata(entry.path())
+        })?;
+        assert!(
+            finalized,
+            "must exercise the actual vanished-entry boundary"
+        );
+        assert_eq!(inventory.objects().len(), 2);
+        assert_eq!(inventory.snapshot().finalized_bytes(), 11);
+        assert_eq!(inventory.snapshot().finalized_file_count(), 2);
+        assert_eq!(inventory.snapshot().temporary_bytes(), 0);
+        assert_eq!(inventory.snapshot().temporary_file_count(), 0);
+        assert!(
+            inventory
+                .objects()
+                .iter()
+                .all(|object| { object.kind() == CaptureStorageInventoryObjectKind::Finalized })
+        );
+        assert_eq!(storage.read(final_name)?, b"new");
+        assert_eq!(storage.read("old.eewc")?, b"retained");
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_refuses_a_disappeared_finalized_object_without_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(directory.path())?;
+        fs::write(directory.path().join("final.eewc"), b"durable")?;
+        let mut measurements = 0;
+        let result = storage.inventory_with_measurement(1, |entry| {
+            measurements += 1;
+            fs::remove_file(entry.path())?;
+            fs::symlink_metadata(entry.path())
+        });
+        assert_eq!(measurements, 1);
+        assert!(matches!(result, Err(crate::CaptureError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound));
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_temporary_retries_are_bounded_and_preserve_other_io_failures()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(directory.path())?;
+        let name = format!(
+            "{}fixture.tmp",
+            capture_temporary_file_prefix("final.eewc")?
+        );
+        fs::write(directory.path().join(&name), b"pending")?;
+        for (kind, expected_measurements) in [
+            (std::io::ErrorKind::NotFound, 3),
+            (std::io::ErrorKind::PermissionDenied, 1),
+        ] {
+            let mut measurements = 0;
+            let result = storage.inventory_with_measurement(1, |_| {
+                measurements += 1;
+                Err(std::io::Error::new(kind, "injected metadata failure"))
+            });
+            assert_eq!(measurements, expected_measurements);
+            assert!(matches!(result, Err(crate::CaptureError::Io { source, .. })
+                if source.kind() == kind));
+        }
+        assert_eq!(storage.inventory(1)?.snapshot().temporary_bytes(), 7);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_refuses_a_replacement_directory_from_fresh_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let storage = FilesystemCaptureStorage::new(directory.path())?;
+        fs::write(directory.path().join("final.eewc"), b"durable")?;
+        let result = storage.inventory_with_measurement(1, |entry| {
+            fs::remove_file(entry.path())?;
+            fs::create_dir(entry.path())?;
+            fs::symlink_metadata(entry.path())
+        });
+        assert!(
+            matches!(result, Err(crate::CaptureError::UnexpectedStorageEntry { file_name })
+            if file_name == "final.eewc")
+        );
         Ok(())
     }
 

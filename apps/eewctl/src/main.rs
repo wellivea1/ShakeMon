@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+use eew_backend::lifecycle::BackendLifecycle;
 use eew_capture::{
     CaptureReceipt, FilesystemCaptureStorage, VerifiedCapture, verify_capture_directory,
     verify_capture_directory_bounded,
@@ -38,17 +39,22 @@ use eew_core::{
     write_canonical_input_ledger_file,
 };
 use eew_domain::{
-    EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
-    UtcTimestamp,
+    ContentHash, EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp,
+    TransportSessionId, UtcTimestamp,
 };
 use eew_ingest::{
     SeedLinkProtocol, StationXmlLimits, StationXmlSnapshotProvenance, admit_stationxml,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 const FIXTURE_BYTES: &[u8] = include_bytes!("../../../tests/fixtures/synthetic-transport.bin");
 const FIXTURE_UTC_NANOS: i64 = 1_800_000_000_000_000_000;
 const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
+
+mod decision_content;
+mod decision_events;
+mod development_signing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -71,6 +77,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Create a new private Ed25519 development key and emit only its public pin.
+    DevelopmentSigningKey {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Inspect stopped decision storage from independently retained anchors.
+    Decision {
+        #[command(subcommand)]
+        command: DecisionCommand,
+    },
+    /// Inspect or explicitly continue stopped lifecycle storage from retained anchors.
+    Lifecycle {
+        #[command(subcommand)]
+        command: LifecycleCommand,
+    },
     /// Validate strict local configuration.
     Config {
         #[command(subcommand)]
@@ -101,6 +122,120 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum LifecycleCommand {
+    /// Verify recorded state without clock recovery, acknowledgement or writes.
+    Inspect {
+        #[command(flatten)]
+        source: LifecycleSource,
+    },
+    /// Seal a verified stopped journal and preserve its exact state in a successor.
+    Continue {
+        #[command(flatten)]
+        source: LifecycleSource,
+        /// New root, or the exact registered destination of an interrupted handoff.
+        #[arg(long)]
+        destination: PathBuf,
+        /// Caller-declared software identity for the successor genesis.
+        #[arg(long)]
+        software_sha256: String,
+        /// Caller-declared configuration identity for the successor genesis.
+        #[arg(long)]
+        configuration_sha256: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DecisionCommand {
+    /// Bind all retained decision event references to anchored retained event revisions.
+    VerifyEvents {
+        #[command(flatten)]
+        source: DecisionSource,
+        #[command(flatten)]
+        events: decision_events::EventSource,
+        #[arg(long, default_value_t = 4096)]
+        max_unique_event_refs: usize,
+        /// Cooperative deadline for binding after both chains have been replayed.
+        #[arg(long, default_value_t = 60000)]
+        deadline_millis: u64,
+        /// Bound the complete JSON result before any output is written.
+        #[arg(long, default_value_t = 16777216, value_parser = clap::value_parser!(u64).range(4096..=67108864))]
+        max_output_bytes: u64,
+    },
+    /// Seal a verified stopped journal and preserve its exact state in a successor.
+    Continue {
+        #[command(flatten)]
+        source: DecisionSource,
+        /// New root, or the exact registered destination of an interrupted handoff.
+        #[arg(long)]
+        destination: PathBuf,
+        /// Caller-declared software identity for the successor genesis.
+        #[arg(long)]
+        software_sha256: String,
+        /// Caller-declared configuration identity for the successor genesis.
+        #[arg(long)]
+        configuration_sha256: String,
+    },
+    /// Verify recorded decisions without clock recovery, acknowledgement or writes.
+    Inspect {
+        #[command(flatten)]
+        source: DecisionSource,
+    },
+    /// Verify declared raw-SHA-256 artifact bytes for all retained decision history.
+    VerifyContent {
+        #[command(flatten)]
+        source: DecisionSource,
+        /// Existing local directory of `<lowercase SHA256>.bin` artifact files.
+        #[arg(long)]
+        artifact_root: PathBuf,
+        /// Bound distinct content hashes plus logical target/event references.
+        #[arg(long, default_value_t = 16384)]
+        max_unique_references: usize,
+        #[arg(long, default_value_t = 134217728)]
+        max_object_bytes: u64,
+        #[arg(long, default_value_t = 536870912)]
+        max_total_content_bytes: u64,
+        /// Cooperative local-read deadline; does not cancel blocking filesystem I/O.
+        #[arg(long, default_value_t = 60000)]
+        deadline_millis: u64,
+    },
+}
+#[derive(Debug, clap::Args)]
+struct DecisionSource {
+    #[arg(long)]
+    root: PathBuf,
+    /// Registration hash retained outside the inspected root.
+    #[arg(long)]
+    registration_sha256: String,
+    /// Sequence of an independently retained acknowledged head.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    acknowledged_sequence: u64,
+    /// Commit hash of that independently retained acknowledged head.
+    #[arg(long)]
+    acknowledged_commit_sha256: String,
+    /// Retained decision predecessor roots, repeated oldest-to-newest (at most seven).
+    #[arg(long)]
+    predecessor_root: Vec<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+struct LifecycleSource {
+    #[arg(long)]
+    root: PathBuf,
+    /// Registration hash retained outside the inspected root.
+    #[arg(long)]
+    registration_sha256: String,
+    /// Sequence of an acknowledged head retained outside the inspected root.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    acknowledged_sequence: u64,
+    /// Commit hash of that independently retained acknowledged head.
+    #[arg(long)]
+    acknowledged_commit_sha256: String,
+    /// Retained predecessor roots, repeated in oldest-to-newest order (at most seven).
+    #[arg(long)]
+    predecessor_root: Vec<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Parse, type-check, resolve, and validate configuration.
     Validate,
@@ -124,7 +259,7 @@ enum FixtureCommand {
 
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
-    /// Reserved capture command; prepares topology then refuses network contact.
+    /// Run an enabled development profile; older provider modes remain unavailable.
     Capture {
         /// Number of non-overlap frames to durably capture.
         #[arg(long, default_value_t = 1)]
@@ -153,9 +288,12 @@ enum WaveformCommand {
         /// SeedLink framing version used by the exact captured bytes.
         #[arg(long, value_enum)]
         seedlink_protocol: SeedLinkProtocolCli,
-        /// Exact StationXML 1.2 snapshot file.
+        /// Exact StationXML 1.1 or 1.2 snapshot file.
         #[arg(long)]
         stationxml: PathBuf,
+        /// Explicit versioned StationXML admission conventions.
+        #[arg(long, value_enum, default_value_t = StationXmlAdmissionCli::LegacyV2)]
+        stationxml_admission: StationXmlAdmissionCli,
         /// Provider identity for this metadata retrieval.
         #[arg(long)]
         metadata_provider_id: String,
@@ -180,9 +318,12 @@ enum WaveformCommand {
         /// SeedLink framing version used by every exact captured frame.
         #[arg(long, value_enum)]
         seedlink_protocol: SeedLinkProtocolCli,
-        /// Exact StationXML 1.2 snapshot file covering every input record.
+        /// Exact StationXML 1.1 or 1.2 snapshot file covering every input record.
         #[arg(long)]
         stationxml: PathBuf,
+        /// Explicit versioned StationXML admission conventions.
+        #[arg(long, value_enum, default_value_t = StationXmlAdmissionCli::LegacyV2)]
+        stationxml_admission: StationXmlAdmissionCli,
         /// Provider identity for this metadata retrieval.
         #[arg(long)]
         metadata_provider_id: String,
@@ -307,6 +448,23 @@ enum ReplayCliMode {
 enum SeedLinkProtocolCli {
     V3,
     V4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum StationXmlAdmissionCli {
+    LegacyV2,
+    ProviderV3,
+    ProviderV4,
+}
+
+impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
+    fn from(value: StationXmlAdmissionCli) -> Self {
+        match value {
+            StationXmlAdmissionCli::LegacyV2 => Self::LegacyV2,
+            StationXmlAdmissionCli::ProviderV3 => Self::ProviderV3,
+            StationXmlAdmissionCli::ProviderV4 => Self::ProviderV4,
+        }
+    }
 }
 
 impl From<SeedLinkProtocolCli> for SeedLinkProtocol {
@@ -472,7 +630,16 @@ fn main() -> ExitCode {
             return write_command_failure(&cli, &format!("build R0 async runtime: {error}"));
         }
     };
-    match runtime.block_on(run(&cli)) {
+    let outcome = runtime.block_on(run(&cli));
+    if matches!(
+        cli.command,
+        Command::Provider {
+            command: ProviderCommand::Capture { .. }
+        }
+    ) {
+        runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+    }
+    match outcome {
         Ok(CommandStatus::Success) => ExitCode::SUCCESS,
         Ok(CommandStatus::Failure) => ExitCode::FAILURE,
         Err(error) => {
@@ -513,6 +680,275 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
+        Command::DevelopmentSigningKey { output } => development_signing::run(cli.json, output),
+        Command::Decision {
+            command:
+                DecisionCommand::VerifyEvents {
+                    source,
+                    events,
+                    max_unique_event_refs,
+                    deadline_millis,
+                    max_output_bytes,
+                },
+        } => decision_events::run(
+            cli.json,
+            source,
+            events,
+            eew_core::DecisionEventBindingLimits::new(*max_unique_event_refs, *deadline_millis)?,
+            *max_output_bytes,
+        ),
+        Command::Decision {
+            command:
+                DecisionCommand::VerifyContent {
+                    source,
+                    artifact_root,
+                    max_unique_references,
+                    max_object_bytes,
+                    max_total_content_bytes,
+                    deadline_millis,
+                },
+        } => decision_content::run(
+            cli.json,
+            source,
+            artifact_root,
+            eew_core::DecisionReferenceContentLimits::new(
+                *max_unique_references,
+                *max_object_bytes,
+                *max_total_content_bytes,
+                *deadline_millis,
+            )?,
+        ),
+        Command::Decision {
+            command: DecisionCommand::Inspect { source },
+        } => {
+            let anchor = eew_core::DecisionLifecycleLedgerHead {
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
+            };
+            let snapshot = eew_backend::decision::BackendDecision::read_snapshot_with_predecessors(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
+                anchor,
+                &source.predecessor_root,
+            )?;
+            let owner = snapshot.ledger().owner();
+            let checkpoint = owner.checkpoint_bytes()?;
+            let records = owner.records().collect::<Vec<_>>();
+            let mut output = serde_json::json!({
+                "schema_version": if snapshot.ledger().generation() > 0 || snapshot.ledger().closed_for_continuation() { "eewctl.decision-snapshot/2" } else { "eewctl.decision-snapshot/1" },
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_recorded_state",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": owner.authority_sha256(),
+                "evidence_class": owner.evidence_class(),
+                "supplied_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(&checkpoint).into()),
+                "stored_ledger_bytes": snapshot.ledger().stored_bytes(),
+                "uncommitted_temporaries": snapshot.ledger().uncommitted_temporaries(),
+                "records_as_recorded": records,
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "policy_references_verified": false,
+                "scientific_policy_available": false,
+                "read_only": true,
+                "warning_capability": false,
+                "protective_action_capability": false,
+                "qualification": "verified recorded state; no current lease, reference-content, adoption or power-loss qualification",
+            });
+            if snapshot.ledger().generation() > 0 || snapshot.ledger().closed_for_continuation() {
+                output["generation"] = snapshot.ledger().generation().into();
+                output["closed_for_continuation"] =
+                    snapshot.ledger().closed_for_continuation().into();
+                output["successor_head"] =
+                    serde_json::to_value(snapshot.ledger().successor_head())?;
+                output["successor_registration_sha256"] =
+                    serde_json::to_value(snapshot.ledger().successor_registration_sha256())?;
+            }
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; decision recorded head {}; acknowledged head {}; {} recorded decisions; unacknowledged tail: {}; current leases unevaluated",
+                    snapshot.ledger().head().sequence,
+                    snapshot.acknowledged_head().sequence,
+                    records.len(),
+                    snapshot.has_unacknowledged_tail(),
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
+        Command::Decision {
+            command:
+                DecisionCommand::Continue {
+                    source,
+                    destination,
+                    software_sha256,
+                    configuration_sha256,
+                },
+        } => {
+            let anchor = eew_core::DecisionLifecycleLedgerHead {
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
+            };
+            let producer = eew_core::DecisionLifecycleProducer {
+                software_sha256: ContentHash::from_hex(software_sha256)?,
+                configuration_sha256: ContentHash::from_hex(configuration_sha256)?,
+            };
+            let snapshot = eew_backend::decision::BackendDecision::continue_registered(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
+                anchor,
+                &source.predecessor_root,
+                destination,
+                producer,
+            )?;
+            let output = serde_json::json!({
+                "schema_version": "eewctl.decision-continuation/1",
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_continuation",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": snapshot.ledger().owner().authority_sha256(),
+                "evidence_class": snapshot.ledger().owner().evidence_class(),
+                "caller_declared_producer": producer,
+                "source_registration_sha256": ContentHash::from_hex(&source.registration_sha256)?,
+                "source_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "generation": snapshot.ledger().generation(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(snapshot.ledger().owner().checkpoint_bytes()?).into()),
+                "source_closed_for_continuation": true,
+                "records_as_recorded": snapshot.ledger().owner().records().collect::<Vec<_>>(),
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "read_only": false,
+                "warning_capability": false,
+                "protective_action_capability": false,
+                "scientific_policy_available": false,
+                "qualification": "retain successor registration/head anchors independently; writer startup requires the retained predecessor chain and clock recovery; no power-loss qualification",
+            });
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; verified decision continuation generation {}; successor registration {}; acknowledged head {}:{}; retain these anchors independently; recorded leases unevaluated",
+                    snapshot.ledger().generation(),
+                    snapshot.registration_sha256().to_hex(),
+                    snapshot.acknowledged_head().sequence,
+                    snapshot.acknowledged_head().commit_sha256.to_hex()
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
+        Command::Lifecycle {
+            command: LifecycleCommand::Inspect { source },
+        } => {
+            let anchor = eew_core::EventLifecycleLedgerHead {
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
+            };
+            let snapshot = BackendLifecycle::read_snapshot_with_predecessors(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
+                anchor,
+                &source.predecessor_root,
+            )?;
+            let checkpoint = snapshot.ledger().owner().checkpoint_bytes()?;
+            let records = snapshot.ledger().owner().records().collect::<Vec<_>>();
+            let output = serde_json::json!({
+                "schema_version": "eewctl.lifecycle-snapshot/1",
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_recorded_state",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": snapshot.authority_sha256(),
+                "evidence_class": snapshot.evidence_class(),
+                "supplied_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(&checkpoint).into()),
+                "stored_ledger_bytes": snapshot.ledger().stored_bytes(),
+                "uncommitted_temporaries": snapshot.ledger().uncommitted_temporaries(),
+                "generation": snapshot.ledger().generation(),
+                "closed_for_continuation": snapshot.ledger().closed_for_continuation(),
+                "successor_head": snapshot.ledger().successor_head(),
+                "successor_registration_sha256": snapshot.ledger().successor_registration_sha256(),
+                "records_as_recorded": records,
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "read_only": true,
+                "warning_capability": false,
+                "qualification": "verified recorded state; no current lease, adoption or power-loss qualification",
+            });
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; lifecycle recorded head {}; acknowledged head {}; {} recorded events; unacknowledged tail: {}; current leases unevaluated",
+                    snapshot.ledger().head().sequence,
+                    snapshot.acknowledged_head().sequence,
+                    records.len(),
+                    snapshot.has_unacknowledged_tail(),
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
+        Command::Lifecycle {
+            command:
+                LifecycleCommand::Continue {
+                    source,
+                    destination,
+                    software_sha256,
+                    configuration_sha256,
+                },
+        } => {
+            let anchor = eew_core::EventLifecycleLedgerHead {
+                sequence: source.acknowledged_sequence,
+                commit_sha256: ContentHash::from_hex(&source.acknowledged_commit_sha256)?,
+            };
+            let producer = eew_core::EventLifecycleProducer {
+                software_sha256: ContentHash::from_hex(software_sha256)?,
+                configuration_sha256: ContentHash::from_hex(configuration_sha256)?,
+            };
+            let snapshot = BackendLifecycle::continue_registered(
+                &source.root,
+                ContentHash::from_hex(&source.registration_sha256)?,
+                anchor,
+                &source.predecessor_root,
+                destination,
+                producer,
+            )?;
+            let output = serde_json::json!({
+                "schema_version": "eewctl.lifecycle-continuation/1",
+                "release_stage": RELEASE_STAGE_ID,
+                "status": "verified_continuation",
+                "registration_sha256": snapshot.registration_sha256(),
+                "authority_sha256": snapshot.authority_sha256(),
+                "evidence_class": snapshot.evidence_class(),
+                "caller_declared_producer": producer,
+                "source_registration_sha256": ContentHash::from_hex(&source.registration_sha256)?,
+                "source_acknowledged_anchor": anchor,
+                "acknowledged_head": snapshot.acknowledged_head(),
+                "verified_head": snapshot.ledger().head(),
+                "has_unacknowledged_tail": snapshot.has_unacknowledged_tail(),
+                "generation": snapshot.ledger().generation(),
+                "checkpoint_sha256": ContentHash::from_bytes(Sha256::digest(snapshot.ledger().owner().checkpoint_bytes()?).into()),
+                "source_closed_for_continuation": true,
+                "records_as_recorded": snapshot.ledger().owner().records().collect::<Vec<_>>(),
+                "clock_recovery_applied": false,
+                "current_leases_evaluated": false,
+                "read_only": false,
+                "warning_capability": false,
+                "qualification": "retain successor registration/head anchors independently; writer startup requires the retained predecessor chain and clock recovery; no power-loss qualification",
+            });
+            write_output(cli.json, &output, || {
+                format!(
+                    "{RELEASE_STAGE_LABEL}; verified lifecycle continuation generation {}; successor registration {}; acknowledged head {}:{}; retain these anchors independently; recorded leases unevaluated",
+                    snapshot.ledger().generation(),
+                    snapshot.registration_sha256().to_hex(),
+                    snapshot.acknowledged_head().sequence,
+                    snapshot.acknowledged_head().commit_sha256.to_hex()
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
         Command::Config {
             command: ConfigCommand::Validate,
         } => {
@@ -526,10 +962,16 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 channel_capacity: config.channel_capacity(),
                 max_payload_bytes: config.max_payload_bytes(),
                 capture_directory: config.capture_directory().display().to_string(),
-                capture_integration_mode: if reserved.is_some() {
-                    "reserved_multi_inflight"
-                } else {
-                    "disabled_compatibility"
+                capture_integration_mode: match config.capture_integration() {
+                    eew_core::ValidatedCaptureIntegration::ReservedMultiInflight(_) => {
+                        "reserved_multi_inflight"
+                    }
+                    eew_core::ValidatedCaptureIntegration::DevelopmentSerial(_) => {
+                        "development_serial"
+                    }
+                    eew_core::ValidatedCaptureIntegration::DisabledCompatibility => {
+                        "disabled_compatibility"
+                    }
                 },
                 ledger_parent_directory: reserved.map(|config| {
                     config
@@ -547,13 +989,18 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             };
             write_output(cli.json, &output, || {
                 format!(
-                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; capture integration: {}; provider profile: {}; provider connections: disabled; live StationXML: {}; warning capability: none",
+                    "{RELEASE_STAGE_LABEL}; configuration valid; capture directory: {}; capture integration: {}; provider profile: {}; provider connections: {}; live StationXML: {}; warning capability: none",
                     config.capture_directory().display(),
                     output.capture_integration_mode,
                     if config.provider().is_enabled() {
                         "configured"
                     } else {
                         "absent"
+                    },
+                    if config.provider_execution_ready() {
+                        "development only"
+                    } else {
+                        "disabled"
                     },
                     if config.live_stationxml().is_enabled() {
                         "enabled"
@@ -611,9 +1058,40 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             Ok(CommandStatus::Success)
         }
         Command::Provider {
-            command: ProviderCommand::Capture { frames: _ },
+            command: ProviderCommand::Capture { frames },
         } => {
             let config = ValidatedConfig::load(&cli.config, &context)?;
+            if config.development_capture().is_some() {
+                anyhow::ensure!(
+                    !config.live_stationxml().is_enabled(),
+                    "metadata-enabled development capture requires eewd --development-capture"
+                );
+                let config = config.with_development_record_limit(*frames)?;
+                let (stop, receiver) = tokio::sync::watch::channel(false);
+                let signal = tokio::spawn(async move {
+                    let _signal = tokio::signal::ctrl_c().await;
+                    let _stop = stop.send(true);
+                });
+                let result = eew_core::run_development_capture(
+                    &config,
+                    &eew_core::SystemClock::new(),
+                    receiver,
+                )
+                .await;
+                signal.abort();
+                let result = result?;
+                write_output(cli.json, &result, || {
+                    format!(
+                        "development capture: {} received, {} captured; unqualified receipt clock; no warning capability",
+                        result.observations.received_frames, result.observations.captured_frames
+                    )
+                })?;
+                return Ok(if result.failure_category.is_none() {
+                    CommandStatus::Success
+                } else {
+                    CommandStatus::Failure
+                });
+            }
             prepare_provider_capture_boundary(&config)
         }
         Command::Provider {
@@ -696,6 +1174,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     record_id,
                     seedlink_protocol,
                     stationxml,
+                    stationxml_admission,
                     metadata_provider_id,
                     metadata_endpoint_id,
                     metadata_session_id,
@@ -722,7 +1201,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     *metadata_retrieved_utc_nanos,
                 )?),
                 metadata_source_url.clone(),
-            )?;
+            )?
+            .with_admission_profile((*stationxml_admission).into());
             let metadata = admit_stationxml(&stationxml_bytes, provenance, limits)?;
             let normalized = normalize_verified_seedlink_capture(
                 capture,
@@ -730,7 +1210,11 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 &[&metadata],
             )?;
             let output = WaveformNormalizationOutput {
-                schema_version: "eewctl.waveform.normalize/2",
+                schema_version: if *stationxml_admission != StationXmlAdmissionCli::LegacyV2 {
+                    "eewctl.waveform.normalize/3"
+                } else {
+                    "eewctl.waveform.normalize/2"
+                },
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 normalization: normalized.summary(),
@@ -759,6 +1243,7 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     capture_dir,
                     seedlink_protocol,
                     stationxml,
+                    stationxml_admission,
                     metadata_provider_id,
                     metadata_endpoint_id,
                     metadata_session_id,
@@ -877,7 +1362,8 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     *metadata_retrieved_utc_nanos,
                 )?),
                 metadata_source_url.clone(),
-            )?;
+            )?
+            .with_admission_profile((*stationxml_admission).into());
             let metadata = admit_stationxml(&stationxml_bytes, provenance, limits)?;
             let reorder_window_nanos = reorder_window_millis
                 .checked_mul(1_000_000)
@@ -1106,7 +1592,11 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                         && statistics.unavailable_windows == 0
                 });
             let output = ComponentAssemblyOutput {
-                schema_version: "eewctl.waveform.assemble/12",
+                schema_version: if *stationxml_admission != StationXmlAdmissionCli::LegacyV2 {
+                    "eewctl.waveform.assemble/13"
+                } else {
+                    "eewctl.waveform.assemble/12"
+                },
                 release_stage: RELEASE_STAGE_ID,
                 status: "ok",
                 processing_clock_identity: "eewctl/capture-arrival-utc-offset/1",
@@ -2154,6 +2644,7 @@ enabled = false
                     record_id: None,
                     seedlink_protocol: SeedLinkProtocolCli::V4,
                     stationxml,
+                    stationxml_admission: super::StationXmlAdmissionCli::LegacyV2,
                     metadata_provider_id: "metadata-provider".to_owned(),
                     metadata_endpoint_id: "metadata-endpoint".to_owned(),
                     metadata_session_id: "metadata-session".to_owned(),
@@ -2210,6 +2701,7 @@ enabled = false
                     capture_dir: None,
                     seedlink_protocol: SeedLinkProtocolCli::V4,
                     stationxml,
+                    stationxml_admission: super::StationXmlAdmissionCli::LegacyV2,
                     metadata_provider_id: "metadata-provider".to_owned(),
                     metadata_endpoint_id: "metadata-endpoint".to_owned(),
                     metadata_session_id: "metadata-session".to_owned(),

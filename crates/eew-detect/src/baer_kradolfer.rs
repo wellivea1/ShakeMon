@@ -308,6 +308,13 @@ impl Detector {
 }
 
 impl CandidateDetector for Detector {
+    fn configuration(&self) -> Result<crate::DetectorConfiguration, serde_json::Error> {
+        Ok(crate::DetectorConfiguration {
+            sample_rate_hz: self.sample_rate_hz,
+            parameters: serde_json::to_value(&self.config)?,
+        })
+    }
+
     fn detector(&self) -> &'static str {
         DETECTOR
     }

@@ -17,17 +17,26 @@
 //! carries the qualification.
 
 pub mod archive;
+pub mod decision;
 pub mod demo_session;
 pub mod demo_stations;
 pub mod detection;
 pub mod diagnostics;
+pub mod external_phase;
 pub mod feed;
 pub mod frame;
 pub mod historical;
+pub mod lifecycle;
+pub mod live_station;
+pub mod nowcast;
+pub mod post_event;
+pub mod reconstruction;
 pub mod scenario;
 pub mod service;
 pub mod session;
 pub mod site;
+pub mod source;
+pub mod station_motion;
 pub mod waveform;
 
 use eew_protocol::{BackendPublicationError, IdentityError, JournalError, OpaqueId, StoreError};
@@ -44,10 +53,11 @@ pub use feed::{
 pub use frame::{DEFAULT_MAX_FRAME_BYTES, FrameError, read_frame, write_frame};
 pub use historical::{
     ExternalReference, FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA,
-    HISTORICAL_SESSION_SCHEMA, HISTORICAL_SESSION_SCHEMA_V1, HistoricalComponentRole,
-    HistoricalExpectedStream, HistoricalExpectedStreamRegistry, HistoricalSession,
-    HistoricalStreamRequirement, HistoricalTimingBasis, ReferenceKind, ScientificRegistryError,
-    VerifiedFile, VerifiedSession,
+    HISTORICAL_SESSION_SCHEMA, HISTORICAL_SESSION_SCHEMA_V1, HISTORICAL_SESSION_SCHEMA_V3,
+    HISTORICAL_SESSION_SCHEMA_V4, HISTORICAL_SESSION_SCHEMA_V5, HISTORICAL_SESSION_SCHEMA_V6,
+    HistoricalComponentRole, HistoricalExpectedStream, HistoricalExpectedStreamRegistry,
+    HistoricalSession, HistoricalStationProcessing, HistoricalStreamRequirement,
+    HistoricalTimingBasis, ReferenceKind, ScientificRegistryError, VerifiedFile, VerifiedSession,
 };
 pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};
 pub use service::{BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION};
@@ -65,6 +75,10 @@ pub use waveform::{
 /// Why the backend could not do something.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum BackendError {
+    #[error("development station processing: {reason}")]
+    DevelopmentStation { reason: String },
+    #[error("replay reconstruction: {reason}")]
+    Reconstruction { reason: String },
     #[error("the bundled scenario could not build its {part}")]
     ScenarioUnavailable { part: &'static str },
     #[error("{path} could not be read: {reason}")]
@@ -102,6 +116,28 @@ pub enum BackendError {
     },
     #[error("stream epoch generation exhausted")]
     StreamEpochExhausted,
+    #[error("lifecycle: {reason}")]
+    Lifecycle { reason: String },
+    #[error("decision lifecycle: {reason}")]
+    Decision { reason: String },
+    #[error("lifecycle publication exceeds the configured message/product bounds")]
+    LifecyclePublicationBound,
+}
+
+impl From<crate::lifecycle::BackendLifecycleError> for BackendError {
+    fn from(error: crate::lifecycle::BackendLifecycleError) -> Self {
+        Self::Lifecycle {
+            reason: error.to_string(),
+        }
+    }
+}
+
+impl From<crate::decision::BackendDecisionError> for BackendError {
+    fn from(error: crate::decision::BackendDecisionError) -> Self {
+        Self::Decision {
+            reason: error.to_string(),
+        }
+    }
 }
 
 /// Builds one protocol identifier, naming the field for the error.

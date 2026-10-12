@@ -643,10 +643,7 @@ fn directory_entries(
             root,
             source,
         })?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| CaptureStorageTopologyError::NonUtf8Entry { root })?;
+        let name = decode_entry_name(root, entry.file_name())?;
         let metadata = fs::symlink_metadata(entry.path()).map_err(|source| {
             CaptureStorageTopologyError::Io {
                 operation: "inspect_root_entry",
@@ -661,6 +658,14 @@ fn directory_entries(
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(entries)
+}
+
+fn decode_entry_name(
+    root: &'static str,
+    name: OsString,
+) -> Result<String, CaptureStorageTopologyError> {
+    name.into_string()
+        .map_err(|_| CaptureStorageTopologyError::NonUtf8Entry { root })
 }
 
 fn identify_directory(
@@ -817,7 +822,7 @@ fn path_is_within(path: &Path, root: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{ffi::OsString, fs, path::Path};
 
     use eew_capture::{CaptureStorage, FilesystemCaptureStorage};
     use tempfile::TempDir;
@@ -828,7 +833,7 @@ mod tests {
     };
 
     use super::{
-        CaptureStorageTopologyDisposition, CaptureStorageTopologyError,
+        CaptureStorageTopologyDisposition, CaptureStorageTopologyError, decode_entry_name,
         prepare_capture_storage_topology, prepare_capture_storage_topology_with_hook,
     };
 
@@ -1166,8 +1171,28 @@ enabled = false
         let raw = temporary.path().join("raw");
         let ledger = temporary.path().join("ledger");
         fs::create_dir(&raw)?;
-        let non_utf8 = raw.join(OsString::from_vec(vec![0xff]));
-        fs::write(&non_utf8, b"retained")?;
+        let invalid_name = OsString::from_vec(vec![0xff]);
+        // Exercise the exact production conversion even on a filesystem that
+        // cannot represent this entry, rather than treating OS refusal as proof
+        // that the Rust guard ran.
+        assert!(matches!(
+            decode_entry_name("raw_capture", invalid_name.clone()),
+            Err(CaptureStorageTopologyError::NonUtf8Entry {
+                root: "raw_capture"
+            })
+        ));
+        let non_utf8 = raw.join(invalid_name);
+        if let Err(error) = fs::write(&non_utf8, b"retained") {
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() == Some(92) {
+                // Darwin reports EILSEQ before an invalid name can be created.
+                // No entry exists to remove and the ledger must remain absent.
+                assert!(fs::read_dir(&raw)?.next().is_none());
+                assert!(!ledger.exists());
+                return Ok(());
+            }
+            return Err(error.into());
+        }
         let config = config(&raw, &ledger)?;
         let plan = config.reserved_multi_inflight().unwrap().storage_topology();
         assert!(matches!(
@@ -1178,5 +1203,30 @@ enabled = false
         ));
         assert_eq!(fs::read(non_utf8)?, b"retained");
         Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn native_non_utf8_entry_name_refusal_preserves_root_and_valid_unicode() {
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xff])
+        };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xd800])
+        };
+        for root in ["raw_capture", "ledger_parent"] {
+            assert!(matches!(
+                decode_entry_name(root, invalid.clone()),
+                Err(CaptureStorageTopologyError::NonUtf8Entry { root: actual }) if actual == root
+            ));
+            assert_eq!(
+                decode_entry_name(root, OsString::from("retained-Δ.eewc")).unwrap(),
+                "retained-Δ.eewc"
+            );
+        }
     }
 }

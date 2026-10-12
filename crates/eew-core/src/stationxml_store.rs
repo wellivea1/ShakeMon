@@ -514,6 +514,13 @@ impl FilesystemStationXmlStore {
                         file_name: snapshot_file,
                     });
                 }
+                if verified.snapshot().provenance().parser_identity()
+                    != snapshot.provenance().parser_identity()
+                {
+                    return Err(StationXmlStoreError::ImmutableConflict {
+                        file_name: manifest_file,
+                    });
+                }
                 Ok(StationXmlSnapshotReceipt {
                     schema_version: STATIONXML_SNAPSHOT_RECEIPT_SCHEMA,
                     snapshot_sha256: hash.to_hex(),
@@ -969,7 +976,12 @@ pub fn verify_stationxml_snapshot_bytes(
             manifest.metadata_retrieved_utc_unix_nanos,
         )?),
         manifest.metadata_source_url,
-    )?;
+    )?
+    .with_admission_profile(
+        eew_ingest::StationXmlAdmissionProfile::from_parser_identity(
+            &manifest.metadata_parser_identity,
+        )?,
+    );
     let snapshot = admit_stationxml(snapshot_bytes, provenance, limits)?;
     if snapshot.raw_sha256() != snapshot_hash
         || snapshot.provenance().parser_identity() != manifest.metadata_parser_identity

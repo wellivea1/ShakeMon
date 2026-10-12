@@ -7,7 +7,7 @@
 use eew_products::grid::Grid;
 
 use crate::{
-    camera::DisplayTransform,
+    camera::{DisplayTransform, GeographicBounds},
     layout::Rect,
     raster::{Command, Point, Scene},
     tokens::neutral,
@@ -39,13 +39,24 @@ pub const CORNER_TICK_PX: f32 = 12.0;
 /// extent rather than the coordinate system, which is the opposite of what a
 /// reference frame is for.
 pub fn push_graticule(scene: &mut Scene, projection: &DisplayTransform, grid: &Grid) {
-    let (parallels, meridians) = graticule_lines(grid);
+    if let Ok(bounds) = GeographicBounds::from_grid(grid) {
+        push_bounds_graticule(scene, projection, bounds);
+    }
+}
+
+/// Draws the geographic reference frame for a point-only presentation extent.
+pub fn push_bounds_graticule(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    bounds: GeographicBounds,
+) {
+    let (parallels, meridians) = bounds_graticule_lines(bounds);
 
     for latitude in parallels {
         scene.push(Command::Polyline {
             points: vec![
-                projection.project(latitude, grid.min_longitude_deg()),
-                projection.project(latitude, grid.max_longitude_deg()),
+                projection.project(latitude, bounds.west_deg()),
+                projection.project(latitude, bounds.east_deg()),
             ],
             colour: neutral::HAIRLINE,
             width: 1.0,
@@ -55,8 +66,8 @@ pub fn push_graticule(scene: &mut Scene, projection: &DisplayTransform, grid: &G
     for longitude in meridians {
         scene.push(Command::Polyline {
             points: vec![
-                projection.project(grid.max_latitude_deg(), longitude),
-                projection.project(grid.min_latitude_deg(), longitude),
+                projection.project(bounds.north_deg(), longitude),
+                projection.project(bounds.south_deg(), longitude),
             ],
             colour: neutral::HAIRLINE,
             width: 1.0,
@@ -73,6 +84,13 @@ pub fn push_graticule(scene: &mut Scene, projection: &DisplayTransform, grid: &G
 /// A label computed from a separate walk of the bounds is a second graticule.
 #[must_use]
 pub fn graticule_lines(grid: &Grid) -> (Vec<f64>, Vec<f64>) {
+    GeographicBounds::from_grid(grid)
+        .map_or_else(|_| (Vec::new(), Vec::new()), bounds_graticule_lines)
+}
+
+/// The exact parallels/meridians for validated presentation bounds.
+#[must_use]
+pub fn bounds_graticule_lines(bounds: GeographicBounds) -> (Vec<f64>, Vec<f64>) {
     let step = GRATICULE_STEP_DEG;
     if step <= 0.0 {
         return (Vec::new(), Vec::new());
@@ -89,8 +107,8 @@ pub fn graticule_lines(grid: &Grid) -> (Vec<f64>, Vec<f64>) {
         values
     };
     (
-        walk(grid.min_latitude_deg(), grid.max_latitude_deg()),
-        walk(grid.min_longitude_deg(), grid.max_longitude_deg()),
+        walk(bounds.south_deg(), bounds.north_deg()),
+        walk(bounds.west_deg(), bounds.east_deg()),
     )
 }
 

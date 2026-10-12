@@ -29,6 +29,10 @@ use crate::{
     scenario::BundledScenario,
 };
 
+mod lifecycle_view;
+mod live_station;
+mod reconstruction;
+
 /// The qualification every snapshot carries.
 ///
 /// Repeated on the wire rather than left to the client to remember. A console
@@ -127,9 +131,161 @@ pub struct BackendService {
     /// inputs. Its current projection travels through the product stream so a
     /// reconnect sees one coherent state.
     sites: crate::site::SiteRegistry,
+    lifecycle: Option<crate::lifecycle::BackendLifecycle>,
+    decisions: Option<crate::decision::BackendDecision>,
+    lifecycle_view_stamp: Option<(eew_core::EventLifecycleLedgerHead, bool, bool, BackendMode)>,
+    decision_view_stamp: Option<(
+        eew_core::DecisionLifecycleLedgerHead,
+        bool,
+        bool,
+        BackendMode,
+    )>,
+    lifecycle_projection_clock: Arc<dyn Clock>,
+    owner_view_context: Option<(Sequence, u64, u32, u32)>,
+    site_policy: Option<crate::site::policy::Runtime>,
+    site_policy_epoch: String,
+    reconstruction_file: Option<Arc<crate::reconstruction::ReconstructionFile>>,
+    live_station: Option<live_station::Source>,
 }
 
 impl BackendService {
+    /// Attach a separately registered decision authority. This does not publish
+    /// warnings, evaluate scientific policy or grant an action capability.
+    pub fn attach_decisions(
+        &mut self,
+        decisions: crate::decision::BackendDecision,
+    ) -> Result<(), crate::decision::BackendDecisionError> {
+        if self.decisions.is_some()
+            || self.reconstruction_file.is_some()
+            || !self.lifecycle_class_matches(decisions.settings().evidence_class)
+        {
+            return Err(crate::decision::BackendDecisionError::ModeMismatch);
+        }
+        self.decisions = Some(decisions);
+        if let Err(error) = self.publish_lifecycle_view() {
+            self.decisions.take();
+            return Err(crate::decision::BackendDecisionError::Publication {
+                reason: error.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn decisions(&self) -> Option<&crate::decision::BackendDecision> {
+        self.decisions.as_ref()
+    }
+
+    /// Trusted local producer surface, independent of client commands/events.
+    pub fn submit_decision(
+        &mut self,
+        command: eew_core::DecisionLifecycleCommand,
+    ) -> Result<(), crate::decision::BackendDecisionError> {
+        let class = self
+            .decisions
+            .as_ref()
+            .ok_or(crate::decision::BackendDecisionError::ModeMismatch)?
+            .settings()
+            .evidence_class;
+        if !self.lifecycle_class_matches(class) {
+            return Err(crate::decision::BackendDecisionError::ModeMismatch);
+        }
+        self.decisions
+            .as_mut()
+            .ok_or(crate::decision::BackendDecisionError::ModeMismatch)?
+            .submit(command)
+    }
+
+    /// Drive accepted storage and lease expiry independently of UI lifetime and
+    /// replay position. A mode change blocks new producer actions while the
+    /// retained owner still expires its accepted decisions.
+    pub fn drive_decisions(
+        &mut self,
+    ) -> Result<
+        Option<eew_core::DecisionLifecycleCommitReceipt>,
+        crate::decision::BackendDecisionError,
+    > {
+        let Some(manager) = self.decisions.as_mut() else {
+            return Ok(None);
+        };
+        let receipt = manager.poll()?;
+        manager.submit_expiry_if_due()?;
+        Ok(receipt)
+    }
+
+    pub async fn close_decisions(&mut self) -> Result<(), crate::decision::BackendDecisionError> {
+        if let Some(manager) = self.decisions.take() {
+            manager.close().await?;
+        }
+        Ok(())
+    }
+
+    /// Attach a recovered authority without deriving source products.
+    pub fn attach_lifecycle(
+        &mut self,
+        lifecycle: crate::lifecycle::BackendLifecycle,
+    ) -> Result<(), BackendError> {
+        if self.lifecycle.is_some()
+            || self.reconstruction_file.is_some()
+            || !self.lifecycle_class_matches(lifecycle.evidence_class())
+        {
+            return Err(crate::lifecycle::BackendLifecycleError::ModeMismatch.into());
+        }
+        self.lifecycle = Some(lifecycle);
+        if let Err(error) = self.publish_lifecycle_view() {
+            self.lifecycle.take();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn lifecycle_class_matches(&self, class: eew_domain::EvidenceClass) -> bool {
+        matches!(
+            (self.mode, class),
+            (
+                BackendMode::OfflineDemo,
+                eew_domain::EvidenceClass::SyntheticFaultInjection
+            ) | (
+                BackendMode::ArchiveReplay,
+                eew_domain::EvidenceClass::HistoricalScientificReplay
+            )
+        )
+    }
+
+    #[must_use]
+    pub fn lifecycle(&self) -> Option<&crate::lifecycle::BackendLifecycle> {
+        self.lifecycle.as_ref()
+    }
+
+    /// Trusted producer surface, separate from client commands and alert policy.
+    pub fn submit_lifecycle(
+        &mut self,
+        command: eew_core::EventLifecycleCommand,
+    ) -> Result<(), crate::lifecycle::BackendLifecycleError> {
+        let class = self
+            .lifecycle
+            .as_ref()
+            .ok_or(crate::lifecycle::BackendLifecycleError::ModeMismatch)?
+            .evidence_class();
+        if !self.lifecycle_class_matches(class) {
+            return Err(crate::lifecycle::BackendLifecycleError::ModeMismatch);
+        }
+        self.lifecycle
+            .as_mut()
+            .ok_or(crate::lifecycle::BackendLifecycleError::ModeMismatch)?
+            .submit(command)
+    }
+
+    pub fn poll_lifecycle(&mut self) -> Result<Option<Delta>, BackendError> {
+        self.drive_lifecycle()
+    }
+
+    pub async fn close_lifecycle(&mut self) -> Result<(), crate::lifecycle::BackendLifecycleError> {
+        if let Some(lifecycle) = self.lifecycle.take() {
+            lifecycle.close().await?;
+        }
+        Ok(())
+    }
     /// Opens a service over the bundled scenario.
     ///
     /// # Errors
@@ -231,6 +387,7 @@ impl BackendService {
         }
         let service_instance_id = identity(service_instance_id)?;
         let stream_epoch_prefix = stream_epoch.to_owned();
+        let site_policy_epoch = stream_epoch_prefix.clone();
         let stream_epoch = identity(stream_epoch)?;
         let journal = RevisionJournal::new(
             service_instance_id.clone(),
@@ -272,6 +429,16 @@ impl BackendService {
             message_counter: 0,
             pending_resnapshot: false,
             sites,
+            lifecycle: None,
+            decisions: None,
+            lifecycle_view_stamp: None,
+            decision_view_stamp: None,
+            owner_view_context: None,
+            site_policy: None,
+            site_policy_epoch,
+            reconstruction_file: None,
+            live_station: None,
+            lifecycle_projection_clock: Arc::new(SystemClock::new()),
         };
         // The input link, before anything derived from it. A client connecting
         // to a fresh daemon that never opens a session or seeks would otherwise
@@ -325,7 +492,7 @@ impl BackendService {
     /// What this backend offers.
     #[must_use]
     pub fn capabilities(&self) -> Capabilities {
-        Capabilities {
+        let mut capabilities = Capabilities {
             protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
             product_schema_versions: vec![
                 "eew.product.service-health/1".to_owned(),
@@ -336,6 +503,8 @@ impl BackendService {
                 crate::historical::HISTORICAL_SESSION_SCHEMA.to_owned(),
                 crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
                 crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
+                crate::lifecycle::LIFECYCLE_VIEW_SCHEMA.to_owned(),
+                crate::decision::DECISION_VIEW_SCHEMA.to_owned(),
                 eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned(),
                 eew_products::site::SITE_IMPACT_UNAVAILABLE_SCHEMA.to_owned(),
             ],
@@ -360,12 +529,180 @@ impl BackendService {
             ],
             modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
+        };
+        if self.mode == BackendMode::LiveShadow {
+            capabilities.modes = vec![BackendMode::LiveShadow];
+            capabilities
+                .commands
+                .retain(|kind| !live_station::replay_command(*kind));
+            capabilities.product_schema_versions.extend([
+                crate::live_station::view::SCHEMA.to_owned(),
+                crate::live_station::view::MOTION_SCHEMA.to_owned(),
+                crate::live_station::view::NOWCAST_SCHEMA.to_owned(),
+                crate::live_station::view::SOURCE_SCHEMA.to_owned(),
+                crate::FEED_HEALTH_SCHEMA.to_owned(),
+                eew_products::detection::DETECTION_CANDIDATE_SCHEMA.to_owned(),
+                eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
+                eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned(),
+            ]);
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|s| s.latest.health.nowcast.is_some())
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::direct_motion::LIVE_SCHEMA.to_owned());
+            }
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|s| s.latest.health.source.is_some())
+            {
+                capabilities.product_schema_versions.extend([
+                    "eew.product.event-hypothesis/1".to_owned(),
+                    eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned(),
+                    "eew.product.arrival-field/1".to_owned(),
+                    eew_products::site_arrival::SCHEMA.to_owned(),
+                ]);
+            }
         }
+        if self.mode == BackendMode::ArchiveReplay {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::site_motion::SCHEMA.to_owned());
+            if self.motion_envelope_config().is_some() {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::motion_envelope::SCHEMA.to_owned());
+            }
+            if self.site_policy_config().is_some() {
+                capabilities
+                    .product_schema_versions
+                    .push(crate::site::policy::PREVIEW_SCHEMA.to_owned());
+            }
+        }
+        if self.session.as_ref().is_some_and(|session| {
+            session.verified.descriptor().source_development.is_some()
+                || session
+                    .verified
+                    .descriptor()
+                    .system_source_development
+                    .is_some()
+        }) {
+            capabilities.product_schema_versions.extend([
+                eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned(),
+                "eew.product.event-hypothesis/1".to_owned(),
+                eew_products::site_arrival::SCHEMA.to_owned(),
+            ]);
+            if self.session.as_ref().is_some_and(|session| {
+                let descriptor = session.verified.descriptor();
+                descriptor
+                    .source_development
+                    .as_ref()
+                    .is_some_and(|c| c.ground_motion.is_some())
+                    || descriptor
+                        .system_source_development
+                        .as_ref()
+                        .is_some_and(|c| c.source.ground_motion.is_some())
+            }) {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::source_prediction::FIELD_SCHEMA.to_owned());
+            }
+            if self.session.as_ref().is_some_and(|session| {
+                let descriptor = session.verified.descriptor();
+                descriptor
+                    .source_development
+                    .as_ref()
+                    .is_some_and(|c| c.intensity.is_some())
+                    || descriptor
+                        .system_source_development
+                        .as_ref()
+                        .is_some_and(|c| c.source.intensity.is_some())
+            }) {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::source_intensity::FIELD_SCHEMA.to_owned());
+            }
+        }
+        if self.session.as_ref().is_some_and(|session| {
+            session
+                .verified
+                .descriptor()
+                .station_motion_development
+                .is_some()
+        }) {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned());
+            if self
+                .session
+                .as_ref()
+                .and_then(|session| {
+                    session
+                        .verified
+                        .descriptor()
+                        .station_motion_development
+                        .as_ref()
+                })
+                .is_some_and(|config| config.mmi_development)
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::station_intensity::STATION_MMI_SCHEMA.to_owned());
+            }
+            if self
+                .session
+                .as_ref()
+                .and_then(|session| {
+                    session
+                        .verified
+                        .descriptor()
+                        .station_motion_development
+                        .as_ref()
+                })
+                .is_some_and(|config| config.local_magnitude_development)
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA.to_owned());
+            }
+        }
+        if self
+            .session
+            .as_ref()
+            .and_then(|s| s.verified.descriptor().station_motion_development.as_ref())
+            .is_some_and(|c| c.direct_nowcast.is_some())
+        {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::direct_motion::SCHEMA.to_owned());
+        }
+        capabilities
     }
 
     /// The clock as the client should see it.
     #[must_use]
     pub fn clock(&self) -> ClockState {
+        if let Some(live) = &self.live_station {
+            return ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: self.origin,
+                data_time_utc: live
+                    .latest
+                    .health
+                    .channels
+                    .iter()
+                    .map(|c| c.sample_end_utc)
+                    .max()
+                    .map(ProtocolTimestamp::from_utc),
+                replay_position_ns: None,
+                // Animation allowance, not a host-UTC uncertainty estimate.
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            };
+        }
         let data_time_utc = if self.mode == BackendMode::ArchiveReplay {
             i64::try_from(self.position_ns)
                 .ok()
@@ -403,7 +740,14 @@ impl BackendService {
             clock: self.clock(),
             capabilities: self.capabilities(),
             products: self.store.products().into_iter().cloned().collect(),
-            qualification: Some(QUALIFICATION.to_owned()),
+            qualification: Some(
+                if self.mode == BackendMode::LiveShadow {
+                    live_station::QUALIFICATION
+                } else {
+                    QUALIFICATION
+                }
+                .to_owned(),
+            ),
         }
     }
 
@@ -446,9 +790,6 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, eew_protocol::ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        if batch.is_empty() {
-            return Ok(None);
-        }
         let previous_sequence = self.store.sequence();
         let mut changes = Vec::with_capacity(batch.len());
         for (operation, envelope) in batch {
@@ -460,6 +801,77 @@ impl BackendService {
                 // Already held, so nothing changed and nothing is sent. The
                 // store is the authority on whether a mutation happened.
                 eew_protocol::store::Applied::AlreadyPresent => {}
+            }
+        }
+        let ordinary_bytes = if !self.sites.is_empty()
+            && (self.clock().data_time_utc.is_some() || self.live_station.is_some())
+        {
+            changes.iter().try_fold(8192_usize, |sum, c| {
+                serde_json::to_vec(c)
+                    .map(|v| sum.saturating_add(v.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?
+        } else {
+            0
+        };
+        let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
+        let capacity = usize::try_from(self.limits.maximum_delta_changes)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(changes.len());
+        for (operation, envelope) in self.nominal_site_references(
+            limit.saturating_sub(ordinary_bytes).min(limit / 4),
+            capacity,
+        )? {
+            if let eew_protocol::store::Applied::Recorded(_) =
+                self.store.apply(operation, envelope.clone())?
+            {
+                changes.push(Change {
+                    operation,
+                    product: envelope,
+                });
+            }
+        }
+        let used = changes.iter().try_fold(8192_usize, |sum, c| {
+            serde_json::to_vec(c)
+                .map(|b| sum.saturating_add(b.len() + 1))
+                .map_err(|e| crate::site::SiteRegistryError::Projection {
+                    reason: e.to_string(),
+                })
+        })?;
+        for envelope in self.site_policy_products(
+            limit.saturating_sub(used).min(limit / 4),
+            (self.limits.maximum_delta_changes as usize).saturating_sub(changes.len()),
+        )? {
+            if let eew_protocol::store::Applied::Recorded(_) =
+                self.store.apply(Operation::Upsert, envelope.clone())?
+            {
+                changes.push(Change {
+                    operation: Operation::Upsert,
+                    product: envelope,
+                });
+            }
+        }
+        if self.post_event_site_review_ready()
+            && changes.len() < self.limits.maximum_delta_changes as usize
+        {
+            let used = changes.iter().try_fold(8192_usize, |sum, c| {
+                serde_json::to_vec(c)
+                    .map(|b| sum.saturating_add(b.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?;
+            if let Some(envelope) =
+                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
+                && let eew_protocol::store::Applied::Recorded(_) =
+                    self.store.apply(Operation::Upsert, envelope.clone())?
+            {
+                changes.push(Change {
+                    operation: Operation::Upsert,
+                    product: envelope,
+                });
             }
         }
         if changes.is_empty() {
@@ -528,6 +940,17 @@ impl BackendService {
                 ErrorCategory::StreamEpochMismatch,
                 "the stream epoch has changed",
                 Recoverability::RequestResnapshot,
+            ));
+        }
+
+        if self.mode == BackendMode::LiveShadow
+            && live_station::replay_command(command.command_type)
+        {
+            return Ok(self.reject(
+                command,
+                ErrorCategory::CommandRejected,
+                "replay control is unavailable in development live shadow",
+                Recoverability::RetrySameConnection,
             ));
         }
 
@@ -672,6 +1095,16 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
+                if self.reconstruction_file.is_some()
+                    && draft.persistence != eew_protocol::SitePersistencePolicy::LocalFile
+                {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "development replay reconstruction requires persistent private sites",
+                        Recoverability::RetrySameConnection,
+                    ));
+                }
                 match self.sites.create(draft, command.generated_utc) {
                     Ok(site) => {
                         artifact = Some(site_artifact(&site.site_id));
@@ -690,6 +1123,17 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
+                if self.reconstruction_file.is_some()
+                    && replacement.replacement.persistence
+                        != eew_protocol::SitePersistencePolicy::LocalFile
+                {
+                    return Ok(self.reject(
+                        command,
+                        ErrorCategory::CommandRejected,
+                        "development replay reconstruction requires persistent private sites",
+                        Recoverability::RetrySameConnection,
+                    ));
+                }
                 match self.sites.replace(replacement, command.generated_utc) {
                     Ok(site) => {
                         artifact = Some(site_artifact(&site.site_id));
@@ -804,7 +1248,14 @@ impl BackendService {
                 .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
                 .collect()
         } else {
-            self.detections_through(target)
+            // Replaying earlier revisions after a later revision has been held
+            // is stale, not idempotent. Resets replay the complete prefix;
+            // forward movement publishes only the newly available interval.
+            self.archive_detections
+                .iter()
+                .filter(|scheduled| scheduled.at_ns > self.position_ns && scheduled.at_ns <= target)
+                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+                .collect()
         };
         self.position_ns = target;
         self.publish(due)
@@ -863,11 +1314,17 @@ impl BackendService {
         let mut next_store = ProductStore::new(journal);
         // First, so a client always knows what the input is before it is told
         // anything derived from it.
-        next_store.apply(Operation::Upsert, self.feed.clone())?;
+        if self.mode != BackendMode::LiveShadow {
+            next_store.apply(Operation::Upsert, self.feed.clone())?;
+        }
         let target = position_ns.min(self.replay_duration_ns());
         if self.mode == BackendMode::OfflineDemo {
             for scheduled in self.scenario.due_through(target) {
                 next_store.apply(scheduled.operation, scheduled.envelope.clone())?;
+            }
+        } else if self.mode == BackendMode::LiveShadow {
+            for (operation, envelope) in self.live_native_rebuild()?.unwrap_or_default() {
+                next_store.apply(operation, envelope)?;
             }
         } else {
             for envelope in &self.archive_baseline {
@@ -883,13 +1340,78 @@ impl BackendService {
         for (operation, envelope) in self.site_projection()? {
             next_store.apply(operation, envelope)?;
         }
+        self.site_policy_epoch = next_epoch.as_str().to_owned();
         self.stream_epoch = next_epoch;
         self.store = next_store;
+        self.finish_live_rebuild()?;
         self.position_ns = target;
         self.run_state = ClockRunState::Paused;
         self.completed.clear();
         self.completed_order.clear();
         self.pending_resnapshot = true;
+        self.lifecycle_view_stamp = None;
+        self.decision_view_stamp = None;
+        self.owner_view_context = None;
+        let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
+        let ordinary_bytes = self
+            .store
+            .products()
+            .into_iter()
+            .try_fold(8192_usize, |sum, e| {
+                serde_json::to_vec(e)
+                    .map(|v| sum.saturating_add(v.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?;
+        let capacity = usize::try_from(self.limits.maximum_snapshot_products)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(self.store.products().len());
+        for (operation, envelope) in self.nominal_site_references(
+            limit.saturating_sub(ordinary_bytes).min(limit / 4),
+            capacity,
+        )? {
+            self.store.apply(operation, envelope)?;
+        }
+        let used = self
+            .store
+            .products()
+            .iter()
+            .try_fold(8192_usize, |sum, e| {
+                serde_json::to_vec(e)
+                    .map(|b| sum.saturating_add(b.len() + 1))
+                    .map_err(|e| crate::site::SiteRegistryError::Projection {
+                        reason: e.to_string(),
+                    })
+            })?;
+        for envelope in self.site_policy_products(
+            limit.saturating_sub(used).min(limit / 4),
+            (self.limits.maximum_snapshot_products as usize)
+                .saturating_sub(self.store.products().len()),
+        )? {
+            self.store.apply(Operation::Upsert, envelope)?;
+        }
+        if self.post_event_site_review_ready()
+            && self.store.products().len() < self.limits.maximum_snapshot_products as usize
+        {
+            let used = self
+                .store
+                .products()
+                .iter()
+                .try_fold(8192_usize, |sum, e| {
+                    serde_json::to_vec(e)
+                        .map(|b| sum.saturating_add(b.len() + 1))
+                        .map_err(|e| crate::site::SiteRegistryError::Projection {
+                            reason: e.to_string(),
+                        })
+                })?;
+            if let Some(envelope) =
+                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
+            {
+                self.store.apply(Operation::Upsert, envelope)?;
+            }
+        }
+        self.publish_lifecycle_view()?;
         Ok(())
     }
 
@@ -903,8 +1425,300 @@ impl BackendService {
         Ok(products)
     }
 
-    fn replay_duration_ns(&self) -> u64 {
+    fn site_policy_config(&self) -> Option<&crate::site::policy::PolicyConfig> {
         self.session
+            .as_ref()?
+            .verified
+            .descriptor()
+            .station_motion_development
+            .as_ref()?
+            .site_policy_development
+            .as_ref()
+    }
+
+    fn ensure_site_policy_owner(&mut self) -> Result<bool, BackendError> {
+        let Some(config) = self.site_policy_config().cloned() else {
+            self.site_policy = None;
+            return Ok(false);
+        };
+        let evidence_class: eew_domain::EvidenceClass =
+            serde_json::from_value(serde_json::Value::String(
+                self.session
+                    .as_ref()
+                    .ok_or(BackendError::StreamEpochExhausted)?
+                    .verified
+                    .descriptor()
+                    .evidence_class
+                    .clone(),
+            ))
+            .map_err(|e| crate::site::SiteRegistryError::Projection {
+                reason: e.to_string(),
+            })?;
+        if self
+            .site_policy
+            .as_ref()
+            .is_none_or(|r| !r.matches(&config, &self.site_policy_epoch, evidence_class))
+        {
+            self.site_policy = Some(crate::site::policy::Runtime::new(
+                config,
+                &self.site_policy_epoch,
+                evidence_class,
+            )?);
+        }
+        Ok(true)
+    }
+
+    fn site_policy_product(
+        &mut self,
+        budget: usize,
+    ) -> Result<Option<eew_protocol::ProductEnvelope>, BackendError> {
+        if !self.ensure_site_policy_owner()? {
+            return Ok(None);
+        }
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(None);
+        };
+        self.site_policy
+            .as_mut()
+            .ok_or(BackendError::StreamEpochExhausted)?
+            .product(
+                &self.store,
+                &self.sites.sites(),
+                &self.producer,
+                now,
+                self.position_ns,
+                budget,
+            )
+    }
+
+    fn site_policy_products(
+        &mut self,
+        budget: usize,
+        capacity: usize,
+    ) -> Result<Vec<eew_protocol::ProductEnvelope>, BackendError> {
+        if !self.ensure_site_policy_owner()? {
+            return Ok(Vec::new());
+        }
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(Vec::new());
+        };
+        let Some(runtime) = self.site_policy.as_mut() else {
+            return Ok(Vec::new());
+        };
+        runtime.products(
+            &self.store,
+            &self.sites.sites(),
+            &self.producer,
+            now,
+            self.position_ns,
+            (budget, capacity),
+        )
+    }
+
+    fn post_event_site_review_ready(&self) -> bool {
+        !self.sites.is_empty()
+            && self.session.as_ref().is_some_and(|s| {
+                s.verified
+                    .descriptor()
+                    .station_motion_development
+                    .as_ref()
+                    .is_some_and(|c| c.post_event_review_development)
+            })
+            && self.position_ns >= self.replay_duration_ns()
+            && self
+                .detection_summary
+                .as_ref()
+                .is_some_and(|s| s.scientific_path_available && s.records_beyond_limit == 0)
+    }
+
+    fn post_event_site_review(
+        &self,
+        budget: usize,
+    ) -> Result<Option<eew_protocol::ProductEnvelope>, BackendError> {
+        if !self.post_event_site_review_ready() {
+            return Ok(None);
+        }
+        let Some(session) = &self.session else {
+            return Ok(None);
+        };
+        let descriptor = session.verified.descriptor();
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(None);
+        };
+        let original_policy = self
+            .site_policy
+            .as_ref()
+            .and_then(|runtime| runtime.recorded_context())
+            .map(|context| {
+                let history = self
+                    .store
+                    .products()
+                    .into_iter()
+                    .find(|p| p.payload_schema_version == crate::site::policy::EVALUATIONS_SCHEMA)
+                    .map(|p| {
+                        crate::site::policy::EvaluationHistory::from_envelope(p, &context.preview)
+                    })
+                    .transpose()?;
+                Ok::<_, BackendError>(crate::site::review::OriginalPolicyCut {
+                    preview: context.preview.clone(),
+                    original_evaluations: history,
+                })
+            })
+            .transpose()?;
+        crate::site::review::product(
+            &descriptor.session_id,
+            serde_json::from_value(serde_json::Value::String(descriptor.evidence_class.clone()))
+                .map_err(|e| crate::site::SiteRegistryError::Projection {
+                    reason: e.to_string(),
+                })?,
+            descriptor.start_unix_nanos,
+            descriptor.end_exclusive_unix_nanos,
+            &self.archive_detections,
+            &self.sites.sites(),
+            original_policy,
+            &self.producer,
+            now,
+            budget,
+        )
+    }
+
+    fn nominal_site_references(
+        &self,
+        budget: usize,
+        capacity: usize,
+    ) -> Result<Vec<(Operation, eew_protocol::ProductEnvelope)>, BackendError> {
+        let mut output = Vec::new();
+        let has_arrivals = self
+            .live_station
+            .as_ref()
+            .is_some_and(|s| s.latest.health.source.is_some())
+            || self.session.as_ref().is_some_and(|s| {
+                s.verified.descriptor().source_development.is_some()
+                    || s.verified.descriptor().system_source_development.is_some()
+            });
+        let motion_budget = if has_arrivals { budget / 2 } else { budget };
+        if let Some(now) = self.clock().data_time_utc {
+            let config = self.motion_envelope_config();
+            if self
+                .sites
+                .len()
+                .saturating_mul(if config.is_some() { 2 } else { 1 })
+                <= capacity
+            {
+                output.extend(crate::site::motion::products(
+                    &self.store,
+                    &self.sites.sites(),
+                    &self.producer,
+                    now,
+                    self.position_ns,
+                    motion_budget,
+                    config,
+                )?);
+            }
+        }
+        output.extend(
+            self.nominal_site_arrivals_from(
+                &self.store,
+                None,
+                true,
+                budget.saturating_sub(motion_budget),
+                capacity.saturating_sub(output.len()),
+            )?
+            .into_iter()
+            .map(|p| (Operation::Upsert, p)),
+        );
+        Ok(output)
+    }
+
+    fn nominal_site_arrivals_from(
+        &self,
+        store: &ProductStore,
+        live: Option<&crate::live_station::view::View>,
+        available: bool,
+        budget: usize,
+        capacity: usize,
+    ) -> Result<Vec<eew_protocol::ProductEnvelope>, BackendError> {
+        if self.sites.len() > capacity {
+            return Ok(Vec::new());
+        }
+        if let Some(view) = live.or_else(|| self.live_station.as_ref().map(|s| s.latest.as_ref())) {
+            let Some(source) = view.health.source.as_ref() else {
+                return Ok(Vec::new());
+            };
+            return crate::site::arrival::products(
+                store,
+                &self.sites.sites(),
+                &self.producer,
+                &crate::site::arrival::Context {
+                    config: &source.config.source,
+                    system_config: None,
+                    mode: crate::site::arrival::Mode::Live {
+                        clock: self.publication_clock.as_ref(),
+                        configuration_sha256: &source.configuration_sha256,
+                        available: available && self.live_site_reference_available(view),
+                    },
+                },
+                budget,
+            );
+        }
+        let Some(session) = self.session.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let descriptor = session.verified.descriptor();
+        let Some(config) = descriptor.source_development.as_ref().or_else(|| {
+            descriptor
+                .system_source_development
+                .as_ref()
+                .map(|s| &s.source)
+        }) else {
+            return Ok(Vec::new());
+        };
+        let Some(now) = self.clock().data_time_utc else {
+            return Ok(Vec::new());
+        };
+        crate::site::arrival::products(
+            store,
+            &self.sites.sites(),
+            &self.producer,
+            &crate::site::arrival::Context {
+                config,
+                system_config: descriptor.source_development.as_ref().and_then(|_| {
+                    descriptor
+                        .system_source_development
+                        .as_ref()
+                        .map(|s| &s.source)
+                }),
+                mode: crate::site::arrival::Mode::Replay {
+                    now,
+                    position: self.position_ns,
+                    session_start: eew_domain::UtcTimestamp::from_unix_nanos(
+                        descriptor.start_unix_nanos,
+                    )
+                    .map_err(|e| {
+                        crate::site::SiteRegistryError::Projection {
+                            reason: e.to_string(),
+                        }
+                    })?,
+                },
+            },
+            budget,
+        )
+    }
+
+    fn motion_envelope_config(&self) -> Option<&eew_products::motion_envelope::EnvelopeConfig> {
+        self.session
+            .as_ref()?
+            .verified
+            .descriptor()
+            .station_motion_development
+            .as_ref()?
+            .motion_envelope_development
+            .as_ref()
+    }
+
+    fn replay_duration_ns(&self) -> u64 {
+        let input_duration = self
+            .session
             .as_ref()
             .map_or(crate::scenario::DURATION_NS, |open| {
                 let descriptor = open.verified.descriptor();
@@ -914,7 +1728,16 @@ impl BackendService {
                         .saturating_sub(descriptor.start_unix_nanos),
                 )
                 .unwrap_or(u64::MAX)
-            })
+            });
+        // A complete-window review can become available after the final raw
+        // sample. This extends modeled playback, never the raw viewport span.
+        self.archive_detections
+            .iter()
+            .filter(|s| s.envelope.payload_schema_version == eew_products::post_event::SCHEMA)
+            .map(|s| s.at_ns)
+            .max()
+            .unwrap_or(input_duration)
+            .max(input_duration)
     }
 
     fn catch_up(&mut self, after: Sequence) -> Result<Option<Delta>, String> {
@@ -945,7 +1768,7 @@ impl BackendService {
             return Ok(None);
         }
         let message_id = self.next_message_id("catch-up");
-        Ok(Some(Delta {
+        let delta = Delta {
             schema_version: DELTA_SCHEMA.to_owned(),
             protocol_version: PROTOCOL_VERSION.to_owned(),
             message_id,
@@ -959,7 +1782,21 @@ impl BackendService {
             coalesced: false,
             coalesced_from_sequence: None,
             changes,
-        }))
+        };
+        if self.lifecycle.is_some() || self.decisions.is_some() {
+            let bytes = serde_json::to_vec(&delta).map_err(|error| error.to_string())?;
+            if !bytes
+                .len()
+                .checked_add(lifecycle_view::PUBLICATION_RESERVE_BYTES)
+                .is_some_and(|size| size as u64 <= self.limits.maximum_message_bytes)
+            {
+                return Err(
+                    "catch-up exceeds the configured message byte limit; request a resnapshot"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(Some(delta))
     }
 
     fn clock_delta(&mut self) -> Delta {
@@ -1001,6 +1838,11 @@ impl BackendService {
     /// error type because it goes straight to a user: what they need is which
     /// file and what was wrong with it, not a variant to match on.
     fn open_session(&mut self, path: &Path) -> Result<Option<Delta>, String> {
+        if self.reconstruction_file.is_some() && !path.is_absolute() {
+            return Err(
+                "development replay reconstruction requires an absolute descriptor path".to_owned(),
+            );
+        }
         let mut verified =
             crate::historical::verify_file_path(path).map_err(|error| error.to_string())?;
         let archive =
@@ -1015,10 +1857,18 @@ impl BackendService {
         let detection =
             crate::detection::run(&self.producer, session_origin, &descriptor, &archive)
                 .map_err(|error| error.to_string())?;
+        let source =
+            crate::source::run_with_detection(&self.producer, &descriptor, &archive, &detection)
+                .map_err(|error| error.to_string())?;
+        let system_source =
+            crate::source::run_system(&self.producer, &descriptor, &archive, &detection)
+                .map_err(|error| error.to_string())?;
+        let post_event = crate::post_event::run(&self.producer, &descriptor, &detection)
+            .map_err(|error| error.to_string())?;
         // The session is published as a product so a console can show what is
         // open, what it was verified against, and what it actually held --
         // including the records that would not admit.
-        let envelope = crate::scenario::session_envelope(
+        let mut envelope = crate::scenario::session_envelope(
             &self.producer,
             session_origin,
             &descriptor,
@@ -1027,6 +1877,22 @@ impl BackendService {
             detection.summary(),
         )
         .map_err(|error| error.to_string())?;
+        if source.summary.enabled {
+            envelope.payload["source_development"] =
+                serde_json::to_value(&source.summary).map_err(|error| error.to_string())?;
+        }
+        if system_source.summary.enabled {
+            envelope.payload["system_source_development"] =
+                serde_json::to_value(&system_source.summary).map_err(|error| error.to_string())?;
+        }
+        if let Some(motion) = &detection.summary().station_motion {
+            envelope.payload["station_motion_development"] =
+                serde_json::to_value(motion).map_err(|error| error.to_string())?;
+        }
+        if post_event.summary.enabled {
+            envelope.payload["post_event_review_development"] =
+                serde_json::to_value(&post_event.summary).map_err(|error| error.to_string())?;
+        }
 
         // The reviewed reference, when the session supplies one, goes out in
         // the same batch as the session itself. Publishing it later would let a
@@ -1073,6 +1939,10 @@ impl BackendService {
         self.archive_baseline = archive_baseline;
         self.detection_summary = Some(detection.summary().clone());
         self.archive_detections = detection.scheduled().to_vec();
+        self.archive_detections.extend(source.scheduled);
+        self.archive_detections.extend(system_source.scheduled);
+        self.archive_detections.extend(post_event.scheduled);
+        self.archive_detections.sort_by_key(|product| product.at_ns);
         self.origin = session_origin;
         self.rate = Rate::ORIGINAL;
         self.revise_feed(&health)
@@ -1402,6 +2272,172 @@ mod tests {
             limits(),
         )
         .expect("the bundled service opens")
+    }
+
+    #[tokio::test]
+    async fn lifecycle_is_backend_owned_mode_gated_and_does_not_fabricate_products()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_core::{EventBirth, EventLifecycleCommand, ManualClock};
+        use eew_domain::{ContentHash, DurationNanos, ServerReceiptTimestamp};
+        let temp = tempfile::TempDir::new()?;
+        let clock = std::sync::Arc::new(ManualClock::new(
+            ServerReceiptTimestamp::new(origin().utc()),
+            MonotonicTimestamp::from_nanos(10),
+        ));
+        let lifecycle = crate::lifecycle::BackendLifecycle::open_or_create(
+            temp.path().join("lifecycle"),
+            crate::lifecycle::tests::settings(),
+            ContentHash::from_bytes([1; 32]),
+            ContentHash::from_bytes([2; 32]),
+            clock,
+        )?;
+        let mut service = service();
+        service.attach_lifecycle(lifecycle)?;
+        let products = service.snapshot().products;
+        let birth = EventLifecycleCommand::Birth(EventBirth {
+            evidence_refs: vec![ContentHash::from_bytes([5; 32])],
+            lease: DurationNanos::from_nanos(100),
+        });
+        service.mode = eew_protocol::BackendMode::ArchiveReplay;
+        assert!(matches!(
+            service.submit_lifecycle(birth.clone()),
+            Err(crate::lifecycle::BackendLifecycleError::ModeMismatch)
+        ));
+        service.mode = eew_protocol::BackendMode::OfflineDemo;
+        service.submit_lifecycle(birth)?;
+        let wait = async {
+            loop {
+                if service.poll_lifecycle()?.is_some() {
+                    return Ok::<_, crate::BackendError>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), wait).await??;
+        assert_eq!(service.lifecycle().ok_or("lifecycle")?.records().len(), 1);
+        let current = service.snapshot().products;
+        let scientific = |items: Vec<eew_protocol::ProductEnvelope>| {
+            items
+                .into_iter()
+                .filter(|item| {
+                    item.payload_schema_version != crate::lifecycle::LIFECYCLE_VIEW_SCHEMA
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scientific(current), scientific(products));
+        service.close_lifecycle().await?;
+        assert!(service.lifecycle().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decisions_are_separately_owned_mode_gated_and_expire_without_event_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::BackendError;
+        use crate::decision::{BackendDecision, BackendDecisionError, tests};
+        use eew_core::{
+            DecisionLifecycleState, EventBirth, EventLifecycleCommand, EventLifecycleState,
+        };
+        use eew_domain::DurationNanos;
+        use eew_protocol::BackendMode;
+        let temp = tempfile::TempDir::new()?;
+        let manual = tests::clock(10)?;
+        let mut service = service();
+        let mut events = crate::lifecycle::BackendLifecycle::open_or_create(
+            temp.path().join("events"),
+            crate::lifecycle::tests::settings(),
+            tests::digest(1),
+            tests::digest(2),
+            manual.clone(),
+        )?;
+        events.submit(EventLifecycleCommand::Birth(EventBirth {
+            evidence_refs: vec![tests::digest(5)],
+            lease: DurationNanos::from_nanos(1_000),
+        }))?;
+        let issued = crate::lifecycle::tests::completed(&mut events).await?;
+        events.submit(EventLifecycleCommand::Transition {
+            expected: issued.revisions[0].identity,
+            state: EventLifecycleState::Active,
+        })?;
+        crate::lifecycle::tests::completed(&mut events).await?;
+        service.attach_lifecycle(events)?;
+        let event = service
+            .lifecycle()
+            .ok_or("events")?
+            .records()
+            .next()
+            .ok_or("event")?
+            .clone();
+        let products = service.snapshot().products;
+        let decisions = BackendDecision::open_or_create(
+            temp.path().join("decisions"),
+            tests::settings(),
+            tests::digest(1),
+            tests::digest(2),
+            manual.clone(),
+        )?;
+        service.attach_decisions(decisions)?;
+        service.submit_decision(tests::issue())?;
+        assert_eq!(service.decisions().ok_or("decisions")?.records().len(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if service.drive_decisions()?.is_some() {
+                    return Ok::<_, BackendDecisionError>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+        let scientific = |items: Vec<eew_protocol::ProductEnvelope>| {
+            items
+                .into_iter()
+                .filter(|item| item.payload_schema_version != crate::decision::DECISION_VIEW_SCHEMA)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            scientific(service.snapshot().products),
+            scientific(products)
+        );
+        service.mode = BackendMode::ArchiveReplay;
+        assert!(matches!(
+            service.submit_decision(tests::issue()),
+            Err(BackendDecisionError::ModeMismatch)
+        ));
+        manual.advance(DurationNanos::from_nanos(200))?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                service.drive_lifecycle()?;
+                if service.decisions().is_some_and(|owner| {
+                    owner
+                        .records()
+                        .all(|record| record.state == DecisionLifecycleState::Expired)
+                }) {
+                    return Ok::<_, BackendError>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await??;
+        assert_eq!(
+            service.lifecycle().ok_or("events")?.records().next(),
+            Some(&event)
+        );
+        assert_eq!(event.state, EventLifecycleState::Active);
+        service.close_decisions().await?;
+        assert!(service.decisions().is_none());
+        service.close_lifecycle().await?;
+        let manager = BackendDecision::open_or_create(
+            temp.path().join("wrong-mode"),
+            tests::settings(),
+            tests::digest(1),
+            tests::digest(2),
+            tests::clock(10)?,
+        )?;
+        assert!(matches!(
+            service.attach_decisions(manager),
+            Err(BackendDecisionError::ModeMismatch)
+        ));
+        Ok(())
     }
 
     fn published_snapshot(mut draft: Snapshot) -> Snapshot {
@@ -1868,6 +2904,158 @@ mod tests {
         assert_eq!(impact.len(), 1);
         assert_eq!(site_state[0].revision.get(), 2);
         assert_eq!(impact[0].revision.get(), 2);
+    }
+
+    #[test]
+    fn nominal_site_reference_revises_rewinds_reconnects_and_is_deleted_with_private_site() {
+        use eew_protocol::{BackendMode, Operation};
+        let mut service = service();
+        service.mode = BackendMode::ArchiveReplay;
+        assert!(
+            service
+                .capabilities()
+                .product_schema_versions
+                .iter()
+                .any(|s| s == eew_products::site_motion::SCHEMA)
+        );
+        service.archive_detections = crate::site::motion::tests::authored_parents()
+            .into_iter()
+            .map(|envelope| crate::scenario::ScheduledProduct {
+                at_ns: 2_000_000_000,
+                operation: Operation::Upsert,
+                envelope,
+            })
+            .collect();
+        service.seek_to(2_000_000_000).unwrap();
+        let created = service
+            .handle(&command(
+                "c.nominal.create",
+                CommandType::CreateMonitoredSite,
+                CommandArguments {
+                    create_monitored_site: Some(site_draft()),
+                    ..CommandArguments::default()
+                },
+            ))
+            .unwrap();
+        let site_id = created.result.artifact.unwrap().id;
+        assert_eq!(created.delta.unwrap().changes.len(), 3);
+        let reference_id = identity(&format!("site-motion/{site_id}")).unwrap();
+        let first = service.store.get(&reference_id).unwrap().clone();
+        assert_eq!(first.revision.get(), 1);
+        assert_eq!(first.payload["tracks"].as_array().unwrap().len(), 4);
+        let before = service.sequence();
+        assert!(service.publish(Vec::new()).unwrap().is_none());
+        assert_eq!(service.sequence(), before);
+        service.seek_to(10_000_000_000).unwrap();
+        assert_eq!(service.store.get(&reference_id).unwrap().revision.get(), 2);
+        service.seek_to(2_000_000_000).unwrap();
+        assert_eq!(
+            service.store.get(&reference_id).unwrap(),
+            &first,
+            "rebuild from original parents, no stale product cache"
+        );
+        let mut replacement = site_draft();
+        replacement.latitude_degrees = 34.5;
+        replacement.longitude_degrees = -117.5;
+        let mut edit = command(
+            "c.nominal.replace",
+            CommandType::ReplaceMonitoredSite,
+            CommandArguments {
+                replace_monitored_site: Some(ReplaceMonitoredSite {
+                    site_id: site_id.clone(),
+                    expected_revision: Revision::FIRST,
+                    replacement,
+                }),
+                ..CommandArguments::default()
+            },
+        );
+        edit.expected_stream_epoch = service.stream_epoch.clone();
+        assert_eq!(
+            service.handle(&edit).unwrap().result.status,
+            CommandStatus::Completed
+        );
+        let moved = service.store.get(&reference_id).unwrap();
+        assert_eq!(moved.revision.get(), 2);
+        assert_eq!(moved.payload["site_revision"], 2);
+        assert_ne!(moved.payload["tracks"], first.payload["tracks"]);
+        let snapshot = published_snapshot(service.snapshot());
+        let mut reconnect = ClientReducer::new(limits());
+        reconnect.apply_snapshot(&snapshot).unwrap();
+        let mut deletion = command(
+            "c.nominal.delete",
+            CommandType::DeleteMonitoredSite,
+            CommandArguments {
+                delete_monitored_site: Some(eew_protocol::DeleteMonitoredSite {
+                    site_id: site_id.clone(),
+                    expected_revision: Revision::new(2).unwrap(),
+                }),
+                ..CommandArguments::default()
+            },
+        );
+        deletion.expected_stream_epoch = service.stream_epoch.clone();
+        let deleted = service.handle(&deletion).unwrap();
+        assert!(deleted.snapshot.is_some());
+        assert!(service.store.get(&reference_id).is_none());
+        assert!(
+            !serde_json::to_string(&service.snapshot())
+                .unwrap()
+                .contains(site_id.as_str())
+        );
+    }
+
+    #[test]
+    fn nominal_site_message_pressure_does_not_block_original_scientific_publication() {
+        use eew_protocol::{BackendMode, Operation};
+        let mut service = service();
+        service.mode = BackendMode::ArchiveReplay;
+        service.position_ns = 2_000_000_000;
+        let site = service.sites.create(site_draft(), origin()).unwrap();
+        service
+            .publish(
+                crate::site::site_product_envelopes(&site, &producer())
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        let mut parent = crate::site::motion::tests::authored_parents().remove(0);
+        service.limits.maximum_delta_changes = 1;
+        let delta = service
+            .publish(vec![(Operation::Upsert, parent.clone())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.changes.len(), 1);
+        assert_eq!(delta.changes[0].product, parent);
+        let reference_id = identity(&format!("site-motion/{}", site.site_id)).unwrap();
+        assert_eq!(
+            service.store.get(&reference_id).unwrap().payload["state"],
+            "no_current_inputs"
+        );
+        service.limits.maximum_delta_changes = 1024;
+        let recovered = service.publish(Vec::new()).unwrap().unwrap();
+        assert_eq!(recovered.changes.len(), 1);
+        assert_eq!(
+            service.store.get(&reference_id).unwrap().payload["tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        parent.revision = Revision::new(2).unwrap();
+        parent.payload["revision"] = serde_json::json!(2);
+        parent.payload["source"]["revision"] = serde_json::json!(2);
+        parent.payload["source"]["supersedes_revision"] = serde_json::json!(1);
+        service.limits.maximum_message_bytes =
+            u64::try_from(serde_json::to_vec(&parent).unwrap().len() + 8192).unwrap();
+        let delta = service
+            .publish(vec![(Operation::Upsert, parent.clone())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta.changes.len(), 1);
+        assert_eq!(service.store.get(&parent.product_id), Some(&parent));
+        assert!(
+            u64::try_from(serde_json::to_vec(&delta).unwrap().len()).unwrap()
+                <= service.limits.maximum_message_bytes
+        );
     }
 
     #[test]

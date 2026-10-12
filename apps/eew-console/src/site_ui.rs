@@ -2,8 +2,10 @@
 //!
 //! A draft stays here until an explicit button creates or replaces backend
 //! configuration. A map click may fill the draft, but it never issues a command
-//! and never samples a scientific field. Saved identities, revisions, and the
+//! and never estimates site shaking. Saved identities, revisions, and the
 //! unavailable-impact statement always come back through typed backend products.
+
+mod detail;
 
 use eew_products::site::SiteImpactUnavailableReason;
 use eew_protocol::{
@@ -30,6 +32,7 @@ const DISPLAY_COORDINATE_ROUND_TRIP_TOLERANCE_DEGREES: f64 =
 #[derive(Default)]
 pub struct State {
     selected_site_id: Option<OpaqueId>,
+    detail_tab: detail::Tab,
     editor: Option<Editor>,
     map_pick_armed: bool,
     delete_confirmation: Option<(OpaqueId, Revision)>,
@@ -565,75 +568,20 @@ pub fn panel(
         .and_then(|site_id| projected.site(site_id));
     if let Some(site) = selected {
         ui.add_space(8.0);
-        heading(ui, "Selected site");
-        exact_field(ui, "Label", &site.payload.label);
-        exact_field(ui, "Site ID", site.payload.site_id.as_str());
-        exact_field(ui, "Revision", &site.payload.revision.get().to_string());
-        exact_field(
+        heading(ui, &site.payload.label);
+        small(
             ui,
-            "Latitude",
-            &format!("{:.6}°", site.payload.latitude_degrees),
-        );
-        exact_field(
-            ui,
-            "Longitude",
-            &format!("{:.6}°", site.payload.longitude_degrees),
-        );
-        exact_field(
-            ui,
-            "Uncertainty",
             &format!(
-                "{:.1} m horizontal",
-                site.payload.horizontal_uncertainty_metres
+                "Revision {} · {} · {}",
+                site.payload.revision.get(),
+                if site.payload.active {
+                    "active"
+                } else {
+                    "inactive"
+                },
+                persistence_label(site.payload.persistence)
             ),
         );
-        exact_field(
-            ui,
-            "Source",
-            location_source_label(site.payload.location_source),
-        );
-        exact_field(
-            ui,
-            "Persistence",
-            persistence_label(site.payload.persistence),
-        );
-        exact_field(
-            ui,
-            "State",
-            if site.payload.active {
-                "active"
-            } else {
-                "inactive"
-            },
-        );
-
-        let impacts = projected.site_impacts_for(&site.payload.site_id, site.payload.revision);
-        heading(ui, "Site impact");
-        match impacts.as_slice() {
-            [] => small(
-                ui,
-                "No matching site-impact product is available for this exact site revision.",
-            ),
-            [impact] => {
-                let reason = match impact.payload.reason {
-                    SiteImpactUnavailableReason::SiteInactive => "site inactive",
-                    SiteImpactUnavailableReason::NoAuthoritativeSiteImpactProducer => {
-                        "no authoritative site-impact producer"
-                    }
-                };
-                exact_field(ui, "Availability", "unavailable");
-                exact_field(ui, "Reason", reason);
-                small(
-                    ui,
-                    "Location uncertainty was not evaluated because no impact value was computed.",
-                );
-                small(ui, &impact.payload.qualification.replace('_', " "));
-            }
-            _ => small(
-                ui,
-                "Multiple impact statements exist for this revision; the console selected no value.",
-            ),
-        }
 
         ui.horizontal(|ui| {
             let enabled = state.pending.is_none() && state.editor.is_none();
@@ -675,6 +623,9 @@ pub fn panel(
                     Some((site.payload.site_id.clone(), site.payload.revision));
             }
         });
+        if state.editor.is_none() {
+            detail::panel(ui, &mut state.detail_tab, projected, &site.payload, backend);
+        }
     }
 
     if state.editor.is_some() {
@@ -953,6 +904,981 @@ fn heading(ui: &mut Ui, text: &str) {
             .font(FontId::new(11.0, FontFamily::Monospace))
             .color(paint(neutral::TEXT_PRIMARY)),
     );
+}
+
+fn site_identity_fields(ui: &mut Ui, site: &MonitoredSite) {
+    exact_field(ui, "Label", &site.label);
+    exact_field(ui, "Site ID", site.site_id.as_str());
+    exact_field(ui, "Revision", &site.revision.get().to_string());
+    exact_field(ui, "Latitude", &format!("{:.6}°", site.latitude_degrees));
+    exact_field(ui, "Longitude", &format!("{:.6}°", site.longitude_degrees));
+    exact_field(
+        ui,
+        "Uncertainty",
+        &format!("{:.1} m horizontal", site.horizontal_uncertainty_metres),
+    );
+    exact_field(ui, "Source", location_source_label(site.location_source));
+    exact_field(ui, "Persistence", persistence_label(site.persistence));
+    exact_field(ui, "State", if site.active { "active" } else { "inactive" });
+}
+
+fn site_impact_statement(ui: &mut Ui, projected: &Projected, site: &MonitoredSite) {
+    let impacts = projected.site_impacts_for(&site.site_id, site.revision);
+    heading(ui, "Site impact");
+    match impacts.as_slice() {
+        [] => small(
+            ui,
+            "No matching site-impact product is available for this exact site revision.",
+        ),
+        [impact] => {
+            let reason = match impact.payload.reason {
+                SiteImpactUnavailableReason::SiteInactive => "site inactive",
+                SiteImpactUnavailableReason::NoAuthoritativeSiteImpactProducer => {
+                    "no authoritative site-impact producer"
+                }
+            };
+            exact_field(ui, "Availability", "unavailable");
+            exact_field(ui, "Reason", reason);
+            small(
+                ui,
+                "Location uncertainty was not evaluated because no impact value was computed.",
+            );
+            small(ui, &impact.payload.qualification.replace('_', " "));
+        }
+        _ => small(
+            ui,
+            "Multiple impact statements exist for this revision; the console selected no value.",
+        ),
+    }
+}
+
+pub(crate) fn nominal_site_arrivals(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &crate::client::BackendView,
+) {
+    use eew_products::site_arrival::SiteReferenceClock;
+    heading(ui, "Backend conditional nominal P/S references");
+    small(ui, eew_products::site_arrival::QUALIFICATION);
+    let references = projected.site_arrivals_for(&site.site_id, site.revision);
+    if references.is_empty() {
+        exact_field(
+            ui,
+            "Reference",
+            "unavailable or withheld by parent, connection or clock boundary",
+        );
+    }
+    for product in references {
+        exact_field(
+            ui,
+            "State",
+            &format!(
+                "{:?}; original sources {}",
+                product.payload.state, product.payload.parent_count
+            ),
+        );
+        exact_field(
+            ui,
+            "Product / revision",
+            &format!("{} / {}", product.product_id, product.revision),
+        );
+        match &product.payload.clock {
+            SiteReferenceClock::Replay {
+                evaluated_replay_nanos,
+                ..
+            } => exact_field(
+                ui,
+                "Clock",
+                &format!("recorded replay position {evaluated_replay_nanos} ns"),
+            ),
+            SiteReferenceClock::Live {
+                clock_basis,
+                published_utc,
+                ..
+            } => {
+                exact_field(ui, "Clock basis", clock_basis);
+                exact_field(
+                    ui,
+                    "Published UTC",
+                    &eew_protocol::ProtocolTimestamp::from_utc(*published_utc).to_string(),
+                );
+            }
+        }
+        let available =
+            backend.connection.is_current() && site.active && product.lifecycle.is_current();
+        for source in &product.payload.sources {
+            exact_field(
+                ui,
+                "Original source / revision / hash",
+                &format!(
+                    "{} / {} / {}",
+                    source.source.product_id, source.source.revision, source.source.envelope_sha256
+                ),
+            );
+            if available && let Some(values) = &source.values {
+                let session_utc = eew_domain::UtcTimestamp::from_unix_nanos(
+                    values.source_session_start_unix_nanos,
+                )
+                .map(eew_protocol::ProtocolTimestamp::from_utc)
+                .map_or_else(
+                    |_| "unavailable".to_owned(),
+                    |timestamp| timestamp.to_string(),
+                );
+                exact_field(ui, "Original source-session UTC", &session_utc);
+                exact_field(
+                    ui,
+                    "Model / configuration",
+                    &format!(
+                        "{} / {}",
+                        values.model_id, values.source_configuration_sha256
+                    ),
+                );
+                exact_field(
+                    ui,
+                    "Nominal surface slant distance",
+                    &format!("{:.3} km", values.slant_distance_km),
+                );
+                for (phase, times) in [("P", values.p_sensitivity_s), ("S", values.s_sensitivity_s)]
+                {
+                    exact_field(
+                        ui,
+                        &format!("{phase} fast / nominal / slow sensitivity"),
+                        &format!(
+                            "{:.3} / {:.3} / {:.3} s from original source-session start",
+                            times[0], times[1], times[2]
+                        ),
+                    );
+                }
+            } else {
+                exact_field(
+                    ui,
+                    "Values",
+                    &format!("unavailable: {:?}", source.unavailable),
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn nominal_site_motion(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use eew_products::site_motion::PointResult;
+    heading(ui, "Backend nominal-site motion references");
+    small(
+        ui,
+        "Computed at the saved nominal surface coordinate using original inputs. Source scenarios and direct observed-motion envelopes have separate bases. Coordinate radius, elevation and total uncertainty are not propagated; qualified site impact remains unavailable.",
+    );
+    let references = projected.site_motion_for(&site.site_id, site.revision);
+    if references.is_empty() {
+        exact_field(ui, "Availability", "no matching backend reference");
+    }
+    let now = backend
+        .clock
+        .as_ref()
+        .and_then(|c| c.data_time_utc)
+        .map(|t| t.unix_nanos());
+    for reference in references {
+        let p = &reference.payload;
+        exact_field(
+            ui,
+            "Reference revision",
+            &reference.revision.get().to_string(),
+        );
+        exact_field(ui, "Reference state", &format!("{:?}", p.state));
+        exact_field(ui, "Evaluation UTC ns", &p.evaluated_unix_nanos.to_string());
+        exact_field(ui, "Original parent count", &p.parent_count.to_string());
+        let reference_expiry = p
+            .tracks
+            .iter()
+            .filter_map(|t| t.parent_expiry_unix_nanos)
+            .filter(|t| *t > p.evaluated_unix_nanos)
+            .min();
+        for track in &p.tracks {
+            let mut reason = if !backend.connection.is_current() {
+                Some("backend snapshot not current".to_owned())
+            } else if !site.active {
+                Some("site monitoring inactive".to_owned())
+            } else if now.is_none() {
+                Some("reported replay clock unavailable".to_owned())
+            } else if now.is_some_and(|t| t < p.evaluated_unix_nanos) {
+                Some("reference is ahead of replay clock".to_owned())
+            } else if reference_expiry
+                .zip(now)
+                .is_some_and(|(expiry, t)| t >= expiry)
+            {
+                Some("reference product lease expired".to_owned())
+            } else if track
+                .parent_expiry_unix_nanos
+                .is_none_or(|expiry| now.is_some_and(|t| t >= expiry))
+            {
+                Some("original parent lease unavailable or expired".to_owned())
+            } else {
+                None
+            };
+            let (kind, value) = match &track.result {
+                PointResult::SourceMotion { cell } => {
+                    if let Some(r) = cell.unavailable_reason {
+                        reason.get_or_insert_with(|| format!("source point unavailable: {r:?}"));
+                    }
+                    if let Some(v) = &cell.prediction {
+                        exact_field(
+                            ui,
+                            "BA08 model aleatory ln sigma",
+                            &format!("{:.3}", v.model_aleatory_sigma_ln),
+                        );
+                    }
+                    (
+                        "Conditional source motion",
+                        cell.prediction.as_ref().map(|v| v.median_si),
+                    )
+                }
+                PointResult::SourceMmi { cell } => {
+                    if let Some(r) = cell.unavailable_reason {
+                        reason.get_or_insert_with(|| format!("MMI point unavailable: {r:?}"));
+                    }
+                    if let Some(c) = &cell.component_conversion {
+                        exact_field(
+                            ui,
+                            "Component conversion ln sigma",
+                            &format!("{:.3}", c.conversion_sigma_ln),
+                        );
+                    }
+                    if let Some(e) = &cell.estimate {
+                        exact_field(ui, "GMICE scatter", &format!("{:.2} MMI", e.sigma));
+                    }
+                    (
+                        "Conditional source MMI",
+                        cell.estimate.as_ref().map(|v| v.value),
+                    )
+                }
+                PointResult::DirectMotion { cell } => {
+                    let elapsed = now
+                        .and_then(|t| t.checked_sub(p.evaluated_unix_nanos))
+                        .filter(|t| *t >= 0);
+                    let age = cell
+                        .oldest_data_age_nanos
+                        .zip(elapsed)
+                        .and_then(|(a, b)| a.checked_add(b));
+                    let maximum_age = projected
+                        .direct_nowcasts()
+                        .iter()
+                        .find(|f| f.product_id.as_str() == track.parent_product_id)
+                        .map(|f| f.payload.config.maximum_data_age_nanos);
+                    if cell.value_si.is_some() && age.zip(maximum_age).is_none_or(|(a, m)| a >= m) {
+                        reason.get_or_insert_with(|| {
+                            "direct samples are stale or their age is unavailable".to_owned()
+                        });
+                    }
+                    if cell.value_si.is_none() {
+                        reason
+                            .get_or_insert_with(|| "no eligible direct-motion support".to_owned());
+                    }
+                    exact_field(
+                        ui,
+                        "Supporting inputs",
+                        &cell.contributing_inputs.len().to_string(),
+                    );
+                    exact_field(
+                        ui,
+                        "Oldest sample age",
+                        &age.map_or_else(
+                            || "unknown".to_owned(),
+                            |a| {
+                                format!(
+                                    "{}.{:03} s",
+                                    a / 1_000_000_000,
+                                    a % 1_000_000_000 / 1_000_000
+                                )
+                            },
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Extrapolated",
+                        if cell.extrapolated { "yes" } else { "no" },
+                    );
+                    exact_field(ui, "Clipping", &format!("{:?}", cell.clipped));
+                    ("Direct observed-motion envelope", cell.value_si)
+                }
+                PointResult::Unavailable { reason: r } => {
+                    reason.get_or_insert_with(|| format!("original parent unavailable: {r:?}"));
+                    ("Withheld original track", None)
+                }
+            };
+            heading(ui, &format!("{kind} · {:?}", track.measure));
+            exact_field(
+                ui,
+                "Availability",
+                reason
+                    .as_deref()
+                    .unwrap_or("conditional nominal-coordinate reference available"),
+            );
+            let displayed = if reason.is_some() {
+                "unavailable".to_owned()
+            } else {
+                value.map_or_else(
+                    || "unavailable".to_owned(),
+                    |v| {
+                        if track.units == "MMI" {
+                            format!("{v:.1} MMI")
+                        } else if v == 0.0 {
+                            format!("0 {} (supported zero)", track.units)
+                        } else {
+                            format!("{v:.2e} {}", track.units)
+                        }
+                    },
+                )
+            };
+            exact_field(ui, "Backend point value", &displayed);
+            exact_field(ui, "Total uncertainty", "unknown");
+            exact_field(
+                ui,
+                "Original parent",
+                &format!(
+                    "{} revision {}",
+                    track.parent_product_id, track.parent_revision
+                ),
+            );
+            exact_field(ui, "Parent payload SHA-256", &track.parent_payload_sha256);
+            exact_field(
+                ui,
+                "Parent configuration SHA-256",
+                &track.parent_configuration_sha256,
+            );
+            exact_field(
+                ui,
+                "Original lease UTC ns",
+                &track
+                    .parent_expiry_unix_nanos
+                    .map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
+            );
+            small(ui, &track.basis);
+        }
+    }
+}
+
+/// Shows only backend-authored maxima; held values lose availability with their
+/// original replay lease or sample age. Never estimates a posterior in the UI.
+pub(crate) fn motion_envelopes(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use eew_products::site_motion::PointResult;
+    let envelopes = projected.motion_envelopes_for(&site.site_id, site.revision);
+    if envelopes.is_empty() {
+        return;
+    }
+    heading(ui, "Experimental submitted-amplitude maximum");
+    small(ui, eew_products::motion_envelope::QUALIFICATION);
+    let now = backend
+        .clock
+        .as_ref()
+        .and_then(|c| c.data_time_utc)
+        .map(|t| t.unix_nanos());
+    for envelope in envelopes {
+        let p = &envelope.payload;
+        exact_field(ui, "Named policy", &p.config.policy_id);
+        exact_field(ui, "Envelope state", &format!("{:?}", p.state));
+        exact_field(ui, "Envelope revision", &p.revision.to_string());
+        exact_field(
+            ui,
+            "Original reference",
+            &format!(
+                "{} revision {}",
+                p.reference_product_id, p.reference_revision
+            ),
+        );
+        exact_field(ui, "Reference payload SHA-256", &p.reference_payload_sha256);
+        exact_field(ui, "Configuration SHA-256", &p.configuration_sha256);
+        let reference = projected
+            .site_motion_for(&site.site_id, site.revision)
+            .into_iter()
+            .find(|r| {
+                r.product_id.as_str() == p.reference_product_id
+                    && r.revision.get() == p.reference_revision
+            });
+        for pair in &p.pairs {
+            heading(ui, &format!("Submitted maximum · {:?}", pair.measure));
+            let mut reason = if !backend.connection.is_current() {
+                Some("backend snapshot not current")
+            } else if !site.active {
+                Some("site monitoring inactive")
+            } else if now.is_none() {
+                Some("reported replay clock unavailable")
+            } else if now.is_some_and(|t| t < p.evaluated_unix_nanos) {
+                Some("reference is ahead of replay clock")
+            } else if p
+                .reference_expiry_unix_nanos
+                .zip(now)
+                .is_none_or(|(e, t)| t >= e)
+            {
+                Some("original reference lease unavailable or expired")
+            } else {
+                None
+            };
+            if let Some(reference) = reference {
+                for (label, index) in [
+                    ("Source track", pair.source_track_index),
+                    ("Direct track", pair.direct_track_index),
+                ] {
+                    if let Some(index) = index {
+                        let track = &reference.payload.tracks[index];
+                        exact_field(
+                            ui,
+                            label,
+                            &format!(
+                                "{} revision {}",
+                                track.parent_product_id, track.parent_revision
+                            ),
+                        );
+                        small(ui, &track.basis);
+                        if let PointResult::DirectMotion { cell } = &track.result {
+                            let age = now
+                                .and_then(|t| t.checked_sub(p.evaluated_unix_nanos))
+                                .filter(|t| *t >= 0)
+                                .zip(cell.oldest_data_age_nanos)
+                                .and_then(|(e, a)| a.checked_add(e));
+                            let limit = projected
+                                .direct_nowcasts()
+                                .iter()
+                                .find(|f| f.product_id.as_str() == track.parent_product_id)
+                                .map(|f| f.payload.config.maximum_data_age_nanos);
+                            if cell.value_si.is_some() && age.zip(limit).is_none_or(|(a, m)| a >= m)
+                            {
+                                reason.get_or_insert(
+                                    "direct samples are stale or their age is unavailable",
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                reason.get_or_insert("original reference unavailable");
+            }
+            exact_field(
+                ui,
+                "Availability",
+                reason.unwrap_or("experimental submitted maximum available"),
+            );
+            let amplitude = |v: Option<f64>| {
+                if reason.is_some() {
+                    "unavailable".to_owned()
+                } else {
+                    v.map_or_else(
+                        || "unavailable".to_owned(),
+                        |v| format!("{v:.6e} {}", pair.measure.units()),
+                    )
+                }
+            };
+            exact_field(
+                ui,
+                "Converted source amplitude",
+                &amplitude(pair.source_value_si()),
+            );
+            exact_field(ui, "Direct amplitude", &amplitude(pair.direct_value_si));
+            exact_field(ui, "Submitted maximum", &amplitude(pair.result.value_si));
+            exact_field(ui, "Source use", &format!("{:?}", pair.source_use));
+            exact_field(ui, "Dominance", &format!("{:?}", pair.result.dominance));
+            exact_field(ui, "Basis conflicts", &format!("{:?}", pair.conflicts));
+            exact_field(
+                ui,
+                "Descriptive ln(direct/source)",
+                &if reason.is_some() {
+                    "unavailable".to_owned()
+                } else {
+                    pair.result.ln_direct_over_source.map_or_else(
+                        || "undefined at missing or zero input".to_owned(),
+                        |v| format!("{v:.6}"),
+                    )
+                },
+            );
+            if let Some(c) = &pair.source_component_conversion {
+                exact_field(
+                    ui,
+                    "Component conversion ln sigma",
+                    &c.conversion_sigma_ln.to_string(),
+                );
+            }
+            if let Some(mmi) = &pair.result.mmi {
+                exact_field(
+                    ui,
+                    "Separate relation-only MMI",
+                    &if reason.is_some() {
+                        "unavailable".to_owned()
+                    } else {
+                        format!("{:.1} MMI", mmi.value)
+                    },
+                );
+                exact_field(ui, "GMICE scatter", &format!("{} MMI", mmi.sigma));
+            }
+            exact_field(ui, "Total uncertainty and covariance", "unknown");
+        }
+    }
+}
+
+pub(crate) fn post_event_site_review(
+    ui: &mut egui::Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+) {
+    use eew_backend::site::review::{ReviewScope, value};
+    if !projected.site_reviews().iter().any(|v| {
+        v.payload
+            .sites
+            .iter()
+            .any(|s| s.site.site_id == site.site_id)
+    }) {
+        small(
+            ui,
+            "No completed post-session site review is available at this cut; no later site value inferred.",
+        );
+    }
+    for view in projected.site_reviews() {
+        let review = &view.payload;
+        let Some(outcome) = review.sites.iter().find(|s| s.site.site_id == site.site_id) else {
+            continue;
+        };
+        let header = format!(
+            "Post-session site review · revision {}",
+            outcome.site.revision.get()
+        );
+        egui::CollapsingHeader::new(header).default_open(true).show(ui,|ui| {
+            small(ui,&review.qualification);
+            exact_field(ui,"Review status",&format!("final / review only · {:?}",review.scope));
+            exact_field(ui,"Review evidence class",&format!("{:?}",review.evidence_class));
+            exact_field(ui,"Native windows submitted",&review.native_windows.to_string());
+            exact_field(ui,"Original input manifest SHA-256",&review.input_manifest_sha256);
+            exact_field(ui,"Review availability UTC ns",&review.available_at_unix_nanos.to_string());
+            for track in &outcome.tracks {
+                heading(ui,&track.parent_product_id);
+                exact_field(ui,"Submitted / supported windows",&format!("{} / {}",track.submitted_windows,track.supported_windows));
+                if let Some(peak)=&track.peak {
+                    exact_field(ui,"Later maximum submitted reference",&value(&peak.track).map_or_else(||"unavailable".to_owned(),|v|format!("{v:.6e} {}",peak.track.units)));
+                    exact_field(ui,"Later reference basis",&peak.track.basis);
+                    let input=&review.inputs[peak.input_index];
+                    exact_field(ui,"Winning original parent / revision / UTC ns",&format!("{} / {} / {}",input.product_id,input.revision.get(),input.created_utc.unix_nanos()));
+                    exact_field(ui,"Winning original payload SHA-256",&peak.track.parent_payload_sha256);
+                } else {exact_field(ui,"Later maximum submitted reference","unavailable");}
+            }
+            if review.scope!=ReviewScope::Complete {return;}
+            let Some(cut)=&review.original_policy else {exact_field(ui,"Original policy comparison","original policy cut unavailable");return;};
+            let originals:std::collections::BTreeMap<_,_>=cut.original_evaluations.as_ref().map(|h|h.evaluations.iter().filter_map(|e|e.content_hash().ok().map(|hash|(hash,e))).collect()).unwrap_or_default();
+            let Ok(target)=eew_backend::site::policy::site_identity(site.site_id.as_str()) else {return;};
+            for record in cut.preview.history.iter().filter(|r|r.basis.targets.iter().any(|t|t.identity_sha256==target)) {
+                heading(ui,&format!("Original decision {} / {} · {:?}",record.identity.decision_id.sequence,record.identity.revision,record.action));
+                exact_field(ui,"Original evaluation SHA-256",&record.basis.evaluation_sha256.to_hex());
+                let Some(evaluation)=originals.get(&record.basis.evaluation_sha256) else {exact_field(ui,"Original policy comparison","original body unavailable; later references cannot reconstruct it");continue;};
+                exact_field(ui,"Original decision-cut score",&evaluation.score.value.map_or_else(||"unavailable".to_owned(),|v|format!("{v:.6e} {}",evaluation.score.units)));
+                exact_field(ui,"Original evaluation UTC / replay ns",&format!("{} / {}",evaluation.evaluated_unix_nanos,evaluation.evaluated_replay_nanos));
+                if evaluation.site_revision!=outcome.site.revision.get() || outcome.site.revision!=site.revision {
+                    exact_field(ui,"Original policy comparison","site revision changed; no same-location comparison");continue;
+                }
+                let profile=cut.preview.config.profiles.iter().find(|p|p.policy_id==evaluation.policy_id);
+                let later=outcome.tracks.iter().find(|t|t.parent_product_id==evaluation.parent_product_id && t.parent_schema==evaluation.parent_schema).and_then(|t|t.peak.as_ref()).filter(|p|profile.is_some_and(|profile|profile.measure.units()==p.track.units));
+                let original=if evaluation.parent_schema==eew_products::direct_motion::SCHEMA {evaluation.score.value} else {evaluation.score.source_model_median_si};
+                if let (Some(original),Some(later),Some(number))=(original,later,later.and_then(|p|value(&p.track))) {
+                    exact_field(ui,"Original / later amplitude reference",&format!("{original:.6e} / {number:.6e} {}",later.track.units));
+                    exact_field(ui,"Original policy comparison","same recorded site revision; submitted reference comparison only; no calibration or physical warning-time result");
+                } else {exact_field(ui,"Original policy comparison","original or later reference unavailable");}
+            }
+        });
+    }
+}
+
+pub(crate) fn site_policy_preview(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use eew_backend::site::policy::{PolicyRule, PreviewScope};
+    for view in projected.site_policy_previews() {
+        let p = &view.product.payload;
+        heading(ui, "Recorded development policy preview");
+        small(ui, &p.qualification);
+        exact_field(ui, "Preview scope", &format!("{:?}", p.scope));
+        exact_field(ui, "Evidence class", &format!("{:?}", p.evidence_class));
+        exact_field(
+            ui,
+            "Clock boundary",
+            "modeled historical replay UTC and replay position; host-clock delivery ledger is separate",
+        );
+        exact_field(
+            ui,
+            "Notification / protective capability",
+            "disabled / disabled",
+        );
+        exact_field(ui, "Configuration SHA-256", &p.configuration_sha256);
+        exact_field(
+            ui,
+            "Older history records omitted",
+            &p.dropped_history_records.to_string(),
+        );
+        for profile in &p.config.profiles {
+            exact_field(
+                ui,
+                "Policy profile",
+                &format!(
+                    "{} · {:?} · {:?}",
+                    profile.policy_id, profile.policy_class, profile.measure
+                ),
+            );
+            exact_field(
+                ui,
+                "Policy rule",
+                match profile.rule {
+                    PolicyRule::ObservedFiniteWindow => {
+                        "observed finite-window amplitude threshold"
+                    }
+                    PolicyRule::ConditionalSource { .. } => {
+                        "conditional source-model probability and nominal S-arrival scenario"
+                    }
+                },
+            );
+            for level in &profile.levels {
+                exact_field(
+                    ui,
+                    &format!("Level {} issue / retain score", level.ordinal),
+                    &format!("{:.6e} / {:.6e}", level.issue_score, level.retain_score),
+                );
+            }
+        }
+        if p.scope != PreviewScope::Evaluated {
+            continue;
+        }
+        let clock = backend.clock.as_ref();
+        let current = backend.connection.is_current()
+            && site.active
+            && clock
+                .and_then(|c| c.data_time_utc)
+                .is_some_and(|t| t.unix_nanos() == p.evaluated_unix_nanos)
+            && clock.and_then(|c| c.replay_position_ns) == Some(p.evaluated_replay_nanos);
+        let mut matching = 0;
+        for (index, row) in p.rows.iter().enumerate().filter(|(_, r)| {
+            r.evaluation.site_id == site.site_id.as_str()
+                && r.evaluation.site_revision == site.revision.get()
+        }) {
+            matching += 1;
+            let e = &row.evaluation;
+            heading(ui, &format!("{} · {}", e.policy_id, e.parent_product_id));
+            let bound = view.bound_rows.get(index) == Some(&true);
+            exact_field(
+                ui,
+                "Current evaluation availability",
+                if !current {
+                    "recorded evaluation is not at the current coherent replay clock"
+                } else if !bound {
+                    "original site/reference/input binding unavailable"
+                } else if e.score.unavailable.is_some() {
+                    "policy condition unavailable"
+                } else {
+                    "development condition evaluated"
+                },
+            );
+            let value = if current && bound {
+                e.score.value.map(|v| format!("{v:.6e} {}", e.score.units))
+            } else {
+                None
+            };
+            exact_field(
+                ui,
+                "Backend rule score",
+                value.as_deref().unwrap_or("unavailable"),
+            );
+            exact_field(
+                ui,
+                "Condition reason",
+                &e.score
+                    .unavailable
+                    .map_or_else(|| "none".to_owned(), |r| format!("{r:?}")),
+            );
+            exact_field(
+                ui,
+                "Backend desired level",
+                &row.desired_level
+                    .map_or_else(|| "none".to_owned(), |l| l.to_string()),
+            );
+            exact_field(ui, "Evaluation SHA-256", &row.evaluation_sha256.to_hex());
+            exact_field(
+                ui,
+                "Original reference",
+                &format!(
+                    "{} revision {}",
+                    e.reference_product_id, e.reference_revision
+                ),
+            );
+            exact_field(
+                ui,
+                "Original parent revision",
+                &e.parent_revision.to_string(),
+            );
+            exact_field(ui, "Original parent SHA-256", &e.parent_payload_sha256);
+            if let Some(lead) = e.score.nominal_s_lead_s {
+                exact_field(
+                    ui,
+                    "Nominal modeled S lead at evaluation",
+                    &if current && bound {
+                        format!("{lead:.3} s; warning-time uncertainty unknown")
+                    } else {
+                        "unavailable".to_owned()
+                    },
+                );
+            }
+            exact_field(
+                ui,
+                "Total uncertainty / physical unwarnability",
+                "unknown / not classified",
+            );
+            if let Some(identity) = row.decision
+                && let Some(record) = view.records.iter().find(|r| r.identity == identity)
+            {
+                exact_field(
+                    ui,
+                    "Recorded episode",
+                    &format!(
+                        "{} revision {} · {:?} · {:?} · level {}",
+                        identity.decision_id.sequence,
+                        identity.revision,
+                        record.state,
+                        record.action,
+                        record.level
+                    ),
+                );
+                exact_field(
+                    ui,
+                    "Recorded lease deadline",
+                    &format!("{} replay ns", record.expires_at_monotonic.nanos()),
+                );
+            }
+        }
+        if let Ok(target) = eew_backend::site::policy::site_identity(site.site_id.as_str()) {
+            for record in p
+                .history
+                .iter()
+                .filter(|r| r.basis.targets.iter().any(|t| t.identity_sha256 == target))
+            {
+                exact_field(
+                    ui,
+                    "Recorded timeline",
+                    &format!(
+                        "episode {} revision {} · {:?} · level {} · {} replay ns",
+                        record.identity.decision_id.sequence,
+                        record.identity.revision,
+                        record.action,
+                        record.level,
+                        record.generated_at_monotonic.nanos()
+                    ),
+                );
+                exact_field(
+                    ui,
+                    "Original evaluation SHA-256",
+                    &record.basis.evaluation_sha256.to_hex(),
+                );
+                if let Some(evaluation) = view.original_evaluation(record.basis.evaluation_sha256) {
+                    exact_field(
+                        ui,
+                        "Original evaluation site / revision",
+                        &format!(
+                            "{} / {} · original geometry not retained",
+                            evaluation.site_id, evaluation.site_revision
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original decision-cut score",
+                        &evaluation.score.value.map_or_else(
+                            || "unavailable".to_owned(),
+                            |value| format!("{value:.6e} {}", evaluation.score.units),
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original condition reason",
+                        &evaluation
+                            .score
+                            .unavailable
+                            .map_or_else(|| "none".to_owned(), |reason| format!("{reason:?}")),
+                    );
+                    exact_field(
+                        ui,
+                        "Original evaluation UTC / replay ns",
+                        &format!(
+                            "{} / {}",
+                            evaluation.evaluated_unix_nanos, evaluation.evaluated_replay_nanos
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original parent / revision / SHA-256",
+                        &format!(
+                            "{} / {} / {}",
+                            evaluation.parent_product_id,
+                            evaluation.parent_revision,
+                            evaluation.parent_payload_sha256
+                        ),
+                    );
+                    exact_field(
+                        ui,
+                        "Original nominal reference / revision / SHA-256",
+                        &format!(
+                            "{} / {} / {}",
+                            evaluation.reference_product_id,
+                            evaluation.reference_revision,
+                            evaluation.reference_payload_sha256
+                        ),
+                    );
+                } else {
+                    exact_field(
+                        ui,
+                        "Original decision-cut evaluation",
+                        "body unavailable; later scores do not reconstruct this record",
+                    );
+                }
+            }
+        }
+        if matching == 0 {
+            exact_field(
+                ui,
+                "Site policy availability",
+                "no matching evaluated tracks; no site decision inferred",
+            );
+        }
+    }
+}
+
+pub(crate) fn field_references(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use crate::site_fields;
+    ui.add_space(8.0);
+    heading(ui, "Published field cells near this coordinate");
+    small(
+        ui,
+        "Values belong to each product's original cell centre. This lookup does not estimate site impact, interpolate or fuse fields.",
+    );
+    small(
+        ui,
+        &format!(
+            "The nominal coordinate locates a cell on each native grid. Horizontal coordinate uncertainty {:.1} m is not propagated into these references; site impact remains unavailable. Source-clock accuracy and total uncertainty remain unknown.",
+            site.horizontal_uncertainty_metres
+        ),
+    );
+    let rows = site_fields::inspect(
+        projected,
+        site,
+        backend.position_s(),
+        backend.connection.is_current(),
+    );
+    for (kind, present) in [
+        (
+            "Source motion",
+            rows.iter().any(|r| r.kind == "Conditional source motion"),
+        ),
+        (
+            "Source MMI",
+            rows.iter().any(|r| r.kind == "Conditional source MMI"),
+        ),
+        (
+            "Direct observed-motion envelope",
+            rows.iter()
+                .any(|r| r.kind == "Direct observed-motion envelope"),
+        ),
+    ] {
+        if !present {
+            exact_field(ui, kind, "not produced");
+        }
+    }
+    for row in rows {
+        heading(ui, &format!("{} · {}", row.kind, row.measure));
+        exact_field(ui, "Availability", row.availability.label());
+        exact_field(
+            ui,
+            "Published value",
+            &row.value.map_or_else(
+                || "unavailable".to_owned(),
+                |value| {
+                    if value == 0.0 {
+                        format!("0 {} (supported zero)", row.units)
+                    } else if row.units == "MMI" {
+                        format!("{value:.1} MMI")
+                    } else {
+                        format!("{value:.2e} {}", row.units)
+                    }
+                },
+            ),
+        );
+        exact_field(
+            ui,
+            "Original product / revision",
+            &format!("{} / {}", row.product_id, row.revision),
+        );
+        exact_field(
+            ui,
+            "Native grid",
+            &format!(
+                "{}; {} × {}; {}",
+                row.grid.grid_id,
+                row.grid.rows(),
+                row.grid.columns(),
+                row.grid.crs
+            ),
+        );
+        if let Some(cell) = &row.cell {
+            exact_field(
+                ui,
+                "Original cell",
+                &format!("r{} c{}; index {}", cell.row, cell.column, cell.index),
+            );
+            exact_field(
+                ui,
+                "Cell centre",
+                &format!(
+                    "{:.6}°, {:.6}°; {:.3} km from nominal coordinate",
+                    cell.centre.latitude_deg(),
+                    cell.centre.longitude_deg(),
+                    cell.distance_from_coordinate_km
+                ),
+            );
+        }
+        exact_field(
+            ui,
+            "Publication age at reported replay position",
+            &row.publication_age_s
+                .map_or_else(|| "unknown".to_owned(), |t| format!("{t:.1} s")),
+        );
+        exact_field(
+            ui,
+            "Oldest contributing sample age",
+            &row.sample_age_s.map_or_else(
+                || "not available / not an observed sample".to_owned(),
+                |t| format!("{t:.1} s"),
+            ),
+        );
+        exact_field(
+            ui,
+            "Published / lease expiry replay seconds",
+            &format!("{:.1} / {:.1}", row.published_replay_s, row.expiry_replay_s),
+        );
+        small(ui, &row.basis);
+        egui::CollapsingHeader::new("Reference provenance and qualification")
+            .id_salt(row.product_id)
+            .show(ui, |ui| {
+                exact_field(ui, "Model", row.model_id);
+                exact_field(ui, "Configuration SHA-256", row.configuration_sha256);
+                small(ui, &row.detail);
+                small(ui, row.qualification);
+            });
+    }
 }
 
 fn small(ui: &mut Ui, text: &str) {

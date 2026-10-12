@@ -5,12 +5,20 @@
 //! acquisition receipt. Neither the run result nor the evaluation result
 //! serializes a local path, StationXML body, miniSEED body, or sample value.
 
+#[path = "event_rich/development_request.rs"]
+mod development_request;
 #[path = "event_rich/native_passband.rs"]
 mod native_passband;
 #[path = "event_rich/observed_profile_inventory.rs"]
 mod observed_profile_inventory;
 #[path = "event_rich/observed_profile_qualified_reference.rs"]
 mod observed_profile_qualified_reference;
+#[path = "event_rich/physical_development.rs"]
+mod physical_development;
+#[path = "event_rich/physical_station_input.rs"]
+mod physical_station_input;
+#[path = "event_rich/physical_station_products.rs"]
+mod physical_station_products;
 #[path = "event_rich/public_typed_fixture.rs"]
 mod public_typed_fixture;
 #[path = "event_rich/qualified_admitted_reference.rs"]
@@ -47,10 +55,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    MAX_RESULT_BYTES, NATIVE_SAMPLE_RATE_HZ, SAMPLE_FLOOR, StationStageOneSummary,
-    StreamRegistrationSummary, TARGET_SAMPLE_RATE_HZ, UnsignedDistribution, emit_result,
-    freeze_station_registry, normalize_relative_path, register_stream, sha256_hex,
-    summarize_stations_within, unsigned_distribution, validate_declared_phase,
+    CandidateSegmentProfile, MAX_RESULT_BYTES, NATIVE_SAMPLE_RATE_HZ, SAMPLE_FLOOR,
+    StationStageOneSummary, StreamRegistrationSummary, TARGET_SAMPLE_RATE_HZ, UnsignedDistribution,
+    emit_result, freeze_station_registry, normalize_relative_path, register_stream, sha256_hex,
+    summarize_stations_within_profile, unsigned_distribution, validate_declared_phase,
     write_result_to_path,
 };
 
@@ -168,6 +176,48 @@ pub(super) fn export_exp0018_value_free_plan(
     arguments: impl Iterator<Item = String>,
 ) -> Result<(), Box<dyn Error>> {
     qualified_count_plan::export_plan(arguments)
+}
+
+pub(super) fn export_exp0018_qualified_count_values(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export_exp0018(arguments)
+}
+
+pub(super) fn export_qualified_count_development(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export_count_development(arguments)
+}
+
+pub(super) fn export_qualified_count_candidate_development(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    native_passband::export_count_candidate_development(arguments)
+}
+
+pub(super) fn export_physical_development(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    physical_development::export(arguments)
+}
+
+pub(super) fn export_physical_station_products(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    physical_development::export_station_products(arguments)
+}
+
+pub(super) fn export_physical_station_diagnostics(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    physical_development::export_station_diagnostics(arguments)
+}
+
+pub(super) fn check_physical_station_input(
+    arguments: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn Error>> {
+    physical_development::export_with_station_check(arguments)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -841,7 +891,7 @@ fn execute_interval(
             .map(|registration| registration.expected)
             .collect(),
     )?;
-    let pipeline_config = DetectorInputPipelineConfig::new(
+    let mut pipeline_config = DetectorInputPipelineConfig::new(
         ComponentAssemblyConfig::new(250_000_000, 512, 2_048, 64, 32, 128, 512)?,
         WaveformHealthConfig::default(),
         CausalPassbandConfig::new(0.5, 20.0, 1_000_000, 64, 4_096)?,
@@ -855,6 +905,11 @@ fn execute_interval(
         CanonicalOrientationConfig::bounded(),
         ComponentCoherenceConfig::new(2, 32, 32, 4_096)?,
     );
+    if physical_development::uses_complete_anchor(context.configuration) {
+        pipeline_config = pipeline_config.with_response_correction_profile(
+            physical_development::response_profile(context.configuration),
+        );
+    }
     let plan = plan_causal_archive_replay(all_records, CausalArchiveReplayLimits::default())?;
     let execution = run_coverage_watermark_replay(
         plan,
@@ -865,12 +920,17 @@ fn execute_interval(
     if execution.summary().unregistered_records != 0 {
         return Err("registered interval replay emitted unregistered records".into());
     }
-    let stations = summarize_stations_within(
+    let stations = summarize_stations_within_profile(
         &execution,
         context
             .configuration
             .candidate_valid_sample_floor_per_station,
         Some((interval.start_unix_nanos, interval.end_exclusive_unix_nanos)),
+        if physical_development::uses_admitted_continuity(context.configuration) {
+            CandidateSegmentProfile::AdmittedPrecisionContinuityV2
+        } else {
+            CandidateSegmentProfile::ExactReportedTimeV1
+        },
     )?;
     let expected_groups = context
         .selected_run
@@ -1330,6 +1390,44 @@ fn load_configuration(
     path: &Path,
     expected_sha256: &str,
 ) -> Result<(EventRichConfiguration, String), Box<dyn Error>> {
+    load_configuration_scoped(path, expected_sha256, false)
+}
+
+fn load_development_configuration(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<(EventRichConfiguration, String), Box<dyn Error>> {
+    load_configuration_scoped(path, expected_sha256, true)
+}
+
+fn load_physical_development_configuration(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<(EventRichConfiguration, String), Box<dyn Error>> {
+    validate_sha256(expected_sha256)?;
+    let bytes = read_bounded_file(
+        path,
+        MAX_CONFIGURATION_BYTES,
+        "physical development configuration",
+    )?;
+    let observed = sha256_hex(&bytes);
+    if observed != expected_sha256 {
+        return Err("physical development configuration hash disagrees".into());
+    }
+    let configuration: EventRichConfiguration = serde_json::from_slice(&bytes)?;
+    validate_configuration_with_identities(
+        &configuration,
+        true,
+        physical_development::identities(&configuration),
+    )?;
+    Ok((configuration, observed))
+}
+
+fn load_configuration_scoped(
+    path: &Path,
+    expected_sha256: &str,
+    development: bool,
+) -> Result<(EventRichConfiguration, String), Box<dyn Error>> {
     validate_sha256(expected_sha256)?;
     let bytes = read_bounded_file(path, MAX_CONFIGURATION_BYTES, "event-rich configuration")?;
     let observed = sha256_hex(&bytes);
@@ -1340,14 +1438,44 @@ fn load_configuration(
         .into());
     }
     let configuration: EventRichConfiguration = serde_json::from_slice(&bytes)?;
-    validate_configuration(&configuration)?;
+    if development
+        && configuration.schema_version == "eew.qualified-count-development-run-configuration/1"
+    {
+        validate_configuration_scoped(&configuration, true)?;
+    } else {
+        validate_configuration(&configuration)?;
+    }
     Ok((configuration, observed))
 }
 
 fn validate_configuration(configuration: &EventRichConfiguration) -> Result<(), Box<dyn Error>> {
-    if configuration.schema_version != CONFIGURATION_SCHEMA
-        || configuration.runner_identity != RUNNER_IDENTITY
-        || configuration.result_schema != RESULT_SCHEMA
+    validate_configuration_scoped(configuration, false)
+}
+
+fn validate_configuration_scoped(
+    configuration: &EventRichConfiguration,
+    development: bool,
+) -> Result<(), Box<dyn Error>> {
+    let (schema, runner, result) = if development {
+        (
+            "eew.qualified-count-development-run-configuration/1",
+            "eew-core/qualified-count-development/1",
+            "eew.qualified-count-development-production/2",
+        )
+    } else {
+        (CONFIGURATION_SCHEMA, RUNNER_IDENTITY, RESULT_SCHEMA)
+    };
+    validate_configuration_with_identities(configuration, development, (schema, runner, result))
+}
+
+fn validate_configuration_with_identities(
+    configuration: &EventRichConfiguration,
+    development: bool,
+    (schema, runner, result): (&str, &str, &str),
+) -> Result<(), Box<dyn Error>> {
+    if configuration.schema_version != schema
+        || configuration.runner_identity != runner
+        || configuration.result_schema != result
         || configuration.evidence_class != EVIDENCE_CLASS
         || configuration.corpus.acquisition_receipt_schema != RECEIPT_SCHEMA
     {
@@ -1404,7 +1532,9 @@ fn validate_configuration(configuration: &EventRichConfiguration) -> Result<(), 
         }
         last_end = Some(interval.end_exclusive_unix_nanos);
     }
-    if configuration.stations.len() != 2 {
+    if (!development && configuration.stations.len() != 2)
+        || (development && !(1..=2).contains(&configuration.stations.len()))
+    {
         return Err("event-rich configuration must contain exactly two stations".into());
     }
     let mut station_ids = Vec::new();
@@ -1472,29 +1602,30 @@ fn validate_configuration(configuration: &EventRichConfiguration) -> Result<(), 
     }
     let mut sorted_station_ids = station_ids.clone();
     sorted_station_ids.sort();
-    if station_ids != sorted_station_ids || station_ids[0] == station_ids[1] {
+    if station_ids != sorted_station_ids || station_ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("event-rich stations must be unique and ordinally sorted".into());
     }
     let first = &station_ids[0];
-    let second = &station_ids[1];
-    let expected_runs = vec![
-        ConfiguredRun {
-            run_id: format!("{first}_isolated"),
-            station_order: vec![first.clone()],
-        },
-        ConfiguredRun {
-            run_id: format!("{second}_isolated"),
-            station_order: vec![second.clone()],
-        },
-        ConfiguredRun {
-            run_id: format!("{first}_then_{second}"),
-            station_order: vec![first.clone(), second.clone()],
-        },
-        ConfiguredRun {
-            run_id: format!("{second}_then_{first}"),
-            station_order: vec![second.clone(), first.clone()],
-        },
-    ];
+    let mut expected_runs = vec![ConfiguredRun {
+        run_id: format!("{first}_isolated"),
+        station_order: vec![first.clone()],
+    }];
+    if let Some(second) = station_ids.get(1) {
+        expected_runs.extend(vec![
+            ConfiguredRun {
+                run_id: format!("{second}_isolated"),
+                station_order: vec![second.clone()],
+            },
+            ConfiguredRun {
+                run_id: format!("{first}_then_{second}"),
+                station_order: vec![first.clone(), second.clone()],
+            },
+            ConfiguredRun {
+                run_id: format!("{second}_then_{first}"),
+                station_order: vec![second.clone(), first.clone()],
+            },
+        ]);
+    }
     if configuration.required_runs.len() != expected_runs.len()
         || configuration
             .required_runs
@@ -2494,6 +2625,592 @@ mod tests {
             fixture.configuration_sha256.clone(),
             run_id.to_owned(),
         ]
+    }
+
+    #[test]
+    fn physical_development_export_retains_values_lineage_and_explicit_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES)
+    }
+
+    #[test]
+    fn physical_development_export_v2_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V2)
+    }
+
+    #[test]
+    fn physical_development_export_v3_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V3)
+    }
+
+    #[test]
+    fn physical_development_export_v4_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V4)
+    }
+
+    #[test]
+    fn physical_development_export_v5_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V5)
+    }
+
+    fn check_physical_development_export(
+        identity: (&str, &str, &str),
+    ) -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(identity, PhysicalExportTestMode::Values)
+    }
+
+    #[test]
+    fn physical_station_consumer_check_preserves_export_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V5,
+            PhysicalExportTestMode::InputCheck,
+        )
+    }
+
+    #[test]
+    fn physical_station_products_preserve_export_products_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V5,
+            PhysicalExportTestMode::Products,
+        )
+    }
+
+    #[test]
+    fn physical_station_diagnostics_preserve_products_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V5,
+            PhysicalExportTestMode::Diagnostics,
+        )
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum PhysicalExportTestMode {
+        Values,
+        InputCheck,
+        Products,
+        Diagnostics,
+    }
+
+    fn check_physical_development_export_mode(
+        identity: (&str, &str, &str),
+        mode: PhysicalExportTestMode,
+    ) -> Result<(), Box<dyn Error>> {
+        let run_export = |arguments: std::vec::IntoIter<String>| match mode {
+            PhysicalExportTestMode::Values => physical_development::export(arguments),
+            PhysicalExportTestMode::InputCheck => {
+                physical_development::export_with_station_check(arguments)
+            }
+            PhysicalExportTestMode::Products => {
+                physical_development::export_station_products(arguments)
+            }
+            PhysicalExportTestMode::Diagnostics => {
+                physical_development::export_station_diagnostics(arguments)
+            }
+        };
+        {
+            let fixture = synthetic_stage_two_fixture()?;
+            let mut configuration: EventRichConfiguration =
+                serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+            configuration.schema_version = identity.0.to_owned();
+            configuration.runner_identity = identity.1.to_owned();
+            configuration.result_schema = identity.2.to_owned();
+            configuration.intervals.truncate(1);
+            configuration.intervals[0].end_exclusive_unix_nanos =
+                configuration.intervals[0].start_unix_nanos + 120_000_000_000;
+            for station in &mut configuration.stations {
+                for stream in &mut station.streams {
+                    stream.objects.truncate(1);
+                }
+            }
+            assert!(validate_configuration(&configuration).is_err());
+            assert!(validate_configuration_scoped(&configuration, true).is_err());
+            let configuration_bytes = serde_json::to_vec(&configuration)?;
+            fs::write(&fixture.configuration_path, &configuration_bytes)?;
+            let request = serde_json::json!({"schema_version":"eew.scedc-corpus-plan.request/1","stage":"gate_a_development",
+            "plan_id":configuration.corpus.plan_id,"days":["2017-010"],
+            "stations":configuration.stations.iter().map(|s| serde_json::json!({"station":s.station_id,
+                "location":s.streams[0].fdsn.split('.').nth(2),"split_role":"development",
+                "channels":s.streams.iter().map(|stream|stream.fdsn.split('.').nth(3)).collect::<Vec<_>>() })).collect::<Vec<_>>()});
+            let request_path = fixture._directory.path().join("development-request.json");
+            let request_bytes = serde_json::to_vec(&request)?;
+            fs::write(&request_path, &request_bytes)?;
+            let output = fixture._directory.path().join("physical-development.json");
+            let mut arguments = vec![
+                fixture.object_root.display().to_string(),
+                fixture.receipt_path.display().to_string(),
+                fixture.configuration_path.display().to_string(),
+                sha256_hex(&configuration_bytes),
+                request_path.display().to_string(),
+                sha256_hex(&request_bytes),
+                output.display().to_string(),
+            ];
+            run_export(arguments.clone().into_iter())?;
+            let bytes = fs::read(&output)?;
+            let mut result: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if mode == PhysicalExportTestMode::InputCheck {
+                assert_eq!(
+                    result["schema_version"],
+                    "eew.physical-station-input-development-check/1"
+                );
+                assert_eq!(result["consumer_identity"], "eew-station/frame-to-pick/5");
+                assert_eq!(result["pass"], true);
+                assert_eq!(result["scientific_qualification"], false);
+                assert_eq!(result["warning_capability"], false);
+                let checks = result["station_input_checks"]
+                    .as_array()
+                    .ok_or("missing consumer checks")?;
+                assert_eq!(checks.len(), 1);
+                assert_eq!(checks[0]["pass"], true);
+                assert!(
+                    checks[0]["valid_vertical_values"]
+                        .as_u64()
+                        .ok_or("missing valid count")?
+                        > 0
+                );
+                assert!(
+                    checks[0]["invalid_values_skipped"]
+                        .as_u64()
+                        .ok_or("missing excluded count")?
+                        > 0
+                );
+                assert_eq!(checks[0]["statistics"]["candidates"], 0);
+                assert_eq!(checks[0]["statistics"]["picks"], 0);
+                result = result["physical_export"].take();
+            }
+            if matches!(
+                mode,
+                PhysicalExportTestMode::Products | PhysicalExportTestMode::Diagnostics
+            ) {
+                check_physical_station_product_result(
+                    &result,
+                    mode == PhysicalExportTestMode::Diagnostics,
+                )?;
+                result = result["physical_export"].take();
+                let mut baseline_arguments = arguments.clone();
+                baseline_arguments[6] = fixture
+                    ._directory
+                    .path()
+                    .join("values-baseline.json")
+                    .display()
+                    .to_string();
+                physical_development::export(baseline_arguments.into_iter())?;
+                let baseline: serde_json::Value = serde_json::from_slice(&fs::read(
+                    fixture._directory.path().join("values-baseline.json"),
+                )?)?;
+                assert_eq!(result, baseline);
+                let mut unsupported = configuration.clone();
+                let previous = physical_development::CONFIGURATION_IDENTITIES_V4;
+                unsupported.schema_version = previous.0.to_owned();
+                unsupported.runner_identity = previous.1.to_owned();
+                unsupported.result_schema = previous.2.to_owned();
+                let unsupported_bytes = serde_json::to_vec(&unsupported)?;
+                fs::write(&fixture.configuration_path, &unsupported_bytes)?;
+                let mut unsupported_arguments = arguments.clone();
+                unsupported_arguments[3] = sha256_hex(&unsupported_bytes);
+                unsupported_arguments[6] = fixture
+                    ._directory
+                    .path()
+                    .join("unsupported.json")
+                    .display()
+                    .to_string();
+                assert!(
+                    run_export(unsupported_arguments.into_iter())
+                        .unwrap_err()
+                        .to_string()
+                        .contains("configuration /5")
+                );
+                assert!(!fixture._directory.path().join("unsupported.json").exists());
+                fs::write(&fixture.configuration_path, &configuration_bytes)?;
+            }
+            assert_eq!(result["schema_version"], identity.2);
+            if physical_development::uses_admitted_continuity(&configuration) {
+                assert_eq!(
+                    result["readiness_segment_profile"],
+                    "admitted_precision_continuity_v2"
+                );
+            } else {
+                assert!(result.get("readiness_segment_profile").is_none());
+            }
+            if identity != physical_development::CONFIGURATION_IDENTITIES {
+                let (profile, correction_identity) =
+                    if identity == physical_development::CONFIGURATION_IDENTITIES_V5 {
+                        (
+                            "compensated_anchor_v5",
+                            eew_core::CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
+                        )
+                    } else {
+                        (
+                            "complete_anchor_v4",
+                            eew_core::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
+                        )
+                    };
+                assert_eq!(result["response_correction_profile"], profile);
+                assert_eq!(
+                    result["frames"][0]["processing"]["component_coherence"]["orientation_window"]
+                        ["resampling_window"]["correction_window"]["correction_identity"],
+                    correction_identity
+                );
+            } else {
+                assert!(result.get("response_correction_profile").is_none());
+            }
+            assert_eq!(result["scientific_qualification"], false);
+            assert_eq!(result["stage_two_authorized"], false);
+            assert_eq!(result["warning_capability"], false);
+            assert_eq!(result["protected_access"], false);
+            let frames = result["frames"].as_array().ok_or("missing frames")?;
+            assert!(!frames.is_empty());
+            assert!(frames.iter().any(|frame| !frame["canonical"].is_null()));
+            let records = result["records"].as_object().ok_or("missing records")?;
+            assert!(!records.is_empty());
+            for frame in frames {
+                for slice in frame["slices"].as_array().ok_or("missing slices")? {
+                    let record = records
+                        .get(
+                            slice["record_reference_sha256"]
+                                .as_str()
+                                .ok_or("missing reference")?,
+                        )
+                        .ok_or("lost owner")?;
+                    assert_eq!(
+                        slice["raw_record_sha256"],
+                        record["normalization"]["miniseed_payload_sha256"]
+                    );
+                    assert!(record["archive_origin"]["record_ordinal"].is_u64());
+                }
+                assert_eq!(
+                    frame["processing"]["component_coherence"]["orientation_window"]["resampling_window"]["correction_window"]["channels"].as_array().ok_or("missing owned channels")?.len(),
+                    frame["corrected_channels"].as_array().ok_or("missing data channels")?.len()
+                );
+            }
+            let mut checked = result.clone();
+            stage_two::canonicalize_archive_sha256_fields(&mut checked)?;
+            assert_eq!(checked, result);
+            assert!(run_export(arguments.clone().into_iter()).is_err());
+            assert_eq!(fs::read(&output)?, bytes);
+            arguments[6] = fixture
+                ._directory
+                .path()
+                .join("refused.json")
+                .display()
+                .to_string();
+            arguments[3] = "0".repeat(64);
+            assert!(run_export(arguments.clone().into_iter()).is_err());
+            assert!(!Path::new(&arguments[6]).exists());
+            arguments[3] = sha256_hex(&configuration_bytes);
+            let mut protected = request;
+            protected["stations"][0]["split_role"] = serde_json::json!("protected");
+            let protected_bytes = serde_json::to_vec(&protected)?;
+            fs::write(&request_path, &protected_bytes)?;
+            arguments[5] = sha256_hex(&protected_bytes);
+            assert!(
+                run_export(arguments.into_iter())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("protected")
+            );
+            assert_eq!(fs::read(&output)?, bytes);
+        }
+        Ok(())
+    }
+
+    fn check_physical_station_product_result(
+        result: &serde_json::Value,
+        diagnostics_enabled: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            result["schema_version"],
+            if diagnostics_enabled {
+                "eew.physical-station-products-development/2"
+            } else {
+                "eew.physical-station-products-development/1"
+            }
+        );
+        for flag in [
+            "network_access",
+            "protected_access",
+            "human_review",
+            "detector_threshold_tuning",
+            "detector_or_picker_selection",
+            "scientific_qualification",
+            "warning_capability",
+            "public_redistribution_authorized",
+        ] {
+            assert_eq!(result[flag], false);
+        }
+        let census = result["station_product_census"]
+            .as_array()
+            .ok_or("missing census")?;
+        assert_eq!(census.len(), 1);
+        let census = &census[0];
+        assert_eq!(
+            census["consumer_identity"],
+            eew_station::STATION_PROCESSOR_IDENTITY
+        );
+        assert_eq!(
+            census["declined_pick_reasons_available"],
+            diagnostics_enabled
+        );
+        assert_eq!(
+            census["method_noise_learning_and_warmup_ranges_available"],
+            diagnostics_enabled
+        );
+        let methods = census["methods"].as_array().ok_or("missing methods")?;
+        assert_eq!(methods.len(), 2);
+        let producer_frames = result["physical_export"]["frames"]
+            .as_array()
+            .ok_or("missing producer frames")?;
+        let mut total_candidates = 0;
+        for method in methods {
+            let configurations = method["factory_configurations_by_canonical_rate"]
+                .as_object()
+                .ok_or("missing configurations")?;
+            assert_eq!(configurations.len(), 1);
+            let config = configurations.get("50").ok_or("missing canonical rate")?;
+            let rows = method["frames"]
+                .as_array()
+                .ok_or("missing station frames")?;
+            assert_eq!(rows.len(), producer_frames.len());
+            let mut candidates = std::collections::BTreeSet::new();
+            let mut picks = 0_u64;
+            let mut offered = 0_u64;
+            let mut declined = 0_u64;
+            for (ordinal, row) in rows.iter().enumerate() {
+                assert_eq!(row["interval_frame_ordinal"], ordinal);
+                offered += row["valid_values_offered"]
+                    .as_u64()
+                    .ok_or("missing offered count")?;
+                declined += row["declined_picks"]
+                    .as_u64()
+                    .ok_or("missing decline count")?;
+                if diagnostics_enabled {
+                    let diagnostics = &row["station_frame_diagnostics"];
+                    assert_eq!(
+                        diagnostics["schema_version"],
+                        eew_station::STATION_FRAME_DIAGNOSTICS_SCHEMA
+                    );
+                    assert_eq!(
+                        diagnostics["declined_picks"]
+                            .as_array()
+                            .ok_or("missing individual declines")?
+                            .len() as u64,
+                        row["declined_picks"].as_u64().ok_or("missing declines")?
+                    );
+                    let mut count = 0;
+                    let mut previous_end = None;
+                    for range in diagnostics["method_ranges"]
+                        .as_array()
+                        .ok_or("missing observations")?
+                    {
+                        let start = range["first_canonical_sample_index"]
+                            .as_u64()
+                            .ok_or("missing start")?;
+                        let end = range["end_canonical_sample_index_exclusive"]
+                            .as_u64()
+                            .ok_or("missing end")?;
+                        assert!(end > start);
+                        if let Some(previous) = previous_end {
+                            assert_eq!(start, previous);
+                        }
+                        previous_end = Some(end);
+                        count += end - start;
+                    }
+                    assert_eq!(
+                        count,
+                        row["valid_values_offered"]
+                            .as_u64()
+                            .ok_or("missing supplied count")?
+                    );
+                } else {
+                    assert!(row.get("station_frame_diagnostics").is_none());
+                }
+                for candidate in row["candidates"].as_array().ok_or("missing candidates")? {
+                    assert_eq!(candidate["review_status"], "unreviewed");
+                    let product = &candidate["product"];
+                    assert_eq!(
+                        product["detector"]["configuration_sha256"],
+                        config["station_configuration_sha256"]
+                    );
+                    assert_eq!(product["detector"]["detector"], config["detector"]);
+                    assert_eq!(
+                        product["detector"]["detector_version"],
+                        config["detector_version"]
+                    );
+                    assert_eq!(product["lineage"]["sample_rate_hz"], 50.0);
+                    assert!(
+                        candidates.insert(
+                            product["candidate_id"]
+                                .as_str()
+                                .ok_or("missing candidate identity")?
+                                .to_owned()
+                        )
+                    );
+                }
+                for pick in row["picks"].as_array().ok_or("missing picks")? {
+                    assert_eq!(pick["review_status"], "unreviewed");
+                    let product = &pick["product"];
+                    assert!(
+                        candidates.contains(
+                            product["candidate_id"]
+                                .as_str()
+                                .ok_or("missing pick owner")?
+                        )
+                    );
+                    assert_eq!(product["confidence"]["score"], 0.0);
+                    assert_eq!(
+                        product["confidence"]["calibration_version"],
+                        serde_json::Value::Null
+                    );
+                    assert_eq!(product["experimental"], true);
+                    assert_eq!(product["warning_capability"], false);
+                    picks += 1;
+                }
+            }
+            assert!(offered > 0);
+            assert_eq!(method["statistics"]["frames_observed"], rows.len());
+            assert_eq!(method["statistics"]["samples_observed"], offered);
+            assert_eq!(method["statistics"]["candidates"], candidates.len());
+            assert_eq!(method["statistics"]["picks"], picks);
+            assert_eq!(method["statistics"]["declined_picks"], declined);
+            total_candidates += candidates.len();
+        }
+        assert!(
+            total_candidates > 0,
+            "the complete-product check must emit candidates"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn single_station_development_preserves_registered_configuration_scope()
+    -> Result<(), Box<dyn Error>> {
+        let mut configuration = test_configuration();
+        configuration.stations.truncate(1);
+        configuration.required_runs.truncate(1);
+        assert!(validate_configuration(&configuration).is_err());
+        configuration.schema_version =
+            "eew.qualified-count-development-run-configuration/1".to_owned();
+        configuration.runner_identity = "eew-core/qualified-count-development/1".to_owned();
+        configuration.result_schema = "eew.qualified-count-development-production/2".to_owned();
+        validate_configuration_scoped(&configuration, true)?;
+        assert!(validate_configuration(&configuration).is_err());
+        configuration.claim_limits.detector_threshold_tuning = true;
+        assert!(validate_configuration_scoped(&configuration, true).is_err());
+        configuration.claim_limits.detector_threshold_tuning = false;
+        configuration.stations[0].streams[0].fdsn = "CI.OTHER.--.HNZ".to_owned();
+        assert!(validate_configuration_scoped(&configuration, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn physical_development_declared_first_isolated() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("AAA_isolated", &["AAA"])
+    }
+
+    #[test]
+    fn physical_development_declared_second_isolated() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("BBB_isolated", &["BBB"])
+    }
+
+    #[test]
+    fn physical_development_declared_forward_order() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("AAA_then_BBB", &["AAA", "BBB"])
+    }
+
+    #[test]
+    fn physical_development_declared_reverse_order() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("BBB_then_AAA", &["BBB", "AAA"])
+    }
+
+    #[test]
+    fn physical_development_undeclared_run_refused_before_output() -> Result<(), Box<dyn Error>> {
+        check_physical_development_declared_run("undeclared", &[])
+    }
+
+    fn check_physical_development_declared_run(
+        run_id: &str,
+        expected: &[&str],
+    ) -> Result<(), Box<dyn Error>> {
+        let fixture = synthetic_stage_two_fixture()?;
+        let mut configuration: EventRichConfiguration =
+            serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+        let identity = physical_development::CONFIGURATION_IDENTITIES_V4;
+        configuration.schema_version = identity.0.to_owned();
+        configuration.runner_identity = identity.1.to_owned();
+        configuration.result_schema = identity.2.to_owned();
+        configuration.intervals.truncate(1);
+        configuration.intervals[0].end_exclusive_unix_nanos =
+            configuration.intervals[0].start_unix_nanos + 120_000_000_000;
+        for station in &mut configuration.stations {
+            for stream in &mut station.streams {
+                stream.objects.truncate(1);
+            }
+        }
+        let configuration_bytes = serde_json::to_vec(&configuration)?;
+        fs::write(&fixture.configuration_path, &configuration_bytes)?;
+        let request = serde_json::json!({"schema_version":"eew.scedc-corpus-plan.request/1","stage":"gate_a_development",
+            "plan_id":configuration.corpus.plan_id,"days":["2017-010"],
+            "stations":configuration.stations.iter().map(|s| serde_json::json!({"station":s.station_id,
+                "location":s.streams[0].fdsn.split('.').nth(2),"split_role":"development",
+                "channels":s.streams.iter().map(|stream|stream.fdsn.split('.').nth(3)).collect::<Vec<_>>() })).collect::<Vec<_>>()});
+        let request_bytes = serde_json::to_vec(&request)?;
+        let request_path = fixture._directory.path().join("request.json");
+        fs::write(&request_path, &request_bytes)?;
+        let output = fixture._directory.path().join("selected.json");
+        let arguments = vec![
+            fixture.object_root.display().to_string(),
+            fixture.receipt_path.display().to_string(),
+            fixture.configuration_path.display().to_string(),
+            sha256_hex(&configuration_bytes),
+            request_path.display().to_string(),
+            sha256_hex(&request_bytes),
+            output.display().to_string(),
+            run_id.to_owned(),
+        ];
+        if expected.is_empty() {
+            assert!(
+                physical_development::export(arguments.into_iter())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not declared")
+            );
+            assert!(!output.exists());
+            return Ok(());
+        }
+        physical_development::export(arguments.into_iter())?;
+        let selected: serde_json::Value = serde_json::from_slice(&fs::read(&output)?)?;
+        assert_eq!(selected["station_order"], serde_json::to_value(expected)?);
+        assert!(
+            !selected["frames"]
+                .as_array()
+                .ok_or("selected frames")?
+                .is_empty()
+        );
+        for record in selected["records"]
+            .as_object()
+            .ok_or("selected records")?
+            .values()
+        {
+            let fdsn = stage_two::registered_fdsn(
+                record["normalization"]["canonical_source"]
+                    .as_str()
+                    .ok_or("source")?,
+            )?;
+            assert!(
+                expected
+                    .iter()
+                    .any(|station| fdsn.split('.').nth(1) == Some(*station))
+            );
+        }
+        assert_eq!(selected["warning_capability"], false);
+        assert_eq!(selected["scientific_qualification"], false);
+        Ok(())
     }
 
     #[test]

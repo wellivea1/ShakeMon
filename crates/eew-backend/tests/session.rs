@@ -68,6 +68,599 @@ const fn limits() -> Limits {
     }
 }
 
+async fn verified_frame(
+    stream: &mut DuplexStream,
+    receiver: &mut eew_protocol::signed::SignedReceiver,
+    clock: &eew_core::SystemClock,
+) -> Result<LogicalMessage, Box<dyn Error>> {
+    use eew_protocol::signed::{ReceiveClock, SignedMessage, VerifiedMessage, signed_frame_limit};
+    let signed: SignedMessage =
+        read_frame(stream, signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?).await?;
+    let at = clock.now()?;
+    let VerifiedMessage::New(message) = receiver.verify(
+        &signed,
+        ReceiveClock {
+            utc: ProtocolTimestamp::from_utc(at.utc.utc()),
+            monotonic: at.monotonic,
+        },
+    )?
+    else {
+        return Err("expected new signed frame".into());
+    };
+    Ok(*message)
+}
+
+#[tokio::test]
+async fn replay_reconstruction_storage_failure_sends_signed_refusal_without_snapshot()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::reconstruction::{ReconstructionCheckpoint, ReconstructionFile};
+    use eew_protocol::signed::{
+        DevelopmentSigner, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+    };
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("private-replay.json");
+    let software = eew_domain::ContentHash::from_bytes([3; 32]);
+    let (file, absent) = ReconstructionFile::open(&path, software)?;
+    let record = ReconstructionCheckpoint {
+        schema_version: eew_backend::reconstruction::SCHEMA.to_owned(),
+        software_sha256: software,
+        replay: None,
+        qualification: eew_backend::reconstruction::QUALIFICATION.to_owned(),
+    };
+    file.start(&record)?.await??;
+    let mut backend = BackendService::new_with_site_registry(
+        "service.demo.1",
+        "epoch.demo.1",
+        producer()?,
+        origin()?,
+        limits(),
+        eew_backend::SiteRegistry::load_local_file(temp.path().join("private-sites.json"), 32)?,
+    )?;
+    backend.attach_reconstruction_file(file.clone(), absent)?;
+    std::fs::write(&path, b"unrelated private data")?;
+    let document =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| "test signing key")?;
+    let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+    let request = SignedSessionRequest::new(client_hello(
+        "console.1",
+        build()?,
+        origin()?,
+        u64::from(DEFAULT_MAX_FRAME_BYTES),
+    )?)?;
+    let mut receiver = SignedReceiver::new(
+        vec![TrustedBackendKey::from_hex(&signer.public_key_hex())?],
+        request.session_nonce,
+        DEFAULT_MAX_FRAME_BYTES,
+    )?;
+    let clock = eew_core::SystemClock::new();
+    let (server, mut client) = duplex(4096);
+    write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+    let reader = async {
+        assert!(matches!(
+            verified_frame(&mut client, &mut receiver, &clock).await?,
+            LogicalMessage::ServerHello(_)
+        ));
+        let LogicalMessage::ProtocolError(error) =
+            verified_frame(&mut client, &mut receiver, &clock).await?
+        else {
+            return Err::<(), Box<dyn Error>>("storage refusal must precede any snapshot".into());
+        };
+        assert_eq!(
+            error.error.category,
+            eew_protocol::ErrorCategory::StorageFailure
+        );
+        assert_eq!(
+            error.error.recoverability,
+            eew_protocol::Recoverability::Fatal
+        );
+        Ok::<(), Box<dyn Error>>(())
+    };
+    let (handshake, publication) = tokio::join!(
+        ClientSession::handshake_with_signer(server, &mut backend, Some(signer)),
+        reader
+    );
+    publication?;
+    assert!(matches!(handshake, Err(SessionError::Reconstruction(_))));
+    assert_eq!(std::fs::read(&path)?, b"unrelated private data");
+    assert!(file.start(&record).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_local_commands_remain_ordered_and_reconnect_reconstructs_original_state()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::signed::{
+        DevelopmentSigner, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+    };
+    let document =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| "test signing key")?;
+    let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+    let key = TrustedBackendKey::from_hex(&signer.public_key_hex())?;
+    let mut backend = service()?;
+    let mut expected = Vec::new();
+    for reconnect in [false, true] {
+        let (server, mut client) = duplex(4096);
+        let request = SignedSessionRequest::new(client_hello(
+            "console.1",
+            build()?,
+            origin()?,
+            u64::from(DEFAULT_MAX_FRAME_BYTES),
+        )?)?;
+        let mut receiver = SignedReceiver::new(
+            vec![key.clone()],
+            request.session_nonce,
+            DEFAULT_MAX_FRAME_BYTES,
+        )?;
+        let clock = eew_core::SystemClock::new();
+        write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+        let reader = async {
+            assert!(matches!(
+                verified_frame(&mut client, &mut receiver, &clock).await?,
+                LogicalMessage::ServerHello(_)
+            ));
+            let LogicalMessage::Snapshot(snapshot) =
+                verified_frame(&mut client, &mut receiver, &clock).await?
+            else {
+                return Err::<_, Box<dyn Error>>("signed snapshot".into());
+            };
+            Ok::<_, Box<dyn Error>>(snapshot)
+        };
+        let (session, snapshot) = tokio::join!(
+            ClientSession::handshake_with_signer(server, &mut backend, Some(signer.clone())),
+            reader
+        );
+        let mut session = session?;
+        let snapshot = snapshot?;
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        if reconnect {
+            let received: Vec<_> = reducer.products().into_iter().cloned().collect();
+            assert_eq!(
+                received, expected,
+                "fresh signed snapshot reconstructs exact current envelopes"
+            );
+        } else {
+            write_frame(
+                &mut client,
+                &LogicalMessage::Command(Box::new(command(
+                    "signed.play",
+                    CommandType::Play,
+                    CommandArguments::default(),
+                )?)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await?;
+            let reader = async {
+                let LogicalMessage::Delta(delta) =
+                    verified_frame(&mut client, &mut receiver, &clock).await?
+                else {
+                    return Err::<_, Box<dyn Error>>("signed delta precedes answer".into());
+                };
+                reducer.apply_delta(&delta)?;
+                let LogicalMessage::CommandResult(result) =
+                    verified_frame(&mut client, &mut receiver, &clock).await?
+                else {
+                    return Err("signed command result".into());
+                };
+                assert_eq!(result.status, CommandStatus::Completed);
+                Ok::<_, Box<dyn Error>>(())
+            };
+            let (served, received) = tokio::join!(session.serve_next(&mut backend), reader);
+            assert_eq!(served?, Served::Command);
+            received?;
+            expected = reducer.products().into_iter().cloned().collect();
+        }
+        drop(session);
+    }
+    // Signed mode refuses an ordinary hello, rather than negotiating down.
+    let (server, mut client) = duplex(4096);
+    write_frame(
+        &mut client,
+        &LogicalMessage::ClientHello(Box::new(client_hello(
+            "console.1",
+            build()?,
+            origin()?,
+            4096,
+        )?)),
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .await?;
+    assert!(
+        ClientSession::handshake_with_signer(server, &mut backend, Some(signer))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_station_signed_idle_update_and_reconnect_preserve_background_state()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::live_station::{
+        DevelopmentStationProcessor,
+        view::{Health, InputMode, SCHEMA, View},
+    };
+    use eew_protocol::signed::{
+        DevelopmentSigner, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+    };
+    let document =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+    let key = TrustedBackendKey::from_hex(&signer.public_key_hex())?;
+    let clock = Arc::new(eew_core::SystemClock::new());
+    let mut backend = service_with_clock(clock.clone())?;
+    let processing = DevelopmentStationProcessor::new(producer()?)?
+        .summary()
+        .clone();
+    let mut view = View {
+        version: 0,
+        products: Arc::from([]),
+        health: Health {
+            observed: clock.now()?,
+            schema_version: SCHEMA.to_owned(),
+            input_mode: InputMode::InjectedFixture,
+            processing,
+            motion: None,
+            nowcast: None,
+            source: None,
+            channels: Vec::new(),
+            configured_sources: vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
+            receipt_stale_after_nanos: 5_000_000_000,
+            transport_link: eew_backend::LinkState::Reconnecting,
+            known_loss_events: 0,
+            retained_products: 0,
+            discarded_batches: 0,
+            failure_category: None,
+            finished: false,
+            clock_quality: eew_backend::ClockQuality::HostUnqualified,
+            data_age_qualified: false,
+            warning_capability: false,
+        },
+    };
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+    backend.attach_development_live_station(receiver)?;
+    let mut expected = Vec::new();
+    for reconnect in [false, true] {
+        let (server, mut client) = duplex(4096);
+        let request = SignedSessionRequest::new(client_hello(
+            "console.1",
+            build()?,
+            origin()?,
+            u64::from(DEFAULT_MAX_FRAME_BYTES),
+        )?)?;
+        let mut receiver = SignedReceiver::new(
+            vec![key.clone()],
+            request.session_nonce,
+            DEFAULT_MAX_FRAME_BYTES,
+        )?;
+        write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+        let opening = async {
+            let LogicalMessage::ServerHello(hello) =
+                verified_frame(&mut client, &mut receiver, clock.as_ref()).await?
+            else {
+                return Err::<_, Box<dyn Error>>("hello".into());
+            };
+            assert_eq!(
+                hello.capabilities.modes,
+                vec![eew_protocol::BackendMode::LiveShadow]
+            );
+            let LogicalMessage::Snapshot(snapshot) =
+                verified_frame(&mut client, &mut receiver, clock.as_ref()).await?
+            else {
+                return Err("snapshot".into());
+            };
+            Ok(snapshot)
+        };
+        let (session, snapshot) = tokio::join!(
+            ClientSession::handshake_with_signer(server, &mut backend, Some(signer.clone())),
+            opening
+        );
+        let mut session = session?;
+        let snapshot = snapshot?;
+        assert_eq!(snapshot.mode, eew_protocol::BackendMode::LiveShadow);
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        if reconnect {
+            assert_eq!(
+                reducer.products().into_iter().cloned().collect::<Vec<_>>(),
+                expected
+            );
+            break;
+        }
+        view.version = 1;
+        view.health.known_loss_events = 1;
+        sender.send_replace(Arc::new(view.clone()));
+        let reading = async {
+            let LogicalMessage::Delta(delta) =
+                verified_frame(&mut client, &mut receiver, clock.as_ref()).await?
+            else {
+                return Err::<_, Box<dyn Error>>("idle delta".into());
+            };
+            reducer.apply_delta(&delta)?;
+            drop(client); // UI closure ends only the connection.
+            Ok(())
+        };
+        let (served, received) = tokio::join!(session.serve_next(&mut backend), reading);
+        assert_eq!(served?, Served::Finished);
+        received?;
+        drop(session);
+        view.version = 2;
+        view.health.finished = true;
+        sender.send_replace(Arc::new(view.clone()));
+        backend
+            .drive_lifecycle()?
+            .ok_or("background update without a UI")?;
+        expected = backend.store().products().into_iter().cloned().collect();
+    }
+    assert_eq!(expected.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lifecycle_expiry_crosses_an_idle_partial_frame_without_losing_header_bytes()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::lifecycle::{
+        BackendLifecycle, BackendLifecycleSettings, LIFECYCLE_VIEW_SCHEMA, LifecycleView,
+    };
+    use eew_core::{
+        EventBirth, EventLifecycleCommand, EventLifecycleProducer, EventLifecycleState,
+    };
+    use eew_domain::{ContentHash, DurationNanos, EvidenceClass};
+    use tokio::io::AsyncWriteExt;
+    let digest = |value| ContentHash::from_bytes([value; 32]);
+    let temp = tempfile::TempDir::new()?;
+    let manual = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(origin()?.utc()),
+        MonotonicTimestamp::from_nanos(10),
+    ));
+    let settings = BackendLifecycleSettings {
+        evidence_class: EvidenceClass::SyntheticFaultInjection,
+        producer: EventLifecycleProducer {
+            software_sha256: digest(3),
+            configuration_sha256: digest(4),
+        },
+        max_events: 8,
+        max_evidence_refs: 4,
+        max_lineage_refs: 4,
+        max_commits: 32,
+        max_storage_bytes: 1_048_576,
+    };
+    let mut manager = BackendLifecycle::open_or_create(
+        temp.path().join("life"),
+        settings,
+        digest(1),
+        digest(2),
+        manual.clone(),
+    )?;
+    manager.submit(EventLifecycleCommand::Birth(EventBirth {
+        evidence_refs: vec![digest(5)],
+        lease: DurationNanos::from_nanos(100),
+    }))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if manager.poll()?.is_some() {
+                return Ok::<_, eew_backend::lifecycle::BackendLifecycleError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await??;
+    let mut service = service()?;
+    service.attach_lifecycle(manager)?;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let requested = command(
+        "resnapshot.partial",
+        CommandType::RequestResnapshot,
+        CommandArguments::default(),
+    )?;
+    let body = serde_json::to_vec(&LogicalMessage::Command(Box::new(requested)))?;
+    let header = u32::try_from(body.len())?.to_be_bytes();
+    client.write_all(&header[..2]).await?;
+    let server = tokio::spawn(async move {
+        let result = session.serve_next(&mut service).await?;
+        service
+            .close_lifecycle()
+            .await
+            .map_err(|error| SessionError::Backend(error.into()))?;
+        Ok::<_, SessionError>(result)
+    });
+    manual.advance(DurationNanos::from_nanos(200))?;
+    let next: LogicalMessage = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES),
+    )
+    .await??;
+    let LogicalMessage::Delta(delta) = next else {
+        return Err("expiry must arrive as a delta before the incomplete command".into());
+    };
+    assert_eq!(delta.changes.len(), 1);
+    assert_eq!(
+        delta.changes[0].product.payload_schema_version,
+        LIFECYCLE_VIEW_SCHEMA
+    );
+    let expired: LifecycleView = serde_json::from_value(delta.changes[0].product.payload.clone())?;
+    assert_eq!(
+        expired
+            .recorded_owner()?
+            .ok_or("owner")?
+            .records()
+            .next()
+            .ok_or("record")?
+            .state,
+        EventLifecycleState::Expired
+    );
+    client.write_all(&header[2..]).await?;
+    client.write_all(&body).await?;
+    let response: LogicalMessage = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES),
+    )
+    .await??;
+    assert!(matches!(response, LogicalMessage::CommandResult(_)));
+    let snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(snapshot, LogicalMessage::Snapshot(_)));
+    assert_eq!(server.await??, Served::Resnapshot);
+    Ok(())
+}
+
+#[tokio::test]
+async fn decision_expiry_is_committed_while_a_client_frame_is_incomplete()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::decision::{BackendDecision, BackendDecisionSettings};
+    use eew_core::{
+        DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
+        DecisionLifecycleState, DecisionPolicyClass, DecisionTargetRef,
+    };
+    use eew_domain::{ContentHash, DurationNanos, EvidenceClass};
+    use tokio::io::AsyncWriteExt;
+    let digest = |value| ContentHash::from_bytes([value; 32]);
+    let temp = tempfile::TempDir::new()?;
+    let root = temp.path().join("decisions");
+    let manual = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(origin()?.utc()),
+        MonotonicTimestamp::from_nanos(10),
+    ));
+    let mut manager = BackendDecision::open_or_create(
+        &root,
+        BackendDecisionSettings {
+            evidence_class: EvidenceClass::SyntheticFaultInjection,
+            producer: DecisionLifecycleProducer {
+                software_sha256: digest(3),
+                configuration_sha256: digest(4),
+            },
+            max_decisions: 4,
+            max_targets: 4,
+            max_evidence_refs: 4,
+            max_event_refs: 0,
+            max_commits: 16,
+            max_storage_bytes: 1_048_576,
+        },
+        digest(1),
+        digest(2),
+        manual.clone(),
+    )?;
+    manager.submit(DecisionLifecycleCommand::Issue(DecisionDraft {
+        basis: DecisionBasis {
+            policy_sha256: digest(5),
+            evaluation_sha256: digest(6),
+            policy_class: DecisionPolicyClass::Human,
+            targets: vec![DecisionTargetRef {
+                identity_sha256: digest(7),
+                snapshot_sha256: digest(8),
+            }],
+            evidence_refs: vec![digest(9)],
+            event_refs: vec![],
+        },
+        level: 2,
+        lease: DurationNanos::from_nanos(100),
+    }))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if manager.poll()?.is_some() {
+                return Ok::<_, eew_backend::decision::BackendDecisionError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await??;
+    let mut service = service()?;
+    assert!(service.lifecycle().is_none());
+    service.attach_decisions(manager)?;
+    let products = service.snapshot().products;
+    let (mut session, mut client) = connect(&mut service).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let _: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    let body = serde_json::to_vec(&LogicalMessage::Command(Box::new(command(
+        "decision.partial",
+        CommandType::RequestResnapshot,
+        CommandArguments::default(),
+    )?)))?;
+    let header = u32::try_from(body.len())?.to_be_bytes();
+    client.write_all(&header[..2]).await?;
+    let server = tokio::spawn(async move {
+        let served = session.serve_next(&mut service).await?;
+        // The ordinary service poll adopts the already persisted expiry receipt.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                service.drive_lifecycle()?;
+                if service.decisions().is_some_and(|owner| {
+                    owner
+                        .records()
+                        .all(|record| record.state == DecisionLifecycleState::Expired)
+                }) {
+                    return Ok::<_, eew_backend::BackendError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .map_err(|_| SessionError::Timeout {
+            operation: "adopting decision expiry",
+        })??;
+        let current = service.snapshot().products;
+        service
+            .close_decisions()
+            .await
+            .map_err(|error| SessionError::Backend(error.into()))?;
+        Ok::<_, SessionError>((served, current))
+    });
+    manual.advance(DurationNanos::from_nanos(200))?;
+    // Observe the durable expiry before delivering the remaining frame bytes.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !root.join("ack-0003.json").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let commit: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        root.join("ledger/commit-00000000000000000004.json"),
+    )?)?;
+    assert_eq!(commit["revisions"][0]["state"], "expired");
+    let expiry: LogicalMessage = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES),
+    )
+    .await??;
+    let LogicalMessage::Delta(expiry) = expiry else {
+        return Err("decision expiry delta before completing the frame".into());
+    };
+    let projected: eew_backend::decision::DecisionView =
+        serde_json::from_value(expiry.changes[0].product.payload.clone())?;
+    assert_eq!(
+        projected
+            .recorded_owner()?
+            .ok_or("owner")?
+            .records()
+            .next()
+            .ok_or("decision")?
+            .state,
+        DecisionLifecycleState::Expired
+    );
+    client.write_all(&header[2..]).await?;
+    client.write_all(&body).await?;
+    let response: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(response, LogicalMessage::CommandResult(_)));
+    let snapshot: LogicalMessage = read_frame(&mut client, DEFAULT_MAX_FRAME_BYTES).await?;
+    assert!(matches!(snapshot, LogicalMessage::Snapshot(_)));
+    let (served, current) = server.await??;
+    assert_eq!(served, Served::Resnapshot);
+    let scientific = |items: Vec<eew_protocol::ProductEnvelope>| {
+        items
+            .into_iter()
+            .filter(|item| {
+                item.payload_schema_version != eew_backend::decision::DECISION_VIEW_SCHEMA
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scientific(current), scientific(products));
+    Ok(())
+}
+
 fn service() -> Result<BackendService, Box<dyn Error>> {
     let clock = Arc::new(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(origin()?.unix_nanos())?),

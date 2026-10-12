@@ -11,14 +11,17 @@ description = "Local diagnostic CLI for experimental EEW groundwork"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+eew-backend.workspace = true
 eew-capture.workspace = true
 eew-core.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
 quick-xml.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

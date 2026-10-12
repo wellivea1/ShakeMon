@@ -10,14 +10,22 @@
 
 use eew_products::arrival::Phase;
 use eew_viz::{
-    camera::{CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, MapCameraState},
-    chrome::{ScaleBar, push_graticule, push_scale_bar},
+    camera::{
+        CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, GeographicBounds,
+        MapCameraState, REGIONAL_LATITUDE_LIMIT_DEG,
+    },
+    chrome::{ScaleBar, push_bounds_graticule, push_scale_bar},
     contours::{push_arrival_band, push_arrival_front},
-    fields::{FieldOptions, push_ground_motion_grid},
+    fields::{
+        FieldOptions, push_direct_motion_nowcast, push_ground_motion_grid, push_source_prediction,
+    },
     inspect::{Hold, Inspection, Subject, probe},
     layers::{Layer, LayerSet},
     layout::Rect,
-    marks::{SITE_SELECTED_RADIUS_PX, push_pin, push_rupture, push_site_marker, push_stations},
+    marks::{
+        SITE_SELECTED_RADIUS_PX, push_pin, push_rupture, push_site_marker, push_source_point,
+        push_stations,
+    },
     ramp::Measure,
     raster::{Point, Scene},
     tokens::neutral,
@@ -44,6 +52,7 @@ pub struct SceneOptions<'a> {
     pub layers: &'a LayerSet,
     pub pinned: Option<(u32, u32)>,
     pub selected_site_id: Option<&'a str>,
+    pub selected_motion_id: Option<&'a str>,
 }
 
 /// Scientific geometry split around the cartographic-detail paint pass.
@@ -70,6 +79,7 @@ impl ScientificLayers {
         &self.marks
     }
 
+    #[cfg(test)]
     fn into_scene(mut self) -> Scene {
         for command in self.marks.commands() {
             self.surface.push(command.clone());
@@ -100,10 +110,53 @@ pub fn fitted_camera(
     viewport: Rect,
     dpi_scale: f32,
 ) -> Result<Option<MapCameraState>, CameraError> {
-    projected
-        .grid()
-        .map(|grid| MapCameraState::fit_grid(grid, viewport, dpi_scale))
+    map_bounds(projected)?
+        .map(|bounds| MapCameraState::fit_bounds(bounds, viewport, dpi_scale))
         .transpose()
+}
+
+/// The existing native field extent, or a padded presentation extent of
+/// original motion positions. Padding is only camera whitespace, never a
+/// product grid, support radius or measured position uncertainty.
+pub(crate) fn map_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, CameraError> {
+    if let Some(grid) = projected.grid() {
+        return GeographicBounds::from_grid(grid).map(Some);
+    }
+    let mut locations = projected
+        .station_motion()
+        .iter()
+        .filter_map(|p| p.payload.location);
+    let Some(first) = locations.next() else {
+        return Ok(None);
+    };
+    let (mut south, mut north) = (first.latitude_deg(), first.latitude_deg());
+    let (mut west, mut east) = (first.longitude_deg(), first.longitude_deg());
+    for point in locations {
+        south = south.min(point.latitude_deg());
+        north = north.max(point.latitude_deg());
+        west = west.min(point.longitude_deg());
+        east = east.max(point.longitude_deg());
+    }
+    if south < -REGIONAL_LATITUDE_LIMIT_DEG || north > REGIONAL_LATITUDE_LIMIT_DEG {
+        return Err(CameraError::HighLatitudeUnsupported);
+    }
+    let longitude_span = east - west;
+    if longitude_span > 180.0 {
+        return Err(CameraError::AntimeridianUnsupported);
+    }
+    // A single point or collinear group still needs a non-degenerate camera.
+    // Respect the existing regional/domain limits without moving any point.
+    let latitude_padding = ((north - south) * 0.05).max(0.05);
+    let longitude_padding = (longitude_span * 0.05)
+        .max(0.05)
+        .min((180.0 - longitude_span) / 2.0);
+    GeographicBounds::new(
+        (south - latitude_padding).max(-REGIONAL_LATITUDE_LIMIT_DEG),
+        (north + latitude_padding).min(REGIONAL_LATITUDE_LIMIT_DEG),
+        (west - longitude_padding).max(-180.0),
+        (east + longitude_padding).min(180.0),
+    )
+    .map(Some)
 }
 
 /// Display transform for the retained client-local camera.
@@ -112,10 +165,11 @@ pub fn map_projection(
     projected: &Projected,
     camera: Option<&MapCameraState>,
 ) -> Option<DisplayTransform> {
-    projected
-        .grid()
+    map_bounds(projected)
+        .ok()
+        .flatten()
         .zip(camera)
-        .and_then(|(grid, camera)| camera.display_transform(grid).ok())
+        .and_then(|(bounds, camera)| camera.display_transform_for_bounds(bounds).ok())
 }
 
 /// Textual equivalent of the client-local camera state.
@@ -134,7 +188,7 @@ pub fn camera_status_text_with_context(
     if let Some(error) = error {
         return format!("Scientific map unavailable. {error}. No basemap was requested.");
     }
-    if projected.grid().is_none() {
+    if map_bounds(projected).is_ok_and(|bounds| bounds.is_none()) {
         return "Scientific map. No geographic product has been published; no basemap was requested."
             .to_owned();
     }
@@ -161,8 +215,13 @@ pub fn camera_status_text_with_context(
         || "no manual camera interaction".to_owned(),
         |sequence| format!("last camera interaction sequence {}", sequence.get()),
     );
+    let basis = if projected.grid().is_some() {
+        "original field extent"
+    } else {
+        "padded original motion positions; no field or spatial support inferred"
+    };
     format!(
-        "Scientific map. {profile} display; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; {:.2} times fitted zoom; DPI scale {:.2}; {follow}; {interaction}; {context}; camera state is presentation only.",
+        "Scientific map. {profile} display; {basis}; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; {:.2} times fitted zoom; DPI scale {:.2}; {follow}; {interaction}; {context}; camera state is presentation only.",
         camera.center_latitude_deg(),
         camera.center_longitude_deg(),
         camera.kilometres_per_logical_pixel(),
@@ -173,13 +232,21 @@ pub fn camera_status_text_with_context(
 
 /// Inspects a point on the map, or reports that there is nothing to inspect.
 #[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "UTC durations converted only for client display"
+)]
 pub fn inspect(
     projected: &Projected,
     camera: Option<&MapCameraState>,
-    clock_s: f64,
+    clock_s: Option<f64>,
     focus: &Focus,
+    measure: Measure,
 ) -> Option<Inspection> {
-    let grid = projected.grid()?;
+    let grid = projected
+        .direct_nowcast(measure)
+        .map(|f| &f.config.grid)
+        .or_else(|| projected.grid())?;
     let projection = map_projection(projected, camera)?;
     let arrivals = projected.arrival_fields();
     let motions = projected.motions();
@@ -192,9 +259,139 @@ pub fn inspect(
         hypocenter: projected.hypocenter(),
         patches: projected.patches(),
         clock_s,
-        scenario: REPLAY_LABEL,
+        scenario: if projected.is_live_shadow() {
+            "Development live shadow"
+        } else {
+            REPLAY_LABEL
+        },
     };
-    probe(&subject, &projection, focus.point, focus.hold)
+    let mut inspection = probe(&subject, &projection, focus.point, focus.hold)?;
+    let clock_s = clock_s.unwrap_or(f64::NAN);
+    if let Some(frame) = projected.direct_nowcast(measure) {
+        use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
+        let cell = frame.cells.get(inspection.target.index)?;
+        let elapsed = clock_s
+            - (i128::from(frame.available_at_unix_nanos)
+                - i128::from(frame.session_start_unix_nanos)) as f64
+                / 1e9;
+        let expiry_s = (i128::from(frame.expiry_unix_nanos)
+            - i128::from(frame.session_start_unix_nanos)) as f64
+            / 1e9;
+        let value = if frame.live_timing.is_none() && clock_s >= expiry_s {
+            None
+        } else {
+            cell.value_si
+        };
+        if let Some(row) = inspection
+            .products
+            .iter_mut()
+            .find(|r| r.kind == eew_products::ground_motion::ProductKind::DirectObservedNowcast)
+        {
+            row.availability = Availability::Present(Box::new(PresentRow {
+                product_id: frame.product_id.clone(),
+                measure: frame.measure.label().to_owned(),
+                units: frame.measure.units().to_owned(),
+                value: value.map_or(
+                    CellValue::Withheld {
+                        quality: eew_products::ground_motion::CellQuality::Missing,
+                    },
+                    |value| CellValue::ReportedUnknownUncertainty { value },
+                ),
+                support_count: u32::try_from(cell.contributing_inputs.len()).ok()?,
+                age_s: if frame.live_timing.is_some() {
+                    f64::NAN
+                } else {
+                    cell.oldest_data_age_nanos
+                        .map_or(f64::NAN, |age| age as f64 / 1e9 + elapsed.max(0.0))
+                },
+                extrapolated: cell.extrapolated,
+                dominant: true,
+                qualification: frame.qualification.clone(),
+                review_only: false,
+            }));
+        }
+        inspection.qualification = frame.qualification.clone();
+        for (name, value) in [
+            ("Direct envelope revision", frame.revision.to_string()),
+            ("Direct envelope model", frame.model_id.clone()),
+            (
+                "Direct envelope configuration SHA-256",
+                frame.configuration_sha256.clone(),
+            ),
+            (
+                "Direct envelope support",
+                format!(
+                    "{} station contributors; oldest data age; correlated windows; unknown total uncertainty",
+                    cell.contributing_inputs.len()
+                ),
+            ),
+        ] {
+            inspection.provenance.push(ProvenanceEntry {
+                name: name.to_owned(),
+                value,
+                full: None,
+            });
+        }
+    }
+    if let Some(field) = projected.source_prediction(measure) {
+        use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
+        if projected.direct_nowcasts().is_empty() {
+            inspection.qualification = field.qualification.clone();
+        }
+        let compatible = eew_viz::inspect::same_geometry(grid, &field.config.grid);
+        if let Some(row) = inspection
+            .products
+            .iter_mut()
+            .find(|r| r.kind == eew_products::ground_motion::ProductKind::SourcePrediction)
+        {
+            row.availability = if compatible {
+                let cell = field.cells.get(inspection.target.index)?;
+                let current = clock_s >= field.source.generated_time_s
+                    && field.source.expiry_time_s.is_some_and(|t| clock_s < t);
+                let value = cell
+                    .prediction
+                    .as_ref()
+                    .filter(|_| current)
+                    .map(|p| p.median_si);
+                Availability::Present(Box::new(PresentRow {
+                    product_id: field.product_id.clone(),
+                    measure: format!("{:?}", field.measure),
+                    units: field.units.clone(),
+                    value: value.map_or(
+                        CellValue::Withheld {
+                            quality: eew_products::ground_motion::CellQuality::Missing,
+                        },
+                        |value| CellValue::ReportedUnknownUncertainty { value },
+                    ),
+                    support_count: 0,
+                    age_s: (clock_s - field.source.generated_time_s).max(0.0),
+                    extrapolated: true,
+                    dominant: projected.direct_nowcasts().is_empty(),
+                    qualification: format!(
+                        "{}; unavailable {:?}",
+                        field.qualification, cell.unavailable_reason
+                    ),
+                    review_only: false,
+                }))
+            } else {
+                Availability::DifferentGrid
+            };
+        }
+        inspection.provenance.push(ProvenanceEntry {
+            name: "Source prediction reference basis".to_owned(),
+            value: format!(
+                "{}; native source {}:{}; {:?}; Vs30 {} m/s ({})",
+                field.config.model_id,
+                field.source.product_id,
+                field.source.revision,
+                field.config.distance_basis,
+                field.config.reference_site.vs30_mps,
+                field.config.reference_site.label
+            ),
+            full: Some(field.qualification.clone()),
+        });
+    }
+    Some(inspection)
 }
 
 /// Builds the scene for one replay instant.
@@ -203,6 +400,7 @@ pub fn inspect(
 /// field, uncertainty bands, rupture, fronts, then stations. Observed values
 /// sit above every modelled surface.
 #[must_use]
+#[cfg(test)]
 pub fn build(
     projected: &Projected,
     camera: Option<&MapCameraState>,
@@ -210,20 +408,20 @@ pub fn build(
     clock_s: f64,
     options: SceneOptions<'_>,
 ) -> Scene {
-    build_layers(projected, camera, viewport, clock_s, options).into_scene()
+    build_layers(projected, camera, viewport, Some(clock_s), options).into_scene()
 }
 
 /// Builds the two scientific paint groups around cartographic detail.
 ///
 /// This is presentation-only partitioning of one unchanged command order. The
-/// combined [`build`] output remains equivalent for deterministic raster tests
+/// combined test scene remains equivalent for deterministic raster tests
 /// and non-context surfaces.
 #[must_use]
 pub fn build_layers(
     projected: &Projected,
     camera: Option<&MapCameraState>,
     viewport: Rect,
-    clock_s: f64,
+    clock_s: Option<f64>,
     options: SceneOptions<'_>,
 ) -> ScientificLayers {
     let mut surface = Scene::new(
@@ -236,12 +434,7 @@ pub fn build_layers(
         pixels(viewport.height),
         neutral::CANVAS,
     );
-    // Nothing geographic has arrived. An empty canvas is the honest answer:
-    // the console has been told nothing, and drawing a placeholder map would
-    // be showing an extent nobody published.
-    let Some(grid) = projected.grid() else {
-        return ScientificLayers { surface, marks };
-    };
+    // Only original published geography can establish a presentation extent.
     let Some(projection) = map_projection(projected, camera) else {
         return ScientificLayers { surface, marks };
     };
@@ -251,44 +444,69 @@ pub fn build_layers(
     // station geometry. Labels and the scale bar remain map chrome above the
     // scientific layers.
     if options.layers.is_on(Layer::Graticule) {
-        push_graticule(&mut surface, &projection, grid);
+        push_bounds_graticule(&mut surface, &projection, projection.geographic_bounds());
     }
-    if options.layers.is_on(Layer::Field)
-        && let Some(motion) = projected.dominant_motion()
-    {
-        push_ground_motion_grid(
-            &mut surface,
-            &projection,
-            motion,
-            options.measure,
-            &FieldOptions {
-                // The overlays are the field's own qualifications, so they are
-                // switched with the same control that asked for the field
-                // rather than living somewhere else.
-                show_extrapolation: options.layers.is_on(Layer::Extrapolation),
-                show_age: options.layers.is_on(Layer::Age),
-                ..FieldOptions::default()
-            },
-        );
+    if options.layers.is_on(Layer::Field) {
+        let fields = FieldOptions {
+            show_extrapolation: options.layers.is_on(Layer::Extrapolation),
+            show_age: options.layers.is_on(Layer::Age),
+            ..FieldOptions::default()
+        };
+        if let Some(frame) = projected.direct_nowcast(options.measure)
+            && (clock_s.is_some() || frame.live_timing.is_some())
+        {
+            push_direct_motion_nowcast(
+                &mut surface,
+                &projection,
+                frame,
+                clock_s.unwrap_or(0.0),
+                &fields,
+            );
+        } else if projected.direct_nowcasts().is_empty()
+            && let Some(field) = projected.source_prediction(options.measure)
+            && let Some(clock_s) = clock_s
+        {
+            push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
+        } else if projected.direct_nowcasts().is_empty()
+            && let Some(motion) = projected.dominant_motion()
+        {
+            push_ground_motion_grid(&mut surface, &projection, motion, options.measure, &fields);
+        }
     }
-    let arrivals = projected.arrival_fields();
-    let field_for = |phase: Phase| arrivals.iter().copied().find(|field| field.phase == phase);
-    if options.layers.is_on(Layer::Bands) {
-        // S before P, so the nearer front draws over the farther band.
-        for phase in [Phase::S, Phase::P] {
-            if let Some(field) = field_for(phase) {
-                push_arrival_band(&mut marks, &projection, field, clock_s);
+    if let Some(clock_s) = clock_s {
+        let arrivals = projected.arrival_fields();
+        if options.layers.is_on(Layer::Bands) {
+            // S before P, so the nearer front draws over the farther band.
+            for phase in [Phase::S, Phase::P] {
+                for field in arrivals
+                    .iter()
+                    .copied()
+                    .filter(|field| field.phase == phase)
+                {
+                    push_arrival_band(&mut marks, &projection, field, clock_s);
+                }
+            }
+        }
+        if options.layers.is_on(Layer::Rupture) {
+            push_rupture(&mut marks, &projection, projected.patches(), clock_s);
+        }
+        for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
+            if options.layers.is_on(layer) {
+                for field in arrivals
+                    .iter()
+                    .copied()
+                    .filter(|field| field.phase == phase)
+                {
+                    push_arrival_front(&mut marks, &projection, field, clock_s);
+                }
             }
         }
     }
-    if options.layers.is_on(Layer::Rupture) {
-        push_rupture(&mut marks, &projection, projected.patches(), clock_s);
-    }
-    for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
-        if options.layers.is_on(layer)
-            && let Some(field) = field_for(phase)
-        {
-            push_arrival_front(&mut marks, &projection, field, clock_s);
+    if options.layers.is_on(Layer::Source) {
+        for source in projected.source_estimates() {
+            if let Some(point) = source.geometry.hypocenter() {
+                push_source_point(&mut marks, &projection, point);
+            }
         }
     }
     if options.layers.is_on(Layer::Stations) {
@@ -298,6 +516,23 @@ pub fn build_layers(
             projected.stations(),
             Some(options.measure),
         );
+        let selected =
+            |motion: &&crate::projection::StationProduct<
+                eew_products::ground_motion_v2::StationMotionObservation,
+            >| { options.selected_motion_id == Some(motion.product_id.as_str()) };
+        for motion in projected
+            .station_motion()
+            .iter()
+            .filter(|m| !selected(m))
+            .chain(projected.station_motion().iter().filter(selected))
+        {
+            crate::motion_ui::push_marker(
+                &mut marks,
+                &projection,
+                motion,
+                options.selected_motion_id == Some(motion.product_id.as_str()),
+            );
+        }
     }
     for site in projected.sites() {
         push_site_marker(
@@ -312,7 +547,9 @@ pub fn build_layers(
     // The pin is drawn last and unconditionally: it marks what the reader
     // chose, and hiding it behind a layer toggle would let the inspector report
     // a cell with nothing on the map pointing at it.
-    if let Some((row, column)) = options.pinned {
+    if let Some((row, column)) = options.pinned
+        && let Some(grid) = projected.grid()
+    {
         push_pin(&mut marks, &projection, grid, row, column);
     }
     if options.layers.is_on(Layer::Graticule) {
@@ -323,26 +560,77 @@ pub fn build_layers(
     ScientificLayers { surface, marks }
 }
 
-/// Builds a fitted scene for secondary surfaces and deterministic tests.
-///
-/// The main map retains its camera in [`crate::Console`]. Product thumbnails
-/// have no independent interaction state, so explicitly fitting their own
-/// viewport is the correct presentation contract.
-pub fn build_fitted(
+/// Paints one named product on its own grid for comparison cards.
+pub fn build_product_preview(
     projected: &Projected,
+    kind: eew_products::ground_motion::ProductKind,
     viewport: Rect,
     dpi_scale: f32,
     clock_s: f64,
-    options: SceneOptions<'_>,
+    measure: Measure,
+    layers: &LayerSet,
 ) -> Result<Scene, CameraError> {
-    let camera = fitted_camera(projected, viewport, dpi_scale)?;
-    Ok(build(
-        projected,
-        camera.as_ref(),
-        viewport,
-        clock_s,
-        options,
-    ))
+    use eew_products::ground_motion::ProductKind;
+    let direct = (kind == ProductKind::DirectObservedNowcast)
+        .then(|| projected.direct_nowcast(measure))
+        .flatten();
+    let source = (kind == ProductKind::SourcePrediction)
+        .then(|| projected.source_prediction(measure))
+        .flatten();
+    let grid = projected
+        .motions()
+        .into_iter()
+        .find(|g| g.product_kind == kind);
+    let native_grid = direct
+        .map(|f| &f.config.grid)
+        .or_else(|| source.map(|f| &f.config.grid))
+        .or_else(|| grid.map(|g| &g.grid));
+    native_grid
+        .map(|native_grid| {
+            let camera =
+                eew_viz::camera::MapCameraState::fit_grid(native_grid, viewport, dpi_scale)?;
+            let transform = camera.display_transform(native_grid)?;
+            let mut picture = eew_viz::raster::Scene::new(
+                crate::scene::pixels(viewport.width),
+                crate::scene::pixels(viewport.height),
+                neutral::CANVAS,
+            );
+            let options = eew_viz::fields::FieldOptions {
+                show_extrapolation: layers.is_on(eew_viz::layers::Layer::Extrapolation),
+                show_age: layers.is_on(eew_viz::layers::Layer::Age),
+                ..Default::default()
+            };
+            if !layers.is_on(Layer::Field) {
+                return Ok(picture);
+            }
+            if let Some(frame) = direct {
+                eew_viz::fields::push_direct_motion_nowcast(
+                    &mut picture,
+                    &transform,
+                    frame,
+                    clock_s,
+                    &options,
+                );
+            } else if let Some(field) = source {
+                eew_viz::fields::push_source_prediction(
+                    &mut picture,
+                    &transform,
+                    field,
+                    clock_s,
+                    &options,
+                );
+            } else if let Some(grid) = grid {
+                eew_viz::fields::push_ground_motion_grid(
+                    &mut picture,
+                    &transform,
+                    grid,
+                    measure,
+                    &options,
+                );
+            }
+            Ok::<_, eew_viz::camera::CameraError>(picture)
+        })
+        .unwrap_or_else(|| Ok(eew_viz::raster::Scene::new(1, 1, neutral::CANVAS)))
 }
 
 /// Backend-owned site marker under a logical screen point.
@@ -395,6 +683,43 @@ pub fn scale_bar(projected: &Projected, camera: Option<&MapCameraState>) -> Opti
     push_scale_bar(&mut discard, &map_projection(projected, camera)?)
 }
 
+/// Hit-test the exact original motion observation, using its admitted location
+/// and the same camera transform as its marker. Ties retain stable product IDs.
+pub(crate) fn motion_at(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+    point: Point,
+) -> Option<eew_protocol::OpaqueId> {
+    let projection = map_projection(projected, camera)?;
+    let content = projection.content();
+    if point.x < content.x
+        || point.x > content.right()
+        || point.y < content.y
+        || point.y > content.bottom()
+    {
+        return None;
+    }
+    projected
+        .station_motion()
+        .iter()
+        .filter_map(|item| {
+            let marker = projection.project_point(&item.payload.location?);
+            if marker.x < content.x
+                || marker.x > content.right()
+                || marker.y < content.y
+                || marker.y > content.bottom()
+            {
+                return None;
+            }
+            let dx = marker.x - point.x;
+            let dy = marker.y - point.y;
+            let distance = dx.mul_add(dx, dy * dy);
+            (distance <= 100.0).then_some((distance, item.product_id.clone()))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, id)| id)
+}
+
 /// Scientific and selection geometry that deterministic context labels yield to.
 ///
 /// These rectangles are presentation-only. They are derived from geometry the
@@ -419,6 +744,11 @@ pub fn context_label_avoidance(
     for station in projected.stations() {
         reserve(projection.project_point(&station.location), 15.0);
     }
+    for motion in projected.station_motion() {
+        if let Some(location) = motion.payload.location {
+            reserve(projection.project_point(&location), 15.0);
+        }
+    }
     for site in projected.sites() {
         reserve(
             projection.project(
@@ -433,6 +763,11 @@ pub fn context_label_avoidance(
     }
     if let Some(hypocenter) = projected.hypocenter() {
         reserve(projection.project_point(hypocenter), 12.0);
+    }
+    for source in projected.source_estimates() {
+        if let Some(hypocenter) = source.geometry.hypocenter() {
+            reserve(projection.project_point(hypocenter), 12.0);
+        }
     }
     if let Some(point) = pinned {
         reserve(point, 12.0);
@@ -451,6 +786,43 @@ mod tests {
         fields::FIELD_ALPHA, layers::LayerSet, layout::Rect, ramp::Measure, raster::Command,
         tokens::neutral,
     };
+
+    #[test]
+    fn missing_replay_clock_cannot_draw_time_dependent_fronts_bands_or_rupture() {
+        use eew_viz::layers::Layer;
+        let projected = bundled_for_tests();
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0).unwrap().unwrap();
+        let enabled = LayerSet::default();
+        let options = SceneOptions {
+            measure: Measure::Pga,
+            layers: &enabled,
+            pinned: None,
+            selected_site_id: None,
+            selected_motion_id: None,
+        };
+        let live = build_layers(&projected, Some(&camera), viewport, None, options).into_scene();
+        let mut disabled = enabled;
+        for layer in [Layer::PFront, Layer::SFront, Layer::Bands, Layer::Rupture] {
+            disabled.set(layer, false);
+        }
+        let reference = build_layers(
+            &projected,
+            Some(&camera),
+            viewport,
+            None,
+            SceneOptions {
+                layers: &disabled,
+                ..options
+            },
+        )
+        .into_scene();
+        assert_eq!(live, reference);
+        assert_ne!(
+            live,
+            build_layers(&projected, Some(&camera), viewport, Some(7.5), options).into_scene()
+        );
+    }
 
     #[test]
     fn site_hit_testing_returns_only_the_backend_owned_marker_identity() {
@@ -489,6 +861,7 @@ mod tests {
                 layers: &LayerSet::default(),
                 pinned: None,
                 selected_site_id: None,
+                selected_motion_id: None,
             },
         );
         // Sized, and empty. A placeholder map would be an extent nobody
@@ -525,6 +898,7 @@ mod tests {
                 layers: &LayerSet::default(),
                 pinned: None,
                 selected_site_id: None,
+                selected_motion_id: None,
             },
         );
         let first_graticule = scene
@@ -572,8 +946,9 @@ mod tests {
             layers: &layers,
             pinned: None,
             selected_site_id: None,
+            selected_motion_id: None,
         };
-        let split = build_layers(&projected, Some(&camera), viewport, 40.0, options);
+        let split = build_layers(&projected, Some(&camera), viewport, Some(40.0), options);
 
         assert!(split.surface().commands().iter().any(|command| {
             matches!(command, Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA)
@@ -642,5 +1017,100 @@ mod tests {
         let with_context = camera_status_text_with_context(&projected, Some(&camera), None, true);
         assert!(with_context.contains("offline cartographic context active"));
         assert!(!with_context.contains("no basemap"));
+    }
+
+    #[test]
+    fn every_concurrent_arrival_field_contributes_geometry() {
+        use eew_products::{
+            arrival::{ArrivalFieldRequest, Phase, VelocityModel, point_source_arrival_field},
+            geometry::GeoPoint,
+            grid::Grid,
+        };
+        let producer_template = crate::projection::bundled_envelopes_for_tests(40_000_000_000)
+            .into_iter()
+            .next()
+            .expect("template");
+        let grid = Grid::new("authored", 34.0, 36.0, -119.0, -117.0, 24, 24).expect("grid");
+        let model = VelocityModel::new("authored", 6.0, 3.5, 0.1).expect("model");
+        let mut envelopes = Vec::new();
+        for (i, lat) in [34.6, 35.4].into_iter().enumerate() {
+            for phase in [Phase::P, Phase::S] {
+                let field = point_source_arrival_field(
+                    ArrivalFieldRequest {
+                        product_id: format!("arrival.{i}.{}", phase.label()),
+                        source_revision_id: format!("source.{i}:1"),
+                        phase,
+                        origin_time_s: 0.0,
+                        model: &model,
+                        grid: &grid,
+                        evidence_class: "synthetic_fault_injection".to_owned(),
+                    },
+                    &GeoPoint::new(lat, -118.0, 10.0).expect("source"),
+                )
+                .expect("arrival");
+                let mut envelope = producer_template.clone();
+                envelope.product_id =
+                    eew_protocol::OpaqueId::new("test", &field.product_id).expect("id");
+                envelope.product_kind = eew_protocol::ProductKind::ArrivalField;
+                envelope.payload_schema_version = "eew.product.arrival-field/1".to_owned();
+                envelope.payload = serde_json::to_value(field).expect("payload");
+                envelope.lifecycle = eew_protocol::Lifecycle::Active;
+                envelopes.push(envelope);
+            }
+        }
+        let projected = Projected::from_envelopes(&envelopes);
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0)
+            .expect("camera")
+            .expect("arrival grid");
+        let projection = map_projection(&projected, Some(&camera)).expect("projection");
+        let mut layers = LayerSet::default();
+        for layer in [
+            eew_viz::layers::Layer::Graticule,
+            eew_viz::layers::Layer::Stations,
+            eew_viz::layers::Layer::Rupture,
+            eew_viz::layers::Layer::Field,
+        ] {
+            if layers.is_on(layer) {
+                layers.toggle(layer);
+            }
+        }
+        let mut expected = eew_viz::raster::Scene::new(800, 600, neutral::CANVAS);
+        for phase in [Phase::S, Phase::P] {
+            for field in projected
+                .arrival_fields()
+                .into_iter()
+                .filter(|field| field.phase == phase)
+            {
+                eew_viz::contours::push_arrival_band(&mut expected, &projection, field, 10.0);
+            }
+        }
+        for phase in [Phase::P, Phase::S] {
+            for field in projected
+                .arrival_fields()
+                .into_iter()
+                .filter(|field| field.phase == phase)
+            {
+                eew_viz::contours::push_arrival_front(&mut expected, &projection, field, 10.0);
+            }
+        }
+        assert!(!expected.commands().is_empty());
+        let scene = build(
+            &projected,
+            Some(&camera),
+            viewport,
+            10.0,
+            SceneOptions {
+                measure: Measure::Pga,
+                layers: &layers,
+                pinned: None,
+                selected_site_id: None,
+                selected_motion_id: None,
+            },
+        );
+        assert!(
+            scene.commands() == expected.commands(),
+            "a concurrent phase surface was omitted"
+        );
     }
 }

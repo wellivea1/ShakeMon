@@ -22,11 +22,13 @@ eew-domain.workspace = true
 eew-map-context.workspace = true
 eew-products.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 eew-protocol.workspace = true
 eew-backend.workspace = true
 eew-viz.workspace = true
 egui = { version = "0.33", default-features = false }
+png = "0.18"
 # eframe's `wgpu` feature selects the renderer but not a graphics backend, and
 # `default-features = false` drops the backend set eframe would otherwise pull
 # through `egui-wgpu/default`. Without one of these, wgpu panics at startup
@@ -43,6 +45,10 @@ wgpu = { version = "27.0.1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+ring.workspace = true
+eew-source.workspace = true
+eew-core.workspace = true
+tempfile.workspace = true
 # `a11y` reads the accessibility tree egui produces, so it names egui's roles.
 # Held at the version egui itself resolves, so the roles compared are the same
 # type egui built rather than a parallel copy of the enum.

@@ -31,13 +31,19 @@ mod coverage_frontier;
 mod coverage_watermark;
 #[cfg(test)]
 mod coverage_watermark_tests;
+mod decision_lifecycle;
+mod decision_lifecycle_ledger;
 mod detector_input;
 #[cfg(test)]
 mod detector_input_product_tests;
 mod detector_input_timing;
+mod development_capture;
+mod development_stationxml;
 mod digital_chain_profile;
 mod digital_chain_target;
 mod doctor;
+mod event_lifecycle;
+mod event_lifecycle_ledger;
 mod fixture;
 mod health;
 mod health_aggregation;
@@ -64,14 +70,17 @@ mod rt0_reference_host;
 mod rt0_windows_host_verification;
 mod runtime;
 mod sample_grid;
+mod station_motion;
 mod stationxml_refresh;
 mod stationxml_store;
 mod waveform_health;
+mod wood_anderson;
 
 pub use acquisition::{
-    AcquisitionError, CaptureRunPolicySummary, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureRunSafety, SeedLinkCaptureSummary, SeedLinkCaptureTermination,
-    WaveformObservation, run_seedlink_capture,
+    AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
+    SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SeedLinkCaptureSummary,
+    SeedLinkCaptureTermination, WaveformObservation, run_development_seedlink_capture,
+    run_seedlink_capture,
 };
 pub use acquisition_application::{
     ACQUISITION_APPLICATION_DIAGNOSTIC_SCHEMA, ACQUISITION_APPLICATION_RESTART_INSPECTION_SCHEMA,
@@ -226,8 +235,9 @@ pub use config::{
     CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
     MAX_CONFIGURATION_BYTES, MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode,
     ValidatedCaptureIntegration, ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology,
-    ValidatedConfig, ValidatedLiveStationXmlActivation, ValidatedProvider,
-    ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider, find_repository_root,
+    ValidatedConfig, ValidatedDevelopmentCapture, ValidatedLiveStationXmlActivation,
+    ValidatedProvider, ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider,
+    find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,
@@ -246,6 +256,27 @@ pub use coverage_watermark::{
     CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,
     run_coverage_watermark_replay,
 };
+pub use decision_lifecycle::{
+    DECISION_LIFECYCLE_CHECKPOINT_SCHEMA, DECISION_LIFECYCLE_RECORD_SCHEMA, DecisionAction,
+    DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleError,
+    DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleRecord, DecisionLifecycleRef,
+    DecisionLifecycleState, DecisionPolicyClass, DecisionRevisionCause, DecisionTargetRef,
+    LifecycleDecisionId, MAX_DECISION_LIFECYCLE_CHECKPOINT_BYTES,
+};
+pub use decision_lifecycle_ledger::{
+    DECISION_EVENT_BINDING_SCHEMA, DECISION_LIFECYCLE_CONTINUATION_SCHEMA,
+    DECISION_LIFECYCLE_LEDGER_SCHEMA, DECISION_REFERENCE_CHAIN_CONTENT_SCHEMA,
+    DECISION_REFERENCE_CONTENT_SCHEMA, DecisionEventBindingError, DecisionEventBindingLimits,
+    DecisionEventBindingReport, DecisionEventBindingResult, DecisionEventBindingStatus,
+    DecisionEventRevisionMatch, DecisionLifecycleCommitReceipt, DecisionLifecycleContinuationPlan,
+    DecisionLifecycleLedger, DecisionLifecycleLedgerClient, DecisionLifecycleLedgerConfig,
+    DecisionLifecycleLedgerError, DecisionLifecycleLedgerFlushBoundary,
+    DecisionLifecycleLedgerHead, DecisionLifecycleLedgerLimits, DecisionLifecycleLedgerSnapshot,
+    DecisionLifecycleLedgerWorker, DecisionLifecycleProducer, DecisionReferenceContentError,
+    DecisionReferenceContentLimits, DecisionReferenceContentReport, DecisionReferenceContentResult,
+    DecisionReferenceContentStatus, DecisionReferencePosition, DecisionReferenceRole,
+    MAX_DECISION_LIFECYCLE_COMMIT_BYTES, MAX_DECISION_LIFECYCLE_JOURNALS,
+};
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
     DetectorInputIngestResult, DetectorInputPipeline, DetectorInputPipelineConfig,
@@ -255,6 +286,11 @@ pub use detector_input_timing::{
     DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,
     DetectorInputTimingError,
 };
+pub use development_capture::{
+    DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureError, DevelopmentCaptureObservations,
+    DevelopmentCaptureResult, DevelopmentCaptureRun, run_development_capture,
+};
+pub use development_stationxml::ValidatedDevelopmentStationXml;
 pub use digital_chain_profile::{
     DIGITAL_CHAIN_EVALUATION_IDENTITY, DIGITAL_CHAIN_EXTREMA_SEMANTICS,
     DIGITAL_CHAIN_PROFILE_IDENTITY, DigitalChainProfile, DigitalChainRejection,
@@ -269,6 +305,20 @@ pub use digital_chain_target::{
     EpochBoundDigitalChainAssessment, assess_epoch_bound_digital_chain,
 };
 pub use doctor::{BuildInfo, CheckStatus, DoctorCheck, DoctorReport, run_doctor};
+pub use event_lifecycle::{
+    EVENT_LIFECYCLE_CHECKPOINT_SCHEMA, EVENT_LIFECYCLE_RECORD_SCHEMA, EventBirth,
+    EventLifecycleChange, EventLifecycleCommand, EventLifecycleError, EventLifecycleLimits,
+    EventLifecycleOwner, EventLifecycleRecord, EventLifecycleRef, EventLifecycleState,
+    EventReplacementKind, LifecycleEventId, MAX_EVENT_LIFECYCLE_CHECKPOINT_BYTES,
+};
+pub use event_lifecycle_ledger::{
+    EVENT_LIFECYCLE_CONTINUATION_SCHEMA, EVENT_LIFECYCLE_LEDGER_SCHEMA,
+    EventLifecycleCommitReceipt, EventLifecycleContinuationPlan, EventLifecycleLedger,
+    EventLifecycleLedgerClient, EventLifecycleLedgerConfig, EventLifecycleLedgerError,
+    EventLifecycleLedgerFlushBoundary, EventLifecycleLedgerHead, EventLifecycleLedgerLimits,
+    EventLifecycleLedgerSnapshot, EventLifecycleLedgerWorker, EventLifecycleProducer,
+    MAX_EVENT_LIFECYCLE_COMMIT_BYTES, MAX_EVENT_LIFECYCLE_JOURNALS,
+};
 pub use fixture::{
     FixtureCaptureResult, FixtureVerificationResult, build_fixture_record, run_fixture_capture,
     run_fixture_verify,
@@ -341,15 +391,18 @@ pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineEr
 pub use qualified_count_detector_input::{
     EXP0018_QUALIFIED_PROFILE_6B91, EXP0018_QUALIFIED_PROFILE_8E93, EXP0018_QUALIFIED_PROFILE_21DA,
     EXP0018_QUALIFIED_PROFILE_85BB, EXP0018_QUALIFIED_PROFILE_9622, EXP0018_QUALIFIED_PROFILE_EBB1,
-    EXP0018_QUALIFIED_PROFILE_IDS, QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY,
+    EXP0018_QUALIFIED_PROFILE_IDS, QUALIFIED_COUNT_ANCHOR_IDENTITY,
+    QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY, QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY,
+    QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY, QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97,
     QUALIFIED_COUNT_HIGH_PASS_HZ, QUALIFIED_COUNT_LOOKAHEAD_SAMPLES, QUALIFIED_COUNT_LOW_PASS_HZ,
     QUALIFIED_COUNT_SAMPLE_RATE_HZ, QUALIFIED_COUNT_VALUE_DOMAIN, QUALIFIED_COUNT_WARMUP_NANOS,
     QUALIFIED_COUNT_WARMUP_SAMPLES, QualifiedCountAvailability, QualifiedCountContinuity,
     QualifiedCountDetectorInputAnalyzer, QualifiedCountDetectorInputConfig,
     QualifiedCountDetectorInputError, QualifiedCountDetectorInputFrame,
     QualifiedCountDetectorInputFrameSummary, QualifiedCountDetectorInputStatistics,
-    QualifiedCountInputBasis, QualifiedCountResetReason, QualifiedCountSourceOwnership,
-    QualifiedCountUnavailableReason, QualifiedCountValidity,
+    QualifiedCountFirstSampleAnchor, QualifiedCountInitialization, QualifiedCountInputBasis,
+    QualifiedCountResetReason, QualifiedCountSourceOwnership, QualifiedCountUnavailableReason,
+    QualifiedCountValidity,
 };
 pub use raw_capture_activation::{
     ActivationBackupRule, ActivationClaimLimits, ActivationClock, ActivationEncryptionDisposition,
@@ -377,17 +430,19 @@ pub use replay::{
     verify_canonical_input_ledger_file_against_capture, write_canonical_input_ledger_file,
 };
 pub use response_correction::{
-    CAUSAL_RESPONSE_CORRECTION_IDENTITY, CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY,
-    CausalResponseCorrectionAnalyzer, CausalResponseCorrectionAvailability,
-    CausalResponseCorrectionBasis, CausalResponseCorrectionChannel,
-    CausalResponseCorrectionChannelSummary, CausalResponseCorrectionComponentWindow,
-    CausalResponseCorrectionComponentWindowSummary, CausalResponseCorrectionDesign,
-    CausalResponseCorrectionError, CausalResponseCorrectionFrequencyResponse,
-    CausalResponseCorrectionSamples, CausalResponseCorrectionStatistics,
-    InstrumentResponseGridError, MAX_CORRECTION_RESPONSE_STAGES,
-    RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES, ResponseCorrectionContinuity,
-    ResponseCorrectionImplementation, ResponseCorrectionResetReason,
-    ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseRoot,
+    CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
+    CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY, CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+    CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY, CausalResponseCorrectionAnalyzer,
+    CausalResponseCorrectionAvailability, CausalResponseCorrectionBasis,
+    CausalResponseCorrectionChannel, CausalResponseCorrectionChannelSummary,
+    CausalResponseCorrectionComponentWindow, CausalResponseCorrectionComponentWindowSummary,
+    CausalResponseCorrectionDesign, CausalResponseCorrectionError,
+    CausalResponseCorrectionFrequencyResponse, CausalResponseCorrectionSamples,
+    CausalResponseCorrectionStatistics, InstrumentResponseGridError,
+    MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
+    ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionProfile,
+    ResponseCorrectionResetReason, ResponseCorrectionUnavailableReason, ResponseCorrectionValidity,
+    ResponseRoot,
 };
 pub use rt0_control::{
     MAX_RT0_CONTROL_ARTIFACT_BYTES, MAX_RT0_RAW_OBJECTS, MAX_RT0_RESULT_EVIDENCE_REFERENCES,
@@ -478,6 +533,10 @@ pub use sample_grid::{
     GridSampleRate, MAX_SAMPLE_RATE_HZ, SampleGrid, SampleGridError, SampleSpan,
     WINDOW_DURATION_NANOS, WindowCoverage, WindowIndex,
 };
+pub use station_motion::{
+    MOTION_SAMPLE_RATE_HZ, MotionPeaks, MotionReset, MotionUnavailable, STATION_MOTION_IDENTITY,
+    StationMotionError, StationMotionFrame, StationMotionObserver, WindowMotion,
+};
 pub use stationxml_refresh::{
     LIVE_STATIONXML_ACCEPT_ENCODING, LIVE_STATIONXML_MEDIA_TYPE,
     LIVE_STATIONXML_RETRIEVAL_ADAPTER_IDENTITY, LIVE_STATIONXML_RETRIEVAL_ATTEMPT_SCHEMA,
@@ -523,3 +582,7 @@ pub const RELEASE_STAGE_ID: &str = "r0_offline_research";
 
 /// Human-readable label for the currently authorized release stage.
 pub const RELEASE_STAGE_LABEL: &str = "R0 - offline research";
+
+pub use wood_anderson::{
+    WOOD_ANDERSON_HISTORY, WOOD_ANDERSON_ID, WoodAndersonFrame, WoodAndersonObserver,
+};

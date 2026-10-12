@@ -23,7 +23,7 @@ mod serve;
 #[command(
     name = "eewd",
     version,
-    about = "R0 offline-research groundwork daemon; not an earthquake warning service"
+    about = "Experimental research daemon with bounded development capture; not an earthquake warning service"
 )]
 struct Cli {
     /// Strict TOML configuration file.
@@ -34,11 +34,33 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
-    /// Serve the local console backend instead of running the capture pipeline.
-    ///
-    /// One daemon, two jobs, chosen explicitly. `eewd` remains the project's
-    /// single scientific daemon (AGENTS.md); this is the surface a console
-    /// connects to, not a second service competing with it.
+    /// Execute one explicitly configured finite development provider capture.
+    #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
+    development_capture: bool,
+
+    /// Process pinned records with unselected /5 DSP and retain native products.
+    /// No source, alert delivery or live-clock qualification.
+    #[arg(long, requires = "development_capture")]
+    development_station_processing: bool,
+
+    /// Serve one configured finite development station capture through the local client.
+    /// Host clocks and unselected products remain unqualified; no warning delivery.
+    #[arg(long, requires = "serve", conflicts_with_all = ["development_capture", "development_station_processing", "dry_run", "lifecycle_root", "lifecycle_demo", "decision_root", "development_replay_checkpoint"])]
+    development_live_shadow: bool,
+
+    /// Add independent causal development-band PGA/PGV with monotonic live leases.
+    #[arg(long, requires_all = ["serve", "development_live_shadow"])]
+    development_station_motion: bool,
+
+    /// Project independent live motion with an explicit bounded NowcastConfig JSON file.
+    #[arg(long, requires_all = ["serve", "development_live_shadow", "development_station_motion"])]
+    development_direct_nowcast: Option<PathBuf>,
+    /// Associate original unselected live picks using an explicit SystemSourceConfig JSON file.
+    #[arg(long, requires_all = ["serve", "development_live_shadow"])]
+    development_source: Option<PathBuf>,
+
+    /// Serve the local console backend. Optional development live shadow attaches
+    /// finite station processing to this same background daemon.
     #[arg(long)]
     serve: bool,
 
@@ -60,6 +82,29 @@ struct Cli {
     /// included in exported diagnostics.
     #[arg(long, requires = "serve")]
     site_registry: Option<PathBuf>,
+    /// Explicit private lifecycle registration/ledger root for the offline backend.
+    /// Does not enable association, source solutions or warnings.
+    #[arg(long, requires = "serve")]
+    lifecycle_root: Option<PathBuf>,
+    /// Retained predecessor roots in oldest-to-newest order for a continued journal.
+    #[arg(long, requires = "lifecycle_root")]
+    lifecycle_predecessor_root: Vec<PathBuf>,
+    /// Create one authored synthetic bookkeeping record in a new lifecycle root.
+    /// Its two-second lease expires independently of console connections.
+    #[arg(
+        long,
+        requires = "lifecycle_root",
+        conflicts_with = "lifecycle_predecessor_root"
+    )]
+    lifecycle_demo: bool,
+    /// PKCS#8 Ed25519 development key; signed local messages only, no delivery authority.
+    #[arg(long, requires = "serve")]
+    development_signing_key: Option<PathBuf>,
+    /// Private development replay checkpoint; requires explicit persistent sites.
+    #[arg(long, requires_all = ["serve", "site_registry"], conflicts_with_all = ["lifecycle_root", "decision_root"])]
+    development_replay_checkpoint: Option<PathBuf>,
+    #[command(flatten)]
+    decisions: serve::DecisionOptions,
 }
 
 fn main() -> ExitCode {
@@ -84,7 +129,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
+    let development = cli.development_capture || cli.development_live_shadow;
+    let outcome = runtime.block_on(run(cli));
+    if development {
+        runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+    }
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(
@@ -115,6 +165,19 @@ fn initialize_tracing() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     if cli.serve {
+        let live_config = if cli.development_live_shadow {
+            let current_directory = env::current_dir().context("determine current directory")?;
+            let context =
+                ConfigValidationContext::from_process(find_repository_root(&current_directory))?;
+            let config = ValidatedConfig::load(&cli.config, &context)?;
+            anyhow::ensure!(
+                config.development_capture().is_some() && config.live_stationxml().is_enabled(),
+                "development live shadow requires a finite development capture and enabled development StationXML"
+            );
+            Some(config)
+        } else {
+            None
+        };
         let endpoint = cli.endpoint.clone().unwrap_or_else(serve::default_endpoint);
         tracing::info!(
             component = "eewd",
@@ -126,6 +189,16 @@ async fn run(cli: Cli) -> Result<()> {
             endpoint,
             cli.service_instance_id.clone(),
             cli.site_registry.clone(),
+            cli.lifecycle_root.clone(),
+            cli.lifecycle_predecessor_root.clone(),
+            cli.lifecycle_demo,
+            cli.decisions,
+            cli.development_signing_key,
+            cli.development_replay_checkpoint,
+            live_config,
+            cli.development_station_motion,
+            cli.development_direct_nowcast,
+            cli.development_source,
         )
         .await;
     }
@@ -133,6 +206,64 @@ async fn run(cli: Cli) -> Result<()> {
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
     let config = ValidatedConfig::load(&cli.config, &context)?;
+    if cli.development_capture {
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let signal = tokio::spawn(async move {
+            let _signal = tokio::signal::ctrl_c().await;
+            let _stop = stop.send(true);
+        });
+        let producer = cli
+            .development_station_processing
+            .then(serve::development_producer)
+            .transpose()?;
+        let result = eewd::development_capture::run_with_station_processing(
+            &config,
+            Arc::new(eew_core::SystemClock::new()),
+            receiver,
+            producer,
+        )
+        .await;
+        signal.abort();
+        let result = result?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&result)?
+        )?;
+        anyhow::ensure!(
+            result.capture.failure_category.is_none(),
+            "development capture failed: {:?}",
+            result.capture.failure_category
+        );
+        anyhow::ensure!(
+            result
+                .metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.failure_category.is_none()),
+            "development metadata did not finalize cleanly; inspect metadata-result.json"
+        );
+        anyhow::ensure!(
+            result
+                .station_processing
+                .as_ref()
+                .is_none_or(|s| s.failure_category.is_none()),
+            "development station processing failed; inspect station-processing-result.json"
+        );
+        return Ok(());
+    }
+    if config.development_capture().is_some() {
+        anyhow::ensure!(
+            cli.dry_run,
+            "development capture requires --development-capture; no provider was contacted"
+        );
+        tracing::info!(
+            component = "development_capture",
+            configured = config.provider_execution_ready(),
+            provider_contacted = false,
+            "development configuration validated without storage mutation or provider contact"
+        );
+        return Ok(());
+    }
     if prepare_schema_three_boundary(&config, cli.dry_run)? {
         return Ok(());
     }
@@ -249,6 +380,197 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn development_station_processing_requires_explicit_capture() {
+        assert!(Cli::try_parse_from(["eewd", "--development-station-processing"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--development-capture",
+                "--development-station-processing"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-capture",
+                "--development-station-processing"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn development_live_shadow_requires_serve_and_excludes_replay_authorities() {
+        assert!(Cli::try_parse_from(["eewd", "--development-live-shadow"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--serve", "--development-live-shadow"]).is_ok());
+        for flag in [
+            "--development-capture",
+            "--development-station-processing",
+            "--dry-run",
+        ] {
+            assert!(
+                Cli::try_parse_from(["eewd", "--serve", "--development-live-shadow", flag])
+                    .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--lifecycle-root",
+                "private-ledger"
+            ])
+            .is_err()
+        );
+        assert!(
+            !Cli::try_parse_from(["eewd", "--serve"])
+                .expect("default serve")
+                .development_live_shadow
+        );
+    }
+
+    #[test]
+    fn live_motion_requires_the_explicit_live_station_consumer() {
+        assert!(Cli::try_parse_from(["eewd", "--development-station-motion"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--serve", "--development-station-motion"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--development-station-motion"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn live_nowcast_requires_explicit_live_motion_and_a_configuration() {
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--development-direct-nowcast",
+                "grid.json"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-station-motion",
+                "--development-direct-nowcast",
+                "grid.json"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--development-station-motion",
+                "--development-direct-nowcast",
+                "grid.json"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn live_source_requires_explicit_finite_live_shadow_and_configuration() {
+        assert!(Cli::try_parse_from(["eewd", "--development-source", "source.json"]).is_err());
+        assert!(
+            Cli::try_parse_from(["eewd", "--serve", "--development-source", "source.json"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--development-source",
+                "source.json"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn replay_reconstruction_requires_private_sites_and_separates_host_ledgers() {
+        let base = [
+            "eewd",
+            "--serve",
+            "--site-registry",
+            "private-sites.json",
+            "--development-replay-checkpoint",
+            "private-replay.json",
+        ];
+        assert!(Cli::try_parse_from(base).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-replay-checkpoint",
+                "private-replay.json"
+            ])
+            .is_err()
+        );
+        for flag in ["--lifecycle-root", "--decision-root"] {
+            let mut arguments = base.to_vec();
+            arguments.extend([flag, "private-ledger"]);
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
+
+    #[test]
+    fn decision_flags_require_the_offline_server_and_explicit_root() {
+        for arguments in [
+            vec!["eewd", "--serve", "--decision-predecessor-root", "old"],
+            vec![
+                "eewd",
+                "--serve",
+                "--decision-root",
+                "new",
+                "--decision-demo",
+                "--decision-predecessor-root",
+                "old",
+            ],
+            vec!["eewd", "--decision-root", "private"],
+            vec!["eewd", "--serve", "--decision-demo"],
+            vec!["eewd", "--development-capture", "--decision-demo"],
+            vec!["eewd", "--dry-run", "--decision-demo"],
+            vec!["eewd", "--serve", "--dry-run", "--decision-root", "private"],
+            vec![
+                "eewd",
+                "--development-capture",
+                "--decision-root",
+                "private",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(arguments.clone()).is_err(),
+                "{arguments:?}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--decision-root",
+                "private",
+                "--decision-demo"
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn schema_three_dry_run_prepares_topology_and_non_dry_run_requires_injected_transport()

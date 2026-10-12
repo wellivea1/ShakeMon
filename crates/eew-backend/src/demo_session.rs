@@ -91,6 +91,7 @@ pub fn write(directory: &Path) -> Result<WrittenSession, DemoError> {
         let source = format!("FDSN:XF_DEMO_00_H_H_{}", &channel[2..]);
         channels.push(source.clone());
         references.push(FileReference {
+            metadata_source_url: None,
             kind: ReferenceKind::WaveformObject,
             // The file's own name, not the absolute path it happens to sit at
             // today. A descriptor that named this machine's directories would
@@ -113,6 +114,7 @@ pub fn write(directory: &Path) -> Result<WrittenSession, DemoError> {
     let metadata_path = directory.join("station.xml");
     write_file(&metadata_path, metadata)?;
     references.push(FileReference {
+        metadata_source_url: None,
         kind: ReferenceKind::StationMetadata,
         path: relative(&metadata_path)?,
         sha256: hex(&Sha256::digest(metadata)),
@@ -121,6 +123,10 @@ pub fn write(directory: &Path) -> Result<WrittenSession, DemoError> {
     written.push(metadata_path);
 
     let descriptor = HistoricalSession {
+        station_motion_development: None,
+        system_source_development: None,
+        station_processing: None,
+        source_development: None,
         schema_version: HISTORICAL_SESSION_SCHEMA.to_owned(),
         session_id: "demo.synthetic.local".to_owned(),
         // What it actually is. A synthetic fixture that reached a report

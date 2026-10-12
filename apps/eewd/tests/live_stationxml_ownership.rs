@@ -428,6 +428,135 @@ fn daemon_queue_capacity_is_independently_bounded() {
 }
 
 #[tokio::test]
+async fn development_views_preserve_queued_pins_and_reject_stale_content()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let text = include_str!("../../../config/development_capture.example.toml")
+        .replace("enabled = false\nid", "enabled = true\nid")
+        .replace("network = \"FR\"", "network = \"XF\"")
+        .replace("station = \"ABJF\"", "station = \"DIF01\"")
+        .replace(
+            "protocol = \"v3\"",
+            "protocol = \"v4\"\nuser_agent = \"fixture/1\"",
+        )
+        .replace("00HHZ.D", "00_HHZ.D")
+        .replace(
+            "[live_stationxml]\nenabled = false",
+            r#"[live_stationxml]
+enabled = true
+[live_stationxml.development]
+host = "metadata.invalid"
+provider_id = "metadata-fixture-provider"
+rights_reference = "authored fixture"
+refresh_interval_millis = 10000
+stale_after_millis = 20000
+maximum_attempts = 3
+maximum_document_bytes = 65536
+request_timeout_millis = 2000"#,
+        );
+    let config = eew_core::ValidatedConfig::from_toml_bytes(
+        text.as_bytes(),
+        &eew_core::ConfigValidationContext::new(None, root.path().to_path_buf()),
+    )?;
+    let eew_core::ValidatedLiveStationXmlActivation::Development(profile) =
+        config.live_stationxml()
+    else {
+        return Err("metadata missing".into());
+    };
+    let mut controller = LiveStationXmlRefreshController::new(
+        profile.registry().clone(),
+        profile.profile().clone(),
+        TransportSessionId::new("development-fixture-registry")?,
+        FilesystemStationXmlStore::new(root.path().join("metadata"), profile.store_limits())?,
+    )?;
+    let (views, receiver) = tokio::sync::watch::channel(controller.pinning_view());
+    let storage = Arc::new(BlockingReadStorage::new(FilesystemCaptureStorage::new(
+        root.path().join("raw"),
+    )?));
+    let diagnostics = Arc::new(FilesystemCaptureStorage::new(
+        root.path().join("normalization"),
+    )?);
+    let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
+    let first_receipt = capture(&pipeline.client(), 1).await?;
+    let second_receipt = capture(&pipeline.client(), 2).await?;
+    let stale_receipt = capture(&pipeline.client(), 3).await?;
+    let clock = clock()?;
+    let mut transport = LocalTransport::new(
+        clock.clone(),
+        [
+            ScriptedAttempt::StationXml("2".into()),
+            ScriptedAttempt::StationXml("3".into()),
+            ScriptedAttempt::Failure,
+        ],
+    );
+    let mut owner = LiveStationXmlDaemonOwner::start_development(
+        &config,
+        receiver,
+        storage.clone(),
+        diagnostics.clone(),
+    )?;
+    let first = controller.refresh(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("development-fixture-1")?,
+    )?;
+    views.send_replace(controller.pinning_view());
+    storage.block_reads()?;
+    assert!(matches!(
+        owner.observe_durable_capture(&first_receipt, &clock)?,
+        LiveStationXmlRecordDispatch::Queued { .. }
+    ));
+    storage.wait_until_blocked().await?;
+    clock.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    let second = controller.refresh(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("development-fixture-2")?,
+    )?;
+    views.send_replace(controller.pinning_view());
+    assert!(matches!(
+        owner.observe_durable_capture(&second_receipt, &clock)?,
+        LiveStationXmlRecordDispatch::Queued { .. }
+    ));
+    clock.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    let _failure = controller.refresh(
+        &mut transport,
+        &clock,
+        TransportSessionId::new("development-fixture-3")?,
+    )?;
+    views.send_replace(controller.pinning_view());
+    // A failed refresh never extends the last successful content's lifetime.
+    clock.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    assert!(matches!(
+        owner.observe_durable_capture(&stale_receipt, &clock)?,
+        LiveStationXmlRecordDispatch::MetadataUnavailable { .. }
+    ));
+    storage.release_reads()?;
+    let summary = owner.shutdown().await?;
+    assert_eq!(summary.normalized_records, 2);
+    assert_eq!(summary.metadata_pins_unavailable, 1);
+    assert_eq!(summary.diagnostic_persistence_failures, 0);
+    for (receipt, hash) in [
+        (&first_receipt, first.attempt.admitted_snapshot_sha256),
+        (&second_receipt, second.attempt.admitted_snapshot_sha256),
+    ] {
+        let bytes = diagnostics.read(&format!("{}.normalization.json", receipt.record_id))?;
+        let evidence: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            evidence["processing"]["pin"]["snapshot_sha256"].as_str(),
+            hash.as_deref()
+        );
+        assert_eq!(
+            evidence["processing"]["normalization"]["metadata_snapshot_sha256"].as_str(),
+            hash.as_deref()
+        );
+    }
+    let _pipeline = pipeline.shutdown().await?;
+    assert_eq!(verify_capture_directory(storage.as_ref())?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn production_configuration_stays_disabled_and_preserves_raw_capture()
 -> Result<(), Box<dyn Error>> {
     let capture_directory = TempDir::new()?;
@@ -818,6 +947,15 @@ async fn restart_with_existing_store_is_unavailable_until_fresh_confirmation()
 #[tokio::test]
 async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledgement()
 -> Result<(), Box<dyn Error>> {
+    station_continuity_barrier(false).await
+}
+
+#[tokio::test]
+async fn live_motion_worker_keeps_the_metadata_continuity_barrier() -> Result<(), Box<dyn Error>> {
+    station_continuity_barrier(true).await
+}
+
+async fn station_continuity_barrier(motion: bool) -> Result<(), Box<dyn Error>> {
     let capture_directory = TempDir::new()?;
     let metadata_directory = TempDir::new()?;
     let storage = Arc::new(BlockingReadStorage::new(FilesystemCaptureStorage::new(
@@ -830,10 +968,57 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
         capture(&pipeline.client(), 52).await?,
     ];
     let clock = clock()?;
-    let mut owner = LiveStationXmlDaemonOwner::start_injected(
+    clock.advance(DurationNanos::from_nanos(20000))?;
+    let producer = eew_protocol::ProducerIdentity {
+        component: "eewd".to_owned(),
+        build: eew_protocol::BuildIdentity {
+            build_id: eew_protocol::OpaqueId::new("build_id", "build.fixture")?,
+            commit_sha: "0".repeat(40),
+            version: "0.1.0".to_owned(),
+            target: "test".to_owned(),
+            dirty: true,
+        },
+        configuration_sha256: eew_protocol::Sha256Hex::parse(&"0".repeat(64))?,
+    };
+    let station = Arc::new(Mutex::new(eewd::development_station::Owner::new(
+        producer.clone(),
+        Arc::new(clock.clone()),
+    )?));
+    if motion {
+        station
+            .lock()
+            .map_err(|_| "station lock")?
+            .enable_motion("authored.metadata-continuity.motion")?;
+    }
+    let receiver = station
+        .lock()
+        .map_err(|_| "station lock")?
+        .connect_live_view(
+            eew_backend::live_station::view::InputMode::InjectedFixture,
+            vec![REQUIRED_SOURCE.to_owned()],
+            5_000_000_000,
+        )?;
+    let mut backend = eew_backend::BackendService::new_with_publication_clock(
+        "service.station.fixture",
+        "epoch.station.fixture",
+        producer,
+        eew_protocol::ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+        eew_protocol::Limits {
+            maximum_message_bytes: 16_777_216,
+            maximum_snapshot_products: 10_000,
+            maximum_delta_changes: 1_024,
+            maximum_waveform_viewport_samples: 262_144,
+            journal_capacity: 100_000,
+            maximum_monitored_sites: 32,
+        },
+        Arc::new(clock.clone()),
+    )?;
+    backend.attach_development_live_station(receiver)?;
+    let mut owner = LiveStationXmlDaemonOwner::start_injected_with_station_processing(
         LiveStationXmlDaemonConfig::new(SeedLinkProtocol::V4, 2)?,
         controller(metadata_directory.path(), "registry-session-continuity")?,
         storage.clone(),
+        Arc::clone(&station),
     );
     let mut transport =
         LocalTransport::new(clock.clone(), [ScriptedAttempt::StationXml("2".to_owned())]);
@@ -885,6 +1070,15 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
     assert_eq!(barrier_summary.current_continuity_generation, 1);
     assert_eq!(barrier_summary.continuity_invalidated_jobs, 2);
     assert_eq!(barrier_summary.normalized_records, 0);
+    assert_eq!(
+        station
+            .lock()
+            .map_err(|_| "station lock")?
+            .summary()
+            .processing
+            .records_consumed,
+        0
+    );
     assert!(barrier_summary.last_dispatch.is_none());
     assert!(matches!(
         barrier_summary.last_processing,
@@ -923,6 +1117,45 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
     assert_eq!(summary.continuity_invalidations_applied, 1);
     assert_eq!(summary.continuity_invalidated_jobs, 2);
     assert_eq!(summary.normalized_records, 1);
+    let station_summary = station.lock().map_err(|_| "station lock")?.summary();
+    assert_eq!(station_summary.processing.records_consumed, 1);
+    assert!(station_summary.processing.continuity_resets > 0);
+    assert_eq!(station_summary.failure_category, None);
+    backend
+        .poll_development_live_station()?
+        .ok_or("missing station worker publication")?;
+    let health_product = backend
+        .snapshot()
+        .products
+        .into_iter()
+        .find(|p| {
+            p.payload_schema_version
+                == if motion {
+                    eew_backend::live_station::view::MOTION_SCHEMA
+                } else {
+                    eew_backend::live_station::view::SCHEMA
+                }
+        })
+        .ok_or("missing typed health")?;
+    let health: eew_backend::live_station::view::Health =
+        serde_json::from_value(health_product.payload)?;
+    assert_eq!(health.processing.records_consumed, 1);
+    assert_eq!(health.channels.len(), 1);
+    assert_eq!(health.channels[0].capture_record_id, receipts[2].record_id);
+    assert_eq!(
+        health.channels[0].payload_sha256,
+        receipts[2].payload_sha256
+    );
+    assert_eq!(health.channels[0].latitude_degrees, 34.0);
+    assert_eq!(health.motion.is_some(), motion);
+    if let Some(motion) = health.motion {
+        assert_eq!(
+            motion.pga_available, 0,
+            "single-component fixture has no motion authority"
+        );
+        assert_eq!(motion.pgv_available, 0);
+    }
+    assert!(!health.warning_capability);
     assert_eq!(summary.last_invalidation, Some(invalidation));
     assert!(matches!(
         summary.last_processing,

@@ -1,0 +1,919 @@
+//! Authored historical source products through verified metadata and backend state.
+use eew_backend::{
+    BackendService, FileReference, HistoricalSession, ReferenceKind, source::HistoricalSourceConfig,
+};
+use eew_products::{
+    arrival::{Phase, VelocityModel},
+    geometry::{GeoPoint, great_circle_km},
+    grid::Grid,
+    source_v2::SourceRevisionV2,
+};
+use eew_protocol::{
+    BuildIdentity, COMMAND_SCHEMA, Command, CommandArguments, CommandStatus, CommandType, Limits,
+    OpaqueId, PROTOCOL_VERSION, ProducerIdentity, ProductKind, ProtocolTimestamp, Sha256Hex,
+};
+use eew_source::SourceConfig;
+use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+use sha2::{Digest, Sha256};
+use std::{error::Error, fs};
+const START: i64 = 1_484_006_400_000_000_000;
+fn id(text: &str) -> Result<OpaqueId, Box<dyn Error>> {
+    Ok(OpaqueId::new("test", text)?)
+}
+fn service() -> Result<BackendService, Box<dyn Error>> {
+    Ok(BackendService::new(
+        "service.source",
+        "epoch.source",
+        ProducerIdentity {
+            component: "eew-backend".to_owned(),
+            build: BuildIdentity {
+                build_id: id("build.source")?,
+                commit_sha: "0".repeat(40),
+                version: "test".to_owned(),
+                target: "test".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
+        },
+        ProtocolTimestamp::parse("2026-10-09T00:00:00Z")?,
+        Limits {
+            maximum_message_bytes: 16_777_216,
+            maximum_snapshot_products: 10_000,
+            maximum_delta_changes: 4096,
+            maximum_waveform_viewport_samples: 262_144,
+            journal_capacity: 100_000,
+            maximum_monitored_sites: 32,
+        },
+    )?)
+}
+fn command(
+    service: &BackendService,
+    kind: CommandType,
+    args: CommandArguments,
+    label: &str,
+) -> Result<Command, Box<dyn Error>> {
+    Ok(Command {
+        schema_version: COMMAND_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: id(&format!("message.{label}"))?,
+        command_id: id(label)?,
+        generated_utc: ProtocolTimestamp::parse("2026-10-09T00:00:00Z")?,
+        client_instance_id: id("client.source")?,
+        expected_service_instance_id: id("service.source")?,
+        expected_stream_epoch: service.store().journal().stream_epoch().clone(),
+        command_type: kind,
+        arguments: args,
+    })
+}
+fn config() -> Result<HistoricalSourceConfig, Box<dyn Error>> {
+    Ok(HistoricalSourceConfig {
+        ground_motion: None,
+        intensity: None,
+        fitting: SourceConfig {
+            model: VelocityModel::new("authored-constant-reference/1", 6.0, 3.5, 0.1)?,
+            grid: Grid::new("source-authored", 34.5, 35.5, -118.5, -117.5, 21, 21)?,
+            fixed_depth_km: 10.0,
+            residual_tolerance_s: 0.3,
+            minimum_stations: 4,
+            maximum_hypotheses: 4,
+            maximum_observations: 64,
+            maximum_distance_km: 200.0,
+            refinement_rounds: 3,
+            maximum_evaluations: 2_000_000,
+        },
+        availability_delay_nanos: 200_000_000,
+        observation_window_nanos: 30_000_000_000,
+        event_lease_nanos: 10_000_000_000,
+        maximum_updates: 64,
+        maximum_total_evaluations: 20_000_000,
+    })
+}
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "bounded authored onset offsets, rounded to exact nanoseconds"
+)]
+fn fixture(
+    concurrent: bool,
+) -> Result<(tempfile::TempDir, std::path::PathBuf, GeoPoint), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let config = config()?;
+    let actual = GeoPoint::new(35.013, -118.027, 10.0)?;
+    let stations = [
+        (34.7, -118.0),
+        (35.3, -118.0),
+        (35.0, -118.3),
+        (35.0, -117.7),
+        (34.8, -118.2),
+        (35.2, -117.8),
+    ];
+    let mut xml = String::from(
+        "<FDSNStationXML xmlns=\"http://www.fdsn.org/xml/station/1\" schemaVersion=\"1.2\"><Source>authored</Source><Created>2017-01-01T00:00:00Z</Created><Network code=\"CI\" startDate=\"2016-01-01T00:00:00Z\">",
+    );
+    let mut phase = String::from("700001 eq l 2017/1/10,00:00:00.003 0.0 0.0 50.0 1.2 l 1.0\n");
+    for (i, (lat, lon)) in stations.into_iter().enumerate() {
+        xml.push_str(&format!(r#"<Station code="STA{i}" startDate="2016-01-01T00:00:00Z"><Latitude>{lat}</Latitude><Longitude>{lon}</Longitude><Elevation>100</Elevation><Site><Name>Authored</Name></Site><Channel code="HHZ" locationCode="00" startDate="2016-01-01T00:00:00Z"><Latitude>{lat}</Latitude><Longitude>{lon}</Longitude><Elevation>100</Elevation><Depth>0</Depth><Azimuth>0</Azimuth><Dip>-90</Dip><SampleRate>100</SampleRate><Response><InstrumentSensitivity><Value>2000</Value><Frequency>10</Frequency><InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits></InstrumentSensitivity></Response></Channel></Station>"#));
+        let receiver = GeoPoint::new(lat, lon, -0.1)?;
+        let mut sources = vec![(actual, 100_000_000)];
+        if concurrent {
+            sources.push((GeoPoint::new(35.12, -117.88, 10.0)?, 2_100_000_000));
+        }
+        let phases = if concurrent {
+            vec![Phase::P, Phase::S]
+        } else {
+            vec![Phase::P]
+        };
+        for (source, origin) in sources {
+            for &wave_phase in &phases {
+                let offset = origin
+                    + (config
+                        .fitting
+                        .model
+                        .travel_time_s(wave_phase, &source, &receiver)
+                        * 1_000_000_000.0)
+                        .round() as i64
+                    - 3_000_000;
+                phase.push_str(&format!(
+                    "CI STA{i} HHZ 00 0.0 0.0 999.0 {} c. i 0.8 3.0 {}.{:09}\n",
+                    wave_phase.label(),
+                    offset / 1_000_000_000,
+                    offset % 1_000_000_000
+                ));
+            }
+        }
+    }
+    xml.push_str("</Network></FDSNStationXML>");
+    let waveform = encode(
+        &MseedRecord::new_v3()
+            .with_nslc("CI", "STA0", "00", "HHZ")
+            .with_start_time(NanoTime {
+                year: 2017,
+                day: 10,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            })
+            .with_sample_rate(100.0)
+            .with_encoding(EncodingFormat::Int32)
+            .with_samples(Samples::Int(vec![1; 100])),
+    )?;
+    let mut files = Vec::new();
+    for (name, kind, bytes) in [
+        (
+            "wave.ms",
+            ReferenceKind::WaveformObject,
+            waveform.as_slice(),
+        ),
+        ("meta.xml", ReferenceKind::StationMetadata, xml.as_bytes()),
+        (
+            "event.phase",
+            ReferenceKind::ExternalStpPhases,
+            phase.as_bytes(),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, bytes)?;
+        files.push(FileReference {
+            metadata_source_url: None,
+            kind,
+            path,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            canonical_source: (kind == ReferenceKind::WaveformObject)
+                .then(|| "FDSN:CI_STA0_00_H_H_Z".to_owned()),
+        });
+    }
+    let descriptor = HistoricalSession {
+        schema_version: eew_backend::historical::HISTORICAL_SESSION_SCHEMA_V4.to_owned(),
+        station_motion_development: None,
+        system_source_development: None,
+        station_processing: None,
+        source_development: Some(config),
+        session_id: "source.authored".to_owned(),
+        evidence_class: "synthetic_fault_injection".to_owned(),
+        provider: "authored-provider".to_owned(),
+        endpoint: "authored-endpoint".to_owned(),
+        start_unix_nanos: START,
+        end_exclusive_unix_nanos: START + 30_000_000_000,
+        channels: vec!["FDSN:CI_STA0_00_H_H_Z".to_owned()],
+        files,
+        expected_stream_registry: None,
+        external_reference: None,
+        metadata_source_url: Some("https://example.invalid/authored".to_owned()),
+    };
+    let path = dir.path().join("session.json");
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    Ok((dir, path, actual))
+}
+#[test]
+fn backend_publishes_computed_source_at_modeled_availability_then_expires()
+-> Result<(), Box<dyn Error>> {
+    let (_dir, path, actual) = fixture(false)?;
+    let mut service = service()?;
+    let opened = service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "open",
+    )?)?;
+    assert_eq!(
+        opened.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        opened.result
+    );
+    assert!(
+        !service
+            .store()
+            .products()
+            .iter()
+            .any(|p| p.product_kind == ProductKind::SourceRevision)
+    );
+    seek(&mut service, 5_400_000_000, "before-fourth-station")?;
+    assert!(
+        scientific(&service).is_empty(),
+        "future external references leaked before modeled availability"
+    );
+    let outcome = service.handle(&command(
+        &service,
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(9_000_000_000),
+            ..Default::default()
+        },
+        "seek",
+    )?)?;
+    assert_eq!(
+        outcome.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        outcome.result
+    );
+    let products = service.store().products();
+    let source = products
+        .iter()
+        .find(|p| p.product_kind == ProductKind::SourceRevision && p.lifecycle.is_current())
+        .ok_or("no computed source")?;
+    let source: SourceRevisionV2 = serde_json::from_value(source.payload.clone())?;
+    source.validate()?;
+    assert!(
+        great_circle_km(
+            source.geometry.hypocenter().ok_or("no hypocenter")?,
+            &actual
+        ) < 0.2
+    );
+    assert!((source.origin_time.nominal_s - 0.1).abs() < 0.02);
+    assert!(source.origin_time.earliest_s.is_none());
+    assert!(source.horizontal_uncertainty_km.is_none());
+    assert!(
+        products
+            .iter()
+            .any(|p| p.product_kind == ProductKind::EventHypothesis)
+    );
+    assert_eq!(
+        products
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::ArrivalField && p.lifecycle.is_current())
+            .count(),
+        2
+    );
+    let end = service.handle(&command(
+        &service,
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(29_000_000_000),
+            ..Default::default()
+        },
+        "end",
+    )?)?;
+    assert_eq!(end.result.status, CommandStatus::Completed);
+    assert!(!service.store().products().iter().any(|p| matches!(
+        p.product_kind,
+        ProductKind::SourceRevision | ProductKind::EventHypothesis | ProductKind::ArrivalField
+    ) && p.lifecycle.is_current()));
+    Ok(())
+}
+
+#[test]
+fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
+-> Result<(), Box<dyn Error>> {
+    use eew_products::source_prediction::{
+        DistanceBasis, FIELD_SCHEMA, FaultStyle, FieldConfig, MODEL_ID, ReferenceSiteScenario,
+        Region, SourcePredictionField, UnavailableReason,
+    };
+    let (_dir, path, _actual) = fixture(false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor
+        .source_development
+        .as_mut()
+        .ok_or("source config")?
+        .ground_motion = Some(FieldConfig {
+        model_id: MODEL_ID.to_owned(),
+        grid: Grid::new(
+            "native-reference-scenario",
+            34.5,
+            35.5,
+            -118.5,
+            -117.5,
+            2,
+            2,
+        )?,
+        region: Region::WesternNorthAmericaActiveShallowCrust,
+        fault_style: FaultStyle::Unspecified,
+        distance_basis: DistanceBasis::PointSurfaceProjectionScenario,
+        reference_site: ReferenceSiteScenario {
+            vs30_mps: 760.0,
+            label: "authored uniform reference rock; not measured site data".to_owned(),
+        },
+        selected_sa_periods_s: vec![0.2, 1.0, 3.0],
+    });
+    descriptor
+        .source_development
+        .as_mut()
+        .ok_or("source config")?
+        .intensity = Some(eew_products::source_intensity::FieldConfig {
+        component_model_id: eew_products::source_intensity::COMPONENT_MODEL_ID.to_owned(),
+        gmice_model_id: eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+        region: eew_products::source_intensity::Region::California,
+        distance_basis:
+            eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+    });
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut service = service()?;
+    let opened = service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "prediction-open",
+    )?)?;
+    assert_eq!(
+        opened.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        opened.result
+    );
+    assert!(
+        service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|s| s == FIELD_SCHEMA)
+    );
+    seek(&mut service, 5_400_000_000, "prediction-before-parent")?;
+    assert!(
+        !service
+            .store()
+            .products()
+            .iter()
+            .any(|p| p.payload_schema_version == FIELD_SCHEMA)
+    );
+    seek(&mut service, 9_000_000_000, "prediction-present")?;
+    let products = service.store().products();
+    let parent = products
+        .iter()
+        .find(|p| p.payload_schema_version == SourceRevisionV2::SCHEMA && p.lifecycle.is_current())
+        .ok_or("source")?;
+    let children: Vec<_> = products
+        .iter()
+        .filter(|p| p.payload_schema_version == FIELD_SCHEMA && p.lifecycle.is_current())
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(children.len(), 5);
+    let intensities: Vec<_> = products
+        .iter()
+        .filter(|p| {
+            p.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
+                && p.lifecycle.is_current()
+        })
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(intensities.len(), 2);
+    assert!(
+        service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|s| s == eew_products::source_intensity::FIELD_SCHEMA)
+    );
+    for child in &intensities {
+        let field: eew_products::source_intensity::SourceIntensityField =
+            serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        let original = children
+            .iter()
+            .find(|p| p.product_id.as_str() == field.input_prediction.product_id)
+            .ok_or("prediction parent")?;
+        assert_eq!(
+            serde_json::to_value(&field.input_prediction)?,
+            original.payload
+        );
+        assert_eq!(
+            field.input_prediction_payload_sha256,
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&original.payload)?)
+            )
+        );
+        assert_eq!(child.expiry_utc, original.expiry_utc);
+        assert_eq!(child.revision, original.revision);
+        assert!(
+            field
+                .cells
+                .iter()
+                .all(|c| c.estimate.is_none() && c.total_sigma_mmi.is_none())
+        );
+    }
+    for child in &children {
+        child.validate()?;
+        let field: SourcePredictionField = serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        assert_eq!(serde_json::to_value(&field.source)?, parent.payload);
+        assert_eq!(
+            field.source_payload_sha256,
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&parent.payload)?))
+        );
+        assert_eq!(child.revision, parent.revision);
+        assert_eq!(child.created_utc, parent.created_utc);
+        assert_eq!(child.expiry_utc, parent.expiry_utc);
+        assert_eq!(field.config.grid.rows(), 2);
+        assert!(field.cells.iter().all(|c| c.prediction.is_none()
+            && c.unavailable_reason == Some(UnavailableReason::IncompatibleMagnitude)));
+    }
+    seek(&mut service, 29_000_000_000, "prediction-expired")?;
+    for child in service
+        .store()
+        .products()
+        .iter()
+        .filter(|p| p.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA)
+    {
+        assert!(!child.lifecycle.is_current());
+        let field: eew_products::source_intensity::SourceIntensityField =
+            serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        assert!(field.cells.iter().all(|c| c.estimate.is_none()
+            && c.unavailable_reason
+                == Some(
+                    eew_products::source_intensity::IntensityUnavailable::InputPrediction {
+                        reason: UnavailableReason::SourceWithdrawn
+                    }
+                )));
+    }
+    for child in service
+        .store()
+        .products()
+        .iter()
+        .filter(|p| p.payload_schema_version == FIELD_SCHEMA)
+    {
+        assert!(!child.lifecycle.is_current());
+        child.validate()?;
+        let field: SourcePredictionField = serde_json::from_value(child.payload.clone())?;
+        field.validate()?;
+        assert!(field.cells.iter().all(|c| c.prediction.is_none()
+            && c.unavailable_reason == Some(UnavailableReason::SourceWithdrawn)));
+    }
+    seek(&mut service, 9_000_000_000, "prediction-repeat")?;
+    let repeated_intensities: Vec<_> = service
+        .store()
+        .products()
+        .iter()
+        .filter(|p| {
+            p.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
+                && p.lifecycle.is_current()
+        })
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(intensities, repeated_intensities);
+    let repeated: Vec<_> = service
+        .store()
+        .products()
+        .iter()
+        .filter(|p| p.payload_schema_version == FIELD_SCHEMA && p.lifecycle.is_current())
+        .map(|p| (*p).clone())
+        .collect();
+    assert_eq!(children, repeated);
+    Ok(())
+}
+
+fn seek(service: &mut BackendService, at: u64, label: &str) -> Result<(), Box<dyn Error>> {
+    let outcome = service.handle(&command(
+        service,
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(at),
+            ..Default::default()
+        },
+        label,
+    )?)?;
+    assert_eq!(
+        outcome.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        outcome.result
+    );
+    Ok(())
+}
+
+fn scientific(service: &BackendService) -> Vec<eew_protocol::ProductEnvelope> {
+    service
+        .store()
+        .products()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.product_kind,
+                ProductKind::SourceRevision
+                    | ProductKind::EventHypothesis
+                    | ProductKind::ArrivalField
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn revisions_repeat_backwards_seek_and_snapshots_preserve_computed_products()
+-> Result<(), Box<dyn Error>> {
+    let (_dir, path, _) = fixture(false)?;
+    let mut service = service()?;
+    service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "open",
+    )?)?;
+    seek(&mut service, 9_000_000_000, "first")?;
+    let expected = scientific(&service);
+    assert!(
+        expected
+            .iter()
+            .any(|p| p.product_kind == ProductKind::SourceRevision && p.revision.get() > 1)
+    );
+    assert!(
+        expected
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::SourceRevision)
+            .flat_map(|p| &p.lineage)
+            .all(|p| p.sha256.is_some())
+    );
+    let snapshot = service.snapshot();
+    assert!(
+        snapshot
+            .products
+            .iter()
+            .any(|p| p.product_kind == ProductKind::EventHypothesis)
+    );
+    let cursor = service.store().journal().last_sequence();
+    seek(&mut service, 9_000_000_000, "repeat")?;
+    assert_eq!(scientific(&service), expected);
+    assert_eq!(service.store().journal().last_sequence(), cursor);
+    seek(&mut service, 0, "back")?;
+    assert!(scientific(&service).is_empty());
+    assert_ne!(service.snapshot().stream_epoch, snapshot.stream_epoch);
+    seek(&mut service, 9_000_000_000, "forward")?;
+    assert_eq!(scientific(&service), expected);
+    seek(&mut service, 29_000_000_000, "expired")?;
+    assert!(
+        scientific(&service)
+            .iter()
+            .all(|p| !p.lifecycle.is_current())
+    );
+    seek(&mut service, 9_000_000_000, "restore")?;
+    assert_eq!(scientific(&service), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reconnected_client_receives_the_current_source_revisions_over_framed_ipc()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::{
+        ClientSession, DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame,
+    };
+    use eew_protocol::{ClientReducer, LogicalMessage};
+    let (_dir, path, _) = fixture(false)?;
+    let mut service = service()?;
+    service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "open",
+    )?)?;
+    seek(&mut service, 9_000_000_000, "source")?;
+    let expected = scientific(&service);
+    for client in ["client.first", "client.reconnected"] {
+        let (server, mut stream) = tokio::io::duplex(1 << 20);
+        let build = expected
+            .first()
+            .ok_or("source products missing")?
+            .producer
+            .build
+            .clone();
+        let hello = client_hello(
+            client,
+            build,
+            ProtocolTimestamp::parse("2026-10-09T00:00:00Z")?,
+            1 << 20,
+        )?;
+        write_frame(
+            &mut stream,
+            &LogicalMessage::ClientHello(Box::new(hello)),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await?;
+        let session = ClientSession::handshake(server, &mut service).await?;
+        assert!(matches!(
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?,
+            LogicalMessage::ServerHello(_)
+        ));
+        let LogicalMessage::Snapshot(snapshot) =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+        else {
+            return Err("snapshot missing".into());
+        };
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        assert_eq!(
+            reducer.current_of_kind(ProductKind::SourceRevision).len(),
+            1
+        );
+        assert_eq!(reducer.current_of_kind(ProductKind::ArrivalField).len(), 2);
+        let held: Vec<_> = reducer
+            .products()
+            .into_iter()
+            .filter(|p| {
+                matches!(
+                    p.product_kind,
+                    ProductKind::SourceRevision
+                        | ProductKind::EventHypothesis
+                        | ProductKind::ArrivalField
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(held.len(), expected.len());
+        for (received, original) in held.iter().zip(&expected) {
+            let mut identity = original.clone();
+            identity.payload = received.payload.clone();
+            assert!(
+                received == &identity,
+                "reconnect changed envelope identity, revision, lineage or withdrawal state"
+            );
+            let mut payload = received.payload.clone();
+            // JSON decimal parsing can differ by one ULP. Use the established
+            // 2e-9 reference bound only for calculated floats; every identity,
+            // UTC integer, configuration, categorical value and shape is exact.
+            let paths: &[&str] = match original.product_kind {
+                ProductKind::SourceRevision => &[
+                    "/origin_time/nominal_s",
+                    "/effective_time_s",
+                    "/generated_time_s",
+                    "/expiry_time_s",
+                    "/geometry/hypocenter/latitude_deg",
+                    "/geometry/hypocenter/longitude_deg",
+                    "/geometry/hypocenter/depth_km",
+                ],
+                ProductKind::EventHypothesis => &[
+                    "/created_time_s",
+                    "/rms_seconds",
+                    "/azimuthal_gap_degrees",
+                    "/search_scale_km",
+                ],
+                _ => &[],
+            };
+            for path in paths {
+                compare_derived_float(&original.payload, &mut payload, path)?;
+            }
+            match original.product_kind {
+                ProductKind::ArrivalField => {
+                    for field in ["earliest_s", "nominal_s", "latest_s"] {
+                        for index in 0..original.payload[field]
+                            .as_array()
+                            .ok_or("arrival array")?
+                            .len()
+                        {
+                            compare_derived_float(
+                                &original.payload,
+                                &mut payload,
+                                &format!("/{field}/{index}"),
+                            )?;
+                        }
+                    }
+                }
+                ProductKind::EventHypothesis => {
+                    for index in 0..original.payload["residual_seconds"]
+                        .as_array()
+                        .ok_or("residual array")?
+                        .len()
+                    {
+                        compare_derived_float(
+                            &original.payload,
+                            &mut payload,
+                            &format!("/residual_seconds/{index}/1"),
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+            assert!(
+                payload == original.payload,
+                "reconnect changed exact payload fields"
+            );
+        }
+        drop(session);
+    }
+    Ok(())
+}
+
+fn compare_derived_float(
+    original: &serde_json::Value,
+    received: &mut serde_json::Value,
+    path: &str,
+) -> Result<(), Box<dyn Error>> {
+    let expected = original.pointer(path).ok_or("expected derived field")?;
+    let actual = received.pointer_mut(path).ok_or("received derived field")?;
+    let a = expected.as_f64().ok_or("expected derived float")?;
+    let b = actual.as_f64().ok_or("received derived float")?;
+    assert!(
+        a.is_finite() && b.is_finite() && (a - b).abs() <= 2e-9,
+        "wire numerical bound exceeded at {path}"
+    );
+    *actual = expected.clone();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicitly supplied permitted development session with incomplete multi-station metadata; no provider contact"]
+fn permitted_natural_references_with_one_supported_station_do_not_invent_a_location()
+-> Result<(), Box<dyn Error>> {
+    let path = std::path::PathBuf::from(std::env::var("EEW_SOURCE_DEVELOPMENT_SESSION")?);
+    let mut verified = eew_backend::historical::verify_file_path(&path)?;
+    let descriptor = verified.descriptor().clone();
+    assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
+    let archive = eew_backend::read_session(&mut verified)?;
+    let supported: std::collections::BTreeSet<_> = archive
+        .external_phases()
+        .iter()
+        .filter(|input| {
+            matches!(
+                input.support,
+                eew_backend::external_phase::ExternalPhaseSupport::Ready { .. }
+            )
+        })
+        .map(|input| (&input.observation.network, &input.observation.station))
+        .collect();
+    assert_eq!(
+        supported.len(),
+        1,
+        "this diagnostic specifically consumes incomplete metadata coverage"
+    );
+    let mut service = service()?;
+    let source = eew_backend::source::run(
+        &service.snapshot().products[0].producer,
+        &descriptor,
+        &archive,
+    )?;
+    assert!(source.summary.admitted_observations > 0);
+    assert!(source.summary.metadata_unavailable > 0);
+    assert!(source.scheduled.is_empty());
+    if let Ok(result_path) = std::env::var("EEW_SOURCE_DEVELOPMENT_RESULT") {
+        fs::write(result_path, serde_json::to_vec_pretty(&source.summary)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn backend_keeps_concurrent_sources_and_four_independent_arrival_fields()
+-> Result<(), Box<dyn Error>> {
+    let (_dir, path, first) = fixture(true)?;
+    let mut service = service()?;
+    let opened = service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "open",
+    )?)?;
+    assert_eq!(
+        opened.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        opened.result
+    );
+    seek(&mut service, 16_000_000_000, "both")?;
+    let current: Vec<_> = scientific(&service)
+        .into_iter()
+        .filter(|p| p.lifecycle.is_current())
+        .collect();
+    let sources: Vec<SourceRevisionV2> = current
+        .iter()
+        .filter(|p| p.product_kind == ProductKind::SourceRevision)
+        .map(|p| serde_json::from_value(p.payload.clone()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(sources.len(), 2);
+    for (point, origin) in [(first, 0.1), (GeoPoint::new(35.12, -117.88, 10.0)?, 2.1)] {
+        assert!(sources.iter().any(|s| {
+            s.geometry
+                .hypocenter()
+                .is_some_and(|p| great_circle_km(p, &point) < 0.2)
+                && (s.origin_time.nominal_s - origin).abs() < 0.02
+        }));
+    }
+    let assigned: Vec<_> = sources
+        .iter()
+        .flat_map(|p| &p.input_observation_ids)
+        .collect();
+    assert_eq!(
+        assigned.len(),
+        assigned
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    );
+    assert_eq!(
+        current
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::ArrivalField)
+            .count(),
+        4
+    );
+    assert_eq!(
+        current
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::EventHypothesis)
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn source_capacity_refusal_leaves_the_open_session_and_stream_unchanged()
+-> Result<(), Box<dyn Error>> {
+    let (_dir, path, _) = fixture(false)?;
+    let mut service = service()?;
+    service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "open",
+    )?)?;
+    seek(&mut service, 9_000_000_000, "before")?;
+    let before = service.snapshot();
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor
+        .source_development
+        .as_mut()
+        .ok_or("missing config")?
+        .maximum_total_evaluations = 1;
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let rejected = service.handle(&command(
+        &service,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "refused",
+    )?)?;
+    assert_eq!(rejected.result.status, CommandStatus::Rejected);
+    let after = service.snapshot();
+    assert_eq!(after.stream_epoch, before.stream_epoch);
+    assert_eq!(after.sequence, before.sequence);
+    assert_eq!(after.clock, before.clock);
+    assert_eq!(after.mode, before.mode);
+    assert!(
+        after.products == before.products,
+        "a rejected source run changed held products"
+    );
+    descriptor
+        .source_development
+        .as_mut()
+        .ok_or("missing config")?
+        .fitting
+        .maximum_observations = 65;
+    assert!(
+        descriptor
+            .source_development
+            .as_ref()
+            .ok_or("missing config")?
+            .validate()
+            .is_err()
+    );
+    Ok(())
+}

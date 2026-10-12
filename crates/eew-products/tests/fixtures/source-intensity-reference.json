@@ -1,0 +1,3879 @@
+{
+  "provenance": {
+    "repository": "mhearne-usgs/shakemap",
+    "commit": "24eb3ff3274a475f4189160a3eb37b90114770ed",
+    "license": "public domain / CC0-1.0 per pinned LICENSE.md",
+    "table_sha256": "f9f4fd4e9692304770c924f4c2ac9c0e3bcf1c06dc16b21e4d9b2b31eb51f30f",
+    "primary_expected_tolerance": 5.1e-09,
+    "independent_relative_tolerance": 2e-12,
+    "evidence": "component tests / authored conditional amplitudes; no natural accuracy or selection"
+  },
+  "primary_vectors": [
+    {
+      "measure": "pga",
+      "amplitude_si": 0.05,
+      "mw": 7.5,
+      "rrup_km": 100,
+      "expected_ln_amplitude": -2.90921793
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.1,
+      "mw": 7.5,
+      "rrup_km": 50,
+      "expected_ln_amplitude": -2.20743693
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.2,
+      "mw": 7.5,
+      "rrup_km": 25,
+      "expected_ln_amplitude": -1.50565593
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.4,
+      "mw": 7.5,
+      "rrup_km": 12,
+      "expected_ln_amplitude": -0.80336645
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.8,
+      "mw": 7.5,
+      "rrup_km": 6,
+      "expected_ln_amplitude": -0.10158544
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1.6,
+      "mw": 7.5,
+      "rrup_km": 1,
+      "expected_ln_amplitude": 0.61387984
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.05,
+      "mw": 7.5,
+      "rrup_km": 100,
+      "expected_ln_amplitude": -2.86706637
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.1,
+      "mw": 7.5,
+      "rrup_km": 50,
+      "expected_ln_amplitude": -2.16330351
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.2,
+      "mw": 7.5,
+      "rrup_km": 25,
+      "expected_ln_amplitude": -1.45954064
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.4,
+      "mw": 7.5,
+      "rrup_km": 12,
+      "expected_ln_amplitude": -0.75515259
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.8,
+      "mw": 7.5,
+      "rrup_km": 6,
+      "expected_ln_amplitude": -0.05138972
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1.6,
+      "mw": 7.5,
+      "rrup_km": 1,
+      "expected_ln_amplitude": 0.6691986
+    }
+  ],
+  "independent_vectors": [
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 1.2509258978471287e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 0.012509258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.9307089548694292,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 0.6254629489235644,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 5.045945876054166,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 12.509258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 9.859756860010897,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 12509.258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 1.2509258978471287e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 0.012509258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.9307089548694292,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 0.6254629489235644,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 5.045945876054166,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 12.509258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 9.859756860010897,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 12509.258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 1.2509258978471287e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 0.012509258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.9307089548694292,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 0.6254629489235644,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 5.045945876054166,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 12.509258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.859756860010897,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.22388399539552248,
+        "larger_horizontal_amplitude_si": 12509.258978471287,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.16652212069159553,
+        "larger_horizontal_amplitude_si": 1.1811896643136633e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.16652212069159553,
+        "larger_horizontal_amplitude_si": 0.011811896643136633,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8920954391033402,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.16652212069159553,
+        "larger_horizontal_amplitude_si": 0.5905948321568316,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.953771677128662,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.16652212069159553,
+        "larger_horizontal_amplitude_si": 11.811896643136633,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.767582661085394,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.16652212069159553,
+        "larger_horizontal_amplitude_si": 11811.896643136632,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.11779406843436903,
+        "larger_horizontal_amplitude_si": 1.1250124119437029e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.11779406843436903,
+        "larger_horizontal_amplitude_si": 0.011250124119437028,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8592938365790699,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.11779406843436903,
+        "larger_horizontal_amplitude_si": 0.5625062059718514,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.875471077554598,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.11779406843436903,
+        "larger_horizontal_amplitude_si": 11.250124119437029,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.689282061511328,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.11779406843436903,
+        "larger_horizontal_amplitude_si": 11250.124119437029,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.09189260109426758,
+        "larger_horizontal_amplitude_si": 1.0962470800214393e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.09189260109426758,
+        "larger_horizontal_amplitude_si": 0.010962470800214393,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8418580968536145,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.09189260109426758,
+        "larger_horizontal_amplitude_si": 0.5481235400107196,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.833850279500284,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.09189260109426758,
+        "larger_horizontal_amplitude_si": 10.962470800214392,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.647661263457016,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.09189260109426758,
+        "larger_horizontal_amplitude_si": 10962.470800214393,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 1.2390202726635916e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 0.012390202726635916,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.9242715390576768,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 0.6195101363317957,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 5.030579141535789,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 12.390202726635914,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 9.84439012549252,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 12390.202726635915,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 1.2390202726635916e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 0.012390202726635916,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.9242715390576768,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 0.6195101363317957,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 5.030579141535789,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 12.390202726635914,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 9.84439012549252,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 12390.202726635915,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 1.2390202726635916e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 0.012390202726635916,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.9242715390576768,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 0.6195101363317957,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 5.030579141535789,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 12.390202726635914,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.84439012549252,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.21432096463065461,
+        "larger_horizontal_amplitude_si": 12390.202726635915,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.15695908992672766,
+        "larger_horizontal_amplitude_si": 1.1699477502736794e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.15695908992672766,
+        "larger_horizontal_amplitude_si": 0.011699477502736795,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8856580232915878,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.15695908992672766,
+        "larger_horizontal_amplitude_si": 0.5849738751368397,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.938404942610285,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.15695908992672766,
+        "larger_horizontal_amplitude_si": 11.699477502736794,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.752215926567017,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.15695908992672766,
+        "larger_horizontal_amplitude_si": 11699.477502736794,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10823103766950119,
+        "larger_horizontal_amplitude_si": 1.1143051621166105e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10823103766950119,
+        "larger_horizontal_amplitude_si": 0.011143051621166104,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8528564207673175,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10823103766950119,
+        "larger_horizontal_amplitude_si": 0.5571525810583052,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.860104343036221,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10823103766950119,
+        "larger_horizontal_amplitude_si": 11.143051621166105,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.673915326992951,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10823103766950119,
+        "larger_horizontal_amplitude_si": 11143.051621166105,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.08232957032939975,
+        "larger_horizontal_amplitude_si": 1.0858136028140808e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.08232957032939975,
+        "larger_horizontal_amplitude_si": 0.010858136028140808,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8354206810418623,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.08232957032939975,
+        "larger_horizontal_amplitude_si": 0.5429068014070404,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.818483544981909,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.08232957032939975,
+        "larger_horizontal_amplitude_si": 10.858136028140809,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.63229452893864,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.08232957032939975,
+        "larger_horizontal_amplitude_si": 10858.136028140809,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 1.2125000601031723e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 0.012125000601031723,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.90970674164328,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 0.6062500300515862,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 4.995811560611099,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 12.125000601031724,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 9.80962254456783,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 12125.000601031723,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 1.2125000601031723e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 0.012125000601031723,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.90970674164328,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 0.6062500300515862,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 4.995811560611099,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 12.125000601031724,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 9.80962254456783,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 12125.000601031723,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 1.2125000601031723e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 0.012125000601031723,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.90970674164328,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 0.6062500300515862,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.995811560611099,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 12.125000601031724,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.80962254456783,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1926843933991266,
+        "larger_horizontal_amplitude_si": 12125.000601031723,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13532251869519965,
+        "larger_horizontal_amplitude_si": 1.1449059783944018e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13532251869519965,
+        "larger_horizontal_amplitude_si": 0.011449059783944018,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.871093225877191,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13532251869519965,
+        "larger_horizontal_amplitude_si": 0.5724529891972009,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.903637361685597,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13532251869519965,
+        "larger_horizontal_amplitude_si": 11.449059783944017,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.717448345642328,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13532251869519965,
+        "larger_horizontal_amplitude_si": 11449.059783944018,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.0865944664379732,
+        "larger_horizontal_amplitude_si": 1.0904543741928777e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.0865944664379732,
+        "larger_horizontal_amplitude_si": 0.010904543741928776,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8382916233529205,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.0865944664379732,
+        "larger_horizontal_amplitude_si": 0.5452271870964388,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.825336762111531,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.0865944664379732,
+        "larger_horizontal_amplitude_si": 10.904543741928777,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.639147746068263,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.0865944664379732,
+        "larger_horizontal_amplitude_si": 10904.543741928775,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.06069299909787175,
+        "larger_horizontal_amplitude_si": 1.0625726533454177e-10,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.06069299909787175,
+        "larger_horizontal_amplitude_si": 0.010625726533454177,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.8208558836274655,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.06069299909787175,
+        "larger_horizontal_amplitude_si": 0.5312863266727088,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 4.783715964057219,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.06069299909787175,
+        "larger_horizontal_amplitude_si": 10.625726533454177,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 9.59752694801395,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pga",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.06069299909787175,
+        "larger_horizontal_amplitude_si": 10625.726533454175,
+        "conversion_sigma_ln": 0.101199308326899,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pga",
+          "sigma": 0.66,
+          "conversion_model": "worden2012_california_pga_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 1.3051619438713233e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 0.013051619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 3.950026671042658,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 0.6525809719356617,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 8.624244724242502,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 13.051619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 13051.619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 1.3051619438713233e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 0.013051619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 3.950026671042658,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 0.6525809719356617,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 8.624244724242502,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 13.051619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 13051.619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 1.3051619438713233e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 0.013051619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.950026671042658,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 0.6525809719356617,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.624244724242502,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 13.051619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.2663271279960734,
+        "larger_horizontal_amplitude_si": 13051.619438713233,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19579806079080095,
+        "larger_horizontal_amplitude_si": 1.2162812656560595e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19579806079080095,
+        "larger_horizontal_amplitude_si": 0.012162812656560596,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.905000005532139,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19579806079080095,
+        "larger_horizontal_amplitude_si": 0.6081406328280298,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.527452708587235,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19579806079080095,
+        "larger_horizontal_amplitude_si": 12.162812656560595,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19579806079080095,
+        "larger_horizontal_amplitude_si": 12162.812656560596,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13588467598302245,
+        "larger_horizontal_amplitude_si": 1.1455497765749931e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13588467598302245,
+        "larger_horizontal_amplitude_si": 0.01145549776574993,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.8667505284833177,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13588467598302245,
+        "larger_horizontal_amplitude_si": 0.5727748882874966,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.445229342958475,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13588467598302245,
+        "larger_horizontal_amplitude_si": 11.455497765749932,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13588467598302245,
+        "larger_horizontal_amplitude_si": 11455.497765749931,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10403762879054078,
+        "larger_horizontal_amplitude_si": 1.1096422086242504e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10403762879054078,
+        "larger_horizontal_amplitude_si": 0.011096422086242504,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.846418963098225,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10403762879054078,
+        "larger_horizontal_amplitude_si": 0.5548211043121252,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.401523392878957,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10403762879054078,
+        "larger_horizontal_amplitude_si": 11.096422086242503,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 5.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10403762879054078,
+        "larger_horizontal_amplitude_si": 11096.422086242503,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 1.3096241534070066e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 0.013096241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 3.9522056139754524,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 0.6548120767035033,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 8.628928710410955,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 13.096241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 13096.241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 1.3096241534070066e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 0.013096241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 3.9522056139754524,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 0.6548120767035033,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 8.628928710410955,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 13.096241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 13096.241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 1.3096241534070066e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 0.013096241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.9522056139754524,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 0.6548120767035033,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.628928710410955,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 13.096241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26974019025154017,
+        "larger_horizontal_amplitude_si": 13096.241534070066,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19921112304626779,
+        "larger_horizontal_amplitude_si": 1.2204396016289775e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19921112304626779,
+        "larger_horizontal_amplitude_si": 0.012204396016289774,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.9071789484649333,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19921112304626779,
+        "larger_horizontal_amplitude_si": 0.6102198008144887,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.53213669475569,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19921112304626779,
+        "larger_horizontal_amplitude_si": 12.204396016289774,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19921112304626779,
+        "larger_horizontal_amplitude_si": 12204.396016289773,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1392977382384893,
+        "larger_horizontal_amplitude_si": 1.1494662891278113e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1392977382384893,
+        "larger_horizontal_amplitude_si": 0.011494662891278113,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.8689294714161115,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1392977382384893,
+        "larger_horizontal_amplitude_si": 0.5747331445639057,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.44991332912693,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1392977382384893,
+        "larger_horizontal_amplitude_si": 11.494662891278114,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1392977382384893,
+        "larger_horizontal_amplitude_si": 11494.662891278114,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1074506910460076,
+        "larger_horizontal_amplitude_si": 1.1134359570305461e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1074506910460076,
+        "larger_horizontal_amplitude_si": 0.01113435957030546,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.848597906031019,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1074506910460076,
+        "larger_horizontal_amplitude_si": 0.556717978515273,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.406207379047412,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1074506910460076,
+        "larger_horizontal_amplitude_si": 11.134359570305461,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 6.5,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.1074506910460076,
+        "larger_horizontal_amplitude_si": 11134.359570305462,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 1.308692441292626e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 0.01308692441292626,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 3.95175126323085,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 0.654346220646313,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 8.62795201085113,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 13.08692441292626,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 0.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 13086.924412926259,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 1.308692441292626e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 0.01308692441292626,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 3.95175126323085,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 0.654346220646313,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 8.62795201085113,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 13.08692441292626,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 0.009,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 13086.924412926259,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": true,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 1.308692441292626e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 0.01308692441292626,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.95175126323085,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 0.654346220646313,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.62795201085113,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 13.08692441292626,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 0.01,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.26902850232534153,
+        "larger_horizontal_amplitude_si": 13086.924412926259,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 0.01,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19849943512006915,
+        "larger_horizontal_amplitude_si": 1.2195713385026831e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19849943512006915,
+        "larger_horizontal_amplitude_si": 0.012195713385026832,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.906724597720331,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19849943512006915,
+        "larger_horizontal_amplitude_si": 0.6097856692513416,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.531159995195864,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19849943512006915,
+        "larger_horizontal_amplitude_si": 12.195713385026831,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 1.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.19849943512006915,
+        "larger_horizontal_amplitude_si": 12195.713385026831,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 1.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13858605031229065,
+        "larger_horizontal_amplitude_si": 1.1486485188813889e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13858605031229065,
+        "larger_horizontal_amplitude_si": 0.01148648518881389,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.8684751206715093,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13858605031229065,
+        "larger_horizontal_amplitude_si": 0.5743242594406944,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.448936629567106,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13858605031229065,
+        "larger_horizontal_amplitude_si": 11.486485188813889,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 50.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.13858605031229065,
+        "larger_horizontal_amplitude_si": 11486.48518881389,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 50.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 1e-10,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10673900311980898,
+        "larger_horizontal_amplitude_si": 1.1126438200139422e-10,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 1.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.01,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10673900311980898,
+        "larger_horizontal_amplitude_si": 0.011126438200139421,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 3.8481435552864167,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 0.5,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10673900311980898,
+        "larger_horizontal_amplitude_si": 0.5563219100069711,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 8.405230679487586,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": false
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10.0,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10673900311980898,
+        "larger_horizontal_amplitude_si": 11.126438200139422,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    },
+    {
+      "measure": "pgv",
+      "amplitude_si": 10000.0,
+      "mw": 8.0,
+      "rrup_km": 400.0,
+      "expected": {
+        "ln_larger_over_gmroti50": 0.10673900311980898,
+        "larger_horizontal_amplitude_si": 11126.43820013942,
+        "conversion_sigma_ln": 0.112105923493823,
+        "reference_distance_km": 400.0,
+        "distance_floor_applied": false,
+        "estimate": {
+          "value": 10.0,
+          "basis": "pgv",
+          "sigma": 0.63,
+          "conversion_model": "worden2012_california_pgv_to_mmi",
+          "clipped": true
+        },
+        "total_sigma_mmi": null
+      }
+    }
+  ]
+}

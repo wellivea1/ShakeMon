@@ -31,6 +31,7 @@ pub mod identity;
 pub mod journal;
 pub mod message;
 pub mod reducer;
+pub mod signed;
 pub mod site;
 pub mod store;
 pub mod time;

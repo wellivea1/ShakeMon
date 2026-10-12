@@ -69,6 +69,49 @@ mod tests {
     use super::Sha256Hex;
 
     #[test]
+    fn scientific_payload_floats_and_digest_survive_json_wire_round_trip() {
+        use sha2::{Digest, Sha256};
+        // Finite-window motion and distance values from the configured service
+        // regression. A one-ULP parse change invalidates an original-input hash.
+        let values = [
+            0.001_310_218_377_253_128_8_f64,
+            0.002_042_368_768_556_217_5,
+            10.764_182_738_772_34,
+            7.435_708_117_169_986,
+            0.022_684_069_069_293_39,
+            0.000_252_714_313_386_893_77,
+            11.275_546_930_910_737,
+            0.001_750_940_962_914_235_9,
+            15.528_973_664_561_489,
+            11.292_389_789_225_771,
+            20.978_341_876_711_678,
+            2.479_834_748_362_675_4e-5,
+            2.126_044_719_852_099_8e-5,
+            1.504_680_875_624_322_3e-5,
+        ];
+        let payload = serde_json::json!({ "motion_values_si": values });
+        let original = serde_json::to_vec(&payload).expect("finite payload");
+        let message = serde_json::json!({ "payload": payload });
+        let wire = serde_json::to_vec(&message).expect("wire encoding");
+        let received: serde_json::Value = serde_json::from_slice(&wire).expect("wire decoding");
+        let decoded = &received["payload"];
+        for (i, expected) in values.iter().enumerate() {
+            assert_eq!(
+                decoded["motion_values_si"][i]
+                    .as_f64()
+                    .expect("number")
+                    .to_bits(),
+                expected.to_bits(),
+                "motion value {i} changed in transit"
+            );
+        }
+        assert_eq!(
+            Sha256::digest(serde_json::to_vec(decoded).expect("payload")),
+            Sha256::digest(&original)
+        );
+    }
+
+    #[test]
     fn a_digest_travels_as_hexadecimal() {
         let text = "d13f80895da78600711da1d297fbca54481d5fc79610fa58028629009cf28fb4";
         let parsed = Sha256Hex::parse(text).expect("valid digest");

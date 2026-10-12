@@ -29,6 +29,16 @@ use crate::{
 /// Stable product identity frozen by ADR-0080 and EXP-0018.
 pub const QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY: &str =
     "eew-core/exp0018-qualified-count-detector-input/1";
+/// Count conditioning with explicit first-sample constant prehistory.
+pub const QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY: &str =
+    "eew-core/qualified-count-detector-input/2";
+/// Explicit development scope extending the qualified header set by +97 us.
+/// Numerical conditioning is unchanged; released v1/v2 scopes stay available.
+pub const QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY: &str =
+    "eew-core/qualified-count-detector-input/3";
+pub const QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97: &str =
+    "39495b9151adc561130a2db7c6fa867c038366b144ae1cfe3651e3ce8974d128";
+pub const QUALIFIED_COUNT_ANCHOR_IDENTITY: &str = "first_sample_constant_prehistory/1";
 /// Stable value domain. It is not a StationXML physical unit.
 pub const QUALIFIED_COUNT_VALUE_DOMAIN: &str = "digital_counts";
 /// Native sample rate required by the registered two-stream scope.
@@ -66,10 +76,37 @@ const QUALIFIED_FRAME_COUNTS: [u8; 6] = [1, 2, 3, 5, 6, 7];
 const MIN_QUALIFIED_RECORD_SAMPLES: usize = 4;
 const MAX_QUALIFIED_RECORD_SAMPLES: usize = 692;
 
-/// Caller-owned resource bounds around the frozen EXP-0018 representation.
+/// Versioned causal initialization; the registered zero-state path is retained.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualifiedCountInitialization {
+    ZeroState,
+    FirstSampleAnchor,
+}
+
+impl QualifiedCountInitialization {
+    #[must_use]
+    pub const fn is_zero_state(&self) -> bool {
+        matches!(self, Self::ZeroState)
+    }
+
+    #[must_use]
+    pub const fn pipeline_identity(self) -> &'static str {
+        match self {
+            Self::ZeroState => QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY,
+            Self::FirstSampleAnchor => QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY,
+        }
+    }
+}
+
+/// Caller-owned bounds and explicitly selected count conditioning.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct QualifiedCountDetectorInputConfig {
     passband: CausalPassbandConfig,
+    #[serde(skip_serializing_if = "QualifiedCountInitialization::is_zero_state")]
+    initialization: QualifiedCountInitialization,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    development_profile97: bool,
 }
 
 impl QualifiedCountDetectorInputConfig {
@@ -78,6 +115,8 @@ impl QualifiedCountDetectorInputConfig {
         max_samples_per_frame: usize,
     ) -> Result<Self, QualifiedCountDetectorInputError> {
         Ok(Self {
+            initialization: QualifiedCountInitialization::ZeroState,
+            development_profile97: false,
             passband: CausalPassbandConfig::new(
                 QUALIFIED_COUNT_HIGH_PASS_HZ,
                 QUALIFIED_COUNT_LOW_PASS_HZ,
@@ -86,6 +125,37 @@ impl QualifiedCountDetectorInputConfig {
                 max_samples_per_frame,
             )?,
         })
+    }
+
+    #[must_use]
+    pub const fn with_initialization(
+        mut self,
+        initialization: QualifiedCountInitialization,
+    ) -> Self {
+        self.initialization = initialization;
+        self
+    }
+
+    /// Selects only the independently checked +97 us development profile in
+    /// addition to the frozen six. Rate, units and secondary limits still apply.
+    #[must_use]
+    pub const fn with_development_profile97(mut self) -> Self {
+        self.development_profile97 = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn pipeline_identity(self) -> &'static str {
+        if self.development_profile97 {
+            QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+        } else {
+            self.initialization.pipeline_identity()
+        }
+    }
+
+    #[must_use]
+    pub const fn initialization(self) -> QualifiedCountInitialization {
+        self.initialization
     }
 
     #[must_use]
@@ -118,6 +188,7 @@ pub enum QualifiedCountResetReason {
     SampleRateChanged,
     TransportSessionChanged,
     EncodingChanged,
+    DecoderIdentityChanged,
     QualifiedProfileChanged,
     DeclaredUnitChanged,
     SensitivityChanged,
@@ -141,6 +212,7 @@ impl QualifiedCountResetReason {
             Self::SampleRateChanged => "sample_rate_changed",
             Self::TransportSessionChanged => "transport_session_changed",
             Self::EncodingChanged => "encoding_changed",
+            Self::DecoderIdentityChanged => "decoder_identity_changed",
             Self::QualifiedProfileChanged => "qualified_profile_changed",
             Self::DeclaredUnitChanged => "declared_unit_changed",
             Self::SensitivityChanged => "sensitivity_changed",
@@ -197,11 +269,22 @@ pub struct QualifiedCountSourceOwnership {
     pub sample_count: u32,
 }
 
-/// Exact metadata and gain lineage retained even though none is applied to the
-/// numerical count values.
+/// Exact first raw sample used as the constant-prehistory assumption.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct QualifiedCountFirstSampleAnchor {
+    pub identity: &'static str,
+    pub count: i32,
+    pub raw_record_sha256: String,
+    pub source_index: u32,
+    pub sample_time_unix_nanos: i64,
+}
+
+/// Metadata and gain lineage retained without physical scaling of the counts.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct QualifiedCountInputBasis {
     pub value_domain: &'static str,
+    /// Selected sample interpretation; raw/profile hashes alone do not identify it.
+    pub miniseed_parser_identity: &'static str,
     pub canonical_source: String,
     pub network: String,
     pub station: String,
@@ -223,6 +306,10 @@ pub struct QualifiedCountInputBasis {
     pub orientation_applied: bool,
     pub causal: bool,
     pub lookahead_samples: usize,
+    /// The first observed sample is an explicit constant-prehistory assumption,
+    /// not a measured pre-event mean. Absent in the released zero-state format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_sample_anchor: Option<QualifiedCountFirstSampleAnchor>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -366,6 +453,7 @@ struct StreamKey {
 #[derive(Clone, Debug, PartialEq)]
 struct StreamBasis {
     profile_id: String,
+    miniseed_parser_identity: &'static str,
     metadata_snapshot_sha256: ContentHash,
     metadata_epoch_sha256: ContentHash,
     response_sha256: ContentHash,
@@ -382,6 +470,7 @@ struct StreamState {
     filter: StreamFilterState,
     basis: StreamBasis,
     next_expected_utc: UtcTimestamp,
+    anchor: Option<QualifiedCountFirstSampleAnchor>,
 }
 
 #[derive(Clone, Debug)]
@@ -390,6 +479,7 @@ struct QualifiedSlice {
     basis: StreamBasis,
     public_basis: QualifiedCountInputBasis,
     input: Vec<f64>,
+    first_count: i32,
     input_hash: String,
     observed_profile_id: String,
     source_ownership: QualifiedCountSourceOwnership,
@@ -530,7 +620,7 @@ impl QualifiedCountDetectorInputAnalyzer {
     pub fn statistics(&self) -> QualifiedCountDetectorInputStatistics {
         QualifiedCountDetectorInputStatistics {
             schema_version: "eew.qualified-count-detector-input.statistics/1",
-            pipeline_identity: QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY,
+            pipeline_identity: self.config.pipeline_identity(),
             emitted_frames: self.counters.emitted_frames,
             available_frames: self.counters.available_frames,
             unavailable_frames: self.counters.unavailable_frames,
@@ -617,7 +707,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                 )?);
                 continue;
             }
-            let qualified = match qualify_slice(slice) {
+            let qualified = match qualify_slice(slice, self.config.development_profile97) {
                 Ok(qualified) => qualified,
                 Err(reason) => {
                     prepared.push(self.unavailable_slice(
@@ -663,8 +753,12 @@ impl QualifiedCountDetectorInputAnalyzer {
             }
             frames.push(QualifiedCountDetectorInputFrame {
                 summary: QualifiedCountDetectorInputFrameSummary {
-                    schema_version: "eew.qualified-count-detector-input-frame.summary/1",
-                    pipeline_identity: QUALIFIED_COUNT_DETECTOR_INPUT_IDENTITY,
+                    schema_version: if self.config.initialization.is_zero_state() {
+                        "eew.qualified-count-detector-input-frame.summary/1"
+                    } else {
+                        "eew.qualified-count-detector-input-frame.summary/2"
+                    },
+                    pipeline_identity: self.config.pipeline_identity(),
                     processing_started_at_utc: started.utc.utc(),
                     processing_started_at_monotonic: started.monotonic,
                     processing_completed_at_utc: completed.utc.utc(),
@@ -697,11 +791,15 @@ impl QualifiedCountDetectorInputAnalyzer {
                     lookahead_samples: QUALIFIED_COUNT_LOOKAHEAD_SAMPLES,
                     experimental: true,
                     warning_capability: false,
-                    qualification: concat!(
+                    qualification: if self.config.development_profile97 {
+                        "qualified digital-count development profile with +97 us header correction; experimental development only; no physical amplitude or warning qualification"
+                    } else if self.config.initialization.is_zero_state() { concat!(
                         "qualified unscaled digital-count causal passband for EXP-0018 ",
                         "engineering and DSP Gate-A evaluation only; no physical amplitude, ",
                         "detector selection, event, ground-motion, or warning claim",
-                    ),
+                    ) } else {
+                        "qualified digital-count causal passband with first-sample constant prehistory; experimental detector development only; no physical amplitude or warning qualification"
+                    },
                 },
                 design: prepared.design,
                 values: prepared.values,
@@ -712,7 +810,7 @@ impl QualifiedCountDetectorInputAnalyzer {
 
     fn process_qualified_slice(
         &mut self,
-        slice: QualifiedSlice,
+        mut slice: QualifiedSlice,
         health: &ChannelWaveformHealthSummary,
         mut reasons: Vec<QualifiedCountResetReason>,
     ) -> Result<PreparedFrame, QualifiedCountDetectorInputError> {
@@ -794,6 +892,17 @@ impl QualifiedCountDetectorInputAnalyzer {
                     filter: StreamFilterState::new(design),
                     basis: slice.basis.clone(),
                     next_expected_utc: slice.output_start_utc,
+                    anchor: if self.config.initialization.is_zero_state() {
+                        None
+                    } else {
+                        Some(QualifiedCountFirstSampleAnchor {
+                            identity: QUALIFIED_COUNT_ANCHOR_IDENTITY,
+                            count: slice.first_count,
+                            raw_record_sha256: slice.source_ownership.raw_record_sha256.clone(),
+                            source_index: slice.source_ownership.source_first_index,
+                            sample_time_unix_nanos: slice.output_start_utc.unix_nanos(),
+                        })
+                    },
                 },
             );
         }
@@ -806,6 +915,14 @@ impl QualifiedCountDetectorInputAnalyzer {
             return Err(QualifiedCountDetectorInputError::WindowSummaryMismatch);
         }
         let samples_before_frame = state.filter.processed_samples();
+        if let Some(anchor) = &state.anchor {
+            // Both operands are exact i32 values represented in f64; their
+            // difference is exact even at the opposite integer limits.
+            for value in &mut slice.input {
+                *value -= f64::from(anchor.count);
+            }
+        }
+        slice.public_basis.first_sample_anchor = state.anchor.clone();
         let values = state.filter.process(&slice.input)?;
         let samples_after_frame = state.filter.processed_samples();
         state.next_expected_utc = slice.output_end_exclusive_utc;
@@ -917,6 +1034,7 @@ impl QualifiedCountDetectorInputAnalyzer {
 
 fn qualify_slice(
     slice: &crate::ComponentSampleSlice,
+    development_profile97: bool,
 ) -> Result<QualifiedSlice, QualifiedCountUnavailableReason> {
     let record = slice.record();
     let admitted = record.admitted_miniseed();
@@ -927,7 +1045,9 @@ fn qualify_slice(
         return Err(QualifiedCountUnavailableReason::UnsupportedSampleRate);
     }
     let profile_id = admitted.normalized_header_profile_sha256().to_hex();
-    if !EXP0018_QUALIFIED_PROFILE_IDS.contains(&profile_id.as_str()) {
+    if !EXP0018_QUALIFIED_PROFILE_IDS.contains(&profile_id.as_str())
+        && !(development_profile97 && profile_id == QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97)
+    {
         return Err(QualifiedCountUnavailableReason::UnqualifiedHeaderProfile {
             observed_sha256: profile_id,
         });
@@ -961,6 +1081,9 @@ fn qualify_slice(
         .iter()
         .map(|value| f64::from(*value))
         .collect::<Vec<_>>();
+    let first_count = *source
+        .first()
+        .ok_or(QualifiedCountUnavailableReason::UnqualifiedSecondaryDomain)?;
     let epoch = record.metadata().epoch();
     let declared_input_unit = epoch
         .input_units()
@@ -995,6 +1118,7 @@ fn qualify_slice(
         .map_err(|_| QualifiedCountUnavailableReason::UnqualifiedSecondaryDomain)?;
     let basis = StreamBasis {
         profile_id: profile_id.clone(),
+        miniseed_parser_identity: admitted.parser_identity(),
         metadata_snapshot_sha256: record.metadata().snapshot().raw_sha256(),
         metadata_epoch_sha256: epoch.epoch_sha256(),
         response_sha256,
@@ -1008,6 +1132,7 @@ fn qualify_slice(
     let waveform_source = admitted.source();
     let public_basis = QualifiedCountInputBasis {
         value_domain: QUALIFIED_COUNT_VALUE_DOMAIN,
+        miniseed_parser_identity: admitted.parser_identity(),
         canonical_source: waveform_source.source().canonical().to_owned(),
         network: waveform_source.network().to_owned(),
         station: waveform_source.station().to_owned(),
@@ -1029,6 +1154,7 @@ fn qualify_slice(
         orientation_applied: false,
         causal: true,
         lookahead_samples: QUALIFIED_COUNT_LOOKAHEAD_SAMPLES,
+        first_sample_anchor: None,
     };
     Ok(QualifiedSlice {
         key: stream_key(record),
@@ -1038,6 +1164,7 @@ fn qualify_slice(
         source_ownership: ownership,
         input_hash: count_input_hash(source),
         input,
+        first_count,
         output_start_utc,
         output_end_exclusive_utc,
     })
@@ -1188,6 +1315,9 @@ fn basis_reset_reasons(
     current: &StreamBasis,
 ) -> Vec<QualifiedCountResetReason> {
     let mut reasons = Vec::new();
+    if previous.miniseed_parser_identity != current.miniseed_parser_identity {
+        reasons.push(QualifiedCountResetReason::DecoderIdentityChanged);
+    }
     if previous.profile_id != current.profile_id {
         reasons.push(QualifiedCountResetReason::QualifiedProfileChanged);
     }
@@ -1253,6 +1383,7 @@ fn reset_reason_order(reason: &QualifiedCountResetReason) -> u8 {
         QualifiedCountResetReason::IncompleteCoverage => 14,
         QualifiedCountResetReason::InputUnavailable => 15,
         QualifiedCountResetReason::ExplicitResetOrIntervalBoundary => 16,
+        QualifiedCountResetReason::DecoderIdentityChanged => 17,
     }
 }
 
@@ -1360,12 +1491,21 @@ mod tests {
         input_unit: &str,
         identity: &str,
     ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        snapshot_for_station(sensitivity, input_unit, identity, "DIF16")
+    }
+
+    fn snapshot_for_station(
+        sensitivity: f64,
+        input_unit: &str,
+        identity: &str,
+        station: &str,
+    ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
         let document = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
   <Source>qualified-count-test</Source><Created>2026-08-14T00:00:00Z</Created>
   <Network code="XF" startDate="2020-01-01T00:00:00Z">
-    <Station code="DIF16" startDate="2020-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2020-01-01T00:00:00Z">
       <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
       <Site><Name>Qualified count fixture</Name></Site>
       <Channel code="HHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
@@ -1399,14 +1539,36 @@ mod tests {
         metadata: &eew_ingest::AdmittedStationXmlSnapshot,
         sequence: u64,
     ) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
-        let admitted = admit_miniseed(bytes, MiniSeedLimits::default())?;
-        let subscription = "SEEDLINK:XF_DIF16:00HHZ.D";
+        normalized_record_with_decoder(
+            bytes,
+            metadata,
+            sequence,
+            eew_ingest::MiniSeedAdmissionProfile::CurrentV2,
+        )
+    }
+
+    fn normalized_record_with_decoder(
+        bytes: &[u8],
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        sequence: u64,
+        profile: eew_ingest::MiniSeedAdmissionProfile,
+    ) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
+        let admitted =
+            eew_ingest::admit_miniseed_with_profile(bytes, MiniSeedLimits::default(), profile)?;
+        let source = admitted.source();
+        let subscription = format!(
+            "SEEDLINK:{}_{}:{}{}.D",
+            source.network(),
+            source.station(),
+            source.location(),
+            source.channel()
+        );
         let raw_transport = RawRecordMetadata::new(
             RecordIdentity::new(
                 ProviderId::new("waveform-provider")?,
                 EndpointId::new("waveform-endpoint")?,
                 TransportSessionId::new("waveform-session")?,
-                SourceIdentity::new(subscription, subscription)?,
+                SourceIdentity::new(&subscription, &subscription)?,
                 RecordSequence::new(sequence)?,
             ),
             ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
@@ -1510,6 +1672,533 @@ mod tests {
             .collect()
     }
 
+    // The existing test encoder supplies real qualified records, so these
+    // relationships exercise admission, assembly, health and the count product.
+    fn authored_records(
+        station: &str,
+        samples: &[i32],
+        chunk_size: usize,
+    ) -> Result<Vec<Arc<crate::NormalizedWaveformRecord>>, Box<dyn Error>> {
+        authored_records_scoped(station, samples, chunk_size, false)
+    }
+
+    fn authored_records_scoped(
+        station: &str,
+        samples: &[i32],
+        chunk_size: usize,
+        development: bool,
+    ) -> Result<Vec<Arc<crate::NormalizedWaveformRecord>>, Box<dyn Error>> {
+        use miniseed_rs::{ByteOrder, EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+        let metadata = snapshot_for_station(2.0, "M/S", "anchor", station)?;
+        let mut records = Vec::new();
+        for (index, chunk) in samples.chunks(chunk_size).enumerate() {
+            let first = index * chunk_size;
+            let mut record = MseedRecord::new()
+                .with_nslc("XF", station, "00", "HHZ")
+                .with_start_time(NanoTime {
+                    year: 2026,
+                    day: 226,
+                    hour: 1,
+                    minute: 2,
+                    second: u8::try_from(3 + first / 100)?,
+                    nanosecond: u32::try_from(first % 100)? * 10_000_000,
+                })
+                .with_sample_rate(100.0)
+                .with_encoding(EncodingFormat::Steim2)
+                .with_samples(Samples::Int(chunk.to_vec()))
+                .with_record_length(512)
+                .with_clock_locked(true)
+                .with_timing_quality(100);
+            record.byte_order = ByteOrder::Big;
+            let mut bytes = encode(&record)?;
+            assert_eq!(bytes.len(), 512);
+            assert_eq!(&bytes[56..58], &1001_u16.to_be_bytes());
+            bytes[61] = if development { 97 } else { 93 };
+            bytes[62] = 70;
+            bytes[63] = u8::try_from(
+                bytes[64..]
+                    .chunks_exact(64)
+                    .filter(|frame| frame[..4] != [0; 4])
+                    .count(),
+            )?;
+            let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
+            assert_eq!(
+                admitted.normalized_header_profile_sha256().to_hex(),
+                if development {
+                    QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97
+                } else {
+                    EXP0018_QUALIFIED_PROFILE_6B91
+                }
+            );
+            assert!(
+                QUALIFIED_FRAME_COUNTS.contains(&bytes[63]),
+                "authored chunk {chunk_size}, record {index}, frames {}",
+                bytes[63]
+            );
+            let sequence = u64::try_from(index + 1)? + if station == "DIF16" { 0 } else { 10_000 };
+            records.push(normalized_record(&bytes, &metadata, sequence)?);
+        }
+        Ok(records)
+    }
+
+    fn anchored_config() -> Result<QualifiedCountDetectorInputConfig, Box<dyn Error>> {
+        Ok(QualifiedCountDetectorInputConfig::new(8, 1_024)?
+            .with_initialization(QualifiedCountInitialization::FirstSampleAnchor))
+    }
+
+    fn anchor_clock() -> Result<ManualClock, Box<dyn Error>> {
+        Ok(ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_786_672_800_000_000_000)?),
+            MonotonicTimestamp::from_nanos(1_000_000),
+        ))
+    }
+
+    fn anchored_windows(
+        windows: Vec<AssembledComponentWindow>,
+    ) -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
+        anchored_windows_scoped(windows, anchored_config()?)
+    }
+
+    fn anchored_windows_scoped(
+        windows: Vec<AssembledComponentWindow>,
+        config: QualifiedCountDetectorInputConfig,
+    ) -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
+        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
+        let clock = anchor_clock()?;
+        let mut result = Vec::new();
+        for window in windows {
+            let assessed = health.assess_window(&window)?;
+            result.extend(analyzer.process_window(&window, &assessed, &clock)?);
+        }
+        Ok(result)
+    }
+
+    fn anchored_trace(
+        frames: &[QualifiedCountDetectorInputFrame],
+    ) -> BTreeMap<String, Vec<(i64, u64, bool)>> {
+        anchored_trace_scoped(frames, QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY)
+    }
+
+    fn anchored_trace_scoped(
+        frames: &[QualifiedCountDetectorInputFrame],
+        pipeline_identity: &str,
+    ) -> BTreeMap<String, Vec<(i64, u64, bool)>> {
+        let mut traces = BTreeMap::<String, Vec<(i64, u64, bool)>>::new();
+        for frame in frames {
+            let summary = frame.summary();
+            assert_eq!(summary.pipeline_identity, pipeline_identity);
+            assert_eq!(
+                summary.schema_version,
+                "eew.qualified-count-detector-input-frame.summary/2"
+            );
+            let basis = summary.basis.as_ref().expect("available basis");
+            let anchor = basis
+                .first_sample_anchor
+                .as_ref()
+                .expect("anchor provenance");
+            assert!(anchor.sample_time_unix_nanos <= summary.output_start_utc.unix_nanos());
+            let validity = summary.validity.expect("available validity");
+            let trace = traces.entry(basis.canonical_source.clone()).or_default();
+            for (index, value) in frame.values().expect("available values").iter().enumerate() {
+                trace.push((
+                    summary.output_start_utc.unix_nanos()
+                        + i64::try_from(index).expect("small index") * 10_000_000,
+                    value.to_bits(),
+                    validity
+                        .valid_from_sample_index
+                        .is_some_and(|first| index >= first),
+                ));
+            }
+        }
+        traces
+    }
+
+    fn onset_samples() -> Vec<i32> {
+        (0..1680)
+            .map(|index| {
+                if (500..900).contains(&index) {
+                    (index - 500) % 30 - 15
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anchored_constant_offsets_are_zero_with_original_ownership() -> Result<(), Box<dyn Error>> {
+        for offset in [0, -5_000, i32::MIN, i32::MAX] {
+            let records = authored_records("DIF16", &vec![offset; 1680], 560)?;
+            let frames = anchored_windows(assembled(&records)?)?;
+            let trace = anchored_trace(&frames);
+            assert_eq!(trace.values().map(Vec::len).sum::<usize>(), 1680);
+            assert!(
+                trace
+                    .values()
+                    .flatten()
+                    .all(|(_, bits, _)| f64::from_bits(*bits) == 0.0)
+            );
+            assert_eq!(
+                trace
+                    .values()
+                    .flatten()
+                    .filter(|(_, _, valid)| *valid)
+                    .count(),
+                1530
+            );
+            for frame in &frames {
+                let summary = frame.summary();
+                let anchor = summary
+                    .basis
+                    .as_ref()
+                    .ok_or("basis")?
+                    .first_sample_anchor
+                    .as_ref()
+                    .ok_or("anchor")?;
+                assert_eq!(anchor.count, offset);
+                assert_eq!(
+                    anchor.raw_record_sha256,
+                    records[0].admitted_miniseed().raw_sha256().to_hex()
+                );
+                assert!(
+                    summary.original_record_retained && summary.input_count_bits_sha256.is_some()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_onsets_keep_offset_packetization_and_prefix_invariants()
+    -> Result<(), Box<dyn Error>> {
+        let samples = onset_samples();
+        let baseline = anchored_trace(&anchored_windows(assembled(&authored_records(
+            "DIF16", &samples, 560,
+        )?)?)?);
+        assert!(
+            baseline
+                .values()
+                .flatten()
+                .any(|(_, value, valid)| *valid && f64::from_bits(*value).abs() > 1.0)
+        );
+        for offset in [0, -5_000, i32::MIN + 32, i32::MAX - 32] {
+            let shifted = samples
+                .iter()
+                .map(|value| value.checked_add(offset).ok_or("offset overflow"))
+                .collect::<Result<Vec<_>, _>>()?;
+            for chunk in [70, 140, 560] {
+                let frames =
+                    anchored_windows(assembled(&authored_records("DIF16", &shifted, chunk)?)?)?;
+                assert_eq!(anchored_trace(&frames), baseline);
+            }
+        }
+        let prefix = anchored_trace(&anchored_windows(assembled(&authored_records(
+            "DIF16",
+            &samples[..1120],
+            560,
+        )?)?)?);
+        for (source, values) in prefix {
+            assert_eq!(values, baseline[&source][..values.len()]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_station_interleaving_and_replay_do_not_share_state() -> Result<(), Box<dyn Error>> {
+        let samples = onset_samples();
+        let first = authored_records("DIF16", &samples, 140)?;
+        let second_samples = samples
+            .iter()
+            .map(|value| 100_000 - value * 2)
+            .collect::<Vec<_>>();
+        let second = authored_records("DIF17", &second_samples, 140)?;
+        let mut expected = anchored_trace(&anchored_windows(assembled(&first)?)?);
+        expected.extend(anchored_trace(&anchored_windows(assembled(&second)?)?));
+        assert_eq!(expected.len(), 2);
+        let interleaved = first
+            .iter()
+            .zip(&second)
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .collect::<Vec<_>>();
+        for station_first in [false, true] {
+            let mut windows = assembled(&interleaved)?;
+            if station_first {
+                windows.sort_by_key(|window| {
+                    (
+                        window.channels()[0].canonical_source().to_owned(),
+                        window.summary().record_start_utc.unix_nanos(),
+                    )
+                });
+            }
+            let actual = anchored_trace(&anchored_windows(windows)?);
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            anchored_trace(&anchored_windows(assembled(&first)?)?),
+            anchored_trace(&anchored_windows(assembled(&first)?)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn development_profile97_packetization_prefix_and_station_order_invariants()
+    -> Result<(), Box<dyn Error>> {
+        let samples = onset_samples();
+        let config = anchored_config()?.with_development_profile97();
+        let collect =
+            |records: &[Arc<crate::NormalizedWaveformRecord>]| -> Result<_, Box<dyn Error>> {
+                Ok(anchored_trace_scoped(
+                    &anchored_windows_scoped(assembled(records)?, config)?,
+                    config.pipeline_identity(),
+                ))
+            };
+        let baseline = collect(&authored_records_scoped("DIF16", &samples, 560, true)?)?;
+        assert!(
+            baseline
+                .values()
+                .flatten()
+                .any(|(_, bits, valid)| *valid && f64::from_bits(*bits).abs() > 1.0)
+        );
+        for chunk in [70, 140, 560] {
+            for offset in [0, -5_000, i32::MIN + 32, i32::MAX - 32] {
+                let shifted = samples
+                    .iter()
+                    .map(|value| value.checked_add(offset).ok_or("offset overflow"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(
+                    collect(&authored_records_scoped("DIF16", &shifted, chunk, true)?)?,
+                    baseline
+                );
+            }
+        }
+        let prefix = collect(&authored_records_scoped(
+            "DIF16",
+            &samples[..1120],
+            560,
+            true,
+        )?)?;
+        for (source, values) in prefix {
+            assert_eq!(values, baseline[&source][..values.len()]);
+        }
+        let first = authored_records_scoped("DIF16", &samples, 140, true)?;
+        let second_samples = samples
+            .iter()
+            .map(|value| 100_000 - value * 2)
+            .collect::<Vec<_>>();
+        let second = authored_records_scoped("DIF17", &second_samples, 140, true)?;
+        let mut expected = collect(&first)?;
+        expected.extend(collect(&second)?);
+        let interleaved = first
+            .iter()
+            .zip(&second)
+            .flat_map(|(a, b)| [a.clone(), b.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(collect(&interleaved)?, expected);
+        let mut windows = assembled(&interleaved)?;
+        windows.sort_by_key(|window| {
+            (
+                window.channels()[0].canonical_source().to_owned(),
+                window.summary().record_start_utc.unix_nanos(),
+            )
+        });
+        assert_eq!(
+            anchored_trace_scoped(
+                &anchored_windows_scoped(windows, config)?,
+                config.pipeline_identity()
+            ),
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_gap_profile_and_metadata_boundaries_replace_the_anchor()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot(2.0, "M/S", "anchor-reset")?;
+        let changed = snapshot(4.0, "M/S**2", "anchor-reset-changed")?;
+        let first = normalized_record(&shifted_record(0, 1)?, &metadata, 1)?;
+        let cases = [
+            (
+                normalized_record(&shifted_record(700, 2)?, &metadata, 2)?,
+                "gap",
+            ),
+            (
+                normalized_record(&shifted_bytes(PROFILE_8E93, 692, 2)?, &metadata, 2)?,
+                "qualified_profile_changed",
+            ),
+            (
+                normalized_record(&shifted_record(692, 2)?, &changed, 2)?,
+                "sensitivity_changed",
+            ),
+        ];
+        for (second, expected_reason) in cases {
+            let frames = anchored_windows(assembled(&[first.clone(), second])?)?;
+            let reset = frames
+                .iter()
+                .find(|frame| match &frame.summary().continuity {
+                    QualifiedCountContinuity::Reset { reasons } => {
+                        frame.values().is_some()
+                            && reasons
+                                .iter()
+                                .any(|reason| reason.as_str() == expected_reason)
+                    }
+                    _ => false,
+                })
+                .ok_or("expected anchored reset missing")?;
+            let summary = reset.summary();
+            let anchor = summary
+                .basis
+                .as_ref()
+                .ok_or("basis")?
+                .first_sample_anchor
+                .as_ref()
+                .ok_or("anchor")?;
+            assert_eq!(
+                anchor.raw_record_sha256,
+                summary.source_ownership.raw_record_sha256
+            );
+            assert_eq!(
+                anchor.source_index,
+                summary.source_ownership.source_first_index
+            );
+            assert_eq!(
+                anchor.sample_time_unix_nanos,
+                summary.output_start_utc.unix_nanos()
+            );
+            assert_eq!(summary.validity.ok_or("validity")?.samples_before_frame, 0);
+            assert_eq!(reset.values().ok_or("values")?[0], 0.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_explicit_and_cold_restart_agree_and_late_failure_is_atomic()
+    -> Result<(), Box<dyn Error>> {
+        for development in [false, true] {
+            check_anchored_restart_atomicity(development)?;
+        }
+        Ok(())
+    }
+
+    fn check_anchored_restart_atomicity(development: bool) -> Result<(), Box<dyn Error>> {
+        let config = if development {
+            anchored_config()?.with_development_profile97()
+        } else {
+            anchored_config()?
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct FailsAtCompletion {
+            calls: AtomicUsize,
+            reading: crate::ClockReading,
+        }
+        impl Clock for FailsAtCompletion {
+            fn now(&self) -> Result<crate::ClockReading, ClockError> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(self.reading)
+                } else {
+                    Err(ClockError::Poisoned)
+                }
+            }
+        }
+        let windows = assembled(&authored_records_scoped(
+            "DIF16",
+            &onset_samples(),
+            560,
+            development,
+        )?)?;
+        assert!(windows.len() > 4);
+        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let assessed = windows
+            .iter()
+            .map(|window| health.assess_window(window))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
+        let clock = anchor_clock()?;
+        for index in 0..2 {
+            analyzer.process_window(&windows[index], &assessed[index], &clock)?;
+        }
+        assert_eq!(
+            analyzer.reset_sources(&BTreeSet::from(["FDSN:XF_DIF16_00_H_H_Z".to_owned()]))?,
+            1
+        );
+        let explicit = analyzer.process_window(&windows[2], &assessed[2], &clock)?;
+        let mut cold = QualifiedCountDetectorInputAnalyzer::new(config);
+        let restarted = cold.process_window(&windows[2], &assessed[2], &clock)?;
+        assert_eq!(
+            anchored_trace_scoped(&explicit, config.pipeline_identity()),
+            anchored_trace_scoped(&restarted, config.pipeline_identity())
+        );
+        assert!(matches!(
+            explicit[0].summary().continuity,
+            QualifiedCountContinuity::Reset { .. }
+        ));
+        assert!(matches!(
+            restarted[0].summary().continuity,
+            QualifiedCountContinuity::FirstObserved
+        ));
+        assert_eq!(explicit[0].values().ok_or("values")?[0], 0.0);
+        analyzer.reset()?;
+        let mut expected = analyzer.clone();
+        let prior = analyzer.statistics();
+        let failed_clock = FailsAtCompletion {
+            calls: AtomicUsize::new(0),
+            reading: clock.now()?,
+        };
+        assert!(matches!(
+            analyzer.process_window(&windows[3], &assessed[3], &failed_clock),
+            Err(QualifiedCountDetectorInputError::Clock(
+                ClockError::Poisoned
+            ))
+        ));
+        assert_eq!(analyzer.statistics(), prior);
+        assert_eq!(
+            analyzer.process_window(&windows[3], &assessed[3], &clock)?,
+            expected.process_window(&windows[3], &assessed[3], &clock)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_unavailable_input_clears_the_prior_anchor() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot(2.0, "M/S", "anchor-unavailable")?;
+        let first = normalized_record(&shifted_record(0, 1)?, &metadata, 1)?;
+        let mut unsupported = shifted_record(692, 2)?;
+        unsupported[62] = 69;
+        let unsupported = normalized_record(&unsupported, &metadata, 2)?;
+        let last = normalized_record(&shifted_record(1384, 3)?, &metadata, 3)?;
+        let expected_raw = last.admitted_miniseed().raw_sha256().to_hex();
+        let frames = anchored_windows(assembled(&[first, unsupported, last])?)?;
+        assert!(frames.iter().any(|frame| matches!(
+            frame.summary().availability,
+            QualifiedCountAvailability::Unavailable { .. }
+        ) && frame.summary().basis.is_none()
+            && frame.values().is_none()));
+        let recovered = frames
+            .iter()
+            .find(|frame| {
+                frame.summary().source_ownership.raw_record_sha256 == expected_raw
+                    && frame.values().is_some()
+            })
+            .ok_or("no recovery")?;
+        let summary = recovered.summary();
+        let anchor = summary
+            .basis
+            .as_ref()
+            .ok_or("basis")?
+            .first_sample_anchor
+            .as_ref()
+            .ok_or("anchor")?;
+        assert_eq!(anchor.raw_record_sha256, expected_raw);
+        assert_eq!(
+            anchor.sample_time_unix_nanos,
+            summary.output_start_utc.unix_nanos()
+        );
+        assert_eq!(summary.validity.ok_or("validity")?.samples_before_frame, 0);
+        assert_eq!(recovered.values().ok_or("values")?[0], 0.0);
+        Ok(())
+    }
+
     #[test]
     fn exact_integer_counts_ignore_sensitivity_and_use_the_shared_causal_filter()
     -> Result<(), Box<dyn Error>> {
@@ -1588,6 +2277,76 @@ mod tests {
         assert!(!first.summary().orientation_applied);
         assert!(!first.summary().resampled);
         assert!(!first.summary().warning_capability);
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_transition_restarts_conditioning_and_exposes_selected_identity()
+    -> Result<(), Box<dyn Error>> {
+        use eew_ingest::MiniSeedAdmissionProfile::{CurrentV2, LegacyV1};
+        let metadata = snapshot(2.0, "M/S", "decoder-transition")?;
+        for initialization in [
+            QualifiedCountInitialization::ZeroState,
+            QualifiedCountInitialization::FirstSampleAnchor,
+        ] {
+            for (old, new) in [(LegacyV1, CurrentV2), (CurrentV2, LegacyV1)] {
+                let first =
+                    normalized_record_with_decoder(&shifted_record(0, 1)?, &metadata, 1, old)?;
+                let second =
+                    normalized_record_with_decoder(&shifted_record(692, 2)?, &metadata, 2, new)?;
+                // The unchanged raw record/profile identity cannot distinguish decoders.
+                let alternate =
+                    normalized_record_with_decoder(&shifted_record(692, 2)?, &metadata, 2, old)?;
+                assert_eq!(
+                    second.admitted_miniseed().raw_sha256(),
+                    alternate.admitted_miniseed().raw_sha256()
+                );
+                assert_eq!(
+                    second
+                        .admitted_miniseed()
+                        .normalized_header_profile_sha256(),
+                    alternate
+                        .admitted_miniseed()
+                        .normalized_header_profile_sha256()
+                );
+                let windows = assembled(&[first, second])?;
+                let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+                let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(
+                    QualifiedCountDetectorInputConfig::new(8, 1_024)?
+                        .with_initialization(initialization),
+                );
+                let clock = anchor_clock()?;
+                let mut saw_reset = false;
+                for window in &windows {
+                    let assessed = health.assess_window(window)?;
+                    let frames = analyzer.process_window(window, &assessed, &clock)?;
+                    for frame in frames {
+                        let summary = frame.summary();
+                        let basis = summary.basis.as_ref().ok_or("basis unavailable")?;
+                        if let QualifiedCountContinuity::Reset { reasons } = &summary.continuity
+                            && reasons.contains(&QualifiedCountResetReason::DecoderIdentityChanged)
+                        {
+                            saw_reset = true;
+                            assert_eq!(basis.miniseed_parser_identity, new.parser_identity());
+                            assert_eq!(summary.validity.ok_or("validity")?.samples_before_frame, 0);
+                            if initialization == QualifiedCountInitialization::FirstSampleAnchor {
+                                assert_eq!(frame.values().ok_or("values")?[0], 0.0);
+                                let anchor = basis.first_sample_anchor.as_ref().ok_or("anchor")?;
+                                assert_eq!(
+                                    anchor.raw_record_sha256,
+                                    summary.source_ownership.raw_record_sha256
+                                );
+                                assert_eq!(
+                                    anchor.source_index,
+                                    summary.source_ownership.source_first_index
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(saw_reset, "decoder transition was not reported");
+            }
+        }
         Ok(())
     }
 
@@ -1777,6 +2536,63 @@ mod tests {
         assert_eq!(after.state_resets, before.state_resets);
         assert_eq!(after.tracked_streams, before.tracked_streams);
         assert_eq!(after.overload_rejections, before.overload_rejections + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn development_profile97_is_explicit_and_preserves_unavailable_defaults()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot(2.0, "M/S", "development97")?;
+        let mut raw = PROFILE_6B91.to_vec();
+        raw[61] = 97;
+        let record = normalized_record(&raw, &metadata, 77)?;
+        let defaults = frames(std::slice::from_ref(&record))?;
+        assert!(!defaults.is_empty());
+        assert!(defaults.iter().all(|frame| frame.values().is_none()));
+        let config = anchored_config()?.with_development_profile97();
+        assert_eq!(
+            config.pipeline_identity(),
+            QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+        );
+        assert!(!serde_json::to_string(&anchored_config()?)?.contains("development_profile97"));
+        assert!(serde_json::to_string(&config)?.contains("development_profile97"));
+        let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
+        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut count = 0;
+        for window in assembled(&[record])? {
+            let assessed = health.assess_window(&window)?;
+            for frame in analyzer.process_window(&window, &assessed, &anchor_clock()?)? {
+                assert!(frame.values().is_some());
+                assert_eq!(
+                    frame.summary().pipeline_identity,
+                    QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+                );
+                assert_eq!(
+                    frame.summary().observed_profile_id,
+                    QUALIFIED_COUNT_DEVELOPMENT_PROFILE_97
+                );
+                assert!(
+                    frame
+                        .summary()
+                        .basis
+                        .as_ref()
+                        .is_some_and(|basis| basis.first_sample_anchor.is_some())
+                );
+                count += frame.summary().input_sample_count;
+            }
+        }
+        assert_eq!(count, 692);
+        raw[61] = 98;
+        let unqualified = normalized_record(&raw, &metadata, 78)?;
+        for window in assembled(&[unqualified])? {
+            let assessed = health.assess_window(&window)?;
+            assert!(
+                analyzer
+                    .process_window(&window, &assessed, &anchor_clock()?)?
+                    .iter()
+                    .all(|frame| frame.values().is_none())
+            );
+        }
         Ok(())
     }
 

@@ -180,11 +180,102 @@
 //!   <run-configuration-json> <run-configuration-sha256> \
 //!   <profile-preflight-json> <profile-preflight-sha256> \
 //!   <exp0018-registration-sha256>
+//! EEW_GATE_A_EXP0018_PRODUCTION_DIRECTORY=/absolute/new/production \
+//!   event-rich-exp0018-qualified-count-domain-export \
+//!   <private-object-root> <private-acquisition-receipt> \
+//!   <run-configuration-json> <run-configuration-sha256> \
+//!   <profile-preflight-json> <profile-preflight-sha256> \
+//!   <value-free-plan-json> <value-free-plan-sha256> \
+//!   <exp0018-registration-sha256>
 //! ```
 //!
-//! These artifacts contain only exact header identities, topology commitments,
-//! declared metadata provenance, and count-domain claim limits. They decode no
-//! waveform sample and authorize no private execution by themselves.
+//! The preflight and plan contain only header identities, topology commitments,
+//! metadata provenance, and count-domain claim limits; they decode no samples.
+//! The production export performs the full decode and keeps admitted integers
+//! separate from filtered candidate values for the independent reference.
+//! The commands do not authorize private execution by themselves.
+//!
+//! Ordinary development uses a distinct command and artifact identity, with
+//! the same qualified production path and an explicit development request:
+//!
+//! ```text
+//! event-rich-qualified-count-development-export <object-root> <receipt-json> \
+//!   <configuration-json> <configuration-sha256> \
+//!   <development-request-json> <development-request-sha256> <new-output-directory> \
+//!   [first_sample_anchor|zero_state]
+//!
+//! `event-rich-qualified-count-candidate-development` takes the same arguments,
+//! requires first_sample_anchor, and records the two unselected Rust methods
+//! with frame health, timing, ownership and exclusions. It selects no baseline.
+//! ```
+//!
+//! It validates declared stations/channels/days before samples, does not contact
+//! a provider, and does not constitute a registered EXP-0018 execution.
+//! Development defaults to the versioned first-sample anchor; zero_state retains
+//! the previous development baseline without changing its frozen experiment.
+//!
+//! The separate physical development exporter retains admitted bits, scalar
+//! values, exact corrected/resampled/canonical series, metadata, slice owners,
+//! validity and unavailable states through the picker-consumed production path:
+//!
+//! ```text
+//! event-rich-physical-detector-input-development-export <object-root> <receipt-json> \
+//!   <physical-configuration-json> <configuration-sha256> \
+//!   <development-request-json> <development-request-sha256> <new-absolute-result-json> [declared-run-id]
+//! ```
+//!
+//! Its distinct configuration uses schema
+//! `eew.physical-detector-input-development-run-configuration/1`, runner
+//! `eew-core/physical-detector-input-development/1` and result
+//! `eew.physical-detector-input-development-production/1`. It reuses the bounded
+//! native 100 Hz/target 50 Hz three-component configuration fields, ordinary
+//! development request/receipt checks and coverage-watermark production replay.
+//! It permits at most two intervals, 16,384 frames, 32,768 records, 16,384 samples
+//! per record and 128 MiB. Output is atomic, outside Git and no-clobber. It
+//! authorizes no registered trial, physical/vector Gate A, tuning or selection.
+//! `event-rich-physical-station-input-development-check` accepts the same bounded
+//! arguments and wraps that exact export with a real StationProcessor input-mask
+//! check. Its engineering probe hashes consumed values and emits no candidates
+//! or picks; it does not select or evaluate a detector on natural data.
+//! `event-rich-physical-station-products-development` takes the same arguments
+//! as the physical export. `event-rich-physical-station-diagnostics-development`
+//! also takes these arguments and returns a /2 wrapper with opt-in actual
+//! detector state ranges, noise updates, typed pick rejections, refinement waits
+//! and pending candidates discarded by resets. Ranges are half-open original
+//! canonical array indices. Numeric rejection fields retain exact f64 bits,
+//! including nonfinite values. These are observed algorithm states, with no
+//! selected/calibrated readiness, phase truth or latency claim. The original
+//! /1 products mode remains available with its unchanged output contract.
+//!
+//! Both products modes require explicit configuration /5 and feed all admitted physical frames to
+//! independent StationProcessor owners with fixed unselected recursive STA/LTA
+//! and Baer-Kradolfer configurations. Complete products, parent-frame references,
+//! cumulative/per-frame statistics, resets and precision receipts are retained.
+//! Whole-record padding is marked separately from the requested interval.
+//! In the /1 products mode, individual declined-pick reasons and method noise/warmup ranges are unavailable;
+//! no labels or readiness denominators are inferred. Any scientific error refuses
+//! the complete output. Synthetic processing clocks establish no warning latency.
+//! Existing value exports and input probes retain their earlier formats/behavior.
+
+//! Configuration/runner/result generation /2 explicitly selects the versioned
+//! CompleteAnchorV4 corrector, which admits positive sub-Nyquist sensitivity
+//! anchors outside the target band and a bounded two-zero/five-pole family.
+//! Generation /1 retains LegacyV3 and its prior bytes/refusals. Both generations
+//! retain the same target, limits, clocks and scientific qualification boundary.
+//! Generation /3 retains the /2 numerical path and stores one full processing
+//! summary per frame with shared corrected/resampled bases. The offline
+//! eew_reference.physical_development reader reconstructs the /2 frame structure
+//! without changing any values, clocks, validity, unavailable states or lineage.
+//! Generation /4 retains /3 values and uses admitted semantic continuity for
+//! readiness segments, including precision-bounded reported phase changes.
+//! Older generations retain their exact reported-time segmentation. The edge
+//! guard and sample floor are unchanged; this does not qualify the full path.
+//! Generation /5 explicitly selects CompensatedAnchorV5 and equalizer /3,
+//! which compensate normal-system sums. Generations /1–/4 retain their prior
+//! arithmetic. The target, candidate registry and acceptance limits stay fixed.
+//! The optional final run ID selects one of the configuration's declared
+//! isolated or combined station orders. Omission preserves the original ordinal
+//! run and released output layout; undeclared IDs fail before payload admission.
 
 #[path = "gate_a_coverage/event_rich.rs"]
 mod event_rich;
@@ -341,11 +432,20 @@ struct FrameMetric {
     eligibility: ComponentEligibility,
     first_observed: bool,
     reset: bool,
+    sequence_continuous: bool,
+    timing_quantum_nanos: u64,
+    input_sample_period_nanos: u64,
     output_start_nanos: Option<i64>,
     output_sample_count: u64,
     valid_from_output_sample_index: Option<u64>,
     valid_sample_count: u64,
     output_sample_period_nanos: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateSegmentProfile {
+    ExactReportedTimeV1,
+    AdmittedPrecisionContinuityV2,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -464,6 +564,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("event-rich-exp0018-qualified-count-domain-plan") => {
             event_rich::export_exp0018_value_free_plan(std::env::args().skip(2))
+        }
+        Some("event-rich-exp0018-qualified-count-domain-export") => {
+            event_rich::export_exp0018_qualified_count_values(std::env::args().skip(2))
+        }
+        Some("event-rich-qualified-count-development-export") => {
+            event_rich::export_qualified_count_development(std::env::args().skip(2))
+        }
+        Some("event-rich-qualified-count-candidate-development") => {
+            event_rich::export_qualified_count_candidate_development(std::env::args().skip(2))
+        }
+        Some("event-rich-physical-detector-input-development-export") => {
+            event_rich::export_physical_development(std::env::args().skip(2))
+        }
+        Some("event-rich-physical-station-products-development") => {
+            event_rich::export_physical_station_products(std::env::args().skip(2))
+        }
+        Some("event-rich-physical-station-diagnostics-development") => {
+            event_rich::export_physical_station_diagnostics(std::env::args().skip(2))
+        }
+        Some("event-rich-physical-station-input-development-check") => {
+            event_rich::check_physical_station_input(std::env::args().skip(2))
         }
         _ => run_legacy(),
     }
@@ -852,6 +973,20 @@ fn summarize_stations_within(
     sample_floor: u64,
     interval: Option<(i64, i64)>,
 ) -> Result<BTreeMap<String, StationStageOneSummary>, Box<dyn Error>> {
+    summarize_stations_within_profile(
+        execution,
+        sample_floor,
+        interval,
+        CandidateSegmentProfile::ExactReportedTimeV1,
+    )
+}
+
+fn summarize_stations_within_profile(
+    execution: &CoverageWatermarkReplayResult,
+    sample_floor: u64,
+    interval: Option<(i64, i64)>,
+    profile: CandidateSegmentProfile,
+) -> Result<BTreeMap<String, StationStageOneSummary>, Box<dyn Error>> {
     let mut frames: BTreeMap<String, Vec<FrameMetric>> = BTreeMap::new();
     for frame in execution.frames() {
         frames
@@ -894,7 +1029,11 @@ fn summarize_stations_within(
             .into());
         }
 
-        let candidate_samples = summarize_candidate_samples(&group_frames)?;
+        let candidate_samples = if profile == CandidateSegmentProfile::ExactReportedTimeV1 {
+            summarize_candidate_samples(&group_frames)?
+        } else {
+            summarize_candidate_samples_with_profile(&group_frames, profile)?
+        };
         let startup_frames = u64::try_from(
             group_frames
                 .iter()
@@ -1161,6 +1300,13 @@ fn frame_metric(frame: &DetectorInputFrame) -> Result<FrameMetric, Box<dyn Error
         eligibility: component.eligibility,
         first_observed,
         reset,
+        sequence_continuous: orientation.input_components.len() == 3
+            && orientation
+                .input_components
+                .iter()
+                .all(|input| matches!(input.continuity, ResamplingContinuity::Continuous)),
+        timing_quantum_nanos: basis.timing_quantum_nanos,
+        input_sample_period_nanos: basis.sample_period_nanos,
         output_start_nanos,
         output_sample_count,
         valid_from_output_sample_index: valid_from,
@@ -1171,6 +1317,63 @@ fn frame_metric(frame: &DetectorInputFrame) -> Result<FrameMetric, Box<dyn Error
 
 fn summarize_candidate_samples(
     frames: &[FrameMetric],
+) -> Result<CandidateSampleSummary, Box<dyn Error>> {
+    summarize_candidate_samples_with_profile(frames, CandidateSegmentProfile::ExactReportedTimeV1)
+}
+
+fn frames_share_candidate_segment(
+    previous: &FrameMetric,
+    current: &FrameMetric,
+    profile: CandidateSegmentProfile,
+) -> bool {
+    if previous.window_index.checked_add(1) != Some(current.window_index) || current.reset {
+        return false;
+    }
+    if profile == CandidateSegmentProfile::ExactReportedTimeV1 {
+        return previous.window_end_nanos == current.window_start_nanos;
+    }
+    // ADR-0036/0039 retain reported phase jitter while continuing the admitted
+    // semantic sequence. Neither UTC equality alone nor a timestamp allowance
+    // can override missing upstream continuity, a reset or sample ambiguity.
+    if !current.sequence_continuous
+        || current.first_observed
+        || previous.input_sample_period_nanos != current.input_sample_period_nanos
+        || current.input_sample_period_nanos == 0
+        || previous.output_sample_period_nanos != current.output_sample_period_nanos
+        || previous.timing_quantum_nanos == 0
+        || current.timing_quantum_nanos == 0
+        || previous
+            .window_end_nanos
+            .checked_sub(previous.window_start_nanos)
+            != Some(1_000_000_000)
+        || current
+            .window_end_nanos
+            .checked_sub(current.window_start_nanos)
+            != Some(1_000_000_000)
+    {
+        return false;
+    }
+    let Some(residual) = current
+        .window_start_nanos
+        .checked_sub(previous.window_end_nanos)
+        .and_then(i64::checked_abs)
+        .and_then(|value| u64::try_from(value).ok())
+    else {
+        return false;
+    };
+    let Some(permitted) = previous
+        .timing_quantum_nanos
+        .checked_add(current.timing_quantum_nanos)
+        .and_then(|value| value.checked_add(1))
+    else {
+        return false;
+    };
+    residual <= permitted && residual < current.input_sample_period_nanos / 2
+}
+
+fn summarize_candidate_samples_with_profile(
+    frames: &[FrameMetric],
+    profile: CandidateSegmentProfile,
 ) -> Result<CandidateSampleSummary, Box<dyn Error>> {
     if frames.is_empty() {
         return Ok(CandidateSampleSummary::default());
@@ -1190,11 +1393,7 @@ fn summarize_candidate_samples(
     for index in 1..ordered.len() {
         let previous = &ordered[index - 1];
         let current = &ordered[index];
-        let expected_index = previous.window_index.checked_add(1);
-        if expected_index != Some(current.window_index)
-            || previous.window_end_nanos != current.window_start_nanos
-            || current.reset
-        {
+        if !frames_share_candidate_segment(previous, current, profile) {
             segments.push(&ordered[first..index]);
             first = index;
         }
@@ -1527,6 +1726,9 @@ mod tests {
             eligibility,
             first_observed: index == 0,
             reset: false,
+            sequence_continuous: index != 0,
+            timing_quantum_nanos: 1_000,
+            input_sample_period_nanos: 10_000_000,
             output_start_nanos: Some(index * SECOND),
             output_sample_count: 50,
             valid_from_output_sample_index: Some(0),
@@ -1547,6 +1749,101 @@ mod tests {
             summary.valid_sample_upper_bound - summary.remaining_candidate_valid_samples
         );
         Ok(())
+    }
+
+    fn precision_segment_frame(index: i64, phase: i64) -> FrameMetric {
+        FrameMetric {
+            window_index: index,
+            window_start_nanos: index * SECOND + phase,
+            window_end_nanos: (index + 1) * SECOND + phase,
+            eligibility: ComponentEligibility::Eligible,
+            first_observed: index == 0,
+            reset: false,
+            sequence_continuous: index != 0,
+            timing_quantum_nanos: 1_000,
+            input_sample_period_nanos: 10_000_000,
+            output_start_nanos: Some(index * SECOND + phase),
+            output_sample_count: 50,
+            valid_from_output_sample_index: Some(0),
+            valid_sample_count: 50,
+            output_sample_period_nanos: Some(20_000_000),
+        }
+    }
+
+    #[test]
+    fn precision_continuity_keeps_admitted_jitter_without_changing_guards_or_eligibility()
+    -> Result<(), Box<dyn Error>> {
+        let mut frames = (0..201)
+            .map(|index| precision_segment_frame(index, 8_394_000 + (index % 2) * 2_000))
+            .collect::<Vec<_>>();
+        let legacy = summarize_candidate_samples(&frames)?;
+        assert_eq!(legacy.comparison_segments, 201);
+        assert_eq!(legacy.remaining_candidate_valid_samples, 0);
+        let profile = CandidateSegmentProfile::AdmittedPrecisionContinuityV2;
+        let admitted = summarize_candidate_samples_with_profile(&frames, profile)?;
+        assert_eq!(admitted.comparison_segments, 1);
+        assert_eq!(admitted.valid_sample_upper_bound, 201 * 50);
+        // The same exact reported segment duration and frozen rounding give
+        // 71 seconds at each end. Each original window still has its own phase.
+        assert_eq!(admitted.remaining_candidate_valid_samples, 59 * 50);
+        assert_eq!(admitted.edge_excluded_samples, 142 * 50);
+        assert_eq!(frames[1].window_start_nanos, SECOND + 8_396_000);
+        frames[100].eligibility = ComponentEligibility::Degraded;
+        assert_eq!(
+            summarize_candidate_samples_with_profile(&frames, profile)?
+                .remaining_candidate_valid_samples,
+            58 * 50
+        );
+        frames[100].eligibility = ComponentEligibility::Eligible;
+        frames[100].valid_from_output_sample_index = Some(25);
+        frames[100].valid_sample_count = 25;
+        assert_eq!(
+            summarize_candidate_samples_with_profile(&frames, profile)?
+                .remaining_candidate_valid_samples,
+            59 * 50 - 25
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn precision_continuity_never_bridges_missing_evidence_resets_or_ambiguous_time() {
+        let previous = precision_segment_frame(0, 8_394_000);
+        let current = precision_segment_frame(1, 8_396_000);
+        let profile = CandidateSegmentProfile::AdmittedPrecisionContinuityV2;
+        assert!(frames_share_candidate_segment(&previous, &current, profile));
+        for fault in 0..10 {
+            let mut invalid = current.clone();
+            match fault {
+                0 => invalid.reset = true,
+                1 => invalid.sequence_continuous = false,
+                2 => invalid.first_observed = true,
+                3 => invalid.window_index += 1,
+                4 => invalid.input_sample_period_nanos *= 2,
+                5 => invalid.output_sample_period_nanos = Some(10_000_000),
+                6 => invalid.timing_quantum_nanos = 0,
+                7 => invalid.timing_quantum_nanos = u64::MAX,
+                8 => {
+                    invalid.window_start_nanos += 2;
+                    invalid.window_end_nanos += 2;
+                }
+                _ => invalid.window_end_nanos += 1,
+            }
+            assert!(
+                !frames_share_candidate_segment(&previous, &invalid, profile),
+                "fault {fault}"
+            );
+        }
+        let mut coarse_previous = previous.clone();
+        let mut coarse_current = current;
+        coarse_previous.timing_quantum_nanos = 3_000_000;
+        coarse_current.timing_quantum_nanos = 3_000_000;
+        coarse_current.window_start_nanos = previous.window_end_nanos + 5_000_000;
+        coarse_current.window_end_nanos = coarse_current.window_start_nanos + SECOND;
+        assert!(!frames_share_candidate_segment(
+            &coarse_previous,
+            &coarse_current,
+            profile
+        ));
     }
 
     #[test]

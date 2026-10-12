@@ -34,10 +34,19 @@
 //! on one station and a pick is a refined arrival time on one station, and
 //! neither is an event.
 
+mod diagnostics;
 pub mod envelope;
 mod qualified_count;
 
+pub use diagnostics::{
+    DeclinedPick, DeferredPick, DetectorObservationRange, DetectorSampleObservation,
+    DiscardedPendingCandidate, PickRefusal, RefusalNumericBits, STATION_FRAME_DIAGNOSTICS_SCHEMA,
+    StationFrameDiagnostics,
+};
+
 pub use qualified_count::{
+    QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY,
+    QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY,
     QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY, QualifiedCountFrameOutcome,
     QualifiedCountStationError, QualifiedCountStationProcessor,
     QualifiedCountStationProcessorConfig, QualifiedCountStationProcessorStatistics,
@@ -47,8 +56,9 @@ pub use qualified_count::{
 use std::collections::BTreeMap;
 
 use eew_core::{
-    Clock, ClockError, ComponentEligibility, ComponentGroupKey, DetectorInputFrame,
-    DetectorInputTimingError, PhysicalUnit,
+    CanonicalOrientationBasis, Clock, ClockError, ClockReading, ComponentEligibility,
+    ComponentGroupKey, DetectorInputFrame, DetectorInputTimingBreakdown, DetectorInputTimingError,
+    PhysicalUnit, ResamplingContinuity,
 };
 use eew_detect::{
     AmplitudeEvolution, ArrivalHistory, CandidateDetector, FirstMotion, Phase, ResetReason,
@@ -75,7 +85,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Stable identity of this adapter.
-pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/1";
+pub const STATION_PROCESSOR_IDENTITY: &str = "eew-station/frame-to-pick/5";
 
 /// Compiled ceiling on stations one processor tracks at once.
 pub const MAX_TRACKED_STATIONS: usize = 4_096;
@@ -86,7 +96,7 @@ pub const MAX_TRACKED_STATIONS: usize = 4_096;
 pub const MAX_PENDING_CANDIDATES: usize = 8;
 
 /// Caller-owned configuration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StationProcessorConfig {
     pub refinement: refine::Config,
     /// Rolling span the polarization covariance is measured over.
@@ -120,6 +130,11 @@ impl StationProcessorConfig {
     /// Returns [`StationError`] when a bound is outside its compiled ceiling or
     /// a threshold set could not separate anything.
     pub fn validate(&self) -> Result<(), StationError> {
+        self.refinement.validate().map_err(|error| {
+            StationError::UnusableRefinementConfiguration {
+                detail: error.to_string(),
+            }
+        })?;
         if !(1..=MAX_TRACKED_STATIONS).contains(&self.max_tracked_stations) {
             return Err(StationError::InvalidBound {
                 bound: "max_tracked_stations",
@@ -151,11 +166,70 @@ impl StationProcessorConfig {
             })?;
         Ok(())
     }
+
+    /// Binds all adapter settings and the instantiated detector's parameters,
+    /// rate and method versions under the explicit /4 configuration domain.
+    ///
+    /// # Errors
+    /// Returns an error for unusable adapter settings or serialization failure.
+    pub fn configuration_identity(
+        &self,
+        detector: &dyn CandidateDetector,
+    ) -> Result<String, StationError> {
+        self.validate()?;
+        let configuration =
+            detector
+                .configuration()
+                .map_err(|error| StationError::IdentitySerialization {
+                    message: error.to_string(),
+                })?;
+        self.configuration_identity_from(detector, &configuration)
+    }
+
+    fn configuration_identity_from(
+        &self,
+        detector: &dyn CandidateDetector,
+        configuration: &eew_detect::DetectorConfiguration,
+    ) -> Result<String, StationError> {
+        if !configuration.sample_rate_hz.is_finite() || configuration.sample_rate_hz <= 0.0 {
+            return Err(StationError::UnusableDetector {
+                rate_hz: configuration.sample_rate_hz,
+                detail: "declared detector rate is unusable".to_owned(),
+            });
+        }
+        let rendered = serde_json::to_vec(&(
+            self,
+            (
+                detector.detector(),
+                detector.detector_version(),
+                detector.threshold_basis(),
+                detector.threshold_version(),
+            ),
+            (
+                p_pick::PICKER,
+                p_pick::PICKER_VERSION,
+                s_pick::PICKER,
+                s_pick::PICKER_VERSION,
+            ),
+            (refine::METHOD, refine::METHOD_VERSION),
+            configuration,
+        ))
+        .map_err(|error| StationError::IdentitySerialization {
+            message: error.to_string(),
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"eew-station-configuration-v4\0");
+        hash_identity_text(&mut hasher, STATION_PROCESSOR_IDENTITY)?;
+        hasher.update(rendered);
+        Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
+    }
 }
 
 /// Why the processor refused.
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum StationError {
+    #[error("refinement configuration is unusable: {detail}")]
+    UnusableRefinementConfiguration { detail: String },
     #[error("{bound} is {actual}; 1..={maximum} is required")]
     InvalidBound {
         bound: &'static str,
@@ -178,6 +252,10 @@ pub enum StationError {
     CounterOverflow,
     #[error("identity could not be serialized: {message}")]
     IdentitySerialization { message: String },
+    #[error("canonical validity disagrees with its sample values or time grid")]
+    ContradictoryCanonicalValidity,
+    #[error("source time for sample {index} is outside the retained refinement window")]
+    UnretainedSourceTime { index: u64 },
     #[error(transparent)]
     DetectorInputTiming(#[from] DetectorInputTimingError),
     #[error(transparent)]
@@ -198,6 +276,10 @@ pub enum FrameResetReason {
     FirstFrame,
     /// The frame's samples do not continue the previous frame's.
     TimeDiscontinuity,
+    /// An upstream correction/resampling reset interrupts usable history.
+    UpstreamDiscontinuity,
+    /// The exact canonical or upstream processing basis changed.
+    ProcessingBasisChanged,
     /// The station's sample rate changed.
     SampleRateChanged,
     /// The admitted metadata epoch changed.
@@ -211,6 +293,8 @@ pub enum FrameResetReason {
     /// background estimate across a hole the waveform chain refused to carry
     /// filter memory across.
     NoCanonicalOutput,
+    /// Canonical values exist, but an invalid interval interrupts usable history.
+    InvalidCanonicalSamples,
 }
 
 impl FrameResetReason {
@@ -219,10 +303,13 @@ impl FrameResetReason {
         match self {
             Self::FirstFrame => "first_frame",
             Self::TimeDiscontinuity => "time_discontinuity",
+            Self::UpstreamDiscontinuity => "upstream_discontinuity",
+            Self::ProcessingBasisChanged => "processing_basis_changed",
             Self::SampleRateChanged => "sample_rate_changed",
             Self::MetadataEpochChanged => "metadata_epoch_changed",
             Self::UnitChanged => "unit_changed",
             Self::NoCanonicalOutput => "no_canonical_output",
+            Self::InvalidCanonicalSamples => "invalid_canonical_samples",
         }
     }
 
@@ -231,7 +318,11 @@ impl FrameResetReason {
     pub const fn detector_reason(self) -> ResetReason {
         match self {
             Self::FirstFrame => ResetReason::FirstObservation,
-            Self::TimeDiscontinuity | Self::NoCanonicalOutput => ResetReason::Discontinuity,
+            Self::TimeDiscontinuity
+            | Self::UpstreamDiscontinuity
+            | Self::ProcessingBasisChanged
+            | Self::NoCanonicalOutput
+            | Self::InvalidCanonicalSamples => ResetReason::Discontinuity,
             Self::SampleRateChanged => ResetReason::SampleRateChanged,
             Self::MetadataEpochChanged | Self::UnitChanged => ResetReason::MetadataEpochChanged,
         }
@@ -244,6 +335,24 @@ pub struct FrameOutcome {
     candidates: Vec<DetectionCandidate>,
     picks: Vec<PhasePick>,
     resets: Vec<FrameResetReason>,
+    precision_continuity: Option<PrecisionContinuityAdmission>,
+    diagnostics: Option<StationFrameDiagnostics>,
+}
+
+/// Exact reported times and the allowance used for a nonzero continuous boundary.
+/// This records representational precision, not measured source-clock accuracy.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PrecisionContinuityAdmission {
+    pub previous_window_index: i64,
+    pub current_window_index: i64,
+    pub previous_end_utc: UtcTimestamp,
+    pub current_start_utc: UtcTimestamp,
+    pub delta_nanos: i128,
+    pub previous_quantum_nanos: u64,
+    pub current_quantum_nanos: u64,
+    pub allowance_nanos: u128,
+    /// The smaller native input period; the residual must be below half of it.
+    pub ambiguity_period_nanos: u64,
 }
 
 impl FrameOutcome {
@@ -262,6 +371,24 @@ impl FrameOutcome {
     pub fn resets(&self) -> &[FrameResetReason] {
         &self.resets
     }
+
+    #[must_use]
+    pub const fn precision_continuity(&self) -> Option<&PrecisionContinuityAdmission> {
+        self.precision_continuity.as_ref()
+    }
+
+    /// Present only for [`StationProcessor::observe_with_diagnostics`].
+    #[must_use]
+    pub const fn diagnostics(&self) -> Option<&StationFrameDiagnostics> {
+        self.diagnostics.as_ref()
+    }
+
+    fn with_diagnostics(enabled: bool) -> Self {
+        Self {
+            diagnostics: enabled.then(StationFrameDiagnostics::default),
+            ..Self::default()
+        }
+    }
 }
 
 /// Bounded counters over one processor's lifetime.
@@ -271,6 +398,9 @@ pub struct StationProcessorStatistics {
     pub processor_identity: &'static str,
     pub frames_observed: u64,
     pub frames_without_canonical_output: u64,
+    pub frames_without_valid_canonical_samples: u64,
+    pub invalid_canonical_samples_skipped: u64,
+    /// Valid canonical samples passed to the detector and all refinement state.
     pub samples_observed: u64,
     pub candidates: u64,
     pub picks: u64,
@@ -278,6 +408,7 @@ pub struct StationProcessorStatistics {
     pub indeterminate_picks: u64,
     pub declined_picks: u64,
     pub resets: u64,
+    pub precision_continuations: u64,
     pub tracked_stations: usize,
     pub pending_candidates: usize,
 }
@@ -293,9 +424,14 @@ struct PendingCandidate {
     candidate_id: String,
     first_crossing_index: u64,
     sample_rate_hz: f64,
-    /// The instant sample zero of the state fell on, so a refined onset index
-    /// can be turned back into a UTC instant.
-    state_start_utc: UtcTimestamp,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TimedCrossing {
+    onset: eew_detect::Onset,
+    phase: Phase,
+    latest_sample_utc: UtcTimestamp,
+    first_crossing_utc: UtcTimestamp,
 }
 
 /// Per-sample energy, retained only as far back as refinement can reach.
@@ -303,6 +439,8 @@ struct PendingCandidate {
 struct EnergyRing {
     vertical: Vec<f64>,
     horizontal: Vec<f64>,
+    /// Source times share the refiner's bounded retention and sample indices.
+    source_times: Vec<Option<UtcTimestamp>>,
     next: usize,
     filled: usize,
     latest_index: u64,
@@ -314,16 +452,18 @@ impl EnergyRing {
         Self {
             vertical: vec![0.0; capacity],
             horizontal: vec![0.0; capacity],
+            source_times: vec![None; capacity],
             next: 0,
             filled: 0,
             latest_index: 0,
         }
     }
 
-    fn push(&mut self, index: u64, vertical: f64, horizontal: f64) {
+    fn push(&mut self, index: u64, source_time: UtcTimestamp, vertical: f64, horizontal: f64) {
         let slot = self.next;
         self.vertical[slot] = vertical;
         self.horizontal[slot] = horizontal;
+        self.source_times[slot] = Some(source_time);
         self.next = if slot + 1 == self.vertical.len() {
             0
         } else {
@@ -344,6 +484,21 @@ impl EnergyRing {
     fn oldest_index(&self) -> u64 {
         let retained = u64::try_from(self.filled.saturating_sub(1)).unwrap_or(u64::MAX);
         self.latest_index.saturating_sub(retained)
+    }
+
+    fn time_at(&self, index: u64) -> Result<UtcTimestamp, StationError> {
+        if self.filled == 0 || index < self.oldest_index() || index > self.latest_index {
+            return Err(StationError::UnretainedSourceTime { index });
+        }
+        let offset = usize::try_from(index - self.oldest_index())
+            .map_err(|_| StationError::UnretainedSourceTime { index })?;
+        let start = if self.filled < self.source_times.len() {
+            0
+        } else {
+            self.next
+        };
+        self.source_times[(start + offset) % self.source_times.len()]
+            .ok_or(StationError::UnretainedSourceTime { index })
     }
 
     /// Mean square either side of a split, over what is retained.
@@ -386,8 +541,9 @@ impl EnergyRing {
 }
 
 /// One station's causal state.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StationState<D> {
+    configuration_sha256: String,
     detector: D,
     refinement: RefinementWindow,
     covariance: Covariance,
@@ -402,8 +558,9 @@ struct StationState<D> {
     /// built from one frame of signal, and puts the first crossing outside the
     /// range the record says it came from.
     state_start_utc: Option<UtcTimestamp>,
-    /// The instant the next sample must start at for the stream to be continuous.
+    /// Reported end of the previous frame; never rounded to an inferred phase.
     next_expected_utc: Option<UtcTimestamp>,
+    previous_basis: Option<CanonicalOrientationBasis>,
     sample_rate_hz: Option<u32>,
     unit: Option<PhysicalUnit>,
     metadata_epoch: Option<String>,
@@ -418,6 +575,8 @@ struct StationState<D> {
 /// actually arrive at. A detector constructed once at a rate chosen in advance
 /// would be running windows of the wrong length the moment a stream resampled
 /// to something else, and nothing would say so.
+/// Detector clones must retain independent scientific state. One affected
+/// station and the counters are snapshotted so a failed frame can be retried.
 #[derive(Debug)]
 pub struct StationProcessor<D, F> {
     config: StationProcessorConfig,
@@ -428,7 +587,7 @@ pub struct StationProcessor<D, F> {
 
 impl<D, F> StationProcessor<D, F>
 where
-    D: CandidateDetector,
+    D: CandidateDetector + Clone,
     F: Fn(f64) -> Result<D, StationError>,
 {
     /// # Errors
@@ -441,7 +600,7 @@ where
             make_detector,
             stations: BTreeMap::new(),
             counters: StationProcessorStatistics {
-                schema_version: "eew.station-processor.statistics/1",
+                schema_version: "eew.station-processor.statistics/5",
                 processor_identity: STATION_PROCESSOR_IDENTITY,
                 ..StationProcessorStatistics::default()
             },
@@ -472,6 +631,29 @@ where
         frame: &DetectorInputFrame,
         clock: &dyn Clock,
     ) -> Result<FrameOutcome, StationError> {
+        self.observe_impl(frame, clock, false)
+    }
+
+    /// Consumes the same frame with bounded actual method/disposition records.
+    /// Diagnostic work is included in adapter compute time. Scientific settings,
+    /// state transitions and product formats are unchanged.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::observe`], with the same rollback.
+    pub fn observe_with_diagnostics(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+    ) -> Result<FrameOutcome, StationError> {
+        self.observe_impl(frame, clock, true)
+    }
+
+    fn observe_impl(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+        diagnostics_enabled: bool,
+    ) -> Result<FrameOutcome, StationError> {
         // Reject a contradictory upstream timeline before advancing any
         // station state or counter.
         let frame_timing = frame.timing_breakdown()?;
@@ -492,14 +674,47 @@ where
             }
             .into());
         }
+        // This path touches only the frame's group; never copy or restore
+        // unrelated stations. Snapshot work belongs inside adapter compute time.
+        // Retain a bounded pre-frame snapshot through
+        // candidate/refinement and final clock/timing validation.
+        let group = frame.component_window().summary().group.clone();
+        let prior = self.stations.get(&group).cloned();
+        let counters = self.counters.clone();
+        match self.observe_inner(frame, clock, frame_timing, started, diagnostics_enabled) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                match prior {
+                    Some(station) => {
+                        self.stations.insert(group, station);
+                    }
+                    None => {
+                        self.stations.remove(&group);
+                    }
+                }
+                self.counters = counters;
+                Err(error)
+            }
+        }
+    }
+
+    fn observe_inner(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+        frame_timing: DetectorInputTimingBreakdown,
+        started: ClockReading,
+        diagnostics_enabled: bool,
+    ) -> Result<FrameOutcome, StationError> {
         bump(&mut self.counters.frames_observed)?;
         let summary = frame.component_window().summary();
         let group = summary.group.clone();
 
         let Some(canonical) = frame.canonical() else {
             bump(&mut self.counters.frames_without_canonical_output)?;
-            let mut outcome = FrameOutcome::default();
+            let mut outcome = FrameOutcome::with_diagnostics(diagnostics_enabled);
             if let Some(station) = self.stations.get_mut(&group) {
+                station.record_pending_discard(&mut outcome, FrameResetReason::NoCanonicalOutput);
                 station.reset(FrameResetReason::NoCanonicalOutput);
                 outcome.resets.push(FrameResetReason::NoCanonicalOutput);
                 bump(&mut self.counters.resets)?;
@@ -508,10 +723,57 @@ where
         };
         let Some(start_utc) = canonical.output_start_utc() else {
             bump(&mut self.counters.frames_without_canonical_output)?;
-            return Ok(FrameOutcome::default());
+            return Ok(FrameOutcome::with_diagnostics(diagnostics_enabled));
         };
         let basis = canonical.basis();
         let rate_hz = basis.target_sample_rate_hz;
+        let validity = canonical.validity();
+        let valid_from = validity
+            .valid_from_output_sample_index
+            .unwrap_or(canonical.values().len());
+        let valid_values = canonical
+            .values()
+            .get(valid_from..)
+            .ok_or(StationError::ContradictoryCanonicalValidity)?;
+        if valid_values.len() != validity.valid_sample_count || rate_hz == 0 {
+            return Err(StationError::ContradictoryCanonicalValidity);
+        }
+        self.counters.invalid_canonical_samples_skipped = self
+            .counters
+            .invalid_canonical_samples_skipped
+            .checked_add(u64::try_from(valid_from).map_err(|_| StationError::CounterOverflow)?)
+            .ok_or(StationError::CounterOverflow)?;
+        if valid_values.is_empty() {
+            bump(&mut self.counters.frames_without_valid_canonical_samples)?;
+            let mut outcome = FrameOutcome::with_diagnostics(diagnostics_enabled);
+            if let Some(station) = self.stations.get_mut(&group)
+                && station.state_start_utc.is_some()
+            {
+                station.record_pending_discard(
+                    &mut outcome,
+                    FrameResetReason::InvalidCanonicalSamples,
+                );
+                station.reset(FrameResetReason::InvalidCanonicalSamples);
+                outcome
+                    .resets
+                    .push(FrameResetReason::InvalidCanonicalSamples);
+                bump(&mut self.counters.resets)?;
+            }
+            return Ok(outcome);
+        }
+        let offset = u64::try_from(valid_from)
+            .map_err(|_| StationError::ContradictoryCanonicalValidity)?
+            .checked_mul(1_000_000_000)
+            .filter(|value| value.is_multiple_of(u64::from(rate_hz)))
+            .ok_or(StationError::ContradictoryCanonicalValidity)?
+            / u64::from(rate_hz);
+        let valid_start_utc = start_utc
+            .unix_nanos()
+            .checked_add(
+                i64::try_from(offset).map_err(|_| StationError::ContradictoryCanonicalValidity)?,
+            )
+            .and_then(|value| UtcTimestamp::from_unix_nanos(value).ok())
+            .ok_or(StationError::ContradictoryCanonicalValidity)?;
         let unit = canonical.unit();
         let epoch = summary
             .components
@@ -533,13 +795,37 @@ where
         // Reasons are collected before any sample is consumed, so a frame that
         // both resets and produces a candidate reports the reset that preceded
         // the candidate rather than one discovered afterwards.
-        let mut outcome = FrameOutcome::default();
+        let mut outcome = FrameOutcome::with_diagnostics(diagnostics_enabled);
         {
             let station = self
                 .stations
                 .get_mut(&group)
                 .ok_or(StationError::CounterOverflow)?;
-            for reason in station.reset_reasons(start_utc, rate_hz, unit, &epoch) {
+            let mut reasons = station.reset_reasons(frame, start_utc, basis, unit, &epoch);
+            // An invalid prefix is a hole even when the enclosing windows
+            // touch. None of the detector, covariance, energy, refinement or
+            // pending arrival history may cross it.
+            if valid_from > 0 && station.state_start_utc.is_some() {
+                reasons.push(FrameResetReason::InvalidCanonicalSamples);
+            }
+            if reasons.contains(&FrameResetReason::SampleRateChanged) {
+                // Rebuild every rate-derived window/coefficient before consuming
+                // a sample. Failed admission leaves the previous state intact.
+                let detector = (self.make_detector)(f64::from(rate_hz))?;
+                station.record_pending_discard(&mut outcome, FrameResetReason::SampleRateChanged);
+                *station = StationState::new(detector, &self.config, f64::from(rate_hz))?;
+            }
+            if reasons.is_empty()
+                && let (Some(expected), Some(previous)) =
+                    (station.next_expected_utc, station.previous_basis.as_ref())
+                && expected != start_utc
+            {
+                outcome.precision_continuity =
+                    timing_precision_admission(expected, start_utc, previous, basis);
+                bump(&mut self.counters.precision_continuations)?;
+            }
+            for reason in reasons {
+                station.record_pending_discard(&mut outcome, reason);
                 station.reset(reason);
                 outcome.resets.push(reason);
                 bump(&mut self.counters.resets)?;
@@ -552,17 +838,22 @@ where
         let stream = stream_identity(summary, unit.stationxml_symbol(), &epoch);
         let eligibility = eligibility_of(summary.eligibility);
 
-        // One pass over the frame's canonical vectors.
+        // Only the intersected valid suffix reaches any scientific state.
         let mut crossings = Vec::new();
         {
             let station = self
                 .stations
                 .get_mut(&group)
                 .ok_or(StationError::CounterOverflow)?;
-            for vector in canonical.values() {
+            for (offset, vector) in valid_values.iter().enumerate() {
                 let index = station.sample_index;
+                let source_time = sample_instant(
+                    valid_start_utc,
+                    u64::try_from(offset).map_err(|_| StationError::CounterOverflow)?,
+                    f64::from(rate_hz),
+                );
                 if station.state_start_utc.is_none() {
-                    station.state_start_utc = Some(start_utc);
+                    station.state_start_utc = Some(valid_start_utc);
                 }
                 station.covariance.push(Zne {
                     vertical: vector.z_up,
@@ -572,24 +863,56 @@ where
                 station.refinement.push(index, vector.z_up);
                 station.energy.push(
                     index,
+                    source_time,
                     vector.z_up * vector.z_up,
                     vector
                         .north
                         .mul_add(vector.north, vector.east * vector.east),
                 );
+                let before = outcome.diagnostics.as_ref().map(|_| {
+                    (
+                        station.detector.phase(),
+                        station.detector.characteristic_value().is_some(),
+                        station.detector.samples_seen(),
+                    )
+                });
                 let step = station.detector.observe(vector.z_up, eligibility);
+                if let (Some(diagnostics), Some((phase_before, available_before, samples_before))) =
+                    (outcome.diagnostics.as_mut(), before)
+                {
+                    diagnostics.record_sample(
+                        valid_from + offset,
+                        DetectorSampleObservation {
+                            phase_before,
+                            phase_after: step.phase,
+                            characteristic_available_before: available_before,
+                            characteristic_available_after: station
+                                .detector
+                                .characteristic_value()
+                                .is_some(),
+                            noise_updated: step.noise_updated,
+                            sample_count_advanced: station.detector.samples_seen() > samples_before,
+                            eligibility,
+                        },
+                    );
+                }
                 if let Some(onset) = step.candidate {
-                    crossings.push((index, onset, step.phase));
+                    crossings.push(TimedCrossing {
+                        onset,
+                        phase: step.phase,
+                        latest_sample_utc: source_time,
+                        first_crossing_utc: station.energy.time_at(onset.first_crossing_index)?,
+                    });
                 }
                 station.sample_index = station.sample_index.saturating_add(1);
                 bump(&mut self.counters.samples_observed)?;
             }
             station.next_expected_utc = canonical.output_end_exclusive_utc();
+            station.previous_basis = Some(basis.clone());
         }
 
-        for (index, onset, phase) in crossings {
-            let candidate =
-                self.build_candidate(&group, &stream, frame, index, onset, phase, eligibility)?;
+        for crossing in crossings {
+            let candidate = self.build_candidate(&group, &stream, frame, crossing, eligibility)?;
             let station = self
                 .stations
                 .get_mut(&group)
@@ -602,16 +925,22 @@ where
             }
             station.pending.push(PendingCandidate {
                 candidate_id: candidate.candidate_id.clone(),
-                first_crossing_index: onset.first_crossing_index,
+                first_crossing_index: crossing.onset.first_crossing_index,
                 sample_rate_hz: f64::from(rate_hz),
-                state_start_utc: station.state_start_utc.unwrap_or(start_utc),
             });
             outcome.candidates.push(candidate);
             bump(&mut self.counters.candidates)?;
         }
 
-        outcome.picks = self.refine_pending(&group)?;
+        outcome.picks = self.refine_pending(&group, outcome.diagnostics.as_mut())?;
         let completed = clock.now()?;
+        if completed.utc.utc() < started.utc.utc() {
+            return Err(StationTimingError::UtcBoundaryReversed {
+                earlier: "adapter_started_at",
+                later: "product_created_at",
+            }
+            .into());
+        }
         let processing_timing = StationProcessingTiming::from_boundaries(
             StationUtcBoundaries {
                 preprocessing_started_at: frame_timing.processing_started_at_utc,
@@ -661,18 +990,12 @@ where
         Ok(outcome)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one record built from explicit inputs; bundling them would hide what it carries"
-    )]
     fn build_candidate(
         &mut self,
         group: &ComponentGroupKey,
         stream: &StreamIdentity,
         frame: &DetectorInputFrame,
-        index: u64,
-        onset: eew_detect::Onset,
-        phase: Phase,
+        crossing: TimedCrossing,
         eligibility: Eligibility,
     ) -> Result<DetectionCandidate, StationError> {
         let station = self
@@ -685,16 +1008,16 @@ where
                 .target_sample_rate_hz()
                 .ok_or(StationError::CounterOverflow)?,
         );
-        // The state's own origin, the sample that decided, and the crossing
-        // between them. All three are indices into one counter that resets when
-        // the state does, so the record's own range check has something true to
-        // verify against.
+        // Continuous sample indices do not imply one immutable reported UTC
+        // phase. Each crossing/decision time comes from its original frame.
         let origin = station
             .state_start_utc
             .ok_or(StationError::CounterOverflow)?;
         let first_sample_utc = origin;
-        let latest_sample_utc = sample_instant(origin, index, rate_hz);
-        let first_crossing_utc = sample_instant(origin, onset.first_crossing_index, rate_hz);
+        let latest_sample_utc = crossing.latest_sample_utc;
+        let first_crossing_utc = crossing.first_crossing_utc;
+        let onset = crossing.onset;
+        let phase = crossing.phase;
         let component_summary = frame.component_window().summary();
         let candidate_id =
             candidate_identity(stream, first_crossing_utc, onset.first_crossing_value)?;
@@ -718,7 +1041,7 @@ where
             detector: DetectorIdentity {
                 detector: station.detector.detector().to_owned(),
                 detector_version: station.detector.detector_version().to_owned(),
-                configuration_sha256: configuration_identity(&self.config)?,
+                configuration_sha256: station.configuration_sha256.clone(),
                 threshold_version: station.detector.threshold_version().to_owned(),
                 threshold_basis: Some(station.detector.threshold_basis()),
             },
@@ -735,9 +1058,10 @@ where
             condition: input_condition(frame, phase == Phase::Warmup),
             lineage: InputLineage {
                 pipeline_identity: format!(
-                    "{} [{}]",
+                    "{} [{} -> {}]",
                     summary.pipeline_identity,
-                    stage_identities(frame)
+                    stage_identities(frame),
+                    STATION_PROCESSOR_IDENTITY,
                 ),
                 unit: frame
                     .unit()
@@ -774,6 +1098,7 @@ where
     fn refine_pending(
         &mut self,
         group: &ComponentGroupKey,
+        mut diagnostics: Option<&mut StationFrameDiagnostics>,
     ) -> Result<Vec<PhasePick>, StationError> {
         let mut picks = Vec::new();
         let mut still_pending = Vec::new();
@@ -785,9 +1110,15 @@ where
             let refinement = station
                 .refinement
                 .refine(&self.config.refinement, candidate.first_crossing_index);
-            if let Err(refine::Refused::WindowIncomplete { .. }) = refinement {
+            if let Err(refusal @ refine::Refused::WindowIncomplete { .. }) = refinement {
                 // Not a decision yet. The observation wait has not elapsed, and
                 // saying how much is left is more useful than a guess.
+                if let Some(diagnostics) = diagnostics.as_mut() {
+                    diagnostics.deferred_picks.push(DeferredPick {
+                        candidate_id: candidate.candidate_id.clone(),
+                        refusal,
+                    });
+                }
                 still_pending.push(candidate);
                 continue;
             }
@@ -827,12 +1158,10 @@ where
                 first_motion,
             );
             match determination {
-                Some(determination) => {
-                    let onset_utc = sample_instant(
-                        candidate.state_start_utc,
-                        determination.refinement.onset_index,
-                        candidate.sample_rate_hz,
-                    );
+                Ok(determination) => {
+                    let onset_utc = station
+                        .energy
+                        .time_at(determination.refinement.onset_index)?;
                     picks.push(build_pick(
                         &candidate,
                         onset_utc,
@@ -843,7 +1172,12 @@ where
                         previous_onset_index: determination.refinement.onset_index,
                     };
                 }
-                None => {
+                Err(refusal) => {
+                    if let Some(diagnostics) = diagnostics.as_mut() {
+                        diagnostics
+                            .declined_picks
+                            .push(DeclinedPick::new(candidate.candidate_id, refusal));
+                    }
                     self.counters.declined_picks = self.counters.declined_picks.saturating_add(1);
                 }
             }
@@ -879,7 +1213,7 @@ struct Determination {
 /// evidence, and never as a second opinion on an arrival the P path judged on
 /// its merits.
 ///
-/// Returning `None` is a complete answer: the arrival was real enough to
+/// Returning a typed refusal is a complete answer: the arrival was real enough to
 /// produce a candidate, and neither path can name it.
 fn determine(
     config: &StationProcessorConfig,
@@ -891,7 +1225,7 @@ fn determine(
     refinement: Result<Refinement, refine::Refused>,
     evolution: AmplitudeEvolution,
     first_motion: Option<FirstMotion>,
-) -> Option<Determination> {
+) -> Result<Determination, PickRefusal> {
     let p = p_pick::assess(
         &config.p_thresholds,
         true,
@@ -903,8 +1237,12 @@ fn determine(
     );
     match p {
         p_pick::Outcome::P(support) | p_pick::Outcome::Indeterminate(support) => {
-            let family = p_pick::family_of(&p)?;
-            Some(Determination {
+            let family = if matches!(p, p_pick::Outcome::P(_)) {
+                PhaseFamily::P
+            } else {
+                PhaseFamily::Indeterminate
+            };
+            Ok(Determination {
                 family,
                 picker: p_pick::PICKER,
                 picker_version: p_pick::PICKER_VERSION,
@@ -916,7 +1254,9 @@ fn determine(
                 threshold_version: config.p_thresholds.version.clone(),
             })
         }
-        p_pick::Outcome::Rejected(p_pick::Rejected::NotFirstArrival { .. }) => {
+        p_pick::Outcome::Rejected(p_pick::Rejected::NotFirstArrival {
+            previous_onset_index,
+        }) => {
             let s = s_pick::assess(
                 &config.s_thresholds,
                 true,
@@ -926,10 +1266,19 @@ fn determine(
             );
             let support = match &s {
                 s_pick::Outcome::S(support) | s_pick::Outcome::Indeterminate(support) => *support,
-                s_pick::Outcome::Rejected(_) => return None,
+                s_pick::Outcome::Rejected(reason) => {
+                    return Err(PickRefusal::S {
+                        previous_onset_index,
+                        reason: *reason,
+                    });
+                }
             };
-            Some(Determination {
-                family: s_pick::family_of(&s)?,
+            Ok(Determination {
+                family: if matches!(s, s_pick::Outcome::S(_)) {
+                    PhaseFamily::S
+                } else {
+                    PhaseFamily::Indeterminate
+                },
                 picker: s_pick::PICKER,
                 picker_version: s_pick::PICKER_VERSION,
                 refinement: support.refinement,
@@ -942,7 +1291,7 @@ fn determine(
                 threshold_version: config.s_thresholds.version.clone(),
             })
         }
-        p_pick::Outcome::Rejected(_) => None,
+        p_pick::Outcome::Rejected(reason) => Err(PickRefusal::P { reason }),
     }
 }
 
@@ -1003,11 +1352,42 @@ fn build_pick(
 }
 
 impl<D: CandidateDetector> StationState<D> {
+    fn record_pending_discard(&self, outcome: &mut FrameOutcome, reason: FrameResetReason) {
+        if let Some(diagnostics) = outcome.diagnostics.as_mut() {
+            diagnostics
+                .discarded_pending_candidates
+                .extend(
+                    self.pending
+                        .iter()
+                        .map(|candidate| DiscardedPendingCandidate {
+                            candidate_id: candidate.candidate_id.clone(),
+                            reset_reason: reason,
+                        }),
+                );
+        }
+    }
+
     fn new(
         detector: D,
         config: &StationProcessorConfig,
         rate_hz: f64,
     ) -> Result<Self, StationError> {
+        let configuration =
+            detector
+                .configuration()
+                .map_err(|error| StationError::IdentitySerialization {
+                    message: error.to_string(),
+                })?;
+        if configuration.sample_rate_hz != rate_hz {
+            return Err(StationError::UnusableDetector {
+                rate_hz,
+                detail: format!(
+                    "detector was instantiated at {} Hz",
+                    configuration.sample_rate_hz
+                ),
+            });
+        }
+        let configuration_sha256 = config.configuration_identity_from(&detector, &configuration)?;
         let refinement = RefinementWindow::new(&config.refinement, rate_hz).map_err(|error| {
             StationError::UnusableRefinementWindow {
                 rate_hz,
@@ -1024,12 +1404,14 @@ impl<D: CandidateDetector> StationState<D> {
         let capacity = refinement.capacity();
         Ok(Self {
             detector,
+            configuration_sha256,
             refinement,
             covariance,
             energy: EnergyRing::new(capacity),
             sample_index: 0,
             state_start_utc: None,
             next_expected_utc: None,
+            previous_basis: None,
             sample_rate_hz: None,
             unit: None,
             metadata_epoch: None,
@@ -1046,18 +1428,38 @@ impl<D: CandidateDetector> StationState<D> {
     /// other invisible.
     fn reset_reasons(
         &self,
+        frame: &DetectorInputFrame,
         start_utc: UtcTimestamp,
-        rate_hz: u32,
+        current: &CanonicalOrientationBasis,
         unit: PhysicalUnit,
         epoch: &str,
     ) -> Vec<FrameResetReason> {
         let mut reasons = Vec::new();
+        let rate_hz = current.target_sample_rate_hz;
         match self.next_expected_utc {
             None => reasons.push(FrameResetReason::FirstFrame),
-            Some(expected) if expected != start_utc => {
-                reasons.push(FrameResetReason::TimeDiscontinuity);
+            Some(expected) => {
+                let previous = self.previous_basis.as_ref();
+                let adjacent = previous.is_some_and(|basis| {
+                    basis.input_window_index.checked_add(1) == Some(current.input_window_index)
+                });
+                let precision_admitted = previous.is_some_and(|basis| {
+                    timing_precision_admission(expected, start_utc, basis, current).is_some()
+                });
+                if !adjacent || (expected != start_utc && !precision_admitted) {
+                    reasons.push(FrameResetReason::TimeDiscontinuity);
+                }
+                if frame.resampling().channels().len() != 3
+                    || !frame.resampling().channels().iter().all(|channel| {
+                        channel.summary().continuity == ResamplingContinuity::Continuous
+                    })
+                {
+                    reasons.push(FrameResetReason::UpstreamDiscontinuity);
+                }
+                if !previous.is_some_and(|basis| same_processing_basis(basis, current)) {
+                    reasons.push(FrameResetReason::ProcessingBasisChanged);
+                }
             }
-            Some(_) => {}
         }
         if self
             .sample_rate_hz
@@ -1086,6 +1488,7 @@ impl<D: CandidateDetector> StationState<D> {
         self.sample_index = 0;
         self.state_start_utc = None;
         self.next_expected_utc = None;
+        self.previous_basis = None;
         self.pending.clear();
         // The arrival history resets with the state: after a discontinuity the
         // next arrival is the first one this stream has seen, which is what
@@ -1093,6 +1496,108 @@ impl<D: CandidateDetector> StationState<D> {
         self.history = ArrivalHistory::First;
         self.last_reset = reason;
     }
+}
+
+fn timing_precision_admission(
+    expected: UtcTimestamp,
+    observed: UtcTimestamp,
+    previous: &CanonicalOrientationBasis,
+    current: &CanonicalOrientationBasis,
+) -> Option<PrecisionContinuityAdmission> {
+    let ambiguity_period = previous
+        .inputs
+        .first()?
+        .resampling_basis
+        .design
+        .input_period_nanos
+        .min(
+            current
+                .inputs
+                .first()?
+                .resampling_basis
+                .design
+                .input_period_nanos,
+        );
+    let (delta, allowance) = precision_limits(
+        expected,
+        observed,
+        previous.timing_quantum_nanos,
+        current.timing_quantum_nanos,
+        ambiguity_period,
+    )?;
+    Some(PrecisionContinuityAdmission {
+        previous_window_index: previous.input_window_index,
+        current_window_index: current.input_window_index,
+        previous_end_utc: expected,
+        current_start_utc: observed,
+        delta_nanos: delta,
+        previous_quantum_nanos: previous.timing_quantum_nanos,
+        current_quantum_nanos: current.timing_quantum_nanos,
+        allowance_nanos: allowance,
+        ambiguity_period_nanos: ambiguity_period,
+    })
+}
+
+fn precision_limits(
+    expected: UtcTimestamp,
+    observed: UtcTimestamp,
+    previous_quantum: u64,
+    current_quantum: u64,
+    ambiguity_period: u64,
+) -> Option<(i128, u128)> {
+    if previous_quantum == 0 || current_quantum == 0 {
+        return None;
+    }
+    let delta = i128::from(observed.unix_nanos()) - i128::from(expected.unix_nanos());
+    let allowance = u128::from(previous_quantum) + u128::from(current_quantum) + 1;
+    (delta.unsigned_abs() <= allowance && delta.unsigned_abs() * 2 < u128::from(ambiguity_period))
+        .then_some((delta, allowance))
+}
+
+/// Compare every processing field, excluding per-window values, indices,
+/// reported phase/start and precision quantum. Upstream continuity separately
+/// binds session/encoding transitions, and exact window adjacency is mandatory.
+fn same_processing_basis(a: &CanonicalOrientationBasis, b: &CanonicalOrientationBasis) -> bool {
+    a.method_identity == b.method_identity
+        && a.analytical_reference_identity == b.analytical_reference_identity
+        && a.config == b.config
+        && a.design == b.design
+        && a.response_removed == b.response_removed
+        && a.passband_limited == b.passband_limited
+        && a.causal == b.causal
+        && a.lookahead_samples == b.lookahead_samples
+        && a.target_sample_rate_hz == b.target_sample_rate_hz
+        && a.signal_group_delay_target_samples == b.signal_group_delay_target_samples
+        && a.signal_group_delay_nanos == b.signal_group_delay_nanos
+        && a.timing_precision_basis == b.timing_precision_basis
+        && a.timing_basis_selection_identity == b.timing_basis_selection_identity
+        && a.output_grid_anchor == b.output_grid_anchor
+        && a.output_timestamp_semantics == b.output_timestamp_semantics
+        && a.validity_intersection_semantics == b.validity_intersection_semantics
+        && a.inputs.len() == b.inputs.len()
+        && a.inputs.iter().zip(&b.inputs).all(|(a, b)| {
+            let ar = &a.resampling_basis;
+            let br = &b.resampling_basis;
+            a.canonical_source == b.canonical_source
+                && a.azimuth_degrees == b.azimuth_degrees
+                && a.dip_degrees == b.dip_degrees
+                && a.direction_cosines_zne == b.direction_cosines_zne
+                && a.metadata_epoch_sha256 == b.metadata_epoch_sha256
+                && a.response_sha256 == b.response_sha256
+                && ar.method_identity == br.method_identity
+                && ar.independent_reference_identity == br.independent_reference_identity
+                && ar.config == br.config
+                && ar.design == br.design
+                && ar.input_basis == br.input_basis
+                && ar.timing_precision_basis == br.timing_precision_basis
+                && ar.timing_basis_selection_identity == br.timing_basis_selection_identity
+                && ar.response_removed == br.response_removed
+                && ar.passband_limited == br.passband_limited
+                && ar.causal == br.causal
+                && ar.lookahead_samples == br.lookahead_samples
+                && ar.output_grid_anchor == br.output_grid_anchor
+                && ar.output_timestamp_semantics == br.output_timestamp_semantics
+        })
 }
 
 fn growth_ratio(before: f64, after: f64) -> f64 {
@@ -1126,9 +1631,8 @@ fn samples_to_nanos(samples: u64, rate_hz: f64) -> u64 {
 
 /// The instant one absolute sample index falls on.
 ///
-/// `origin` is the instant of index zero of the current state, so this stays
-/// correct across every frame that state spans rather than only the one in
-/// hand.
+/// `origin` is the reported first valid source time in this frame. A later
+/// frame may select a different precision-admitted phase.
 fn sample_instant(origin: UtcTimestamp, index: u64, rate_hz: f64) -> UtcTimestamp {
     let nanos = samples_to_nanos(index, rate_hz);
     let absolute = origin
@@ -1299,17 +1803,6 @@ fn hash_identity_text(hasher: &mut Sha256, value: &str) -> Result<(), StationErr
     Ok(())
 }
 
-fn configuration_identity(config: &StationProcessorConfig) -> Result<String, StationError> {
-    let rendered = serde_json::to_vec(&(&config.p_thresholds, config.polarization_seconds))
-        .map_err(|error| StationError::IdentitySerialization {
-            message: error.to_string(),
-        })?;
-    let mut hasher = Sha256::new();
-    hasher.update(b"eew-station-configuration-v1\0");
-    hasher.update(rendered);
-    Ok(eew_domain::ContentHash::from_bytes(hasher.finalize().into()).to_hex())
-}
-
 fn bump(value: &mut u64) -> Result<(), StationError> {
     *value = value.checked_add(1).ok_or(StationError::CounterOverflow)?;
     Ok(())
@@ -1317,9 +1810,238 @@ fn bump(value: &mut u64) -> Result<(), StationError> {
 
 #[cfg(test)]
 mod tests {
-    use super::candidate_identity;
+    use super::{EnergyRing, StationError, candidate_identity, precision_limits};
     use eew_detect::StreamIdentity;
     use eew_domain::UtcTimestamp;
+
+    #[test]
+    fn determination_retains_actual_terminal_paths_and_all_supported_families() {
+        use super::{PickRefusal, StationProcessorConfig, determine};
+        use eew_detect::{
+            AmplitudeEvolution, ArrivalHistory, p_pick,
+            pick::{OnsetQuality, PhaseFamily},
+            polarization::Polarization,
+            refine::{Refinement, Refused},
+            s_pick,
+        };
+        let config = StationProcessorConfig::unselected();
+        let vertical = Polarization {
+            rectilinearity: 0.99,
+            horizontality: 0.0,
+            horizontal_energy_fraction: 0.0,
+        };
+        let horizontal = Polarization {
+            rectilinearity: 0.99,
+            horizontality: 1.0,
+            horizontal_energy_fraction: 1.0,
+        };
+        let refinement = Refinement {
+            onset_index: 100,
+            shift_samples: 0,
+            quality: OnsetQuality::Impulsive,
+            observation_wait_samples: 10,
+            variance_ratio: 10.0,
+        };
+        let later = ArrivalHistory::Subsequent {
+            previous_onset_index: 42,
+        };
+        for (history, polarization, evolution, family) in [
+            (
+                ArrivalHistory::First,
+                vertical,
+                AmplitudeEvolution {
+                    horizontal_growth: 1.0,
+                    vertical_growth: 8.0,
+                },
+                PhaseFamily::P,
+            ),
+            (
+                ArrivalHistory::First,
+                horizontal,
+                AmplitudeEvolution {
+                    horizontal_growth: 8.0,
+                    vertical_growth: 1.0,
+                },
+                PhaseFamily::Indeterminate,
+            ),
+            (
+                later,
+                horizontal,
+                AmplitudeEvolution {
+                    horizontal_growth: 8.0,
+                    vertical_growth: 1.0,
+                },
+                PhaseFamily::S,
+            ),
+            (
+                later,
+                vertical,
+                AmplitudeEvolution {
+                    horizontal_growth: 2.0,
+                    vertical_growth: 8.0,
+                },
+                PhaseFamily::Indeterminate,
+            ),
+        ] {
+            assert_eq!(
+                determine(
+                    &config,
+                    history,
+                    Ok(polarization),
+                    Ok(refinement),
+                    evolution,
+                    None
+                )
+                .expect("authored supported determination")
+                .family,
+                family
+            );
+        }
+        let evolution = AmplitudeEvolution {
+            horizontal_growth: 8.0,
+            vertical_growth: 1.0,
+        };
+        assert_eq!(
+            determine(
+                &config,
+                ArrivalHistory::First,
+                Ok(vertical),
+                Err(Refused::MinimumAtWindowEdge),
+                evolution,
+                None
+            ),
+            Err(PickRefusal::P {
+                reason: p_pick::Rejected::OnsetNotRefined {
+                    detail: Refused::MinimumAtWindowEdge
+                }
+            })
+        );
+        assert_eq!(
+            determine(
+                &config,
+                later,
+                Ok(vertical),
+                Err(Refused::MinimumAtWindowEdge),
+                evolution,
+                None
+            ),
+            Err(PickRefusal::S {
+                previous_onset_index: 42,
+                reason: s_pick::Rejected::OnsetNotRefined {
+                    detail: Refused::MinimumAtWindowEdge
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn terminal_refusal_json_retains_nonfinite_and_signed_zero_measurement_bits() {
+        use super::{DeclinedPick, PickRefusal};
+        use eew_detect::{p_pick, refine::Refused, s_pick};
+        let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+        for measured in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, nan] {
+            for refusal in [
+                PickRefusal::P {
+                    reason: p_pick::Rejected::NoArrival {
+                        measured,
+                        required: 2.0,
+                    },
+                },
+                PickRefusal::S {
+                    previous_onset_index: 42,
+                    reason: s_pick::Rejected::NoArrival {
+                        measured,
+                        required: 2.0,
+                    },
+                },
+                PickRefusal::P {
+                    reason: p_pick::Rejected::OnsetNotRefined {
+                        detail: Refused::InsufficientSeparation {
+                            ratio: measured,
+                            required: 2.0,
+                        },
+                    },
+                },
+                PickRefusal::S {
+                    previous_onset_index: 42,
+                    reason: s_pick::Rejected::OnsetNotRefined {
+                        detail: Refused::InsufficientSeparation {
+                            ratio: measured,
+                            required: 2.0,
+                        },
+                    },
+                },
+            ] {
+                let record = DeclinedPick::new("candidate".to_owned(), refusal);
+                let value = serde_json::to_value(&record).expect("lossless diagnostic projection");
+                assert_eq!(record.numeric_f64_bits.len(), 2);
+                assert_eq!(record.numeric_f64_bits[0].bits_le, measured.to_le_bytes());
+                assert_eq!(
+                    value["numeric_f64_bits"][0]["bits_le"],
+                    serde_json::json!(measured.to_le_bytes())
+                );
+                assert_eq!(record.numeric_f64_bits[1].bits_le, 2.0_f64.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn precision_limits_refuse_zero_quanta_excess_residual_and_half_sample_ambiguity() {
+        let origin = UtcTimestamp::from_unix_nanos(1_000_000_000).expect("fixture UTC");
+        for delta in [-2_002, -2_001, 0, 2_001, 2_002] {
+            let observed =
+                UtcTimestamp::from_unix_nanos(origin.unix_nanos() + delta).expect("fixture UTC");
+            assert_eq!(
+                precision_limits(origin, observed, 1_000, 1_000, 10_000_000).is_some(),
+                delta.abs() <= 2_001
+            );
+        }
+        assert!(precision_limits(origin, origin, 0, 1_000, 10_000_000).is_none());
+        assert!(precision_limits(origin, origin, 1_000, 0, 10_000_000).is_none());
+        for delta in [-5_000_000, 5_000_000] {
+            let observed =
+                UtcTimestamp::from_unix_nanos(origin.unix_nanos() + delta).expect("fixture UTC");
+            assert!(precision_limits(origin, observed, u64::MAX, u64::MAX, 10_000_000).is_none());
+        }
+        assert!(precision_limits(origin, origin, u64::MAX, u64::MAX, 0).is_none());
+        // Finite encoded timestamps and coarse quanta must not overflow either
+        // arithmetic comparison and turn an ambiguous boundary into admission.
+        let early = UtcTimestamp::from_unix_nanos(0).expect("fixture UTC");
+        let late = UtcTimestamp::from_unix_nanos(4_102_444_800_000_000_000).expect("fixture UTC");
+        assert!(precision_limits(early, late, u64::MAX, u64::MAX, 10_000_000).is_none());
+    }
+
+    #[test]
+    fn retained_source_times_follow_ring_wrap_and_reset_without_extrapolation() {
+        let mut ring = EnergyRing::new(3);
+        for index in 0..5 {
+            let time = UtcTimestamp::from_unix_nanos(
+                1_000
+                    + i64::try_from(index).expect("small index") * 20
+                    + if index >= 3 { 2 } else { 0 },
+            )
+            .expect("fixture UTC");
+            ring.push(index, time, 1.0, 1.0);
+            assert_eq!(ring.time_at(index).expect("retained sample"), time);
+        }
+        assert_eq!(
+            ring.time_at(2).expect("oldest"),
+            UtcTimestamp::from_unix_nanos(1_040).expect("fixture UTC")
+        );
+        assert_eq!(
+            ring.time_at(1),
+            Err(StationError::UnretainedSourceTime { index: 1 })
+        );
+        assert_eq!(
+            ring.time_at(5),
+            Err(StationError::UnretainedSourceTime { index: 5 })
+        );
+        ring.clear();
+        assert_eq!(
+            ring.time_at(4),
+            Err(StationError::UnretainedSourceTime { index: 4 })
+        );
+    }
 
     fn stream() -> StreamIdentity {
         StreamIdentity {

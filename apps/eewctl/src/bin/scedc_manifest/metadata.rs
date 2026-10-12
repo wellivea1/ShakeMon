@@ -28,8 +28,8 @@ const ARCHIVE_ENDPOINT: &str = "scedc-pds-s3-us-west-2";
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct EpochSummary {
     pub(crate) canonical_source: String,
-    pub(crate) start_utc_nanos: i64,
-    pub(crate) end_utc_nanos: Option<i64>,
+    pub(crate) start_utc_nanos: eew_domain::MetadataEpochTimestamp,
+    pub(crate) end_utc_nanos: Option<eew_domain::MetadataEpochTimestamp>,
     pub(crate) sample_rate_hz: String,
     pub(crate) azimuth_degrees: String,
     pub(crate) dip_degrees: String,
@@ -172,8 +172,8 @@ fn summarize_epochs(snapshot: &AdmittedStationXmlSnapshot) -> Vec<EpochSummary> 
         .iter()
         .map(|epoch| EpochSummary {
             canonical_source: epoch.source().canonical().to_owned(),
-            start_utc_nanos: epoch.start_utc().unix_nanos(),
-            end_utc_nanos: epoch.end_utc().map(UtcTimestamp::unix_nanos),
+            start_utc_nanos: epoch.start_utc(),
+            end_utc_nanos: epoch.end_utc(),
             sample_rate_hz: format!("{:.6}", epoch.sample_rate_hz()),
             azimuth_degrees: format!("{:.3}", epoch.azimuth_degrees()),
             dip_degrees: format!("{:.3}", epoch.dip_degrees()),

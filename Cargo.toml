@@ -14,6 +14,7 @@ members = [
   "crates/eew-map-context",
   "crates/eew-products",
   "crates/eew-protocol",
+  "crates/eew-source",
   "crates/eew-station",
   "crates/eew-viz",
   "xtask",
@@ -38,21 +39,25 @@ eew-ingest = { version = "=0.1.0", path = "crates/eew-ingest" }
 eew-map-context = { version = "=0.1.0", path = "crates/eew-map-context" }
 eew-products = { version = "=0.1.0", path = "crates/eew-products" }
 eew-protocol = { version = "=0.1.0", path = "crates/eew-protocol" }
+eew-source = { version = "=0.1.0", path = "crates/eew-source" }
 eew-station = { version = "=0.1.0", path = "crates/eew-station" }
 eew-viz = { version = "=0.1.0", path = "crates/eew-viz" }
 flate2 = { version = "=1.1.9", default-features = false, features = ["miniz_oxide"] }
 fs4 = { version = "=1.1.0", default-features = false, features = ["sync"] }
 hex = "0.4"
 httparse = "=1.10.1"
+libm = "=0.2.16"
 miniseed-rs = "=0.2.1"
 proptest = "1.7"
 quick-xml = { version = "=0.41.0", default-features = false }
 rcgen = { version = "=0.14.8", default-features = false, features = ["crypto", "ring"] }
-rustls = { version = "=0.23.42", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "=0.17.14"
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "=0.7.0"
 same-file = "=1.0.6"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Original scientific payload hashes must survive JSON IPC decoding exactly.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 seedlink-rs-protocol = "=0.4.0"
 # Vendored under vendor/stationxml-rs to correct FDSN cardinality and

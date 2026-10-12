@@ -52,6 +52,40 @@ pub enum MagnitudeEstimate {
 }
 
 impl MagnitudeEstimate {
+    /// Rejects fabricated numerical states while permitting negative local
+    /// magnitudes and explicitly unknown uncertainty.
+    pub fn validate(&self) -> Result<(), ProductError> {
+        match self {
+            Self::Unavailable => Ok(()),
+            Self::LowerBound {
+                value,
+                scale,
+                uncertainty,
+            }
+            | Self::ProvisionalUncalibrated {
+                value,
+                scale,
+                uncertainty,
+            }
+            | Self::Calibrated {
+                value,
+                scale,
+                uncertainty,
+            } => {
+                if !value.is_finite()
+                    || scale.trim().is_empty()
+                    || uncertainty.is_some_and(|v| !v.is_finite() || v < 0.0)
+                {
+                    Err(ProductError::invalid(
+                        "magnitude",
+                        "requires a finite value, named scale and nonnegative finite or unknown uncertainty",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
     /// The magnitude value, if any is available.
     #[must_use]
     pub const fn value(&self) -> Option<f64> {

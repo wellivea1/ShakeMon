@@ -238,6 +238,28 @@ pub fn swatch(ui: &mut Ui, swatch: &Swatch) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(SWATCH_W, SWATCH_H), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     match swatch {
+        Swatch::SourcePoint => {
+            let centre = eew_viz::raster::Point::new(rect.center().x, rect.center().y);
+            let points =
+                eew_viz::marks::source_star_points(centre, eew_viz::marks::SOURCE_POINT_RADIUS_PX)
+                    .into_iter()
+                    .map(|point| egui::pos2(point.x, point.y))
+                    .collect::<Vec<_>>();
+            painter.add(egui::Shape::line(
+                points.clone(),
+                egui::Stroke::new(
+                    eew_viz::tokens::casing::UNDER_STROKE_PX,
+                    paint(neutral::CANVAS),
+                ),
+            ));
+            painter.add(egui::Shape::line(
+                points,
+                egui::Stroke::new(
+                    eew_viz::tokens::casing::STROKE_PX,
+                    paint(neutral::TEXT_PRIMARY),
+                ),
+            ));
+        }
         Swatch::Ramp { stops } => {
             // Total conversions throughout: a ramp long enough to lose f32
             // precision is not a legend, so the count is narrowed rather than

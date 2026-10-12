@@ -126,6 +126,8 @@ pub struct LiveStationXmlRetrievalProfile {
     maximum_body_bytes: usize,
     registry_identity_sha256: String,
     profile_identity_sha256: String,
+    repeated_utf8_charset: bool,
+    admission_profile: eew_ingest::StationXmlAdmissionProfile,
 }
 
 impl LiveStationXmlRetrievalProfile {
@@ -196,6 +198,8 @@ impl LiveStationXmlRetrievalProfile {
             maximum_body_bytes: stationxml_maximum,
             registry_identity_sha256,
             profile_identity_sha256: String::new(),
+            repeated_utf8_charset: false,
+            admission_profile: eew_ingest::StationXmlAdmissionProfile::LegacyV2,
         };
         let probe = profile.request_at(0)?;
         validate_bounded_https_request(&probe).map_err(|_| {
@@ -206,6 +210,26 @@ impl LiveStationXmlRetrievalProfile {
         })?;
         profile.profile_identity_sha256 = profile_identity(&profile)?;
         Ok(profile)
+    }
+
+    /// Opts a development profile into the observed EPOS-France duplicate-UTF-8
+    /// header convention. Every charset must still be exactly UTF-8; conflicting
+    /// or unknown parameters remain rejected. The distinct policy is hash-bound;
+    /// legacy profiles keep their original strict behavior and identities.
+    pub fn with_repeated_utf8_charset(mut self) -> Result<Self, LiveStationXmlRefreshError> {
+        self.repeated_utf8_charset = true;
+        self.profile_identity_sha256 = profile_identity(&self)?;
+        Ok(self)
+    }
+
+    /// Binds one explicit parser generation into request/profile provenance.
+    pub fn with_admission_profile(
+        mut self,
+        profile: eew_ingest::StationXmlAdmissionProfile,
+    ) -> Result<Self, LiveStationXmlRefreshError> {
+        self.admission_profile = profile;
+        self.profile_identity_sha256 = profile_identity(&self)?;
+        Ok(self)
     }
 
     /// Exact hostname sent in the Host header and used for TLS identity.
@@ -569,6 +593,14 @@ impl LiveStationXmlRefreshController {
         &self.store
     }
 
+    /// An immutable-content view of the last durably committed registry state.
+    /// A separate pin owner can keep issuing fresh pins while this controller
+    /// performs blocking retrieval. Snapshot content is shared through Arc.
+    #[must_use]
+    pub fn pinning_view(&self) -> LiveStationXmlRegistry {
+        self.registry.clone()
+    }
+
     /// Fixed-size registry state at an injected observation boundary.
     pub fn summary(
         &self,
@@ -829,11 +861,13 @@ fn classify_attempt(
         return ClassifiedAttempt {
             transport,
             transport_failure: Some(summarize_transport_failure(&failure)),
-            response: attempt
-                .result
-                .as_ref()
-                .ok()
-                .map(|response| summarize_response(response, profile.maximum_body_bytes)),
+            response: attempt.result.as_ref().ok().map(|response| {
+                summarize_response(
+                    response,
+                    profile.maximum_body_bytes,
+                    profile.repeated_utf8_charset,
+                )
+            }),
             disposition: ClassifiedDisposition::Failure {
                 category: LiveStationXmlFailureCategory::Transport,
                 outcome: LiveStationXmlRetrievalAdapterOutcome::TransportRejected,
@@ -851,7 +885,11 @@ fn classify_attempt(
             },
         },
         Ok(response) => {
-            let response_summary = summarize_response(&response, profile.maximum_body_bytes);
+            let response_summary = summarize_response(
+                &response,
+                profile.maximum_body_bytes,
+                profile.repeated_utf8_charset,
+            );
             if !complete_response_transport(&attempt.evidence, &response) {
                 return ClassifiedAttempt {
                     transport,
@@ -902,7 +940,10 @@ fn classify_attempt(
                     },
                 };
             }
-            if !stationxml_media_type(response.media_type.as_deref()) {
+            if !stationxml_media_type(
+                response.media_type.as_deref(),
+                profile.repeated_utf8_charset,
+            ) {
                 return ClassifiedAttempt {
                     transport,
                     transport_failure: None,
@@ -920,7 +961,7 @@ fn classify_attempt(
                 retrieved.utc,
                 request.url.clone(),
             ) {
-                Ok(provenance) => provenance,
+                Ok(provenance) => provenance.with_admission_profile(profile.admission_profile),
                 Err(_) => {
                     return ClassifiedAttempt {
                         transport,
@@ -1089,6 +1130,7 @@ fn summarize_transport_failure(
 fn summarize_response(
     response: &BoundedHttpsResponse,
     maximum_body_bytes: usize,
+    repeated_utf8_charset: bool,
 ) -> LiveStationXmlResponseEvidenceSummary {
     LiveStationXmlResponseEvidenceSummary {
         status: response.status,
@@ -1107,7 +1149,10 @@ fn summarize_response(
             .media_type
             .as_deref()
             .map(|value| hash_text(b"eew-stationxml-media-type-header-v1\0", value)),
-        stationxml_media_type_accepted: stationxml_media_type(response.media_type.as_deref()),
+        stationxml_media_type_accepted: stationxml_media_type(
+            response.media_type.as_deref(),
+            repeated_utf8_charset,
+        ),
         content_encoding_header_sha256: response
             .content_encoding
             .as_deref()
@@ -1127,7 +1172,7 @@ fn summarize_response(
     }
 }
 
-fn stationxml_media_type(value: Option<&str>) -> bool {
+fn stationxml_media_type(value: Option<&str>, repeated_utf8_charset: bool) -> bool {
     let Some(value) = value else {
         return false;
     };
@@ -1143,7 +1188,8 @@ fn stationxml_media_type(value: Option<&str>) -> bool {
         let Some((name, value)) = parameter.trim().split_once('=') else {
             return false;
         };
-        if charset_seen || !name.trim().eq_ignore_ascii_case("charset") {
+        if (charset_seen && !repeated_utf8_charset) || !name.trim().eq_ignore_ascii_case("charset")
+        {
             return false;
         }
         let value = value.trim();
@@ -1236,6 +1282,18 @@ fn profile_identity(
     hasher.text("target", &profile.request_target)?;
     hasher.text("user_agent", &profile.user_agent)?;
     hasher.text("accept", LIVE_STATIONXML_MEDIA_TYPE)?;
+    if profile.repeated_utf8_charset {
+        hasher.text(
+            "response_media_policy",
+            "application-xml/repeated-utf8-charset/1",
+        )?;
+    }
+    if profile.admission_profile != eew_ingest::StationXmlAdmissionProfile::LegacyV2 {
+        hasher.text(
+            "stationxml_admission",
+            profile.admission_profile.parser_identity(),
+        )?;
+    }
     hasher.text("accept_encoding", LIVE_STATIONXML_ACCEPT_ENCODING)?;
     hasher.number("maximum_header_bytes", profile.limits.maximum_header_bytes)?;
     hasher.number(

@@ -240,6 +240,49 @@ fn measures_agree(measure: Measure, label: &str) -> bool {
 /// Length of one arm of a pin bracket, in pixels.
 pub const PIN_ARM_PX: f32 = 7.0;
 
+/// Radius of a modelled point-source star, distinct from a private site diamond.
+pub const SOURCE_POINT_RADIUS_PX: f32 = 7.0;
+
+/// Shared four-point star geometry for the map and its legend.
+#[must_use]
+pub fn source_star_points(centre: Point, radius: f32) -> Vec<Point> {
+    let inset = radius * 0.28;
+    vec![
+        Point::new(centre.x, centre.y - radius),
+        Point::new(centre.x + inset, centre.y - inset),
+        Point::new(centre.x + radius, centre.y),
+        Point::new(centre.x + inset, centre.y + inset),
+        Point::new(centre.x, centre.y + radius),
+        Point::new(centre.x - inset, centre.y + inset),
+        Point::new(centre.x - radius, centre.y),
+        Point::new(centre.x - inset, centre.y - inset),
+        Point::new(centre.x, centre.y - radius),
+    ]
+}
+
+/// Paints one original source point without asserting location uncertainty.
+pub fn push_source_point(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    point: &eew_products::geometry::GeoPoint,
+) {
+    let centre = projection.project_point(point);
+    let content = projection.content();
+    if centre.x < content.x
+        || centre.x > content.right()
+        || centre.y < content.y
+        || centre.y > content.bottom()
+    {
+        return;
+    }
+    scene.push_cased_polyline(
+        source_star_points(centre, SOURCE_POINT_RADIUS_PX),
+        neutral::TEXT_PRIMARY,
+        neutral::CANVAS,
+        None,
+    );
+}
+
 /// Radius of an unselected private monitored-site diamond.
 pub const SITE_MARK_RADIUS_PX: f32 = 4.5;
 /// Radius of the selected private monitored-site diamond.

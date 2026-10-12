@@ -53,6 +53,9 @@ use crate::{
     scenario::ScheduledProduct,
 };
 
+#[cfg(test)]
+mod magnitude_natural_tests;
+
 /// The most records one session contributes to a detection run.
 ///
 /// Below the archive runner's own ceiling on purpose. A session that would
@@ -71,7 +74,16 @@ pub struct BarrierReasonCount {
 /// What one detection run found, without any sample values.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DetectionRunSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_motion: Option<crate::station_motion::MotionRunSummary>,
     pub schema_version: &'static str,
+    /// Actual explicit input selection; absent on the unchanged legacy summary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_processing: Option<crate::historical::HistoricalStationProcessing>,
+    /// Frames actually offered to StationProcessor, including unavailable ones.
+    /// Pipeline emissions can include a final frame not returned by the runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frames_consumed: Option<u64>,
     pub runner_identity: &'static str,
     /// True only when the ADR-0041 runner completed successfully.
     pub scientific_path_available: bool,
@@ -127,6 +139,8 @@ pub struct DetectionRunSummary {
 
 #[derive(Clone, Debug)]
 struct RunContext {
+    motion_summary: Option<crate::station_motion::MotionRunSummary>,
+    station_processing: Option<crate::historical::HistoricalStationProcessing>,
     records_admitted: u64,
     records_refused: u64,
     records_normalized: u64,
@@ -146,9 +160,13 @@ struct RunContext {
 pub struct DetectionRun {
     scheduled: Vec<ScheduledProduct>,
     summary: DetectionRunSummary,
+    magnitude_windows: Vec<crate::station_motion::MagnitudeWaveformWindow>,
 }
 
 impl DetectionRun {
+    pub(crate) fn magnitude_windows(&self) -> &[crate::station_motion::MagnitudeWaveformWindow] {
+        &self.magnitude_windows
+    }
     /// Products in schedule order.
     #[must_use]
     pub fn scheduled(&self) -> &[ScheduledProduct] {
@@ -163,10 +181,18 @@ impl DetectionRun {
     /// A raw-only session, and what prevented its scientific path.
     #[must_use]
     fn unavailable(context: RunContext, reason: String) -> Self {
+        let mut motion_summary = context.motion_summary;
+        if let Some(summary) = motion_summary.as_mut() {
+            summary.unavailable_reason = Some(reason.clone());
+        }
         Self {
+            magnitude_windows: Vec::new(),
             scheduled: Vec::new(),
             summary: DetectionRunSummary {
-                schema_version: "eew.detection-run.summary/2",
+                station_motion: motion_summary,
+                schema_version: summary_schema(context.station_processing),
+                station_processing: context.station_processing,
+                frames_consumed: context.station_processing.map(|_| 0),
                 runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
                 scientific_path_available: false,
                 scientific_path_unavailable_reason: Some(reason),
@@ -233,7 +259,12 @@ pub fn admit_session_metadata(
     // No declared retrieval URL means no provenance, and metadata admitted
     // without provenance is metadata whose origin nobody can check. The bytes
     // are still taken, so the viewport read's own accounting is unchanged.
-    let Some(source_url) = descriptor.metadata_source_url.clone() else {
+    if descriptor.metadata_source_url.is_none()
+        && descriptor
+            .files
+            .iter()
+            .all(|file| file.metadata_source_url.is_none())
+    {
         for file in session.files_mut() {
             if file.reference.kind == ReferenceKind::StationMetadata {
                 let _ = file.take_verified_bytes();
@@ -243,7 +274,7 @@ pub fn admit_session_metadata(
             .refusals
             .push("the session declares no metadata source URL".to_owned());
         return Ok(metadata);
-    };
+    }
     let mut metadata_index = 0_usize;
     for file in session.files_mut() {
         if file.reference.kind != ReferenceKind::StationMetadata {
@@ -256,6 +287,17 @@ pub fn admit_session_metadata(
                 .ok_or_else(|| BackendError::VerifiedBytesConsumed {
                     path: reference.clone(),
                 })?;
+        let Some(source_url) = file
+            .reference
+            .metadata_source_url
+            .as_ref()
+            .or(descriptor.metadata_source_url.as_ref())
+        else {
+            metadata
+                .refusals
+                .push(format!("{reference} declares no metadata source URL"));
+            continue;
+        };
         let provenance = StationXmlSnapshotProvenance::new(
             eew_domain::ProviderId::new(descriptor.provider.as_str()).map_err(|error| {
                 BackendError::HistoricalSessionInvalid {
@@ -313,15 +355,40 @@ pub fn run(
     descriptor: &crate::historical::HistoricalSession,
     archive: &crate::archive::ArchiveRead,
 ) -> Result<DetectionRun, BackendError> {
+    run_with_frame_observer(producer, session_origin, descriptor, archive, |_frame| {})
+}
+
+/// Observes exact consumed physical frames for bounded local development
+/// reference checks. This publishes no sample values and changes no producer.
+pub fn run_with_frame_observer(
+    producer: &ProducerIdentity,
+    session_origin: ProtocolTimestamp,
+    descriptor: &crate::historical::HistoricalSession,
+    archive: &crate::archive::ArchiveRead,
+    mut observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
+) -> Result<DetectionRun, BackendError> {
     let records: Vec<Arc<NormalizedWaveformRecord>> = archive.normalized().to_vec();
     let records_admitted = u64::try_from(archive.records_read()).unwrap_or(u64::MAX);
     let records_refused = u64::try_from(archive.refused_count()).unwrap_or(u64::MAX);
     let records_beyond_limit = archive.records_beyond_detection_limit();
     let records_not_normalized = archive.records_not_normalized();
-    let config = detector_input_config()?;
+    let config = detector_input_config(descriptor.station_processing)?;
     let configuration_sha256 = hash_configuration(&config)?;
+    let motion_summary = descriptor
+        .station_motion_development
+        .as_ref()
+        .map(|motion| {
+            crate::station_motion::MotionRunSummary::unavailable(
+                motion,
+                &configuration_sha256,
+                "not run".to_owned(),
+            )
+        })
+        .transpose()?;
     let records_normalized = u64::try_from(records.len()).unwrap_or(u64::MAX);
     let mut context = RunContext {
+        motion_summary,
+        station_processing: descriptor.station_processing,
         records_admitted,
         records_refused,
         records_normalized,
@@ -394,10 +461,20 @@ pub fn run(
     let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), build_detector)
         .map_err(station_failed)?;
     let mut scheduled = Vec::new();
+    let mut motion = crate::station_motion::Publisher::new(
+        producer,
+        descriptor,
+        archive,
+        &context.configuration_sha256,
+    )?;
     let mut candidates = 0_u64;
     let mut picks = 0_u64;
     let session_start_nanos = session_origin.utc().unix_nanos();
     for frame in result.frames() {
+        observe_frame(frame);
+        if let Some(publisher) = motion.as_mut() {
+            scheduled.extend(publisher.observe(frame)?);
+        }
         let created_utc = frame.summary().processing_completed_at_utc;
         let scheduled_at_ns = offset_ns(session_start_nanos, created_utc.unix_nanos());
         // Historical replay has no measured wall-runtime station latency. Its
@@ -442,6 +519,9 @@ pub fn run(
             });
         }
     }
+    if let Some(publisher) = motion.as_mut() {
+        scheduled.extend(publisher.finish()?);
+    }
     // Event-time order, so a replay releases them in the order they happened
     // rather than in the order the frames were processed.
     scheduled.sort_by_key(|product| product.at_ns);
@@ -460,10 +540,30 @@ pub fn run(
         .map(|group| group.maximum_component_availability_spread_nanos)
         .max()
         .unwrap_or(0);
+    let mut magnitude_windows = motion
+        .as_mut()
+        .map(|publisher| std::mem::take(&mut publisher.magnitude_windows))
+        .unwrap_or_default();
+    magnitude_windows.sort_by_key(|window| (window.at_ns, window.instrument_group));
+    let (nowcast_products, nowcast_summary) =
+        crate::nowcast::run(producer, descriptor, &scheduled)?;
+    scheduled.extend(nowcast_products);
+    scheduled.sort_by_key(|product| product.at_ns);
+    if let Some(publisher) = motion.as_mut()
+        && publisher.summary.direct_nowcast.is_some()
+    {
+        publisher.summary.direct_nowcast = Some(nowcast_summary);
+    }
     Ok(DetectionRun {
+        magnitude_windows,
         scheduled,
         summary: DetectionRunSummary {
-            schema_version: "eew.detection-run.summary/2",
+            station_motion: motion.map(|publisher| publisher.summary),
+            schema_version: summary_schema(context.station_processing),
+            station_processing: context.station_processing,
+            frames_consumed: context
+                .station_processing
+                .map(|_| u64::try_from(result.frames().len()).unwrap_or(u64::MAX)),
             runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
             scientific_path_available: true,
             scientific_path_unavailable_reason: None,
@@ -599,7 +699,7 @@ pub fn miniseed_limits() -> MiniSeedLimits {
     MiniSeedLimits::default()
 }
 
-fn build_detector(rate_hz: f64) -> Result<StaLtaDetector, StationError> {
+pub(crate) fn build_detector(rate_hz: f64) -> Result<StaLtaDetector, StationError> {
     StaLtaDetector::new(StaLtaConfig::unselected(), rate_hz).map_err(|error| {
         StationError::UnusableDetector {
             rate_hz,
@@ -626,15 +726,34 @@ fn offset_ns(session_start_nanos: i64, instant_nanos: i64) -> u64 {
     u64::try_from(instant_nanos.saturating_sub(session_start_nanos)).unwrap_or(0)
 }
 
-fn detector_input_config() -> Result<eew_core::DetectorInputPipelineConfig, BackendError> {
+fn summary_schema(
+    selection: Option<crate::historical::HistoricalStationProcessing>,
+) -> &'static str {
+    if selection.is_some() {
+        "eew.detection-run.summary/3"
+    } else {
+        "eew.detection-run.summary/2"
+    }
+}
+
+pub(crate) fn detector_input_config(
+    selection: Option<crate::historical::HistoricalStationProcessing>,
+) -> Result<eew_core::DetectorInputPipelineConfig, BackendError> {
     let invalid = |error: &dyn std::fmt::Display| BackendError::HistoricalSessionInvalid {
         reason: format!("the detector-input configuration is unusable: {error}"),
     };
-    Ok(eew_core::DetectorInputPipelineConfig::new(
+    // Explicit /5 uses the same bounded assembly configuration as the admitted
+    // physical development consumer. Released sessions keep their old limits.
+    let (maximum_pending_records, maximum_pending_windows) = if selection.is_some() {
+        (512, 2_048)
+    } else {
+        (64, 256)
+    };
+    let config = eew_core::DetectorInputPipelineConfig::new(
         eew_core::ComponentAssemblyConfig::new(
             eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
-            64,
-            256,
+            maximum_pending_records,
+            maximum_pending_windows,
             64,
             32,
             128,
@@ -649,5 +768,12 @@ fn detector_input_config() -> Result<eew_core::DetectorInputPipelineConfig, Back
         eew_core::CanonicalOrientationConfig::bounded(),
         eew_core::ComponentCoherenceConfig::new(2, 32, 32, 4_096)
             .map_err(|error| invalid(&error))?,
-    ))
+    );
+    Ok(if selection.is_some() {
+        config.with_response_correction_profile(
+            eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
+        )
+    } else {
+        config
+    })
 }

@@ -29,6 +29,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity;
 
+pub(crate) mod arrival;
+pub(crate) mod motion;
+pub mod policy;
+pub mod review;
+
 /// Versioned mutable local-file format. It is configuration, not evidence.
 pub const SITE_REGISTRY_SCHEMA: &str = "eew.monitored-site-registry/1";
 /// Hard ceiling checked before a registry file is allocated or decoded.

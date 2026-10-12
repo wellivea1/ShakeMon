@@ -2000,7 +2000,13 @@ fn private_input_fixture(base_utc_unix_nanos: i64) -> Result<PrivateVerifierInpu
         .enumerate()
         .map(|(index, root)| PrivateRootBinding {
             root: *root,
-            path: format!(r"C:\eew-rt0-private-root-{index}"),
+            // Authored facts are decoded on every CI host; no root is opened.
+            // Keep the production host-native absolute-path validation intact.
+            path: if cfg!(windows) {
+                format!(r"C:\eew-rt0-private-root-{index}")
+            } else {
+                format!("/eew-rt0-private-root-{index}")
+            },
         })
         .collect();
     let steps: Vec<_> = REQUIRED_CHANGE_KINDS
@@ -2509,11 +2515,31 @@ mod tests {
     #[test]
     fn deterministic_private_fuzz_fixture_reaches_success_path() {
         let fixture = private_input_fixture(1_800_000_000_000_000_000).unwrap();
+        assert!(
+            fixture
+                .sync_policy
+                .roots
+                .iter()
+                .all(|root| Path::new(&root.path).is_absolute())
+        );
         let bytes = canonical_json(&fixture, "private fuzz fixture").unwrap();
         assert!(decode_private_input(&bytes).is_ok());
         exercise_fuzz_input(b"fixture");
         exercise_fuzz_input(b"fixture\0\0x");
         exercise_fuzz_input(b"{");
+    }
+
+    #[test]
+    fn synthetic_fixture_does_not_admit_relative_protected_paths() {
+        let mut fixture = private_input_fixture(1_800_000_000_000_000_000).unwrap();
+        fixture.sync_policy.roots[0].path = "relative-private-root".to_owned();
+        let bytes = canonical_json(&fixture, "relative-path fixture").unwrap();
+        let error = decode_private_input(&bytes).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("a protected path must be absolute")
+        );
     }
 
     #[cfg(windows)]

@@ -15,6 +15,90 @@ NOT AN OFFICIAL EARTHQUAKE WARNING SOURCE
 DO NOT USE FOR PROTECTIVE ACTION
 ```
 
+## Qualified-count production/reference composition
+
+The Rust `event-rich-qualified-count-candidate-development` command emits
+version 2 observation ranges for each unselected method: operational state,
+post-observation characteristic availability and noise updates. Version 1 results
+remain readable by the offline join with detector readiness marked unrecorded.
+
+Join hash-bound annual catalog/phase metadata to the actual observation ledger:
+
+```text
+uv run --offline --locked --all-extras python -m eew_reference.primary_development_join \
+  --pilot-result /private/pilot/result.json --pilot-sha256 <sha256> \
+  --phase-bindings /private/phase-bindings.json --phase-bindings-sha256 <sha256> \
+  --output /private/new-join.json
+```
+
+The development binding identifies catalog and phase files plus their original
+retrieval receipts and hashes. Exact network/station/location/channel identity
+is required. Blank `--` locations retain their original form and normalize only
+for joining. Phase timestamps use their own STP header origin and exact decimal
+offset; catalog origin differences remain visible. Provider quality, onset,
+polarity, original rows and unknown analyst/uncertainty fields are retained.
+Nominal references are joined to sample intervals and recorded detector states.
+Missing references and unreviewed candidates stay explicit; this tool performs
+no phase picking, matching, false-pick classification or protected evaluation.
+
+Run the authored waveform/StationXML fixture through the actual Rust exporter
+and independent Python evaluator from this package directory:
+
+```text
+uv run --offline --locked --all-extras pytest tests/test_exp0017_profile_plan.py -k exp0018
+```
+
+The check reconstructs source ownership, native timestamps, metadata lineage,
+warmup and reset state before opening the filtered candidate sidecar. It keeps
+digital counts unscaled, distinguishes total valid samples from comparison
+interval samples, and checks deterministic export, no-clobber behavior and
+cleanup after diagnostic/result failures. The PNG diagnostics show raw counts,
+both filtered series, residuals and eligibility.
+
+The fixture substitutes authored corpus/review bindings only inside tests. It
+does not run the registered natural-data experiment or establish Gate A,
+detector accuracy or latency. Recorded fixture results are in
+[VALIDATION.md](VALIDATION.md#qualified-count-composition--2026-09-05).
+
+For inspectable natural-record development, the separate
+`event-rich-qualified-count-development-export` example command accepts the
+object root, receipt, configuration and its hash, development request and its
+hash, and a new output directory. It verifies declared development stations,
+channels and UTC days before header qualification and decoding. The output is
+bounded to 80 MiB and explicitly identifies itself as a development export.
+It uses the same production processing and typed frames as the frozen exporter.
+Its small header inventory identifies the first record of each qualified profile
+in configured object/record order, before waveform amplitudes are decoded.
+New development exports default to version 2: subtract the first observed
+integer count of each uninterrupted state segment, then apply the existing
+causal filter. Each frame retains the anchor count and exact raw sample identity.
+This assumes constant prehistory; it is not a pre-event mean or a physical unit.
+The 150-sample warmup, qualification, resets and native timestamps stay explicit.
+Append `zero_state` to select the version 1 initialization convention. The frozen
+EXP-0018 command retains zero-state behavior.
+
+New count bases and development manifests carry `miniseed_parser_identity`.
+It participates in the basis content hash, and a decoder change clears causal
+state and warmup with `decoder_identity_changed`. The evaluator checks every
+basis against the declared decoder before reconstructing reference values.
+Released bases/manifests without this additive field remain readable; their
+decoder lineage is unknown rather than inferred. `zero_state` selects filter
+initialization only; it does not select the legacy miniSEED decoder.
+
+From this package directory, `eew-qualified-count-development-evaluate --help`
+describes the matching independent evaluator. It verifies the manifest hash,
+reconstructs the source/time/reset contract and SciPy reference, then opens the
+candidate values. Optional hash-bound review criteria select reference-based
+inspection windows. For version 2, the independent realization filters raw counts
+with SciPy constant-prehistory SOS state and verifies every anchor against raw
+ownership before candidate access. Version 1 exports remain readable. These
+diagnostics remain bounded to 32 MiB and the result to
+1 MiB. Development plots explicitly label the production and reference series.
+Every invocation uses new output paths outside Git. Development permits
+diagnosis and retries on its declared inputs; its outputs cannot be read as a
+registered EXP-0018 run. A numerical pass still needs the applicable Gate A
+development review before detector tuning.
+
 ## Layout
 
 | Module | Contents |
@@ -266,10 +350,10 @@ uv run --offline --locked --all-extras pytest -m "not requires_fdsn_stationxml_x
 ```
 
 From the repository root, `cargo xtask python` runs that same network-free gate,
-and `cargo xtask ci` includes it. The self-contained suite has 281 tests and
-zero skipped tests. To run the separate exact-schema gate, set
+and `cargo xtask ci` includes it. The self-contained suite excludes the separate
+exact-schema test. To run that gate, set
 `EEW_FDSN_STATIONXML_1_2_XSD` to the absolute path of the exact FDSN
-StationXML 1.2 XSD and run all 282 tests:
+StationXML 1.2 XSD and run all tests:
 
 ```bash
 uv run --offline --locked --all-extras pytest

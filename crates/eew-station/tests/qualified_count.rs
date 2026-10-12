@@ -52,9 +52,10 @@ impl Archive {
         })
     }
 
-    fn record(
+    fn record_bytes(
         &self,
         metadata: &AdmittedStationXmlSnapshot,
+        bytes: &[u8],
     ) -> Result<Arc<eew_core::NormalizedWaveformRecord>, Box<dyn Error>> {
         let origin = ArchiveOrigin {
             provider: "qualified-count-public-fixture".to_owned(),
@@ -65,7 +66,7 @@ impl Archive {
         Ok(Arc::new(normalize_archive_record(
             &self.writer,
             &origin,
-            PROFILE_6B91,
+            bytes,
             0,
             MiniSeedLimits::default(),
             &[metadata],
@@ -113,8 +114,25 @@ fn clock() -> Result<ManualClock, Box<dyn Error>> {
 }
 
 fn count_frames() -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
+    count_frames_with_initialization(eew_core::QualifiedCountInitialization::ZeroState)
+}
+
+fn count_frames_with_initialization(
+    initialization: eew_core::QualifiedCountInitialization,
+) -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
+    count_frames_scoped(initialization, false)
+}
+
+fn count_frames_scoped(
+    initialization: eew_core::QualifiedCountInitialization,
+    development: bool,
+) -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
     let archive = Archive::new()?;
-    let record = archive.record(&snapshot()?)?;
+    let mut raw = PROFILE_6B91.to_vec();
+    if development {
+        raw[61] = 97;
+    }
+    let record = archive.record_bytes(&snapshot()?, &raw)?;
     let mut assembler = ComponentAssembler::with_release_policy(
         ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
         ComponentReleasePolicy::CoverageWatermark,
@@ -122,8 +140,14 @@ fn count_frames() -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error
     assembler.ingest(&record, MonotonicTimestamp::from_nanos(1))?;
     let windows = assembler.finish()?;
     let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
-    let mut input =
-        QualifiedCountDetectorInputAnalyzer::new(QualifiedCountDetectorInputConfig::new(8, 1_024)?);
+    let config =
+        QualifiedCountDetectorInputConfig::new(8, 1_024)?.with_initialization(initialization);
+    let config = if development {
+        config.with_development_profile97()
+    } else {
+        config
+    };
+    let mut input = QualifiedCountDetectorInputAnalyzer::new(config);
     let clock = clock()?;
     let mut frames = Vec::new();
     for window in windows {
@@ -246,6 +270,110 @@ fn qualified_count_frame_reaches_unselected_recursive_sta_lta_candidate()
         valid_values.len()
     );
     assert_eq!(usize::try_from(statistics.candidates)?, candidates.len());
+    Ok(())
+}
+
+#[test]
+fn anchored_count_frame_reaches_the_adapter_with_explicit_version_and_mode()
+-> Result<(), Box<dyn Error>> {
+    for development in [false, true] {
+        check_anchored_adapter_scope(development)?;
+    }
+    Ok(())
+}
+
+fn check_anchored_adapter_scope(development: bool) -> Result<(), Box<dyn Error>> {
+    use eew_core::{QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY, QualifiedCountInitialization};
+    let frames = count_frames_scoped(QualifiedCountInitialization::FirstSampleAnchor, development)?;
+    let config = detector_config();
+    let factory = move |rate_hz| {
+        StaLtaDetector::new(config.clone(), rate_hz).map_err(|error| {
+            QualifiedCountStationError::UnusableDetector {
+                rate_hz,
+                detail: error.to_string(),
+            }
+        })
+    };
+    let mut wrong_mode = QualifiedCountStationProcessor::new(
+        QualifiedCountStationProcessorConfig::new(8)?,
+        factory.clone(),
+    );
+    assert_eq!(
+        wrong_mode.observe(&frames[0], &clock()?),
+        Err(QualifiedCountStationError::ContradictoryFrame)
+    );
+    assert_eq!(wrong_mode.statistics().frames_observed, 0);
+    let processor_config = QualifiedCountStationProcessorConfig::new(8)?
+        .with_initialization(QualifiedCountInitialization::FirstSampleAnchor);
+    let processor_config = if development {
+        processor_config.with_development_profile97()
+    } else {
+        processor_config
+    };
+    let expected_input = if development {
+        eew_core::QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+    } else {
+        QUALIFIED_COUNT_ANCHORED_INPUT_IDENTITY
+    };
+    let expected_processor = if development {
+        eew_station::QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY
+    } else {
+        eew_station::QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY
+    };
+    if development {
+        let mut old_scope = QualifiedCountStationProcessor::new(
+            QualifiedCountStationProcessorConfig::new(8)?
+                .with_initialization(QualifiedCountInitialization::FirstSampleAnchor),
+            factory.clone(),
+        );
+        assert_eq!(
+            old_scope.observe(&frames[0], &clock()?),
+            Err(QualifiedCountStationError::ContradictoryFrame)
+        );
+        assert_eq!(old_scope.statistics().frames_observed, 0);
+        let mut wrong_initialization = QualifiedCountStationProcessor::new(
+            QualifiedCountStationProcessorConfig::new(8)?.with_development_profile97(),
+            factory.clone(),
+        );
+        assert_eq!(
+            wrong_initialization.observe(&frames[0], &clock()?),
+            Err(QualifiedCountStationError::ContradictoryFrame)
+        );
+        assert_eq!(wrong_initialization.statistics().frames_observed, 0);
+    }
+    let mut processor = QualifiedCountStationProcessor::new(processor_config, factory);
+    let mut candidates = Vec::new();
+    for frame in &frames {
+        assert_eq!(frame.summary().pipeline_identity, expected_input);
+        candidates.extend(
+            processor
+                .observe(frame, &clock()?)?
+                .candidates()
+                .iter()
+                .cloned(),
+        );
+    }
+    assert!(!candidates.is_empty());
+    for candidate in candidates {
+        candidate.validate()?;
+        assert!(
+            candidate
+                .lineage
+                .pipeline_identity
+                .starts_with(expected_input)
+        );
+        assert!(
+            candidate
+                .lineage
+                .pipeline_identity
+                .ends_with(expected_processor)
+        );
+        assert_eq!(
+            candidate.detector.threshold_basis,
+            Some(ThresholdBasis::Unselected)
+        );
+        assert!(!candidate.warning_capability && !candidate.declares_event);
+    }
     Ok(())
 }
 

@@ -6,8 +6,8 @@
 
 use eew_capture::{CaptureReceipt, VerifiedCapture};
 use eew_domain::{
-    ContentHash, EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, RawRecordMetadata,
-    ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
+    ContentHash, EndpointId, EvidenceClass, MetadataEpochTimestamp, MonotonicTimestamp, ProviderId,
+    RawRecordMetadata, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
 };
 use eew_ingest::{
     AdmittedChannelEpoch, AdmittedMiniSeedRecord, AdmittedStationXmlSnapshot, CalibrationSupport,
@@ -149,6 +149,8 @@ pub struct StationXmlSnapshotReference {
     document_source: String,
     document_sender: Option<String>,
     document_created_utc: UtcTimestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_conventions: Option<eew_ingest::StationXmlAdmissionConventions>,
 }
 
 impl StationXmlSnapshotReference {
@@ -167,6 +169,7 @@ impl StationXmlSnapshotReference {
             document_source: snapshot.document_source().to_owned(),
             document_sender: snapshot.document_sender().map(str::to_owned),
             document_created_utc: snapshot.document_created_utc(),
+            admission_conventions: snapshot.admission_conventions(),
         }
     }
 
@@ -293,7 +296,11 @@ impl NormalizedWaveformRecord {
             },
         };
         WaveformNormalizationSummary {
-            schema_version: "eew.waveform-normalization.summary/2",
+            schema_version: if self.metadata.snapshot.admission_conventions.is_some() {
+                "eew.waveform-normalization.summary/3"
+            } else {
+                "eew.waveform-normalization.summary/2"
+            },
             normalizer_identity: self.normalizer_identity,
             evidence_class: self.raw_transport.evidence_class(),
             provider_id: identity.provider().as_str().to_owned(),
@@ -354,6 +361,7 @@ impl NormalizedWaveformRecord {
             metadata_parser_identity: self.metadata.snapshot().parser_identity(),
             metadata_epoch_start_utc: epoch.start_utc(),
             metadata_epoch_end_utc: epoch.end_utc(),
+            metadata_admission_conventions: self.metadata.snapshot.admission_conventions,
             metadata_sample_rate_hz: epoch.sample_rate_hz(),
             input_units: epoch.input_units().map(str::to_owned),
             output_units: epoch.output_units().map(str::to_owned),
@@ -415,8 +423,10 @@ pub struct WaveformNormalizationSummary {
     pub response_sha256: Option<String>,
     pub response_model: Option<ResponseModelSummary>,
     pub metadata_parser_identity: &'static str,
-    pub metadata_epoch_start_utc: UtcTimestamp,
-    pub metadata_epoch_end_utc: Option<UtcTimestamp>,
+    pub metadata_epoch_start_utc: MetadataEpochTimestamp,
+    pub metadata_epoch_end_utc: Option<MetadataEpochTimestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_admission_conventions: Option<eew_ingest::StationXmlAdmissionConventions>,
     pub metadata_sample_rate_hz: f64,
     pub input_units: Option<String>,
     pub output_units: Option<String>,
@@ -1110,19 +1120,19 @@ mod tests {
         assert_eq!(normalized.original_samples(), &original);
         assert_eq!(
             normalized.admitted_miniseed().parser_identity(),
-            "miniseed-rs/0.2.1+eew-preflight/1"
+            "miniseed-rs/0.2.1+eew-preflight/2+eew-steim/1"
         );
         assert_eq!(
             normalized.metadata().epoch().start_utc().unix_nanos(),
-            RECORD_START_NANOS
+            i128::from(RECORD_START_NANOS)
         );
         assert_eq!(
             normalized
                 .metadata()
                 .epoch()
                 .end_utc()
-                .map(UtcTimestamp::unix_nanos),
-            Some(RECORD_END_NANOS)
+                .map(eew_domain::MetadataEpochTimestamp::unix_nanos),
+            Some(i128::from(RECORD_END_NANOS))
         );
         let PhysicalSampleState::Available(physical) = normalized.physical() else {
             return Err("supported velocity metadata did not produce physical values".into());

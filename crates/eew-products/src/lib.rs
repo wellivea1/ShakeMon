@@ -21,14 +21,25 @@
 
 pub mod arrival;
 pub mod detection;
+pub mod direct_motion;
 pub mod geometry;
 pub mod grid;
 pub mod ground_motion;
+pub mod ground_motion_v2;
 pub mod intensity;
+pub mod local_magnitude;
+pub mod motion_envelope;
 pub mod phase_pick;
+pub mod post_event;
 pub mod rupture;
 pub mod site;
+pub mod site_arrival;
+pub mod site_motion;
 pub mod source;
+pub mod source_intensity;
+pub mod source_prediction;
+pub mod source_v2;
+pub mod station_intensity;
 pub mod timing;
 
 use thiserror::Error;

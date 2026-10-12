@@ -13,6 +13,8 @@ extend-exclude = [
 ]
 
 [default.extend-words]
+# Published Boore-Atkinson model prefix and original USGS case identities.
+BA = "BA"
 datas = "datas"
 FinDer = "FinDer"
 libmseed = "libmseed"
@@ -32,3 +34,9 @@ SeisBench = "SeisBench"
 SeisComP = "SeisComP"
 SeedLink = "SeedLink"
 StationXML = "StationXML"
+
+# Exact binary64 reference values are hexadecimal data, not prose. Keep the
+# fixture's explanatory text checked and leave its immutable bit strings intact.
+[type.station-motion-reference]
+extend-glob = ["station-motion-conversion-reference.json", "wood-anderson-reference.json"]
+extend-ignore-re = ['"[0-9a-f]{16}"']

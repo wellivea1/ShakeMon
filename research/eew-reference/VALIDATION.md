@@ -1,9 +1,36 @@
 # Validation and limitations
 
-_Last updated: 2026-08-25._
+_Last updated: 2026-09-05._
 
 This document records what was actually executed, what it established, and what
 remains unverified. A check is listed as passing only if it ran.
+
+## Qualified-count composition — 2026-09-05
+
+Evidence class: project-authored synthetic/fault tests. The EXP-0018 production
+export and independent evaluator ran on authored miniSEED and StationXML under
+Windows x86_64 MSVC, Python 3.14.7, NumPy 2.5.2, SciPy 1.18.0 and ObsPy 1.5.0.
+The focused command in [README](README.md#qualified-count-productionreference-composition)
+passed all nine selected tests. Earlier environment/results below remain their
+original snapshots.
+
+Both fixture streams produced 1,138 filtered samples across six segments:
+238 warmed-up samples, of which 138 were inside the comparison intervals.
+Each stream recorded six explicit resets, five subsequent visible reset frames,
+and zero remaining tracked streams. Maximum compared absolute error was
+7.134e-12 counts, normalized RMSE 1.115e-14, best lag zero samples, and zero
+samplewise tolerance violations under the existing 5e-9 + 5e-12 * abs(reference)
+tolerance. These are fixture agreement results, not natural-signal accuracy.
+
+The run produced five 960x720 indexed PNG diagnostics totaling 105,364 bytes;
+one reset diagnostic was visually inspected. All output artifacts totaled
+235,900 bytes. Injected PNG-cap, result-serialization and result-write failures
+removed partial outputs and left input artifacts unchanged. Deterministic
+export and refusal to overwrite existing output also passed.
+
+The tiny fixture remains below the registered natural-data sample floor, so its
+evaluator verdict is `insufficient_evidence`. No natural Gate A/C1, protected
+evaluation, detector selection, physical-amplitude or latency claim follows.
 
 ## 1. Environment
 
@@ -543,3 +570,20 @@ warning capability, protected comparison, or operational qualification.
   private objects outside Git after separate authorization; nothing in the
   synthetic result establishes real waveform accuracy, detector behavior, or
   warning capability.
+
+## Public audit fixture conformance across platforms
+
+The ADR-0050 and EXP-0011 public synthetic artifacts remain immutable and
+retain their original file and summary hashes. EXP-0011 binds that exact
+committed predecessor file, rather than hashing a newly calculated artifact
+whose floating-point bytes can differ between platform math libraries.
+Reads remain bounded and refuse a changed source hash.
+
+Tests keep exact same-runtime repeatability, frozen-file integrity, configuration,
+registration, metadata and categorical verdicts. Cross-platform calculations
+use the existing Rust coefficient, whole-vector, geometry and state boundaries;
+other derived values use the existing 5e-9 + 5e-12 * abs(reference) fixture
+convention. Calculated sample-bit digests describe the actual local values and
+the generated summary digest is verified. The byte-exact CLI check remains
+distinct from numerical conformance. No fixture is regenerated in place and
+no registered natural/protected scientific criterion or production DSP changes.

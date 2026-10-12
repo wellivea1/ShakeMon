@@ -162,12 +162,14 @@ dependencies = [
 name = "eew-backend"
 version = "0.1.0"
 dependencies = [
+ "eew-capture",
  "eew-core",
  "eew-detect",
  "eew-domain",
  "eew-ingest",
  "eew-products",
  "eew-protocol",
+ "eew-source",
  "eew-station",
  "miniseed-rs",
  "serde",
@@ -219,6 +221,7 @@ dependencies = [
  "eew-domain",
  "eew-products",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -290,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "eew-domain",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -298,11 +302,24 @@ name = "eew-protocol"
 version = "0.1.0"
 dependencies = [
  "eew-domain",
+ "hex",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "time",
+]
+
+[[package]]
+name = "eew-source"
+version = "0.1.0"
+dependencies = [
+ "eew-domain",
+ "eew-products",
+ "libm",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
@@ -568,6 +585,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -726,9 +749,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.42"
+version = "0.23.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c54fcab019b409d04215d3a17cb438fd7fbf192ee61461f20f4fe18704bc138"
+checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
 dependencies = [
  "once_cell",
  "ring",

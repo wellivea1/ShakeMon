@@ -3,7 +3,7 @@
 //! **This is not the selected baseline.** Planning document 08 section 5.1
 //! requires the baseline to be chosen "through a narrow development-only
 //! comparison among interpretable methods", and that comparison needs the
-//! primary development corpus and DSP Gate A, neither of which exists. What
+//! primary development corpus and Gate A for each consumed representation. What
 //! this is, is one interpretable method implemented so that the comparison has
 //! something to compare — which section 5.1 of the build plan and the
 //! completion matrix's SC-SP-01 both permit in parallel with the gate.
@@ -463,6 +463,13 @@ impl Detector {
 }
 
 impl CandidateDetector for Detector {
+    fn configuration(&self) -> Result<crate::DetectorConfiguration, serde_json::Error> {
+        Ok(crate::DetectorConfiguration {
+            sample_rate_hz: self.sample_rate_hz,
+            parameters: serde_json::to_value(&self.config)?,
+        })
+    }
+
     fn detector(&self) -> &'static str {
         DETECTOR
     }

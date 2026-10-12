@@ -9,10 +9,11 @@
 //! hardened into three different shapes.
 //!
 //! [`CandidateDetector`] is deliberately narrow. It carries what section 5.1's
-//! six properties need observed and nothing else: no configuration type, no
-//! tuning surface, and no way to ask a detector how well it is doing. The last
+//! six properties need observed, including the instantiated configuration for
+//! provenance. There is no tuning surface or way to ask how well it is doing. The last
 //! of those is the point. A trait with a `score()` on it would be a trait that
-//! invited a comparison this project is not permitted to run yet.
+//! invited this interface to claim performance; evaluation belongs to a
+//! separately scoped driver with the required evidence gates.
 
 use serde::Serialize;
 
@@ -86,6 +87,15 @@ pub struct Step {
     pub candidate: Option<Onset>,
 }
 
+/// The fixed parameters and actual rate used to instantiate a detector.
+/// Learned state and observation counters are excluded. The method/version
+/// separately identify how these parameters produce the internal coefficients.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DetectorConfiguration {
+    pub sample_rate_hz: f64,
+    pub parameters: serde_json::Value,
+}
+
 /// One causal single-station candidate detector.
 ///
 /// Every implementor must hold the six properties planning document 08 section
@@ -97,6 +107,13 @@ pub trait CandidateDetector {
     fn detector(&self) -> &'static str;
     /// The implementation version.
     fn detector_version(&self) -> &'static str;
+    /// Complete, immutable configuration actually used by this instance.
+    ///
+    /// # Errors
+    /// Returns a serialization error when the configuration cannot be retained.
+    /// Implementors must include every answer-affecting parameter, without
+    /// learned state. This read-only method preserves trait-object comparison.
+    fn configuration(&self) -> Result<DetectorConfiguration, serde_json::Error>;
     /// How this detector's thresholds were arrived at.
     ///
     /// On the trait because it is the one thing a comparison must not be able

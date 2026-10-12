@@ -41,18 +41,21 @@ pub enum View {
     Stations,
     /// Component traces from the open session.
     Waveforms,
+    /// Private monitored-site references and local configuration.
+    Sites,
     /// Product lineage and identities.
     Provenance,
 }
 
 impl View {
     /// Every destination, in rail order.
-    pub const fn all() -> [Self; 5] {
+    pub const fn all() -> [Self; 6] {
         [
             Self::Map,
             Self::Products,
             Self::Stations,
             Self::Waveforms,
+            Self::Sites,
             Self::Provenance,
         ]
     }
@@ -64,6 +67,7 @@ impl View {
             Self::Products => "Products",
             Self::Stations => "Stations",
             Self::Waveforms => "Waveforms",
+            Self::Sites => "Sites",
             Self::Provenance => "Lineage",
         }
     }
@@ -192,6 +196,24 @@ fn glyph(painter: &egui::Painter, view: View, centre: egui::Pos2, tint: eew_viz:
                 previous = next;
             }
         }
+        View::Sites => {
+            painter.circle_stroke(egui::pos2(centre.x, centre.y - 2.0), 5.0, stroke);
+            painter.circle_filled(egui::pos2(centre.x, centre.y - 2.0), 1.5, paint(tint));
+            painter.line_segment(
+                [
+                    egui::pos2(centre.x - 3.5, centre.y + 1.5),
+                    egui::pos2(centre.x, centre.y + size),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(centre.x + 3.5, centre.y + 1.5),
+                    egui::pos2(centre.x, centre.y + size),
+                ],
+                stroke,
+            );
+        }
         View::Provenance => {
             // A chain of links descending: what produced what.
             for y in [centre.y - size, centre.y, centre.y + size] {
@@ -272,9 +294,207 @@ pub fn products(
     }
 
     ui.add_space(rhythm::SECTION_GAP);
+    direct_nowcast_details(ui, projected);
+    source_prediction_details(ui, projected);
+    source_intensity_details(ui, projected);
     station_product_details(ui, projected);
     ui.add_space(rhythm::SECTION_GAP);
+    lifecycle_details(ui, projected);
+    ui.add_space(rhythm::SECTION_GAP);
+    decision_details(ui, projected);
+    ui.add_space(rhythm::SECTION_GAP);
     product_ledger(ui, projected);
+}
+
+pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
+    use eew_backend::lifecycle::LifecycleViewScope;
+    section(ui, "Event lifecycle");
+    note(
+        ui,
+        "Source solutions unavailable. Recorded leases have no client countdown; data age and host UTC quality are unqualified.",
+    );
+    if projected.lifecycle_views().is_empty() {
+        note(ui, "No lifecycle owner view has been published.");
+    }
+    for projection in projected.lifecycle_views() {
+        let view = &projection.view;
+        ui.label(format!("Authority {}", view.authority_sha256.to_hex()));
+        ui.label(format!(
+            "Evidence: {:?}; journal generation {}; acknowledged commit {}",
+            view.current_writer.evidence_class,
+            view.journal_generation,
+            view.acknowledged_head.sequence
+        ));
+        ui.label(format!(
+            "Registration {}; checkpoint {}",
+            view.registration_sha256.to_hex(),
+            view.checkpoint_sha256.to_hex()
+        ));
+        if view.storage_faulted {
+            note(
+                ui,
+                "Storage degraded: showing the last acknowledged state; verified reopen is required.",
+            );
+        }
+        if view.lease_clock_faulted {
+            note(
+                ui,
+                "Lease clock degraded: deadlines remain as recorded; expiry processing is unavailable.",
+            );
+        }
+        match view.scope {
+            LifecycleViewScope::ModeMismatch => note(
+                ui,
+                "Lifecycle records are unavailable in the current session mode.",
+            ),
+            LifecycleViewScope::PublicationBound => note(
+                ui,
+                "Lifecycle records exceed the configured publication bounds and are unavailable.",
+            ),
+            LifecycleViewScope::Admitted => {
+                if projection.rows.is_empty() {
+                    note(
+                        ui,
+                        "No event records are retained in the current owner cache.",
+                    );
+                }
+                for row in &projection.rows {
+                    ui.separator();
+                    ui.label(format!(
+                        "Event {} / revision {} — {} ({})",
+                        row.event_sequence, row.revision, row.state, row.change
+                    ));
+                    if let Some(previous) = row.supersedes_revision {
+                        ui.label(format!("Supersedes revision {previous}"));
+                    }
+                    ui.label(format!(
+                        "Reported host UTC {}; clock epoch {}",
+                        row.generated_utc, row.clock_epoch
+                    ));
+                    ui.label(format!(
+                        "Recorded monotonic generation {} ns; expiry {} ns",
+                        row.generated_monotonic_nanos, row.expiry_monotonic_nanos
+                    ));
+                    for parent in &row.parents {
+                        ui.label(format!("Parent {parent}"));
+                    }
+                    for replacement in &row.replacements {
+                        ui.label(format!("Replacement {replacement}"));
+                    }
+                    for reference in &row.evidence_refs {
+                        ui.label(format!("Evidence {reference}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
+    use eew_backend::decision::DecisionViewScope;
+    section(ui, "Local decision lifecycle");
+    note(
+        ui,
+        "Recorded bookkeeping. Scientific policy and notifications unavailable. Policy references are unverified; data age and host UTC quality are unqualified. Recorded leases have no client countdown.",
+    );
+    if projected.decision_views().is_empty() {
+        note(ui, "No decision owner view has been published.");
+    }
+    for projection in projected.decision_views() {
+        let view = &projection.view;
+        ui.label(format!(
+            "Decision authority {}; evidence {:?}; acknowledged commit {}",
+            view.authority_sha256.to_hex(),
+            view.current_writer.evidence_class,
+            view.acknowledged_head.sequence
+        ));
+        ui.label(format!(
+            "Registration {}; checkpoint {}",
+            view.registration_sha256.to_hex(),
+            view.checkpoint_sha256.to_hex()
+        ));
+        if view.storage_faulted {
+            note(
+                ui,
+                "Decision storage degraded: showing the last acknowledged state; verified reopen is required.",
+            );
+        }
+        if view.lease_clock_faulted {
+            note(
+                ui,
+                "Decision lease clock degraded: deadlines remain as recorded; expiry processing is unavailable.",
+            );
+        }
+        match view.scope {
+            DecisionViewScope::ModeMismatch => note(
+                ui,
+                "Decision records are unavailable in the current session mode.",
+            ),
+            DecisionViewScope::PublicationBound => note(
+                ui,
+                "Decision records exceed the configured publication bounds and are unavailable.",
+            ),
+            DecisionViewScope::Admitted => {
+                if projection.records.is_empty() {
+                    note(
+                        ui,
+                        "No decision records are retained in the current owner cache.",
+                    );
+                }
+                for record in &projection.records {
+                    ui.separator();
+                    ui.label(format!(
+                        "Decision {} / revision {} — {:?} ({:?}); cause {:?}",
+                        record.identity.decision_id.sequence,
+                        record.identity.revision,
+                        record.state,
+                        record.action,
+                        record.cause
+                    ));
+                    if let Some(previous) = record.supersedes_revision {
+                        ui.label(format!("Supersedes revision {previous}"));
+                    }
+                    ui.label(format!(
+                        "Policy class {:?}; level {} (policy ordinal)",
+                        record.basis.policy_class, record.level
+                    ));
+                    ui.label(format!(
+                        "Policy {}; evaluation {}",
+                        record.basis.policy_sha256.to_hex(),
+                        record.basis.evaluation_sha256.to_hex()
+                    ));
+                    ui.label(format!(
+                        "Reported host UTC {}; clock epoch {}",
+                        eew_protocol::ProtocolTimestamp::from_utc(record.generated_at_utc.utc()),
+                        record.clock_epoch_sha256.to_hex()
+                    ));
+                    ui.label(format!(
+                        "Recorded monotonic generation {} ns; expiry {} ns",
+                        record.generated_at_monotonic.nanos(),
+                        record.expires_at_monotonic.nanos()
+                    ));
+                    for target in &record.basis.targets {
+                        ui.label(format!(
+                            "Target {}; snapshot {}",
+                            target.identity_sha256.to_hex(),
+                            target.snapshot_sha256.to_hex()
+                        ));
+                    }
+                    for evidence in &record.basis.evidence_refs {
+                        ui.label(format!("Evidence {}", evidence.to_hex()));
+                    }
+                    for event in &record.basis.event_refs {
+                        ui.label(format!(
+                            "Event reference authority {}; event {} / revision {}",
+                            event.event_id.authority_sha256.to_hex(),
+                            event.event_id.sequence,
+                            event.revision
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Validated station detections and phase picks, without event aggregation.
@@ -739,6 +959,8 @@ fn product_ledger(ui: &mut Ui, projected: &Projected) {
                             chip(ui, "payload refused", Tone::Fail);
                         } else if held.drawn {
                             chip(ui, "drawn", Tone::Info);
+                        } else if held.display_withheld_reason.is_some() {
+                            chip(ui, "display withheld", Tone::Warn);
                         } else {
                             chip(ui, "held, no view", Tone::Warn);
                         }
@@ -748,6 +970,9 @@ fn product_ledger(ui: &mut Ui, projected: &Projected) {
                 field(ui, "Product", held.product_id.as_str());
                 field(ui, "Revision", &held.revision.get().to_string());
                 field(ui, "Lifecycle", lifecycle_label(held.lifecycle));
+                if let Some(reason) = &held.display_withheld_reason {
+                    note(ui, reason);
+                }
                 field(ui, "Producer", &held.producer);
                 field(ui, "Payload schema", &held.payload_schema_version);
             });
@@ -802,7 +1027,10 @@ fn product_ledger(ui: &mut Ui, projected: &Projected) {
                 field(
                     ui,
                     "Reason",
-                    held.status_reason.as_deref().unwrap_or(format::UNAVAILABLE),
+                    held.status_reason
+                        .as_deref()
+                        .or(held.display_withheld_reason.as_deref())
+                        .unwrap_or(format::UNAVAILABLE),
                 );
             });
             ui.add_space(rhythm::LABEL_GAP);
@@ -872,11 +1100,17 @@ fn product_card(
         note(ui, Basis::for_product(kind).label());
         ui.add_space(rhythm::LABEL_GAP);
 
-        let Some(grid) = projected
+        let direct = (kind == ProductKind::DirectObservedNowcast)
+            .then(|| projected.direct_nowcast(measure))
+            .flatten();
+        let source = (kind == ProductKind::SourcePrediction)
+            .then(|| projected.source_prediction(measure))
+            .flatten();
+        let grid = projected
             .motions()
             .into_iter()
-            .find(|candidate| candidate.product_kind == kind)
-        else {
+            .find(|candidate| candidate.product_kind == kind);
+        if direct.is_none() && source.is_none() && grid.is_none() {
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), height),
                 egui::Sense::hover(),
@@ -900,24 +1134,20 @@ fn product_card(
             return;
         };
 
-        // The thumbnail is the same scene at a smaller viewport, so it cannot
-        // depict something the map would not.
+        // Each card paints its named product on that product's native grid.
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),
         );
         let viewport = VizRect::new(rect.min.x, rect.min.y, rect.width(), rect.height());
-        let thumbnail = crate::scene::build_fitted(
+        let thumbnail = crate::scene::build_product_preview(
             projected,
+            kind,
             viewport,
             ui.ctx().pixels_per_point(),
             clock_s,
-            crate::scene::SceneOptions {
-                measure,
-                layers,
-                pinned: None,
-                selected_site_id: None,
-            },
+            measure,
+            layers,
         );
         let accessible_thumbnail = match &thumbnail {
             Ok(_) => "Scientific product map thumbnail. Regional fitted display; no basemap; camera state is presentation only.".to_owned(),
@@ -940,6 +1170,60 @@ fn product_card(
         }
 
         ui.add_space(rhythm::LABEL_GAP);
+        if let Some(frame) = direct {
+            field(
+                ui,
+                "Measure",
+                &format!("{} {}", frame.measure.label(), frame.measure.units()),
+            );
+            field(
+                ui,
+                "Cells reported",
+                &format!(
+                    "{} / {}",
+                    frame.cells.iter().filter(|c| c.value_si.is_some()).count(),
+                    frame.cells.len()
+                ),
+            );
+            field(ui, "Model", &frame.model_id);
+            field(ui, "Uncertainty", "unknown spatial and total uncertainty");
+            note(
+                ui,
+                "Experimental local envelope; correlated windows; no warning capability.",
+            );
+            return;
+        }
+        if let Some(source) = source {
+            field(
+                ui,
+                "Measure",
+                &format!("{:?} {}", source.measure, source.units),
+            );
+            field(
+                ui,
+                "Cells reported",
+                &format!(
+                    "{} / {}",
+                    source
+                        .cells
+                        .iter()
+                        .filter(|c| c.prediction.is_some())
+                        .count(),
+                    source.cells.len()
+                ),
+            );
+            field(ui, "Model", &source.config.model_id);
+            field(
+                ui,
+                "Uncertainty",
+                "conditional model scatter; total uncertainty unknown",
+            );
+            note(ui, &source.qualification);
+            return;
+        }
+        let Some(grid) = grid else {
+            return;
+        };
         let supported = grid.supported_cell_count();
         let total = grid.grid.cell_count();
         field(ui, "Measure", &format!("{} {}", grid.measure, grid.units));
@@ -951,16 +1235,118 @@ fn product_card(
     });
 }
 
+/// Read-only original inputs and field diagnostics; the console computes no envelope.
+fn direct_nowcast_details(ui: &mut Ui, projected: &Projected) {
+    if projected.direct_nowcasts().is_empty() {
+        return;
+    }
+    section(ui, "Direct observed-motion nowcast provenance");
+    for product in projected.direct_nowcasts() {
+        let frame = &product.payload;
+        egui::CollapsingHeader::new(format!("{} · revision {}", frame.measure.label(), frame.revision))
+            .id_salt(&frame.product_id).show(ui, |ui| {
+                note(ui, &frame.qualification);
+                field(ui, "Configuration SHA-256", &frame.configuration_sha256);
+                field(ui, "Spatial operator", &format!("radius {} km; distance exponent {}; extrapolation beyond {} km", frame.config.radius_km, frame.config.decay_exponent, frame.config.extrapolation_radius_km));
+                field(ui, "Maximum data age", &format!("{} ns", frame.config.maximum_data_age_nanos));
+                field(ui, "Availability / expiry UTC ns", &format!("{} / {}", frame.available_at_unix_nanos, frame.expiry_unix_nanos));
+                for (index,input) in frame.inputs.iter().enumerate() {
+                    egui::CollapsingHeader::new(format!("Input {index}: {} revision {}", input.motion.observation_id, input.revision))
+                        .id_salt((&frame.product_id,index)).show(ui, |ui| {
+                            field(ui, "Original payload SHA-256", &input.payload_sha256);
+                            field(ui, "Site / component group", &format!("{} / {}",input.site_id,input.motion.component_group));
+                            field(ui, "Quality / clipping / clock accuracy", &format!("{} / {:?} / {}",input.motion.quality,input.motion.clipped,input.motion.source_clock_accuracy));
+                            // Full typed original input includes source, provider, epochs,
+                            // units, causal boundaries, delays and unavailable reasons.
+                            match serde_json::to_string_pretty(&input.motion) {
+                                Ok(text) => {ui.label(RichText::new(text).monospace());}
+                                Err(error) => note(ui,&error.to_string()),
+                            }
+                        });
+                }
+                egui::CollapsingHeader::new("Cell values, support and optional relation-only MMI")
+                    .id_salt((&frame.product_id,"cells")).show(ui,|ui| {
+                        for (index,cell) in frame.cells.iter().enumerate() {
+                            ui.label(format!("cell {index}: value SI {:?}; sigma ln unknown; contributing inputs {:?}; winning {:?}; oldest age ns {:?}; nearest km {:?}; clipping {:?}; extrapolated {}; MMI {:?} (conversion scatter only; total MMI sigma unknown)",cell.value_si,cell.contributing_inputs,cell.winning_input,cell.oldest_data_age_nanos,cell.nearest_eligible_input_km,cell.clipped,cell.extrapolated,cell.mmi));
+                        }
+                    });
+            });
+    }
+}
+
+/// Inspect original source, named reference assumptions and per-cell outcomes.
+fn source_prediction_details(ui: &mut Ui, projected: &Projected) {
+    if projected.source_predictions().is_empty() {
+        return;
+    }
+    section(ui, "Source prediction reference scenarios");
+    for product in projected.source_predictions() {
+        let field_product = &product.payload;
+        egui::CollapsingHeader::new(format!("{:?} · revision {}",field_product.measure,field_product.revision))
+            .id_salt(&field_product.product_id).show(ui,|ui| {
+                note(ui,&field_product.qualification);
+                field(ui,"Model",&field_product.config.model_id);
+                field(ui,"Component / units",&format!("{} / {}",field_product.component,field_product.units));
+                field(ui,"Source revision / payload SHA-256",&format!("{}:{} / {}",field_product.source.product_id,field_product.source.revision,field_product.source_payload_sha256));
+                field(ui,"Original magnitude",&format!("{:?}",field_product.source.magnitude));
+                field(ui,"Reference site scenario",&format!("{}; Vs30 {} m/s",field_product.config.reference_site.label,field_product.config.reference_site.vs30_mps));
+                field(ui,"Region / distance basis / fault style",&format!("{:?} / {:?} / {:?}",field_product.config.region,field_product.config.distance_basis,field_product.config.fault_style));
+                field(ui,"Configuration / coefficient bits SHA-256",&format!("{} / {}",field_product.configuration_sha256,field_product.coefficient_bits_sha256));
+                field(ui,"Source publication / expiry replay seconds",&format!("{} / {:?}",field_product.source.generated_time_s,field_product.source.expiry_time_s));
+                egui::CollapsingHeader::new("Native grid and conditional cell values")
+                    .id_salt((&field_product.product_id,"cells")).show(ui,|ui| {
+                        field(ui,"Grid",&format!("{}; {} rows × {} columns",field_product.config.grid.grid_id,field_product.config.grid.rows(),field_product.config.grid.columns()));
+                        for (index,cell) in field_product.cells.iter().enumerate() {
+                            ui.label(format!("cell {index}: point-projection distance km {:?}; unavailable {:?}; prediction {:?}; total uncertainty unknown",cell.point_surface_projection_distance_km,cell.unavailable_reason,cell.prediction));
+                        }
+                    });
+            });
+    }
+}
+
+fn source_intensity_details(ui: &mut Ui, projected: &Projected) {
+    if projected.source_intensities().is_empty() {
+        return;
+    }
+    section(ui, "Conditional source intensity");
+    for product in projected.source_intensities() {
+        let intensity = &product.payload;
+        let prediction = &intensity.input_prediction;
+        egui::CollapsingHeader::new(format!("MMI from {:?} · revision {}",prediction.measure,intensity.revision))
+            .id_salt(&intensity.product_id).show(ui,|ui| {
+                note(ui,&intensity.qualification);
+                field(ui,"Prediction parent / payload SHA-256",&format!("{}:{} / {}",prediction.product_id,prediction.revision,intensity.input_prediction_payload_sha256));
+                field(ui,"Component relation / GMICE",&format!("{} / {}",intensity.config.component_model_id,intensity.config.gmice_model_id));
+                field(ui,"Region / rupture-distance scenario",&format!("{:?} / {:?}",intensity.config.region,intensity.config.distance_basis));
+                field(ui,"Native grid",&format!("{}; {} rows × {} columns",prediction.config.grid.grid_id,prediction.config.grid.rows(),prediction.config.grid.columns()));
+                field(ui,"Source publication / expiry replay seconds",&format!("{} / {:?}",prediction.source.generated_time_s,prediction.source.expiry_time_s));
+                field(ui,"Configuration / component / GMICE coefficient SHA-256",&format!("{} / {} / {}",intensity.configuration_sha256,intensity.component_coefficient_bits_sha256,intensity.gmice_coefficient_bits_sha256));
+                field(ui,"Uncertainty","Input-model ln scatter, component ln scatter and GMICE MMI scatter are separate; correlation and total uncertainty unknown");
+                for (index,(cell,input)) in intensity.cells.iter().zip(&prediction.cells).enumerate() {
+                    ui.label(format!("cell {index}: point rupture km {:?}; MMI {:?}; component {:?}; input model ln sigma {:?}; unavailable {:?}",cell.point_hypocentral_rupture_distance_km,cell.estimate,cell.component_conversion,input.prediction.as_ref().map(|p|p.model_aleatory_sigma_ln),cell.unavailable_reason));
+                }
+            });
+    }
+}
+
 /// Every station observation, section 8.1's observation surface.
 pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     station_detection_history(ui, projected);
-    ui.add_space(rhythm::SECTION_GAP);
-    section(ui, "Ground-motion station observations");
+    station_motion_observations(ui, projected, clock_s);
+    station_mmi_observations(ui, projected, clock_s);
+    post_event_reviews(ui, projected);
+    source_magnitude_observations(ui, projected, clock_s);
     let stations = projected.stations();
     if stations.is_empty() {
-        note(ui, "No station reported in this run.");
+        if projected.station_motion().is_empty() && projected.post_event_reviews().is_empty() {
+            ui.add_space(rhythm::SECTION_GAP);
+            section(ui, "Ground-motion station observations");
+            note(ui, "No station reported in this run.");
+        }
         return;
     }
+    ui.add_space(rhythm::SECTION_GAP);
+    section(ui, "Ground-motion station observations");
     note(
         ui,
         &format!(
@@ -1066,14 +1452,426 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     note(
         ui,
         if projected.session().is_some() {
-            "This run publishes no station state. The detector that would \
-             produce it is not built, so the table is empty because nothing \
-             computed it rather than because the archive holds nothing."
+            "This run publishes no station-state product. Station detections, \
+             phase picks and source estimates have separate product views."
         } else {
             "These are fixture values from the bundled scenario. \
              No instrument produced them."
         },
     );
+}
+
+fn post_event_reviews(ui: &mut Ui, projected: &Projected) {
+    if projected.post_event_reviews().is_empty() {
+        return;
+    }
+    section(ui, "Post-session station review — final / review only");
+    note(ui, eew_products::post_event::QUALIFICATION);
+    for item in projected.post_event_reviews() {
+        let review = &item.payload;
+        egui::CollapsingHeader::new(format!(
+            "{} · {} · final review",
+            review.station_id, review.component_group
+        ))
+        .id_salt(item.product_id.as_str())
+        .default_open(true)
+        .show(ui, |ui| {
+            field(ui, "Review product", item.product_id.as_str());
+            field(ui, "Session", &review.session_id);
+            field(
+                ui,
+                "Original session interval (UTC ns)",
+                &format!(
+                    "{} to {} exclusive",
+                    review.session_start_utc.unix_nanos(),
+                    review.session_end_exclusive_utc.unix_nanos()
+                ),
+            );
+            field(
+                ui,
+                "Review available (UTC ns)",
+                &review.available_at_utc.unix_nanos().to_string(),
+            );
+            field(
+                ui,
+                "Retained windows / unavailable PGA / PGV",
+                &format!(
+                    "{} / {} / {}",
+                    review.counts.windows,
+                    review.counts.pga_unavailable,
+                    review.counts.pgv_unavailable
+                ),
+            );
+            field(
+                ui,
+                "Clipped / clipping unknown / conversion resets",
+                &format!(
+                    "{} / {} / {}",
+                    review.counts.clipped,
+                    review.counts.clipping_unknown,
+                    review.counts.conversion_resets
+                ),
+            );
+            field(
+                ui,
+                "Whole-run unavailable windows / refused / unnormalized records",
+                &format!(
+                    "{} / {} / {}",
+                    review.run_unavailable_windows,
+                    review.run_refused_records,
+                    review.run_not_normalized_records
+                ),
+            );
+            field(
+                ui,
+                "Original-window manifest SHA-256",
+                &review.input_manifest_sha256,
+            );
+            for (label, units, peak) in [("PGA", "m/s²", &review.pga), ("PGV", "m/s", &review.pgv)]
+            {
+                ui.label(label);
+                if let Some(peak) = peak {
+                    let Ok(input) = peak.observation() else {
+                        continue;
+                    };
+                    field(
+                        ui,
+                        "Larger-horizontal retained maximum",
+                        &format!("{:.6e} {units}", peak.horizontal_amplitude_si),
+                    );
+                    field(
+                        ui,
+                        "Original product / revision",
+                        &format!("{} / {}", peak.input_product_id, peak.input_revision),
+                    );
+                    field(
+                        ui,
+                        "Original availability / effective UTC ns",
+                        &format!(
+                            "{} / {}",
+                            peak.input_created_utc.unix_nanos(),
+                            peak.input_effective_utc.unix_nanos()
+                        ),
+                    );
+                    field(ui, "Original payload SHA-256", &peak.input_payload_sha256);
+                    field(
+                        ui,
+                        "Original physical units / clipping",
+                        &format!("{:?} / {:?}", input.input_unit, input.clipped),
+                    );
+                } else {
+                    note(
+                        ui,
+                        "Unavailable: no non-clipped supported causal window; absence is not zero.",
+                    );
+                }
+            }
+        });
+    }
+}
+
+fn station_motion_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if projected.station_motion().is_empty() {
+        return;
+    }
+    section(ui, "Observed station PGA / PGV");
+    note(
+        ui,
+        "Experimental finite-window values in 0.5–20 Hz. Source independent; unknown calibrated uncertainty and source-clock accuracy. These station points are not an intensity field.",
+    );
+    for item in projected.station_motion() {
+        let motion = &item.payload;
+        egui::CollapsingHeader::new(format!(
+            "{} {} · PGA {} · PGV {}",
+            motion.station_id,
+            motion.component_group,
+            motion_value(&motion.pga),
+            motion_value(&motion.pgv)
+        ))
+        .id_salt(item.product_id.as_str())
+        .show(ui, |ui| {
+            field(ui, "Revision", &item.revision.get().to_string());
+            field(ui, "Producer", &item.producer);
+            field(ui, "Available UTC", &motion_utc(motion.available_at_utc));
+            field(
+                ui,
+                "Conversion history reset",
+                motion.conversion_reset.as_deref().unwrap_or("None"),
+            );
+            field(ui, "Provider", &motion.waveform_provider);
+            field(ui, "Endpoint", &motion.waveform_endpoint);
+            field(ui, "Evidence", &motion.evidence_class);
+            field(ui, "Quality", &motion.quality);
+            field(
+                ui,
+                "Amplitude recommendation",
+                &motion.amplitude_recommendation,
+            );
+            field(
+                ui,
+                "Clipping",
+                match motion.clipped {
+                    Some(true) => "Detected",
+                    Some(false) => "Not detected by declared assessment",
+                    None => "Unknown",
+                },
+            );
+            field(ui, "Clock accuracy", &motion.source_clock_accuracy);
+            if let Some(location) = motion.location {
+                field(
+                    ui,
+                    "Metadata position",
+                    &format!(
+                        "{:.5}, {:.5}",
+                        location.latitude_deg(),
+                        location.longitude_deg()
+                    ),
+                );
+            }
+            for (name, measurement) in [("PGA", &motion.pga), ("PGV", &motion.pgv)] {
+                ui.add_space(rhythm::CONTROL_GAP);
+                field(ui, name, &motion_value(measurement));
+                field(ui, "Processing", &measurement.method);
+                field(
+                    ui,
+                    "Uncertainty",
+                    &measurement.sigma_ln.map_or_else(
+                        || "Unknown".to_owned(),
+                        |sigma| format!("sigma ln {sigma:.4}"),
+                    ),
+                );
+                if let Some(peaks) = &measurement.peaks {
+                    field(
+                        ui,
+                        "Absolute Z / N / E",
+                        &format!(
+                            "{:.6e} / {:.6e} / {:.6e} {}",
+                            peaks.z_up, peaks.north, peaks.east, measurement.units
+                        ),
+                    );
+                    field(
+                        ui,
+                        "Horizontal vector peak",
+                        &format!("{:.6e} {}", peaks.horizontal_vector, measurement.units),
+                    );
+                    if let (Some(start), Some(end)) = (
+                        measurement.valid_grid_start_utc,
+                        measurement.valid_grid_end_exclusive_utc,
+                    ) {
+                        field(
+                            ui,
+                            "Valid computation-grid window",
+                            &format!("{} — {}", motion_utc(start), motion_utc(end)),
+                        );
+                        field(
+                            ui,
+                            "Grid data age",
+                            &if projected.development_station_health().is_some() {
+                                "Unqualified host/source clocks".to_owned()
+                            } else {
+                                format::age(motion_grid_age(motion.session_start_utc, end, clock_s))
+                            },
+                        );
+                    }
+                }
+                let delay = measurement.conversion_delay_nanos;
+                field(
+                    ui,
+                    "Conversion signal delay",
+                    &format!(
+                        "{}.{:03} s",
+                        delay / 1_000_000_000,
+                        (delay % 1_000_000_000) / 1_000_000
+                    ),
+                );
+                field(
+                    ui,
+                    "Required valid history",
+                    &format!("{} samples", measurement.conversion_history_samples),
+                );
+            }
+            field(
+                ui,
+                "Core signal delay",
+                &motion.core_signal_group_delay_nanos.map_or_else(
+                    || "Unknown".to_owned(),
+                    |delay| {
+                        format!(
+                            "{}.{:03} s",
+                            delay / 1_000_000_000,
+                            (delay % 1_000_000_000) / 1_000_000
+                        )
+                    },
+                ),
+            );
+            field(
+                ui,
+                "Instrument residual delay",
+                &motion
+                    .instrument_residual_delay_nanos
+                    .map_or_else(|| "Unknown".to_owned(), |nanos| format!("{nanos} ns")),
+            );
+            note(ui, &motion.qualification);
+        });
+    }
+}
+
+pub(crate) fn motion_value(value: &eew_products::ground_motion_v2::MotionMeasurement) -> String {
+    value.peaks.as_ref().map_or_else(
+        || {
+            value
+                .unavailable_reason
+                .clone()
+                .unwrap_or_else(|| "Unavailable".to_owned())
+        },
+        |peaks| {
+            format!(
+                "{:.6e} {} (three-component vector)",
+                peaks.three_component_vector, value.units
+            )
+        },
+    )
+}
+
+fn station_mmi_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if projected.station_mmi().is_empty() {
+        return;
+    }
+    section(ui, "Development station MMI");
+    note(
+        ui,
+        "Causal finite-window conversion inspection in 0.5–20 Hz. PGA and PGV bases remain separate. Total uncertainty and applicability are unknown. This is not finalized JMA intensity or a spatial field.",
+    );
+    for item in projected.station_mmi() {
+        let value = &item.payload;
+        let motion = &value.input_motion;
+        egui::CollapsingHeader::new(format!(
+            "{} {} · MMI from PGA {} · from PGV {}",
+            motion.station_id,
+            motion.component_group,
+            mmi_value(&value.pga),
+            mmi_value(&value.pgv)
+        ))
+        .id_salt(item.product_id.as_str())
+        .default_open(true)
+        .show(ui, |ui| {
+            field(ui, "Revision", &item.revision.get().to_string());
+            field(ui, "Producer", &item.producer);
+            field(ui, "Available UTC", &motion_utc(motion.available_at_utc));
+            field(ui, "Input motion", &motion.observation_id);
+            field(
+                ui,
+                "Input revision",
+                &value.input_motion_revision.to_string(),
+            );
+            field(
+                ui,
+                "Input payload SHA-256",
+                &value.input_motion_payload_sha256,
+            );
+            field(ui, "Model", &value.model_id);
+            field(
+                ui,
+                "Coefficient bits SHA-256",
+                &value.model_coefficient_bits_sha256,
+            );
+            field(ui, "Component", &value.component_definition);
+            field(ui, "Processing status", &value.processing_status);
+            field(
+                ui,
+                "Total uncertainty",
+                "Unknown; conversion scatter alone is not total uncertainty",
+            );
+            field(ui, "Quality", &motion.quality);
+            field(ui, "Source-clock accuracy", &motion.source_clock_accuracy);
+            for (name, converted, input) in [
+                ("PGA", &value.pga, &motion.pga),
+                ("PGV", &value.pgv, &motion.pgv),
+            ] {
+                field(ui, name, &mmi_value(converted));
+                field(ui, "Amplitude processing", &input.method);
+                if let Some(amplitude) = converted.input_horizontal_amplitude_si {
+                    field(
+                        ui,
+                        "Horizontal amplitude",
+                        &format!("{amplitude:.6e} {}", input.units),
+                    );
+                }
+                if let Some(estimate) = &converted.estimate {
+                    field(
+                        ui,
+                        "Published conversion scatter",
+                        &format!("sigma MMI {:.2}; relation only", estimate.sigma),
+                    );
+                    field(
+                        ui,
+                        "Relation range clamp",
+                        if estimate.clipped {
+                            "Applied (MMI 1–10)"
+                        } else {
+                            "Not applied"
+                        },
+                    );
+                }
+                if let (Some(start), Some(end)) = (
+                    input.valid_grid_start_utc,
+                    input.valid_grid_end_exclusive_utc,
+                ) {
+                    field(
+                        ui,
+                        "Valid computation-grid window",
+                        &format!("{} — {}", motion_utc(start), motion_utc(end)),
+                    );
+                    field(
+                        ui,
+                        "Grid data age",
+                        &format::age(motion_grid_age(motion.session_start_utc, end, clock_s)),
+                    );
+                }
+                field(
+                    ui,
+                    "Conversion signal delay",
+                    &format!(
+                        "{:.3} s",
+                        std::time::Duration::from_nanos(input.conversion_delay_nanos).as_secs_f64()
+                    ),
+                );
+            }
+            note(ui, &value.qualification);
+        });
+    }
+}
+
+fn mmi_value(value: &eew_products::station_intensity::StationMmiMeasure) -> String {
+    value.estimate.as_ref().map_or_else(
+        || {
+            value
+                .unavailable_reason
+                .clone()
+                .unwrap_or_else(|| "Unavailable".to_owned())
+        },
+        |estimate| format!("{:.2}", estimate.value),
+    )
+}
+
+pub(crate) fn motion_utc(value: eew_domain::UtcTimestamp) -> String {
+    eew_protocol::ProtocolTimestamp::from_utc(value)
+        .render()
+        .unwrap_or_else(|_| "Unavailable UTC".to_owned())
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "display-only difference of validated UTC times; authoritative nanoseconds stay in the product"
+)]
+fn motion_grid_age(
+    origin: eew_domain::UtcTimestamp,
+    end: eew_domain::UtcTimestamp,
+    clock_s: f64,
+) -> f64 {
+    let offset =
+        (i128::from(end.unix_nanos()) - 20_000_000 - i128::from(origin.unix_nanos())) as f64 / 1e9;
+    (clock_s - offset).max(0.0)
 }
 
 fn station_detection_history(ui: &mut Ui, projected: &Projected) {
@@ -1177,32 +1975,46 @@ fn station_detection_history(ui: &mut Ui, projected: &Projected) {
 
 /// Product lineage: what exists, what produced it, and under what claim.
 pub fn provenance(ui: &mut Ui, projected: &Projected) {
-    section(ui, "Replay");
+    section(
+        ui,
+        if projected.is_live_shadow() {
+            "Development live shadow"
+        } else {
+            "Replay"
+        },
+    );
     // What is actually loaded. This is the surface a reader consults to find
     // out where a number came from, so naming the bundled demo while an archive
     // is open would be a false provenance statement on the provenance screen.
-    match projected.session() {
-        Some(session) => {
-            let text = |key: &str| {
-                session
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(format::UNAVAILABLE)
-                    .to_owned()
-            };
-            let count = |key: &str| {
-                session
-                    .get(key)
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or_else(|| format::UNAVAILABLE.to_owned(), |value| value.to_string())
-            };
-            field(ui, "Name", &text("session_id"));
-            field(ui, "Evidence", &text("evidence_class").replace('_', " "));
-            field(ui, "Provider", &text("provider"));
-            field(ui, "Records admitted", &count("records_read"));
-            field(ui, "Records refused", &count("records_refused"));
+    if projected.is_live_shadow() {
+        note(
+            ui,
+            "Original bounded development-capture products. Source/host clocks, delivery age and warning latency remain unqualified; no replay clock or countdown applies.",
+        );
+    } else {
+        match projected.session() {
+            Some(session) => {
+                let text = |key: &str| {
+                    session
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(format::UNAVAILABLE)
+                        .to_owned()
+                };
+                let count = |key: &str| {
+                    session
+                        .get(key)
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or_else(|| format::UNAVAILABLE.to_owned(), |value| value.to_string())
+                };
+                field(ui, "Name", &text("session_id"));
+                field(ui, "Evidence", &text("evidence_class").replace('_', " "));
+                field(ui, "Provider", &text("provider"));
+                field(ui, "Records admitted", &count("records_read"));
+                field(ui, "Records refused", &count("records_refused"));
+            }
+            None => field(ui, "Name", crate::scene::REPLAY_LABEL),
         }
-        None => field(ui, "Name", crate::scene::REPLAY_LABEL),
     }
     match projected.grid() {
         Some(grid) => {
@@ -1285,23 +2097,10 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     // would be believed.
     note(
         ui,
-        if projected.session().is_some()
-            && (!projected.detections().is_empty() || !projected.picks().is_empty())
-        {
-            "The waveform lanes in this run are raw counts admitted from the \
-             archive named above. Their markers are separately published \
-             experimental station candidate/pick observations joined only by \
-             exact contributor and candidate identity; they do not make the \
-             trace physical or declare an event. No magnitude or ground-motion \
-             product has been produced, nothing has been validated against \
-             reviewed results, no product is operationally qualified, and the \
-             system has no warning capability."
+        if projected.is_live_shadow() {
+            "These are original experimental finite live-shadow products with separate source and motion bases. Captured inputs, unselected detection and authored configurations do not establish calibrated accuracy, timely coverage or warning latency. No product is operationally qualified; warning delivery and protective action remain disabled."
         } else if projected.session().is_some() {
-            "The waveforms in this run are raw counts admitted from the archive \
-             named above, drawn as recorded. No detector, magnitude, or \
-             ground-motion product exists here; nothing has been validated \
-             against reviewed results, no product is operationally qualified, \
-             and the system has no warning capability."
+            "Archive waveform lanes and separately published development products retain their own inputs, units, phases, clocks and model bases. Raw traces do not become physical ground motion merely because a separate physical product exists. Scientific selection, calibration, operational qualification and warning capability remain incomplete."
         } else {
             "Every value above comes from a bundled fixture and a \
              project-authored synthetic attenuation relation. Nothing here has \
@@ -1313,4 +2112,84 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     panels::separator(ui);
     ui.add_space(rhythm::CONTROL_GAP);
     note(ui, eew_viz::DISCLAIMER);
+}
+
+fn source_magnitude_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if projected.source_magnitudes().is_empty() {
+        return;
+    }
+    section(ui, "Provisional local magnitude");
+    note(
+        ui,
+        "Uncalibrated waveform-based ML. Conditional source windows and original scale remain visible. Total uncertainty and saturation qualification are unknown.",
+    );
+    for item in projected.source_magnitudes() {
+        let value = &item.payload;
+        let estimate = value.estimate.value().map_or_else(
+            || "unavailable".to_owned(),
+            |v| {
+                format!(
+                    "{v:.2} {}",
+                    value.estimate.scale().unwrap_or("unknown scale")
+                )
+            },
+        );
+        egui::CollapsingHeader::new(format!("{} · {}", value.source_product_id, estimate))
+            .id_salt(item.product_id.as_str())
+            .default_open(true)
+            .show(ui, |ui| {
+                field(ui, "Source revision", &value.source_revision.to_string());
+                field(ui, "Magnitude revision", &item.revision.to_string());
+                field(ui, "Lifecycle", &format!("{:?}", item.lifecycle));
+                field(ui, "Relation", &value.model_id);
+                field(ui, "Waveform processing", &value.waveform_model_id);
+                field(ui, "Total uncertainty", "unknown");
+                field(ui, "Combination", "mean of available horizontal component ML values at each site; median across distinct sites");
+                note(ui, "Overlapping windows remain correlated evidence. The causal waveform response has frequency-dependent phase delay. Known clipping is withheld. No Mw conversion or credible lower-bound claim.");
+                if let Some(reason) = &value.unavailable_reason {
+                    field(ui, "Availability", reason);
+                }
+                for station in &value.stations {
+                    field(ui, "Station", &station.station_id);
+                    field(ui, "Station ML", &station.station_ml.map_or_else(|| "unavailable".to_owned(), |v| format!("{v:.3}")));
+                    field(ui, "Hypocentral distance", &format!("{:.3} km", station.hypocentral_distance_km));
+                    let peak = |v: Option<f64>| v.map_or_else(|| "unavailable".to_owned(), |v| format!("{v:.6} mm"));
+                    field(ui, "North / east WA trace peaks", &format!("{} / {}", peak(station.north_peak_mm), peak(station.east_peak_mm)));
+                    field(ui, "Clipping", match station.clipped { Some(true) => "known clipping", Some(false) => "not detected", None => "unknown" });
+                    field(ui, "Valid samples", &station.valid_samples.to_string());
+                    field(ui, "Conditional P UTC", &magnitude_utc(Some(station.conditional_p_unix_nanos)));
+                    field(ui, "Observed output window UTC", &format!("{} to {}", magnitude_utc(station.signal_start_unix_nanos), magnitude_utc(station.signal_end_exclusive_unix_nanos)));
+                    if let Some(reason) = &station.unavailable_reason {
+                        field(ui, "Station availability", reason);
+                    }
+                    if let Some(last) = station.inputs.last() {
+                        field(ui, "Latest input available UTC", &magnitude_utc(Some(last.available_at_unix_nanos)));
+                        field(ui, "Input availability age", &format::age(magnitude_input_age(last.motion.session_start_utc, last.motion.available_at_utc, clock_s)));
+                        field(ui, "Source clock accuracy", &last.motion.source_clock_accuracy);
+                        field(ui, "Original motion revision", &format!("{} / {}", last.motion_product_id, last.motion_revision));
+                    }
+                }
+                note(ui, &value.qualification);
+            });
+    }
+}
+
+fn magnitude_utc(nanos: Option<i64>) -> String {
+    nanos
+        .and_then(|v| eew_domain::UtcTimestamp::from_unix_nanos(v).ok())
+        .map_or_else(|| "unavailable".to_owned(), motion_utc)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "display-only difference of validated UTC times; authoritative nanoseconds stay in the product"
+)]
+fn magnitude_input_age(
+    origin: eew_domain::UtcTimestamp,
+    available: eew_domain::UtcTimestamp,
+    clock_s: f64,
+) -> f64 {
+    let offset =
+        (i128::from(available.unix_nanos()) - i128::from(origin.unix_nanos())) as f64 / 1e9;
+    (clock_s - offset).max(0.0)
 }

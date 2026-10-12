@@ -3,6 +3,9 @@ use thiserror::Error;
 /// A validation or invariant failure in dependency-light domain data.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum DomainError {
+    /// A metadata epoch cannot be represented exactly within its calendar range.
+    #[error("metadata timestamp must be exact UTC nanoseconds from 1900-01-01 through 9999-12-31")]
+    InvalidMetadataTimestamp,
     /// An identifier was empty, ambiguous, or outside the accepted representation.
     #[error("invalid {kind}: {reason}")]
     InvalidIdentifier {

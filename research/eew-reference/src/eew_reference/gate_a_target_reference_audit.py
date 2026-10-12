@@ -47,6 +47,10 @@ SOURCE_SUMMARY_SHA256: Final = (
     "a8ae3bd3b6bd45189f29c4765bbc3ef981db34d506a2cd9f48edba45cebcf261"
 )
 MAXIMUM_BYTES: Final = 8 * 1_048_576
+SOURCE_FIXTURE_PATH: Final = (
+    Path(__file__).resolve().parents[4]
+    / "tests/fixtures/gate-a-contract-audit/v1/reference.json"
+)
 
 
 class _AnalyticResponse:
@@ -178,7 +182,12 @@ def _family_result(
 def build_audit() -> JsonObject:
     """Build the deterministic public-only EXP-0011 contract evidence."""
     target._require_runtime()
-    source_bytes = predecessor.serialized_audit()
+    # This names immutable Rust-bound evidence, not a new calculation whose
+    # floating-point bytes can differ between platform math libraries.
+    with SOURCE_FIXTURE_PATH.open("rb") as stream:
+        source_bytes = stream.read(MAXIMUM_BYTES + 1)
+    if len(source_bytes) > MAXIMUM_BYTES:
+        raise RuntimeError("ADR-0050 source fixture exceeds its artifact cap")
     if hashlib.sha256(source_bytes).hexdigest() != SOURCE_FIXTURE_SHA256:
         raise RuntimeError("ADR-0050 source fixture identity changed")
     source = json.loads(source_bytes)

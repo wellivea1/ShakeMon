@@ -23,6 +23,7 @@ use eew_ingest::{
 const CONFIG_SCHEMA_VERSION_V1: u16 = 1;
 const CONFIG_SCHEMA_VERSION_V2: u16 = 2;
 const CONFIG_SCHEMA_VERSION: u16 = 3;
+const CONFIG_SCHEMA_VERSION_DEVELOPMENT: u16 = 4;
 const MAX_CAPTURE_RUN_DURATION_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const MAX_CAPACITY_CHECK_INTERVAL_MILLIS: u64 = 60_000;
 const MAX_CAPTURE_RUN_RECORDS: u64 = 1_000_000;
@@ -81,6 +82,11 @@ struct CaptureConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 enum CaptureIntegrationConfig {
+    DevelopmentSerial {
+        source_terms_id: String,
+        rights_reference: String,
+        retention_days: u16,
+    },
     ReservedMultiInflight {
         maximum_in_flight_records: u64,
         priority_queue_capacity: u64,
@@ -156,13 +162,13 @@ struct ProviderConfig {
 
 /// Fail-closed live StationXML activation switch.
 ///
-/// The current release accepts only `enabled = false`. Exact injected fixture
-/// profiles are constructed through the separately validated daemon seam; a
-/// future provider-backed mode requires its own authorization and schema.
+/// Schema 4 may explicitly enable the bounded development metadata profile.
+/// Older schemas remain disabled and injected fixtures keep their own seam.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveStationXmlActivationConfig {
     enabled: bool,
+    development: Option<crate::development_stationxml::DevelopmentStationXmlConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -246,8 +252,42 @@ pub struct ValidatedConfig {
 pub enum ValidatedCaptureIntegration {
     /// Released schema-1/2 compatibility parsing with provider execution disabled.
     DisabledCompatibility,
+    /// Explicit, finite provider debugging through the existing serial capture owner.
+    DevelopmentSerial(Box<ValidatedDevelopmentCapture>),
     /// Schema-3 reserved multi-inflight contract used by the injected Package-B owner.
     ReservedMultiInflight(Box<ValidatedReservedMultiInflightCapture>),
+}
+
+/// Provider-use record for a development run; configuration is not a grant of rights.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedDevelopmentCapture {
+    source_terms_id: String,
+    rights_reference: String,
+    retention_days: u16,
+    run_directory: PathBuf,
+}
+
+impl ValidatedDevelopmentCapture {
+    /// Recorded source-specific terms identity; not permission inferred by code.
+    #[must_use]
+    pub fn source_terms_id(&self) -> &str {
+        &self.source_terms_id
+    }
+    /// Provider terms or existing local source/use record reviewed by the operator.
+    #[must_use]
+    pub fn rights_reference(&self) -> &str {
+        &self.rights_reference
+    }
+    /// Operator-owned retention window; this mode performs no automatic deletion.
+    #[must_use]
+    pub const fn retention_days(&self) -> u16 {
+        self.retention_days
+    }
+    /// Parent of the derived raw subdirectory and immutable run diagnostics.
+    #[must_use]
+    pub fn run_directory(&self) -> &Path {
+        &self.run_directory
+    }
 }
 
 /// Structurally selected execution mode; it is not evidence that contact occurred.
@@ -479,17 +519,19 @@ impl ValidatedReservedMultiInflightCapture {
 }
 
 /// Whether the daemon may own a live StationXML retrieval profile.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ValidatedLiveStationXmlActivation {
     /// No retrieval controller, provider contact, or live normalization is authorized.
     Disabled,
+    /// Finite metadata retrieval for the schema-4 development daemon only.
+    Development(Box<crate::ValidatedDevelopmentStationXml>),
 }
 
 impl ValidatedLiveStationXmlActivation {
     /// Returns whether provider-backed live StationXML execution is authorized.
     #[must_use]
-    pub const fn is_enabled(self) -> bool {
-        false
+    pub const fn is_enabled(&self) -> bool {
+        matches!(self, Self::Development(_))
     }
 }
 
@@ -651,16 +693,23 @@ impl ValidatedConfig {
         } = capture;
         if !matches!(
             schema_version,
-            CONFIG_SCHEMA_VERSION_V1 | CONFIG_SCHEMA_VERSION_V2 | CONFIG_SCHEMA_VERSION
+            CONFIG_SCHEMA_VERSION_V1
+                | CONFIG_SCHEMA_VERSION_V2
+                | CONFIG_SCHEMA_VERSION
+                | CONFIG_SCHEMA_VERSION_DEVELOPMENT
         ) {
             return Err(ConfigError::field(
                 "schema_version",
                 format!(
-                    "unsupported version {schema_version}; supported versions are {CONFIG_SCHEMA_VERSION_V1}, {CONFIG_SCHEMA_VERSION_V2}, and {CONFIG_SCHEMA_VERSION}",
+                    "unsupported version {schema_version}; supported versions are 1, 2, 3 and 4",
                 ),
             ));
         }
-        if schema_version != CONFIG_SCHEMA_VERSION && provider.enabled {
+        if !matches!(
+            schema_version,
+            CONFIG_SCHEMA_VERSION | CONFIG_SCHEMA_VERSION_DEVELOPMENT
+        ) && provider.enabled
+        {
             return Err(ConfigError::field(
                 "schema_version",
                 "versions 1 and 2 remain readable only with provider.enabled = false; an enabled provider profile requires schema 3 reserved_multi_inflight configuration",
@@ -672,8 +721,10 @@ impl ValidatedConfig {
                 "is a version 2 field and must be absent from version 1 configuration",
             ));
         }
-        if schema_version != CONFIG_SCHEMA_VERSION
-            && (integration.is_some() || ledger_parent.is_some())
+        if !matches!(
+            schema_version,
+            CONFIG_SCHEMA_VERSION | CONFIG_SCHEMA_VERSION_DEVELOPMENT
+        ) && (integration.is_some() || ledger_parent.is_some())
         {
             return Err(ConfigError::field(
                 "capture.integration",
@@ -713,11 +764,19 @@ impl ValidatedConfig {
         let provider = validate_provider(schema_version, provider, max_payload_bytes)?;
         let capture_run_policy = validate_capture_run_policy(
             schema_version,
-            schema_version == CONFIG_SCHEMA_VERSION,
+            matches!(
+                schema_version,
+                CONFIG_SCHEMA_VERSION | CONFIG_SCHEMA_VERSION_DEVELOPMENT
+            ),
             run_safety,
             max_payload_bytes,
         )?;
-        let live_stationxml = validate_live_stationxml(live_stationxml)?;
+        let live_stationxml = validate_live_stationxml(
+            schema_version,
+            provider_configured,
+            &provider,
+            live_stationxml,
+        )?;
         let repository_root = context
             .repository_root
             .as_deref()
@@ -751,6 +810,47 @@ impl ValidatedConfig {
             max_payload_bytes,
             provider_configured,
         )?;
+        let capture_directory = if let ValidatedCaptureIntegration::DevelopmentSerial(development) =
+            &capture_integration
+        {
+            if let Some(profile) = provider.seedlink()
+                && (profile.reconnect().maximum_attempts() > 3
+                    || profile.session().subscriptions()[0].selectors().len() > 3)
+            {
+                return Err(ConfigError::field(
+                    "provider.seedlink",
+                    "development permits at most 3 retries and 3 selectors for one station",
+                ));
+            }
+            if let Some(profile) = provider.seedlink() {
+                for selector in profile.session().subscriptions()[0].selectors() {
+                    let code = match profile.session().protocol() {
+                        SeedLinkProtocol::V3 => selector.strip_suffix(".D").map(str::to_owned),
+                        SeedLinkProtocol::V4 => selector.strip_suffix(".D").and_then(|code| {
+                            let (location, channel) = code.split_once('_')?;
+                            if location.len() != 2 || channel.len() != 3 {
+                                return None;
+                            }
+                            Some(format!("{location}{channel}"))
+                        }),
+                    };
+                    if code.as_ref().is_none_or(|code| {
+                        code.len() != 5
+                            || !code
+                                .bytes()
+                                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+                    }) {
+                        return Err(ConfigError::field(
+                            "provider.seedlink.selectors",
+                            "development requires exact two-character location and three-character channel data selectors; wildcards are not supported",
+                        ));
+                    }
+                }
+            }
+            development.run_directory.join("raw")
+        } else {
+            capture_directory
+        };
         Ok(Self {
             schema_version,
             channel_capacity: runtime.channel_capacity,
@@ -810,15 +910,50 @@ impl ValidatedConfig {
     #[must_use]
     pub fn reserved_multi_inflight(&self) -> Option<&ValidatedReservedMultiInflightCapture> {
         match &self.capture_integration {
-            ValidatedCaptureIntegration::DisabledCompatibility => None,
+            ValidatedCaptureIntegration::DisabledCompatibility
+            | ValidatedCaptureIntegration::DevelopmentSerial(_) => None,
             ValidatedCaptureIntegration::ReservedMultiInflight(config) => Some(config.as_ref()),
         }
     }
 
-    /// Configuration and the injected owner deliberately authorize no provider contact.
+    /// Only an enabled explicit development profile has application transport wiring.
     #[must_use]
     pub const fn provider_execution_ready(&self) -> bool {
-        false
+        matches!(
+            self.capture_integration,
+            ValidatedCaptureIntegration::DevelopmentSerial(_)
+        ) && self.provider.is_enabled()
+    }
+
+    /// The explicit development profile, including its intentionally disabled form.
+    #[must_use]
+    pub fn development_capture(&self) -> Option<&ValidatedDevelopmentCapture> {
+        match &self.capture_integration {
+            ValidatedCaptureIntegration::DevelopmentSerial(config) => Some(config),
+            _ => None,
+        }
+    }
+
+    /// A command may narrow, but never expand, the configured development cap.
+    pub fn with_development_record_limit(mut self, maximum: u64) -> Result<Self, ConfigError> {
+        if self.development_capture().is_none() {
+            return Err(ConfigError::field(
+                "frames",
+                "requires a development profile",
+            ));
+        }
+        let policy = self
+            .capture_run_policy
+            .as_mut()
+            .ok_or_else(|| ConfigError::field("frames", "missing run policy"))?;
+        if maximum == 0 || maximum > policy.max_records {
+            return Err(ConfigError::field(
+                "frames",
+                "must be positive and no greater than the configured record limit",
+            ));
+        }
+        policy.max_records = maximum;
+        Ok(self)
     }
 
     /// Returns the fail-closed external provider mode.
@@ -829,8 +964,8 @@ impl ValidatedConfig {
 
     /// Returns the fail-closed live StationXML activation state.
     #[must_use]
-    pub const fn live_stationxml(&self) -> ValidatedLiveStationXmlActivation {
-        self.live_stationxml
+    pub const fn live_stationxml(&self) -> &ValidatedLiveStationXmlActivation {
+        &self.live_stationxml
     }
 
     /// Applies an explicit command-line capture directory through the same
@@ -840,10 +975,10 @@ impl ValidatedConfig {
         path: &Path,
         context: &ConfigValidationContext,
     ) -> Result<Self, ConfigError> {
-        if self.reserved_multi_inflight().is_some() {
+        if self.reserved_multi_inflight().is_some() || self.development_capture().is_some() {
             return Err(ConfigError::field(
                 "capture.data_directory",
-                "schema 3 binds raw and ledger roots together; a raw-root-only override is forbidden",
+                "this integration binds raw and diagnostic roots together; a raw-root-only override is forbidden",
             ));
         }
         let resolved = normalize_path(path)?;
@@ -877,6 +1012,73 @@ fn validate_capture_integration(
     maximum_payload_bytes: usize,
     provider_configured: bool,
 ) -> Result<ValidatedCaptureIntegration, ConfigError> {
+    if schema_version == CONFIG_SCHEMA_VERSION_DEVELOPMENT {
+        let Some(CaptureIntegrationConfig::DevelopmentSerial {
+            source_terms_id,
+            rights_reference,
+            retention_days,
+        }) = raw
+        else {
+            return Err(ConfigError::field(
+                "capture.integration",
+                "schema 4 requires mode = development_serial",
+            ));
+        };
+        if ledger_parent.is_some() {
+            return Err(ConfigError::field(
+                "capture.ledger_parent",
+                "development derives raw and diagnostic paths from data_directory; RT0 ledger settings are not accepted",
+            ));
+        }
+        for (field, value) in [
+            ("capture.integration.source_terms_id", &source_terms_id),
+            ("capture.integration.rights_reference", &rights_reference),
+        ] {
+            if value.trim().is_empty()
+                || value.trim() != value
+                || value.len() > 512
+                || value.chars().any(char::is_control)
+            {
+                return Err(ConfigError::field(
+                    field,
+                    "requires 1..512 bytes of non-control provider-use provenance",
+                ));
+            }
+        }
+        if !(1..=30).contains(&retention_days) {
+            return Err(ConfigError::field(
+                "capture.integration.retention_days",
+                "development retention must be 1..30 days; deletion remains an explicit operator responsibility",
+            ));
+        }
+        let policy = policy.ok_or_else(|| {
+            ConfigError::field(
+                "capture.run_safety",
+                "development requires a complete finite run policy",
+            )
+        })?;
+        if policy.max_duration() > Duration::from_secs(300)
+            || policy.max_records() > 4096
+            || policy.max_original_payload_bytes() > 64 * 1024 * 1024
+            || policy.max_finalized_bytes() > 128 * 1024 * 1024
+            || policy.max_temporary_bytes() > 32 * 1024 * 1024
+            || policy.max_staging_bytes() > 32 * 1024 * 1024
+            || policy.max_file_count() > 8192
+        {
+            return Err(ConfigError::field(
+                "capture.run_safety",
+                "development caps are 300 seconds, 4096 records, 64 MiB raw, 128 MiB finalized, 32 MiB temporary/staging and 8192 files",
+            ));
+        }
+        return Ok(ValidatedCaptureIntegration::DevelopmentSerial(Box::new(
+            ValidatedDevelopmentCapture {
+                source_terms_id,
+                rights_reference,
+                retention_days,
+                run_directory: raw_capture_root.to_path_buf(),
+            },
+        )));
+    }
     if schema_version != CONFIG_SCHEMA_VERSION {
         return Ok(ValidatedCaptureIntegration::DisabledCompatibility);
     }
@@ -937,7 +1139,13 @@ fn validate_capture_integration(
         activation_registration_id,
         activation_registration_path,
         activation_registration_sha256,
-    } = raw;
+    } = raw
+    else {
+        return Err(ConfigError::field(
+            "capture.integration",
+            "development_serial requires configuration schema 4",
+        ));
+    };
     if capture_run_ledger_child_identity != CAPTURE_RUN_LEDGER_CHILD_IDENTITY {
         return Err(ConfigError::field(
             "capture.integration.capture_run_ledger_child_identity",
@@ -1163,11 +1371,11 @@ fn validate_capture_run_policy(
     };
     if !matches!(
         schema_version,
-        CONFIG_SCHEMA_VERSION_V2 | CONFIG_SCHEMA_VERSION
+        CONFIG_SCHEMA_VERSION_V2 | CONFIG_SCHEMA_VERSION | CONFIG_SCHEMA_VERSION_DEVELOPMENT
     ) {
         return Err(ConfigError::field(
             "capture.run_safety",
-            "requires configuration schema version 2 or 3",
+            "requires configuration schema version 2, 3 or 4",
         ));
     }
     validate_u64_range(
@@ -1329,15 +1537,37 @@ fn validate_u64_range(field: &'static str, value: u64, maximum: u64) -> Result<(
 }
 
 fn validate_live_stationxml(
+    schema_version: u16,
+    provider_enabled: bool,
+    provider: &ValidatedProvider,
     raw: LiveStationXmlActivationConfig,
 ) -> Result<ValidatedLiveStationXmlActivation, ConfigError> {
-    if raw.enabled {
+    if !raw.enabled && raw.development.is_none() {
+        return Ok(ValidatedLiveStationXmlActivation::Disabled);
+    }
+    if schema_version != CONFIG_SCHEMA_VERSION_DEVELOPMENT || !raw.enabled || !provider_enabled {
         return Err(ConfigError::field(
             "live_stationxml.enabled",
-            "provider-backed metadata execution is not authorized in this release; use injected local fixtures in tests",
+            "metadata requires an enabled schema-4 development provider and explicit metadata profile",
         ));
     }
-    Ok(ValidatedLiveStationXmlActivation::Disabled)
+    let raw = raw.development.ok_or_else(|| {
+        ConfigError::field(
+            "live_stationxml.development",
+            "an explicit bounded metadata profile is required",
+        )
+    })?;
+    let provider = provider.seedlink().ok_or_else(|| {
+        ConfigError::field(
+            "live_stationxml.development",
+            "a configured SeedLink source is required",
+        )
+    })?;
+    Ok(ValidatedLiveStationXmlActivation::Development(Box::new(
+        raw.validate(provider).map_err(|error| {
+            ConfigError::field("live_stationxml.development", error.to_string())
+        })?,
+    )))
 }
 
 fn validate_provider(
@@ -1355,7 +1585,10 @@ fn validate_provider(
         return Ok(ValidatedProvider::Disabled);
     }
     if enabled {
-        if schema_version != CONFIG_SCHEMA_VERSION {
+        if !matches!(
+            schema_version,
+            CONFIG_SCHEMA_VERSION | CONFIG_SCHEMA_VERSION_DEVELOPMENT
+        ) {
             return Err(ConfigError::field(
                 "schema_version",
                 "enabled provider profiles require schema 3 reserved_multi_inflight configuration",
@@ -1761,7 +1994,7 @@ mod tests {
         assert_eq!(validated.queued_payload_capacity_bytes(), 8 * 1024);
         assert_eq!(
             validated.live_stationxml(),
-            ValidatedLiveStationXmlActivation::Disabled
+            &ValidatedLiveStationXmlActivation::Disabled
         );
         Ok(())
     }
