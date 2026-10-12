@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use eew_core::{
     ArchiveOrigin, CausalArchiveReplayLimits, NormalizedWaveformRecord, plan_causal_archive_replay,
-    run_coverage_watermark_replay,
+    run_coverage_watermark_replay_cancellable,
 };
 use eew_detect::recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector};
 use eew_ingest::{
@@ -365,8 +365,27 @@ pub fn run_with_frame_observer(
     session_origin: ProtocolTimestamp,
     descriptor: &crate::historical::HistoricalSession,
     archive: &crate::archive::ArchiveRead,
-    mut observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
+    observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
 ) -> Result<DetectionRun, BackendError> {
+    run_cancellable(
+        producer,
+        session_origin,
+        descriptor,
+        archive,
+        observe_frame,
+        &|| false,
+    )
+}
+
+pub(crate) fn run_cancellable(
+    producer: &ProducerIdentity,
+    session_origin: ProtocolTimestamp,
+    descriptor: &crate::historical::HistoricalSession,
+    archive: &crate::archive::ArchiveRead,
+    mut observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DetectionRun, BackendError> {
+    crate::preparation::checkpoint(cancelled)?;
     let records: Vec<Arc<NormalizedWaveformRecord>> = archive.normalized().to_vec();
     let records_admitted = u64::try_from(archive.records_read()).unwrap_or(u64::MAX);
     let records_refused = u64::try_from(archive.refused_count()).unwrap_or(u64::MAX);
@@ -432,6 +451,7 @@ pub fn run_with_frame_observer(
     let limits = CausalArchiveReplayLimits::default();
     let mut owned = Vec::with_capacity(records.len());
     for record in records {
+        crate::preparation::checkpoint(cancelled)?;
         if normalized_identity(&record)
             .is_some_and(|identity| prepared.optional_identities.contains(&identity))
         {
@@ -452,11 +472,16 @@ pub fn run_with_frame_observer(
         }
     })?;
     let schedule_sha256 = plan.summary().schedule_sha256.clone();
-    let result = run_coverage_watermark_replay(plan, prepared.registry, config, limits).map_err(
-        |error| BackendError::HistoricalSessionInvalid {
-            reason: format!("the session's records could not be replayed: {error}"),
-        },
-    )?;
+    let result = run_coverage_watermark_replay_cancellable(
+        plan,
+        prepared.registry,
+        config,
+        limits,
+        cancelled,
+    )
+    .map_err(|error| BackendError::HistoricalSessionInvalid {
+        reason: format!("the session's records could not be replayed: {error}"),
+    })?;
 
     let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), build_detector)
         .map_err(station_failed)?;
@@ -471,6 +496,7 @@ pub fn run_with_frame_observer(
     let mut picks = 0_u64;
     let session_start_nanos = session_origin.utc().unix_nanos();
     for frame in result.frames() {
+        crate::preparation::checkpoint(cancelled)?;
         observe_frame(frame);
         if let Some(publisher) = motion.as_mut() {
             scheduled.extend(publisher.observe(frame)?);

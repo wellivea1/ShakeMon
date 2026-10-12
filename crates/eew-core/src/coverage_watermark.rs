@@ -237,6 +237,8 @@ impl CoverageWatermarkReplayResult {
 /// Typed planning or execution failure. No partial result is returned.
 #[derive(Debug, Error, PartialEq)]
 pub enum CoverageWatermarkError {
+    #[error("coverage-watermark preparation cancelled; no partial result returned")]
+    Cancelled,
     #[error("group {group} declares streams at {first} Hz and {second} Hz; one grid is required")]
     GroupRateDisagreement {
         group: String,
@@ -605,6 +607,24 @@ pub fn run_coverage_watermark_replay(
     pipeline_config: DetectorInputPipelineConfig,
     limits: CausalArchiveReplayLimits,
 ) -> Result<CoverageWatermarkReplayResult, CoverageWatermarkError> {
+    run_coverage_watermark_replay_cancellable(plan, registry, pipeline_config, limits, &|| false)
+}
+
+/// Prepare a complete replay result with cooperative cancellation between
+/// bounded record/decision groups. Cancellation returns no partial result.
+///
+/// # Errors
+/// Returns the existing execution errors or [`CoverageWatermarkError::Cancelled`].
+pub fn run_coverage_watermark_replay_cancellable(
+    plan: CausalArchiveReplayPlan,
+    registry: ExpectedStreamRegistry,
+    pipeline_config: DetectorInputPipelineConfig,
+    limits: CausalArchiveReplayLimits,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CoverageWatermarkReplayResult, CoverageWatermarkError> {
+    if cancelled() {
+        return Err(CoverageWatermarkError::Cancelled);
+    }
     let (records, plan_summary) = plan.into_parts();
     let mut stager =
         CoverageWatermarkStager::new(registry, pipeline_config, limits.max_output_frames())?;
@@ -622,6 +642,9 @@ pub fn run_coverage_watermark_replay(
     for (record_index, (record, scheduled)) in
         records.iter().zip(&plan_summary.schedule).enumerate()
     {
+        if cancelled() {
+            return Err(CoverageWatermarkError::Cancelled);
+        }
         // The monotonic clock advances with availability, exactly as the
         // ADR-0040 runner's does. It orders processing; it no longer decides.
         let scheduled_nanos = scheduled.scheduled_monotonic.nanos();
@@ -681,6 +704,9 @@ pub fn run_coverage_watermark_replay(
     if !records.is_empty() {
         let groups: Vec<ExpectedGroupIdentity> = stager.grids.keys().cloned().collect();
         for group in groups {
+            if cancelled() {
+                return Err(CoverageWatermarkError::Cancelled);
+            }
             let group_record = group_last_record_indices
                 .get(&group)
                 .and_then(|index| records.get(*index));
@@ -716,6 +742,9 @@ pub fn run_coverage_watermark_replay(
     // than expose those frames: they have no coverage decision and therefore
     // cannot become scientific output.
     let residual = stager.pipeline.finish(&clock)?;
+    if cancelled() {
+        return Err(CoverageWatermarkError::Cancelled);
+    }
     let undecidable_eof_frames =
         u64::try_from(residual.len()).map_err(|_| CoverageWatermarkError::CountOverflow)?;
     for frame in residual {

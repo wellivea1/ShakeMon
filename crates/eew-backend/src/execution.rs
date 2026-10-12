@@ -1,7 +1,7 @@
 //! Daemon execution ownership and bounded per-connection output.
 //!
 //! No socket or checkpoint acknowledgement is awaited by this owner. Historical
-//! preparation is still synchronous; its worker/activation split is separate.
+//! preparation uses one cooperative worker and a rollback-safe activation cut.
 
 use std::{io, sync::Arc};
 
@@ -12,6 +12,9 @@ use eew_protocol::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::{BackendService, SessionError, identity, session};
+
+mod preparing;
+use preparing::{Preparations, Reply};
 
 const REQUEST_CAPACITY: usize = 8;
 pub(crate) const OUTPUT_CAPACITY: usize = 16;
@@ -179,8 +182,18 @@ impl ExecutionHandle {
     /// Move the configured service into its daemon execution task. Dropping all
     /// handles ends the task and returns the service for orderly teardown.
     pub fn spawn(service: BackendService) -> (Self, tokio::task::JoinHandle<BackendService>) {
+        Self::spawn_preparer(
+            service,
+            Arc::new(crate::service::PreparedReplay::prepare_cancellable),
+        )
+    }
+
+    fn spawn_preparer(
+        service: BackendService,
+        prepare: Arc<preparing::Prepare>,
+    ) -> (Self, tokio::task::JoinHandle<BackendService>) {
         let (requests, receiver) = mpsc::channel(REQUEST_CAPACITY);
-        let task = tokio::spawn(run(service, receiver));
+        let task = tokio::spawn(run(service, receiver, prepare));
         (Self { requests }, task)
     }
 
@@ -220,9 +233,14 @@ impl ExecutionHandle {
     }
 }
 
-async fn run(mut service: BackendService, mut requests: mpsc::Receiver<Request>) -> BackendService {
+async fn run(
+    mut service: BackendService,
+    mut requests: mpsc::Receiver<Request>,
+    prepare: Arc<preparing::Prepare>,
+) -> BackendService {
     let mut active: Option<Outbox> = None;
     let mut generation = 0_u64;
+    let mut preparations = Preparations::new(prepare);
     let mut tick = tokio::time::interval(session::LIFECYCLE_TICK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -245,6 +263,21 @@ async fn run(mut service: BackendService, mut requests: mpsc::Receiver<Request>)
                         }
                     }
                     Request::Command { generation, command } => {
+                        let admitted_client = active.as_ref().is_some_and(|outbox|
+                            outbox.generation == generation && outbox.client == command.client_instance_id)
+                            && command.validate(service.capabilities().limits).is_ok();
+                        if admitted_client && command.command_type == CommandType::OpenVerifiedReplay {
+                            let replies = preparations.admit(&mut service, generation, command);
+                            deliver_preparation_replies(&mut active, &mut service, replies);
+                            continue;
+                        }
+                        let resets = matches!(command.command_type, CommandType::Reset | CommandType::LoadBundledScenario)
+                            || (command.command_type == CommandType::Seek
+                                && command.arguments.seek_position_ns.is_some_and(|at| at < service.position_ns()));
+                        if admitted_client && resets && service.preflight_command(&command).is_none() {
+                            let replies = preparations.cancel(&mut service);
+                            deliver_preparation_replies(&mut active, &mut service, replies);
+                        }
                         deliver(&mut active, &mut service, generation, |service, outbox| {
                             let (messages, finish) = answer(service, &outbox.client, &command)?;
                             outbox.enqueue(service, messages, finish)
@@ -258,6 +291,10 @@ async fn run(mut service: BackendService, mut requests: mpsc::Receiver<Request>)
                         });
                     }
                 }
+            }
+            prepared = preparations.wait(), if preparations.has_worker() => {
+                let replies = preparations.finish(&mut service, prepared);
+                deliver_preparation_replies(&mut active, &mut service, replies);
             }
             _ = tick.tick(), if service.execution_tick_needed() => {
                 match service.drive_execution() {
@@ -282,6 +319,41 @@ async fn run(mut service: BackendService, mut requests: mpsc::Receiver<Request>)
         }
     }
     service
+}
+
+fn deliver_preparation_replies(
+    active: &mut Option<Outbox>,
+    service: &mut BackendService,
+    replies: Vec<Reply>,
+) {
+    for reply in replies {
+        let Some(outbox) = active.as_ref() else {
+            continue;
+        };
+        let mut messages = Vec::with_capacity(3);
+        if let Some(delta) = reply.outcome.delta {
+            messages.push(LogicalMessage::Delta(Box::new(delta)));
+        }
+        if let Some(snapshot) = reply.outcome.snapshot {
+            messages.push(LogicalMessage::Snapshot(Box::new(snapshot)));
+        }
+        if outbox.generation == reply.generation {
+            messages.push(LogicalMessage::CommandResult(Box::new(
+                reply.outcome.result,
+            )));
+        }
+        if messages.is_empty() {
+            continue;
+        }
+        match outbox.enqueue(service, messages, false) {
+            Ok(true) => {}
+            Ok(false) => *active = None,
+            Err(error) => {
+                outbox.fail(failure(error));
+                *active = None;
+            }
+        }
+    }
 }
 
 fn deliver(

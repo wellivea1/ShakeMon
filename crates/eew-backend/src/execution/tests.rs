@@ -530,3 +530,259 @@ async fn signed_frame(
     };
     *message
 }
+
+fn open(id: &str, path: &std::path::Path) -> Command {
+    let mut command = command(id, CommandType::OpenVerifiedReplay);
+    command.arguments.descriptor_path = Some(path.display().to_string());
+    command
+}
+
+async fn wait_for(test: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !test() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn slow_preparation_does_not_stop_replay_and_reset_cancels_without_activation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let entering = started.clone();
+    let stopped = cancelled.clone();
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |_producer, _path, stop| {
+        entering.store(true, Ordering::SeqCst);
+        while !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        stopped.store(true, Ordering::SeqCst);
+        Err("cancelled authored slow-preparation fault".to_owned())
+    });
+    let clock = manual();
+    let mut backend = service();
+    backend
+        .enable_backend_replay(Arc::new(clock.clone()))
+        .unwrap();
+    backend.handle(&command("play", CommandType::Play)).unwrap();
+    let (owner, task) = ExecutionHandle::spawn_preparer(backend, prepare);
+    let mut connection = owner.connect(hello()).await.unwrap();
+    drop(next(&mut connection).await);
+    owner
+        .command(
+            connection.generation,
+            open(
+                "slow.open",
+                std::path::Path::new("authored-slow-preparation.json"),
+            ),
+        )
+        .await
+        .unwrap();
+    wait_for(|| started.load(Ordering::SeqCst)).await;
+    clock
+        .advance(DurationNanos::from_nanos(5_000_000_000))
+        .unwrap();
+    loop {
+        let emission = next(&mut connection).await;
+        if emission.messages.iter().any(|m| matches!(m, LogicalMessage::Delta(d) if d.clock.replay_position_ns==Some(5_000_000_000))) { break; }
+    }
+    owner
+        .command(connection.generation, command("reset", CommandType::Reset))
+        .await
+        .unwrap();
+    let mut superseded = false;
+    loop {
+        let emission = next(&mut connection).await;
+        let mut reset = false;
+        for message in emission.messages.iter() {
+            if let LogicalMessage::CommandResult(result) = message {
+                if result.command_id.as_str() == "slow.open" {
+                    assert_eq!(result.status, CommandStatus::Superseded);
+                    superseded = true;
+                }
+                if result.command_id.as_str() == "reset" {
+                    assert_eq!(result.status, CommandStatus::Completed);
+                    reset = true;
+                }
+            }
+        }
+        if reset {
+            break;
+        }
+    }
+    assert!(superseded);
+    wait_for(|| cancelled.load(Ordering::SeqCst)).await;
+    drop(connection);
+    drop(owner);
+    let finished = task.await.unwrap();
+    assert!(finished.session().is_none());
+    assert_eq!(finished.mode(), eew_protocol::BackendMode::OfflineDemo);
+    assert_eq!(finished.position_ns(), 0);
+}
+
+#[tokio::test]
+async fn superseded_worker_must_finish_before_latest_replacement_starts() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let maximum = Arc::new(AtomicUsize::new(0));
+    let counts = calls.clone();
+    let live = active.clone();
+    let peak = maximum.clone();
+    let gate = release.clone();
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+        let index = counts.fetch_add(1, Ordering::SeqCst);
+        let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        if index == 0 {
+            while !gate.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let result = crate::service::PreparedReplay::prepare_cancellable(producer, path, stop);
+        live.fetch_sub(1, Ordering::SeqCst);
+        result
+    });
+    let mut lane = preparing::Preparations::new(prepare);
+    let mut backend = service();
+    let dir = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(dir.path()).unwrap();
+    assert!(
+        lane.admit(
+            &mut backend,
+            1,
+            Box::new(open("first", &written.descriptor))
+        )
+        .is_empty()
+    );
+    wait_for(|| calls.load(Ordering::SeqCst) == 1).await;
+    let second = lane.admit(
+        &mut backend,
+        1,
+        Box::new(open("second", &written.descriptor)),
+    );
+    assert_eq!(second[0].outcome.result.status, CommandStatus::Superseded);
+    let third = lane.admit(
+        &mut backend,
+        1,
+        Box::new(open("third", &written.descriptor)),
+    );
+    assert_eq!(third[0].outcome.result.command_id.as_str(), "second");
+    assert_eq!(third[0].outcome.result.status, CommandStatus::Superseded);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(backend.session().is_none());
+    release.store(true, Ordering::SeqCst);
+    let obsolete = lane.wait().await;
+    assert!(obsolete.is_err());
+    assert!(lane.finish(&mut backend, obsolete).is_empty());
+    let latest = lane.wait().await;
+    let completed = lane.finish(&mut backend, latest);
+    assert_eq!(completed[0].outcome.result.command_id.as_str(), "third");
+    assert_eq!(completed[0].outcome.result.status, CommandStatus::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(maximum.load(Ordering::SeqCst), 1);
+    assert!(backend.session().is_some());
+    assert!(!lane.has_worker());
+}
+
+#[tokio::test]
+async fn pending_and_completed_open_retries_prepare_once_and_preserve_identity() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = release.clone();
+    let count = calls.clone();
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+        count.fetch_add(1, Ordering::SeqCst);
+        while !gate.load(Ordering::SeqCst) && !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, stop)
+    });
+    let mut lane = preparing::Preparations::new(prepare);
+    let mut backend = service();
+    let dir = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(dir.path()).unwrap();
+    let request = open("once", &written.descriptor);
+    assert!(
+        lane.admit(&mut backend, 1, Box::new(request.clone()))
+            .is_empty()
+    );
+    wait_for(|| calls.load(Ordering::SeqCst) == 1).await;
+    assert!(
+        lane.admit(&mut backend, 2, Box::new(request.clone()))
+            .is_empty()
+    );
+    let mut conflict = request.clone();
+    conflict.arguments.descriptor_path = Some("different.json".to_owned());
+    let refused = lane.admit(&mut backend, 2, Box::new(conflict));
+    assert_eq!(refused[0].outcome.result.status, CommandStatus::Rejected);
+    release.store(true, Ordering::SeqCst);
+    let result = lane.wait().await;
+    let completed = lane.finish(&mut backend, result);
+    assert_eq!(completed[0].generation, 2);
+    assert_eq!(completed[0].outcome.result.status, CommandStatus::Completed);
+    let retried = lane.admit(&mut backend, 2, Box::new(request));
+    assert_eq!(retried[0].outcome, completed[0].outcome);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn admitted_open_survives_connection_change_and_new_client_receives_only_new_state() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let entering = started.clone();
+    let gate = release.clone();
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+        entering.store(true, Ordering::SeqCst);
+        while !gate.load(Ordering::SeqCst) && !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, stop)
+    });
+    let (owner, task) = ExecutionHandle::spawn_preparer(service(), prepare);
+    let mut original = owner.connect(hello()).await.unwrap();
+    drop(next(&mut original).await);
+    let dir = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(dir.path()).unwrap();
+    let request = open("survives", &written.descriptor);
+    owner
+        .command(original.generation, request.clone())
+        .await
+        .unwrap();
+    wait_for(|| started.load(Ordering::SeqCst)).await;
+    drop(original);
+    let mut current = owner.connect(hello()).await.unwrap();
+    let initial = next(&mut current).await;
+    assert!(initial.messages.iter().any(|m|matches!(m,LogicalMessage::Snapshot(s) if s.mode==eew_protocol::BackendMode::OfflineDemo)));
+    drop(initial);
+    release.store(true, Ordering::SeqCst);
+    let completed = next(&mut current).await;
+    assert_eq!(completed.messages.len(), 1);
+    assert!(
+        matches!(&completed.messages[0],LogicalMessage::Snapshot(s) if s.mode==eew_protocol::BackendMode::ArchiveReplay)
+    );
+    drop(completed);
+    drop(current);
+    drop(owner);
+    let mut finished = task.await.unwrap();
+    assert_eq!(
+        finished.handle(&request).unwrap().result.status,
+        CommandStatus::Completed
+    );
+    assert_eq!(
+        finished
+            .session()
+            .unwrap()
+            .verified
+            .descriptor_origin()
+            .unwrap()
+            .0,
+        &written.descriptor
+    );
+}
