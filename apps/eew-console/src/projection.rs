@@ -182,6 +182,7 @@ pub struct Projected {
     session: Option<serde_json::Value>,
     /// What the input link is doing, when the backend has said.
     feed: Option<eew_backend::FeedHealth>,
+    development_station_health: Option<eew_backend::live_station::view::Health>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
     /// Products whose payload could not be decoded, by kind.
@@ -512,6 +513,16 @@ impl Projected {
             // field would drift from the contract without failing.
             EnvelopeKind::FeedHealth => {
                 self.feed = Some(decode!(eew_backend::FeedHealth));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version == eew_backend::live_station::view::SCHEMA =>
+            {
+                let health = decode!(eew_backend::live_station::view::Health);
+                if health.validate().is_err() {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.development_station_health = Some(health);
             }
             EnvelopeKind::DiagnosticEvent
                 if envelope.payload_schema_version == LIFECYCLE_VIEW_SCHEMA =>
@@ -1459,6 +1470,13 @@ impl Projected {
         self.feed.as_ref()
     }
 
+    #[must_use]
+    pub const fn development_station_health(
+        &self,
+    ) -> Option<&eew_backend::live_station::view::Health> {
+        self.development_station_health.as_ref()
+    }
+
     /// The open session's descriptor, as the backend published it.
     #[must_use]
     pub const fn session(&self) -> Option<&serde_json::Value> {
@@ -1708,6 +1726,46 @@ pub(crate) fn bundled_envelopes_for_tests(at_ns: u64) -> Vec<eew_protocol::Produ
     service.store().products().into_iter().cloned().collect()
 }
 
+#[cfg(test)]
+pub(crate) fn development_station_health_for_tests() -> eew_protocol::ProductEnvelope {
+    use eew_backend::live_station::{
+        DevelopmentStationProcessor,
+        view::{Health, InputMode, SCHEMA},
+    };
+    let mut product = bundled_envelopes_for_tests(0).remove(0);
+    let clock = eew_core::ClockReading {
+        utc: eew_domain::ServerReceiptTimestamp::new(product.created_utc.utc()),
+        monotonic: eew_domain::MonotonicTimestamp::from_nanos(10),
+    };
+    let health = Health {
+        observed: clock,
+        schema_version: SCHEMA.to_owned(),
+        input_mode: InputMode::InjectedFixture,
+        processing: DevelopmentStationProcessor::new(product.producer.clone())
+            .expect("fixture processor")
+            .summary()
+            .clone(),
+        channels: Vec::new(),
+        configured_sources: vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
+        receipt_stale_after_nanos: 5_000_000_000,
+        transport_link: eew_backend::LinkState::Lost,
+        known_loss_events: 2,
+        retained_products: 0,
+        discarded_batches: 1,
+        failure_category: Some("station_output_capacity".to_owned()),
+        finished: true,
+        clock_quality: eew_backend::ClockQuality::HostUnqualified,
+        data_age_qualified: false,
+        warning_capability: false,
+    };
+    product.product_id =
+        eew_protocol::OpaqueId::new("product_id", "development.station.health").expect("id");
+    product.product_kind = eew_protocol::ProductKind::StationState;
+    product.payload_schema_version = SCHEMA.to_owned();
+    product.payload = serde_json::to_value(health).expect("health payload");
+    product
+}
+
 /// The bundled scenario plus a reviewed catalogue entry.
 ///
 /// The one combination the external-reference card has to get right: a real
@@ -1789,6 +1847,29 @@ pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
 #[cfg(test)]
 mod tests {
     use super::Projected;
+
+    #[test]
+    fn development_station_health_is_typed_and_refuses_false_qualification() {
+        let product = super::development_station_health_for_tests();
+        let projected = Projected::from_envelopes(std::slice::from_ref(&product));
+        let health = projected
+            .development_station_health()
+            .expect("typed health");
+        assert_eq!(health.known_loss_events, 2);
+        assert!(health.finished);
+        assert_eq!(health.processing.frames_available, 0);
+        assert!(projected.stations().is_empty());
+        assert!(projected.hypocenter().is_none());
+        for key in ["warning_capability", "data_age_qualified"] {
+            let mut invalid = product.clone();
+            invalid.payload[key] = serde_json::json!(true);
+            assert!(
+                Projected::from_envelopes(&[invalid])
+                    .development_station_health()
+                    .is_none()
+            );
+        }
+    }
     use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
     use eew_products::{
         CLAIM_BOUNDARY,

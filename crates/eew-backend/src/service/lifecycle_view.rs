@@ -72,6 +72,9 @@ impl BackendService {
     /// Poll both independent owners. A storage fault publishes the last
     /// acknowledged checkpoint with degradation; rejected commands remain errors.
     pub fn drive_lifecycle(&mut self) -> Result<Option<Delta>, BackendError> {
+        if self.development_live_station_attached() {
+            return self.poll_development_live_station();
+        }
         if let Some(manager) = self.decisions.as_mut() {
             match manager.poll() {
                 Ok(_) => {}

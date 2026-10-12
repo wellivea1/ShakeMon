@@ -146,6 +146,7 @@ pub enum Request {
 /// The state a frame reads. Replaced whole, never edited in place.
 #[derive(Clone, Debug)]
 pub struct BackendView {
+    pub mode: Option<eew_protocol::BackendMode>,
     pub connection: Connection,
     /// Verified development sender fingerprint; no operator/science qualification.
     pub authentication_sha256: Option<eew_protocol::Sha256Hex>,
@@ -181,6 +182,7 @@ pub struct BackendView {
 impl Default for BackendView {
     fn default() -> Self {
         Self {
+            mode: None,
             connection: Connection::Connecting,
             authentication_sha256: None,
             products: Vec::new(),
@@ -771,6 +773,7 @@ fn apply_message(
     match message {
         LogicalMessage::Snapshot(snapshot) => {
             let qualification = snapshot.qualification.clone();
+            let mode = snapshot.mode;
             let epoch = snapshot.stream_epoch.as_str().to_owned();
             let message_id = snapshot.message_id.clone();
             let generated_utc = snapshot.generated_utc;
@@ -785,6 +788,7 @@ fn apply_message(
             publish(view, reducer, service_instance_id, Some(transit), |view| {
                 mark_snapshot_compatible(view);
                 view.qualification = qualification;
+                view.mode = Some(mode);
                 view.stream_epoch = Some(epoch);
             });
         }

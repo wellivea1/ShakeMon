@@ -972,9 +972,33 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
         configuration_sha256: eew_protocol::Sha256Hex::parse(&"0".repeat(64))?,
     };
     let station = Arc::new(Mutex::new(eewd::development_station::Owner::new(
-        producer,
+        producer.clone(),
         Arc::new(clock.clone()),
     )?));
+    let receiver = station
+        .lock()
+        .map_err(|_| "station lock")?
+        .connect_live_view(
+            eew_backend::live_station::view::InputMode::InjectedFixture,
+            vec![REQUIRED_SOURCE.to_owned()],
+            5_000_000_000,
+        )?;
+    let mut backend = eew_backend::BackendService::new_with_publication_clock(
+        "service.station.fixture",
+        "epoch.station.fixture",
+        producer,
+        eew_protocol::ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+        eew_protocol::Limits {
+            maximum_message_bytes: 16_777_216,
+            maximum_snapshot_products: 10_000,
+            maximum_delta_changes: 1_024,
+            maximum_waveform_viewport_samples: 262_144,
+            journal_capacity: 100_000,
+            maximum_monitored_sites: 32,
+        },
+        Arc::new(clock.clone()),
+    )?;
+    backend.attach_development_live_station(receiver)?;
     let mut owner = LiveStationXmlDaemonOwner::start_injected_with_station_processing(
         LiveStationXmlDaemonConfig::new(SeedLinkProtocol::V4, 2)?,
         controller(metadata_directory.path(), "registry-session-continuity")?,
@@ -1082,6 +1106,26 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
     assert_eq!(station_summary.processing.records_consumed, 1);
     assert!(station_summary.processing.continuity_resets > 0);
     assert_eq!(station_summary.failure_category, None);
+    backend
+        .poll_development_live_station()?
+        .ok_or("missing station worker publication")?;
+    let health_product = backend
+        .snapshot()
+        .products
+        .into_iter()
+        .find(|p| p.payload_schema_version == eew_backend::live_station::view::SCHEMA)
+        .ok_or("missing typed health")?;
+    let health: eew_backend::live_station::view::Health =
+        serde_json::from_value(health_product.payload)?;
+    assert_eq!(health.processing.records_consumed, 1);
+    assert_eq!(health.channels.len(), 1);
+    assert_eq!(health.channels[0].capture_record_id, receipts[2].record_id);
+    assert_eq!(
+        health.channels[0].payload_sha256,
+        receipts[2].payload_sha256
+    );
+    assert_eq!(health.channels[0].latitude_degrees, 34.0);
+    assert!(!health.warning_capability);
     assert_eq!(summary.last_invalidation, Some(invalidation));
     assert!(matches!(
         summary.last_processing,

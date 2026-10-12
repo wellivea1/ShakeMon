@@ -76,6 +76,7 @@ pub async fn run(
         shutdown,
         BoundedHttpsClient::new().map_err(|_| "https_client_initialization"),
         None,
+        None,
     )
     .await
 }
@@ -94,6 +95,25 @@ pub async fn run_with_station_processing(
         shutdown,
         BoundedHttpsClient::new().map_err(|_| "https_client_initialization"),
         producer,
+        None,
+    )
+    .await
+}
+
+/// Run finite capture with the station owner connected to the background service.
+pub async fn run_with_live_station(
+    config: &ValidatedConfig,
+    clock: Arc<eew_core::SystemClock>,
+    shutdown: watch::Receiver<bool>,
+    station: Arc<Mutex<crate::development_station::Owner>>,
+) -> Result<DevelopmentDaemonResult> {
+    run_with_transport(
+        config,
+        clock,
+        shutdown,
+        BoundedHttpsClient::new().map_err(|_| "https_client_initialization"),
+        None,
+        Some(station),
     )
     .await
 }
@@ -107,18 +127,24 @@ async fn run_with_transport<
     shutdown: watch::Receiver<bool>,
     transport: Result<T, &'static str>,
     station_producer: Option<eew_protocol::ProducerIdentity>,
+    prepared_station: Option<Arc<Mutex<crate::development_station::Owner>>>,
 ) -> Result<DevelopmentDaemonResult> {
     anyhow::ensure!(
-        station_producer.is_none() || config.live_stationxml().is_enabled(),
+        station_producer.is_none() || prepared_station.is_none(),
+        "two station owners supplied"
+    );
+    anyhow::ensure!(
+        (station_producer.is_none() && prepared_station.is_none())
+            || config.live_stationxml().is_enabled(),
         "development station processing requires enabled development StationXML"
     );
-    let station = station_producer
+    let station = prepared_station.or(station_producer
         .map(|producer| {
             let dynamic_clock: Arc<dyn Clock> = clock.clone();
             crate::development_station::Owner::new(producer, dynamic_clock)
                 .map(|owner| Arc::new(Mutex::new(owner)))
         })
-        .transpose()?;
+        .transpose()?);
     let mut raw = DevelopmentCaptureRun::prepare(config, clock.as_ref())?;
     let mut metadata = None;
     let mut metadata_failure = None;
@@ -150,18 +176,31 @@ async fn run_with_transport<
         .map(|station| {
             station
                 .lock()
-                .map(|station| station.loss_signal())
+                .map(|station| (station.loss_signal(), station.link_signal()))
                 .map_err(|_| anyhow::anyhow!("station state poisoned"))
         })
         .transpose()?;
     let capture = raw
         .run(clock.as_ref(), shutdown, |event| {
+            if let Some((_, link)) = &loss {
+                let value = match event {
+                    SeedLinkCaptureEvent::ConnectionAttempted { .. }
+                    | SeedLinkCaptureEvent::ReconnectScheduled { .. } => Some(0),
+                    SeedLinkCaptureEvent::Connected { .. } => Some(1),
+                    SeedLinkCaptureEvent::TransportFailure { .. }
+                    | SeedLinkCaptureEvent::StorageProbeFailure { .. } => Some(2),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    link.store(value, std::sync::atomic::Ordering::Release);
+                }
+            }
             if matches!(
                 event,
                 SeedLinkCaptureEvent::TransportFailure { .. }
                     | SeedLinkCaptureEvent::ExposureExcluded { .. }
                     | SeedLinkCaptureEvent::StorageProbeFailure { .. }
-            ) && let Some(loss) = &loss
+            ) && let Some((loss, _)) = &loss
             {
                 loss.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
@@ -174,7 +213,7 @@ async fn run_with_transport<
             {
                 if matches!(waveform, WaveformObservation::Unavailable { .. }) {
                     admission_rejections += 1;
-                    if let Some(loss) = &loss {
+                    if let Some((loss, _)) = &loss {
                         loss.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
                 } else {
@@ -185,7 +224,7 @@ async fn run_with_transport<
                         dispatch,
                         Ok(crate::live_stationxml::LiveStationXmlRecordDispatch::Queued { .. })
                     ) {
-                        if let Some(loss) = &loss {
+                        if let Some((loss, _)) = &loss {
                             loss.fetch_add(1, std::sync::atomic::Ordering::Release);
                         }
                         if dispatch.is_err() {
@@ -283,6 +322,7 @@ async fn run_with_transport<
         if !matches!(persisted, Some(Ok(ref read)) if read == &bytes) {
             station.output_failed();
         }
+        station.publish_live_view(true);
         let summary = station.summary();
         raw.persist_diagnostic("station-processing-result.json", &summary)?;
         Some(summary)

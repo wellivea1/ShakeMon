@@ -65,7 +65,15 @@ pub async fn run(
     decisions: DecisionOptions,
     development_signing_key: Option<PathBuf>,
     development_replay_checkpoint: Option<PathBuf>,
+    development_live_shadow: Option<eew_core::ValidatedConfig>,
 ) -> Result<()> {
+    anyhow::ensure!(
+        development_live_shadow.is_none()
+            || (lifecycle_root.is_none()
+                && decisions.decision_root.is_none()
+                && development_replay_checkpoint.is_none()),
+        "development live station owner excludes replay and ledger authorities"
+    );
     anyhow::ensure!(
         development_replay_checkpoint.is_none()
             || (lifecycle_root.is_none() && decisions.decision_root.is_none()),
@@ -102,7 +110,13 @@ pub async fn run(
     if let Some((file, _)) = &reconstruction {
         file.exclude_inputs(site_registry_path.iter().map(|path| path.as_path()))?;
     }
-    let mut service = build_service(&service_instance_id, &stream_epoch, site_registry_path)?;
+    let clock = std::sync::Arc::new(eew_core::SystemClock::new());
+    let mut service = build_service(
+        &service_instance_id,
+        &stream_epoch,
+        site_registry_path,
+        clock.clone(),
+    )?;
     if let Some((file, checkpoint)) = reconstruction {
         service.attach_reconstruction_file(file, checkpoint)?;
         tracing::info!(
@@ -185,6 +199,86 @@ pub async fn run(
     let mut listener = Endpoint::bind(&endpoint)
         .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
 
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut capture_worker = None;
+    let mut drain = eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
+    if let Some(config) = development_live_shadow {
+        let profile = match config.live_stationxml() {
+            eew_core::ValidatedLiveStationXmlActivation::Development(profile) => profile,
+            _ => anyhow::bail!("development StationXML is required"),
+        };
+        anyhow::ensure!(
+            config.development_capture().is_some(),
+            "finite development capture is required"
+        );
+        drain += profile.request_timeout();
+        let mut station =
+            eewd::development_station::Owner::new(development_producer()?, clock.clone())?;
+        let receiver = station.connect_live_view(
+            eew_backend::live_station::view::InputMode::DevelopmentProvider,
+            profile.registry().required_sources().to_vec(),
+            5_000_000_000,
+        )?;
+        service.attach_development_live_station(receiver)?;
+        let capture_failed = station.capture_failure_notifier();
+        let station = std::sync::Arc::new(std::sync::Mutex::new(station));
+        capture_worker = Some(tokio::spawn(async move {
+            let result = eewd::development_capture::run_with_live_station(
+                &config,
+                clock,
+                stopped,
+                station.clone(),
+            )
+            .await;
+            let failed_capture = result.as_ref().map_or(true, |r| {
+                r.capture.failure_category.is_some()
+                    || r.metadata
+                        .as_ref()
+                        .is_some_and(|m| m.failure_category.is_some())
+            });
+            let failed_station = result.as_ref().is_ok_and(|r| {
+                r.station_processing
+                    .as_ref()
+                    .is_some_and(|s| s.failure_category.is_some())
+            });
+            if failed_capture {
+                capture_failed();
+            }
+            if failed_capture || failed_station {
+                tracing::warn!("finite development station capture failed; client status retained");
+                anyhow::bail!("finite development station capture or processing failed");
+            } else {
+                tracing::info!(
+                    "finite development station capture finished; retained client state remains available"
+                );
+            }
+            result
+        }));
+    }
+    let outcome = tokio::select! {
+        result = serve_clients(&mut listener, &mut service, signer) => result,
+        result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+    };
+    let _stop = stop.send(true);
+    if let Some(mut worker) = capture_worker {
+        match tokio::time::timeout(drain, &mut worker).await {
+            Ok(result) => {
+                result.context("join development capture")??;
+            }
+            Err(_) => {
+                worker.abort();
+                anyhow::bail!("development capture shutdown outcome unknown");
+            }
+        }
+    }
+    outcome
+}
+
+async fn serve_clients(
+    listener: &mut Endpoint,
+    service: &mut BackendService,
+    signer: Option<eew_protocol::signed::DevelopmentSigner>,
+) -> Result<()> {
     loop {
         let accepted = {
             let accepting = listener.accept();
@@ -192,7 +286,7 @@ pub async fn run(
             loop {
                 tokio::select! {
                     result = &mut accepting => break result,
-                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() => {
+                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
                         if let Err(error) = service.drive_lifecycle() {
                             tracing::warn!(%error, "lifecycle publication could not advance");
                         }
@@ -210,14 +304,14 @@ pub async fn run(
         // One client at a time in this iteration. The session holds no global
         // state, so serving several is a matter of handing each a handle to the
         // service rather than a redesign (ADR-0043).
-        match ClientSession::handshake_with_signer(stream, &mut service, signer.clone()).await {
+        match ClientSession::handshake_with_signer(stream, service, signer.clone()).await {
             Ok(mut session) => {
                 tracing::info!(
                     client = %session.client_instance_id(),
                     "a console connected"
                 );
                 loop {
-                    match session.serve_next(&mut service).await {
+                    match session.serve_next(service).await {
                         Ok(Served::Finished) => {
                             tracing::info!("the console disconnected");
                             break;
@@ -265,6 +359,7 @@ fn build_service(
     service_instance_id: &str,
     stream_epoch: &str,
     site_registry_path: Option<PathBuf>,
+    clock: std::sync::Arc<dyn eew_core::Clock>,
 ) -> Result<BackendService> {
     let producer = development_producer()?;
     let origin = ProtocolTimestamp::parse("2026-08-20T00:00:00Z")
@@ -273,13 +368,14 @@ fn build_service(
         || eew_backend::SiteRegistry::ephemeral(LIMITS.maximum_monitored_sites),
         |path| eew_backend::SiteRegistry::load_local_file(path, LIMITS.maximum_monitored_sites),
     )?;
-    BackendService::new_with_site_registry(
+    BackendService::new_with_site_registry_and_publication_clock(
         service_instance_id,
         stream_epoch,
         producer,
         origin,
         LIMITS,
         sites,
+        clock,
     )
     .context("building the backend service")
 }
@@ -492,8 +588,13 @@ mod tests {
 
     #[test]
     fn the_service_builds_and_states_its_bounds() {
-        let mut service =
-            build_service("service.test", "epoch.test", None).expect("the service builds");
+        let mut service = build_service(
+            "service.test",
+            "epoch.test",
+            None,
+            std::sync::Arc::new(eew_core::SystemClock::new()),
+        )
+        .expect("the service builds");
         let capabilities = service.capabilities();
         assert_eq!(
             capabilities.limits.maximum_message_bytes,
@@ -533,8 +634,13 @@ mod tests {
             .expect("site persisted");
         drop(registry);
 
-        let mut restarted = build_service("service.restart", "epoch.restart", Some(path))
-            .expect("service restarts");
+        let mut restarted = build_service(
+            "service.restart",
+            "epoch.restart",
+            Some(path),
+            std::sync::Arc::new(eew_core::SystemClock::new()),
+        )
+        .expect("service restarts");
         assert!(restarted.site_registry().get(&created.site_id).is_some());
         let snapshot = restarted.snapshot();
         assert_eq!(

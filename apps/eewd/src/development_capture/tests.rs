@@ -144,6 +144,7 @@ async fn metadata_transport_failure_preserves_a_real_socket_raw_capture() -> Res
             calls: Arc::clone(&calls),
         }),
         None,
+        None,
     )
     .await?;
     server.await??;
@@ -192,6 +193,7 @@ async fn operator_stop_prevents_both_provider_contacts() -> Result<()> {
             configuration_sha256: eew_protocol::Sha256Hex::parse(&"0".repeat(64))
                 .map_err(anyhow::Error::msg)?,
         }),
+        None,
     )
     .await?;
     assert!(!result.capture.provider_contact_attempted);

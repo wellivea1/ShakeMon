@@ -833,6 +833,7 @@ fn development_deadline_station_produces_native_products_and_refuses_bad_clocks(
         deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
     assert!(!products.is_empty());
     assert!(processor.summary().frames_available > 0);
+    exercise_live_station_bridge(archive.normalized(), processor.summary(), &products)?;
     for product in &products {
         product.validate()?;
         assert_eq!(product.payload["warning_capability"], false);
@@ -863,6 +864,122 @@ fn development_deadline_station_produces_native_products_and_refuses_bad_clocks(
     );
     assert_eq!(processor.summary(), &failed_summary);
     assert!(failed_summary.failure.is_some());
+    Ok(())
+}
+
+fn exercise_live_station_bridge(
+    records: &[std::sync::Arc<eew_core::NormalizedWaveformRecord>],
+    processing: &eew_backend::live_station::Summary,
+    products: &[eew_protocol::ProductEnvelope],
+) -> Result<(), Box<dyn Error>> {
+    use eew_backend::live_station::view::{Channel, Health, InputMode, SCHEMA, View};
+    use eew_core::Clock;
+    use std::{collections::BTreeMap, sync::Arc};
+    let mut channels = BTreeMap::new();
+    for record in records {
+        let channel = Channel::from_record(record);
+        channels.insert(channel.canonical_source.clone(), channel);
+    }
+    let channels: Vec<_> = channels.into_values().collect();
+    let mono = channels
+        .iter()
+        .map(|c| c.receipt_monotonic.nanos())
+        .max()
+        .ok_or("no channels")?
+        + 1_000_000_000_000;
+    let utc = channels
+        .iter()
+        .map(|c| c.sample_end_utc.unix_nanos())
+        .max()
+        .ok_or("no samples")?
+        + 10_000_000_000;
+    let clock = Arc::new(eew_core::ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(utc)?),
+        eew_domain::MonotonicTimestamp::from_nanos(mono),
+    ));
+    let mut backend = eew_backend::BackendService::new_with_publication_clock(
+        "service.live.test",
+        "epoch.live.test",
+        service()?.producer().clone(),
+        ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+        limits(),
+        clock.clone(),
+    )?;
+    let mut view = View {
+        version: 0,
+        products: Arc::from([]),
+        health: Health {
+            observed: clock.now()?,
+            schema_version: SCHEMA.to_owned(),
+            input_mode: InputMode::InjectedFixture,
+            processing: processing.clone(),
+            configured_sources: channels
+                .iter()
+                .map(|c| c.canonical_source.clone())
+                .collect(),
+            channels,
+            receipt_stale_after_nanos: 5_000_000_000,
+            transport_link: eew_backend::LinkState::Connected,
+            known_loss_events: 0,
+            retained_products: 0,
+            discarded_batches: 0,
+            failure_category: None,
+            finished: false,
+            clock_quality: eew_backend::ClockQuality::HostUnqualified,
+            data_age_qualified: false,
+            warning_capability: false,
+        },
+    };
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+    backend.attach_development_live_station(receiver)?;
+    view.version = 1;
+    view.products = Arc::from(products[..products.len() / 2].to_vec());
+    view.health.retained_products = view.products.len();
+    sender.send_replace(Arc::new(view.clone()));
+    view.version = 2;
+    view.products = Arc::from(products.to_vec());
+    view.health.retained_products = products.len();
+    sender.send_replace(Arc::new(view.clone()));
+    backend
+        .poll_development_live_station()?
+        .ok_or("missing native bridge update")?;
+    for product in products {
+        assert_eq!(backend.store().get(&product.product_id), Some(product));
+    }
+    assert!(backend.poll_development_live_station()?.is_none());
+    let accepted = backend.snapshot();
+    let mut step = command_in(
+        backend.stream_epoch().as_str(),
+        "live.step.refused",
+        CommandType::Step,
+        CommandArguments::default(),
+    )?;
+    step.expected_service_instance_id = backend.service_instance_id().clone();
+    assert_eq!(
+        backend.handle(&step)?.result.status,
+        CommandStatus::Rejected
+    );
+    assert_eq!(backend.snapshot().products, accepted.products);
+    if !products.is_empty() {
+        let mut rewritten = products.to_vec();
+        rewritten[0].payload["warning_capability"] = serde_json::json!(true);
+        let mut invalid = view.clone();
+        invalid.version = 3;
+        invalid.products = Arc::from(rewritten);
+        sender.send_replace(Arc::new(invalid));
+        assert!(backend.poll_development_live_station().is_err());
+        assert_eq!(backend.snapshot().products, accepted.products);
+    }
+    view.version = 4;
+    view.health.finished = true;
+    sender.send_replace(Arc::new(view));
+    backend
+        .poll_development_live_station()?
+        .ok_or("missing final status")?;
+    assert!(backend.snapshot().products.iter().all(|p| !matches!(
+        p.product_kind,
+        ProductKind::SourceRevision | ProductKind::GroundMotionGrid
+    )));
     Ok(())
 }
 
@@ -904,6 +1021,7 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
         eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
     let first = deadline_station_products(&selected, &mut processor, origin, true)?;
     let summary = processor.summary().clone();
+    exercise_live_station_bridge(&selected, &summary, &first)?;
     progress("repeating prefix after invalidation")?;
     assert!(summary.frames_available > 0 && summary.failure.is_none());
     processor.invalidate()?;
@@ -919,6 +1037,7 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
             "sample_start_unix_nanos": origin, "sample_end_limit_unix_nanos": through.unix_nanos(),
                 "summary": summary, "products": first.len(), "repeat_exact": true,
                 "warning_capability": false,
+                "live_bridge": {"native_envelopes_preserved": first.len(), "schema": eew_backend::live_station::view::SCHEMA, "clock_quality": "host_unqualified", "latency_basis": "unavailable"},
             }))?,
         )?;
     }

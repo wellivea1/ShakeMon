@@ -833,6 +833,7 @@ async fn run_worker(
                         } else {
                             station.invalidate();
                         }
+                        station.publish_live_view(false);
                     }
                     Ok::<_, LiveStationXmlDaemonError>(processing)
                 })
@@ -899,6 +900,7 @@ async fn station_tick(
         } else {
             station.discard();
         }
+        station.publish_live_view(finish);
         Ok::<_, LiveStationXmlDaemonError>(())
     })
     .await

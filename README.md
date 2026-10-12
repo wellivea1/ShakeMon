@@ -672,12 +672,26 @@ retained in `station-processing/products.json`, bounded to 128 products / 1 MiB,
 and read back before the separate `station-processing-result.json` is finalized.
 Capacity refusal is explicit and preserves the already retained prefix.
 This option is disabled by default. It supplies development station products;
-live backend/client integration, source/motion producers, clock qualification and
-scientific selection remain open. It does not extend the exact regional/instrument
+source/motion producers, clock qualification and scientific selection remain
+open. It does not extend the exact regional/instrument
 scope of existing DSP evidence or authorize warnings or protective action.
 Mixed recordization can yield no complete frames under the fixed 250 ms component
 deadline; frame support counts retain this limitation. Backlogged archive checks
 do not establish timely live three-component coverage.
+
+Use `eewd --serve --development-live-shadow --config PRIVATE_CONFIG` to attach
+the same finite development station consumer to the local background service.
+This explicit mode requires enabled schema-4 capture and development StationXML;
+it excludes replay and host-clock ledger authorities. The endpoint is bound before
+capture starts. The service survives console disconnection and retains its cut
+after the finite capture finishes. Existing development signing and client key
+pins also apply. The console shows original channel/capture/metadata identities,
+sample and receipt UTC, support and failure counts, connection state and a stated
+five-second monotonic receipt-silence limit. Host-clock age is unqualified and
+latency unavailable. Replay controls are withheld in live-shadow mode; original
+candidate/pick envelopes survive coalescing and reconnect. This mode does not
+authorize provider contact outside the configured development profile, extend
+RT0 activation, establish live qualification or enable warnings.
 
 Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
 per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the

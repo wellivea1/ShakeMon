@@ -11,12 +11,15 @@ use eew_core::{Clock, DetectorInputFrame, DetectorInputPipeline, NormalizedWavef
 use eew_detect::recursive_sta_lta::Detector;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
 use eew_station::{StationError, StationProcessor, StationProcessorConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 type Processor = StationProcessor<Detector, fn(f64) -> Result<Detector, StationError>>;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub mod view;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Summary {
     pub configuration_sha256: String,
     pub records_consumed: u64,

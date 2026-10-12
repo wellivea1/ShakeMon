@@ -30,6 +30,7 @@ use crate::{
 };
 
 mod lifecycle_view;
+mod live_station;
 mod reconstruction;
 
 /// The qualification every snapshot carries.
@@ -144,6 +145,7 @@ pub struct BackendService {
     site_policy: Option<crate::site::policy::Runtime>,
     site_policy_epoch: String,
     reconstruction_file: Option<Arc<crate::reconstruction::ReconstructionFile>>,
+    live_station: Option<live_station::Source>,
 }
 
 impl BackendService {
@@ -435,6 +437,7 @@ impl BackendService {
             site_policy: None,
             site_policy_epoch,
             reconstruction_file: None,
+            live_station: None,
             lifecycle_projection_clock: Arc::new(SystemClock::new()),
         };
         // The input link, before anything derived from it. A client connecting
@@ -527,6 +530,18 @@ impl BackendService {
             modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
         };
+        if self.mode == BackendMode::LiveShadow {
+            capabilities.modes = vec![BackendMode::LiveShadow];
+            capabilities
+                .commands
+                .retain(|kind| !live_station::replay_command(*kind));
+            capabilities.product_schema_versions.extend([
+                crate::live_station::view::SCHEMA.to_owned(),
+                crate::FEED_HEALTH_SCHEMA.to_owned(),
+                eew_products::detection::DETECTION_CANDIDATE_SCHEMA.to_owned(),
+                eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
+            ]);
+        }
         if self.mode == BackendMode::ArchiveReplay {
             capabilities
                 .product_schema_versions
@@ -644,6 +659,24 @@ impl BackendService {
     /// The clock as the client should see it.
     #[must_use]
     pub fn clock(&self) -> ClockState {
+        if let Some(live) = &self.live_station {
+            return ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: self.origin,
+                data_time_utc: live
+                    .latest
+                    .health
+                    .channels
+                    .iter()
+                    .map(|c| c.sample_end_utc)
+                    .max()
+                    .map(ProtocolTimestamp::from_utc),
+                replay_position_ns: None,
+                // Animation allowance, not a host-UTC uncertainty estimate.
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            };
+        }
         let data_time_utc = if self.mode == BackendMode::ArchiveReplay {
             i64::try_from(self.position_ns)
                 .ok()
@@ -681,7 +714,14 @@ impl BackendService {
             clock: self.clock(),
             capabilities: self.capabilities(),
             products: self.store.products().into_iter().cloned().collect(),
-            qualification: Some(QUALIFICATION.to_owned()),
+            qualification: Some(
+                if self.mode == BackendMode::LiveShadow {
+                    live_station::QUALIFICATION
+                } else {
+                    QUALIFICATION
+                }
+                .to_owned(),
+            ),
         }
     }
 
@@ -872,6 +912,17 @@ impl BackendService {
                 ErrorCategory::StreamEpochMismatch,
                 "the stream epoch has changed",
                 Recoverability::RequestResnapshot,
+            ));
+        }
+
+        if self.mode == BackendMode::LiveShadow
+            && live_station::replay_command(command.command_type)
+        {
+            return Ok(self.reject(
+                command,
+                ErrorCategory::CommandRejected,
+                "replay control is unavailable in development live shadow",
+                Recoverability::RetrySameConnection,
             ));
         }
 

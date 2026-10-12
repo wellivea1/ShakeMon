@@ -22,9 +22,9 @@ impl BackendService {
                 "reconstruction requires an explicit persistent private-site registry",
             ));
         }
-        if self.lifecycle.is_some() || self.decisions.is_some() {
+        if self.lifecycle.is_some() || self.decisions.is_some() || self.live_station.is_some() {
             return Err(failure(
-                "development replay reconstruction excludes host-clock authority ledgers",
+                "development replay reconstruction excludes live station and host-clock ledger authorities",
             ));
         }
         if let Some(checkpoint) = checkpoint {

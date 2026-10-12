@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 use eew_backend::live_station::DevelopmentStationProcessor;
@@ -36,7 +36,18 @@ pub struct Owner {
     discarded_batches: u64,
     failure: Option<&'static str>,
     loss: Arc<AtomicU64>,
+    link: Arc<AtomicU8>,
     observed_loss: u64,
+    channels: std::collections::BTreeMap<String, eew_backend::live_station::view::Channel>,
+    live: Option<LiveView>,
+}
+
+struct LiveView {
+    sender: tokio::sync::watch::Sender<Arc<eew_backend::live_station::view::View>>,
+    mode: eew_backend::live_station::view::InputMode,
+    sources: Vec<String>,
+    receipt_stale_after_nanos: u64,
+    finished: bool,
 }
 
 impl Owner {
@@ -52,7 +63,10 @@ impl Owner {
             discarded_batches: 0,
             failure: None,
             loss: Arc::new(AtomicU64::new(0)),
+            link: Arc::new(AtomicU8::new(0)),
             observed_loss: 0,
+            channels: std::collections::BTreeMap::new(),
+            live: None,
         })
     }
 
@@ -73,12 +87,158 @@ impl Owner {
         &self.products
     }
 
+    /// Connect this concrete consumer to the existing background service.
+    pub fn connect_live_view(
+        &mut self,
+        mode: eew_backend::live_station::view::InputMode,
+        sources: Vec<String>,
+        receipt_stale_after_nanos: u64,
+    ) -> Result<
+        tokio::sync::watch::Receiver<Arc<eew_backend::live_station::view::View>>,
+        eew_backend::BackendError,
+    > {
+        if self.live.is_some() {
+            return Err(eew_backend::BackendError::DevelopmentStation {
+                reason: "station view already connected".to_owned(),
+            });
+        }
+        let view = self.live_view(
+            mode,
+            sources.clone(),
+            receipt_stale_after_nanos,
+            0,
+            false,
+            Arc::from(self.products.clone()),
+        )?;
+        view.health.validate()?;
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view));
+        self.live = Some(LiveView {
+            sender,
+            mode,
+            sources,
+            receipt_stale_after_nanos,
+            finished: false,
+        });
+        Ok(receiver)
+    }
+
+    fn live_view(
+        &self,
+        mode: eew_backend::live_station::view::InputMode,
+        sources: Vec<String>,
+        stale: u64,
+        version: u64,
+        finished: bool,
+        products: Arc<[ProductEnvelope]>,
+    ) -> Result<eew_backend::live_station::view::View, eew_backend::BackendError> {
+        Ok(eew_backend::live_station::view::View {
+            version,
+            products,
+            health: eew_backend::live_station::view::Health {
+                observed: self.clock.now()?,
+                schema_version: eew_backend::live_station::view::SCHEMA.to_owned(),
+                input_mode: mode,
+                processing: self.processor.summary().clone(),
+                channels: self.channels.values().cloned().collect(),
+                configured_sources: sources,
+                receipt_stale_after_nanos: stale,
+                transport_link: match self.link.load(Ordering::Acquire) {
+                    1 => eew_backend::LinkState::Connected,
+                    2 => eew_backend::LinkState::Lost,
+                    _ => eew_backend::LinkState::Reconnecting,
+                },
+                known_loss_events: self.loss.load(Ordering::Acquire),
+                retained_products: self.products.len(),
+                discarded_batches: self.discarded_batches,
+                failure_category: self.failure.map(str::to_owned),
+                finished,
+                clock_quality: eew_backend::ClockQuality::HostUnqualified,
+                data_age_qualified: false,
+                warning_capability: false,
+            },
+        })
+    }
+
+    pub(crate) fn publish_live_view(&mut self, finished: bool) {
+        let Some(live) = &self.live else {
+            return;
+        };
+        let previous = Arc::clone(&live.sender.borrow());
+        if previous.health.failure_category.as_deref() == Some("station_capture_failed") {
+            return; // An unknown late worker cannot replace the refused cut.
+        }
+        let products = if previous.products.len() == self.products.len() {
+            Arc::clone(&previous.products)
+        } else {
+            Arc::from(self.products.clone())
+        };
+        let Some(version) = previous.version.checked_add(1) else {
+            self.failure = Some("station_view_version");
+            return;
+        };
+        let view = self.live_view(
+            live.mode,
+            live.sources.clone(),
+            live.receipt_stale_after_nanos,
+            version,
+            finished || live.finished,
+            products,
+        );
+        let Ok(mut view) = view else {
+            self.failure = Some("station_view_clock");
+            return;
+        };
+        let observed = view.health.observed;
+        view.health.observed = previous.health.observed;
+        if view.health == previous.health {
+            return;
+        }
+        view.health.observed = observed;
+        if let Some(live) = self.live.as_mut() {
+            live.finished = view.health.finished;
+            live.sender.send_if_modified(|current| {
+                if current.health.failure_category.as_deref() == Some("station_capture_failed") {
+                    return false;
+                }
+                *current = Arc::new(view);
+                true
+            });
+        }
+    }
+
     pub(crate) fn output_failed(&mut self) {
         self.failure = Some("station_output_persistence");
     }
 
     pub(crate) fn loss_signal(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.loss)
+    }
+
+    pub(crate) fn link_signal(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.link)
+    }
+
+    /// Failure notification does not wait for a possibly stalled scientific worker.
+    pub fn capture_failure_notifier(&self) -> impl FnOnce() + Send + 'static {
+        let sender = self.live.as_ref().map(|live| live.sender.clone());
+        move || {
+            if let Some(sender) = sender {
+                sender.send_if_modified(|current| {
+                    if current.health.failure_category.as_deref() == Some("station_capture_failed")
+                    {
+                        return false;
+                    }
+                    let view = Arc::make_mut(current);
+                    let Some(version) = view.version.checked_add(1) else {
+                        return false;
+                    };
+                    view.version = version;
+                    view.health.failure_category = Some("station_capture_failed".to_owned());
+                    view.health.finished = true;
+                    true
+                });
+            }
+        }
     }
 
     fn notice_loss(&mut self) {
@@ -97,6 +257,15 @@ impl Owner {
         if self.failure.is_some() {
             return Vec::new();
         }
+        let channel = eew_backend::live_station::view::Channel::from_record(record);
+        if !self.channels.contains_key(&channel.canonical_source)
+            && self.channels.len() >= eew_backend::live_station::view::MAX_CHANNELS
+        {
+            self.failure = Some("station_channel_capacity");
+            return Vec::new();
+        }
+        self.channels
+            .insert(channel.canonical_source.clone(), channel);
         match self.processor.ingest(record, self.clock.as_ref()) {
             Ok(products) => products,
             Err(_) => {
@@ -309,6 +478,34 @@ mod tests {
         assert_eq!(owner.summary().discarded_batches, 1);
         assert_eq!(owner.summary().processing.continuity_resets, 1);
         assert_eq!(owner.summary().failure_category, None);
+        Ok(())
+    }
+
+    #[test]
+    fn live_failure_publication_does_not_wait_for_worker_or_accept_late_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut owner = owner()?;
+        let receiver = owner.connect_live_view(
+            eew_backend::live_station::view::InputMode::InjectedFixture,
+            vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
+            5_000_000_000,
+        )?;
+        owner.publish_live_view(false);
+        assert_eq!(receiver.borrow().version, 0, "idle ticks must not churn");
+        let failure = owner.capture_failure_notifier();
+        let owner = Arc::new(std::sync::Mutex::new(owner));
+        let mut held_worker = owner.lock().map_err(|_| "worker lock")?;
+        failure(); // Worker lock remains held.
+        let refused = Arc::clone(&receiver.borrow());
+        assert_eq!(
+            refused.health.failure_category.as_deref(),
+            Some("station_capture_failed")
+        );
+        assert!(refused.health.finished);
+        held_worker.loss_signal().fetch_add(1, Ordering::Release);
+        held_worker.publish_live_view(false);
+        assert_eq!(receiver.borrow().version, refused.version);
+        assert_eq!(receiver.borrow().health, refused.health);
         Ok(())
     }
 }

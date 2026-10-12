@@ -43,11 +43,13 @@ struct Cli {
     #[arg(long, requires = "development_capture")]
     development_station_processing: bool,
 
-    /// Serve the local console backend instead of running the capture pipeline.
-    ///
-    /// One daemon, two jobs, chosen explicitly. `eewd` remains the project's
-    /// single scientific daemon (AGENTS.md); this is the surface a console
-    /// connects to, not a second service competing with it.
+    /// Serve one configured finite development station capture through the local client.
+    /// Host clocks and unselected products remain unqualified; no warning delivery.
+    #[arg(long, requires = "serve", conflicts_with_all = ["development_capture", "development_station_processing", "dry_run", "lifecycle_root", "lifecycle_demo", "decision_root", "development_replay_checkpoint"])]
+    development_live_shadow: bool,
+
+    /// Serve the local console backend. Optional development live shadow attaches
+    /// finite station processing to this same background daemon.
     #[arg(long)]
     serve: bool,
 
@@ -116,7 +118,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let development = cli.development_capture;
+    let development = cli.development_capture || cli.development_live_shadow;
     let outcome = runtime.block_on(run(cli));
     if development {
         runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
@@ -152,6 +154,19 @@ fn initialize_tracing() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     if cli.serve {
+        let live_config = if cli.development_live_shadow {
+            let current_directory = env::current_dir().context("determine current directory")?;
+            let context =
+                ConfigValidationContext::from_process(find_repository_root(&current_directory))?;
+            let config = ValidatedConfig::load(&cli.config, &context)?;
+            anyhow::ensure!(
+                config.development_capture().is_some() && config.live_stationxml().is_enabled(),
+                "development live shadow requires a finite development capture and enabled development StationXML"
+            );
+            Some(config)
+        } else {
+            None
+        };
         let endpoint = cli.endpoint.clone().unwrap_or_else(serve::default_endpoint);
         tracing::info!(
             component = "eewd",
@@ -169,6 +184,7 @@ async fn run(cli: Cli) -> Result<()> {
             cli.decisions,
             cli.development_signing_key,
             cli.development_replay_checkpoint,
+            live_config,
         )
         .await;
     }
@@ -370,6 +386,37 @@ mod tests {
                 "--development-station-processing"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn development_live_shadow_requires_serve_and_excludes_replay_authorities() {
+        assert!(Cli::try_parse_from(["eewd", "--development-live-shadow"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--serve", "--development-live-shadow"]).is_ok());
+        for flag in [
+            "--development-capture",
+            "--development-station-processing",
+            "--dry-run",
+        ] {
+            assert!(
+                Cli::try_parse_from(["eewd", "--serve", "--development-live-shadow", flag])
+                    .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--lifecycle-root",
+                "private-ledger"
+            ])
+            .is_err()
+        );
+        assert!(
+            !Cli::try_parse_from(["eewd", "--serve"])
+                .expect("default serve")
+                .development_live_shadow
         );
     }
 

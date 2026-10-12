@@ -1269,12 +1269,16 @@ fn live_shadow(ui: &mut Ui, projected: &Projected, backend: &BackendView) {
         field(
             ui,
             "Data age",
-            &age(feed.newest_data_utc.as_deref(), backend),
+            &feed_age(feed.newest_data_utc.as_deref(), feed.clock_quality, backend),
         );
         field(
             ui,
             "Product age",
-            &age(feed.newest_product_utc.as_deref(), backend),
+            &feed_age(
+                feed.newest_product_utc.as_deref(),
+                feed.clock_quality,
+                backend,
+            ),
         );
         field(
             ui,
@@ -1333,6 +1337,106 @@ fn live_shadow(ui: &mut Ui, projected: &Projected, backend: &BackendView) {
                 &format!("{} channel(s) are delivering degraded.", census.degraded),
             );
         }
+        if let Some(health) = projected.development_station_health() {
+            field(
+                ui,
+                "Station processing",
+                if health.finished {
+                    "finite capture finished"
+                } else {
+                    "development shadow"
+                },
+            );
+            field(
+                ui,
+                "Records consumed",
+                &health.processing.records_consumed.to_string(),
+            );
+            field(
+                ui,
+                "Supported frames",
+                &format!(
+                    "{} of {}",
+                    health.processing.frames_available, health.processing.frames_consumed
+                ),
+            );
+            field(
+                ui,
+                "Unselected candidates / picks",
+                &format!(
+                    "{} / {}",
+                    health.processing.candidates, health.processing.picks
+                ),
+            );
+            field(
+                ui,
+                "Known loss events",
+                &health.known_loss_events.to_string(),
+            );
+            field(
+                ui,
+                "Discarded batches",
+                &health.discarded_batches.to_string(),
+            );
+            field(
+                ui,
+                "Continuity resets",
+                &health.processing.continuity_resets.to_string(),
+            );
+            field(
+                ui,
+                "Receipt silence limit",
+                &format!("{} ms", health.receipt_stale_after_nanos / 1_000_000),
+            );
+            if let Some(failure) = health
+                .failure_category
+                .as_ref()
+                .or(health.processing.failure.as_ref())
+            {
+                field(ui, "Processing failure", failure);
+            }
+            for channel in &health.channels {
+                ui.collapsing(&channel.canonical_source, |ui| {
+                    field(
+                        ui,
+                        "Provider / endpoint",
+                        &format!("{} / {}", channel.provider, channel.endpoint),
+                    );
+                    field(ui, "Transport session", &channel.transport_session);
+                    field(ui, "Capture record", &channel.capture_record_id);
+                    field(
+                        ui,
+                        "Station location",
+                        &format!(
+                            "{:.5}, {:.5}; {:.1} m",
+                            channel.latitude_degrees,
+                            channel.longitude_degrees,
+                            channel.elevation_meters
+                        ),
+                    );
+                    field(
+                        ui,
+                        "Last sample UTC",
+                        &eew_protocol::ProtocolTimestamp::from_utc(channel.sample_end_utc)
+                            .render()
+                            .unwrap_or_else(|_| format::UNAVAILABLE.to_owned()),
+                    );
+                    field(
+                        ui,
+                        "Host receipt UTC",
+                        &eew_protocol::ProtocolTimestamp::from_utc(channel.receipt_utc.utc())
+                            .render()
+                            .unwrap_or_else(|_| format::UNAVAILABLE.to_owned()),
+                    );
+                    field(ui, "Metadata snapshot", &channel.snapshot_sha256);
+                    field(ui, "Metadata epoch", &channel.epoch_sha256);
+                });
+            }
+            note(
+                ui,
+                "Unselected development processing. Host UTC, source-clock accuracy and waveform age are unqualified; warning delivery remains disabled.",
+            );
+        }
     });
 }
 
@@ -1359,6 +1463,17 @@ fn seconds(nanos: i64) -> f64 {
 ///
 /// `None` for either side gives "unavailable" rather than a number: an age
 /// against a clock nobody stated is not an age.
+fn feed_age(
+    instant: Option<&str>,
+    quality: eew_backend::ClockQuality,
+    backend: &BackendView,
+) -> String {
+    if quality == eew_backend::ClockQuality::HostUnqualified {
+        return "unqualified".to_owned();
+    }
+    age(instant, backend)
+}
+
 fn age(instant: Option<&str>, backend: &BackendView) -> String {
     let Some(text) = instant else {
         return format::UNAVAILABLE.to_owned();

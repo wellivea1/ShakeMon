@@ -1157,6 +1157,20 @@ impl Console {
     /// Every branch is reachable from `BINDINGS`, and the exhaustive match is
     /// what keeps a new action from being added without a way to trigger it.
     fn apply(&mut self, action: Action) {
+        if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow)
+            && matches!(
+                action,
+                Action::PlayPause
+                    | Action::StepBackSmall
+                    | Action::StepForwardSmall
+                    | Action::StepBackLarge
+                    | Action::StepForwardLarge
+                    | Action::JumpStart
+                    | Action::JumpEnd
+            )
+        {
+            return;
+        }
         match action {
             Action::PlayPause => {
                 // Asked, not decided. The button reflects what the backend says
@@ -1630,6 +1644,10 @@ impl Console {
                 // bundled demo's description under a real session would
                 // describe a synthetic relation to someone looking at their own
                 // archived records.
+                if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                    ui.label("Development live shadow · finite capture · host clocks unqualified · no warning delivery");
+                    return;
+                }
                 let caption = self.projected.session().map_or_else(
                     || TRANSPORT_CAPTION.to_owned(),
                     |session| {

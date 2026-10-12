@@ -276,6 +276,127 @@ async fn signed_local_commands_remain_ordered_and_reconnect_reconstructs_origina
 }
 
 #[tokio::test]
+async fn live_station_signed_idle_update_and_reconnect_preserve_background_state()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::live_station::{
+        DevelopmentStationProcessor,
+        view::{Health, InputMode, SCHEMA, View},
+    };
+    use eew_protocol::signed::{
+        DevelopmentSigner, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+    };
+    let document =
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+    let key = TrustedBackendKey::from_hex(&signer.public_key_hex())?;
+    let clock = Arc::new(eew_core::SystemClock::new());
+    let mut backend = service_with_clock(clock.clone())?;
+    let processing = DevelopmentStationProcessor::new(producer()?)?
+        .summary()
+        .clone();
+    let mut view = View {
+        version: 0,
+        products: Arc::from([]),
+        health: Health {
+            observed: clock.now()?,
+            schema_version: SCHEMA.to_owned(),
+            input_mode: InputMode::InjectedFixture,
+            processing,
+            channels: Vec::new(),
+            configured_sources: vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
+            receipt_stale_after_nanos: 5_000_000_000,
+            transport_link: eew_backend::LinkState::Reconnecting,
+            known_loss_events: 0,
+            retained_products: 0,
+            discarded_batches: 0,
+            failure_category: None,
+            finished: false,
+            clock_quality: eew_backend::ClockQuality::HostUnqualified,
+            data_age_qualified: false,
+            warning_capability: false,
+        },
+    };
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+    backend.attach_development_live_station(receiver)?;
+    let mut expected = Vec::new();
+    for reconnect in [false, true] {
+        let (server, mut client) = duplex(4096);
+        let request = SignedSessionRequest::new(client_hello(
+            "console.1",
+            build()?,
+            origin()?,
+            u64::from(DEFAULT_MAX_FRAME_BYTES),
+        )?)?;
+        let mut receiver = SignedReceiver::new(
+            vec![key.clone()],
+            request.session_nonce,
+            DEFAULT_MAX_FRAME_BYTES,
+        )?;
+        write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+        let opening = async {
+            let LogicalMessage::ServerHello(hello) =
+                verified_frame(&mut client, &mut receiver, clock.as_ref()).await?
+            else {
+                return Err::<_, Box<dyn Error>>("hello".into());
+            };
+            assert_eq!(
+                hello.capabilities.modes,
+                vec![eew_protocol::BackendMode::LiveShadow]
+            );
+            let LogicalMessage::Snapshot(snapshot) =
+                verified_frame(&mut client, &mut receiver, clock.as_ref()).await?
+            else {
+                return Err("snapshot".into());
+            };
+            Ok(snapshot)
+        };
+        let (session, snapshot) = tokio::join!(
+            ClientSession::handshake_with_signer(server, &mut backend, Some(signer.clone())),
+            opening
+        );
+        let mut session = session?;
+        let snapshot = snapshot?;
+        assert_eq!(snapshot.mode, eew_protocol::BackendMode::LiveShadow);
+        let mut reducer = ClientReducer::new(snapshot.capabilities.limits);
+        reducer.apply_snapshot(&snapshot)?;
+        if reconnect {
+            assert_eq!(
+                reducer.products().into_iter().cloned().collect::<Vec<_>>(),
+                expected
+            );
+            break;
+        }
+        view.version = 1;
+        view.health.known_loss_events = 1;
+        sender.send_replace(Arc::new(view.clone()));
+        let reading = async {
+            let LogicalMessage::Delta(delta) =
+                verified_frame(&mut client, &mut receiver, clock.as_ref()).await?
+            else {
+                return Err::<_, Box<dyn Error>>("idle delta".into());
+            };
+            reducer.apply_delta(&delta)?;
+            drop(client); // UI closure ends only the connection.
+            Ok(())
+        };
+        let (served, received) = tokio::join!(session.serve_next(&mut backend), reading);
+        assert_eq!(served?, Served::Finished);
+        received?;
+        drop(session);
+        view.version = 2;
+        view.health.finished = true;
+        sender.send_replace(Arc::new(view.clone()));
+        backend
+            .drive_lifecycle()?
+            .ok_or("background update without a UI")?;
+        expected = backend.store().products().into_iter().cloned().collect();
+    }
+    assert_eq!(expected.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn lifecycle_expiry_crosses_an_idle_partial_frame_without_losing_header_bytes()
 -> Result<(), Box<dyn Error>> {
     use eew_backend::lifecycle::{

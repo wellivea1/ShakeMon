@@ -110,7 +110,7 @@ where
                     result = &mut reading => break result.map_err(|_| SessionError::Timeout {
                         operation: "waiting for the client hello",
                     })??,
-                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() => {
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
                         service.drive_lifecycle()?;
                     }
                 }
@@ -298,7 +298,7 @@ where
             loop {
                 tokio::select! {
                     result = &mut reading => break result,
-                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() => {
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
                         if let Some(delta) = service.drive_lifecycle()? {
                             send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta, &mut self.signing).await?;
                         }
@@ -593,6 +593,10 @@ pub fn client_hello(
             crate::waveform::WAVEFORM_VIEWPORT_SCHEMA.to_owned(),
             crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
             crate::lifecycle::LIFECYCLE_VIEW_SCHEMA.to_owned(),
+            crate::live_station::view::SCHEMA.to_owned(),
+            crate::FEED_HEALTH_SCHEMA.to_owned(),
+            eew_products::detection::DETECTION_CANDIDATE_SCHEMA.to_owned(),
+            eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
         ],
         maximum_message_bytes,
     })

@@ -59,6 +59,41 @@ const HARNESS_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 #[cfg(test)]
 mod tests {
     use super::{HARNESS_SIZE, tree_of};
+
+    #[test]
+    fn development_station_health_and_clock_limits_reach_accessibility_tree() {
+        let health = crate::projection::development_station_health_for_tests();
+        let mut feed = eew_backend::FeedHealth::bundled();
+        feed.source_kind = eew_backend::SourceKind::LiveStream;
+        feed.clock_quality = eew_backend::ClockQuality::HostUnqualified;
+        feed.link_state = eew_backend::LinkState::Lost;
+        feed.newest_data_utc = Some("2026-08-20T00:00:00Z".to_owned());
+        let feed = eew_backend::scenario::feed_envelope(
+            &health.producer,
+            health.created_utc,
+            eew_protocol::Revision::FIRST,
+            &feed,
+        )
+        .expect("feed");
+        let projected = crate::projection::Projected::from_envelopes(&[health, feed]);
+        let update = tree_of(|ui| {
+            crate::panels::status_rail(ui, &crate::client::BackendView::default(), &projected)
+        });
+        let text = readable(&update);
+        for expected in [
+            "finite capture finished",
+            "supported frames",
+            "known loss events",
+            "discarded batches",
+            "station_output_capacity",
+            "unqualified",
+            "not measured",
+            "warning delivery remains disabled",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        assert!(!text.contains("0.0 s old"));
+    }
     use crate::{
         client::{BackendView, Connection},
         panels::{self, Transport},
