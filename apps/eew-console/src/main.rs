@@ -1377,8 +1377,14 @@ impl eframe::App for Console {
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
         if let Some(capture) = self.screenshot.as_mut() {
             if capture.take_setup(report_representative_ready) {
-                if screenshot::argument("--screenshot-view").as_deref() == Some("sites") {
-                    self.view = View::Sites;
+                let capture_view = screenshot::argument("--screenshot-view");
+                let map_sites = capture_view.as_deref() == Some("map-sites");
+                if capture_view.as_deref() == Some("sites") || map_sites {
+                    if map_sites {
+                        self.tab = SideTab::Sites;
+                    } else {
+                        self.view = View::Sites;
+                    }
                     if let Some(id) = screenshot::argument("--screenshot-site") {
                         self.site_ui.select_for_capture(
                             &self.projected,
@@ -1389,7 +1395,7 @@ impl eframe::App for Console {
                     }
                 }
                 self.selected_field = screenshot::argument("--screenshot-field");
-                self.inspector_visible = self.selected_field.is_some();
+                self.inspector_visible = self.selected_field.is_some() || map_sites;
                 if let (Some(id), Some(cell)) = (
                     &self.selected_field,
                     screenshot::argument("--screenshot-cell"),

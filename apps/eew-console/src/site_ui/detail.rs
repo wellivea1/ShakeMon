@@ -268,6 +268,9 @@ mod tests {
             ] {
                 assert!(text.contains(expected), "missing {expected} in {tab:?}");
             }
+            if tab == Tab::Policy {
+                assert!(text.contains("no recorded development policy preview is available"));
+            }
             if tab == Tab::Details {
                 assert!(text.contains("35.250000") && text.contains("-117.750000"));
             } else {
