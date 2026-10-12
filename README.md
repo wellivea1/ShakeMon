@@ -693,6 +693,25 @@ candidate/pick envelopes survive coalescing and reconnect. This mode does not
 authorize provider contact outside the configured development profile, extend
 RT0 activation, establish live qualification or enable warnings.
 
+Add `--development-station-motion` to this explicit live-shadow command to consume
+the same admitted /5 frames with the existing independent 50 Hz, 0.5–20 Hz
+station PGA/PGV observer. It is disabled by default and requires both `--serve`
+and `--development-live-shadow`. Native and fixed-FIR converted measurements keep
+their original input identities, support, coefficient identities and delays;
+uncertainty and source-clock accuracy remain unknown. The console displays these
+native station products and their support counters. This adds no source estimate,
+spatial motion grid, intensity or warning authority.
+
+Motion uses actual same-process processing clocks and a 30-second monotonic lease.
+Known input loss, capture failure, lease expiry and finite-capture completion
+withdraw the current motion revision while retaining its original measurement
+body. A later episode has a new identity. In this mode the existing
+`station-processing/products.json` array retains ordered native revisions, bounded
+to 512 envelopes / 15 MiB, with capacity reserved for withdrawals. The typed
+station-health /2 payload adds motion counters and the motion configuration
+identity; the existing candidate-only /1 reader remains supported. Backlogged
+archive and injected checks do not establish live coverage or qualified latency.
+
 Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
 per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
 refresh interval to 600 seconds. Metadata and per-record normalization receipts

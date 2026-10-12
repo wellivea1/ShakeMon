@@ -1636,7 +1636,11 @@ fn station_motion_observations(ui: &mut Ui, projected: &Projected, clock_s: f64)
                         field(
                             ui,
                             "Grid data age",
-                            &format::age(motion_grid_age(motion.session_start_utc, end, clock_s)),
+                            &if projected.development_station_health().is_some() {
+                                "Unqualified host/source clocks".to_owned()
+                            } else {
+                                format::age(motion_grid_age(motion.session_start_utc, end, clock_s))
+                            },
                         );
                     }
                 }

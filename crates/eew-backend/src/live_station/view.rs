@@ -8,6 +8,7 @@ use eew_protocol::ProductEnvelope;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "eew.product.development-station-health/1";
+pub const MOTION_SCHEMA: &str = "eew.product.development-station-health/2";
 pub const MAX_CHANNELS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -71,6 +72,8 @@ pub struct Health {
     pub schema_version: String,
     pub input_mode: InputMode,
     pub processing: super::Summary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<super::motion::Summary>,
     pub channels: Vec<Channel>,
     pub configured_sources: Vec<String>,
     pub receipt_stale_after_nanos: u64,
@@ -90,12 +93,19 @@ impl Health {
         let bad = || crate::BackendError::DevelopmentStation {
             reason: "invalid development station health".to_owned(),
         };
-        if self.schema_version != SCHEMA
+        let motion = self.schema_version == MOTION_SCHEMA && self.motion.is_some();
+        if (self.schema_version != SCHEMA && !motion)
+            || (self.schema_version == SCHEMA && self.motion.is_some())
             || self.channels.len() > MAX_CHANNELS
             || self.configured_sources.len() > MAX_CHANNELS
             || self.configured_sources.is_empty()
             || self.receipt_stale_after_nanos == 0
-            || self.retained_products > 128
+            || self.retained_products
+                > if motion {
+                    super::motion::MAX_PRODUCTS
+                } else {
+                    128
+                }
             || self.warning_capability
             || self.processing.warning_capability
             || self.data_age_qualified
@@ -106,6 +116,11 @@ impl Health {
                 .as_ref()
                 .is_some_and(|f| f.is_empty() || f.len() > 256)
             || eew_protocol::Sha256Hex::parse(&self.processing.configuration_sha256).is_err()
+            || self.motion.as_ref().is_some_and(|m| {
+                eew_protocol::Sha256Hex::parse(&m.configuration_sha256).is_err()
+                    || m.pga_available > m.windows
+                    || m.pgv_available > m.windows
+            })
         {
             return Err(bad());
         }

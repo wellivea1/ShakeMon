@@ -50,6 +50,7 @@ fn fixture() -> Result<(super::BackendService, ManualClock, View), Box<dyn Error
             schema_version: SCHEMA.to_owned(),
             input_mode: InputMode::InjectedFixture,
             processing,
+            motion: None,
             channels: vec![Channel {
                 canonical_source: "FDSN:XF_DIF01_00_H_H_Z".to_owned(),
                 provider: "fixture".to_owned(),

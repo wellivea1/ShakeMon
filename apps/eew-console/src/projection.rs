@@ -515,7 +515,11 @@ impl Projected {
                 self.feed = Some(decode!(eew_backend::FeedHealth));
             }
             EnvelopeKind::StationState
-                if envelope.payload_schema_version == eew_backend::live_station::view::SCHEMA =>
+                if matches!(
+                    envelope.payload_schema_version.as_str(),
+                    eew_backend::live_station::view::SCHEMA
+                        | eew_backend::live_station::view::MOTION_SCHEMA
+                ) =>
             {
                 let health = decode!(eew_backend::live_station::view::Health);
                 if health.validate().is_err() {
@@ -1745,6 +1749,7 @@ pub(crate) fn development_station_health_for_tests() -> eew_protocol::ProductEnv
             .expect("fixture processor")
             .summary()
             .clone(),
+        motion: None,
         channels: Vec::new(),
         configured_sources: vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
         receipt_stale_after_nanos: 5_000_000_000,
@@ -1869,6 +1874,32 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn live_motion_health_keeps_legacy_reader_and_rejects_mixed_schema() {
+        let mut product = super::development_station_health_for_tests();
+        product.payload_schema_version = eew_backend::live_station::view::MOTION_SCHEMA.to_owned();
+        product.payload["schema_version"] =
+            serde_json::json!(eew_backend::live_station::view::MOTION_SCHEMA);
+        product.payload["motion"] = serde_json::json!({"configuration_sha256":"3".repeat(64), "windows":12,"pga_available":12,"pgv_available":0,"expiry_products":2,"conversion_resets":3});
+        assert_eq!(
+            Projected::from_envelopes(std::slice::from_ref(&product))
+                .development_station_health()
+                .expect("motion health")
+                .motion
+                .as_ref()
+                .expect("motion counters")
+                .windows,
+            12
+        );
+        product.payload["schema_version"] =
+            serde_json::json!(eew_backend::live_station::view::SCHEMA);
+        assert!(
+            Projected::from_envelopes(&[product])
+                .development_station_health()
+                .is_none()
+        );
     }
     use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
     use eew_products::{

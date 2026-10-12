@@ -48,6 +48,10 @@ struct Cli {
     #[arg(long, requires = "serve", conflicts_with_all = ["development_capture", "development_station_processing", "dry_run", "lifecycle_root", "lifecycle_demo", "decision_root", "development_replay_checkpoint"])]
     development_live_shadow: bool,
 
+    /// Add independent causal development-band PGA/PGV with monotonic live leases.
+    #[arg(long, requires_all = ["serve", "development_live_shadow"])]
+    development_station_motion: bool,
+
     /// Serve the local console backend. Optional development live shadow attaches
     /// finite station processing to this same background daemon.
     #[arg(long)]
@@ -185,6 +189,7 @@ async fn run(cli: Cli) -> Result<()> {
             cli.development_signing_key,
             cli.development_replay_checkpoint,
             live_config,
+            cli.development_station_motion,
         )
         .await;
     }
@@ -417,6 +422,21 @@ mod tests {
             !Cli::try_parse_from(["eewd", "--serve"])
                 .expect("default serve")
                 .development_live_shadow
+        );
+    }
+
+    #[test]
+    fn live_motion_requires_the_explicit_live_station_consumer() {
+        assert!(Cli::try_parse_from(["eewd", "--development-station-motion"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--serve", "--development-station-motion"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--development-station-motion"
+            ])
+            .is_ok()
         );
     }
 

@@ -364,7 +364,13 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
                 + diagnostic_budget
                 + 131072
                 + if station.is_some() {
-                    2 * crate::development_station::MAX_PRODUCT_BYTES as u64 + 65536
+                    2 * station
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("station owner missing"))?
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("station lock"))?
+                        .maximum_product_bytes() as u64
+                        + 65536
                 } else {
                     0
                 },

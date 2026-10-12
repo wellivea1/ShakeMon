@@ -94,6 +94,37 @@ mod tests {
         }
         assert!(!text.contains("0.0 s old"));
     }
+
+    #[test]
+    fn live_motion_counters_and_limits_reach_accessibility_tree() {
+        let mut health = crate::projection::development_station_health_for_tests();
+        health.payload_schema_version = eew_backend::live_station::view::MOTION_SCHEMA.to_owned();
+        health.payload["schema_version"] =
+            serde_json::json!(eew_backend::live_station::view::MOTION_SCHEMA);
+        health.payload["motion"] = serde_json::json!({"configuration_sha256":"3".repeat(64),"windows":12,"pga_available":12,"pgv_available":0,"expiry_products":2,"conversion_resets":3});
+        let mut feed = eew_backend::FeedHealth::bundled();
+        feed.clock_quality = eew_backend::ClockQuality::HostUnqualified;
+        let feed = eew_backend::scenario::feed_envelope(
+            &health.producer,
+            health.created_utc,
+            eew_protocol::Revision::FIRST,
+            &feed,
+        )
+        .expect("feed");
+        let projected = crate::projection::Projected::from_envelopes(&[health, feed]);
+        let text = readable(&tree_of(|ui| {
+            crate::panels::status_rail(ui, &crate::client::BackendView::default(), &projected)
+        }));
+        for expected in [
+            "independent motion windows",
+            "pga / pgv supported windows",
+            "motion withdrawals",
+            "unknown calibrated uncertainty",
+            "source-clock accuracy",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+    }
     use crate::{
         client::{BackendView, Connection},
         panels::{self, Transport},

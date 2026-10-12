@@ -16,7 +16,16 @@ use sha2::{Digest, Sha256};
 
 type Processor = StationProcessor<Detector, fn(f64) -> Result<Detector, StationError>>;
 
+pub mod motion;
 pub mod view;
+
+pub fn native_operation(product: &ProductEnvelope) -> eew_protocol::Operation {
+    if product.lifecycle == eew_protocol::Lifecycle::Expired {
+        eew_protocol::Operation::Expire
+    } else {
+        eew_protocol::Operation::Upsert
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +48,7 @@ pub struct DevelopmentStationProcessor {
     processor: Processor,
     producer: ProducerIdentity,
     summary: Summary,
+    motion: Option<motion::Publisher>,
 }
 
 impl DevelopmentStationProcessor {
@@ -59,6 +69,7 @@ impl DevelopmentStationProcessor {
             pipeline: DetectorInputPipeline::new(config),
             processor: station_processor()?,
             producer,
+            motion: None,
             summary: Summary {
                 configuration_sha256: digest,
                 records_consumed: 0,
@@ -73,6 +84,29 @@ impl DevelopmentStationProcessor {
         })
     }
 
+    pub fn enable_motion(
+        &mut self,
+        authority: &str,
+        start: eew_domain::UtcTimestamp,
+    ) -> Result<(), crate::BackendError> {
+        if self.motion.is_some() || self.summary.records_consumed != 0 {
+            return Err(failed(
+                "motion requires a fresh station processor".to_owned(),
+            ));
+        }
+        self.motion = Some(motion::Publisher::new(
+            &self.producer,
+            &self.summary.configuration_sha256,
+            authority,
+            start,
+        )?);
+        Ok(())
+    }
+
+    pub fn motion_summary(&self) -> Option<&motion::Summary> {
+        self.motion.as_ref().map(|m| &m.summary)
+    }
+
     pub fn summary(&self) -> &Summary {
         &self.summary
     }
@@ -83,6 +117,10 @@ impl DevelopmentStationProcessor {
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         self.ensure_running()?;
+        if let Some(motion) = self.motion.as_mut() {
+            let result = motion.register(record);
+            self.admit(result)?;
+        }
         let result = self.pipeline.ingest(record, clock);
         let frames = self.admit(result.map(|result| result.into_frames()))?;
         self.summary.records_consumed = self.summary.records_consumed.saturating_add(1);
@@ -106,7 +144,17 @@ impl DevelopmentStationProcessor {
         self.ensure_running()?;
         let result = self.pipeline.finish(clock);
         let frames = self.admit(result)?;
-        self.observe(frames, clock)
+        let mut products = self.observe(frames, clock)?;
+        if self.motion.is_some() {
+            let now = self.admit(clock.now())?;
+            let result = self
+                .motion
+                .as_mut()
+                .map(|motion| motion.expire(now, true))
+                .transpose();
+            products.extend(self.admit(result)?.into_iter().flatten());
+        }
+        Ok(products)
     }
 
     /// Discards pending component and detector/refinement state together.
@@ -114,8 +162,22 @@ impl DevelopmentStationProcessor {
     pub fn invalidate(&mut self) -> Result<(), crate::BackendError> {
         self.pipeline = DetectorInputPipeline::new(configuration()?);
         self.processor = station_processor()?;
+        if let Some(motion) = self.motion.as_mut() {
+            motion.invalidate()?;
+        }
         self.summary.failure = None;
         self.summary.continuity_resets = self.summary.continuity_resets.saturating_add(1);
+        Ok(())
+    }
+
+    /// Resets after the daemon withdrew its admitted native motion cut.
+    /// Discards unadmitted motion revisions and starts a new episode without
+    /// emitting a conflicting second withdrawal for the previous identity.
+    pub fn invalidate_after_output_withdrawal(&mut self) -> Result<(), crate::BackendError> {
+        self.invalidate()?;
+        if let Some(motion) = self.motion.as_mut() {
+            motion.retire_withdrawn()?;
+        }
         Ok(())
     }
 
@@ -144,6 +206,10 @@ impl DevelopmentStationProcessor {
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         let mut products = Vec::new();
         for frame in frames {
+            if let Some(motion) = self.motion.as_mut() {
+                let result = motion.observe(&frame, clock);
+                products.extend(self.admit(result)?);
+            }
             let result = self.processor.observe(&frame, clock);
             let outcome = self.admit(result)?;
             self.summary.frames_consumed = self.summary.frames_consumed.saturating_add(1);
@@ -174,6 +240,15 @@ impl DevelopmentStationProcessor {
                 products.push(self.admit(result)?);
                 self.summary.picks = self.summary.picks.saturating_add(1);
             }
+        }
+        if self.motion.is_some() {
+            let now = self.admit(clock.now())?;
+            let result = self
+                .motion
+                .as_mut()
+                .map(|motion| motion.expire(now, false))
+                .transpose();
+            products.extend(self.admit(result)?.into_iter().flatten());
         }
         Ok(products)
     }

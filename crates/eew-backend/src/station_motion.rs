@@ -355,22 +355,6 @@ impl Publisher {
             .checked_add(1)
             .ok_or_else(|| failed("revision exhausted"))?;
         let available = frame.summary().processing_completed_at_utc;
-        let inputs = frame
-            .basis()
-            .map(|basis| {
-                basis
-                    .inputs
-                    .iter()
-                    .map(|input| MotionInput {
-                        canonical_source: input.canonical_source.clone(),
-                        metadata_snapshot_sha256: group.metadata_snapshot_sha256().to_hex(),
-                        metadata_epoch_sha256: input.metadata_epoch_sha256.to_hex(),
-                        response_sha256: input.response_sha256.to_hex(),
-                        resampled_values_sha256: input.input_resampled_value_sha256.to_hex(),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
         let location = frame
             .basis()
             .and_then(|basis| basis.inputs.first())
@@ -379,110 +363,23 @@ impl Publisher {
                     .get(&(input.canonical_source.clone(), input.metadata_epoch_sha256))
             })
             .copied();
-        let health = &frame.response_correction().summary().health_assessed_window;
-        let clipped = if health.channels.iter().any(|channel| {
-            matches!(
-                channel.clipping,
-                eew_core::RepeatedRailAssessment::Detected { .. }
-            ) || channel.data_quality_flags.digitizer_clipping
-                == eew_core::DataQualityFlagState::Set
-        }) {
-            Some(true)
-        } else if health.channels.iter().all(|channel| {
-            matches!(
-                channel.clipping,
-                eew_core::RepeatedRailAssessment::NoRepeatedRun { .. }
-            ) && channel.data_quality_flags.digitizer_clipping
-                == eew_core::DataQualityFlagState::Clear
-        }) {
-            Some(false)
-        } else {
-            None
-        };
-        let value = StationMotionObservation {
-            schema_version: STATION_MOTION_SCHEMA.to_owned(),
-            observation_id: id.clone(),
-            station_id: format!(
-                "{}.{}.{}",
-                group.network(),
-                group.station(),
-                group.location()
-            ),
-            component_group: group.channel_family().to_owned(),
-            location,
-            waveform_provider: group.waveform_provider().to_string(),
-            waveform_endpoint: group.waveform_endpoint().to_string(),
-            evidence_class: self.evidence_class.clone(),
-            causality: eew_products::ground_motion::Causality::Causal,
-            session_start_utc: self.session_start,
-            available_at_utc: available,
-            input_unit: frame.unit().map(|unit| unit.stationxml_symbol().to_owned()),
-            pga: measurement(&motion.pga)?,
-            pgv: measurement(&motion.pgv)?,
-            inputs,
-            pipeline_identity: frame.summary().pipeline_identity.to_owned(),
-            pipeline_configuration_sha256: self.pipeline_sha256.clone(),
-            sample_rate_hz: 50,
-            passband_hz: [0.5, 20.0],
-            core_signal_group_delay_nanos: frame.signal_group_delay_nanos(),
-            instrument_residual_delay_nanos: frame.summary().instrument_residual_delay_nanos,
-            source_clock_accuracy: "unknown".to_owned(),
-            quality: enum_label(&health.station_health.level)?,
-            amplitude_recommendation: enum_label(&health.station_health.amplitude_recommendation)?,
-            clipped,
-            conversion_reset: motion.reset.as_ref().map(enum_label).transpose()?,
-            experimental: true,
-            warning_capability: false,
-            qualification: QUALIFICATION.to_owned(),
-        };
-        value.validate().map_err(failed)?;
-        let mut payload = serde_json::to_value(&value).map_err(failed)?;
-        payload["input_frame_summary"] = serde_json::to_value(frame.summary()).map_err(failed)?;
-        payload["orientation_summary"] =
-            serde_json::to_value(frame.orientation().summary()).map_err(failed)?;
-        payload["waveform_health"] = serde_json::to_value(health).map_err(failed)?;
-        payload["location_basis"] = serde_json::to_value(
-            frame
-                .basis()
-                .and_then(|basis| basis.inputs.first())
-                .map(|input| input.canonical_source.as_str()),
-        )
-        .map_err(failed)?;
-        payload["coefficient_digest_representation"] = serde_json::json!(
-            "ordered causal FIR lag coefficients; little-endian IEEE754 binary64 bits"
-        );
-        let created = ProtocolTimestamp::from_utc(available);
-        let mut lineage = vec![crate::scenario::lineage(
-            LineageKind::Model,
-            eew_core::STATION_MOTION_IDENTITY,
-        )?];
-        for input in &value.inputs {
-            let mut reference = crate::scenario::lineage(
-                LineageKind::ProviderObject,
-                &format!("{}:{}", input.canonical_source, input.metadata_epoch_sha256),
-            )?;
-            reference.sha256 =
-                Some(Sha256Hex::parse(&input.metadata_snapshot_sha256).map_err(failed)?);
-            lineage.push(reference);
-        }
-        let mut envelope = crate::scenario::envelope(
-            &self.producer,
-            created,
-            &id,
-            ProductKind::StationGroundMotion,
-            STATION_MOTION_SCHEMA,
-            Revision::new(revision).map_err(failed)?,
-            Lifecycle::Active,
-            lineage,
-            payload,
+        let (envelope, value) = native_window(
+            frame,
+            &motion,
+            WindowContext {
+                producer: &self.producer,
+                id: &id,
+                revision,
+                location,
+                session_start: self.session_start,
+                evidence_class: &self.evidence_class,
+                pipeline_sha256: &self.pipeline_sha256,
+                expiry_nanos: self.config.expiry_nanos,
+                qualification: QUALIFICATION,
+                available_at: available,
+            },
         )?;
-        let expiry = available
-            .unix_nanos()
-            .checked_add(self.config.expiry_nanos)
-            .ok_or_else(|| failed("expiry overflow"))?;
-        envelope.expiry_utc = Some(ProtocolTimestamp::from_utc(
-            UtcTimestamp::from_unix_nanos(expiry).map_err(failed)?,
-        ));
+        let available = frame.summary().processing_completed_at_utc;
         let offset = available
             .unix_nanos()
             .checked_sub(self.session_start.unix_nanos())
@@ -676,6 +573,147 @@ impl Publisher {
         scheduled.sort_by_key(|event| event.at_ns);
         Ok(scheduled)
     }
+}
+
+pub(crate) struct WindowContext<'a> {
+    pub producer: &'a ProducerIdentity,
+    pub id: &'a str,
+    pub revision: u64,
+    pub location: Option<GeoPoint>,
+    pub session_start: UtcTimestamp,
+    pub evidence_class: &'a str,
+    pub pipeline_sha256: &'a str,
+    pub expiry_nanos: i64,
+    pub qualification: &'a str,
+    pub available_at: UtcTimestamp,
+}
+
+/// Shared native product projection; numerical conversion stays in the core observer.
+pub(crate) fn native_window(
+    frame: &DetectorInputFrame,
+    motion: &eew_core::StationMotionFrame,
+    context: WindowContext<'_>,
+) -> Result<(ProductEnvelope, StationMotionObservation), BackendError> {
+    let group = &frame.component_window().summary().group;
+    let available = context.available_at;
+    let inputs = frame
+        .basis()
+        .map(|basis| {
+            basis
+                .inputs
+                .iter()
+                .map(|input| MotionInput {
+                    canonical_source: input.canonical_source.clone(),
+                    metadata_snapshot_sha256: group.metadata_snapshot_sha256().to_hex(),
+                    metadata_epoch_sha256: input.metadata_epoch_sha256.to_hex(),
+                    response_sha256: input.response_sha256.to_hex(),
+                    resampled_values_sha256: input.input_resampled_value_sha256.to_hex(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let health = &frame.response_correction().summary().health_assessed_window;
+    let clipped = if health.channels.iter().any(|channel| {
+        matches!(
+            channel.clipping,
+            eew_core::RepeatedRailAssessment::Detected { .. }
+        ) || channel.data_quality_flags.digitizer_clipping == eew_core::DataQualityFlagState::Set
+    }) {
+        Some(true)
+    } else if health.channels.iter().all(|channel| {
+        matches!(
+            channel.clipping,
+            eew_core::RepeatedRailAssessment::NoRepeatedRun { .. }
+        ) && channel.data_quality_flags.digitizer_clipping == eew_core::DataQualityFlagState::Clear
+    }) {
+        Some(false)
+    } else {
+        None
+    };
+    let value = StationMotionObservation {
+        schema_version: STATION_MOTION_SCHEMA.to_owned(),
+        observation_id: context.id.to_owned(),
+        station_id: format!(
+            "{}.{}.{}",
+            group.network(),
+            group.station(),
+            group.location()
+        ),
+        component_group: group.channel_family().to_owned(),
+        location: context.location,
+        waveform_provider: group.waveform_provider().to_string(),
+        waveform_endpoint: group.waveform_endpoint().to_string(),
+        evidence_class: context.evidence_class.to_owned(),
+        causality: eew_products::ground_motion::Causality::Causal,
+        session_start_utc: context.session_start,
+        available_at_utc: available,
+        input_unit: frame.unit().map(|unit| unit.stationxml_symbol().to_owned()),
+        pga: measurement(&motion.pga)?,
+        pgv: measurement(&motion.pgv)?,
+        inputs,
+        pipeline_identity: frame.summary().pipeline_identity.to_owned(),
+        pipeline_configuration_sha256: context.pipeline_sha256.to_owned(),
+        sample_rate_hz: 50,
+        passband_hz: [0.5, 20.0],
+        core_signal_group_delay_nanos: frame.signal_group_delay_nanos(),
+        instrument_residual_delay_nanos: frame.summary().instrument_residual_delay_nanos,
+        source_clock_accuracy: "unknown".to_owned(),
+        quality: enum_label(&health.station_health.level)?,
+        amplitude_recommendation: enum_label(&health.station_health.amplitude_recommendation)?,
+        clipped,
+        conversion_reset: motion.reset.as_ref().map(enum_label).transpose()?,
+        experimental: true,
+        warning_capability: false,
+        qualification: context.qualification.to_owned(),
+    };
+    value.validate().map_err(failed)?;
+    let mut payload = serde_json::to_value(&value).map_err(failed)?;
+    payload["input_frame_summary"] = serde_json::to_value(frame.summary()).map_err(failed)?;
+    payload["orientation_summary"] =
+        serde_json::to_value(frame.orientation().summary()).map_err(failed)?;
+    payload["waveform_health"] = serde_json::to_value(health).map_err(failed)?;
+    payload["location_basis"] = serde_json::to_value(
+        frame
+            .basis()
+            .and_then(|basis| basis.inputs.first())
+            .map(|input| input.canonical_source.as_str()),
+    )
+    .map_err(failed)?;
+    payload["coefficient_digest_representation"] = serde_json::json!(
+        "ordered causal FIR lag coefficients; little-endian IEEE754 binary64 bits"
+    );
+    let created = ProtocolTimestamp::from_utc(available);
+    let mut lineage = vec![crate::scenario::lineage(
+        LineageKind::Model,
+        eew_core::STATION_MOTION_IDENTITY,
+    )?];
+    for input in &value.inputs {
+        let mut reference = crate::scenario::lineage(
+            LineageKind::ProviderObject,
+            &format!("{}:{}", input.canonical_source, input.metadata_epoch_sha256),
+        )?;
+        reference.sha256 = Some(Sha256Hex::parse(&input.metadata_snapshot_sha256).map_err(failed)?);
+        lineage.push(reference);
+    }
+    let mut envelope = crate::scenario::envelope(
+        context.producer,
+        created,
+        context.id,
+        ProductKind::StationGroundMotion,
+        STATION_MOTION_SCHEMA,
+        Revision::new(context.revision).map_err(failed)?,
+        Lifecycle::Active,
+        lineage,
+        payload,
+    )?;
+    let expiry = available
+        .unix_nanos()
+        .checked_add(context.expiry_nanos)
+        .ok_or_else(|| failed("expiry overflow"))?;
+    envelope.expiry_utc = Some(ProtocolTimestamp::from_utc(
+        UtcTimestamp::from_unix_nanos(expiry).map_err(failed)?,
+    ));
+    Ok((envelope, value))
 }
 
 fn mmi_coefficient_hash() -> ContentHash {

@@ -833,7 +833,7 @@ fn development_deadline_station_produces_native_products_and_refuses_bad_clocks(
         deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
     assert!(!products.is_empty());
     assert!(processor.summary().frames_available > 0);
-    exercise_live_station_bridge(archive.normalized(), processor.summary(), &products)?;
+    exercise_live_station_bridge(archive.normalized(), processor.summary(), &products, None)?;
     for product in &products {
         product.validate()?;
         assert_eq!(product.payload["warning_capability"], false);
@@ -871,6 +871,7 @@ fn exercise_live_station_bridge(
     records: &[std::sync::Arc<eew_core::NormalizedWaveformRecord>],
     processing: &eew_backend::live_station::Summary,
     products: &[eew_protocol::ProductEnvelope],
+    motion: Option<&eew_backend::live_station::motion::Summary>,
 ) -> Result<(), Box<dyn Error>> {
     use eew_backend::live_station::view::{Channel, Health, InputMode, SCHEMA, View};
     use eew_core::Clock;
@@ -910,9 +911,15 @@ fn exercise_live_station_bridge(
         products: Arc::from([]),
         health: Health {
             observed: clock.now()?,
-            schema_version: SCHEMA.to_owned(),
+            schema_version: if motion.is_some() {
+                eew_backend::live_station::view::MOTION_SCHEMA
+            } else {
+                SCHEMA
+            }
+            .to_owned(),
             input_mode: InputMode::InjectedFixture,
             processing: processing.clone(),
+            motion: motion.cloned(),
             configured_sources: channels
                 .iter()
                 .map(|c| c.canonical_source.clone())
@@ -936,6 +943,19 @@ fn exercise_live_station_bridge(
     view.products = Arc::from(products[..products.len() / 2].to_vec());
     view.health.retained_products = view.products.len();
     sender.send_replace(Arc::new(view.clone()));
+    if motion.is_some() {
+        backend
+            .poll_development_live_station()?
+            .ok_or("intermediate motion cut")?;
+        assert!(
+            backend
+                .snapshot()
+                .products
+                .iter()
+                .any(|p| p.product_kind == ProductKind::StationGroundMotion
+                    && p.lifecycle == eew_protocol::Lifecycle::Active)
+        );
+    }
     view.version = 2;
     view.products = Arc::from(products.to_vec());
     view.health.retained_products = products.len();
@@ -943,7 +963,11 @@ fn exercise_live_station_bridge(
     backend
         .poll_development_live_station()?
         .ok_or("missing native bridge update")?;
+    let mut current = std::collections::BTreeMap::new();
     for product in products {
+        current.insert(product.product_id.clone(), product);
+    }
+    for product in current.into_values() {
         assert_eq!(backend.store().get(&product.product_id), Some(product));
     }
     assert!(backend.poll_development_live_station()?.is_none());
@@ -984,6 +1008,204 @@ fn exercise_live_station_bridge(
 }
 
 #[test]
+fn live_motion_reuses_causal_observer_and_retains_revisioned_native_history()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-backend-live-motion")?;
+    let path = write_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_motion(
+        "authored.live-motion.1",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    let products =
+        deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
+    let motion: Vec<_> = products
+        .iter()
+        .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        .collect();
+    assert!(motion.len() > 2);
+    assert!(
+        processor
+            .motion_summary()
+            .ok_or("motion summary")?
+            .pga_available
+            > 0
+    );
+    assert!(
+        processor
+            .motion_summary()
+            .ok_or("motion summary")?
+            .pgv_available
+            > 0
+    );
+    let mut currents = std::collections::BTreeMap::new();
+    for product in motion {
+        let value: eew_products::ground_motion_v2::StationMotionObservation =
+            serde_json::from_value(product.payload.clone())?;
+        value.validate()?;
+        assert!(value.pga.sigma_ln.is_none() && value.pgv.sigma_ln.is_none());
+        assert_eq!(value.source_clock_accuracy, "unknown");
+        assert!(!value.qualification.contains("modeled complete-record"));
+        assert!(!value.warning_capability);
+        if let Some(prior) = currents.insert(product.product_id.clone(), product) {
+            assert!(product.revision > prior.revision);
+        }
+    }
+    assert!(
+        currents
+            .values()
+            .all(|p| p.lifecycle == eew_protocol::Lifecycle::Expired)
+    );
+    exercise_live_station_bridge(
+        archive.normalized(),
+        processor.summary(),
+        &products,
+        processor.motion_summary(),
+    )?;
+    // A fresh processor under the same authored authority repeats the original
+    // records; runtime resets intentionally start a new episode after withdrawal.
+    let mut repeat =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    repeat.enable_motion(
+        "authored.live-motion.1",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    assert_eq!(
+        products,
+        deadline_station_products(archive.normalized(), &mut repeat, ORIGIN_NANOS, false)?
+    );
+    Ok(())
+}
+
+#[test]
+fn live_motion_monotonic_expiry_and_loss_start_a_new_episode() -> Result<(), Box<dyn Error>> {
+    use eew_domain::MonotonicTimestamp;
+    let scratch = Scratch::new("eew-backend-live-motion-expiry")?;
+    let path = write_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_motion(
+        "authored.live-motion.expiry",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    let clock = |utc: i64, mono: u64| -> Result<eew_core::ManualClock, Box<dyn Error>> {
+        Ok(eew_core::ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(utc)?),
+            MonotonicTimestamp::from_nanos(mono),
+        ))
+    };
+    let first_clock = clock(ORIGIN_NANOS + 40_000_000_000, 40_000_000_000)?;
+    let mut records = archive.normalized().to_vec();
+    records.sort_by_cached_key(|r| {
+        (
+            r.summary().record_end_exclusive_utc,
+            r.summary().canonical_source,
+        )
+    });
+    let mut original = Vec::new();
+    for record in &records {
+        original.extend(processor.ingest(record, &first_clock)?);
+    }
+    let settled = clock(ORIGIN_NANOS + 45_000_000_000, 45_000_000_000)?;
+    original.extend(processor.advance(&settled)?);
+    let last = original
+        .iter()
+        .rev()
+        .find(|p| {
+            p.product_kind == ProductKind::StationGroundMotion
+                && p.lifecycle == eew_protocol::Lifecycle::Active
+        })
+        .ok_or("active motion")?
+        .clone();
+    // UTC presentation jumps cannot shorten the same-process monotonic lease.
+    let forward_utc = clock(ORIGIN_NANOS + 3_600_000_000_000, 46_000_000_000)?;
+    assert!(
+        processor
+            .advance(&forward_utc)?
+            .iter()
+            .all(|p| p.product_kind != ProductKind::StationGroundMotion)
+    );
+    let due = clock(ORIGIN_NANOS + 76_000_000_000, 76_000_000_000)?;
+    let expired = processor.advance(&due)?;
+    let withdrawn = expired
+        .iter()
+        .find(|p| p.product_id == last.product_id)
+        .ok_or("monotonic expiry")?;
+    assert_eq!(withdrawn.lifecycle, eew_protocol::Lifecycle::Expired);
+    assert_eq!(withdrawn.payload, last.payload);
+    assert!(
+        processor
+            .advance(&due)?
+            .iter()
+            .all(|p| p.product_kind != ProductKind::StationGroundMotion)
+    );
+    processor.invalidate()?;
+    let mut restarted = Vec::new();
+    for record in &records {
+        restarted.extend(processor.ingest(record, &due)?);
+    }
+    let resumed = clock(ORIGIN_NANOS + 81_000_000_000, 81_000_000_000)?;
+    restarted.extend(processor.advance(&resumed)?);
+    let new = restarted
+        .iter()
+        .find(|p| p.product_kind == ProductKind::StationGroundMotion)
+        .ok_or("new episode")?;
+    assert_ne!(new.product_id, last.product_id);
+    processor.invalidate()?;
+    let loss = processor.advance(&resumed)?;
+    assert!(loss.iter().any(|p| {
+        p.product_kind == ProductKind::StationGroundMotion
+            && p.lifecycle == eew_protocol::Lifecycle::Expired
+            && p.status_reason
+                .as_deref()
+                .is_some_and(|s| s.contains("input loss"))
+    }));
+    let mut after_loss = Vec::new();
+    for record in &records {
+        after_loss.extend(processor.ingest(record, &resumed)?);
+    }
+    let ready = clock(ORIGIN_NANOS + 86_000_000_000, 86_000_000_000)?;
+    after_loss.extend(processor.advance(&ready)?);
+    let active = after_loss
+        .iter()
+        .rev()
+        .find(|p| p.product_kind == ProductKind::StationGroundMotion)
+        .ok_or("motion after loss")?;
+    let retired_id = active.product_id.clone();
+    let external = eew_backend::live_station::motion::withdrawals(
+        &after_loss,
+        eew_core::Clock::now(&ready)?,
+        "daemon continuity barrier",
+    )?;
+    assert!(!external.is_empty());
+    processor.invalidate_after_output_withdrawal()?;
+    assert!(
+        processor
+            .advance(&ready)?
+            .iter()
+            .all(|p| p.product_kind != ProductKind::StationGroundMotion)
+    );
+    let mut next_episode = Vec::new();
+    for record in &records {
+        next_episode.extend(processor.ingest(record, &ready)?);
+    }
+    let next_ready = clock(ORIGIN_NANOS + 91_000_000_000, 91_000_000_000)?;
+    next_episode.extend(processor.advance(&next_ready)?);
+    assert!(
+        next_episode
+            .iter()
+            .any(|p| p.product_kind == ProductKind::StationGroundMotion
+                && p.product_id != retired_id)
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "retained development records; set EEW_DEADLINE_STATION_SESSION"]
 fn development_deadline_station_consumes_retained_natural_records() -> Result<(), Box<dyn Error>> {
     let progress = |stage: &str| -> Result<(), Box<dyn Error>> {
@@ -1019,27 +1241,53 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
     progress("processing prefix")?;
     let mut processor =
         eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    let live_motion = std::env::var("EEW_LIVE_STATION_MOTION").is_ok_and(|v| v == "1");
+    if live_motion {
+        processor.enable_motion(
+            "retained.development.live-motion",
+            UtcTimestamp::from_unix_nanos(origin)?,
+        )?;
+    }
     let first = deadline_station_products(&selected, &mut processor, origin, true)?;
     let summary = processor.summary().clone();
-    exercise_live_station_bridge(&selected, &summary, &first)?;
+    let motion_summary = processor.motion_summary().cloned();
+    exercise_live_station_bridge(&selected, &summary, &first, motion_summary.as_ref())?;
     progress("repeating prefix after invalidation")?;
     assert!(summary.frames_available > 0 && summary.failure.is_none());
-    processor.invalidate()?;
+    if live_motion {
+        processor = eew_backend::live_station::DevelopmentStationProcessor::new(
+            service()?.producer().clone(),
+        )?;
+        processor.enable_motion(
+            "retained.development.live-motion",
+            UtcTimestamp::from_unix_nanos(origin)?,
+        )?;
+    } else {
+        processor.invalidate()?;
+    }
     let second = deadline_station_products(&selected, &mut processor, origin, true)?;
     assert_eq!(first, second);
     progress("prefix passed")?;
     if let Ok(output) = std::env::var("EEW_DEADLINE_STATION_RESULT") {
-        fs::write(
-            output,
-            serde_json::to_vec_pretty(&serde_json::json!({
+        let mut result = serde_json::json!({
             "evidence": "retained natural complete-record prefix; authored backlogged ingress/processing clock, original archive receipt lineage; engineering check only, no live availability or latency claim",
             "records_available": archive.normalized().len(), "records_selected": selected.len(),
             "sample_start_unix_nanos": origin, "sample_end_limit_unix_nanos": through.unix_nanos(),
-                "summary": summary, "products": first.len(), "repeat_exact": true,
-                "warning_capability": false,
-                "live_bridge": {"native_envelopes_preserved": first.len(), "schema": eew_backend::live_station::view::SCHEMA, "clock_quality": "host_unqualified", "latency_basis": "unavailable"},
-            }))?,
-        )?;
+            "summary": summary, "products": first.len(), "repeat_exact": true, "warning_capability": false,
+            "live_bridge": {"native_envelopes_preserved": first.len(), "schema": eew_backend::live_station::view::SCHEMA, "clock_quality": "host_unqualified", "latency_basis": "unavailable"},
+        });
+        if live_motion {
+            result["motion_summary"] = serde_json::to_value(motion_summary)?;
+            result["motion_products"] = serde_json::to_value(
+                first
+                    .iter()
+                    .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+                    .collect::<Vec<_>>(),
+            )?;
+            result["live_bridge"]["schema"] =
+                serde_json::json!(eew_backend::live_station::view::MOTION_SCHEMA);
+        }
+        fs::write(output, serde_json::to_vec_pretty(&result)?)?;
     }
     Ok(())
 }

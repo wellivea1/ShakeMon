@@ -594,9 +594,11 @@ pub fn client_hello(
             crate::diagnostics::DIAGNOSTIC_BUNDLE_SCHEMA.to_owned(),
             crate::lifecycle::LIFECYCLE_VIEW_SCHEMA.to_owned(),
             crate::live_station::view::SCHEMA.to_owned(),
+            crate::live_station::view::MOTION_SCHEMA.to_owned(),
             crate::FEED_HEALTH_SCHEMA.to_owned(),
             eew_products::detection::DETECTION_CANDIDATE_SCHEMA.to_owned(),
             eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
+            eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned(),
         ],
         maximum_message_bytes,
     })

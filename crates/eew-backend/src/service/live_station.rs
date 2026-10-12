@@ -70,6 +70,7 @@ impl BackendService {
             Revision::FIRST,
             next_feed,
             &feed,
+            0,
         )?;
         initial.extend(self.site_projection()?);
         let generation = self
@@ -143,6 +144,17 @@ impl BackendService {
                     != source.latest.health.receipt_stale_after_nanos
                 || latest.health.processing.configuration_sha256
                     != source.latest.health.processing.configuration_sha256
+                || latest
+                    .health
+                    .motion
+                    .as_ref()
+                    .map(|m| &m.configuration_sha256)
+                    != source
+                        .latest
+                        .health
+                        .motion
+                        .as_ref()
+                        .map(|m| &m.configuration_sha256)
                 || latest.health.observed.monotonic < source.latest.health.observed.monotonic
             {
                 return Err(invalid("live view changed its authority or clock epoch"));
@@ -182,6 +194,7 @@ impl BackendService {
             revision,
             next_feed,
             &feed,
+            source.latest.products.len(),
         )?;
         let feed_envelope = batch[1].1.clone();
         // Validate the whole candidate before touching current state.
@@ -242,6 +255,7 @@ fn native_batch(
     revision: Revision,
     feed_revision: Revision,
     feed: &crate::FeedHealth,
+    accepted_native: usize,
 ) -> Result<Vec<(Operation, eew_protocol::ProductEnvelope)>, BackendError> {
     let now = ProtocolTimestamp::from_utc(observed.utc.utc());
     let mut health = view.health.clone();
@@ -251,7 +265,7 @@ fn native_batch(
         now,
         "development.station.health",
         eew_protocol::ProductKind::StationState,
-        crate::live_station::view::SCHEMA,
+        &view.health.schema_version,
         revision,
         eew_protocol::Lifecycle::Active,
         Vec::new(),
@@ -267,8 +281,9 @@ fn native_batch(
     batch.extend(
         view.products
             .iter()
+            .skip(accepted_native)
             .cloned()
-            .map(|p| (Operation::Upsert, p)),
+            .map(|p| (crate::live_station::native_operation(&p), p)),
     );
     Ok(batch)
 }
@@ -300,18 +315,29 @@ fn bounds(
 
 fn validate(view: &View) -> Result<(), BackendError> {
     view.health.validate()?;
-    if view.products.len() != view.health.retained_products || view.products.len() > 128 {
+    if view.products.len() != view.health.retained_products {
         return Err(invalid("live native product count mismatch"));
     }
     for product in view.products.iter() {
         product.validate().map_err(|e| invalid(&e.to_string()))?;
         if !matches!(
             product.product_kind,
-            eew_protocol::ProductKind::DetectionObservation | eew_protocol::ProductKind::PhasePick
+            eew_protocol::ProductKind::DetectionObservation
+                | eew_protocol::ProductKind::PhasePick
+                | eew_protocol::ProductKind::StationGroundMotion
         ) || product.payload["warning_capability"] != false
             || product.payload["experimental"] != true
             || product.producer.configuration_sha256.to_hex()
-                != view.health.processing.configuration_sha256
+                != if product.product_kind == eew_protocol::ProductKind::StationGroundMotion {
+                    view.health
+                        .motion
+                        .as_ref()
+                        .ok_or_else(|| invalid("motion product without enabled consumer"))?
+                        .configuration_sha256
+                        .clone()
+                } else {
+                    view.health.processing.configuration_sha256.clone()
+                }
         {
             return Err(invalid("live native product authority mismatch"));
         }
@@ -343,6 +369,20 @@ fn validate(view: &View) -> Result<(), BackendError> {
                         != Some(eew_products::detection::ThresholdBasis::Unselected)
                 {
                     return Err(invalid("live pick identity or threshold mismatch"));
+                }
+            }
+            eew_protocol::ProductKind::StationGroundMotion => {
+                let motion: eew_products::ground_motion_v2::StationMotionObservation =
+                    serde_json::from_value(product.payload.clone())
+                        .map_err(|e| invalid(&e.to_string()))?;
+                motion.validate().map_err(|e| invalid(&e.to_string()))?;
+                if product.payload_schema_version
+                    != eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
+                    || motion.observation_id != product.product_id.as_str()
+                    || motion.pipeline_configuration_sha256
+                        != view.health.processing.configuration_sha256
+                {
+                    return Err(invalid("live motion identity or pipeline mismatch"));
                 }
             }
             _ => return Err(invalid("unsupported live native product")),

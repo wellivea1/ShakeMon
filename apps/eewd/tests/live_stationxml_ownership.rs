@@ -947,6 +947,15 @@ async fn restart_with_existing_store_is_unavailable_until_fresh_confirmation()
 #[tokio::test]
 async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledgement()
 -> Result<(), Box<dyn Error>> {
+    station_continuity_barrier(false).await
+}
+
+#[tokio::test]
+async fn live_motion_worker_keeps_the_metadata_continuity_barrier() -> Result<(), Box<dyn Error>> {
+    station_continuity_barrier(true).await
+}
+
+async fn station_continuity_barrier(motion: bool) -> Result<(), Box<dyn Error>> {
     let capture_directory = TempDir::new()?;
     let metadata_directory = TempDir::new()?;
     let storage = Arc::new(BlockingReadStorage::new(FilesystemCaptureStorage::new(
@@ -975,6 +984,12 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
         producer.clone(),
         Arc::new(clock.clone()),
     )?));
+    if motion {
+        station
+            .lock()
+            .map_err(|_| "station lock")?
+            .enable_motion("authored.metadata-continuity.motion")?;
+    }
     let receiver = station
         .lock()
         .map_err(|_| "station lock")?
@@ -1113,7 +1128,14 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
         .snapshot()
         .products
         .into_iter()
-        .find(|p| p.payload_schema_version == eew_backend::live_station::view::SCHEMA)
+        .find(|p| {
+            p.payload_schema_version
+                == if motion {
+                    eew_backend::live_station::view::MOTION_SCHEMA
+                } else {
+                    eew_backend::live_station::view::SCHEMA
+                }
+        })
         .ok_or("missing typed health")?;
     let health: eew_backend::live_station::view::Health =
         serde_json::from_value(health_product.payload)?;
@@ -1125,6 +1147,14 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
         receipts[2].payload_sha256
     );
     assert_eq!(health.channels[0].latitude_degrees, 34.0);
+    assert_eq!(health.motion.is_some(), motion);
+    if let Some(motion) = health.motion {
+        assert_eq!(
+            motion.pga_available, 0,
+            "single-component fixture has no motion authority"
+        );
+        assert_eq!(motion.pgv_available, 0);
+    }
     assert!(!health.warning_capability);
     assert_eq!(summary.last_invalidation, Some(invalidation));
     assert!(matches!(

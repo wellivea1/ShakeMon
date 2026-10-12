@@ -66,7 +66,12 @@ pub async fn run(
     development_signing_key: Option<PathBuf>,
     development_replay_checkpoint: Option<PathBuf>,
     development_live_shadow: Option<eew_core::ValidatedConfig>,
+    development_station_motion: bool,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !development_station_motion || development_live_shadow.is_some(),
+        "development station motion requires the explicit live station owner"
+    );
     anyhow::ensure!(
         development_live_shadow.is_none()
             || (lifecycle_root.is_none()
@@ -214,6 +219,9 @@ pub async fn run(
         drain += profile.request_timeout();
         let mut station =
             eewd::development_station::Owner::new(development_producer()?, clock.clone())?;
+        if development_station_motion {
+            station.enable_motion(&runtime_identity("live-motion"))?;
+        }
         let receiver = station.connect_live_view(
             eew_backend::live_station::view::InputMode::DevelopmentProvider,
             profile.registry().required_sources().to_vec(),

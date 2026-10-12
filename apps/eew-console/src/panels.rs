@@ -1338,6 +1338,27 @@ fn live_shadow(ui: &mut Ui, projected: &Projected, backend: &BackendView) {
             );
         }
         if let Some(health) = projected.development_station_health() {
+            if let Some(motion) = &health.motion {
+                field(
+                    ui,
+                    "Independent motion windows",
+                    &motion.windows.to_string(),
+                );
+                field(
+                    ui,
+                    "PGA / PGV supported windows",
+                    &format!("{} / {}", motion.pga_available, motion.pgv_available),
+                );
+                field(
+                    ui,
+                    "Motion withdrawals",
+                    &motion.expiry_products.to_string(),
+                );
+                note(
+                    ui,
+                    "Causal development-band PGA/PGV; unknown calibrated uncertainty and source-clock accuracy.",
+                );
+            }
             field(
                 ui,
                 "Station processing",
