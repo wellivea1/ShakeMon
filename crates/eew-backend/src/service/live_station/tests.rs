@@ -51,6 +51,7 @@ fn fixture() -> Result<(super::BackendService, ManualClock, View), Box<dyn Error
             input_mode: InputMode::InjectedFixture,
             processing,
             motion: None,
+            nowcast: None,
             channels: vec![Channel {
                 canonical_source: "FDSN:XF_DIF01_00_H_H_Z".to_owned(),
                 provider: "fixture".to_owned(),

@@ -216,7 +216,7 @@ pub fn inspect(
         let expiry_s = (i128::from(frame.expiry_unix_nanos)
             - i128::from(frame.session_start_unix_nanos)) as f64
             / 1e9;
-        let value = if clock_s >= expiry_s {
+        let value = if frame.live_timing.is_none() && clock_s >= expiry_s {
             None
         } else {
             cell.value_si
@@ -237,9 +237,12 @@ pub fn inspect(
                     |value| CellValue::ReportedUnknownUncertainty { value },
                 ),
                 support_count: u32::try_from(cell.contributing_inputs.len()).ok()?,
-                age_s: cell
-                    .oldest_data_age_nanos
-                    .map_or(f64::NAN, |age| age as f64 / 1e9 + elapsed.max(0.0)),
+                age_s: if frame.live_timing.is_some() {
+                    f64::NAN
+                } else {
+                    cell.oldest_data_age_nanos
+                        .map_or(f64::NAN, |age| age as f64 / 1e9 + elapsed.max(0.0))
+                },
                 extrapolated: cell.extrapolated,
                 dominant: true,
                 qualification: frame.qualification.clone(),

@@ -937,6 +937,8 @@ fn product_ledger(ui: &mut Ui, projected: &Projected) {
                             chip(ui, "payload refused", Tone::Fail);
                         } else if held.drawn {
                             chip(ui, "drawn", Tone::Info);
+                        } else if held.display_withheld_reason.is_some() {
+                            chip(ui, "display withheld", Tone::Warn);
                         } else {
                             chip(ui, "held, no view", Tone::Warn);
                         }
@@ -946,6 +948,9 @@ fn product_ledger(ui: &mut Ui, projected: &Projected) {
                 field(ui, "Product", held.product_id.as_str());
                 field(ui, "Revision", &held.revision.get().to_string());
                 field(ui, "Lifecycle", lifecycle_label(held.lifecycle));
+                if let Some(reason) = &held.display_withheld_reason {
+                    note(ui, reason);
+                }
                 field(ui, "Producer", &held.producer);
                 field(ui, "Payload schema", &held.payload_schema_version);
             });
@@ -1000,7 +1005,10 @@ fn product_ledger(ui: &mut Ui, projected: &Projected) {
                 field(
                     ui,
                     "Reason",
-                    held.status_reason.as_deref().unwrap_or(format::UNAVAILABLE),
+                    held.status_reason
+                        .as_deref()
+                        .or(held.display_withheld_reason.as_deref())
+                        .unwrap_or(format::UNAVAILABLE),
                 );
             });
             ui.add_space(rhythm::LABEL_GAP);

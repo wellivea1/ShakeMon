@@ -241,6 +241,7 @@ pub(crate) fn run(
                 MotionMeasure::Pgv => summary.pgv_supported_cells += supported,
             }
             let frame = DirectMotionNowcast {
+                live_timing: None,
                 schema_version: direct_motion::SCHEMA.to_owned(),
                 product_id: id.clone(),
                 revision,
@@ -263,43 +264,17 @@ pub(crate) fn run(
             };
             // Inputs and cells were checked by compute_cells. Readers independently
             // recompute the declared operator; repeating it here adds preparation work.
-            let mut lineage = Vec::new();
-            for input in &values {
-                let mut reference = crate::scenario::lineage(
-                    LineageKind::Product,
-                    &format!("{}:{}", input.motion.observation_id, input.revision),
-                )?;
-                reference.sha256 = Some(Sha256Hex::parse(&input.payload_sha256).map_err(invalid)?);
-                lineage.push(reference);
-            }
-            let time = ProtocolTimestamp::from_utc(
-                eew_domain::UtcTimestamp::from_unix_nanos(now).map_err(invalid)?,
-            );
-            let mut envelope = crate::scenario::envelope(
+            let envelope = native_envelope(
                 &producer,
-                time,
-                &id,
-                ProductKind::GroundMotionGrid,
-                direct_motion::SCHEMA,
-                Revision::new(revision).map_err(invalid)?,
-                if terminal {
-                    Lifecycle::Expired
-                } else {
-                    Lifecycle::Active
-                },
-                lineage,
-                serde_json::to_value(frame).map_err(invalid)?,
+                &frame,
+                terminal,
+                terminal.then_some("all station motion leases expired"),
             )?;
-            envelope.expiry_utc = Some(ProtocolTimestamp::from_utc(
-                eew_domain::UtcTimestamp::from_unix_nanos(expiry).map_err(invalid)?,
-            ));
             if terminal {
-                envelope.status_reason = Some("all station motion leases expired".to_owned());
                 summary.expiry_products += 1;
             } else {
                 summary.window_products += 1;
             }
-            envelope.validate().map_err(invalid)?;
             output.push(ScheduledProduct {
                 at_ns: at,
                 operation: if terminal {
@@ -314,4 +289,47 @@ pub(crate) fn run(
     }
     summary.cell_comparisons = u64::try_from(comparisons).map_err(invalid)?;
     Ok((output, summary))
+}
+
+/// Shared original-body native projection for historical and live consumers.
+pub(crate) fn native_envelope(
+    producer: &ProducerIdentity,
+    frame: &DirectMotionNowcast,
+    terminal: bool,
+    reason: Option<&str>,
+) -> Result<eew_protocol::ProductEnvelope, BackendError> {
+    let mut lineage = Vec::new();
+    for input in &frame.inputs {
+        let mut reference = crate::scenario::lineage(
+            LineageKind::Product,
+            &format!("{}:{}", input.motion.observation_id, input.revision),
+        )?;
+        reference.sha256 = Some(Sha256Hex::parse(&input.payload_sha256).map_err(invalid)?);
+        lineage.push(reference);
+    }
+    let time = ProtocolTimestamp::from_utc(
+        eew_domain::UtcTimestamp::from_unix_nanos(frame.available_at_unix_nanos)
+            .map_err(invalid)?,
+    );
+    let mut envelope = crate::scenario::envelope(
+        producer,
+        time,
+        &frame.product_id,
+        ProductKind::GroundMotionGrid,
+        &frame.schema_version,
+        Revision::new(frame.revision).map_err(invalid)?,
+        if terminal {
+            Lifecycle::Expired
+        } else {
+            Lifecycle::Active
+        },
+        lineage,
+        serde_json::to_value(frame).map_err(invalid)?,
+    )?;
+    envelope.expiry_utc = Some(ProtocolTimestamp::from_utc(
+        eew_domain::UtcTimestamp::from_unix_nanos(frame.expiry_unix_nanos).map_err(invalid)?,
+    ));
+    envelope.status_reason = reason.map(str::to_owned);
+    envelope.validate().map_err(invalid)?;
+    Ok(envelope)
 }

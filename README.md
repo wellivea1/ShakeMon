@@ -712,6 +712,33 @@ station-health /2 payload adds motion counters and the motion configuration
 identity; the existing candidate-only /1 reader remains supported. Backlogged
 archive and injected checks do not establish live coverage or qualified latency.
 
+Add `--development-direct-nowcast CONFIG_JSON` alongside
+`--development-station-motion` to project those original station observations
+onto an authored local PGA/PGV grid. This default-off option requires the finite
+live-shadow service. The file is the existing `NowcastConfig` JSON object
+(`grid`, `radius_km`, `decay_exponent`, `extrapolation_radius_km`,
+`maximum_data_age_nanos`), at most 65,536 bytes; its exact bytes are retained as
+`station-processing/direct-nowcast-config.json` before provider contact.
+The operator is the existing local larger-horizontal power-distance envelope,
+with unknown spatial applicability and uncertainty. It supplies no source,
+calibrated intensity, warning or protective-action authority.
+
+The [live direct /2 contract](schemas/direct-motion-nowcast/v2/README.md) separates
+sample-age evaluation from actual computation completion and retains the original
+station bodies, revisions and payload hashes. The earliest original input's
+30-second monotonic lease limits the field. Input changes and age cutoffs revise
+it; idle polling does not. Loss, capture failure and finite completion withdraw
+the original body. A lease expiry starts a new identity if other inputs remain.
+History is bounded to 1,000 envelopes / 15 MiB, including reserved withdrawals;
+the run admits at most 50 million cell/input comparisons and refuses a computation
+exceeding 500 ms. These are refusal limits, not measured performance claims.
+[Station-health /3](schemas/development-station-health/v3/README.md) records the
+literal and derived configuration identities and field/support counters.
+The console withholds live fields on disconnect, missing publication timing or
+elapsed display lease. Its local elapsed-time projection has unqualified delivery
+accuracy; host/source UTC sample age remains conditional. Existing /1 direct and
+/1–2 health readers remain supported.
+
 Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
 per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
 refresh interval to 600 seconds. Metadata and per-record normalization receipts

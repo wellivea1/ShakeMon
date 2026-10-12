@@ -1046,6 +1046,23 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             field(ui, "Basis", "Local envelope from station observations");
             field(ui, "Model", &product.payload.model_id);
             field(ui, "Uncertainty", "unknown spatial and total uncertainty");
+            if let Some(timing) = &product.payload.live_timing {
+                field(ui, "Clock basis", &timing.clock_basis);
+                field(
+                    ui,
+                    "Evaluation UTC",
+                    &eew_protocol::ProtocolTimestamp::from_utc(timing.evaluation_utc).to_string(),
+                );
+                field(
+                    ui,
+                    "Completion UTC",
+                    &eew_protocol::ProtocolTimestamp::from_utc(timing.completed_utc).to_string(),
+                );
+                note(
+                    ui,
+                    "Conditional sample ages use unqualified host/source UTC. Live leases use server monotonic time; replay animation does not age this field.",
+                );
+            }
             note(ui, &product.payload.qualification);
         });
         return;
@@ -1368,6 +1385,30 @@ fn live_shadow(ui: &mut Ui, projected: &Projected, backend: &BackendView) {
                     "development shadow"
                 },
             );
+            if let Some(nowcast) = &health.nowcast {
+                field(
+                    ui,
+                    "Direct motion fields / withdrawals",
+                    &format!("{} / {}", nowcast.window_products, nowcast.expiry_products),
+                );
+                field(
+                    ui,
+                    "Direct PGA / PGV supported cells",
+                    &format!(
+                        "{} / {}",
+                        nowcast.pga_supported_cells, nowcast.pgv_supported_cells
+                    ),
+                );
+                field(
+                    ui,
+                    "Original direct config SHA-256",
+                    &nowcast.original_config_sha256,
+                );
+                note(
+                    ui,
+                    "Source-independent authored spatial envelope; conditional age, unknown spatial applicability and total uncertainty. Warning delivery remains disabled.",
+                );
+            }
             field(
                 ui,
                 "Records consumed",

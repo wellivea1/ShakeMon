@@ -1311,7 +1311,8 @@ impl eframe::App for Console {
         // draws the same state. Reading it twice could show a status strip and
         // a map that disagree by one delta.
         self.backend = self.client.view();
-        self.projected = projection::Projected::from_envelopes(&self.backend.products);
+        self.projected =
+            projection::Projected::from_backend(&self.backend, std::time::Instant::now());
         self.site_ui.reconcile(&self.projected, &self.backend);
 
         // Frame CPU usage describes the previous complete frame. Gate the

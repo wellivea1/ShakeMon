@@ -370,7 +370,7 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
                         .lock()
                         .map_err(|_| anyhow::anyhow!("station lock"))?
                         .maximum_product_bytes() as u64
-                        + 65536
+                        + 3 * 65536
                 } else {
                     0
                 },
@@ -395,6 +395,21 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
         "restart": "fresh retrieval required; retained snapshots never restore freshness", "warning_capability": false,
     }))?;
     let store = FilesystemStationXmlStore::new(root.join("stationxml"), profile.store_limits())?;
+    if let Some(station) = &station {
+        let bytes = station
+            .lock()
+            .map_err(|_| anyhow::anyhow!("station lock"))?
+            .nowcast_configuration()
+            .map(<[u8]>::to_vec);
+        if let Some(bytes) = bytes {
+            let output = FilesystemCaptureStorage::new(root.join("station-processing"))?;
+            output.write_immutable("direct-nowcast-config.json", &bytes)?;
+            anyhow::ensure!(
+                output.read("direct-nowcast-config.json")? == bytes,
+                "direct nowcast original configuration read-back mismatch"
+            );
+        }
+    }
     let controller = LiveStationXmlRefreshController::new(
         profile.registry().clone(),
         profile.profile().clone(),

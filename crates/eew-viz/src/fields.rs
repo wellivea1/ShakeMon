@@ -192,7 +192,7 @@ pub fn push_direct_motion_nowcast(
     let expiry = (i128::from(frame.expiry_unix_nanos) - i128::from(frame.session_start_unix_nanos))
         as f64
         / 1e9;
-    if clock_s >= expiry {
+    if frame.live_timing.is_none() && clock_s >= expiry {
         return;
     }
     let available = (i128::from(frame.available_at_unix_nanos)
@@ -215,8 +215,12 @@ pub fn push_direct_motion_nowcast(
             let mut colour = ramp::field_colour(position);
             let age = cell.oldest_data_age_nanos.map_or(0.0, |v| v as f64 / 1e9)
                 + (clock_s - available).max(0.0);
-            let stale = options.show_age && age >= options.ages.stale_at_s;
-            let aging = options.show_age && !stale && age >= options.ages.fresh_below_s;
+            let stale =
+                frame.live_timing.is_none() && options.show_age && age >= options.ages.stale_at_s;
+            let aging = frame.live_timing.is_none()
+                && options.show_age
+                && !stale
+                && age >= options.ages.fresh_below_s;
             if stale {
                 colour = colour.desaturate(STALENESS_DESATURATION);
             } else if aging {

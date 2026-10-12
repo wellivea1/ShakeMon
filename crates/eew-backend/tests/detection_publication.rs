@@ -833,7 +833,13 @@ fn development_deadline_station_produces_native_products_and_refuses_bad_clocks(
         deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
     assert!(!products.is_empty());
     assert!(processor.summary().frames_available > 0);
-    exercise_live_station_bridge(archive.normalized(), processor.summary(), &products, None)?;
+    exercise_live_station_bridge(
+        archive.normalized(),
+        processor.summary(),
+        &products,
+        None,
+        None,
+    )?;
     for product in &products {
         product.validate()?;
         assert_eq!(product.payload["warning_capability"], false);
@@ -872,6 +878,7 @@ fn exercise_live_station_bridge(
     processing: &eew_backend::live_station::Summary,
     products: &[eew_protocol::ProductEnvelope],
     motion: Option<&eew_backend::live_station::motion::Summary>,
+    nowcast: Option<&eew_backend::live_station::nowcast::Summary>,
 ) -> Result<(), Box<dyn Error>> {
     use eew_backend::live_station::view::{Channel, Health, InputMode, SCHEMA, View};
     use eew_core::Clock;
@@ -911,7 +918,9 @@ fn exercise_live_station_bridge(
         products: Arc::from([]),
         health: Health {
             observed: clock.now()?,
-            schema_version: if motion.is_some() {
+            schema_version: if nowcast.is_some() {
+                eew_backend::live_station::view::NOWCAST_SCHEMA
+            } else if motion.is_some() {
                 eew_backend::live_station::view::MOTION_SCHEMA
             } else {
                 SCHEMA
@@ -920,6 +929,7 @@ fn exercise_live_station_bridge(
             input_mode: InputMode::InjectedFixture,
             processing: processing.clone(),
             motion: motion.cloned(),
+            nowcast: nowcast.cloned(),
             configured_sources: channels
                 .iter()
                 .map(|c| c.canonical_source.clone())
@@ -939,6 +949,37 @@ fn exercise_live_station_bridge(
     };
     let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
     backend.attach_development_live_station(receiver)?;
+    if let Some(index) = products.iter().position(|p| {
+        p.product_kind == ProductKind::GroundMotionGrid
+            && p.lifecycle == eew_protocol::Lifecycle::Active
+    }) {
+        let accepted = backend.snapshot();
+        for fault in ["input_hash", "input_lease"] {
+            let mut prefix = products[..=index].to_vec();
+            let grid = &mut prefix[index];
+            if fault == "input_hash" {
+                grid.payload["inputs"][0]["payload_sha256"] = serde_json::json!("f".repeat(64));
+            } else {
+                let mono = grid.payload["live_timing"]["expiry_monotonic"]
+                    .as_u64()
+                    .ok_or("mono")?;
+                grid.payload["live_timing"]["expiry_monotonic"] = serde_json::json!(mono + 1);
+                let utc = grid.payload["expiry_unix_nanos"].as_i64().ok_or("expiry")? + 1;
+                grid.payload["expiry_unix_nanos"] = serde_json::json!(utc);
+                grid.expiry_utc = Some(ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+                    utc,
+                )?));
+            }
+            let mut invalid = view.clone();
+            invalid.version = 1;
+            invalid.products = Arc::from(prefix);
+            invalid.health.retained_products = invalid.products.len();
+            sender.send_replace(Arc::new(invalid));
+            assert!(backend.poll_development_live_station().is_err(), "{fault}");
+            assert_eq!(backend.snapshot().products, accepted.products);
+            assert_eq!(backend.snapshot().sequence, accepted.sequence);
+        }
+    }
     view.version = 1;
     view.products = Arc::from(products[..products.len() / 2].to_vec());
     view.health.retained_products = view.products.len();
@@ -1000,10 +1041,11 @@ fn exercise_live_station_bridge(
     backend
         .poll_development_live_station()?
         .ok_or("missing final status")?;
-    assert!(backend.snapshot().products.iter().all(|p| !matches!(
-        p.product_kind,
-        ProductKind::SourceRevision | ProductKind::GroundMotionGrid
-    )));
+    assert!(backend.snapshot().products.iter().all(|p| p.product_kind
+        != ProductKind::SourceRevision
+        && (p.product_kind != ProductKind::GroundMotionGrid
+            || (nowcast.is_some()
+                && p.payload_schema_version == eew_products::direct_motion::LIVE_SCHEMA))));
     Ok(())
 }
 
@@ -1064,6 +1106,7 @@ fn live_motion_reuses_causal_observer_and_retains_revisioned_native_history()
         processor.summary(),
         &products,
         processor.motion_summary(),
+        None,
     )?;
     // A fresh processor under the same authored authority repeats the original
     // records; runtime resets intentionally start a new episode after withdrawal.
@@ -1206,6 +1249,97 @@ fn live_motion_monotonic_expiry_and_loss_start_a_new_episode() -> Result<(), Box
 }
 
 #[test]
+fn live_nowcast_projects_actual_motion_with_original_inputs_and_finite_withdrawal()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-backend-live-nowcast")?;
+    let path = write_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let epoch = archive.normalized()[0].metadata().epoch();
+    let config = eew_products::direct_motion::NowcastConfig {
+        grid: eew_products::grid::Grid::new(
+            "authored.live.grid",
+            epoch.latitude_degrees() - 0.05,
+            epoch.latitude_degrees() + 0.05,
+            epoch.longitude_degrees() - 0.05,
+            epoch.longitude_degrees() + 0.05,
+            2,
+            2,
+        )?,
+        radius_km: 60.0,
+        decay_exponent: 1.2,
+        extrapolation_radius_km: 5.0,
+        maximum_data_age_nanos: 60_000_000_000,
+    };
+    let bytes = serde_json::to_vec_pretty(&config)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    assert!(processor.enable_direct_nowcast(&bytes).is_err());
+    processor.enable_motion(
+        "authored.live-nowcast",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    processor.enable_direct_nowcast(&bytes)?;
+    assert_eq!(processor.nowcast_configuration(), Some(bytes.as_slice()));
+    let products =
+        deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
+    let summary = processor.nowcast_summary().ok_or("nowcast summary")?;
+    assert!(
+        summary.window_products > 0
+            && summary.pga_supported_cells > 0
+            && summary.pgv_supported_cells > 0
+    );
+    assert!(summary.expiry_products >= 2);
+    let mut latest = std::collections::BTreeMap::new();
+    for product in products
+        .iter()
+        .filter(|p| p.product_kind == ProductKind::GroundMotionGrid)
+    {
+        let frame: eew_products::direct_motion::DirectMotionNowcast =
+            serde_json::from_value(product.payload.clone())?;
+        frame.validate()?;
+        assert_eq!(
+            frame.schema_version,
+            eew_products::direct_motion::LIVE_SCHEMA
+        );
+        assert!(
+            !frame
+                .live_timing
+                .as_ref()
+                .ok_or("live timing")?
+                .data_age_qualified
+        );
+        assert!(frame.cells.iter().all(|c| c.total_sigma_ln.is_none()));
+        assert!(!frame.warning_capability);
+        latest.insert(product.product_id.clone(), product);
+    }
+    assert!(
+        latest
+            .values()
+            .all(|p| p.lifecycle == eew_protocol::Lifecycle::Expired)
+    );
+    exercise_live_station_bridge(
+        archive.normalized(),
+        processor.summary(),
+        &products,
+        processor.motion_summary(),
+        processor.nowcast_summary(),
+    )?;
+    let mut repeat =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    repeat.enable_motion(
+        "authored.live-nowcast",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    repeat.enable_direct_nowcast(&bytes)?;
+    assert_eq!(
+        products,
+        deadline_station_products(archive.normalized(), &mut repeat, ORIGIN_NANOS, false)?
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "retained development records; set EEW_DEADLINE_STATION_SESSION"]
 fn development_deadline_station_consumes_retained_natural_records() -> Result<(), Box<dyn Error>> {
     let progress = |stage: &str| -> Result<(), Box<dyn Error>> {
@@ -1242,16 +1376,30 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
     let mut processor =
         eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
     let live_motion = std::env::var("EEW_LIVE_STATION_MOTION").is_ok_and(|v| v == "1");
+    let nowcast_config = std::env::var("EEW_LIVE_DIRECT_NOWCAST_CONFIG")
+        .ok()
+        .map(fs::read)
+        .transpose()?;
     if live_motion {
         processor.enable_motion(
             "retained.development.live-motion",
             UtcTimestamp::from_unix_nanos(origin)?,
         )?;
     }
+    if let Some(bytes) = &nowcast_config {
+        processor.enable_direct_nowcast(bytes)?;
+    }
     let first = deadline_station_products(&selected, &mut processor, origin, true)?;
     let summary = processor.summary().clone();
     let motion_summary = processor.motion_summary().cloned();
-    exercise_live_station_bridge(&selected, &summary, &first, motion_summary.as_ref())?;
+    let nowcast_summary = processor.nowcast_summary().cloned();
+    exercise_live_station_bridge(
+        &selected,
+        &summary,
+        &first,
+        motion_summary.as_ref(),
+        nowcast_summary.as_ref(),
+    )?;
     progress("repeating prefix after invalidation")?;
     assert!(summary.frames_available > 0 && summary.failure.is_none());
     if live_motion {
@@ -1262,6 +1410,9 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
             "retained.development.live-motion",
             UtcTimestamp::from_unix_nanos(origin)?,
         )?;
+        if let Some(bytes) = &nowcast_config {
+            processor.enable_direct_nowcast(bytes)?;
+        }
     } else {
         processor.invalidate()?;
     }
@@ -1286,6 +1437,17 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
             )?;
             result["live_bridge"]["schema"] =
                 serde_json::json!(eew_backend::live_station::view::MOTION_SCHEMA);
+        }
+        if nowcast_summary.is_some() {
+            result["nowcast_summary"] = serde_json::to_value(nowcast_summary)?;
+            result["nowcast_products"] = serde_json::to_value(
+                first
+                    .iter()
+                    .filter(|p| p.product_kind == ProductKind::GroundMotionGrid)
+                    .collect::<Vec<_>>(),
+            )?;
+            result["live_bridge"]["schema"] =
+                serde_json::json!(eew_backend::live_station::view::NOWCAST_SCHEMA);
         }
         fs::write(output, serde_json::to_vec_pretty(&result)?)?;
     }

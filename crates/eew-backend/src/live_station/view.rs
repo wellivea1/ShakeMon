@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "eew.product.development-station-health/1";
 pub const MOTION_SCHEMA: &str = "eew.product.development-station-health/2";
+pub const NOWCAST_SCHEMA: &str = "eew.product.development-station-health/3";
 pub const MAX_CHANNELS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,6 +75,8 @@ pub struct Health {
     pub processing: super::Summary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<super::motion::Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nowcast: Option<super::nowcast::Summary>,
     pub channels: Vec<Channel>,
     pub configured_sources: Vec<String>,
     pub receipt_stale_after_nanos: u64,
@@ -93,15 +96,24 @@ impl Health {
         let bad = || crate::BackendError::DevelopmentStation {
             reason: "invalid development station health".to_owned(),
         };
-        let motion = self.schema_version == MOTION_SCHEMA && self.motion.is_some();
-        if (self.schema_version != SCHEMA && !motion)
-            || (self.schema_version == SCHEMA && self.motion.is_some())
+        let motion = matches!(self.schema_version.as_str(), MOTION_SCHEMA | NOWCAST_SCHEMA)
+            && self.motion.is_some();
+        let nowcast = self.schema_version == NOWCAST_SCHEMA && self.nowcast.is_some();
+        if !matches!(
+            self.schema_version.as_str(),
+            SCHEMA | MOTION_SCHEMA | NOWCAST_SCHEMA
+        ) || (self.schema_version == SCHEMA && self.motion.is_some())
+            || (self.schema_version != SCHEMA && !motion)
+            || (self.schema_version == NOWCAST_SCHEMA) != nowcast
+            || (self.schema_version != NOWCAST_SCHEMA && self.nowcast.is_some())
             || self.channels.len() > MAX_CHANNELS
             || self.configured_sources.len() > MAX_CHANNELS
             || self.configured_sources.is_empty()
             || self.receipt_stale_after_nanos == 0
             || self.retained_products
-                > if motion {
+                > if nowcast {
+                    super::nowcast::MAX_PRODUCTS
+                } else if motion {
                     super::motion::MAX_PRODUCTS
                 } else {
                     128
@@ -120,6 +132,17 @@ impl Health {
                 eew_protocol::Sha256Hex::parse(&m.configuration_sha256).is_err()
                     || m.pga_available > m.windows
                     || m.pgv_available > m.windows
+            })
+            || self.nowcast.as_ref().is_some_and(|n| {
+                n.config.validate().is_err()
+                    || eew_protocol::Sha256Hex::parse(&n.configuration_sha256).is_err()
+                    || eew_protocol::Sha256Hex::parse(&n.original_config_sha256).is_err()
+                    || n.pga_supported_cells
+                        > n.window_products
+                            .saturating_mul(u64::from(eew_products::direct_motion::MAX_CELLS))
+                    || n.pgv_supported_cells
+                        > n.window_products
+                            .saturating_mul(u64::from(eew_products::direct_motion::MAX_CELLS))
             })
         {
             return Err(bad());

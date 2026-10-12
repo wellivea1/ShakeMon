@@ -4,6 +4,7 @@ use super::{
     ProductStore, ProtocolTimestamp, Revision, RevisionJournal, identity,
 };
 use crate::live_station::view::{Health, InputMode, View};
+use sha2::{Digest, Sha256};
 
 pub(super) const QUALIFICATION: &str = "EXPERIMENTAL DEVELOPMENT LIVE SHADOW · HOST CLOCK UNQUALIFIED · NOT AN OFFICIAL EARTHQUAKE WARNING SOURCE · DO NOT USE FOR PROTECTIVE ACTION";
 
@@ -48,7 +49,7 @@ impl BackendService {
             ));
         }
         let latest = Arc::clone(&receiver.borrow());
-        validate(&latest)?;
+        validate(&latest, 0)?;
         let observed = self.publication_clock.now()?;
         if observed.monotonic < latest.health.observed.monotonic {
             return Err(invalid("live consumer and backend clock epochs disagree"));
@@ -124,7 +125,6 @@ impl BackendService {
         };
         let latest = Arc::clone(&source.receiver.borrow());
         if !Arc::ptr_eq(&latest, &source.latest) {
-            validate(&latest)?;
             if source
                 .accepted_version
                 .is_some_and(|old| latest.version < old)
@@ -156,9 +156,23 @@ impl BackendService {
                         .as_ref()
                         .map(|m| &m.configuration_sha256)
                 || latest.health.observed.monotonic < source.latest.health.observed.monotonic
+                || latest.health.nowcast.as_ref().map(|n| {
+                    (
+                        &n.configuration_sha256,
+                        &n.original_config_sha256,
+                        &n.config,
+                    )
+                }) != source.latest.health.nowcast.as_ref().map(|n| {
+                    (
+                        &n.configuration_sha256,
+                        &n.original_config_sha256,
+                        &n.config,
+                    )
+                })
             {
                 return Err(invalid("live view changed its authority or clock epoch"));
             }
+            validate(&latest, source.latest.products.len())?;
         }
         let observed = self.publication_clock.now()?;
         if observed.monotonic < latest.health.observed.monotonic {
@@ -313,22 +327,39 @@ fn bounds(
     Ok(())
 }
 
-fn validate(view: &View) -> Result<(), BackendError> {
+fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
     view.health.validate()?;
     if view.products.len() != view.health.retained_products {
         return Err(invalid("live native product count mismatch"));
     }
-    for product in view.products.iter() {
+    let originals: std::collections::BTreeMap<_, _> = view
+        .products
+        .iter()
+        .filter(|p| {
+            p.product_kind == eew_protocol::ProductKind::StationGroundMotion
+                && p.lifecycle == eew_protocol::Lifecycle::Active
+        })
+        .map(|p| ((p.product_id.as_str(), p.revision.get()), p))
+        .collect();
+    for product in view.products.iter().skip(accepted) {
         product.validate().map_err(|e| invalid(&e.to_string()))?;
         if !matches!(
             product.product_kind,
             eew_protocol::ProductKind::DetectionObservation
                 | eew_protocol::ProductKind::PhasePick
                 | eew_protocol::ProductKind::StationGroundMotion
+                | eew_protocol::ProductKind::GroundMotionGrid
         ) || product.payload["warning_capability"] != false
             || product.payload["experimental"] != true
             || product.producer.configuration_sha256.to_hex()
-                != if product.product_kind == eew_protocol::ProductKind::StationGroundMotion {
+                != if product.product_kind == eew_protocol::ProductKind::GroundMotionGrid {
+                    view.health
+                        .nowcast
+                        .as_ref()
+                        .ok_or_else(|| invalid("direct grid without enabled consumer"))?
+                        .configuration_sha256
+                        .clone()
+                } else if product.product_kind == eew_protocol::ProductKind::StationGroundMotion {
                     view.health
                         .motion
                         .as_ref()
@@ -383,6 +414,73 @@ fn validate(view: &View) -> Result<(), BackendError> {
                         != view.health.processing.configuration_sha256
                 {
                     return Err(invalid("live motion identity or pipeline mismatch"));
+                }
+            }
+            eew_protocol::ProductKind::GroundMotionGrid => {
+                let frame: eew_products::direct_motion::DirectMotionNowcast =
+                    serde_json::from_value(product.payload.clone())
+                        .map_err(|e| invalid(&e.to_string()))?;
+                frame.validate().map_err(|e| invalid(&e.to_string()))?;
+                let config = view
+                    .health
+                    .nowcast
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing direct config"))?;
+                let timing = frame
+                    .live_timing
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing direct live clocks"))?;
+                let revision = if product.lifecycle == eew_protocol::Lifecycle::Expired {
+                    frame.revision.checked_add(1)
+                } else {
+                    Some(frame.revision)
+                };
+                if product.payload_schema_version != eew_products::direct_motion::LIVE_SCHEMA
+                    || frame.schema_version != product.payload_schema_version
+                    || frame.product_id != product.product_id.as_str()
+                    || revision != Some(product.revision.get())
+                    || frame.config != config.config
+                    || frame.configuration_sha256 != config.configuration_sha256
+                    || timing.completed_monotonic > view.health.observed.monotonic
+                    || (product.lifecycle == eew_protocol::Lifecycle::Active
+                        && (frame.available_at_unix_nanos != product.created_utc.unix_nanos()
+                            || Some(frame.expiry_unix_nanos)
+                                != product.expiry_utc.map(|t| t.unix_nanos())))
+                {
+                    return Err(invalid("direct grid identity, config or clock mismatch"));
+                }
+                for input in &frame.inputs {
+                    let original = originals
+                        .get(&(input.motion.observation_id.as_str(), input.revision))
+                        .ok_or_else(|| invalid("original direct input missing"))?;
+                    let motion: eew_products::ground_motion_v2::StationMotionObservation =
+                        serde_json::from_value(original.payload.clone())
+                            .map_err(|e| invalid(&e.to_string()))?;
+                    let completed: eew_core::ClockReading = serde_json::from_value(
+                        original.payload["motion_processing_completed"].clone(),
+                    )
+                    .map_err(|e| invalid(&e.to_string()))?;
+                    let input_deadline = completed
+                        .monotonic
+                        .nanos()
+                        .checked_add(30_000_000_000)
+                        .ok_or_else(|| invalid("input deadline overflow"))?;
+                    if motion != input.motion
+                        || input.payload_sha256
+                            != format!(
+                                "{:x}",
+                                Sha256::digest(
+                                    serde_json::to_vec(&original.payload)
+                                        .map_err(|e| invalid(&e.to_string()))?
+                                )
+                            )
+                        || Some(input.expiry_unix_nanos)
+                            != original.expiry_utc.map(|t| t.unix_nanos())
+                        || completed.monotonic > timing.evaluation_monotonic
+                        || timing.expiry_monotonic.nanos() > input_deadline
+                    {
+                        return Err(invalid("direct input original body or lease mismatch"));
+                    }
                 }
             }
             _ => return Err(invalid("unsupported live native product")),

@@ -142,7 +142,13 @@ fn run_test(root: &Path) -> Result<(), TaskError> {
         ],
         &[],
     )?;
-    run_command(root, cargo(), ["test", "--workspace", "--doc"], &[])
+    // Match the test/Rustdoc feature set, reusing their dependency artifacts.
+    run_command(
+        root,
+        cargo(),
+        ["test", "--workspace", "--all-features", "--doc"],
+        &[],
+    )
 }
 
 fn run_docs(root: &Path) -> Result<(), TaskError> {

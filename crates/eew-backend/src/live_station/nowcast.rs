@@ -1,0 +1,748 @@
+//! Bounded live projection of original independent station motion.
+use std::collections::BTreeMap;
+
+use eew_core::{Clock, ClockReading};
+use eew_domain::{ContentHash, MonotonicTimestamp, UtcTimestamp};
+use eew_products::{
+    direct_motion::{
+        self, DirectMotionNowcast, LiveTiming, MotionMeasure, NowcastConfig, NowcastInput,
+    },
+    ground_motion_v2::StationMotionObservation,
+};
+use eew_protocol::{
+    Lifecycle, ProducerIdentity, ProductEnvelope, ProductKind, ProtocolTimestamp, Sha256Hex,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const MAX_PRODUCTS: usize = 1000;
+pub use eew_products::direct_motion::LIVE_SCHEMA as SCHEMA;
+pub const MAX_CONFIG_BYTES: usize = 65_536;
+const MAX_COMPARISONS: u64 = 50_000_000;
+const MAX_COMPUTE_NANOS: u64 = 500_000_000;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Summary {
+    pub configuration_sha256: String,
+    pub original_config_sha256: String,
+    pub config: NowcastConfig,
+    pub window_products: u64,
+    pub expiry_products: u64,
+    pub pga_supported_cells: u64,
+    pub pgv_supported_cells: u64,
+    pub cell_comparisons: u64,
+}
+
+struct Active {
+    products: Vec<ProductEnvelope>,
+    deadline: MonotonicTimestamp,
+}
+
+pub(super) struct Publisher {
+    config: NowcastConfig,
+    original_config: Vec<u8>,
+    producer: ProducerIdentity,
+    motion_configuration: String,
+    namespace: String,
+    start: UtcTimestamp,
+    inputs: BTreeMap<String, (NowcastInput, MonotonicTimestamp)>,
+    active: Option<Active>,
+    episode: u64,
+    next_age: Option<(i64, MonotonicTimestamp)>,
+    last_monotonic: Option<MonotonicTimestamp>,
+    invalidated: bool,
+    pub summary: Summary,
+}
+
+impl Publisher {
+    pub fn new(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: ContentHash,
+        start: UtcTimestamp,
+        motion_configuration: &str,
+    ) -> Result<Self, crate::BackendError> {
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(bad("configuration byte capacity"));
+        }
+        let config: NowcastConfig = serde_json::from_slice(bytes).map_err(bad)?;
+        config.validate().map_err(bad)?;
+        let original_config_sha256 = format!("{:x}", Sha256::digest(bytes));
+        let configuration_sha256 = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    direct_motion::MODEL_ID,
+                    direct_motion::LIVE_SCHEMA,
+                    &original_config_sha256,
+                    motion_configuration,
+                    MAX_COMPARISONS,
+                    MAX_COMPUTE_NANOS,
+                ))
+                .map_err(bad)?
+            )
+        );
+        let namespace = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(authority, &configuration_sha256,)).map_err(bad)?)
+        );
+        let mut producer = producer.clone();
+        producer.component = "eew-backend/live-direct-observed-motion".to_owned();
+        producer.configuration_sha256 = Sha256Hex::parse(&configuration_sha256).map_err(bad)?;
+        Ok(Self {
+            config: config.clone(),
+            original_config: bytes.to_vec(),
+            producer,
+            motion_configuration: motion_configuration.to_owned(),
+            namespace,
+            start,
+            inputs: BTreeMap::new(),
+            active: None,
+            episode: 0,
+            next_age: None,
+            last_monotonic: None,
+            invalidated: false,
+            summary: Summary {
+                configuration_sha256,
+                original_config_sha256,
+                config,
+                window_products: 0,
+                expiry_products: 0,
+                pga_supported_cells: 0,
+                pgv_supported_cells: 0,
+                cell_comparisons: 0,
+            },
+        })
+    }
+
+    pub fn original_config(&self) -> &[u8] {
+        &self.original_config
+    }
+
+    pub fn update(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        let now = clock.now()?;
+        if self.last_monotonic.is_some_and(|last| now.monotonic < last) {
+            return Err(bad("processing clock regressed"));
+        }
+        self.last_monotonic = Some(now.monotonic);
+        let mut output = Vec::new();
+        if self.invalidated {
+            output.extend(self.withdraw(now, "known input loss invalidated direct motion")?);
+            self.inputs.clear();
+            self.invalidated = false;
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| now.monotonic >= a.deadline)
+        {
+            output.extend(self.withdraw(now, "monotonic direct-motion lease expired")?);
+        }
+        let before = self.inputs.len();
+        self.inputs
+            .retain(|_, (_, deadline)| now.monotonic < *deadline);
+        let mut changed = before != self.inputs.len();
+        for parent in parents
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        {
+            changed = true;
+            if parent.lifecycle != Lifecycle::Active {
+                self.inputs.remove(parent.product_id.as_str());
+                continue;
+            }
+            parent.validate().map_err(bad)?;
+            let motion: StationMotionObservation =
+                serde_json::from_value(parent.payload.clone()).map_err(bad)?;
+            motion.validate().map_err(bad)?;
+            let completed: ClockReading =
+                serde_json::from_value(parent.payload["motion_processing_completed"].clone())
+                    .map_err(bad)?;
+            if parent.payload_schema_version
+                != eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
+                || motion.observation_id != parent.product_id.as_str()
+                || parent.producer.configuration_sha256.to_hex() != self.motion_configuration
+                || motion.available_at_utc != completed.utc.utc()
+                || parent.created_utc.unix_nanos() != motion.available_at_utc.unix_nanos()
+                || completed.monotonic > now.monotonic
+            {
+                return Err(bad("original motion authority or clock mismatch"));
+            }
+            let deadline = MonotonicTimestamp::from_nanos(
+                completed
+                    .monotonic
+                    .nanos()
+                    .checked_add(super::motion::LEASE_NANOS)
+                    .ok_or_else(|| bad("input lease overflow"))?,
+            );
+            if now.monotonic >= deadline {
+                continue;
+            }
+            let site_id = motion
+                .station_id
+                .split('.')
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(".");
+            let input = NowcastInput {
+                site_id,
+                motion,
+                revision: parent.revision.get(),
+                payload_sha256: format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&parent.payload).map_err(bad)?)
+                ),
+                expiry_unix_nanos: parent
+                    .expiry_utc
+                    .ok_or_else(|| bad("missing input lease"))?
+                    .unix_nanos(),
+            };
+            self.inputs
+                .insert(parent.product_id.as_str().to_owned(), (input, deadline));
+        }
+        if self.inputs.len() > direct_motion::MAX_INPUTS {
+            return Err(bad("input capacity"));
+        }
+        if self.inputs.is_empty() {
+            output.extend(self.withdraw(now, "all original station motion withdrawn")?);
+            self.next_age = None;
+            return Ok(output);
+        }
+        let age_due = self
+            .next_age
+            .is_some_and(|(utc, mono)| now.utc.utc().unix_nanos() >= utc || now.monotonic >= mono);
+        if !changed && !age_due {
+            return Ok(output);
+        }
+        let values: Vec<_> = self.inputs.values().map(|(i, _)| i.clone()).collect();
+        let evaluation = clock.now()?;
+        let comparisons = u64::try_from(self.config.grid.cell_count())
+            .map_err(bad)?
+            .checked_mul(u64::try_from(values.len()).map_err(bad)?)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| bad("comparison count overflow"))?;
+        if self.summary.cell_comparisons.saturating_add(comparisons) > MAX_COMPARISONS {
+            return Err(bad("run comparison capacity"));
+        }
+        let mut computed = Vec::new();
+        for measure in [MotionMeasure::Pga, MotionMeasure::Pgv] {
+            computed.push((
+                measure,
+                direct_motion::compute_cells(
+                    &self.config,
+                    measure,
+                    evaluation.utc.utc().unix_nanos(),
+                    &values,
+                    false,
+                )
+                .map_err(bad)?,
+            ));
+        }
+        let completed = clock.now()?;
+        let deadline = self
+            .inputs
+            .values()
+            .map(|(_, d)| *d)
+            .min()
+            .ok_or_else(|| bad("input lease missing"))?;
+        if evaluation.monotonic < now.monotonic
+            || completed.monotonic < evaluation.monotonic
+            || completed.monotonic.nanos() - evaluation.monotonic.nanos() > MAX_COMPUTE_NANOS
+            || completed.monotonic >= deadline
+        {
+            return Err(bad("computation clock, budget or input lease refused"));
+        }
+        let remaining =
+            i64::try_from(deadline.nanos() - completed.monotonic.nanos()).map_err(bad)?;
+        let expiry = completed
+            .utc
+            .utc()
+            .unix_nanos()
+            .checked_add(remaining)
+            .ok_or_else(|| bad("presentation expiry overflow"))?;
+        let revision = self.active.as_ref().map_or(Ok(1), |a| {
+            a.products[0]
+                .revision
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| bad("revision exhausted"))
+        })?;
+        let mut current = Vec::new();
+        for (measure, cells) in computed {
+            let supported = cells.iter().filter(|c| c.value_si.is_some()).count() as u64;
+            match measure {
+                MotionMeasure::Pga => self.summary.pga_supported_cells += supported,
+                MotionMeasure::Pgv => self.summary.pgv_supported_cells += supported,
+            }
+            let frame = DirectMotionNowcast {
+                schema_version: direct_motion::LIVE_SCHEMA.to_owned(),
+                product_id: format!(
+                    "live-direct-motion.{}.{}.{}",
+                    self.namespace,
+                    self.episode,
+                    measure.label()
+                ),
+                revision,
+                model_id: direct_motion::MODEL_ID.to_owned(),
+                configuration_sha256: self.summary.configuration_sha256.clone(),
+                config: self.config.clone(),
+                measure,
+                session_start_unix_nanos: self.start.unix_nanos(),
+                available_at_unix_nanos: completed.utc.utc().unix_nanos(),
+                expiry_unix_nanos: expiry,
+                inputs: values.clone(),
+                cells,
+                include_mmi: false,
+                mmi_coefficient_bits_sha256: None,
+                experimental: true,
+                warning_capability: false,
+                qualification: direct_motion::QUALIFICATION.to_owned(),
+                live_timing: Some(LiveTiming {
+                    evaluation_utc: evaluation.utc.utc(),
+                    evaluation_monotonic: evaluation.monotonic,
+                    completed_utc: completed.utc.utc(),
+                    completed_monotonic: completed.monotonic,
+                    expiry_monotonic: deadline,
+                    clock_basis: direct_motion::LIVE_CLOCK_BASIS.to_owned(),
+                    data_age_qualified: false,
+                }),
+            };
+            current.push(crate::nowcast::native_envelope(
+                &self.producer,
+                &frame,
+                false,
+                None,
+            )?);
+        }
+        self.next_age = values
+            .iter()
+            .flat_map(|i| [&i.motion.pga, &i.motion.pgv])
+            .filter(|m| m.peaks.is_some())
+            .filter_map(|m| m.valid_grid_end_exclusive_utc)
+            .filter_map(|end| {
+                end.unix_nanos()
+                    .checked_sub(20_000_000)?
+                    .checked_add(self.config.maximum_data_age_nanos)
+            })
+            .filter(|utc| *utc > evaluation.utc.utc().unix_nanos())
+            .filter_map(|utc| {
+                let remaining = u64::try_from(utc - evaluation.utc.utc().unix_nanos()).ok()?;
+                Some((
+                    utc,
+                    MonotonicTimestamp::from_nanos(
+                        evaluation.monotonic.nanos().checked_add(remaining)?,
+                    ),
+                ))
+            })
+            .min_by_key(|(_, mono)| *mono);
+        self.summary.window_products += 2;
+        self.summary.cell_comparisons += comparisons;
+        self.last_monotonic = Some(completed.monotonic);
+        self.active = Some(Active {
+            products: current.clone(),
+            deadline,
+        });
+        output.extend(current);
+        Ok(output)
+    }
+
+    pub fn retire_withdrawn(&mut self) -> Result<(), crate::BackendError> {
+        if self.active.is_some() {
+            self.episode = self
+                .episode
+                .checked_add(1)
+                .ok_or_else(|| bad("episode exhausted"))?;
+        }
+        self.active = None;
+        self.inputs.clear();
+        self.next_age = None;
+        self.invalidated = false;
+        Ok(())
+    }
+
+    pub fn invalidate(&mut self) {
+        self.invalidated = true;
+    }
+
+    fn withdraw(
+        &mut self,
+        now: ClockReading,
+        reason: &str,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        let Some(active) = &self.active else {
+            return Ok(Vec::new());
+        };
+        let mut output = Vec::new();
+        for original in &active.products {
+            let mut expired = original.clone();
+            expired.revision = expired
+                .revision
+                .next()
+                .ok_or_else(|| bad("withdrawal revision exhausted"))?;
+            expired.lifecycle = Lifecycle::Expired;
+            expired.created_utc = ProtocolTimestamp::from_utc(now.utc.utc());
+            expired.effective_utc = expired.created_utc;
+            expired.expiry_utc = Some(expired.created_utc);
+            expired.status_reason = Some(reason.to_owned());
+            output.push(expired);
+        }
+        self.episode = self
+            .episode
+            .checked_add(1)
+            .ok_or_else(|| bad("episode exhausted"))?;
+        self.active = None;
+        self.next_age = None;
+        self.summary.expiry_products += output.len() as u64;
+        Ok(output)
+    }
+}
+
+fn bad(reason: impl std::fmt::Display) -> crate::BackendError {
+    crate::BackendError::DevelopmentStation {
+        reason: format!("live direct motion: {reason}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_core::{ClockError, ManualClock};
+    use eew_domain::ServerReceiptTimestamp;
+    use eew_protocol::{BuildIdentity, OpaqueId, Revision};
+    use std::sync::Mutex;
+
+    use eew_products::ground_motion_v2::{
+        MotionInput, MotionMeasurement, MotionPeaks, STATION_MOTION_SCHEMA,
+    };
+    fn motion(amplitude: f64) -> StationMotionObservation {
+        let measurement = |units: &str| MotionMeasurement {
+            units: units.to_owned(),
+            peaks: Some(MotionPeaks {
+                z_up: 10.0 * amplitude,
+                north: amplitude / 2.0,
+                east: amplitude,
+                horizontal_vector: amplitude.hypot(amplitude / 2.0),
+                three_component_vector: (10.0 * amplitude).hypot(amplitude.hypot(amplitude / 2.0)),
+            }),
+            unavailable_reason: None,
+            valid_grid_start_utc: Some(UtcTimestamp::from_unix_nanos(0).unwrap()),
+            valid_grid_end_exclusive_utc: Some(UtcTimestamp::from_unix_nanos(20_000_000).unwrap()),
+            valid_sample_count: 1,
+            method: "authored_fixture".to_owned(),
+            conversion_delay_nanos: 0,
+            conversion_history_samples: 1,
+            coefficient_bits_sha256: None,
+            sigma_ln: None,
+            uncertainty_basis: None,
+        };
+        StationMotionObservation {
+            schema_version: STATION_MOTION_SCHEMA.to_owned(),
+            observation_id: "motion.fixture".to_owned(),
+            station_id: "XF.FIXTURE.00".to_owned(),
+            component_group: "HH".to_owned(),
+            location: Some(eew_products::geometry::GeoPoint::new(35.0, -117.0, 0.0).unwrap()),
+            waveform_provider: "authored".to_owned(),
+            waveform_endpoint: "authored".to_owned(),
+            evidence_class: "synthetic_fault_injection".to_owned(),
+            causality: eew_products::ground_motion::Causality::Causal,
+            session_start_utc: UtcTimestamp::from_unix_nanos(0).unwrap(),
+            available_at_utc: UtcTimestamp::from_unix_nanos(20_000_000).unwrap(),
+            input_unit: Some("M/S**2".to_owned()),
+            pga: measurement("m/s^2"),
+            pgv: measurement("m/s"),
+            inputs: ["Z", "N", "E"]
+                .map(|component| MotionInput {
+                    canonical_source: format!("fixture.{component}"),
+                    metadata_snapshot_sha256: "a".repeat(64),
+                    metadata_epoch_sha256: "b".repeat(64),
+                    response_sha256: "c".repeat(64),
+                    resampled_values_sha256: "d".repeat(64),
+                })
+                .to_vec(),
+            pipeline_identity: "authored".to_owned(),
+            pipeline_configuration_sha256: "e".repeat(64),
+            sample_rate_hz: 50,
+            passband_hz: [0.5, 20.0],
+            core_signal_group_delay_nanos: Some(0),
+            instrument_residual_delay_nanos: None,
+            source_clock_accuracy: "unknown".to_owned(),
+            quality: "authored".to_owned(),
+            amplitude_recommendation: "include".to_owned(),
+            clipped: None,
+            conversion_reset: None,
+            experimental: true,
+            warning_capability: false,
+            qualification: "authored numerical fixture".to_owned(),
+        }
+    }
+
+    fn clock(utc: i64, mono: u64) -> ManualClock {
+        ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(utc).unwrap()),
+            MonotonicTimestamp::from_nanos(mono),
+        )
+    }
+
+    fn fixture(maximum_age: i64) -> (Publisher, ProductEnvelope) {
+        let producer = ProducerIdentity {
+            component: "authored".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build_id", "authored").unwrap(),
+                commit_sha: "0".repeat(40),
+                version: "0.1.0".to_owned(),
+                target: "test".to_owned(),
+                dirty: true,
+            },
+            configuration_sha256: Sha256Hex::parse(&"e".repeat(64)).unwrap(),
+        };
+        let config = NowcastConfig {
+            grid: eew_products::grid::Grid::new("authored", 34.9, 35.1, -117.1, -116.9, 2, 2)
+                .unwrap(),
+            radius_km: 60.0,
+            decay_exponent: 1.2,
+            extrapolation_radius_km: 5.0,
+            maximum_data_age_nanos: maximum_age,
+        };
+        let publisher = Publisher::new(
+            &producer,
+            &serde_json::to_vec(&config).unwrap(),
+            ContentHash::from_bytes([3; 32]),
+            UtcTimestamp::from_unix_nanos(0).unwrap(),
+            &"e".repeat(64),
+        )
+        .unwrap();
+        let mut payload = serde_json::to_value(motion(2.0)).unwrap();
+        payload["motion_processing_completed"] =
+            serde_json::to_value(clock(20_000_000, 20_000_000).now().unwrap()).unwrap();
+        let mut parent = crate::scenario::envelope(
+            &producer,
+            ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(20_000_000).unwrap()),
+            "motion.fixture",
+            ProductKind::StationGroundMotion,
+            eew_products::ground_motion_v2::STATION_MOTION_SCHEMA,
+            Revision::new(1).unwrap(),
+            Lifecycle::Active,
+            Vec::new(),
+            payload,
+        )
+        .unwrap();
+        parent.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(30_020_000_000).unwrap(),
+        ));
+        (publisher, parent)
+    }
+
+    #[test]
+    fn live_nowcast_age_cut_has_no_idle_churn_and_preserves_missing_values() {
+        let (mut p, parent) = fixture(1_000_000_000);
+        let initial = p.update(&[parent], &clock(20_000_000, 20_000_000)).unwrap();
+        assert_eq!(initial.len(), 2);
+        assert!(
+            p.update(&[], &clock(500_000_000, 500_000_000))
+                .unwrap()
+                .is_empty()
+        );
+        let stale = p.update(&[], &clock(1_000_000_000, 1_000_000_000)).unwrap();
+        assert_eq!(stale.len(), 2);
+        for (a, b) in initial.iter().zip(&stale) {
+            assert_eq!(a.product_id, b.product_id);
+            assert_eq!(b.revision.get(), 2);
+            let frame: DirectMotionNowcast = serde_json::from_value(b.payload.clone()).unwrap();
+            frame.validate().unwrap();
+            assert!(frame.cells.iter().all(|c| c.value_si.is_none()));
+        }
+        assert!(
+            p.update(&[], &clock(2_000_000_000, 2_000_000_000))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn live_nowcast_partial_expiry_retains_other_input_and_original_withdrawal() {
+        let (mut p, parent) = fixture(60_000_000_000);
+        p.update(
+            std::slice::from_ref(&parent),
+            &clock(20_000_000, 20_000_000),
+        )
+        .unwrap();
+        let mut second = parent;
+        second.product_id = OpaqueId::new("product_id", "motion.second").unwrap();
+        second.payload["observation_id"] = serde_json::json!("motion.second");
+        second.payload["station_id"] = serde_json::json!("XF.SECOND.00");
+        second.payload["available_at_utc"] = serde_json::json!(10_000_000_000_i64);
+        second.payload["motion_processing_completed"] =
+            serde_json::to_value(clock(10_000_000_000, 10_000_000_000).now().unwrap()).unwrap();
+        second.created_utc =
+            ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(10_000_000_000).unwrap());
+        second.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(40_000_000_000).unwrap(),
+        ));
+        let previous = p
+            .update(&[second], &clock(20_000_000_000, 10_000_000_000))
+            .unwrap();
+        // A backward presentation clock cannot extend the same-process lease.
+        let cut = p
+            .update(&[], &clock(10_000_000_000, 30_020_000_000))
+            .unwrap();
+        assert_eq!(cut.len(), 4);
+        for (old, expired) in previous.iter().zip(&cut[..2]) {
+            assert_eq!(expired.lifecycle, Lifecycle::Expired);
+            assert_eq!(old.payload, expired.payload);
+            assert_eq!(expired.revision.get(), old.revision.get() + 1);
+        }
+        for current in &cut[2..] {
+            assert_eq!(current.lifecycle, Lifecycle::Active);
+            assert_eq!(current.revision.get(), 1);
+            assert_ne!(current.product_id, previous[0].product_id);
+            let frame: DirectMotionNowcast =
+                serde_json::from_value(current.payload.clone()).unwrap();
+            frame.validate().unwrap();
+            assert_eq!(frame.inputs.len(), 1);
+            assert_eq!(frame.inputs[0].motion.observation_id, "motion.second");
+        }
+        p.retire_withdrawn().unwrap();
+        assert!(
+            p.update(&[], &clock(10_000_000_000, 30_020_000_001))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    struct ScriptedClock(Mutex<std::collections::VecDeque<ClockReading>>);
+    impl Clock for ScriptedClock {
+        fn now(&self) -> Result<ClockReading, ClockError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(ClockError::Overflow)
+        }
+    }
+
+    #[test]
+    fn live_nowcast_brackets_computation_and_refuses_clock_and_capacity_faults() {
+        let readings = |values: [(i64, u64); 3]| {
+            ScriptedClock(Mutex::new(
+                values
+                    .into_iter()
+                    .map(|(utc, mono)| clock(utc, mono).now().unwrap())
+                    .collect(),
+            ))
+        };
+        let (mut p, parent) = fixture(60_000_000_000);
+        let cut = p
+            .update(
+                std::slice::from_ref(&parent),
+                &readings([
+                    (20_000_000, 20_000_000),
+                    (30_000_000, 30_000_000),
+                    (40_000_000, 40_000_000),
+                ]),
+            )
+            .unwrap();
+        let frame: DirectMotionNowcast = serde_json::from_value(cut[0].payload.clone()).unwrap();
+        frame.validate().unwrap();
+        let timing = frame.live_timing.unwrap();
+        assert_eq!(timing.evaluation_monotonic.nanos(), 30_000_000);
+        assert_eq!(timing.completed_monotonic.nanos(), 40_000_000);
+        for completion in [19_000_000, 530_000_001, 30_020_000_000] {
+            let (mut refused, _) = fixture(60_000_000_000);
+            assert!(
+                refused
+                    .update(
+                        std::slice::from_ref(&parent),
+                        &readings([
+                            (20_000_000, 20_000_000),
+                            (30_000_000, 30_000_000),
+                            (40_000_000, completion)
+                        ])
+                    )
+                    .is_err()
+            );
+            assert!(refused.active.is_none());
+            assert_eq!(refused.summary.window_products, 0);
+        }
+        let (mut refused, _) = fixture(60_000_000_000);
+        refused.summary.cell_comparisons = MAX_COMPARISONS;
+        assert!(
+            refused
+                .update(&[parent], &clock(20_000_000, 20_000_000))
+                .is_err()
+        );
+        assert!(refused.active.is_none());
+        assert!(p.update(&[], &clock(40_000_000, 39_000_000)).is_err());
+        p.invalidate();
+        let withdrawn = p.update(&[], &clock(40_000_000, 40_000_000)).unwrap();
+        assert_eq!(withdrawn.len(), 2);
+        assert_eq!(withdrawn[0].payload, cut[0].payload);
+    }
+
+    #[test]
+    #[ignore = "retained native development motion; set EEW_LIVE_NOWCAST_ORIGINAL_HISTORY"]
+    fn live_nowcast_consumes_retained_original_native_motion_revisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let history_bytes = std::fs::read(std::env::var("EEW_LIVE_NOWCAST_ORIGINAL_HISTORY")?)?;
+        let history: serde_json::Value = serde_json::from_slice(&history_bytes)?;
+        let parents: Vec<ProductEnvelope> =
+            serde_json::from_value(history["motion_products"].clone())?;
+        let first = parents.first().ok_or("no native motion")?;
+        let start: UtcTimestamp =
+            serde_json::from_value(first.payload["session_start_utc"].clone())?;
+        let config = std::fs::read(std::env::var("EEW_LIVE_DIRECT_NOWCAST_CONFIG")?)?;
+        let run = || -> Result<(Vec<ProductEnvelope>, Summary), Box<dyn std::error::Error>> {
+            let mut publisher = Publisher::new(
+                &first.producer,
+                &config,
+                ContentHash::from_bytes(Sha256::digest(&history_bytes).into()),
+                start,
+                &first.producer.configuration_sha256.to_hex(),
+            )?;
+            let mut output = Vec::new();
+            for parent in &parents {
+                let completed: ClockReading =
+                    serde_json::from_value(parent.payload["motion_processing_completed"].clone())?;
+                let delta = u64::try_from(
+                    parent.created_utc.unix_nanos() - completed.utc.utc().unix_nanos(),
+                )?;
+                let current = clock(
+                    parent.created_utc.unix_nanos(),
+                    completed
+                        .monotonic
+                        .nanos()
+                        .checked_add(delta)
+                        .ok_or("clock overflow")?,
+                );
+                output.extend(publisher.update(std::slice::from_ref(parent), &current)?);
+            }
+            Ok((output, publisher.summary))
+        };
+        let (products, summary) = run()?;
+        assert_eq!((products.clone(), summary.clone()), run()?);
+        let mut latest = BTreeMap::new();
+        for product in &products {
+            let frame: DirectMotionNowcast = serde_json::from_value(product.payload.clone())?;
+            frame.validate()?;
+            latest.insert(product.product_id.clone(), product);
+        }
+        assert!(!latest.is_empty());
+        assert!(latest.values().all(|p| p.lifecycle == Lifecycle::Expired));
+        if let Ok(path) = std::env::var("EEW_LIVE_NOWCAST_NATIVE_RESULT") {
+            std::fs::write(
+                path,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "evidence": "component consumption of original retained native motion revisions one at a time; original authored processing clocks, not batched live availability or qualified latency",
+                    "motion_products": parents, "nowcast_products": products, "nowcast_summary": summary,
+                "records_selected": history["records_selected"],
+                    "repeat_exact": true, "warning_capability": false
+                }))?,
+            )?;
+        }
+        Ok(())
+    }
+}

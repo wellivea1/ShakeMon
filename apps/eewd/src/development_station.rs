@@ -16,7 +16,7 @@ use serde::Serialize;
 pub const MAX_PRODUCTS: usize = 128;
 pub const MAX_PRODUCT_BYTES: usize = 1_048_576;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Summary {
     pub processing: eew_backend::live_station::Summary,
     pub retained_products: usize,
@@ -28,6 +28,8 @@ pub struct Summary {
     pub warning_capability: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion: Option<eew_backend::live_station::motion::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nowcast: Option<eew_backend::live_station::nowcast::Summary>,
 }
 
 pub struct Owner {
@@ -84,6 +86,7 @@ impl Owner {
             waveform_data_age_qualified: false,
             warning_capability: false,
             motion,
+            nowcast: self.nowcast_summary(),
         }
     }
 
@@ -104,6 +107,43 @@ impl Owner {
 
     pub fn products(&self) -> &[ProductEnvelope] {
         &self.products
+    }
+
+    fn nowcast_summary(&self) -> Option<eew_backend::live_station::nowcast::Summary> {
+        let mut summary = self.processor.nowcast_summary()?.clone();
+        summary.expiry_products = self
+            .products
+            .iter()
+            .filter(|p| {
+                p.product_kind == eew_protocol::ProductKind::GroundMotionGrid
+                    && p.payload_schema_version == eew_backend::live_station::nowcast::SCHEMA
+                    && p.lifecycle == eew_protocol::Lifecycle::Expired
+            })
+            .count() as u64;
+        Some(summary)
+    }
+
+    pub fn enable_direct_nowcast(&mut self, bytes: &[u8]) -> Result<(), eew_backend::BackendError> {
+        if self.live.is_some() {
+            return Err(eew_backend::BackendError::DevelopmentStation {
+                reason: "direct nowcast must be enabled before connecting the view".to_owned(),
+            });
+        }
+        self.processor.enable_direct_nowcast(bytes)
+    }
+
+    pub fn nowcast_configuration(&self) -> Option<&[u8]> {
+        self.processor.nowcast_configuration()
+    }
+
+    fn maximum_products(&self) -> usize {
+        if self.processor.nowcast_summary().is_some() {
+            eew_backend::live_station::nowcast::MAX_PRODUCTS
+        } else if self.processor.motion_summary().is_some() {
+            eew_backend::live_station::motion::MAX_PRODUCTS
+        } else {
+            MAX_PRODUCTS
+        }
     }
 
     pub fn enable_motion(&mut self, authority: &str) -> Result<(), eew_backend::BackendError> {
@@ -173,7 +213,9 @@ impl Owner {
             products,
             health: eew_backend::live_station::view::Health {
                 observed: self.clock.now()?,
-                schema_version: if self.processor.motion_summary().is_some() {
+                schema_version: if self.processor.nowcast_summary().is_some() {
+                    eew_backend::live_station::view::NOWCAST_SCHEMA
+                } else if self.processor.motion_summary().is_some() {
                     eew_backend::live_station::view::MOTION_SCHEMA
                 } else {
                     eew_backend::live_station::view::SCHEMA
@@ -182,6 +224,7 @@ impl Owner {
                 input_mode: mode,
                 processing: self.processor.summary().clone(),
                 motion: self.motion_summary(),
+                nowcast: self.nowcast_summary(),
                 channels: self.channels.values().cloned().collect(),
                 configured_sources: sources,
                 receipt_stale_after_nanos: stale,
@@ -290,7 +333,13 @@ impl Owner {
                             "capture outcome failed or unknown",
                         )
                     {
-                        let count = changes.len();
+                        let count = changes
+                            .iter()
+                            .filter(|p| {
+                                p.product_kind == eew_protocol::ProductKind::StationGroundMotion
+                            })
+                            .count();
+                        let direct_count = changes.len() - count;
                         let mut history = view.products.to_vec();
                         history.extend(changes);
                         view.products = Arc::from(history);
@@ -299,6 +348,9 @@ impl Owner {
                             motion.expiry_products = motion
                                 .expiry_products
                                 .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+                        }
+                        if let Some(nowcast) = view.health.nowcast.as_mut() {
+                            nowcast.expiry_products += direct_count as u64;
                         }
                     }
                     true
@@ -397,7 +449,9 @@ impl Owner {
             .products()
             .into_iter()
             .filter(|p| {
-                p.product_kind == eew_protocol::ProductKind::StationGroundMotion
+                (p.product_kind == eew_protocol::ProductKind::StationGroundMotion
+                    || (p.product_kind == eew_protocol::ProductKind::GroundMotionGrid
+                        && p.payload_schema_version == eew_backend::live_station::nowcast::SCHEMA))
                     && p.lifecycle == eew_protocol::Lifecycle::Active
             })
             .collect();
@@ -411,11 +465,7 @@ impl Owner {
             Ok(size)
                 if size.saturating_add(withdrawal_bytes) <= self.maximum_product_bytes()
                     && self.products.len() + changes.len() + active_motion.len()
-                        <= if self.processor.motion_summary().is_some() {
-                            eew_backend::live_station::motion::MAX_PRODUCTS
-                        } else {
-                            MAX_PRODUCTS
-                        } =>
+                        <= self.maximum_products() =>
             {
                 if self.loss.load(Ordering::Acquire) != self.observed_loss {
                     self.discarded_batches = self.discarded_batches.saturating_add(1);
@@ -525,6 +575,120 @@ mod tests {
             Revision::FIRST,
             &eew_backend::FeedHealth::bundled(),
         )?)
+    }
+
+    fn enable_nowcast(owner: &mut Owner) -> Result<(), Box<dyn std::error::Error>> {
+        owner.enable_direct_nowcast(&serde_json::to_vec(&serde_json::json!({
+            "grid": {"grid_id":"authored.store", "crs":"EPSG:4326",
+                "min_latitude_deg":34.0,"max_latitude_deg":35.0,
+                "min_longitude_deg":-119.0,"max_longitude_deg":-118.0,
+                "rows":2,"columns":2},
+            "radius_km":60.0,"decay_exponent":1.2,"extrapolation_radius_km":5.0,
+            "maximum_data_age_nanos":60_000_000_000_i64
+        }))?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_nowcast_capture_failure_withdraws_both_kinds_without_worker_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut owner = owner()?;
+        owner.enable_motion("authored.nowcast.capture-failure")?;
+        enable_nowcast(&mut owner)?;
+        let mut motion = envelope(&owner)?;
+        motion.product_id = OpaqueId::new("product_id", "authored.motion")?;
+        motion.product_kind = eew_protocol::ProductKind::StationGroundMotion;
+        motion.payload_schema_version = "eew.product.station-observation/2".to_owned();
+        motion.payload = serde_json::json!({"opaque_store_fault":1});
+        let mut grid = motion.clone();
+        grid.product_id = OpaqueId::new("product_id", "authored.grid")?;
+        grid.product_kind = eew_protocol::ProductKind::GroundMotionGrid;
+        grid.payload_schema_version = eew_backend::live_station::nowcast::SCHEMA.to_owned();
+        grid.payload = serde_json::json!({"opaque_store_fault":2});
+        owner.admit(vec![motion.clone(), grid.clone()]);
+        let view = owner.connect_live_view(
+            eew_backend::live_station::view::InputMode::InjectedFixture,
+            vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
+            5_000_000_000,
+        )?;
+        let fail = owner.capture_failure_notifier();
+        let fail_again = owner.capture_failure_notifier();
+        let owner = Arc::new(std::sync::Mutex::new(owner));
+        let mut held = owner.lock().map_err(|_| "worker lock")?;
+        fail();
+        let cut = Arc::clone(&view.borrow());
+        assert_eq!(cut.products.len(), 4);
+        assert_eq!(
+            cut.health.schema_version,
+            eew_backend::live_station::view::NOWCAST_SCHEMA
+        );
+        for original in [motion, grid] {
+            let expired = cut
+                .products
+                .iter()
+                .rev()
+                .find(|p| p.product_id == original.product_id)
+                .ok_or("withdrawal")?;
+            assert_eq!(expired.lifecycle, eew_protocol::Lifecycle::Expired);
+            assert_eq!(expired.payload, original.payload);
+        }
+        assert_eq!(
+            cut.health.motion.as_ref().ok_or("motion")?.expiry_products,
+            1
+        );
+        assert_eq!(
+            cut.health
+                .nowcast
+                .as_ref()
+                .ok_or("nowcast")?
+                .expiry_products,
+            1
+        );
+        held.publish_live_view(false);
+        assert_eq!(view.borrow().version, cut.version);
+        fail_again();
+        assert_eq!(view.borrow().products.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn live_nowcast_capacity_reserves_original_grid_withdrawal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for byte_pressure in [false, true] {
+            let mut owner = owner()?;
+            owner.enable_motion("authored.nowcast.capacity")?;
+            enable_nowcast(&mut owner)?;
+            let mut product = envelope(&owner)?;
+            product.product_kind = eew_protocol::ProductKind::GroundMotionGrid;
+            product.payload_schema_version = eew_backend::live_station::nowcast::SCHEMA.to_owned();
+            product.payload = serde_json::json!({"opaque_store_fault":
+                if byte_pressure {"x".repeat(owner.maximum_product_bytes()/4)} else {"count".to_owned()}});
+            let count = if byte_pressure {
+                2
+            } else {
+                eew_backend::live_station::nowcast::MAX_PRODUCTS - 1
+            };
+            let mut prefix = Vec::new();
+            for _ in 0..count {
+                prefix.push(product.clone());
+                product.revision = product.revision.next().ok_or("revision")?;
+            }
+            owner.admit(prefix);
+            assert_eq!(owner.products().len(), count);
+            owner.admit(vec![product]);
+            assert_eq!(owner.products().len(), count);
+            assert_eq!(
+                owner.summary().failure_category,
+                Some("station_output_capacity")
+            );
+            owner.withdraw_motion("authored grid capacity refusal");
+            assert_eq!(owner.products().len(), count + 1);
+            let expired = owner.products().last().ok_or("withdrawal")?;
+            assert_eq!(expired.lifecycle, eew_protocol::Lifecycle::Expired);
+            assert_eq!(expired.payload, owner.products()[count - 1].payload);
+            assert!(serde_json::to_vec(owner.products())?.len() <= owner.maximum_product_bytes());
+        }
+        Ok(())
     }
 
     #[test]

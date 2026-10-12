@@ -10,10 +10,24 @@ use crate::{
 };
 
 pub const SCHEMA: &str = "eew.product.direct-motion-nowcast/1";
+pub const LIVE_SCHEMA: &str = "eew.product.direct-motion-nowcast/2";
+pub const LIVE_CLOCK_BASIS: &str = "unqualified host/source UTC for conditional sample age; same-process monotonic computation and expiry";
 pub const MODEL_ID: &str = "local-observed-horizontal-envelope-power-distance/1";
 pub const QUALIFICATION: &str = "experimental source-independent local envelope of latest causal finite-window 0.5-20 Hz canonical horizontal peaks; maximum of eligible station amplitudes times max(surface distance km,1)^(-exponent) within declared radius; authored development operator, not JMA PLUM or calibrated spatial prediction; overlapping windows and nearby stations are correlated; site/reference-rock response, spatial uncertainty, clock accuracy and applicability unknown; optional Worden conversion is relation only, not finalized JMA, damage, warning or measured latency";
 pub const MAX_INPUTS: usize = 128;
 pub const MAX_CELLS: u32 = 1024;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveTiming {
+    pub evaluation_utc: eew_domain::UtcTimestamp,
+    pub evaluation_monotonic: eew_domain::MonotonicTimestamp,
+    pub completed_utc: eew_domain::UtcTimestamp,
+    pub completed_monotonic: eew_domain::MonotonicTimestamp,
+    pub expiry_monotonic: eew_domain::MonotonicTimestamp,
+    pub clock_basis: String,
+    pub data_age_qualified: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,12 +143,15 @@ pub struct DirectMotionNowcast {
     pub experimental: bool,
     pub warning_capability: bool,
     pub qualification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_timing: Option<LiveTiming>,
 }
 
 impl DirectMotionNowcast {
     pub fn validate(&self) -> Result<(), ProductError> {
         self.config.validate()?;
-        if self.schema_version != SCHEMA
+        if !matches!(self.schema_version.as_str(), SCHEMA | LIVE_SCHEMA)
+            || (self.schema_version == LIVE_SCHEMA) != self.live_timing.is_some()
             || self.product_id.is_empty()
             || self.revision == 0
             || self.model_id != MODEL_ID
@@ -155,10 +172,26 @@ impl DirectMotionNowcast {
         {
             return Err(invalid("identity, timing or qualification"));
         }
+        if let Some(timing) = &self.live_timing
+            && (timing.clock_basis != LIVE_CLOCK_BASIS
+                || timing.data_age_qualified
+                || timing.completed_monotonic < timing.evaluation_monotonic
+                || timing.expiry_monotonic < timing.completed_monotonic
+                || timing.completed_utc.unix_nanos() != self.available_at_unix_nanos
+                || timing.evaluation_utc.unix_nanos() < self.session_start_unix_nanos
+                || i64::try_from(
+                    timing.expiry_monotonic.nanos() - timing.completed_monotonic.nanos(),
+                )
+                .ok()
+                .and_then(|remaining| self.available_at_unix_nanos.checked_add(remaining))
+                    != Some(self.expiry_unix_nanos))
+        {
+            return Err(invalid("live clock boundary or qualification"));
+        }
         let expected = compute_cells(
             &self.config,
             self.measure,
-            self.available_at_unix_nanos,
+            self.evaluation_unix_nanos(),
             &self.inputs,
             self.include_mmi,
         )?;
@@ -174,6 +207,16 @@ impl DirectMotionNowcast {
             ));
         }
         Ok(())
+    }
+
+    /// Original numerical evaluation time, separate from live completion.
+    #[must_use]
+    pub fn evaluation_unix_nanos(&self) -> i64 {
+        self.live_timing
+            .as_ref()
+            .map_or(self.available_at_unix_nanos, |t| {
+                t.evaluation_utc.unix_nanos()
+            })
     }
 }
 
@@ -491,6 +534,66 @@ mod tests {
             assert_eq!(cell.mmi.as_ref().unwrap().sigma, 0.66);
             assert!(cell.mmi_total_sigma.is_none());
         }
+    }
+
+    #[test]
+    fn live_nowcast_keeps_evaluation_age_separate_from_completion_and_preserves_legacy() {
+        use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+        let values = vec![input(2.0)];
+        let mut frame = DirectMotionNowcast {
+            schema_version: LIVE_SCHEMA.to_owned(),
+            product_id: "live.fixture".to_owned(),
+            revision: 1,
+            model_id: MODEL_ID.to_owned(),
+            configuration_sha256: "1".repeat(64),
+            config: config(),
+            measure: MotionMeasure::Pga,
+            session_start_unix_nanos: 0,
+            available_at_unix_nanos: 40_000_000,
+            expiry_unix_nanos: 2_000_000_000,
+            cells: compute_cells(&config(), MotionMeasure::Pga, 20_000_000, &values, false)
+                .unwrap(),
+            inputs: values,
+            include_mmi: false,
+            mmi_coefficient_bits_sha256: None,
+            experimental: true,
+            warning_capability: false,
+            qualification: QUALIFICATION.to_owned(),
+            live_timing: Some(LiveTiming {
+                evaluation_utc: UtcTimestamp::from_unix_nanos(20_000_000).unwrap(),
+                completed_utc: UtcTimestamp::from_unix_nanos(40_000_000).unwrap(),
+                evaluation_monotonic: MonotonicTimestamp::from_nanos(20_000_000),
+                completed_monotonic: MonotonicTimestamp::from_nanos(40_000_000),
+                expiry_monotonic: MonotonicTimestamp::from_nanos(2_000_000_000),
+                clock_basis: LIVE_CLOCK_BASIS.to_owned(),
+                data_age_qualified: false,
+            }),
+        };
+        frame.validate().unwrap();
+        assert_eq!(frame.cells[0].oldest_data_age_nanos, Some(20_000_000));
+        let mut wrong = frame.clone();
+        wrong.live_timing.as_mut().unwrap().data_age_qualified = true;
+        assert!(wrong.validate().is_err());
+        let mut wrong = frame.clone();
+        wrong.schema_version = SCHEMA.to_owned();
+        assert!(wrong.validate().is_err());
+        let mut wrong = frame.clone();
+        wrong.cells[0].oldest_data_age_nanos = Some(40_000_000);
+        assert!(wrong.validate().is_err());
+        let mut wrong = frame.clone();
+        wrong.live_timing.as_mut().unwrap().completed_monotonic =
+            MonotonicTimestamp::from_nanos(10);
+        assert!(wrong.validate().is_err());
+        frame.schema_version = SCHEMA.to_owned();
+        frame.live_timing = None;
+        frame.available_at_unix_nanos = 20_000_000;
+        frame.validate().unwrap();
+        assert!(
+            serde_json::to_value(frame)
+                .unwrap()
+                .get("live_timing")
+                .is_none()
+        );
     }
 
     #[test]

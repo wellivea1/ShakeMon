@@ -538,11 +538,21 @@ impl BackendService {
             capabilities.product_schema_versions.extend([
                 crate::live_station::view::SCHEMA.to_owned(),
                 crate::live_station::view::MOTION_SCHEMA.to_owned(),
+                crate::live_station::view::NOWCAST_SCHEMA.to_owned(),
                 crate::FEED_HEALTH_SCHEMA.to_owned(),
                 eew_products::detection::DETECTION_CANDIDATE_SCHEMA.to_owned(),
                 eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
                 eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned(),
             ]);
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|s| s.latest.health.nowcast.is_some())
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::direct_motion::LIVE_SCHEMA.to_owned());
+            }
         }
         if self.mode == BackendMode::ArchiveReplay {
             capabilities

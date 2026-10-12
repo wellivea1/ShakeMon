@@ -177,6 +177,8 @@ pub struct BackendView {
     /// Timing evidence for the latest successfully applied state message. It
     /// explicitly retains unavailable publication/delivery boundaries.
     pub latest_message_transit: Option<MessageTransitTiming>,
+    pub latest_publication_monotonic: Option<eew_domain::MonotonicTimestamp>,
+    pub publication_received_at: Instant,
 }
 
 impl Default for BackendView {
@@ -196,6 +198,8 @@ impl Default for BackendView {
             last_command_error: None,
             command_results: VecDeque::new(),
             latest_message_transit: None,
+            latest_publication_monotonic: None,
+            publication_received_at: Instant::now(),
         }
     }
 }
@@ -790,6 +794,8 @@ fn apply_message(
                 view.qualification = qualification;
                 view.mode = Some(mode);
                 view.stream_epoch = Some(epoch);
+                view.latest_publication_monotonic = Some(backend_publication.at_monotonic);
+                view.publication_received_at = Instant::now();
             });
         }
         LogicalMessage::Delta(delta) => {
@@ -805,6 +811,8 @@ fn apply_message(
                         current_message_transit(message_id, generated_utc, &backend_publication)?;
                     publish(view, reducer, service_instance_id, Some(transit), |view| {
                         view.connection = Connection::Compatible;
+                        view.latest_publication_monotonic = Some(backend_publication.at_monotonic);
+                        view.publication_received_at = Instant::now();
                     });
                 }
                 Err(error) => {

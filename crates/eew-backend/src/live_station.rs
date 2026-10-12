@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 type Processor = StationProcessor<Detector, fn(f64) -> Result<Detector, StationError>>;
 
 pub mod motion;
+pub mod nowcast;
 pub mod view;
 
 pub fn native_operation(product: &ProductEnvelope) -> eew_protocol::Operation {
@@ -49,6 +50,7 @@ pub struct DevelopmentStationProcessor {
     producer: ProducerIdentity,
     summary: Summary,
     motion: Option<motion::Publisher>,
+    nowcast: Option<nowcast::Publisher>,
 }
 
 impl DevelopmentStationProcessor {
@@ -70,6 +72,7 @@ impl DevelopmentStationProcessor {
             processor: station_processor()?,
             producer,
             motion: None,
+            nowcast: None,
             summary: Summary {
                 configuration_sha256: digest,
                 records_consumed: 0,
@@ -105,6 +108,34 @@ impl DevelopmentStationProcessor {
 
     pub fn motion_summary(&self) -> Option<&motion::Summary> {
         self.motion.as_ref().map(|m| &m.summary)
+    }
+
+    pub fn enable_direct_nowcast(&mut self, bytes: &[u8]) -> Result<(), crate::BackendError> {
+        if self.nowcast.is_some() || self.summary.records_consumed != 0 {
+            return Err(failed(
+                "direct nowcast requires a fresh station processor".to_owned(),
+            ));
+        }
+        let motion = self
+            .motion
+            .as_ref()
+            .ok_or_else(|| failed("direct nowcast requires independent motion".to_owned()))?;
+        let (authority, start) = motion.authority();
+        self.nowcast = Some(nowcast::Publisher::new(
+            &self.producer,
+            bytes,
+            authority,
+            start,
+            &motion.summary.configuration_sha256,
+        )?);
+        Ok(())
+    }
+
+    pub fn nowcast_summary(&self) -> Option<&nowcast::Summary> {
+        self.nowcast.as_ref().map(|n| &n.summary)
+    }
+    pub fn nowcast_configuration(&self) -> Option<&[u8]> {
+        self.nowcast.as_ref().map(|n| n.original_config())
     }
 
     pub fn summary(&self) -> &Summary {
@@ -154,6 +185,7 @@ impl DevelopmentStationProcessor {
                 .transpose();
             products.extend(self.admit(result)?.into_iter().flatten());
         }
+        self.project_direct_nowcast(&mut products, clock)?;
         Ok(products)
     }
 
@@ -164,6 +196,9 @@ impl DevelopmentStationProcessor {
         self.processor = station_processor()?;
         if let Some(motion) = self.motion.as_mut() {
             motion.invalidate()?;
+        }
+        if let Some(nowcast) = self.nowcast.as_mut() {
+            nowcast.invalidate();
         }
         self.summary.failure = None;
         self.summary.continuity_resets = self.summary.continuity_resets.saturating_add(1);
@@ -177,6 +212,9 @@ impl DevelopmentStationProcessor {
         self.invalidate()?;
         if let Some(motion) = self.motion.as_mut() {
             motion.retire_withdrawn()?;
+        }
+        if let Some(nowcast) = self.nowcast.as_mut() {
+            nowcast.retire_withdrawn()?;
         }
         Ok(())
     }
@@ -250,7 +288,20 @@ impl DevelopmentStationProcessor {
                 .transpose();
             products.extend(self.admit(result)?.into_iter().flatten());
         }
+        self.project_direct_nowcast(&mut products, clock)?;
         Ok(products)
+    }
+
+    fn project_direct_nowcast(
+        &mut self,
+        products: &mut Vec<ProductEnvelope>,
+        clock: &dyn Clock,
+    ) -> Result<(), crate::BackendError> {
+        if let Some(nowcast) = self.nowcast.as_mut() {
+            let result = nowcast.update(products, clock);
+            products.extend(self.admit(result)?);
+        }
+        Ok(())
     }
 }
 

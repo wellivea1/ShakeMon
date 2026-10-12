@@ -70,6 +70,8 @@ pub struct HeldProduct {
     pub drawn: bool,
     /// The console recognized the kind but refused its payload or schema.
     pub decode_failed: bool,
+    /// Local display withholding; never changes the backend's lifecycle/body.
+    pub display_withheld_reason: Option<String>,
 }
 
 impl HeldProduct {
@@ -86,6 +88,7 @@ impl HeldProduct {
             status_reason: envelope.status_reason.clone(),
             drawn,
             decode_failed,
+            display_withheld_reason: None,
         }
     }
 }
@@ -221,6 +224,39 @@ pub struct LifecycleRow {
 }
 
 impl Projected {
+    pub fn from_backend(backend: &crate::client::BackendView, now: std::time::Instant) -> Self {
+        let mut projected = Self::from_envelopes(&backend.products);
+        if backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
+            return projected;
+        }
+        let source_now = backend.latest_publication_monotonic.and_then(|start| {
+            let elapsed = u64::try_from(
+                now.checked_duration_since(backend.publication_received_at)?
+                    .as_nanos(),
+            )
+            .ok()?;
+            start.nanos().checked_add(elapsed)
+        });
+        let mut withheld = std::collections::BTreeSet::new();
+        projected.direct_nowcasts.retain(|product| {
+            let Some(timing) = &product.payload.live_timing else {
+                return true;
+            };
+            let current = backend.connection == crate::client::Connection::Compatible
+                && source_now.is_some_and(|mono| mono < timing.expiry_monotonic.nanos());
+            if !current {
+                withheld.insert(product.product_id.clone());
+            }
+            current
+        });
+        for product in &mut projected.ledger {
+            if withheld.contains(&product.product_id) {
+                product.drawn = false;
+                product.display_withheld_reason = Some("Live field withheld: connection/publication boundary unavailable or display lease elapsed; delivery accuracy unqualified".to_owned());
+            }
+        }
+        projected
+    }
     pub(crate) fn site_policy_previews(&self) -> &[site_policy::PolicyProjection] {
         &self.site_policy
     }
@@ -305,10 +341,14 @@ impl Projected {
                 self.arrival_fields.push(field);
             }
             EnvelopeKind::GroundMotionGrid
-                if envelope.payload_schema_version == eew_products::direct_motion::SCHEMA =>
+                if matches!(
+                    envelope.payload_schema_version.as_str(),
+                    eew_products::direct_motion::SCHEMA | eew_products::direct_motion::LIVE_SCHEMA
+                ) =>
             {
                 let frame = decode!(eew_products::direct_motion::DirectMotionNowcast);
                 if frame.validate().is_err()
+                    || frame.schema_version != envelope.payload_schema_version
                     || frame.product_id != envelope.product_id.as_str()
                     || frame.revision != envelope.revision.get()
                     || frame.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
@@ -519,6 +559,7 @@ impl Projected {
                     envelope.payload_schema_version.as_str(),
                     eew_backend::live_station::view::SCHEMA
                         | eew_backend::live_station::view::MOTION_SCHEMA
+                        | eew_backend::live_station::view::NOWCAST_SCHEMA
                 ) =>
             {
                 let health = decode!(eew_backend::live_station::view::Health);
@@ -1750,6 +1791,7 @@ pub(crate) fn development_station_health_for_tests() -> eew_protocol::ProductEnv
             .summary()
             .clone(),
         motion: None,
+        nowcast: None,
         channels: Vec::new(),
         configured_sources: vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
         receipt_stale_after_nanos: 5_000_000_000,
@@ -2587,6 +2629,7 @@ mod tests {
             expiry_unix_nanos: now + 10_000_000_000,
         }];
         let frame = DirectMotionNowcast {
+            live_timing: None,
             schema_version: direct_motion::SCHEMA.to_owned(),
             product_id: "direct.site-reference".to_owned(),
             revision: 1,
@@ -3332,6 +3375,7 @@ mod tests {
             expiry_unix_nanos: now + 10_000_000_000,
         }];
         let frame = DirectMotionNowcast {
+            live_timing: None,
             schema_version: direct_motion::SCHEMA.to_owned(),
             product_id: "direct.fixture".to_owned(),
             revision: 1,
@@ -3497,6 +3541,68 @@ mod tests {
                 "{pointer}"
             );
         }
+        let mut live_frame = frame.clone();
+        live_frame.schema_version = direct_motion::LIVE_SCHEMA.to_owned();
+        live_frame.live_timing = Some(direct_motion::LiveTiming {
+            evaluation_utc: UtcTimestamp::from_unix_nanos(now).unwrap(),
+            evaluation_monotonic: eew_domain::MonotonicTimestamp::from_nanos(10),
+            completed_utc: UtcTimestamp::from_unix_nanos(now).unwrap(),
+            completed_monotonic: eew_domain::MonotonicTimestamp::from_nanos(10),
+            expiry_monotonic: eew_domain::MonotonicTimestamp::from_nanos(10_000_000_010),
+            clock_basis: direct_motion::LIVE_CLOCK_BASIS.to_owned(),
+            data_age_qualified: false,
+        });
+        live_frame.validate().unwrap();
+        let mut live_item = item.clone();
+        live_item.payload_schema_version = direct_motion::LIVE_SCHEMA.to_owned();
+        live_item.payload = serde_json::to_value(&live_frame).unwrap();
+        let received = std::time::Instant::now();
+        let mut backend = crate::client::BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: crate::client::Connection::Compatible,
+            products: vec![live_item.clone()],
+            latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(10)),
+            publication_received_at: received,
+            ..Default::default()
+        };
+        let visible = Projected::from_backend(&backend, received);
+        assert_eq!(visible.direct_nowcasts().len(), 1);
+        let live_camera = crate::scene::fitted_camera(&visible, viewport, 1.0)
+            .unwrap()
+            .unwrap();
+        let live_scene =
+            crate::scene::build(&visible, Some(&live_camera), viewport, 1_000_000.0, options);
+        assert!(
+            live_scene
+                .commands()
+                .iter()
+                .any(|c| matches!(c, Command::FilledRect { .. })),
+            "a live field does not use the replay presentation clock"
+        );
+        for elapsed in [10, 11] {
+            let hidden = Projected::from_backend(
+                &backend,
+                received + std::time::Duration::from_secs(elapsed),
+            );
+            assert!(hidden.direct_nowcasts().is_empty());
+            assert!(!hidden.ledger[0].drawn);
+            assert!(hidden.ledger[0].display_withheld_reason.is_some());
+            assert_eq!(backend.products, vec![live_item.clone()]);
+        }
+        backend.latest_publication_monotonic = None;
+        assert!(
+            Projected::from_backend(&backend, received)
+                .direct_nowcasts()
+                .is_empty()
+        );
+        backend.latest_publication_monotonic = Some(eew_domain::MonotonicTimestamp::from_nanos(10));
+        backend.connection = crate::client::Connection::Disconnected { since: received };
+        assert!(
+            Projected::from_backend(&backend, received)
+                .direct_nowcasts()
+                .is_empty()
+        );
+        assert_eq!(backend.products, vec![live_item]);
         item.lifecycle = Lifecycle::Expired;
         item.status_reason = Some("expired".to_owned());
         assert!(

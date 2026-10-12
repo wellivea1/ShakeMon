@@ -692,6 +692,7 @@ pub(crate) mod tests {
             expiry_unix_nanos: instant(10_000_000_000).unix_nanos(),
         }];
         let frame = DirectMotionNowcast {
+            live_timing: None,
             schema_version: direct_motion::SCHEMA.to_owned(),
             product_id: "direct.authored".to_owned(),
             revision: 1,

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 pub const MAX_PRODUCTS: usize = 512;
 pub const MAX_PRODUCT_BYTES: usize = 15_728_640;
 const MAX_GROUPS: usize = 64;
-const LEASE_NANOS: u64 = 30_000_000_000;
+pub(super) const LEASE_NANOS: u64 = 30_000_000_000;
 const QUALIFICATION: &str = "experimental live development causal finite-window 0.5–20 Hz station PGA/PGV; native and fixed-FIR converted values distinguished; actual frame completion and monotonic lease boundaries, host UTC and source-clock accuracy unqualified; calibrated uncertainty and broadband/strong-motion qualification unknown; no intensity, interpolation, warning or qualified latency claim";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -45,6 +45,9 @@ pub(super) struct Publisher {
 }
 
 impl Publisher {
+    pub fn authority(&self) -> (ContentHash, UtcTimestamp) {
+        (self.namespace, self.start)
+    }
     pub fn new(
         producer: &ProducerIdentity,
         pipeline: &str,
@@ -298,8 +301,10 @@ pub fn withdrawals(
     }
     let mut changes = Vec::new();
     for product in latest.into_values().filter(|p| {
-        p.product_kind == eew_protocol::ProductKind::StationGroundMotion
-            && p.payload_schema_version == eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
+        ((p.product_kind == eew_protocol::ProductKind::StationGroundMotion
+            && p.payload_schema_version == eew_products::ground_motion_v2::STATION_MOTION_SCHEMA)
+            || (p.product_kind == eew_protocol::ProductKind::GroundMotionGrid
+                && p.payload_schema_version == eew_products::direct_motion::LIVE_SCHEMA))
             && p.lifecycle == Lifecycle::Active
     }) {
         let mut withdrawn = product.clone();

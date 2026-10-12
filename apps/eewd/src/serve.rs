@@ -67,11 +67,21 @@ pub async fn run(
     development_replay_checkpoint: Option<PathBuf>,
     development_live_shadow: Option<eew_core::ValidatedConfig>,
     development_station_motion: bool,
+    development_direct_nowcast: Option<PathBuf>,
 ) -> Result<()> {
     anyhow::ensure!(
         !development_station_motion || development_live_shadow.is_some(),
         "development station motion requires the explicit live station owner"
     );
+    anyhow::ensure!(
+        development_direct_nowcast.is_none()
+            || (development_station_motion && development_live_shadow.is_some()),
+        "direct nowcast requires the explicit independent live station motion owner"
+    );
+    let nowcast_bytes = development_direct_nowcast
+        .as_deref()
+        .map(load_live_nowcast_config)
+        .transpose()?;
     anyhow::ensure!(
         development_live_shadow.is_none()
             || (lifecycle_root.is_none()
@@ -222,6 +232,9 @@ pub async fn run(
         if development_station_motion {
             station.enable_motion(&runtime_identity("live-motion"))?;
         }
+        if let Some(bytes) = &nowcast_bytes {
+            station.enable_direct_nowcast(bytes)?;
+        }
         let receiver = station.connect_live_view(
             eew_backend::live_station::view::InputMode::DevelopmentProvider,
             profile.registry().required_sources().to_vec(),
@@ -337,6 +350,19 @@ async fn serve_clients(
             Err(error) => tracing::warn!(%error, "a client was refused"),
         }
     }
+}
+
+fn load_live_nowcast_config(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).context("open direct nowcast configuration")?;
+    let mut bytes = Vec::new();
+    file.take(eew_backend::live_station::nowcast::MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= eew_backend::live_station::nowcast::MAX_CONFIG_BYTES,
+        "direct nowcast configuration exceeds byte capacity"
+    );
+    Ok(bytes)
 }
 
 fn load_development_signer(
