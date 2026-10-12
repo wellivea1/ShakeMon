@@ -13,13 +13,10 @@ use crate::{
     theme::{self, Tone, chip, field, field_coloured, note, paint, rule, section, swatch},
 };
 use eew_backend::{ClockQuality, LatencyBasis, LinkState, SourceKind};
-use eew_products::{
-    grid::Grid,
-    ground_motion::{CellQuality, GroundMotionGrid, ProductKind},
-};
+use eew_products::ground_motion::{CellQuality, GroundMotionGrid, ProductKind};
 use eew_viz::{
     camera::DisplayTransform,
-    chrome::{SCALE_TICK_PX, ScaleBar, graticule_lines},
+    chrome::{SCALE_TICK_PX, ScaleBar, bounds_graticule_lines},
     color::Rgb,
     format,
     inspect::{CellValue, Inspection, ProductRow, StationRow, compass},
@@ -2137,15 +2134,15 @@ pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
 pub fn graticule_labels(
     painter: &egui::Painter,
     projection: &DisplayTransform,
-    grid: &Grid,
     viewport: egui::Rect,
     reserved_right: f32,
 ) {
-    let (parallels, meridians) = graticule_lines(grid);
+    let bounds = projection.geographic_bounds();
+    let (parallels, meridians) = bounds_graticule_lines(bounds);
     let font = FontId::new(10.0, FontFamily::Monospace);
 
     for latitude in parallels {
-        let point = projection.project(latitude, grid.min_longitude_deg());
+        let point = projection.project(latitude, bounds.west_deg());
         if point.y < viewport.top() + 8.0 || point.y > viewport.bottom() - 8.0 {
             continue;
         }
@@ -2158,7 +2155,7 @@ pub fn graticule_labels(
         );
     }
     for longitude in meridians {
-        let point = projection.project(grid.min_latitude_deg(), longitude);
+        let point = projection.project(bounds.south_deg(), longitude);
         // Skipped rather than drawn behind the chip: a label half-covered by an
         // opaque panel reads as clutter, and the graticule line itself still
         // shows where the meridian runs.

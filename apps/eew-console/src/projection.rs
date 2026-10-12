@@ -4204,6 +4204,205 @@ mod tests {
     }
 
     #[test]
+    fn motion_only_map_uses_original_points_and_camera_controls_without_a_field_grid() {
+        use eew_viz::{
+            camera::FollowMode, keymap::Action, layers::LayerSet, layout::Rect, ramp::Measure,
+            raster::Command,
+        };
+        let mut item = motion_fixture();
+        let location = eew_products::geometry::GeoPoint::new(35.0, -118.0, 0.0).unwrap();
+        item.payload["location"] = serde_json::to_value(location).unwrap();
+        let view = Projected::from_envelopes(std::slice::from_ref(&item));
+        assert!(
+            view.grid().is_none() && view.motions().is_empty() && view.arrival_fields().is_empty()
+        );
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut camera = crate::scene::fitted_camera(&view, viewport, 1.0)
+            .unwrap()
+            .unwrap();
+        let bounds = crate::scene::map_bounds(&view).unwrap().unwrap();
+        let transform = crate::scene::map_projection(&view, Some(&camera)).unwrap();
+        let point = transform.project_point(&location);
+        assert_eq!(
+            crate::scene::motion_at(&view, Some(&camera), point),
+            Some(item.product_id.clone())
+        );
+        assert!(
+            crate::scene::inspect(
+                &view,
+                Some(&camera),
+                None,
+                &crate::scene::Focus {
+                    point,
+                    hold: eew_viz::inspect::Hold::Pinned
+                },
+                Measure::Pga
+            )
+            .is_none()
+        );
+        let layers = LayerSet::default();
+        let rendered = crate::scene::build_layers(
+            &view,
+            Some(&camera),
+            viewport,
+            None,
+            crate::scene::SceneOptions {
+                measure: Measure::Pga,
+                layers: &layers,
+                pinned: None,
+                selected_site_id: None,
+                selected_motion_id: Some(item.product_id.as_str()),
+            },
+        );
+        assert!(
+            !rendered.surface().commands().is_empty(),
+            "graticule without an invented grid"
+        );
+        assert!(
+            rendered
+                .surface()
+                .commands()
+                .iter()
+                .all(|c| matches!(c, Command::Polyline { .. }))
+        );
+        assert!(
+            rendered
+                .marks()
+                .commands()
+                .iter()
+                .any(|c| matches!(c, Command::Disc { centre, .. } if *centre == point))
+        );
+        assert!(
+            rendered
+                .marks()
+                .commands()
+                .iter()
+                .any(|c| matches!(c, Command::Polyline { .. })),
+            "scale bar"
+        );
+        let text = crate::scene::camera_status_text_with_context(&view, Some(&camera), None, false);
+        assert!(
+            text.contains("padded original motion positions; no field or spatial support inferred")
+        );
+        assert!(text.contains("no basemap"));
+        let mut controller = crate::map_interaction::Controller::default();
+        for action in [Action::MapPanWest, Action::MapZoomIn] {
+            controller
+                .apply(
+                    &mut camera,
+                    bounds,
+                    crate::map_interaction::command_for_action(action, viewport).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(camera.follow_mode(), FollowMode::None);
+        }
+        let moved = crate::scene::map_projection(&view, Some(&camera))
+            .unwrap()
+            .project_point(&location);
+        assert_ne!(point, moved);
+        assert_eq!(
+            crate::scene::motion_at(&view, Some(&camera), moved),
+            Some(item.product_id.clone())
+        );
+        controller
+            .apply(
+                &mut camera,
+                bounds,
+                crate::map_interaction::MapCommand::FitAll,
+            )
+            .unwrap();
+        assert_eq!(camera.follow_mode(), FollowMode::AllProducts);
+        assert_eq!(camera.fitted_bounds(), bounds);
+        assert_eq!(
+            crate::scene::map_projection(&view, Some(&camera))
+                .unwrap()
+                .project_point(&location),
+            point
+        );
+        assert_eq!(view.station_motion()[0].payload.location, Some(location));
+        assert!(
+            view.grid().is_none(),
+            "display geometry never becomes a scientific grid"
+        );
+        assert_eq!(view.station_motion()[0].payload.pga.sigma_ln, None);
+    }
+
+    #[test]
+    fn motion_only_extents_refuse_unsupported_geography_and_disappear_at_original_lease() {
+        use eew_viz::{camera::CameraError, layout::Rect};
+        let positioned = |latitude, longitude| {
+            let mut item = live_motion_fixture();
+            item.payload["location"] = serde_json::to_value(
+                eew_products::geometry::GeoPoint::new(latitude, longitude, 0.0).unwrap(),
+            )
+            .unwrap();
+            item
+        };
+        let at_edge = positioned(85.0, 180.0);
+        let view = Projected::from_envelopes(std::slice::from_ref(&at_edge));
+        let bounds = crate::scene::map_bounds(&view).unwrap().unwrap();
+        assert_eq!(bounds.north_deg(), 85.0);
+        assert_eq!(bounds.east_deg(), 180.0);
+        assert!(bounds.south_deg() < 85.0 && bounds.west_deg() < 180.0);
+        let unsupported = Projected::from_envelopes(&[positioned(86.0, 0.0)]);
+        assert_eq!(
+            crate::scene::map_bounds(&unsupported),
+            Err(CameraError::HighLatitudeUnsupported)
+        );
+        assert_eq!(
+            unsupported.station_motion().len(),
+            1,
+            "still inspectable as an original window"
+        );
+        let mut second = positioned(35.0, -179.0);
+        second.product_id = id("motion.2");
+        second.payload["observation_id"] = serde_json::json!(second.product_id.as_str());
+        let wide = Projected::from_envelopes(&[positioned(35.0, 179.0), second.clone()]);
+        assert_eq!(
+            crate::scene::map_bounds(&wide),
+            Err(CameraError::AntimeridianUnsupported)
+        );
+        second.payload["location"] =
+            serde_json::to_value(eew_products::geometry::GeoPoint::new(35.0, -117.0, 0.0).unwrap())
+                .unwrap();
+        let item = positioned(35.0, -118.0);
+        let collinear = Projected::from_envelopes(&[item.clone(), second]);
+        let bounds = crate::scene::map_bounds(&collinear).unwrap().unwrap();
+        assert!(bounds.south_deg() < 35.0 && bounds.north_deg() > 35.0);
+        assert!(bounds.west_deg() < -118.0 && bounds.east_deg() > -117.0);
+        // An existing field retains its exact original extent and cell reader.
+        let mut native = super::bundled_envelopes_for_tests(eew_backend::DURATION_NS);
+        let original = Projected::from_envelopes(&native);
+        native.push(at_edge);
+        let with_point = Projected::from_envelopes(&native);
+        assert_eq!(
+            crate::scene::map_bounds(&with_point).unwrap().unwrap(),
+            eew_viz::camera::GeographicBounds::from_grid(original.grid().unwrap()).unwrap()
+        );
+        let received = std::time::Instant::now();
+        let backend = crate::client::BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: crate::client::Connection::Compatible,
+            products: vec![item.clone()],
+            latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(
+                1_000_000_000,
+            )),
+            publication_received_at: received,
+            ..Default::default()
+        };
+        let current = Projected::from_backend(&backend, received);
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = crate::scene::fitted_camera(&current, viewport, 1.0).unwrap();
+        assert!(camera.is_some());
+        let expired =
+            Projected::from_backend(&backend, received + std::time::Duration::from_secs(30));
+        assert!(crate::scene::map_bounds(&expired).unwrap().is_none());
+        assert!(crate::scene::map_projection(&expired, camera.as_ref()).is_none());
+        assert_eq!(backend.products, vec![item]);
+        assert_eq!(expired.display_withheld_count(), 1);
+    }
+
+    #[test]
     fn motion_v2_keeps_observed_zero_unknown_uncertainty_and_refuses_invalid_or_unknown_payloads() {
         let item = motion_fixture();
         let view = Projected::from_envelopes(std::slice::from_ref(&item));

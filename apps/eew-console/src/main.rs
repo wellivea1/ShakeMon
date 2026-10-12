@@ -894,31 +894,29 @@ impl Console {
     /// changes. Reusing the same state avoids resetting later follow/interaction
     /// fields on every reactive frame.
     fn ensure_map_camera(&mut self, viewport: VizRect, dpi_scale: f32) {
-        let Some(grid) = self.projected.grid() else {
-            self.map_camera = None;
-            self.map_camera_error = None;
-            return;
+        let bounds = match scene::map_bounds(&self.projected) {
+            Ok(Some(bounds)) => bounds,
+            other => {
+                self.map_camera = None;
+                self.map_camera_error = other.err();
+                return;
+            }
         };
         let result = match self.map_camera {
-            None => MapCameraState::fit_grid(grid, viewport, dpi_scale),
+            None => MapCameraState::fit_bounds(bounds, viewport, dpi_scale),
             Some(camera) => {
-                let target_matches = camera.fitted_target_matches_grid(grid);
-                match target_matches {
-                    Err(error) => Err(error),
-                    Ok(target_matches)
-                        if camera.follow_mode() == FollowMode::AllProducts
-                            && (!target_matches
-                                || !camera.viewport_matches(viewport, dpi_scale)) =>
-                    {
-                        camera.refitted_preserving_follow_state(grid, viewport, dpi_scale)
-                    }
-                    Ok(_) if !camera.viewport_matches(viewport, dpi_scale) => {
-                        camera.resized_preserving_target(viewport, dpi_scale)
-                    }
-                    Ok(_) => Ok(camera),
+                let target_matches = camera.fitted_bounds() == bounds;
+                if camera.follow_mode() == FollowMode::AllProducts
+                    && (!target_matches || !camera.viewport_matches(viewport, dpi_scale))
+                {
+                    camera.refitted_bounds_preserving_follow_state(bounds, viewport, dpi_scale)
+                } else if !camera.viewport_matches(viewport, dpi_scale) {
+                    camera.resized_preserving_target(viewport, dpi_scale)
+                } else {
+                    Ok(camera)
                 }
                 .and_then(|candidate| {
-                    candidate.display_transform(grid)?;
+                    candidate.display_transform_for_bounds(bounds)?;
                     Ok(candidate)
                 })
             }
@@ -945,10 +943,11 @@ impl Console {
                 &mut self.map_camera,
                 &mut self.map_interactions,
             );
-            projected
-                .grid()
+            scene::map_bounds(projected)
+                .ok()
+                .flatten()
                 .zip(camera.as_mut())
-                .map(|(grid, camera)| interactions.apply(camera, grid, command))
+                .map(|(bounds, camera)| interactions.apply(camera, bounds, command))
         };
         if result.is_some_and(|result| result.is_ok()) {
             self.sync_pinned_to_camera();
@@ -1337,7 +1336,7 @@ impl eframe::App for Console {
                 .backend
                 .position_s()
                 .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s()))
-            && self.projected.grid().is_some()
+            && scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
             && self.map_context.ready().is_some();
         if let Some(report) = self.frame_report.as_mut() {
             if !live_report && report.take_representative_seek(report_session_ready) {
@@ -2378,7 +2377,7 @@ impl Console {
         // they mean opposite things: one is a backend that has published no
         // geography yet, the other is a map drawn over a region where nothing
         // is happening. The map says which.
-        if self.projected.grid().is_none() || self.map_camera_error.is_some() {
+        if self.map_camera.is_none() || self.map_camera_error.is_some() {
             ui.painter().text(
                 available.center(),
                 egui::Align2::CENTER_CENTER,
@@ -2387,7 +2386,7 @@ impl Console {
                         client::Connection::Compatible
                             if !self.projected.station_motion().is_empty() =>
                         {
-                            "No field extent for this map. Inspect motion observations in Stations."
+                            "No admitted motion positions for this map. Inspect observations in Stations."
                                 .to_owned()
                         }
                         client::Connection::Compatible => {
@@ -2414,7 +2413,6 @@ impl Console {
         if self.layers.is_on(Layer::Graticule)
             && let Some(projection) =
                 scene::map_projection(&self.projected, self.map_camera.as_ref())
-            && let Some(grid) = self.projected.grid()
         {
             let painter = ui.painter_at(available);
             // Labels sit against the fitted content, not the panel edge. The
@@ -2425,13 +2423,7 @@ impl Console {
                 egui::pos2(content.x, content.y),
                 egui::vec2(content.width, content.height),
             );
-            panels::graticule_labels(
-                &painter,
-                &projection,
-                grid,
-                data_rect,
-                IDENTITY_CHIP_RESERVE,
-            );
+            panels::graticule_labels(&painter, &projection, data_rect, IDENTITY_CHIP_RESERVE);
             if let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
                 panels::scale_label(&painter, &bar);
             }

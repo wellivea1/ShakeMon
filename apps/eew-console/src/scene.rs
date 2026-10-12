@@ -10,8 +10,11 @@
 
 use eew_products::arrival::Phase;
 use eew_viz::{
-    camera::{CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, MapCameraState},
-    chrome::{ScaleBar, push_graticule, push_scale_bar},
+    camera::{
+        CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, GeographicBounds,
+        MapCameraState, REGIONAL_LATITUDE_LIMIT_DEG,
+    },
+    chrome::{ScaleBar, push_bounds_graticule, push_scale_bar},
     contours::{push_arrival_band, push_arrival_front},
     fields::{
         FieldOptions, push_direct_motion_nowcast, push_ground_motion_grid, push_source_prediction,
@@ -107,10 +110,53 @@ pub fn fitted_camera(
     viewport: Rect,
     dpi_scale: f32,
 ) -> Result<Option<MapCameraState>, CameraError> {
-    projected
-        .grid()
-        .map(|grid| MapCameraState::fit_grid(grid, viewport, dpi_scale))
+    map_bounds(projected)?
+        .map(|bounds| MapCameraState::fit_bounds(bounds, viewport, dpi_scale))
         .transpose()
+}
+
+/// The existing native field extent, or a padded presentation extent of
+/// original motion positions. Padding is only camera whitespace, never a
+/// product grid, support radius or measured position uncertainty.
+pub(crate) fn map_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, CameraError> {
+    if let Some(grid) = projected.grid() {
+        return GeographicBounds::from_grid(grid).map(Some);
+    }
+    let mut locations = projected
+        .station_motion()
+        .iter()
+        .filter_map(|p| p.payload.location);
+    let Some(first) = locations.next() else {
+        return Ok(None);
+    };
+    let (mut south, mut north) = (first.latitude_deg(), first.latitude_deg());
+    let (mut west, mut east) = (first.longitude_deg(), first.longitude_deg());
+    for point in locations {
+        south = south.min(point.latitude_deg());
+        north = north.max(point.latitude_deg());
+        west = west.min(point.longitude_deg());
+        east = east.max(point.longitude_deg());
+    }
+    if south < -REGIONAL_LATITUDE_LIMIT_DEG || north > REGIONAL_LATITUDE_LIMIT_DEG {
+        return Err(CameraError::HighLatitudeUnsupported);
+    }
+    let longitude_span = east - west;
+    if longitude_span > 180.0 {
+        return Err(CameraError::AntimeridianUnsupported);
+    }
+    // A single point or collinear group still needs a non-degenerate camera.
+    // Respect the existing regional/domain limits without moving any point.
+    let latitude_padding = ((north - south) * 0.05).max(0.05);
+    let longitude_padding = (longitude_span * 0.05)
+        .max(0.05)
+        .min((180.0 - longitude_span) / 2.0);
+    GeographicBounds::new(
+        (south - latitude_padding).max(-REGIONAL_LATITUDE_LIMIT_DEG),
+        (north + latitude_padding).min(REGIONAL_LATITUDE_LIMIT_DEG),
+        (west - longitude_padding).max(-180.0),
+        (east + longitude_padding).min(180.0),
+    )
+    .map(Some)
 }
 
 /// Display transform for the retained client-local camera.
@@ -119,10 +165,11 @@ pub fn map_projection(
     projected: &Projected,
     camera: Option<&MapCameraState>,
 ) -> Option<DisplayTransform> {
-    projected
-        .grid()
+    map_bounds(projected)
+        .ok()
+        .flatten()
         .zip(camera)
-        .and_then(|(grid, camera)| camera.display_transform(grid).ok())
+        .and_then(|(bounds, camera)| camera.display_transform_for_bounds(bounds).ok())
 }
 
 /// Textual equivalent of the client-local camera state.
@@ -141,7 +188,7 @@ pub fn camera_status_text_with_context(
     if let Some(error) = error {
         return format!("Scientific map unavailable. {error}. No basemap was requested.");
     }
-    if projected.grid().is_none() {
+    if map_bounds(projected).is_ok_and(|bounds| bounds.is_none()) {
         return "Scientific map. No geographic product has been published; no basemap was requested."
             .to_owned();
     }
@@ -168,8 +215,13 @@ pub fn camera_status_text_with_context(
         || "no manual camera interaction".to_owned(),
         |sequence| format!("last camera interaction sequence {}", sequence.get()),
     );
+    let basis = if projected.grid().is_some() {
+        "original field extent"
+    } else {
+        "padded original motion positions; no field or spatial support inferred"
+    };
     format!(
-        "Scientific map. {profile} display; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; {:.2} times fitted zoom; DPI scale {:.2}; {follow}; {interaction}; {context}; camera state is presentation only.",
+        "Scientific map. {profile} display; {basis}; center latitude {:.4} degrees, longitude {:.4} degrees; {:.4} kilometres per logical pixel; {:.2} times fitted zoom; DPI scale {:.2}; {follow}; {interaction}; {context}; camera state is presentation only.",
         camera.center_latitude_deg(),
         camera.center_longitude_deg(),
         camera.kilometres_per_logical_pixel(),
@@ -382,12 +434,7 @@ pub fn build_layers(
         pixels(viewport.height),
         neutral::CANVAS,
     );
-    // Nothing geographic has arrived. An empty canvas is the honest answer:
-    // the console has been told nothing, and drawing a placeholder map would
-    // be showing an extent nobody published.
-    let Some(grid) = projected.grid() else {
-        return ScientificLayers { surface, marks };
-    };
+    // Only original published geography can establish a presentation extent.
     let Some(projection) = map_projection(projected, camera) else {
         return ScientificLayers { surface, marks };
     };
@@ -397,7 +444,7 @@ pub fn build_layers(
     // station geometry. Labels and the scale bar remain map chrome above the
     // scientific layers.
     if options.layers.is_on(Layer::Graticule) {
-        push_graticule(&mut surface, &projection, grid);
+        push_bounds_graticule(&mut surface, &projection, projection.geographic_bounds());
     }
     if options.layers.is_on(Layer::Field) {
         let fields = FieldOptions {
@@ -500,7 +547,9 @@ pub fn build_layers(
     // The pin is drawn last and unconditionally: it marks what the reader
     // chose, and hiding it behind a layer toggle would let the inspector report
     // a cell with nothing on the map pointing at it.
-    if let Some((row, column)) = options.pinned {
+    if let Some((row, column)) = options.pinned
+        && let Some(grid) = projected.grid()
+    {
         push_pin(&mut marks, &projection, grid, row, column);
     }
     if options.layers.is_on(Layer::Graticule) {

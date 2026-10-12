@@ -452,7 +452,22 @@ impl MapCameraState {
         viewport: Rect,
         dpi_scale: f32,
     ) -> Result<Self, CameraError> {
-        let mut fitted = Self::fit_grid(grid, viewport, dpi_scale)?;
+        self.refitted_bounds_preserving_follow_state(
+            GeographicBounds::from_grid(grid)?,
+            viewport,
+            dpi_scale,
+        )
+    }
+
+    /// Refits a presentation extent while retaining follow/interaction state.
+    /// A point-only view does not need to manufacture a scientific grid.
+    pub fn refitted_bounds_preserving_follow_state(
+        self,
+        bounds: GeographicBounds,
+        viewport: Rect,
+        dpi_scale: f32,
+    ) -> Result<Self, CameraError> {
+        let mut fitted = Self::fit_bounds(bounds, viewport, dpi_scale)?;
         fitted.follow_mode = self.follow_mode;
         fitted.last_user_interaction = self.last_user_interaction;
         Ok(fitted)
@@ -583,7 +598,24 @@ impl MapCameraState {
         sequence: UserInteractionSequence,
     ) -> Result<CameraInteractionOutcome, CameraError> {
         self.validate_user_interaction(sequence)?;
-        let mut candidate = Self::fit_grid(grid, viewport, dpi_scale)?;
+        self.fit_bounds_from_user(
+            GeographicBounds::from_grid(grid)?,
+            viewport,
+            dpi_scale,
+            sequence,
+        )
+    }
+
+    /// Fits a validated presentation extent and resumes all-products follow.
+    pub fn fit_bounds_from_user(
+        &mut self,
+        bounds: GeographicBounds,
+        viewport: Rect,
+        dpi_scale: f32,
+        sequence: UserInteractionSequence,
+    ) -> Result<CameraInteractionOutcome, CameraError> {
+        self.validate_user_interaction(sequence)?;
+        let mut candidate = Self::fit_bounds(bounds, viewport, dpi_scale)?;
         candidate.last_user_interaction = Some(sequence);
         candidate.follow_mode = FollowMode::AllProducts;
         let geometry_changed = !candidate.same_display_geometry(*self);
@@ -612,7 +644,15 @@ impl MapCameraState {
 
     /// Creates the renderer-independent transform for one accepted grid.
     pub fn display_transform(self, grid: &Grid) -> Result<DisplayTransform, CameraError> {
-        DisplayTransform::from_camera(grid, self)
+        self.display_transform_for_bounds(GeographicBounds::from_grid(grid)?)
+    }
+
+    /// Creates a transform for validated presentation bounds without a grid.
+    pub fn display_transform_for_bounds(
+        self,
+        bounds: GeographicBounds,
+    ) -> Result<DisplayTransform, CameraError> {
+        DisplayTransform::from_camera(bounds, self)
     }
 
     fn validate_user_interaction(
@@ -673,8 +713,7 @@ impl DisplayTransform {
         MapCameraState::fit_grid(grid, viewport, dpi_scale)?.display_transform(grid)
     }
 
-    fn from_camera(grid: &Grid, camera: MapCameraState) -> Result<Self, CameraError> {
-        let bounds = GeographicBounds::from_grid(grid)?;
+    fn from_camera(bounds: GeographicBounds, camera: MapCameraState) -> Result<Self, CameraError> {
         let width = narrow(
             (bounds.east_deg - bounds.west_deg) * camera.kilometres_per_longitude_degree
                 / camera.kilometres_per_logical_pixel,

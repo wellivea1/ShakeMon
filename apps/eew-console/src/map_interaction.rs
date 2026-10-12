@@ -5,9 +5,11 @@
 //! operations. It owns no backend request, product mutation, file/network I/O,
 //! clock, or scientific value.
 
-use eew_products::grid::Grid;
 use eew_viz::{
-    camera::{CameraError, CameraInteractionOutcome, MapCameraState, UserInteractionSequence},
+    camera::{
+        CameraError, CameraInteractionOutcome, GeographicBounds, MapCameraState,
+        UserInteractionSequence,
+    },
     keymap::Action,
     layout::Rect,
     raster::Point,
@@ -79,7 +81,7 @@ impl Controller {
     pub fn apply(
         &mut self,
         camera: &mut MapCameraState,
-        grid: &Grid,
+        bounds: GeographicBounds,
         command: MapCommand,
     ) -> Result<CameraInteractionOutcome, CameraError> {
         if command.is_noop() {
@@ -106,7 +108,7 @@ impl Controller {
                     outcome
                 }),
             MapCommand::FitAll => {
-                camera.fit_grid_from_user(grid, camera.viewport(), camera.dpi_scale(), sequence)
+                camera.fit_bounds_from_user(bounds, camera.viewport(), camera.dpi_scale(), sequence)
             }
         };
         match result {
@@ -196,6 +198,7 @@ pub fn command_for_wheel(delta_y: f32, anchor: Point) -> Option<MapCommand> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eew_products::grid::Grid;
     use eew_viz::camera::FollowMode;
 
     fn grid() -> Grid {
@@ -230,7 +233,7 @@ mod tests {
         controller
             .apply(
                 &mut camera,
-                &grid,
+                GeographicBounds::from_grid(&grid).unwrap(),
                 command_for_action(Action::MapPanWest, viewport()).expect("pan"),
             )
             .expect("pan accepted");
@@ -243,7 +246,7 @@ mod tests {
         controller
             .apply(
                 &mut camera,
-                &grid,
+                GeographicBounds::from_grid(&grid).unwrap(),
                 command_for_action(Action::MapZoomIn, viewport()).expect("zoom"),
             )
             .expect("zoom accepted");
@@ -253,7 +256,11 @@ mod tests {
         );
 
         controller
-            .apply(&mut camera, &grid, MapCommand::FitAll)
+            .apply(
+                &mut camera,
+                GeographicBounds::from_grid(&grid).unwrap(),
+                MapCommand::FitAll,
+            )
             .expect("fit accepted");
         assert_eq!(camera.follow_mode(), FollowMode::AllProducts);
         assert_eq!(
@@ -292,7 +299,7 @@ mod tests {
         assert_eq!(
             controller.apply(
                 &mut camera,
-                &grid,
+                GeographicBounds::from_grid(&grid).unwrap(),
                 MapCommand::Zoom {
                     factor: 0.0,
                     anchor: Point::new(0.0, 0.0),
@@ -308,7 +315,11 @@ mod tests {
         );
 
         controller
-            .apply(&mut camera, &grid, MapCommand::FitAll)
+            .apply(
+                &mut camera,
+                GeographicBounds::from_grid(&grid).unwrap(),
+                MapCommand::FitAll,
+            )
             .expect("the first sequence remains available");
         assert_eq!(
             camera.last_user_interaction().map(|value| value.get()),
