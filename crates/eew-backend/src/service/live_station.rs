@@ -32,6 +32,57 @@ pub(super) fn replay_command(kind: CommandType) -> bool {
 }
 
 impl BackendService {
+    pub(super) fn live_native_rebuild(
+        &self,
+    ) -> Result<Option<Vec<(Operation, eew_protocol::ProductEnvelope)>>, BackendError> {
+        let Some(source) = self.live_station.as_ref() else {
+            return Ok(None);
+        };
+        let observed = self.publication_clock.now()?;
+        let feed = feed(
+            &source.latest.health,
+            observed.monotonic,
+            source.receiver.has_changed().is_err(),
+        );
+        native_batch(
+            &self.producer,
+            &source.latest,
+            observed,
+            Revision::FIRST,
+            Revision::FIRST,
+            &feed,
+            0,
+        )
+        .map(Some)
+    }
+
+    pub(super) fn finish_live_rebuild(&mut self) -> Result<(), BackendError> {
+        if let Some(source) = self.live_station.as_mut() {
+            let feed = self
+                .store
+                .get(&self.feed.product_id)
+                .ok_or_else(|| invalid("rebuilt live feed absent"))?
+                .clone();
+            let state: crate::FeedHealth = serde_json::from_value(feed.payload.clone())
+                .map_err(|e| invalid(&e.to_string()))?;
+            self.feed_revision = feed.revision;
+            self.feed = feed;
+            source.accepted_version = Some(source.latest.version);
+            source.health_revision = Revision::FIRST;
+            source.last_feed = Some(state);
+        }
+        Ok(())
+    }
+    pub(super) fn live_site_reference_available(&self, view: &View) -> bool {
+        view.health.transport_link == crate::LinkState::Connected
+            && !view.health.finished
+            && view.health.failure_category.is_none()
+            && view.health.processing.failure.is_none()
+            && self
+                .live_station
+                .as_ref()
+                .is_none_or(|s| s.receiver.has_changed().is_ok())
+    }
     /// Attach the concrete, bounded station consumer. The application validates
     /// provider execution separately; this method grants no network authority.
     pub fn attach_development_live_station(
@@ -86,6 +137,18 @@ impl BackendService {
         )?);
         for (operation, envelope) in &initial {
             store.apply(*operation, envelope.clone())?;
+        }
+        let site_budget =
+            usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX) / 4;
+        for product in self.nominal_site_arrivals_from(
+            &store,
+            Some(&latest),
+            feed.link_state == crate::LinkState::Connected,
+            site_budget,
+            (self.limits.maximum_snapshot_products as usize).saturating_sub(store.products().len()),
+        )? {
+            store.apply(Operation::Upsert, product.clone())?;
+            initial.push((Operation::Upsert, product));
         }
         bounds(&store, &initial, self.limits)?;
         let feed_envelope = initial[1].1.clone();
@@ -198,6 +261,7 @@ impl BackendService {
         );
         if source.accepted_version == Some(latest.version)
             && source.last_feed.as_ref() == Some(&feed)
+            && !crate::site::arrival::due(&self.store, observed.monotonic)
         {
             return Ok(None);
         }
@@ -214,7 +278,7 @@ impl BackendService {
             .feed_revision
             .next()
             .ok_or(BackendError::StreamEpochExhausted)?;
-        let batch = native_batch(
+        let mut batch = native_batch(
             &self.producer,
             &latest,
             observed,
@@ -235,6 +299,31 @@ impl BackendService {
         )?;
         for (operation, product) in &batch {
             candidate.apply(*operation, product.clone())?;
+        }
+        let used = batch.iter().try_fold(8192_usize, |sum, (_, p)| {
+            serde_json::to_vec(p)
+                .map(|b| sum.saturating_add(b.len() + 1))
+                .map_err(|e| invalid(&e.to_string()))
+        })?;
+        let budget = usize::try_from(self.limits.maximum_message_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(used)
+            .min(usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX) / 4);
+        let capacity = (self.limits.maximum_delta_changes as usize)
+            .saturating_sub(batch.len())
+            .min(
+                (self.limits.maximum_snapshot_products as usize)
+                    .saturating_sub(candidate.products().len()),
+            );
+        for product in self.nominal_site_arrivals_from(
+            &candidate,
+            Some(&latest),
+            feed.link_state == crate::LinkState::Connected,
+            budget,
+            capacity,
+        )? {
+            candidate.apply(Operation::Upsert, product.clone())?;
+            batch.push((Operation::Upsert, product));
         }
         bounds(&candidate, &batch, self.limits)?;
         let previous_sequence = self.store.sequence();

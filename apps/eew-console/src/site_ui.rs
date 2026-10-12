@@ -635,6 +635,7 @@ pub fn panel(
             ),
         }
         nominal_site_motion(ui, projected, &site.payload, backend);
+        nominal_site_arrivals(ui, projected, &site.payload, backend);
         motion_envelopes(ui, projected, &site.payload, backend);
         site_policy_preview(ui, projected, &site.payload, backend);
         post_event_site_review(ui, projected, &site.payload);
@@ -958,6 +959,106 @@ fn heading(ui: &mut Ui, text: &str) {
             .font(FontId::new(11.0, FontFamily::Monospace))
             .color(paint(neutral::TEXT_PRIMARY)),
     );
+}
+
+pub(crate) fn nominal_site_arrivals(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &crate::client::BackendView,
+) {
+    use eew_products::site_arrival::SiteReferenceClock;
+    heading(ui, "Backend conditional nominal P/S references");
+    small(ui, eew_products::site_arrival::QUALIFICATION);
+    let references = projected.site_arrivals_for(&site.site_id, site.revision);
+    if references.is_empty() {
+        exact_field(
+            ui,
+            "Reference",
+            "unavailable or withheld by parent, connection or clock boundary",
+        );
+    }
+    for product in references {
+        exact_field(
+            ui,
+            "State",
+            &format!(
+                "{:?}; original sources {}",
+                product.payload.state, product.payload.parent_count
+            ),
+        );
+        exact_field(
+            ui,
+            "Product / revision",
+            &format!("{} / {}", product.product_id, product.revision),
+        );
+        match &product.payload.clock {
+            SiteReferenceClock::Replay {
+                evaluated_replay_nanos,
+                ..
+            } => exact_field(
+                ui,
+                "Clock",
+                &format!("recorded replay position {evaluated_replay_nanos} ns"),
+            ),
+            SiteReferenceClock::Live {
+                clock_basis,
+                published_utc,
+                ..
+            } => {
+                exact_field(ui, "Clock basis", clock_basis);
+                exact_field(
+                    ui,
+                    "Published UTC",
+                    &eew_protocol::ProtocolTimestamp::from_utc(*published_utc).to_string(),
+                );
+            }
+        }
+        let available =
+            backend.connection.is_current() && site.active && product.lifecycle.is_current();
+        for source in &product.payload.sources {
+            exact_field(
+                ui,
+                "Original source / revision / hash",
+                &format!(
+                    "{} / {} / {}",
+                    source.source.product_id, source.source.revision, source.source.envelope_sha256
+                ),
+            );
+            if available && let Some(values) = &source.values {
+                exact_field(
+                    ui,
+                    "Model / configuration",
+                    &format!(
+                        "{} / {}",
+                        values.model_id, values.source_configuration_sha256
+                    ),
+                );
+                exact_field(
+                    ui,
+                    "Nominal surface slant distance",
+                    &format!("{:.3} km", values.slant_distance_km),
+                );
+                for (phase, times) in [("P", values.p_sensitivity_s), ("S", values.s_sensitivity_s)]
+                {
+                    exact_field(
+                        ui,
+                        &format!("{phase} fast / nominal / slow sensitivity"),
+                        &format!(
+                            "{:.3} / {:.3} / {:.3} s from original source-session UTC {} ns",
+                            times[0], times[1], times[2], values.source_session_start_unix_nanos
+                        ),
+                    );
+                }
+            } else {
+                exact_field(
+                    ui,
+                    "Values",
+                    &format!("unavailable: {:?}", source.unavailable),
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn nominal_site_motion(

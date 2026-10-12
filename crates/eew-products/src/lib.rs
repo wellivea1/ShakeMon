@@ -33,6 +33,7 @@ pub mod phase_pick;
 pub mod post_event;
 pub mod rupture;
 pub mod site;
+pub mod site_arrival;
 pub mod site_motion;
 pub mod source;
 pub mod source_intensity;

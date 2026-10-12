@@ -758,6 +758,16 @@ uncertainty and clock accuracy; live magnitude and prediction/intensity children
 remain unavailable. Its 500 ms computation refusal is not a performance claim.
 Warnings and protective action remain disabled.
 
+Saved nominal coordinates now receive separate [backend P/S references](schemas/nominal-site-arrivals/v1/README.md)
+from original source/arrival revisions in replay or finite live shadow. The shared
+point-source operator evaluates the nominal surface coordinate rather than a
+rendered cell. Fast/nominal/slow values show constant-velocity model sensitivity;
+source, clock, coordinate-radius and elevation uncertainty remain unpropagated.
+Live references use original parent monotonic leases and actual evaluation/publication
+clocks. The client withholds expired, disconnected or mismatched references.
+Private deletion removes site history at a fresh transport epoch while preserving
+original live native products. No qualified countdown or site-impact claim follows.
+
 Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
 per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
 refresh interval to 600 seconds. Metadata and per-record normalization receipts

@@ -563,6 +563,7 @@ impl BackendService {
                     "eew.product.event-hypothesis/1".to_owned(),
                     eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned(),
                     "eew.product.arrival-field/1".to_owned(),
+                    eew_products::site_arrival::SCHEMA.to_owned(),
                 ]);
             }
         }
@@ -592,6 +593,7 @@ impl BackendService {
             capabilities.product_schema_versions.extend([
                 eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned(),
                 "eew.product.event-hypothesis/1".to_owned(),
+                eew_products::site_arrival::SCHEMA.to_owned(),
             ]);
             if self.session.as_ref().is_some_and(|session| {
                 let descriptor = session.verified.descriptor();
@@ -801,7 +803,9 @@ impl BackendService {
                 eew_protocol::store::Applied::AlreadyPresent => {}
             }
         }
-        let ordinary_bytes = if !self.sites.is_empty() && self.clock().data_time_utc.is_some() {
+        let ordinary_bytes = if !self.sites.is_empty()
+            && (self.clock().data_time_utc.is_some() || self.live_station.is_some())
+        {
             changes.iter().try_fold(8192_usize, |sum, c| {
                 serde_json::to_vec(c)
                     .map(|v| sum.saturating_add(v.len() + 1))
@@ -816,7 +820,7 @@ impl BackendService {
         let capacity = usize::try_from(self.limits.maximum_delta_changes)
             .unwrap_or(usize::MAX)
             .saturating_sub(changes.len());
-        for (operation, envelope) in self.nominal_site_motion(
+        for (operation, envelope) in self.nominal_site_references(
             limit.saturating_sub(ordinary_bytes).min(limit / 4),
             capacity,
         )? {
@@ -1310,11 +1314,17 @@ impl BackendService {
         let mut next_store = ProductStore::new(journal);
         // First, so a client always knows what the input is before it is told
         // anything derived from it.
-        next_store.apply(Operation::Upsert, self.feed.clone())?;
+        if self.mode != BackendMode::LiveShadow {
+            next_store.apply(Operation::Upsert, self.feed.clone())?;
+        }
         let target = position_ns.min(self.replay_duration_ns());
         if self.mode == BackendMode::OfflineDemo {
             for scheduled in self.scenario.due_through(target) {
                 next_store.apply(scheduled.operation, scheduled.envelope.clone())?;
+            }
+        } else if self.mode == BackendMode::LiveShadow {
+            for (operation, envelope) in self.live_native_rebuild()?.unwrap_or_default() {
+                next_store.apply(operation, envelope)?;
             }
         } else {
             for envelope in &self.archive_baseline {
@@ -1333,6 +1343,7 @@ impl BackendService {
         self.site_policy_epoch = next_epoch.as_str().to_owned();
         self.stream_epoch = next_epoch;
         self.store = next_store;
+        self.finish_live_rebuild()?;
         self.position_ns = target;
         self.run_state = ClockRunState::Paused;
         self.completed.clear();
@@ -1356,7 +1367,7 @@ impl BackendService {
         let capacity = usize::try_from(self.limits.maximum_snapshot_products)
             .unwrap_or(usize::MAX)
             .saturating_sub(self.store.products().len());
-        for (operation, envelope) in self.nominal_site_motion(
+        for (operation, envelope) in self.nominal_site_references(
             limit.saturating_sub(ordinary_bytes).min(limit / 4),
             capacity,
         )? {
@@ -1571,31 +1582,126 @@ impl BackendService {
         )
     }
 
-    fn nominal_site_motion(
+    fn nominal_site_references(
         &self,
         budget: usize,
         capacity: usize,
     ) -> Result<Vec<(Operation, eew_protocol::ProductEnvelope)>, BackendError> {
+        let mut output = Vec::new();
+        let has_arrivals = self
+            .live_station
+            .as_ref()
+            .is_some_and(|s| s.latest.health.source.is_some())
+            || self.session.as_ref().is_some_and(|s| {
+                s.verified.descriptor().source_development.is_some()
+                    || s.verified.descriptor().system_source_development.is_some()
+            });
+        let motion_budget = if has_arrivals { budget / 2 } else { budget };
+        if let Some(now) = self.clock().data_time_utc {
+            let config = self.motion_envelope_config();
+            if self
+                .sites
+                .len()
+                .saturating_mul(if config.is_some() { 2 } else { 1 })
+                <= capacity
+            {
+                output.extend(crate::site::motion::products(
+                    &self.store,
+                    &self.sites.sites(),
+                    &self.producer,
+                    now,
+                    self.position_ns,
+                    motion_budget,
+                    config,
+                )?);
+            }
+        }
+        output.extend(
+            self.nominal_site_arrivals_from(
+                &self.store,
+                None,
+                true,
+                budget.saturating_sub(motion_budget),
+                capacity.saturating_sub(output.len()),
+            )?
+            .into_iter()
+            .map(|p| (Operation::Upsert, p)),
+        );
+        Ok(output)
+    }
+
+    fn nominal_site_arrivals_from(
+        &self,
+        store: &ProductStore,
+        live: Option<&crate::live_station::view::View>,
+        available: bool,
+        budget: usize,
+        capacity: usize,
+    ) -> Result<Vec<eew_protocol::ProductEnvelope>, BackendError> {
+        if self.sites.len() > capacity {
+            return Ok(Vec::new());
+        }
+        if let Some(view) = live.or_else(|| self.live_station.as_ref().map(|s| s.latest.as_ref())) {
+            let Some(source) = view.health.source.as_ref() else {
+                return Ok(Vec::new());
+            };
+            return crate::site::arrival::products(
+                store,
+                &self.sites.sites(),
+                &self.producer,
+                &crate::site::arrival::Context {
+                    config: &source.config.source,
+                    system_config: None,
+                    mode: crate::site::arrival::Mode::Live {
+                        clock: self.publication_clock.as_ref(),
+                        configuration_sha256: &source.configuration_sha256,
+                        available: available && self.live_site_reference_available(view),
+                    },
+                },
+                budget,
+            );
+        }
+        let Some(session) = self.session.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let descriptor = session.verified.descriptor();
+        let Some(config) = descriptor.source_development.as_ref().or_else(|| {
+            descriptor
+                .system_source_development
+                .as_ref()
+                .map(|s| &s.source)
+        }) else {
+            return Ok(Vec::new());
+        };
         let Some(now) = self.clock().data_time_utc else {
             return Ok(Vec::new());
         };
-        let config = self.motion_envelope_config();
-        if self
-            .sites
-            .len()
-            .saturating_mul(if config.is_some() { 2 } else { 1 })
-            > capacity
-        {
-            return Ok(Vec::new());
-        }
-        crate::site::motion::products(
-            &self.store,
+        crate::site::arrival::products(
+            store,
             &self.sites.sites(),
             &self.producer,
-            now,
-            self.position_ns,
+            &crate::site::arrival::Context {
+                config,
+                system_config: descriptor.source_development.as_ref().and_then(|_| {
+                    descriptor
+                        .system_source_development
+                        .as_ref()
+                        .map(|s| &s.source)
+                }),
+                mode: crate::site::arrival::Mode::Replay {
+                    now,
+                    position: self.position_ns,
+                    session_start: eew_domain::UtcTimestamp::from_unix_nanos(
+                        descriptor.start_unix_nanos,
+                    )
+                    .map_err(|e| {
+                        crate::site::SiteRegistryError::Projection {
+                            reason: e.to_string(),
+                        }
+                    })?,
+                },
+            },
             budget,
-            config,
         )
     }
 

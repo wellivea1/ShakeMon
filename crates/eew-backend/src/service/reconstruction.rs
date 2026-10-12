@@ -7,7 +7,7 @@ use crate::reconstruction::{
     QUALIFICATION as FILE_QUALIFICATION, ReconstructionCheckpoint, ReconstructionFile,
     RecordedReplay, SCHEMA,
 };
-use eew_products::{motion_envelope, site_motion};
+use eew_products::{motion_envelope, site_arrival, site_motion};
 use eew_protocol::ProductEnvelope;
 use std::sync::Arc;
 
@@ -188,6 +188,96 @@ impl BackendService {
         Ok(())
     }
 
+    fn validate_arrival_reference(
+        &self,
+        original: &ProductEnvelope,
+        sites: &[eew_protocol::MonitoredSite],
+    ) -> Result<(), BackendError> {
+        let point: site_arrival::NominalSiteArrivals =
+            serde_json::from_value(original.payload.clone())
+                .map_err(|_| failure("reconstruction arrival reference invalid"))?;
+        point
+            .validate()
+            .map_err(|_| failure("reconstruction arrival reference invalid"))?;
+        let site = sites
+            .iter()
+            .find(|s| {
+                s.site_id.as_str() == point.site_id && s.revision.get() == point.site_revision
+            })
+            .ok_or_else(|| failure("reconstruction arrival site binding missing"))?;
+        let site_arrival::SiteReferenceClock::Replay {
+            evaluated_replay_nanos,
+            ..
+        } = point.clock
+        else {
+            return Err(failure("live arrival reconstruction authority absent"));
+        };
+        if evaluated_replay_nanos > self.position_ns {
+            return Err(failure("reconstruction arrival reference future-dated"));
+        }
+        let store = self.base_at(evaluated_replay_nanos)?;
+        let now = self.reconstruction_time(evaluated_replay_nanos)?;
+        let descriptor = self
+            .session
+            .as_ref()
+            .ok_or_else(|| failure("arrival reference session absent"))?
+            .verified
+            .descriptor();
+        let config = descriptor
+            .source_development
+            .as_ref()
+            .or_else(|| {
+                descriptor
+                    .system_source_development
+                    .as_ref()
+                    .map(|s| &s.source)
+            })
+            .ok_or_else(|| failure("arrival reference configuration absent"))?;
+        let outputs = crate::site::arrival::products(
+            &store,
+            &[site],
+            &self.producer,
+            &crate::site::arrival::Context {
+                config,
+                system_config: descriptor.source_development.as_ref().and_then(|_| {
+                    descriptor
+                        .system_source_development
+                        .as_ref()
+                        .map(|s| &s.source)
+                }),
+                mode: crate::site::arrival::Mode::Replay {
+                    now,
+                    position: evaluated_replay_nanos,
+                    session_start: eew_domain::UtcTimestamp::from_unix_nanos(
+                        descriptor.start_unix_nanos,
+                    )
+                    .map_err(|_| failure("arrival source epoch invalid"))?,
+                },
+            },
+            usize::MAX,
+        )?;
+        let mut rebuilt = outputs
+            .into_iter()
+            .find(|p| p.product_id == original.product_id)
+            .ok_or_else(|| failure("reconstruction arrival reference missing"))?;
+        if point.state == site_arrival::ArrivalReferenceState::MessageBudgetExceeded {
+            let mut payload: site_arrival::NominalSiteArrivals =
+                serde_json::from_value(rebuilt.payload)
+                    .map_err(|_| failure("arrival refusal invalid"))?;
+            payload.state = point.state;
+            payload.sources.clear();
+            payload
+                .validate()
+                .map_err(|_| failure("arrival refusal invalid"))?;
+            rebuilt.payload =
+                serde_json::to_value(payload).map_err(|_| failure("arrival refusal encoding"))?;
+        }
+        if normalized(&rebuilt)? != normalized(original)? {
+            return Err(failure("reconstructed nominal arrival values differ"));
+        }
+        Ok(())
+    }
+
     fn reconstruction_time(&self, position: u64) -> Result<ProtocolTimestamp, BackendError> {
         self.origin
             .unix_nanos()
@@ -353,6 +443,29 @@ impl BackendService {
                     .sites
             };
             candidate.validate_point(original, sites)?;
+            candidate.store.apply(Operation::Upsert, original.clone())?;
+        }
+        for original in replay
+            .snapshot
+            .products
+            .iter()
+            .filter(|p| p.payload_schema_version == site_arrival::SCHEMA)
+        {
+            let point: site_arrival::NominalSiteArrivals =
+                serde_json::from_value(original.payload.clone())
+                    .map_err(|_| failure("arrival reference invalid"))?;
+            let sites = if replay.sites.iter().any(|s| {
+                s.site_id.as_str() == point.site_id && s.revision.get() == point.site_revision
+            }) {
+                &replay.sites
+            } else {
+                &replay
+                    .policy_context
+                    .as_ref()
+                    .ok_or_else(|| failure("arrival site context absent"))?
+                    .sites
+            };
+            candidate.validate_arrival_reference(original, sites)?;
             candidate.store.apply(Operation::Upsert, original.clone())?;
         }
         for original in replay
@@ -644,6 +757,7 @@ fn base(product: &ProductEnvelope) -> bool {
         && !matches!(
             product.payload_schema_version.as_str(),
             site_motion::SCHEMA
+                | site_arrival::SCHEMA
                 | motion_envelope::SCHEMA
                 | crate::site::policy::PREVIEW_SCHEMA
                 | crate::site::policy::EVALUATIONS_SCHEMA

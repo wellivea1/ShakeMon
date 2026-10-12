@@ -108,6 +108,25 @@ impl VelocityModel {
     pub fn travel_time_s(&self, phase: Phase, source: &GeoPoint, receiver: &GeoPoint) -> f64 {
         slant_distance_km(source, receiver) / self.velocity(phase)
     }
+
+    /// Conditional fast/nominal/slow arrivals at one receiver. These model
+    /// sensitivity values exclude source, receiver and clock uncertainty.
+    #[must_use]
+    pub fn point_arrivals_s(
+        &self,
+        phase: Phase,
+        origin_time_s: f64,
+        source: &GeoPoint,
+        receiver: &GeoPoint,
+    ) -> [f64; 3] {
+        let distance = slant_distance_km(source, receiver);
+        let velocity = self.velocity(phase);
+        [
+            origin_time_s + distance / (velocity * (1.0 + self.fractional_uncertainty)),
+            origin_time_s + self.travel_time_s(phase, source, receiver),
+            origin_time_s + distance / (velocity * (1.0 - self.fractional_uncertainty)),
+        ]
+    }
 }
 
 /// An arrival-time field with earliest, nominal, and latest surfaces.
@@ -265,7 +284,6 @@ pub fn point_source_arrival_field(
     request: ArrivalFieldRequest<'_>,
     hypocenter: &GeoPoint,
 ) -> Result<ArrivalField, ProductError> {
-    let (_, fast, slow) = request.velocities();
     let centers = request.grid.cell_centers()?;
 
     let mut earliest = Vec::with_capacity(centers.len());
@@ -273,12 +291,13 @@ pub fn point_source_arrival_field(
     let mut latest = Vec::with_capacity(centers.len());
 
     for site in &centers {
-        let distance = slant_distance_km(hypocenter, site);
-        earliest.push(request.origin_time_s + distance / fast);
-        nominal.push(
-            request.origin_time_s + request.model.travel_time_s(request.phase, hypocenter, site),
-        );
-        latest.push(request.origin_time_s + distance / slow);
+        let [early, middle, late] =
+            request
+                .model
+                .point_arrivals_s(request.phase, request.origin_time_s, hypocenter, site);
+        earliest.push(early);
+        nominal.push(middle);
+        latest.push(late);
     }
 
     let controlling = vec![None; centers.len()];

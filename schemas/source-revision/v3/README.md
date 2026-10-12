@@ -46,5 +46,7 @@ literally before provider contact. The consumer bounds metadata epochs, original
 candidates/picks, observations, updates, evaluations and native history. A 500 ms
 admission/fit/publication budget uses cooperative grid/refinement refusal and
 rejects the complete output cut. It is a refusal limit, not a performance claim.
-Live prediction/intensity children and saved-site/policy clock contracts remain
+Saved sites now consume separate [nominal P/S references](../../nominal-site-arrivals/v1/README.md)
+with original parent identities and explicit replay/live clocks. Live magnitude,
+prediction/intensity children, motion-site and policy clock contracts remain
 separate work. Warnings and protective action remain disabled.

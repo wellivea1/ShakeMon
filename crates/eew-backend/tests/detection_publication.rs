@@ -915,6 +915,43 @@ fn exercise_live_station_bridge(
         limits(),
         clock.clone(),
     )?;
+    let saved_site = if std::env::var_os("EEW_LIVE_SITE_REFERENCE_CHECK").is_some() {
+        if let Some(source) = source {
+            let coordinate = source.config.source.fitting.grid.cell_center(0, 0)?;
+            let mut create = command_in(
+                backend.stream_epoch().as_str(),
+                "authored.site.reference",
+                CommandType::CreateMonitoredSite,
+                CommandArguments {
+                    create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
+                        label: "authored nominal-reference fixture".to_owned(),
+                        latitude_degrees: coordinate.latitude_deg(),
+                        longitude_degrees: coordinate.longitude_deg(),
+                        elevation_metres: None,
+                        horizontal_uncertainty_metres: 25.0,
+                        location_source: eew_protocol::LocationSource::Manual,
+                        location_provider: None,
+                        acquired_utc: ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+                        persistence: eew_protocol::SitePersistencePolicy::SessionOnly,
+                        privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                        active: true,
+                        local_decision_profile_id: None,
+                    }),
+                    ..CommandArguments::default()
+                },
+            )?;
+            create.expected_service_instance_id = backend.service_instance_id().clone();
+            assert_eq!(
+                backend.handle(&create)?.result.status,
+                CommandStatus::Completed
+            );
+            Some(backend.site_registry().sites()[0].clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut view = View {
         version: 0,
         products: Arc::from([]),
@@ -1102,6 +1139,20 @@ fn exercise_live_station_bridge(
         && (p.product_kind != ProductKind::GroundMotionGrid
             || (nowcast.is_some()
                 && p.payload_schema_version == eew_products::direct_motion::LIVE_SCHEMA))));
+    if let Some(site) = saved_site {
+        let reference = backend
+            .store()
+            .get(&id(&format!("site-arrivals/{}", site.site_id))?)
+            .ok_or("saved-site arrival reference")?;
+        let reference: eew_products::site_arrival::NominalSiteArrivals =
+            serde_json::from_value(reference.payload.clone())?;
+        reference.validate()?;
+        assert_eq!(
+            reference.state,
+            eew_products::site_arrival::ArrivalReferenceState::NoCurrentSources
+        );
+        assert!(reference.sources.is_empty());
+    }
     Ok(())
 }
 
@@ -2469,6 +2520,164 @@ fn live_source_expiry_uses_monotonic_time_across_backwards_utc() -> Result<(), B
         p.product_kind,
         ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
     )));
+    Ok(())
+}
+
+#[test]
+fn live_source_saved_site_arrivals_use_actual_pipeline_and_deletion_preserves_native_state()
+-> Result<(), Box<dyn Error>> {
+    use eew_backend::live_station::view::{Channel, Health, InputMode, View};
+    use eew_core::Clock;
+    use std::{collections::BTreeMap, sync::Arc};
+    let scratch = Scratch::new("live-source-site-arrivals")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let config = session
+        .descriptor()
+        .system_source_development
+        .as_ref()
+        .ok_or("source config")?
+        .clone();
+    let archive = eew_backend::read_session(&mut session)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_source(
+        &serde_json::to_vec(&config)?,
+        "authored.actual.site.source",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    let products =
+        deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
+    let index = products
+        .iter()
+        .position(|p| {
+            p.product_kind == ProductKind::ArrivalField
+                && p.lifecycle.is_current()
+                && p.payload["phase"] == serde_json::json!("S")
+        })
+        .ok_or("actual source S field")?;
+    let prefix = products[..=index].to_vec();
+    let timing: eew_products::source_v2::LiveSourceTiming =
+        serde_json::from_value(prefix[index].payload["live_timing"].clone())?;
+    let clock = Arc::new(eew_core::ManualClock::new(
+        ServerReceiptTimestamp::new(timing.published_utc),
+        timing.published_monotonic,
+    ));
+    let mut channels = BTreeMap::new();
+    for record in archive
+        .normalized()
+        .iter()
+        .filter(|r| r.summary().record_end_exclusive_utc <= timing.published_utc)
+    {
+        let channel = Channel::from_record(record);
+        channels.insert(channel.canonical_source.clone(), channel);
+    }
+    let channels: Vec<_> = channels.into_values().collect();
+    let mut registry =
+        eew_backend::site::SiteRegistry::ephemeral(limits().maximum_monitored_sites)?;
+    let site = registry.create(
+        eew_protocol::MonitoredSiteDraft {
+            label: "private nominal arrival coordinate".to_owned(),
+            latitude_degrees: 34.0,
+            longitude_degrees: -118.0,
+            elevation_metres: Some(200.0),
+            horizontal_uncertainty_metres: 25.0,
+            location_source: eew_protocol::LocationSource::Manual,
+            location_provider: None,
+            acquired_utc: ProtocolTimestamp::from_utc(timing.published_utc),
+            persistence: eew_protocol::SitePersistencePolicy::SessionOnly,
+            privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+            active: true,
+            local_decision_profile_id: None,
+        },
+        ProtocolTimestamp::from_utc(timing.published_utc),
+    )?;
+    let view = View {
+        version: 0,
+        products: Arc::from(prefix.clone()),
+        health: Health {
+            schema_version: eew_backend::live_station::view::SOURCE_SCHEMA.to_owned(),
+            input_mode: InputMode::InjectedFixture,
+            observed: clock.now()?,
+            processing: processor.summary().clone(),
+            motion: None,
+            nowcast: None,
+            source: processor.source_summary().cloned(),
+            configured_sources: channels
+                .iter()
+                .map(|c| c.canonical_source.clone())
+                .collect(),
+            channels,
+            receipt_stale_after_nanos: 5_000_000_000,
+            transport_link: eew_backend::LinkState::Connected,
+            known_loss_events: 0,
+            retained_products: prefix.len(),
+            discarded_batches: 0,
+            failure_category: None,
+            finished: false,
+            clock_quality: eew_backend::ClockQuality::HostUnqualified,
+            data_age_qualified: false,
+            warning_capability: false,
+        },
+    };
+    let (_sender, receiver) = tokio::sync::watch::channel(Arc::new(view));
+    let mut backend = BackendService::new_with_site_registry_and_publication_clock(
+        "service.live.site",
+        "epoch.live.site",
+        service()?.producer().clone(),
+        ProtocolTimestamp::from_utc(timing.published_utc),
+        limits(),
+        registry,
+        clock.clone(),
+    )?;
+    backend.attach_development_live_station(receiver)?;
+    let reference_id = id(&format!("site-arrivals/{}", site.site_id))?;
+    let original = backend
+        .store()
+        .get(&reference_id)
+        .ok_or("backend nominal arrivals")?;
+    let reference: eew_products::site_arrival::NominalSiteArrivals =
+        serde_json::from_value(original.payload.clone())?;
+    reference.validate()?;
+    assert!(
+        reference.sources.iter().any(|s| s.values.is_some()),
+        "{reference:?}"
+    );
+    assert!(backend.poll_development_live_station()?.is_none());
+    let native = backend
+        .snapshot()
+        .products
+        .into_iter()
+        .filter(|p| {
+            prefix
+                .iter()
+                .any(|original| original.product_id == p.product_id)
+        })
+        .collect::<Vec<_>>();
+    let mut delete = command_in(
+        backend.stream_epoch().as_str(),
+        "private.site.delete",
+        CommandType::DeleteMonitoredSite,
+        CommandArguments {
+            delete_monitored_site: Some(eew_protocol::DeleteMonitoredSite {
+                site_id: site.site_id.clone(),
+                expected_revision: site.revision,
+            }),
+            ..CommandArguments::default()
+        },
+    )?;
+    delete.expected_service_instance_id = backend.service_instance_id().clone();
+    assert_eq!(
+        backend.handle(&delete)?.result.status,
+        CommandStatus::Completed
+    );
+    assert!(backend.site_registry().sites().is_empty());
+    for original in native {
+        assert_eq!(backend.store().get(&original.product_id), Some(&original));
+    }
+    assert!(backend.store().get(&reference_id).is_none());
+    assert!(!serde_json::to_string(&backend.snapshot())?.contains(site.site_id.as_str()));
+    assert!(backend.poll_development_live_station()?.is_none());
     Ok(())
 }
 
