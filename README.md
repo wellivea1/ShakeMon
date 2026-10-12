@@ -211,7 +211,7 @@ Native ML still cannot supply Mw, unavailable/withdrawn predictions have no MMI,
 and neither SA conversion nor PGA/PGV fusion is enabled. See
 [FieldConfig](crates/eew-products/src/source_intensity.rs).
 
-In the console's Sites tab, select a saved private site to inspect the published
+In the console's Sites workspace or map-side Sites tab, select a saved private site to inspect the published
 source-motion, source-MMI and direct-motion cells containing its nominal
 coordinate. Each reference keeps its own native grid, cell centre, product
 revision, basis, age, expiry and provenance. These are original cell values;

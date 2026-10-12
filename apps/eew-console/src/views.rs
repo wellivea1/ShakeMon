@@ -41,18 +41,21 @@ pub enum View {
     Stations,
     /// Component traces from the open session.
     Waveforms,
+    /// Private monitored-site references and local configuration.
+    Sites,
     /// Product lineage and identities.
     Provenance,
 }
 
 impl View {
     /// Every destination, in rail order.
-    pub const fn all() -> [Self; 5] {
+    pub const fn all() -> [Self; 6] {
         [
             Self::Map,
             Self::Products,
             Self::Stations,
             Self::Waveforms,
+            Self::Sites,
             Self::Provenance,
         ]
     }
@@ -64,6 +67,7 @@ impl View {
             Self::Products => "Products",
             Self::Stations => "Stations",
             Self::Waveforms => "Waveforms",
+            Self::Sites => "Sites",
             Self::Provenance => "Lineage",
         }
     }
@@ -191,6 +195,24 @@ fn glyph(painter: &egui::Painter, view: View, centre: egui::Pos2, tint: eew_viz:
                 painter.line_segment([previous, next], stroke);
                 previous = next;
             }
+        }
+        View::Sites => {
+            painter.circle_stroke(egui::pos2(centre.x, centre.y - 2.0), 5.0, stroke);
+            painter.circle_filled(egui::pos2(centre.x, centre.y - 2.0), 1.5, paint(tint));
+            painter.line_segment(
+                [
+                    egui::pos2(centre.x - 3.5, centre.y + 1.5),
+                    egui::pos2(centre.x, centre.y + size),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(centre.x + 3.5, centre.y + 1.5),
+                    egui::pos2(centre.x, centre.y + size),
+                ],
+                stroke,
+            );
         }
         View::Provenance => {
             // A chain of links descending: what produced what.
@@ -1953,32 +1975,46 @@ fn station_detection_history(ui: &mut Ui, projected: &Projected) {
 
 /// Product lineage: what exists, what produced it, and under what claim.
 pub fn provenance(ui: &mut Ui, projected: &Projected) {
-    section(ui, "Replay");
+    section(
+        ui,
+        if projected.is_live_shadow() {
+            "Development live shadow"
+        } else {
+            "Replay"
+        },
+    );
     // What is actually loaded. This is the surface a reader consults to find
     // out where a number came from, so naming the bundled demo while an archive
     // is open would be a false provenance statement on the provenance screen.
-    match projected.session() {
-        Some(session) => {
-            let text = |key: &str| {
-                session
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(format::UNAVAILABLE)
-                    .to_owned()
-            };
-            let count = |key: &str| {
-                session
-                    .get(key)
-                    .and_then(serde_json::Value::as_u64)
-                    .map_or_else(|| format::UNAVAILABLE.to_owned(), |value| value.to_string())
-            };
-            field(ui, "Name", &text("session_id"));
-            field(ui, "Evidence", &text("evidence_class").replace('_', " "));
-            field(ui, "Provider", &text("provider"));
-            field(ui, "Records admitted", &count("records_read"));
-            field(ui, "Records refused", &count("records_refused"));
+    if projected.is_live_shadow() {
+        note(
+            ui,
+            "Original bounded development-capture products. Source/host clocks, delivery age and warning latency remain unqualified; no replay clock or countdown applies.",
+        );
+    } else {
+        match projected.session() {
+            Some(session) => {
+                let text = |key: &str| {
+                    session
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(format::UNAVAILABLE)
+                        .to_owned()
+                };
+                let count = |key: &str| {
+                    session
+                        .get(key)
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or_else(|| format::UNAVAILABLE.to_owned(), |value| value.to_string())
+                };
+                field(ui, "Name", &text("session_id"));
+                field(ui, "Evidence", &text("evidence_class").replace('_', " "));
+                field(ui, "Provider", &text("provider"));
+                field(ui, "Records admitted", &count("records_read"));
+                field(ui, "Records refused", &count("records_refused"));
+            }
+            None => field(ui, "Name", crate::scene::REPLAY_LABEL),
         }
-        None => field(ui, "Name", crate::scene::REPLAY_LABEL),
     }
     match projected.grid() {
         Some(grid) => {
@@ -2061,23 +2097,10 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
     // would be believed.
     note(
         ui,
-        if projected.session().is_some()
-            && (!projected.detections().is_empty() || !projected.picks().is_empty())
-        {
-            "The waveform lanes in this run are raw counts admitted from the \
-             archive named above. Their markers are separately published \
-             experimental station candidate/pick observations joined only by \
-             exact contributor and candidate identity; they do not make the \
-             trace physical or declare an event. No magnitude or ground-motion \
-             product has been produced, nothing has been validated against \
-             reviewed results, no product is operationally qualified, and the \
-             system has no warning capability."
+        if projected.is_live_shadow() {
+            "These are original experimental finite live-shadow products with separate source and motion bases. Captured inputs, unselected detection and authored configurations do not establish calibrated accuracy, timely coverage or warning latency. No product is operationally qualified; warning delivery and protective action remain disabled."
         } else if projected.session().is_some() {
-            "The waveforms in this run are raw counts admitted from the archive \
-             named above, drawn as recorded. No detector, magnitude, or \
-             ground-motion product exists here; nothing has been validated \
-             against reviewed results, no product is operationally qualified, \
-             and the system has no warning capability."
+            "Archive waveform lanes and separately published development products retain their own inputs, units, phases, clocks and model bases. Raw traces do not become physical ground motion merely because a separate physical product exists. Scientific selection, calibration, operational qualification and warning capability remain incomplete."
         } else {
             "Every value above comes from a bundled fixture and a \
              project-authored synthetic attenuation relation. Nothing here has \

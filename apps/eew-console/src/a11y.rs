@@ -28,7 +28,7 @@
 /// first frame and reports a settled tree on the second, so a single-pass
 /// harness under-reports and would make a present widget look missing.
 #[cfg(test)]
-fn tree_of(mut contents: impl FnMut(&mut egui::Ui)) -> accesskit::TreeUpdate {
+pub(crate) fn tree_of(mut contents: impl FnMut(&mut egui::Ui)) -> accesskit::TreeUpdate {
     let ctx = egui::Context::default();
     crate::install_fonts(&ctx);
     crate::apply_theme(&ctx);
@@ -58,6 +58,38 @@ const HARNESS_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_lineage_and_pipeline_cannot_claim_a_bundled_replay() {
+        let backend = crate::client::BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: crate::client::Connection::Compatible,
+            products: vec![crate::projection::development_station_health_for_tests()],
+            ..Default::default()
+        };
+        let projected =
+            crate::projection::Projected::from_backend(&backend, std::time::Instant::now());
+        let tree = super::tree_of(|ui| {
+            crate::views::provenance(ui, &projected);
+            crate::panels::status_rail(ui, &backend, &projected);
+        });
+        let text = readable(&tree);
+        for expected in [
+            "development live shadow",
+            "no replay clock or countdown",
+            "unqualified",
+            "display leases",
+            "observations",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+        for forbidden in [
+            "bundled fixture",
+            "synthetic attenuation",
+            "no historical session",
+        ] {
+            assert!(!text.contains(forbidden), "false mode claim {forbidden}");
+        }
+    }
     use super::{HARNESS_SIZE, tree_of};
 
     #[test]
@@ -504,7 +536,7 @@ mod tests {
         let inspection = scene::inspect(
             &bundled,
             camera.as_ref(),
-            7.5,
+            Some(7.5),
             &focus,
             eew_viz::ramp::Measure::Pga,
         )

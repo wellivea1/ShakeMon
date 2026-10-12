@@ -750,7 +750,11 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             field(ui, "Verified development sender", &key.to_hex());
         }
         field(ui, "Products", &backend.products.len().to_string());
-        field(ui, "Stations", &projected.stations().len().to_string());
+        field(
+            ui,
+            "Observations",
+            &projected.observation_count().to_string(),
+        );
         field(
             ui,
             "Stream",
@@ -994,7 +998,7 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         section(ui, "Development source estimates");
         note(
             ui,
-            "Diamonds mark point estimates. Arrival bands show declared velocity sensitivity; source and clock uncertainty are excluded. They have no calibrated coverage or warning countdown.",
+            "Cased stars mark modelled point estimates. Arrival bands show declared velocity sensitivity; source and clock uncertainty are excluded. They have no calibrated coverage or warning countdown.",
         );
         for source in projected.source_estimates() {
             theme::card(ui, |ui| {
@@ -1117,8 +1121,25 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
 
 /// Historical engineering state, separate from scientific qualification.
 fn historical_stage_state(projected: &Projected, stage: &str) -> &'static str {
+    if let Some(health) = projected.development_station_health() {
+        return match stage {
+            "Acquisition" if health.finished => "Finite capture finished",
+            "Acquisition" => "Bounded development capture",
+            "Admission" => "Development; refusals retained",
+            "Continuity" => "Loss/receipt state; age unqualified",
+            "DSP" | "Detection" => "Development; unselected",
+            "Association" if health.source.is_some() => "Development; support required",
+            "Observed motion" if health.motion.is_some() => "Independent development windows",
+            "Products" => "Native revisions; display leases",
+            _ => "Unavailable",
+        };
+    }
     let Some(session) = projected.session() else {
-        return "No historical session";
+        return if projected.is_live_shadow() {
+            "Waiting for live state"
+        } else {
+            "No historical session"
+        };
     };
     let scientific = session.get("scientific_run");
     let available = scientific

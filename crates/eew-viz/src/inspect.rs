@@ -286,8 +286,8 @@ pub struct Subject<'a> {
     pub hypocenter: Option<&'a GeoPoint>,
     /// Fault patches, for naming the controlling patch.
     pub patches: &'a [FaultPatch],
-    /// Replay clock, seconds after origin.
-    pub clock_s: f64,
+    /// Explicit replay clock, seconds after origin. None is reference-only.
+    pub clock_s: Option<f64>,
     /// Scenario identity, recorded in provenance.
     pub scenario: &'a str,
 }
@@ -367,7 +367,7 @@ pub fn same_geometry(left: &Grid, right: &Grid) -> bool {
 fn arrival_row(
     field: &ArrivalField,
     index: usize,
-    clock_s: f64,
+    clock_s: Option<f64>,
     patches: &[FaultPatch],
 ) -> Option<ArrivalRow> {
     let nominal = *field.nominal_s.get(index)?;
@@ -385,7 +385,11 @@ fn arrival_row(
         .filter(|id| patches.iter().any(|patch| patch.patch_id == *id));
     Some(ArrivalRow {
         phase: field.phase,
-        state: format::Arrival::classify(nominal, clock_s, Some(uncertainty)),
+        state: clock_s
+            .filter(|time| time.is_finite())
+            .map_or(format::Arrival::ReferenceOnly, |time| {
+                format::Arrival::classify(nominal, time, Some(uncertainty))
+            }),
         earliest_s: earliest,
         latest_s: latest,
         controlling_patch,
@@ -660,7 +664,7 @@ mod tests {
             stations,
             hypocenter: None,
             patches: &[],
-            clock_s: 5.0,
+            clock_s: Some(5.0),
             scenario: "test",
         }
     }
@@ -1015,7 +1019,7 @@ mod tests {
         let projection = projection(&grid);
         let mut subject = subject(&grid, &[], &[]);
         subject.arrivals = &fields;
-        subject.clock_s = 30.0;
+        subject.clock_s = Some(30.0);
 
         let inspection = probe(
             &subject,
@@ -1027,6 +1031,24 @@ mod tests {
         let row = inspection.arrivals.first().expect("a P row");
         assert_eq!(row.state, format::Arrival::Arrived);
         assert!(!row.state.render("P").contains('-'));
+        subject.clock_s = None;
+        let reference = probe(
+            &subject,
+            &projection,
+            Point::new(100.0, 100.0),
+            Hold::Pinned,
+        )
+        .expect("same cell without a replay clock");
+        let row = reference
+            .arrivals
+            .first()
+            .expect("original P reference retained");
+        assert_eq!(row.state, format::Arrival::ReferenceOnly);
+        assert_eq!(
+            row.state.render("P"),
+            "P conditional reference; no countdown"
+        );
+        assert_eq!((row.earliest_s, row.latest_s), (1.0, 3.0));
     }
 
     #[test]

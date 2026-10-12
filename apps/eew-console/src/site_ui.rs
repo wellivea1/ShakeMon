@@ -5,6 +5,8 @@
 //! and never estimates site shaking. Saved identities, revisions, and the
 //! unavailable-impact statement always come back through typed backend products.
 
+mod detail;
+
 use eew_products::site::SiteImpactUnavailableReason;
 use eew_protocol::{
     CommandStatus, DeleteMonitoredSite, LocationSource, MonitoredSite, MonitoredSiteDraft,
@@ -30,6 +32,7 @@ const DISPLAY_COORDINATE_ROUND_TRIP_TOLERANCE_DEGREES: f64 =
 #[derive(Default)]
 pub struct State {
     selected_site_id: Option<OpaqueId>,
+    detail_tab: detail::Tab,
     editor: Option<Editor>,
     map_pick_armed: bool,
     delete_confirmation: Option<(OpaqueId, Revision)>,
@@ -565,81 +568,20 @@ pub fn panel(
         .and_then(|site_id| projected.site(site_id));
     if let Some(site) = selected {
         ui.add_space(8.0);
-        heading(ui, "Selected site");
-        exact_field(ui, "Label", &site.payload.label);
-        exact_field(ui, "Site ID", site.payload.site_id.as_str());
-        exact_field(ui, "Revision", &site.payload.revision.get().to_string());
-        exact_field(
+        heading(ui, &site.payload.label);
+        small(
             ui,
-            "Latitude",
-            &format!("{:.6}°", site.payload.latitude_degrees),
-        );
-        exact_field(
-            ui,
-            "Longitude",
-            &format!("{:.6}°", site.payload.longitude_degrees),
-        );
-        exact_field(
-            ui,
-            "Uncertainty",
             &format!(
-                "{:.1} m horizontal",
-                site.payload.horizontal_uncertainty_metres
+                "Revision {} · {} · {}",
+                site.payload.revision.get(),
+                if site.payload.active {
+                    "active"
+                } else {
+                    "inactive"
+                },
+                persistence_label(site.payload.persistence)
             ),
         );
-        exact_field(
-            ui,
-            "Source",
-            location_source_label(site.payload.location_source),
-        );
-        exact_field(
-            ui,
-            "Persistence",
-            persistence_label(site.payload.persistence),
-        );
-        exact_field(
-            ui,
-            "State",
-            if site.payload.active {
-                "active"
-            } else {
-                "inactive"
-            },
-        );
-
-        let impacts = projected.site_impacts_for(&site.payload.site_id, site.payload.revision);
-        heading(ui, "Site impact");
-        match impacts.as_slice() {
-            [] => small(
-                ui,
-                "No matching site-impact product is available for this exact site revision.",
-            ),
-            [impact] => {
-                let reason = match impact.payload.reason {
-                    SiteImpactUnavailableReason::SiteInactive => "site inactive",
-                    SiteImpactUnavailableReason::NoAuthoritativeSiteImpactProducer => {
-                        "no authoritative site-impact producer"
-                    }
-                };
-                exact_field(ui, "Availability", "unavailable");
-                exact_field(ui, "Reason", reason);
-                small(
-                    ui,
-                    "Location uncertainty was not evaluated because no impact value was computed.",
-                );
-                small(ui, &impact.payload.qualification.replace('_', " "));
-            }
-            _ => small(
-                ui,
-                "Multiple impact statements exist for this revision; the console selected no value.",
-            ),
-        }
-        nominal_site_motion(ui, projected, &site.payload, backend);
-        nominal_site_arrivals(ui, projected, &site.payload, backend);
-        motion_envelopes(ui, projected, &site.payload, backend);
-        site_policy_preview(ui, projected, &site.payload, backend);
-        post_event_site_review(ui, projected, &site.payload);
-        field_references(ui, projected, &site.payload, backend);
 
         ui.horizontal(|ui| {
             let enabled = state.pending.is_none() && state.editor.is_none();
@@ -681,6 +623,9 @@ pub fn panel(
                     Some((site.payload.site_id.clone(), site.payload.revision));
             }
         });
+        if state.editor.is_none() {
+            detail::panel(ui, &mut state.detail_tab, projected, &site.payload, backend);
+        }
     }
 
     if state.editor.is_some() {
@@ -961,6 +906,52 @@ fn heading(ui: &mut Ui, text: &str) {
     );
 }
 
+fn site_identity_fields(ui: &mut Ui, site: &MonitoredSite) {
+    exact_field(ui, "Label", &site.label);
+    exact_field(ui, "Site ID", site.site_id.as_str());
+    exact_field(ui, "Revision", &site.revision.get().to_string());
+    exact_field(ui, "Latitude", &format!("{:.6}°", site.latitude_degrees));
+    exact_field(ui, "Longitude", &format!("{:.6}°", site.longitude_degrees));
+    exact_field(
+        ui,
+        "Uncertainty",
+        &format!("{:.1} m horizontal", site.horizontal_uncertainty_metres),
+    );
+    exact_field(ui, "Source", location_source_label(site.location_source));
+    exact_field(ui, "Persistence", persistence_label(site.persistence));
+    exact_field(ui, "State", if site.active { "active" } else { "inactive" });
+}
+
+fn site_impact_statement(ui: &mut Ui, projected: &Projected, site: &MonitoredSite) {
+    let impacts = projected.site_impacts_for(&site.site_id, site.revision);
+    heading(ui, "Site impact");
+    match impacts.as_slice() {
+        [] => small(
+            ui,
+            "No matching site-impact product is available for this exact site revision.",
+        ),
+        [impact] => {
+            let reason = match impact.payload.reason {
+                SiteImpactUnavailableReason::SiteInactive => "site inactive",
+                SiteImpactUnavailableReason::NoAuthoritativeSiteImpactProducer => {
+                    "no authoritative site-impact producer"
+                }
+            };
+            exact_field(ui, "Availability", "unavailable");
+            exact_field(ui, "Reason", reason);
+            small(
+                ui,
+                "Location uncertainty was not evaluated because no impact value was computed.",
+            );
+            small(ui, &impact.payload.qualification.replace('_', " "));
+        }
+        _ => small(
+            ui,
+            "Multiple impact statements exist for this revision; the console selected no value.",
+        ),
+    }
+}
+
 pub(crate) fn nominal_site_arrivals(
     ui: &mut Ui,
     projected: &Projected,
@@ -1026,6 +1017,15 @@ pub(crate) fn nominal_site_arrivals(
                 ),
             );
             if available && let Some(values) = &source.values {
+                let session_utc = eew_domain::UtcTimestamp::from_unix_nanos(
+                    values.source_session_start_unix_nanos,
+                )
+                .map(eew_protocol::ProtocolTimestamp::from_utc)
+                .map_or_else(
+                    |_| "unavailable".to_owned(),
+                    |timestamp| timestamp.to_string(),
+                );
+                exact_field(ui, "Original source-session UTC", &session_utc);
                 exact_field(
                     ui,
                     "Model / configuration",
@@ -1045,8 +1045,8 @@ pub(crate) fn nominal_site_arrivals(
                         ui,
                         &format!("{phase} fast / nominal / slow sensitivity"),
                         &format!(
-                            "{:.3} / {:.3} / {:.3} s from original source-session UTC {} ns",
-                            times[0], times[1], times[2], values.source_session_start_unix_nanos
+                            "{:.3} / {:.3} / {:.3} s from original source-session start",
+                            times[0], times[1], times[2]
                         ),
                     );
                 }

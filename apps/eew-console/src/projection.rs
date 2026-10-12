@@ -153,6 +153,7 @@ impl<T> SiteProduct<T> {
 /// of U0: the drawing code did not need to change to stop being a producer.
 #[derive(Clone, Debug, Default)]
 pub struct Projected {
+    backend_mode: Option<eew_protocol::BackendMode>,
     grid: Option<Grid>,
     patches: Vec<FaultPatch>,
     arrival_fields: Vec<ArrivalField>,
@@ -224,9 +225,12 @@ pub struct LifecycleRow {
     pub expiry_monotonic_nanos: u64,
 }
 
+pub(crate) mod live;
+
 impl Projected {
     pub fn from_backend(backend: &crate::client::BackendView, now: std::time::Instant) -> Self {
         let mut projected = Self::from_envelopes(&backend.products);
+        projected.backend_mode = backend.mode;
         if backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
             return projected;
         }
@@ -272,6 +276,7 @@ impl Projected {
                 .collect();
             projected = Self::from_envelopes(&visible);
             projected.ledger = ledger;
+            projected.backend_mode = backend.mode;
         }
         projected.direct_nowcasts.retain(|product| {
             let Some(timing) = &product.payload.live_timing else {
@@ -362,6 +367,23 @@ impl Projected {
     }
     pub(crate) fn site_policy_previews(&self) -> &[site_policy::PolicyProjection] {
         &self.site_policy
+    }
+
+    pub(crate) fn is_live_shadow(&self) -> bool {
+        self.backend_mode == Some(eew_protocol::BackendMode::LiveShadow)
+            || self.development_station_health.is_some()
+    }
+
+    /// Number of original observations, including independent motion windows.
+    pub(crate) fn observation_count(&self) -> usize {
+        self.stations.len() + self.station_motion.len()
+    }
+
+    pub(crate) fn display_withheld_count(&self) -> usize {
+        self.ledger
+            .iter()
+            .filter(|product| product.display_withheld_reason.is_some())
+            .count()
     }
     pub(crate) fn site_reviews(&self) -> &[StationProduct<eew_backend::site::review::Review>] {
         &self.site_reviews
@@ -2238,6 +2260,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
+            super::live::next_repaint_after(&backend, received),
+            Some(std::time::Duration::from_secs(11))
+        );
+        assert_eq!(
+            super::live::next_repaint_after(&backend, received + std::time::Duration::from_secs(5)),
+            Some(std::time::Duration::from_secs(6))
+        );
+        assert_eq!(
+            super::live::next_repaint_after(
+                &backend,
+                received + std::time::Duration::from_secs(11)
+            ),
+            None
+        );
+        assert_eq!(
             Projected::from_backend(&backend, received)
                 .source_estimates()
                 .len(),
@@ -2261,6 +2298,7 @@ mod tests {
         assert!(expired.ledger[0].display_withheld_reason.is_some());
         assert!(!expired.ledger[0].drawn);
         backend.connection = crate::client::Connection::Disconnected { since: received };
+        assert_eq!(super::live::next_repaint_after(&backend, received), None);
         assert!(
             Projected::from_backend(&backend, received)
                 .source_estimates()
@@ -2273,6 +2311,7 @@ mod tests {
         );
         backend.connection = crate::client::Connection::Compatible;
         backend.latest_publication_monotonic = None;
+        assert_eq!(super::live::next_repaint_after(&backend, received), None);
         assert!(
             Projected::from_backend(&backend, received)
                 .source_estimates()
@@ -2743,7 +2782,7 @@ mod tests {
             hold: Hold::Pinned,
         };
         let inspection =
-            crate::scene::inspect(&projected, Some(&camera), 3.0, &focus, Measure::Pga)
+            crate::scene::inspect(&projected, Some(&camera), Some(3.0), &focus, Measure::Pga)
                 .ok_or("inspection")?;
         let row = inspection
             .products
@@ -3763,7 +3802,8 @@ mod tests {
             hold: Hold::Pinned,
         };
         let inspection =
-            crate::scene::inspect(&projected, Some(&camera), 0.0, &focus, Measure::Pga).unwrap();
+            crate::scene::inspect(&projected, Some(&camera), Some(0.0), &focus, Measure::Pga)
+                .unwrap();
         let row = inspection
             .products
             .iter()

@@ -20,6 +20,8 @@ pub const UNAVAILABLE: &str = "\u{2014}";
 /// which carries no number at all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Arrival {
+    /// A conditional model reference without a replay clock or countdown.
+    ReferenceOnly,
     /// The phase has already arrived.
     Arrived,
     /// The phase is still inbound, with a strictly positive wait.
@@ -51,6 +53,7 @@ impl Arrival {
     #[must_use]
     pub fn render(self, phase: &str) -> String {
         match self {
+            Self::ReferenceOnly => format!("{phase} conditional reference; no countdown"),
             Self::Arrived => format!("{phase} arrived"),
             Self::Pending {
                 seconds,
@@ -251,7 +254,7 @@ mod tests {
         let state = Arrival::classify(10.0, 6.8, Some(0.4));
         match state {
             Arrival::Pending { seconds, .. } => assert!(seconds > 0.0),
-            Arrival::Arrived => unreachable!("10 s is after 6.8 s"),
+            Arrival::Arrived | Arrival::ReferenceOnly => unreachable!("10 s is after 6.8 s"),
         }
         assert_eq!(state.render("P"), "P in 3.2 \u{b1}0.4 s");
     }

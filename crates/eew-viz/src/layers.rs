@@ -86,6 +86,8 @@ pub enum Layer {
     Bands,
     /// Fault patches, ruptured and not.
     Rupture,
+    /// Modelled point-source estimates.
+    Source,
     /// Station markers and their observed values.
     Stations,
     /// Hatch over cells outside observational support.
@@ -102,7 +104,7 @@ impl Layer {
     /// This order is also the paint order's outline: surfaces first, then
     /// modelled curves, then measurements on top.
     #[must_use]
-    pub const fn all() -> [Self; 10] {
+    pub const fn all() -> [Self; 11] {
         [
             Self::Context,
             Self::Field,
@@ -110,6 +112,7 @@ impl Layer {
             Self::SFront,
             Self::Bands,
             Self::Rupture,
+            Self::Source,
             Self::Stations,
             Self::Extrapolation,
             Self::Age,
@@ -127,6 +130,7 @@ impl Layer {
             Self::SFront => "S-wave front",
             Self::Bands => "Arrival uncertainty",
             Self::Rupture => "Rupture progress",
+            Self::Source => "Source estimates",
             Self::Stations => "Direct observations",
             Self::Extrapolation => "Beyond support",
             Self::Age => "Data age",
@@ -143,9 +147,12 @@ impl Layer {
     pub const fn basis(self) -> Basis {
         match self {
             Self::Context => Basis::Display,
-            Self::Field | Self::PFront | Self::SFront | Self::Bands | Self::Rupture => {
-                Basis::Modelled
-            }
+            Self::Field
+            | Self::PFront
+            | Self::SFront
+            | Self::Bands
+            | Self::Rupture
+            | Self::Source => Basis::Modelled,
             Self::Stations => Basis::Observed,
             // These describe the *quality* of another layer's data rather than
             // adding a claim of their own.
@@ -161,7 +168,12 @@ impl Layer {
             Self::SFront => Some(MapHue::PhaseS),
             Self::Rupture => Some(MapHue::Rupture),
             Self::Stations => Some(MapHue::Marker),
-            Self::Context | Self::Field | Self::Extrapolation | Self::Age | Self::Graticule => None,
+            Self::Context
+            | Self::Field
+            | Self::Source
+            | Self::Extrapolation
+            | Self::Age
+            | Self::Graticule => None,
         }
     }
 
@@ -177,7 +189,12 @@ impl Layer {
             Self::Rupture => Some('R'),
             Self::Bands => Some('U'),
             Self::Stations => Some('O'),
-            Self::Context | Self::Field | Self::Extrapolation | Self::Age | Self::Graticule => None,
+            Self::Context
+            | Self::Field
+            | Self::Source
+            | Self::Extrapolation
+            | Self::Age
+            | Self::Graticule => None,
         }
     }
 

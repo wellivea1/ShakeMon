@@ -34,6 +34,8 @@ pub const RAMP_STOPS: usize = 32;
 /// backend draws the key with the same primitives it draws the map with.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Swatch {
+    /// A modelled point-source star, distinct from a private site diamond.
+    SourcePoint,
     /// A continuous ramp, sampled low to high.
     Ramp {
         /// Colour stops, ordered from the low end of the domain.
@@ -212,6 +214,10 @@ fn domain_for(layer: Layer, surface: Surface) -> Option<Domain> {
 
 fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Entry> {
     match layer {
+        Layer::Source => vec![
+            Entry::new(Swatch::SourcePoint, "Modelled source point")
+                .with_note("no calibrated location coverage"),
+        ],
         Layer::Context => vec![
             Entry::new(
                 Swatch::Fill {

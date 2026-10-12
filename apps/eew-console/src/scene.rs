@@ -19,9 +19,12 @@ use eew_viz::{
     inspect::{Hold, Inspection, Subject, probe},
     layers::{Layer, LayerSet},
     layout::Rect,
-    marks::{SITE_SELECTED_RADIUS_PX, push_pin, push_rupture, push_site_marker, push_stations},
+    marks::{
+        SITE_SELECTED_RADIUS_PX, push_pin, push_rupture, push_site_marker, push_source_point,
+        push_stations,
+    },
     ramp::Measure,
-    raster::{Command, Point, Scene},
+    raster::{Point, Scene},
     tokens::neutral,
 };
 
@@ -183,7 +186,7 @@ pub fn camera_status_text_with_context(
 pub fn inspect(
     projected: &Projected,
     camera: Option<&MapCameraState>,
-    clock_s: f64,
+    clock_s: Option<f64>,
     focus: &Focus,
     measure: Measure,
 ) -> Option<Inspection> {
@@ -206,6 +209,7 @@ pub fn inspect(
         scenario: REPLAY_LABEL,
     };
     let mut inspection = probe(&subject, &projection, focus.point, focus.hold)?;
+    let clock_s = clock_s.unwrap_or(f64::NAN);
     if let Some(frame) = projected.direct_nowcast(measure) {
         use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
         let cell = frame.cells.get(inspection.target.index)?;
@@ -347,7 +351,7 @@ pub fn build(
     clock_s: f64,
     options: SceneOptions<'_>,
 ) -> Scene {
-    build_layers(projected, camera, viewport, clock_s, options).into_scene()
+    build_layers(projected, camera, viewport, Some(clock_s), options).into_scene()
 }
 
 /// Builds the two scientific paint groups around cartographic detail.
@@ -360,7 +364,7 @@ pub fn build_layers(
     projected: &Projected,
     camera: Option<&MapCameraState>,
     viewport: Rect,
-    clock_s: f64,
+    clock_s: Option<f64>,
     options: SceneOptions<'_>,
 ) -> ScientificLayers {
     let mut surface = Scene::new(
@@ -396,10 +400,19 @@ pub fn build_layers(
             show_age: options.layers.is_on(Layer::Age),
             ..FieldOptions::default()
         };
-        if let Some(frame) = projected.direct_nowcast(options.measure) {
-            push_direct_motion_nowcast(&mut surface, &projection, frame, clock_s, &fields);
+        if let Some(frame) = projected.direct_nowcast(options.measure)
+            && (clock_s.is_some() || frame.live_timing.is_some())
+        {
+            push_direct_motion_nowcast(
+                &mut surface,
+                &projection,
+                frame,
+                clock_s.unwrap_or(0.0),
+                &fields,
+            );
         } else if projected.direct_nowcasts().is_empty()
             && let Some(field) = projected.source_prediction(options.measure)
+            && let Some(clock_s) = clock_s
         {
             push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
         } else if projected.direct_nowcasts().is_empty()
@@ -408,51 +421,40 @@ pub fn build_layers(
             push_ground_motion_grid(&mut surface, &projection, motion, options.measure, &fields);
         }
     }
-    let arrivals = projected.arrival_fields();
-    if options.layers.is_on(Layer::Bands) {
-        // S before P, so the nearer front draws over the farther band.
-        for phase in [Phase::S, Phase::P] {
-            for field in arrivals
-                .iter()
-                .copied()
-                .filter(|field| field.phase == phase)
-            {
-                push_arrival_band(&mut marks, &projection, field, clock_s);
+    if let Some(clock_s) = clock_s {
+        let arrivals = projected.arrival_fields();
+        if options.layers.is_on(Layer::Bands) {
+            // S before P, so the nearer front draws over the farther band.
+            for phase in [Phase::S, Phase::P] {
+                for field in arrivals
+                    .iter()
+                    .copied()
+                    .filter(|field| field.phase == phase)
+                {
+                    push_arrival_band(&mut marks, &projection, field, clock_s);
+                }
+            }
+        }
+        if options.layers.is_on(Layer::Rupture) {
+            push_rupture(&mut marks, &projection, projected.patches(), clock_s);
+        }
+        for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
+            if options.layers.is_on(layer) {
+                for field in arrivals
+                    .iter()
+                    .copied()
+                    .filter(|field| field.phase == phase)
+                {
+                    push_arrival_front(&mut marks, &projection, field, clock_s);
+                }
             }
         }
     }
-    if options.layers.is_on(Layer::Rupture) {
-        push_rupture(&mut marks, &projection, projected.patches(), clock_s);
-    }
-    for (layer, phase) in [(Layer::PFront, Phase::P), (Layer::SFront, Phase::S)] {
-        if options.layers.is_on(layer) {
-            for field in arrivals
-                .iter()
-                .copied()
-                .filter(|field| field.phase == phase)
-            {
-                push_arrival_front(&mut marks, &projection, field, clock_s);
+    if options.layers.is_on(Layer::Source) {
+        for source in projected.source_estimates() {
+            if let Some(point) = source.geometry.hypocenter() {
+                push_source_point(&mut marks, &projection, point);
             }
-        }
-    }
-    for source in projected.source_estimates() {
-        if let Some(hypocenter) = source.geometry.hypocenter() {
-            let point = projection.project_point(hypocenter);
-            // A diamond distinguishes an inferred point estimate from stations,
-            // monitored sites and the user's inspector pin. It asserts no area
-            // of calibrated location coverage.
-            marks.push(Command::Polyline {
-                points: vec![
-                    Point::new(point.x, point.y - 7.0),
-                    Point::new(point.x + 7.0, point.y),
-                    Point::new(point.x, point.y + 7.0),
-                    Point::new(point.x - 7.0, point.y),
-                    Point::new(point.x, point.y - 7.0),
-                ],
-                colour: neutral::TEXT_PRIMARY,
-                width: 2.0,
-                dash: None,
-            });
         }
     }
     if options.layers.is_on(Layer::Stations) {
@@ -673,6 +675,42 @@ mod tests {
     };
 
     #[test]
+    fn missing_replay_clock_cannot_draw_time_dependent_fronts_bands_or_rupture() {
+        use eew_viz::layers::Layer;
+        let projected = bundled_for_tests();
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0).unwrap().unwrap();
+        let enabled = LayerSet::default();
+        let options = SceneOptions {
+            measure: Measure::Pga,
+            layers: &enabled,
+            pinned: None,
+            selected_site_id: None,
+        };
+        let live = build_layers(&projected, Some(&camera), viewport, None, options).into_scene();
+        let mut disabled = enabled;
+        for layer in [Layer::PFront, Layer::SFront, Layer::Bands, Layer::Rupture] {
+            disabled.set(layer, false);
+        }
+        let reference = build_layers(
+            &projected,
+            Some(&camera),
+            viewport,
+            None,
+            SceneOptions {
+                layers: &disabled,
+                ..options
+            },
+        )
+        .into_scene();
+        assert_eq!(live, reference);
+        assert_ne!(
+            live,
+            build_layers(&projected, Some(&camera), viewport, Some(7.5), options).into_scene()
+        );
+    }
+
+    #[test]
     fn site_hit_testing_returns_only_the_backend_owned_marker_identity() {
         let projected = bundled_with_site_for_tests();
         let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -793,7 +831,7 @@ mod tests {
             pinned: None,
             selected_site_id: None,
         };
-        let split = build_layers(&projected, Some(&camera), viewport, 40.0, options);
+        let split = build_layers(&projected, Some(&camera), viewport, Some(40.0), options);
 
         assert!(split.surface().commands().iter().any(|command| {
             matches!(command, Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA)

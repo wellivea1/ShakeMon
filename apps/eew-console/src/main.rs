@@ -880,7 +880,7 @@ impl Console {
         scene::inspect(
             &self.projected,
             self.map_camera.as_ref(),
-            self.clock_s(),
+            self.backend.position_s(),
             &focus,
             self.measure,
         )
@@ -923,6 +923,7 @@ impl Console {
             Ok(camera) => {
                 self.map_camera = Some(camera);
                 self.map_camera_error = None;
+                self.sync_pinned_to_camera();
             }
             Err(error) => {
                 self.map_camera = None;
@@ -1311,8 +1312,11 @@ impl eframe::App for Console {
         // draws the same state. Reading it twice could show a status strip and
         // a map that disagree by one delta.
         self.backend = self.client.view();
-        self.projected =
-            projection::Projected::from_backend(&self.backend, std::time::Instant::now());
+        let display_now = std::time::Instant::now();
+        self.projected = projection::Projected::from_backend(&self.backend, display_now);
+        if let Some(delay) = projection::live::next_repaint_after(&self.backend, display_now) {
+            ctx.request_repaint_after(delay);
+        }
         self.site_ui.reconcile(&self.projected, &self.backend);
 
         // Frame CPU usage describes the previous complete frame. Gate the
@@ -1321,16 +1325,18 @@ impl eframe::App for Console {
         // and the bundled context is available. This keeps the 1280x800 report
         // representative of the populated map rather than the empty T+0
         // canvas.
+        let live_report = self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow);
         let report_session_ready =
             self.backend.connection.is_current() && self.backend.position_s().is_some();
-        let report_representative_ready = self
-            .backend
-            .position_s()
-            .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s())
+        let report_representative_ready = (live_report && self.backend.connection.is_current()
+            || self
+                .backend
+                .position_s()
+                .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s()))
             && self.projected.grid().is_some()
             && self.map_context.ready().is_some();
         if let Some(report) = self.frame_report.as_mut() {
-            if report.take_representative_seek(report_session_ready) {
+            if !live_report && report.take_representative_seek(report_session_ready) {
                 self.client
                     .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
             }
@@ -1445,7 +1451,9 @@ impl eframe::App for Console {
         self.transport(ctx);
         self.nav_rail(ctx);
         self.status_rail(ctx);
-        self.side_column(ctx);
+        if self.view != View::Sites {
+            self.side_column(ctx);
+        }
         self.body(ctx);
         self.shortcut_overlay(ctx);
     }
@@ -1578,7 +1586,18 @@ impl Console {
                     // subtitle. The subtitle is the mode rather than a tagline:
                     // a reader looking up should learn what they are being
                     // shown, and that it is a replay is the important part.
-                    panels::app_bar_identity(ui, APP_NAME, scene::REPLAY_LABEL);
+                    panels::app_bar_identity(
+                        ui,
+                        APP_NAME,
+                        match self.backend.mode {
+                            Some(eew_protocol::BackendMode::LiveShadow) => {
+                                "Development live shadow"
+                            }
+                            Some(eew_protocol::BackendMode::ArchiveReplay) => "Historical replay",
+                            Some(eew_protocol::BackendMode::OfflineDemo) => "Authored demo",
+                            _ => "Waiting for backend mode",
+                        },
+                    );
                     ui.add_space(rhythm::SECTION_GAP);
                     // The link, in the position the references give a system
                     // status pill. Driven by the backend's own connection
@@ -1605,8 +1624,15 @@ impl Console {
                         // complete.
                         let _replay_metric = panels::app_bar_metric(
                             ui,
-                            "replay",
-                            &eew_viz::format::replay_clock(self.clock_s()),
+                            "clock",
+                            &if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                                "unqualified".to_owned()
+                            } else {
+                                self.backend.position_s().map_or_else(
+                                    || eew_viz::format::UNAVAILABLE.to_owned(),
+                                    eew_viz::format::replay_clock,
+                                )
+                            },
                             None,
                         );
                         ui.add_space(rhythm::CONTROL_GAP);
@@ -1619,8 +1645,8 @@ impl Console {
                         ui.add_space(rhythm::CONTROL_GAP);
                         let _station_metric = panels::app_bar_metric(
                             ui,
-                            "stations",
-                            &self.projected.stations().len().to_string(),
+                            "observations",
+                            &self.projected.observation_count().to_string(),
                             None,
                         );
                     });
@@ -1830,6 +1856,9 @@ impl Console {
                                     }
                                 }
                                 SideTab::Sites => {
+                                    if ui.button("Open Sites workspace").clicked() {
+                                        self.view = View::Sites;
+                                    }
                                     if let Some(outbound) = site_ui::panel(
                                         ui,
                                         &mut self.site_ui,
@@ -1881,6 +1910,17 @@ impl Console {
                     views::stations(ui, &console.projected, clock_s);
                 }),
                 View::Waveforms => self.waveforms(ui),
+                View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
+                    if let Some(outbound) = site_ui::panel(
+                        ui,
+                        &mut console.site_ui,
+                        &console.projected,
+                        &console.backend,
+                        client::now_timestamp(),
+                    ) {
+                        console.site_ui.dispatch(outbound, &console.client);
+                    }
+                }),
                 View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
                     views::provenance(ui, &console.projected);
                 }),
@@ -2218,6 +2258,7 @@ impl Console {
             });
             if captured {
                 self.tab = SideTab::Sites;
+                self.inspector_visible = true;
                 self.pinned = None;
             } else if let Some(site_id) =
                 scene::site_at(&self.projected, self.map_camera.as_ref(), point)
@@ -2228,6 +2269,7 @@ impl Console {
                     &self.client,
                 );
                 self.tab = SideTab::Sites;
+                self.inspector_visible = true;
                 self.pinned = None;
             } else if !self.site_ui.map_pick_armed() {
                 // A click off the grid clears the pin rather than holding a
@@ -2237,6 +2279,9 @@ impl Console {
                     .zip(self.projected.grid())
                     .and_then(|(projection, grid)| projection.cell_at(grid, point))
                     .map(|(row, column)| (row, column, point));
+                if self.pinned.is_some() {
+                    self.inspector_visible = true;
+                }
             }
         }
 
@@ -2244,7 +2289,7 @@ impl Console {
             &self.projected,
             self.map_camera.as_ref(),
             self.map_viewport,
-            self.clock_s(),
+            self.backend.position_s(),
             scene::SceneOptions {
                 measure: self.measure,
                 layers: &self.layers,
@@ -2395,6 +2440,10 @@ impl Console {
                 let (unplaced_detections, unplaced_picks) =
                     self.projected.unplaced_station_products();
                 panels::unplaced_products_status(ui, unplaced_detections, unplaced_picks);
+                let withheld = self.projected.display_withheld_count();
+                if withheld > 0 {
+                    panels::context_map_status(ui, &format!("LIVE DISPLAY · {withheld} original product(s) withheld · inspect Products for clock/lease/parent reasons"), true);
+                }
                 panels::map_footnote(ui, &self.layers);
             });
         });
